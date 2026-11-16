@@ -1,11 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { transitionAssistantIdentity } from "@/lib/assistant/identity";
 import { skillCard, skillRun } from "@/lib/assistant/__fixtures__/skill-records";
 import type { ChatMessage } from "@/lib/assistant/chat-types";
+import { cleanup } from "@testing-library/react";
 import { NyxBotEventNotice } from "./nyxbot-messages";
+
+const cleanupViews = () => cleanup();
 import { SkillProposalView, SkillRunView } from "./skill-run-views";
 
 const id = `nyxa-${"5".repeat(32)}`;
@@ -56,6 +60,7 @@ describe("SkillProposalView", () => {
     expect(screen.queryByText(/never-shown/)).not.toBeInTheDocument();
     // Alternatives are brief: only the main card lists its steps.
     expect(screen.getAllByRole("list", { name: "Steps" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Show what it does" })).toHaveLength(2);
     expect(screen.getByRole("button", { name: "Add & start" })).toBeEnabled();
     const starts = screen.getAllByRole("button", { name: "Start" });
     expect(starts[0]).toBeEnabled();
@@ -73,6 +78,53 @@ describe("SkillProposalView", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Not now" })[0]!);
     expect(await screen.findByRole("alert")).toHaveTextContent("This skill card is closed.");
     expect(screen.getAllByRole("alert")).toHaveLength(1);
+  });
+
+  it("expands an alternative to its full outline from the keyboard", async () => {
+    const user = userEvent.setup();
+    view(<SkillProposalView conversationId={id} cards={[skillCard(), skillCard({ id: "alt", role: "alternative", position: 1 })]} />);
+    const toggle = screen.getByRole("button", { name: "Show what it does" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    toggle.focus();
+    await user.keyboard("{Enter}");
+    const hide = screen.getByRole("button", { name: "Hide what it does" });
+    expect(hide).toHaveAttribute("aria-expanded", "true");
+    const controlled = document.getElementById(hide.getAttribute("aria-controls")!);
+    expect(controlled).toHaveTextContent("Agree the question. I restate it.");
+    expect(screen.getAllByRole("list", { name: "Steps" })).toHaveLength(2);
+    await user.keyboard(" ");
+    expect(screen.getByRole("button", { name: "Show what it does" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getAllByRole("list", { name: "Steps" })).toHaveLength(1);
+  });
+
+  it("withholds Start while another skill starts or runs, and says why", () => {
+    view(
+      <SkillProposalView
+        conversationId={id}
+        cards={[skillCard({ start_blocked: "run_open", actions: { start: false, dismiss: true, refresh: false } })]}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
+    expect(screen.getByText("Finish or stop the current skill first.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Not now" })).toBeEnabled();
+  });
+
+  it("labels skills with dependencies as one skill whose steps show what they use", () => {
+    const combined = { ...skillCard().skill, dependencies: [{ skill_id: "d", name: "github-issues", version: "1.0" }] };
+    view(<SkillProposalView conversationId={id} cards={[skillCard({ skill: combined })]} />);
+    expect(screen.getByRole("region", { name: "research-to-github-issue skill" })).toBeInTheDocument();
+    expect(screen.queryByText("Included skills")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Skillset/)).not.toBeInTheDocument();
+  });
+
+  it("says when the thread's queue is full and leaves the card as it was", async () => {
+    view(<SkillProposalView conversationId={id} cards={[skillCard()]} />);
+    answer = () => json({ outcome: "queue_full", card: skillCard() });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(
+      await screen.findByText("This chat has too much queued work right now. Try again once the agent has caught up."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start" })).toBeEnabled();
   });
 
   it("tells the owner when another run is already open", async () => {
@@ -152,7 +204,7 @@ describe("SkillRunView", () => {
     expect(screen.getByText("Queued. It continues as soon as the agent is free.")).toBeInTheDocument();
   });
 
-  it("counts the running step's elapsed time from when the page saw it start", () => {
+  it("counts the running step's elapsed time from when an older server's step was first seen", () => {
     vi.useFakeTimers();
     view(<SkillRunView conversationId={id} run={skillRun()} />);
     expect(screen.getByTestId("skill-run-label")).toHaveTextContent("Step 2 of 3 · 0:00");
@@ -160,6 +212,24 @@ describe("SkillRunView", () => {
       vi.advanceTimersByTime(65_000);
     });
     expect(screen.getByTestId("skill-run-label")).toHaveTextContent("Step 2 of 3 · 1:05");
+  });
+
+  it("counts elapsed time from when the step last became running, across reloads and Resume", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse("2026-11-16T10:05:00Z"));
+    const running = (since: string) => skillRun({
+      steps: skillRun().steps.map((step) => step.state === "running" ? { ...step, running_since: since } : step),
+    });
+    const first = view(<SkillRunView conversationId={id} run={running("2026-11-16T10:03:55Z")} />);
+    expect(screen.getByTestId("skill-run-label")).toHaveTextContent("Step 2 of 3 · 1:05");
+    first.unmount();
+    // A reload shows the same time.
+    view(<SkillRunView conversationId={id} run={running("2026-11-16T10:03:55Z")} />);
+    expect(screen.getByTestId("skill-run-label")).toHaveTextContent("Step 2 of 3 · 1:05");
+    cleanupViews();
+    // After Resume the step became running again just now.
+    view(<SkillRunView conversationId={id} run={running("2026-11-16T10:04:57Z")} />);
+    expect(screen.getByTestId("skill-run-label")).toHaveTextContent("Step 2 of 3 · 0:03");
   });
 });
 
@@ -173,10 +243,18 @@ describe("skill actions in the transcript", () => {
     ...fields,
   });
 
-  it("shows a translated line named from the record instead of the server's neutral line", () => {
-    render(<NyxBotEventNotice message={event({ skillActions: [{ kind: "started", name: "research-to-github-issue" }] })} />);
+  it("shows only the translated lines of an event admitted by skill actions", () => {
+    render(
+      <NyxBotEventNotice
+        message={event({
+          content: "NyxID events (authored by NyxID; only a quoted owner message is a request from the user):\n- Some newer server wording.",
+          skillActions: [{ kind: "started", name: "research-to-github-issue" }],
+        })}
+      />,
+    );
     expect(screen.getByText("You started research-to-github-issue.")).toBeInTheDocument();
-    expect(screen.queryByText(/Started a suggested skill from its card/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/newer server wording/)).not.toBeInTheDocument();
+    expect(screen.getAllByRole("note")).toHaveLength(1);
   });
 
   it.each([

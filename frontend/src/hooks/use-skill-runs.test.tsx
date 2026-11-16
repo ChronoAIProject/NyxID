@@ -91,12 +91,8 @@ describe("skill action hooks", () => {
     [error(403, { error: "forbidden", message: "Skill cards are not enabled for this account" }), "card", "Skill cards are not available for your account in this conversation."],
     [error(503, { error: "security_readiness_unavailable" }), "run", "NyxID is finishing an update. Try again in a minute."],
     [error(409, { message: "This skill card is closed" }), "card", "This skill card is closed."],
-    [
-      error(409, { message: "This thread has too much queued work to take this skill action now. Try again once the agent has caught up." }),
-      "card",
-      "This chat has too much queued work right now. Try again once the agent has caught up.",
-    ],
-    [error(409, { message: "This thread has too much queued work to take this skill action now." }), "run", "This chat has too much queued work right now. Try again once the agent has caught up."],
+    // Never read from the message: any other refusal reads the same.
+    [error(409, { message: "anything else" }), "card", "This skill card is closed."],
     [error(503, { error: "service_unavailable" }), "card", "Couldn't update the skill. Try again."],
     [new Error("boom"), "run", "Couldn't update the skill. Try again."],
   ] as const)("translates %o", (failure, target, text) => {

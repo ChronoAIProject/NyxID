@@ -167,6 +167,28 @@ function cardActions(card: SkillCard): SkillCard["actions"] {
   };
 }
 
+/** Why an open card cannot start while its thread is busy (the server's `start_blocked`). */
+function startBlocked(skill: SkillRowState, card: SkillCard): string | null {
+  if (card.status !== "open" || !card.start_mode) return null;
+  if (skill.runs.some((run) => ["running", "waiting", "paused"].includes(run.state) || run.resume_pending)) {
+    return "run_open";
+  }
+  if (skill.cards.some((other) => other.id !== card.id && (other.status === "starting" || other.status === "attaching"))) {
+    return "start_in_progress";
+  }
+  return null;
+}
+
+/** A card as the server answers it: Start withheld while the thread is busy. */
+function present(skill: SkillRowState, card: SkillCard): SkillCard {
+  const blocked = startBlocked(skill, card);
+  return {
+    ...card,
+    start_blocked: blocked,
+    actions: { ...card.actions, start: card.actions.start && !blocked },
+  };
+}
+
 function runActions(run: SkillRun): SkillRun["actions"] {
   const free = !run.resume_pending;
   return {
@@ -184,6 +206,8 @@ function bumpCard(card: SkillCard, fields: Partial<SkillCard>) {
 }
 
 function bumpRun(run: SkillRun) {
+  // Like the server: a step shows when it last became running only while it runs.
+  for (const step of run.steps) if (step.state !== "running") step.running_since = null;
   const states = run.steps.map((step) => step.state);
   if (run.state !== "cancelled") {
     run.state = states.every((value) => value === "done" || value === "skipped")
@@ -245,7 +269,8 @@ export class SkillFixtureScenarios {
   /** History's `skill_cards` and `skill_runs` (absent in threads without them). */
   history(row: SkillFixtureRow): Partial<Pick<NyxAgentHistory, "skill_cards" | "skill_runs">> {
     if (!row.skill) return {};
-    return { skill_cards: row.skill.cards, skill_runs: row.skill.runs };
+    const skill = row.skill;
+    return { skill_cards: skill.cards.map((card) => present(skill, card)), skill_runs: skill.runs };
   }
 
   /** Revisions the live stream reports, keyed `{conversation}:{kind}:{id}`. */
@@ -321,7 +346,11 @@ export class SkillFixtureScenarios {
       const outcome = this.cardAction(thread, card, action);
       if (typeof outcome !== "string") return outcome;
       this.host.save();
-      return respond(200, { outcome, card, run: card.run_id ? skill.runs.find((run) => run.id === card.run_id) : null });
+      return respond(200, {
+        outcome,
+        card: present(skill, card),
+        run: card.run_id ? skill.runs.find((run) => run.id === card.run_id) : null,
+      });
     }
     const run = skill.runs.find((candidate) => candidate.id === id);
     if (!run) return notFound({ message: "Skill run not found" });
@@ -431,6 +460,7 @@ export class SkillFixtureScenarios {
       const plan = skill.plans[run.id];
       if (!step || !plan || step.state !== "waiting") continue;
       step.state = "running";
+      step.running_since = now();
       step.wait = null;
       plan.approved = true;
       plan.nextAt = Date.now() + PACE[plan.scenario];
@@ -531,6 +561,7 @@ export class SkillFixtureScenarios {
     run.steps.forEach((step, index) => {
       if (index < first || step.state === "done" || step.state === "skipped") return;
       step.state = index === first ? "running" : "to_do";
+      step.running_since = index === first ? now() : null;
       step.outcome = null;
       step.wait = null;
       step.detail = null;
@@ -556,6 +587,7 @@ export class SkillFixtureScenarios {
         id: step.id,
         title: step.title,
         state: index === 0 ? "running" : "to_do",
+        running_since: index === 0 ? now() : null,
         detail: null,
         uses: step.uses ?? null,
         asks_you: step.asks_you,
@@ -622,7 +654,10 @@ export class SkillFixtureScenarios {
     step.detail = script.final;
     plan.detail = 0;
     const next = run.steps[index + 1];
-    if (next) next.state = "running";
+    if (next) {
+      next.state = "running";
+      next.running_since = now();
+    }
     bumpRun(run);
     // `bumpRun` derived the new state from the steps.
     if ((run.state as SkillRun["state"]) === "done") {

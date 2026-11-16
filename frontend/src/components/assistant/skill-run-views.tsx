@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useUiTranslation } from "@/i18n/use-ui-translation";
+import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import {
   skillActionErrorMessage,
   useSkillCardAction,
@@ -22,16 +22,16 @@ import { SkillTemplateCard } from "./skill-template-card";
 /** At most this many alternatives show beside the main suggestion. */
 export const MAX_ALTERNATIVES = 2;
 
-function kindOf(skill: SkillCard["skill"]): "skill" | "skillset" {
-  return skill.dependencies.length ? "skillset" : "skill";
-}
-
 /**
  * A route answer worth a line (others already show as the record's state):
- * another open run, or a Resume or Retry refused as stale.
+ * another open run, a full queue (nothing changed), or a Resume or Retry
+ * refused as stale.
  */
 function answerNotice(outcome: string | undefined, reason?: string | null): string | undefined {
   if (outcome === "run_open") return cardOutcomeText("run_open");
+  if (outcome === "queue_full") {
+    return translateUi("This chat has too much queued work right now. Try again once the agent has caught up.");
+  }
   if (outcome === "stale") return runStaleText(reason || "unknown");
   return undefined;
 }
@@ -62,8 +62,8 @@ export function SkillProposalView({
       label={compact ? t("Another option") : t("Suggested skill")}
       name={card.skill.name}
       version={card.skill.version}
-      kind={kindOf(card.skill)}
-      members={card.skill.dependencies.map((pin) => pin.name)}
+      // NyxBot pins skills only: a combined skill shows Uses badges on its steps.
+      kind="skill"
       outline={{
         overview: card.outline.overview,
         steps: card.outline.steps.map((step) => ({
@@ -82,6 +82,8 @@ export function SkillProposalView({
       reason={card.reason}
       refreshPending={card.refresh_pending}
       compact={compact || undefined}
+      expandable={compact}
+      blocked={card.start_blocked ? t("Finish or stop the current skill first.") : null}
       busy={action.isPending && forCard(card)}
       error={action.isError && forCard(card) ? skillActionErrorMessage(action.error, "card") : null}
       notice={action.isSuccess && forCard(card) ? answerNotice(action.data.outcome) : null}
@@ -116,14 +118,15 @@ const STEP_STATUS: Record<SkillRunStepRecord["state"], SkillRunStepStatus> = {
 };
 
 /**
- * The running step's elapsed time, from when this page first saw it running
- * (the run response carries no step start time). The clock ticks once a
- * second while the run is open, so a step that starts later counts from a
- * current time.
+ * The running step's elapsed time since it last became running
+ * (`running_since`), so it survives a reload and restarts on Resume. An older
+ * server sends no such time: then it counts from when this page first saw
+ * the step running. The clock ticks once a second while the run is open.
  */
 function useElapsed(run: SkillRun): string | undefined {
   const running = run.steps.find((step) => step.state === "running");
-  const key = running ? `${run.id}:${running.id}:${String(run.attempts)}` : undefined;
+  const since = running?.running_since ? Date.parse(running.running_since) : Number.NaN;
+  const key = running ? `${run.id}:${running.id}:${String(run.attempts)}:${running.running_since ?? ""}` : undefined;
   const open = run.state === "running" || run.state === "waiting" || run.state === "paused";
   const [now, setNow] = useState(() => Date.now());
   const [observed, setObserved] = useState(() => ({ key, at: now }));
@@ -133,7 +136,8 @@ function useElapsed(run: SkillRun): string | undefined {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [open]);
-  return key && observed.key === key ? formatElapsed(now - observed.at) : undefined;
+  if (!key || observed.key !== key) return undefined;
+  return formatElapsed(Math.max(0, now - (Number.isFinite(since) ? since : observed.at)));
 }
 
 /**
@@ -194,7 +198,7 @@ export function SkillRunView({
     <SkillRunChecklist
       name={run.skill.name}
       version={run.skill.version}
-      kind={kindOf(run.skill)}
+      kind="skill"
       state={run.state}
       steps={steps}
       elapsed={elapsed}

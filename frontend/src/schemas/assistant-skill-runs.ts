@@ -60,6 +60,8 @@ export const skillCardSchema = z.object({
   start_mode: historyEnum(["start", "add_and_start"]).nullish(),
   /** Why the card is stale or left an in-flight state (fixed code). */
   outcome: z.string().nullish(),
+  /** Why Start is not offered while the thread is busy with another skill (fixed code). */
+  start_blocked: z.string().nullish(),
   run_id: z.string().nullish(),
   refresh_pending: z.boolean().default(false),
   revision: z.number().int(),
@@ -96,6 +98,8 @@ const runStepSchema = z.object({
   outcome: z.object({ code: z.string(), reason: z.string().nullish() }).nullish(),
   /** What the step waits for: the action card, approval or connect link by ID. */
   wait: z.object({ kind: historyEnum(skillWaitKindValues), id: z.string().nullish() }).nullish(),
+  /** While the step runs: when it last became running (display only). */
+  running_since: z.string().nullish(),
 });
 export type SkillRunStepRecord = z.infer<typeof runStepSchema>;
 

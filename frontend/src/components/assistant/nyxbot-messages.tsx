@@ -28,7 +28,7 @@ import {
 } from "@/lib/assistant/nyxbot-labels";
 import { cn } from "@/lib/utils";
 import { ACCORDION_MAX_W, BANNER_CHEVRON, BANNER_FRAME, BANNER_NEUTRAL, BANNER_ROW } from "@/lib/assistant/banner";
-import { NEUTRAL_SKILL_EVENT_LINES, skillActionText } from "@/lib/assistant/skill-run-copy";
+import { skillActionText } from "@/lib/assistant/skill-run-copy";
 
 const TONE: Record<EventNoticeTone, string> = {
   neutral: "text-text-tertiary",
@@ -148,12 +148,10 @@ export function NyxBotEventNotice({ message }: { readonly message: ChatMessage }
   if (message.origin === "trigger" || message.automation) {
     return <AutomationNotice message={message} />;
   }
-  // A skill action the owner took shows as its own translated line, named
-  // from the card or run; the server's neutral English line is not repeated.
+  // An event admitted by the owner's skill action carries nothing else: it
+  // shows only its translated lines, named from the card or run.
   const skillLines = message.skillActions ?? [];
-  const notices = eventNotices(message.content)
-    .filter((notice) => !skillLines.length || !NEUTRAL_SKILL_EVENT_LINES.includes(notice))
-    .map(describeEventNotice);
+  const notices = skillLines.length ? [] : eventNotices(message.content).map(describeEventNotice);
   return (
     <div
       role="group"

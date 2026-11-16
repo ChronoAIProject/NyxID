@@ -113,6 +113,18 @@ describe("NyxAgent skill fixture scenarios", () => {
     expect(new Set(seen).size).toBeGreaterThan(4);
   });
 
+  it("withholds Start on the alternative while the main card's run is open, and times the running step", async () => {
+    const { id, card } = await started(SKILL_FIXTURE_PROMPTS.plain);
+    const running = await until(id, (page) => lastRun(page)?.state === "running");
+    const alternative = running.skill_cards!.find((row) => row.id !== card.id)!;
+    expect(alternative).toMatchObject({ status: "open", start_blocked: "run_open", actions: { start: false, dismiss: true } });
+    const step = lastRun(running).steps.find((row) => row.state === "running")!;
+    expect(Date.parse(step.running_since!)).toBeLessThanOrEqual(now);
+    expect(lastRun(running).steps.filter((row) => row.state !== "running").every((row) => !row.running_since)).toBe(true);
+    const done = await until(id, (page) => lastRun(page)?.state === "done");
+    expect(done.skill_cards!.find((row) => row.id !== card.id)).toMatchObject({ start_blocked: null, actions: { start: true } });
+  });
+
   it("holds a step on an action card, continues once allowed, and fails it when denied until Retry", async () => {
     const { id } = await started(SKILL_FIXTURE_PROMPTS.asks);
     let waiting = await until(id, (page) => lastRun(page)?.state === "waiting");

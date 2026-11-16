@@ -32,9 +32,6 @@ export function isNetworkError(error: unknown): boolean {
   return error instanceof ApiError && (error.status === 0 || error.errorResponse.error === "network_error");
 }
 
-/** The server's fixed queue-full refusal (`skill_runs::cards::QUEUE_FULL`). */
-const QUEUE_FULL = /too much queued work/i;
-
 /** A translated message for a failed skill action. */
 export function skillActionErrorMessage(error: unknown, target: "card" | "run"): string {
   if (isNetworkError(error)) return translateUi("Couldn't reach NyxID. Try again.");
@@ -46,9 +43,6 @@ export function skillActionErrorMessage(error: unknown, target: "card" | "run"):
       return translateUi("NyxID is finishing an update. Try again in a minute.");
     }
     if (error.status === 409) {
-      if (QUEUE_FULL.test(error.message)) {
-        return translateUi("This chat has too much queued work right now. Try again once the agent has caught up.");
-      }
       return target === "card"
         ? translateUi("This skill card is closed.")
         : translateUi("This skill run changed. Check its latest state.");

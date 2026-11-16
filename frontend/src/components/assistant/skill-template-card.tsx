@@ -1,6 +1,7 @@
 import { CARD_ACTION_FOCUS, STATUS_CARD_MAX_W } from "@/lib/assistant/banner";
 import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
 import { ServiceOwnerAvatar } from "@/components/dashboard/service-owner-avatar";
+import { useId, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
@@ -115,6 +116,10 @@ export interface SkillTemplateCardProps {
   readonly notice?: string | null;
   /** Name, reason and actions only (alternatives and closed cards). */
   readonly compact?: boolean;
+  /** A compact card the owner can expand to its full outline. */
+  readonly expandable?: boolean;
+  /** Translated: why Start is not offered while another skill starts or runs. */
+  readonly blocked?: string | null;
   /** The small label above the name; defaults to Skill or Skillset. */
   readonly label?: string;
 }
@@ -153,10 +158,15 @@ export function SkillTemplateCard({
   busy = false,
   error = null,
   notice = null,
-  compact = state === "started" || state === "dismissed" || state === "replaced",
+  compact: compactCard = state === "started" || state === "dismissed" || state === "replaced",
+  expandable = false,
+  blocked = null,
   label: heading,
 }: SkillTemplateCardProps) {
   const { t } = useUiTranslation();
+  const [expanded, setExpanded] = useState(false);
+  const outlineId = useId();
+  const compact = compactCard && !(expandable && expanded);
   const label =
     heading ??
     (kind === "skillset"
@@ -175,10 +185,22 @@ export function SkillTemplateCard({
         </p>
         {author ? <AuthorLine author={author} /> : null}
         {reason ? <p className="type-secondary break-words text-muted-foreground">{reason}</p> : null}
+        {compactCard && expandable && outline ? (
+          <Button
+            variant="link"
+            size="sm"
+            className={`${CARD_ACTION_FOCUS} h-auto min-h-control p-0`}
+            aria-expanded={expanded}
+            aria-controls={outlineId}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            {expanded ? t("Hide what it does") : t("Show what it does")}
+          </Button>
+        ) : null}
       </div>
 
       {compact ? null : outline ? (
-        <>
+        <div id={outlineId} className="space-y-3">
           <div className="space-y-2">
             {paragraphs(outline.overview).map((paragraph, index) => (
               <p key={index} className="type-body break-words text-muted-foreground">
@@ -233,7 +255,7 @@ export function SkillTemplateCard({
               ) : null}
             </dl>
           ) : null}
-        </>
+        </div>
       ) : (
         <p className="type-secondary rounded-lg border border-dashed border-border p-3 text-text-tertiary">
           {t("This skill has no NYX template outline. NyxBot explains it from its guidance instead.")}
@@ -256,6 +278,7 @@ export function SkillTemplateCard({
       {!actions ? null : (
         <CardFooter
           state={state}
+          blocked={blocked}
           outline={outline !== null}
           needsAttach={needsAttach}
           outcomeLine={outcomeLine}
@@ -278,6 +301,7 @@ export function SkillTemplateCard({
 
 function CardFooter({
   state,
+  blocked,
   outline,
   needsAttach,
   outcomeLine,
@@ -288,6 +312,7 @@ function CardFooter({
   onRefresh,
 }: {
   readonly state: SkillCardState;
+  readonly blocked?: string | null;
   readonly outline: boolean;
   readonly needsAttach: boolean;
   readonly outcomeLine?: string;
@@ -343,6 +368,7 @@ function CardFooter({
       return (
         <div className="space-y-2">
           {outcomeLine ? line(outcomeLine) : null}
+          {blocked ? line(blocked) : null}
           <div className="flex justify-end gap-2">
             <Button className={CARD_ACTION_FOCUS} variant="outline" disabled={!onDismiss || busy} onClick={onDismiss}>
               {t("Not now")}

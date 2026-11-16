@@ -141,6 +141,35 @@ describe("NyxAgent transport skill rows", () => {
     expect(transport.getHistory(id)?.skill_cards?.[0]?.status).toBe("dismissed");
   });
 
+  it("updates a card from an older page when the latest page carries its later change", async () => {
+    const [m1, m2, m3, m4] = page().messages;
+    const open = skillCard({ turn_id: "turn" });
+    served = page({ messages: [m3, m4], before_seq: 3, skill_cards: [open] });
+    await transport.history(id);
+    served = page({ messages: [m1, m2], skill_cards: [open] });
+    await transport.history(id, 3);
+    const before = transport.session(id).messages.find((row) => row.id === "nyxagent-skill-cards:proposal-1");
+    expect(before?.skillCards?.[0]).toMatchObject({ status: "open", actions: { start: true } });
+    // Replaced on a later turn: only the latest page carries it now.
+    served = page({
+      messages: [m3, m4],
+      before_seq: 3,
+      skill_cards: [
+        skillCard({ turn_id: "turn", status: "replaced", revision: 2, actions: { start: false, dismiss: false, refresh: false } }),
+        skillCard({ id: "card-2", proposal_id: "proposal-2", turn_id: "turn-2" }),
+      ],
+    });
+    await transport.history(id);
+    const rows = transport.session(id).messages;
+    expect(rows.map((row) => row.id)).toEqual([
+      "m1", "m2", "nyxagent-skill-cards:proposal-1", "m3", "m4", "nyxagent-skill-cards:proposal-2",
+    ]);
+    expect(rows[2]?.skillCards?.[0]).toMatchObject({
+      status: "replaced",
+      actions: { start: false, dismiss: false, refresh: false },
+    });
+  });
+
   it("reuses unchanged skill rows across sessions", async () => {
     served = page({ skill_cards: [skillCard()], skill_runs: [skillRun({ started_turn_id: "turn-2" })] });
     await transport.history(id);

@@ -115,15 +115,6 @@ export function skillActionText(line: SkillActionLine): string {
   }
 }
 
-/** The fixed neutral event lines the server writes for these actions. */
-export const NEUTRAL_SKILL_EVENT_LINES: readonly string[] = [
-  "Started a suggested skill from its card.",
-  "Add & start: adding a suggested skill to this agent, then starting it.",
-  "Asked for a refreshed skill suggestion.",
-  "Resumed a skill run.",
-  "Retried a skill run.",
-];
-
 /** `m:ss` (or `h:mm:ss`) for a running step's elapsed time. */
 export function formatElapsed(milliseconds: number): string {
   const total = Math.max(0, Math.floor(milliseconds / 1000));
