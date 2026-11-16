@@ -1165,6 +1165,122 @@ async fn run_routes_follow_their_guards_and_stop_always_works() {
     h.finish().await;
 }
 
+/// The owner sets the thread agent's pins through the real skills writer.
+async fn set_pins(h: &Harness, agent_id: &str, pins: Vec<SkillReference>) {
+    let agent = team::agent(&h.state.db, OWNER, agent_id).await.unwrap();
+    let reader = Reader {
+        state: &h.state,
+        person: OWNER,
+        thread_key: None,
+        scopes: None,
+        chat: None,
+    };
+    skills::set(
+        &h.state.db,
+        &reader,
+        OWNER,
+        &agent.id,
+        &Selection {
+            expected_revision: agent.skills_revision,
+            skills: pins,
+        },
+        true,
+    )
+    .await
+    .unwrap();
+}
+
+/// The owner's next first-party message in thread `id`, held open.
+async fn live_turn(h: &Harness, id: &str, text: &str) {
+    let mut start = engine::TurnStart::from(&engine::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: None,
+        conversation_id: Some(id.to_owned()),
+        text: text.into(),
+        model: None,
+        access_mode: None,
+    });
+    start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
+    engine::begin_turn(&h.state.db, OWNER, start, &h.state.encryption_keys)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_disabled_pin_cancels_the_open_run_at_admission_and_history_shows_it_stale() {
+    let h = setup(
+        "skill_run_pin_disabled",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    set_platform_override(
+        &h.state.db,
+        crate::services::feature_flag_service::SKILL_PIN_DISABLE_FLAG_KEY,
+        &FlagTarget::User(OWNER.into()),
+        true,
+        OWNER,
+    )
+    .await
+    .unwrap();
+    let (row, run) = bound_run(&h).await;
+    settle(&h, &row.id).await;
+    let agent_id = row.agent_id.clone().unwrap();
+    let mut disabled = h.pin();
+    disabled.disabled = true;
+    set_pins(&h, &agent_id, vec![disabled]).await;
+    assert!(
+        run_of(&h, &row.id, &run).await.open,
+        "nothing ends the run before the next admission"
+    );
+    // The next owner turn does not bind it: it ends cancelled with the pin
+    // reason and the thread's marker clears in the same transaction.
+    live_turn(&h, &row.id, "carry on").await;
+    let ended = run_of(&h, &row.id, &run).await;
+    assert_eq!(ended.state, RunState::Cancelled);
+    assert!(!ended.open);
+    assert!(ended.turn_id.is_none());
+    assert_eq!(
+        ended.steps[0].outcome.as_ref().map(|o| o.code.as_str()),
+        Some("pin_disabled")
+    );
+    let thread = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
+    assert!(thread.open_skill_run_id.is_none());
+    settle(&h, &row.id).await;
+    // History derives `stale` from the loaded agent and offers neither
+    // Resume nor Retry while it holds; the route answers the same.
+    let history = history_json(&h, &row.id).await;
+    let shown = &history["skill_runs"][0];
+    assert_eq!(shown["stale"], "pin_disabled");
+    assert_eq!(
+        shown["actions"],
+        json!({"stop": false, "resume": false, "retry": false})
+    );
+    let Json(refused) = resume_run(
+        State(h.state.clone()),
+        test_auth_user(OWNER),
+        Path((row.id.clone(), run.clone())),
+        key(),
+    )
+    .await
+    .unwrap();
+    let refused = serde_json::to_value(refused).unwrap();
+    assert_eq!(refused["outcome"], "stale");
+    assert_eq!(refused["reason"], "pin_disabled");
+    assert_eq!(refused["run"]["stale"], "pin_disabled");
+    // The exact pin enabled again: no longer stale, Resume is offered.
+    set_pins(&h, &agent_id, vec![h.pin()]).await;
+    let history = history_json(&h, &row.id).await;
+    let shown = &history["skill_runs"][0];
+    assert!(shown["stale"].is_null());
+    assert_eq!(
+        shown["actions"],
+        json!({"stop": false, "resume": true, "retry": false})
+    );
+    h.finish().await;
+}
+
 #[tokio::test]
 async fn history_shows_the_same_run_with_its_wait_on_every_reload() {
     let h = setup(

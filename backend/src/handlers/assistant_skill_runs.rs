@@ -8,6 +8,7 @@ use axum::{
     extract::{Path, State},
 };
 use chrono::{DateTime, Utc};
+use mongodb::bson::doc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -16,7 +17,7 @@ use crate::{
     AppState,
     errors::{AppError, AppResult},
     models::{
-        assistant_agent::AssistantAgent,
+        assistant_agent::{AssistantAgent, COLLECTION_NAME as AGENTS},
         assistant_conversation::AssistantConversation,
         assistant_skill_card::{AssistantSkillCard, CardRole, CardStatus},
         assistant_skill_run::{AssistantSkillRun, ResumeKind, RunState, WaitKind},
@@ -289,7 +290,14 @@ async fn respond(
     {
         Some(run_id) => skill_runs::runs::get(&state.db, &ctx.owner, &ctx.row.id, run_id)
             .await?
-            .map(|run| SkillRunResponse::new(run, enabled, ctx.row.open_skill_run_id.as_deref())),
+            .map(|run| {
+                SkillRunResponse::new(
+                    run,
+                    enabled,
+                    ctx.row.open_skill_run_id.as_deref(),
+                    Some(&ctx.agent),
+                )
+            }),
         None => None,
     };
     Ok(Json(CardActionResponse {
@@ -457,10 +465,20 @@ async fn respond_run(
         .await?
         .ok_or_else(|| AppError::NotFound("Skill run not found".into()))?;
     let enabled = skill_runs::available(&state.db, &ctx.owner).await?;
+    let agent = state
+        .db
+        .collection::<AssistantAgent>(AGENTS)
+        .find_one(doc! {"_id": &run.agent_id, "user_id": &ctx.owner})
+        .await?;
     Ok(Json(RunActionResponse {
         outcome: outcome.as_str(),
         reason,
-        run: SkillRunResponse::new(run, enabled, row.open_skill_run_id.as_deref()),
+        run: SkillRunResponse::new(
+            run,
+            enabled,
+            row.open_skill_run_id.as_deref(),
+            agent.as_ref(),
+        ),
     }))
 }
 
@@ -809,6 +827,10 @@ pub struct SkillRunResponse {
     resume_pending: bool,
     revision: i64,
     actions: RunActions,
+    /// An ended run that can no longer continue as it was (fixed code:
+    /// `pin_changed`, `pin_removed`, `pin_disabled` or `agent_unavailable`),
+    /// derived from the agent; Resume and Retry are not offered meanwhile.
+    stale: Option<&'static str>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     ended_at: Option<DateTime<Utc>>,
@@ -816,11 +838,21 @@ pub struct SkillRunResponse {
 
 impl SkillRunResponse {
     /// `enabled`: the person's flag and the fleet's readiness (new work).
-    /// `open_run`: the thread's open run, if any (one per thread). Stop is
-    /// offered whenever the run is open, flag or not.
-    pub fn new(run: AssistantSkillRun, enabled: bool, open_run: Option<&str>) -> Self {
-        let free =
-            run.resume_pending.is_none() && open_run.is_none_or(|open| open == run.id.as_str());
+    /// `open_run`: the thread's open run, if any (one per thread). `agent`:
+    /// the run's agent as already loaded, for the derived `stale` code. Stop
+    /// is offered whenever the run is open, flag or not.
+    pub fn new(
+        run: AssistantSkillRun,
+        enabled: bool,
+        open_run: Option<&str>,
+        agent: Option<&AssistantAgent>,
+    ) -> Self {
+        let stale = (!run.open)
+            .then(|| skill_runs::run_stale(agent, &run))
+            .flatten();
+        let free = run.resume_pending.is_none()
+            && stale.is_none()
+            && open_run.is_none_or(|open| open == run.id.as_str());
         Self {
             actions: RunActions {
                 stop: run.open,
@@ -829,6 +861,7 @@ impl SkillRunResponse {
                     && matches!(run.state, RunState::Paused | RunState::Cancelled),
                 retry: enabled && free && run.state == RunState::Failed,
             },
+            stale: stale.map(|outcome| outcome.as_str()),
             attempts: run.attempts.max(1),
             resume_pending: run.resume_pending.is_some(),
             id: run.id,
@@ -897,7 +930,10 @@ pub(crate) async fn history(
     Ok((
         card_views,
         runs.into_iter()
-            .map(|run| SkillRunResponse::new(run, enabled, open))
+            .map(|run| {
+                let agent = agents.iter().find(|agent| agent.id == run.agent_id);
+                SkillRunResponse::new(run, enabled, open, agent)
+            })
             .collect(),
     ))
 }

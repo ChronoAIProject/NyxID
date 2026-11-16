@@ -311,13 +311,9 @@ pub async fn check_pins(
     agent: &crate::models::assistant_agent::AssistantAgent,
     run: &AssistantSkillRun,
 ) -> AppResult<Option<crate::models::assistant_skill_card::CardOutcome>> {
-    use super::PinState;
     use crate::models::assistant_skill_card::CardOutcome;
-    match super::pin_state(agent, &run.skill) {
-        PinState::Attached => {}
-        PinState::Changed => return Ok(Some(CardOutcome::PinChanged)),
-        PinState::Disabled => return Ok(Some(CardOutcome::PinDisabled)),
-        PinState::NotAttached => return Ok(Some(CardOutcome::PinRemoved)),
+    if let Some(outcome) = super::pin_outcome(agent, &run.skill) {
+        return Ok(Some(outcome));
     }
     match Box::pin(super::super::agent_skill_service::exact_outline(
         reader, &run.skill,

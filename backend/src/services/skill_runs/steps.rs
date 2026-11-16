@@ -249,6 +249,8 @@ fn apply_status(
         }
         StepState::Waiting => push_wait(&mut step.waits, question()),
         StepState::Done | StepState::Skipped => {
+            // The live line ends with the step; a detail sent with the
+            // status (below) is its final line.
             step.waits.retain(StepWait::server);
             step.ended_at = Some(now);
             step.detail = None;
@@ -261,7 +263,7 @@ fn apply_status(
         _ => {}
     }
     step.state = status;
-    if let Some(detail) = detail.filter(|_| !finished(status)) {
+    if let Some(detail) = detail {
         step.detail = Some(detail.to_owned());
     }
     Ok(())
@@ -295,6 +297,27 @@ pub fn cancel(run: &mut AssistantSkillRun, now: DateTime<Utc>, reason: &str) {
             StepState::Running | StepState::Waiting | StepState::Paused
         )
     }) {
+        step.state = StepState::Cancelled;
+        step.outcome = outcome(reason, None);
+        step.ended_at = Some(now);
+    }
+}
+
+/// The run's exact pin is no longer attached and enabled (`reason` is
+/// `pin_changed`, `pin_removed` or `pin_disabled`): cancelled as by Stop, and
+/// when no step was under way the first unfinished to-do step carries the
+/// reason, so the checklist always says why it ended.
+pub fn cancel_unpinned(run: &mut AssistantSkillRun, now: DateTime<Utc>, reason: &str) {
+    cancel(run, now, reason);
+    let shown = run
+        .steps
+        .iter()
+        .any(|step| step.outcome.as_ref().is_some_and(|o| o.code == reason));
+    if !shown
+        && let Some(index) = first_unfinished(run)
+        && run.steps[index].state == StepState::ToDo
+    {
+        let step = &mut run.steps[index];
         step.state = StepState::Cancelled;
         step.outcome = outcome(reason, None);
         step.ended_at = Some(now);

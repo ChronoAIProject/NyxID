@@ -65,7 +65,10 @@ async fn seen(
 ) -> AppResult<Seen> {
     let (collection, filter) = match kind {
         WaitKind::Acknowledgement => (ACKS, doc! {"_id": id, "user_id": owner}),
-        WaitKind::Approval => (APPROVALS, doc! {"_id": id}),
+        // Every approval that can hold a step is an execution proposal whose
+        // `user_id` (the person who must approve) is the chat's acting person,
+        // the thread owner.
+        WaitKind::Approval => (APPROVALS, doc! {"_id": id, "user_id": owner}),
         WaitKind::ConnectLink => (CONNECT_LINKS, doc! {"_id": id, "user_id": owner}),
         WaitKind::Question => return Ok(Seen::Hold { expires_at: now }),
     };

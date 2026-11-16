@@ -293,6 +293,7 @@ pub(crate) async fn admit_in_session(
             db,
             session,
             row,
+            agent.as_ref(),
             &run_id,
             turn_id,
             start.acknowledgement_id.as_deref(),
@@ -306,12 +307,16 @@ pub(crate) async fn admit_in_session(
 
 /// Bind the open run to the admitted turn, applying what the server sees
 /// first: a connect link completed meanwhile, or the continuation of the
-/// exact allowed card, continues its step in this turn.
+/// exact allowed card, continues its step in this turn. A run whose exact pin
+/// is no longer attached and enabled on the thread's agent (already loaded,
+/// no network) is not bound: it ends as cancelled with the pin reason on its
+/// step and the thread's marker clears.
 #[allow(clippy::too_many_arguments)]
 async fn bind(
     db: &Database,
     session: &mut ClientSession,
     row: &mut AssistantConversation,
+    agent: Option<&AssistantAgent>,
     run_id: &str,
     turn_id: &str,
     acknowledgement: Option<&str>,
@@ -361,6 +366,16 @@ async fn bind(
             row.open_skill_run_id = None;
             return Ok(());
         }
+    }
+    if let Some(outcome) = super::run_stale(agent, &next) {
+        steps::fold_pending(&mut next);
+        steps::cancel_unpinned(&mut next, now, outcome.as_str());
+        next.turn_id = None;
+        steps::bump(&mut next, now);
+        steps::store(db, Some(&mut *session), &run, &next, doc! {}).await?;
+        audits.extend(steps::audits(&run, &next));
+        row.open_skill_run_id = None;
+        return Ok(());
     }
     changed |= waits::reconcile(
         db,

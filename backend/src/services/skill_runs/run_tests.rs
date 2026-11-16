@@ -16,6 +16,7 @@ use crate::{
         service_approval_config::ApprovalMode,
     },
     services::{
+        agent_skill_service::{self as skills, Selection},
         assistant_acknowledgement_service as acks,
         assistant_authority_tests::{Fixture, chat_for_row},
         assistant_nyxagent as engine, assistant_team_service as team,
@@ -169,6 +170,62 @@ async fn a_started_run_shows_at_once_and_coalesces_detail_updates() {
     let swept = fetch(&f, &run.id).await;
     assert!(swept.pending_detail.is_none());
     assert_eq!(swept.steps[1].detail.as_deref(), Some("searching more"));
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_detail_sent_with_done_skipped_or_failed_is_the_steps_final_line() {
+    let (f, ornn) = ready("skill_run_final_detail", &[RESEARCH]).await;
+    let run = started(&f, &ornn).await;
+    step(&f, &run.id, "step-1", "running", Some("asking the owner"))
+        .await
+        .unwrap();
+    // Done with a detail: that detail is the step's final line.
+    let done = step(&f, &run.id, "step-1", "done", Some("question agreed"))
+        .await
+        .unwrap();
+    assert_eq!(done.run.steps[0].state, StepState::Done);
+    assert_eq!(done.run.steps[0].detail.as_deref(), Some("question agreed"));
+    // Without one, a finished step's live line is cleared.
+    step(&f, &run.id, "step-2", "running", Some("searching"))
+        .await
+        .unwrap();
+    let skipped = step(&f, &run.id, "step-2", "skipped", None).await.unwrap();
+    assert_eq!(skipped.run.steps[1].state, StepState::Skipped);
+    assert_eq!(skipped.run.steps[1].detail, None);
+    // A held live detail is folded first, then the final line replaces it.
+    step(&f, &run.id, "step-3", "running", Some("drafting"))
+        .await
+        .unwrap();
+    step(&f, &run.id, "step-3", "running", Some("drafting more"))
+        .await
+        .unwrap();
+    assert!(fetch(&f, &run.id).await.pending_detail.is_some());
+    let failed = step(
+        &f,
+        &run.id,
+        "step-3",
+        "failed",
+        Some("repository is archived"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed.run.steps[2].state, StepState::Failed);
+    assert_eq!(
+        failed.run.steps[2].detail.as_deref(),
+        Some("repository is archived")
+    );
+    assert!(failed.run.pending_detail.is_none());
+    // The final lines are stored, and no later flush overwrites them.
+    assert!(!steps::flush(&f.state.db, &f.owner, &run.id).await.unwrap());
+    let stored = fetch(&f, &run.id).await;
+    assert_eq!(stored.steps[0].detail.as_deref(), Some("question agreed"));
+    assert_eq!(stored.steps[1].detail, None);
+    assert_eq!(
+        stored.steps[2].detail.as_deref(),
+        Some("repository is archived")
+    );
+    assert_eq!(stored.state, RunState::Failed);
     f.state.db.drop().await.unwrap();
 }
 
@@ -574,6 +631,35 @@ async fn a_proxy_approval_waits_in_its_turn_and_cannot_outlive_it() {
         ("expired", Some(steps::code::APPROVAL_WAIT_TIMED_OUT))
     );
     assert_eq!(ended.state, RunState::Failed);
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_approval_of_another_person_never_holds_a_step() {
+    let (f, ornn) = ready("skill_run_foreign_approval", &[RESEARCH]).await;
+    let run = started(&f, &ornn).await;
+    // Same id shape, pending, but another person must approve it.
+    let foreign = approval(&uuid::Uuid::new_v4().to_string(), "pending");
+    f.state
+        .db
+        .collection::<ApprovalRequest>(APPROVALS)
+        .insert_one(&foreign)
+        .await
+        .unwrap();
+    crate::services::assistant_activity_decision::bind(
+        &f.state.db,
+        &chat(&f).await,
+        "approval",
+        &foreign.id,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let unchanged = fetch(&f, &run.id).await;
+    assert_eq!(unchanged.steps[0].state, StepState::Running);
+    assert!(unchanged.steps[0].waits.is_empty());
+    assert_eq!(unchanged.revision, run.revision);
     f.state.db.drop().await.unwrap();
 }
 
@@ -1120,6 +1206,113 @@ async fn retention_keeps_fifty_runs_and_never_the_open_one() {
             .await
             .unwrap()
             .is_some()
+    );
+    f.state.db.drop().await.unwrap();
+}
+
+/// The owner changes the agent's pins through the real skills writer.
+async fn set_pins(f: &Fixture, ornn: &Ornn, pins: Vec<SkillReference>) {
+    let current = agent(f).await;
+    skills::set(
+        &f.state.db,
+        ornn,
+        &f.owner,
+        &current.id,
+        &Selection {
+            expected_revision: current.skills_revision,
+            skills: pins,
+        },
+        true,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_open_run_whose_pin_left_ends_cancelled_at_the_next_admission() {
+    // Another version of the same skill: `pin_changed` on the paused step.
+    let (f, ornn) = ready("skill_run_pin_changed", &[RESEARCH]).await;
+    let run = started(&f, &ornn).await;
+    settle(&f, None).await;
+    ornn.publish(
+        RESEARCH,
+        "research-to-github-issue",
+        "1.1",
+        &outline_md("newer issue"),
+    );
+    set_pins(&f, &ornn, vec![ornn.reference(RESEARCH)]).await;
+    assert!(fetch(&f, &run.id).await.open, "no hook ends it early");
+    owner_turn(&f, "carry on").await;
+    let ended = fetch(&f, &run.id).await;
+    assert_eq!(ended.state, RunState::Cancelled);
+    assert!(!ended.open);
+    assert!(ended.turn_id.is_none(), "never bound to the new turn");
+    assert_eq!(
+        states(&ended),
+        [StepState::Cancelled, StepState::ToDo, StepState::ToDo]
+    );
+    assert_eq!(ended.steps[0].outcome.as_ref().unwrap().code, "pin_changed");
+    assert!(row(&f).await.open_skill_run_id.is_none());
+    assert_eq!(audits(&f, "assistant_skill_run_cancelled").await.len(), 1);
+    assert_eq!(
+        error(step(&f, &run.id, "step-1", "running", None).await),
+        "run_finished"
+    );
+    f.state.db.drop().await.unwrap();
+
+    // Removed between steps: the first unfinished to-do step carries it.
+    let (f, ornn) = ready("skill_run_pin_removed", &[RESEARCH]).await;
+    let run = started(&f, &ornn).await;
+    step(&f, &run.id, "step-1", "done", None).await.unwrap();
+    settle(&f, None).await;
+    assert_eq!(fetch(&f, &run.id).await.state, RunState::Paused);
+    set_pins(&f, &ornn, Vec::new()).await;
+    owner_turn(&f, "carry on").await;
+    let ended = fetch(&f, &run.id).await;
+    assert_eq!(ended.state, RunState::Cancelled);
+    assert_eq!(
+        states(&ended),
+        [StepState::Done, StepState::Cancelled, StepState::ToDo]
+    );
+    assert_eq!(ended.steps[1].outcome.as_ref().unwrap().code, "pin_removed");
+    assert!(row(&f).await.open_skill_run_id.is_none());
+    f.state.db.drop().await.unwrap();
+
+    // Disabled while a question was waiting: `pin_disabled`.
+    let (f, ornn) = ready("skill_run_pin_disabled_waiting", &[RESEARCH]).await;
+    crate::services::feature_flag_service::set_platform_override(
+        &f.state.db,
+        crate::services::feature_flag_service::SKILL_PIN_DISABLE_FLAG_KEY,
+        &crate::services::feature_flag_service::FlagTarget::User(f.owner.clone()),
+        true,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+    let run = started(&f, &ornn).await;
+    step(&f, &run.id, "step-1", "waiting", None).await.unwrap();
+    settle(&f, None).await;
+    let mut disabled = ornn.reference(RESEARCH);
+    disabled.disabled = true;
+    set_pins(&f, &ornn, vec![disabled]).await;
+    owner_turn(&f, "carry on").await;
+    let ended = fetch(&f, &run.id).await;
+    assert_eq!(ended.state, RunState::Cancelled);
+    assert_eq!(states(&ended)[0], StepState::Cancelled);
+    assert_eq!(
+        ended.steps[0].outcome.as_ref().unwrap().code,
+        "pin_disabled"
+    );
+    // With the exact pin attached and enabled the next run binds as before.
+    set_pins(&f, &ornn, vec![ornn.reference(RESEARCH)]).await;
+    let resumed = started(&f, &ornn).await;
+    assert_eq!(
+        fetch(&f, &resumed.id).await.turn_id.as_deref(),
+        row(&f)
+            .await
+            .active_turn
+            .as_ref()
+            .map(|t| t.turn_id.as_str())
     );
     f.state.db.drop().await.unwrap();
 }

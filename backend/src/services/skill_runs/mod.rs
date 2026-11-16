@@ -247,6 +247,33 @@ pub fn pin_state(agent: &AssistantAgent, skill: &SkillReference) -> PinState {
     }
 }
 
+/// Why the exact pin can no longer run (`pin_changed`, `pin_removed`,
+/// `pin_disabled`); `None` while it is attached and enabled.
+pub fn pin_outcome(
+    agent: &AssistantAgent,
+    skill: &SkillReference,
+) -> Option<card_model::CardOutcome> {
+    match pin_state(agent, skill) {
+        PinState::Attached => None,
+        PinState::Changed => Some(card_model::CardOutcome::PinChanged),
+        PinState::Disabled => Some(card_model::CardOutcome::PinDisabled),
+        PinState::NotAttached => Some(card_model::CardOutcome::PinRemoved),
+    }
+}
+
+/// Why a run can no longer continue as it was, from the agent already loaded
+/// (no network): its agent is gone or destroyed, or its exact pin is no
+/// longer attached and enabled. `None`: Resume and Retry may proceed.
+pub fn run_stale(
+    agent: Option<&AssistantAgent>,
+    run: &run_model::AssistantSkillRun,
+) -> Option<card_model::CardOutcome> {
+    match agent.filter(|agent| agent.id == run.agent_id && agent.destroyed_at.is_none()) {
+        None => Some(card_model::CardOutcome::AgentUnavailable),
+        Some(agent) => pin_outcome(agent, &run.skill),
+    }
+}
+
 /// Exact pin identity, ignoring the agent-only `disabled` state.
 pub fn same_pin(a: &SkillReference, b: &SkillReference) -> bool {
     a.source == b.source
