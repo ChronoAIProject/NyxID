@@ -207,7 +207,12 @@ export function AssistantSkillRun({
               <View key={step.id} style={styles.step}>
                 <View
                   accessible
-                  accessibilityLabel={[step.title, stepStateText(t, step.state), step.detail]
+                  accessibilityLabel={[
+                    step.title,
+                    stepStateText(t, step.state),
+                    step.uses ? t("Uses {{name}}", { name: step.uses.name }) : undefined,
+                    step.detail,
+                  ]
                     .filter(Boolean)
                     .join(". ")}
                   style={styles.stepHead}
@@ -235,6 +240,11 @@ export function AssistantSkillRun({
                         </Label>
                       ) : null}
                     </Label>
+                    {step.uses ? (
+                      <Label muted mono style={styles.uses}>
+                        {step.uses.name}
+                      </Label>
+                    ) : null}
                     {step.detail ? <Label muted>{step.detail}</Label> : null}
                   </View>
                 </View>
@@ -337,6 +347,7 @@ const styles = StyleSheet.create({
   stepHead: { flexDirection: "row", gap: 10, alignItems: "flex-start" },
   icon: { width: 18, minHeight: 20, alignItems: "center", justifyContent: "center" },
   stepTitle: { fontWeight: "600" },
+  uses: { fontSize: 12 },
   wait: { marginLeft: 28, gap: 2 },
   link: { minHeight: TOUCH_TARGET, justifyContent: "center", alignSelf: "flex-start" },
   outcome: { marginLeft: 28, fontSize: 13 },

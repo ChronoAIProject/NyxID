@@ -163,6 +163,17 @@ describe("AssistantSkillRun", () => {
     expect(screen.getByTestId("skill-run-label")).toHaveTextContent("Step 2 of 3 · 0:01");
   });
 
+  it("names the skill a step uses, visibly and in its label", async () => {
+    await render(
+      <AssistantSkillRun
+        run={skillRun({ steps: step(skillRun(), "step-3", { uses: { skill_id: "g", name: "github-issues", version: "1.0" } }) })}
+        onAction={jest.fn()}
+      />,
+    );
+    expect(screen.getByText("github-issues")).toBeTruthy();
+    expect(screen.getByLabelText("Open the issue. Not started. Uses github-issues")).toBeTruthy();
+  });
+
   it("renders hostile titles and details as plain text", async () => {
     await render(
       <AssistantSkillRun
