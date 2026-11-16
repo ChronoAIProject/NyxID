@@ -56,16 +56,18 @@ export function skillActionErrorText(
 /**
  * An answer worth a line (others already show as the record's state):
  * another open run, a full queue (nothing changed), or a Resume or Retry
- * refused as stale.
+ * refused as stale. A card that answers `stale` explains itself in its
+ * out-of-date footer, so it gets no line.
  */
 export function skillAnswerText(
   t: Translate,
+  target: "card" | "run",
   outcome: string,
   reason?: string | null,
 ): string | undefined {
   if (outcome === "run_open") return cardOutcomeText(t, "run_open");
   if (outcome === "queue_full")
     return t("This chat has too much queued work right now. Try again once the agent has caught up.");
-  if (outcome === "stale") return runStaleText(t, reason || "unknown");
+  if (outcome === "stale" && target === "run") return runStaleText(t, reason || "unknown");
   return undefined;
 }

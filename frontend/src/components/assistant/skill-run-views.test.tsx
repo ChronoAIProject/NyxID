@@ -127,6 +127,17 @@ describe("SkillProposalView", () => {
     expect(screen.getByRole("button", { name: "Start" })).toBeEnabled();
   });
 
+  it("adds no run wording when Start finds the card out of date; the card explains itself", async () => {
+    view(<SkillProposalView conversationId={id} cards={[skillCard()]} />);
+    answer = () => json({ outcome: "stale", card: skillCard({ status: "stale", outcome: "pin_removed", revision: 2 }) });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByText("This run can no longer continue as it was.")).not.toBeInTheDocument();
+  });
+
   it("tells the owner when another run is already open", async () => {
     view(<SkillProposalView conversationId={id} cards={[skillCard()]} />);
     answer = () => json({ outcome: "run_open", card: skillCard({ revision: 2 }) });

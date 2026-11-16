@@ -64,7 +64,7 @@ export function useAssistantSkillActions({
         const answer = await assistantApi.skillCardAction(conversationId, card.id, action, key);
         keys.settle(slot);
         apply(answer);
-        settle(card.id, skillAnswerText(t, answer.outcome));
+        settle(card.id, skillAnswerText(t, "card", answer.outcome));
       } catch (error) {
         keys.settle(slot, error);
         settle(card.id, undefined, skillActionErrorText(t, error, "card"));
@@ -85,7 +85,7 @@ export function useAssistantSkillActions({
         const answer = await assistantApi.skillRunAction(conversationId, run.id, action, key);
         keys.settle(slot);
         apply(answer);
-        settle(run.id, skillAnswerText(t, answer.outcome, answer.reason));
+        settle(run.id, skillAnswerText(t, "run", answer.outcome, answer.reason));
       } catch (error) {
         keys.settle(slot, error);
         settle(run.id, undefined, skillActionErrorText(t, error, "run"));

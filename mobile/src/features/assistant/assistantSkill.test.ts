@@ -164,10 +164,13 @@ test("action failures and answers are translated, never read from the server's m
   assert.equal(skillActionErrorText(en, error(409, "conflict", "too much queued work"), "card"), "This skill card is closed.");
   assert.equal(skillActionErrorText(en, error(409, "conflict"), "run"), "This skill run changed. Check its latest state.");
   assert.equal(skillActionErrorText(en, new Error("boom"), "run"), "Couldn't update the skill. Try again.");
-  assert.equal(skillAnswerText(en, "queue_full"), "This chat has too much queued work right now. Try again once the agent has caught up.");
-  assert.equal(skillAnswerText(en, "run_open"), "Another skill run is already open in this chat.");
-  assert.equal(skillAnswerText(en, "stale", "pin_disabled"), "This skill is turned off for the agent.");
-  assert.equal(skillAnswerText(en, "queued"), undefined);
+  assert.equal(skillAnswerText(en, "card", "queue_full"), "This chat has too much queued work right now. Try again once the agent has caught up.");
+  assert.equal(skillAnswerText(en, "run", "queue_full"), "This chat has too much queued work right now. Try again once the agent has caught up.");
+  assert.equal(skillAnswerText(en, "card", "run_open"), "Another skill run is already open in this chat.");
+  assert.equal(skillAnswerText(en, "run", "stale", "pin_disabled"), "This skill is turned off for the agent.");
+  // A card that answers stale explains itself; no run wording under it.
+  assert.equal(skillAnswerText(en, "card", "stale"), undefined);
+  assert.equal(skillAnswerText(en, "card", "queued"), undefined);
 });
 
 test("every outcome, stale and wait code has words, and unknown ones a neutral sentence", () => {

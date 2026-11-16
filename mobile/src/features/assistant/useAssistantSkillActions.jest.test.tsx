@@ -87,6 +87,21 @@ describe("useAssistantSkillActions", () => {
     expect(result.current.state.notices["run-1"]).toBe("This skill is no longer attached to the agent.");
   });
 
+  it("adds no run wording when Start finds the card out of date; the card explains itself", async () => {
+    const apply = jest.fn();
+    const { result } = await renderHook(() =>
+      useAssistantSkillActions({ conversationId: id, apply, refresh: async () => undefined }),
+    );
+    const answer = { outcome: "stale", card: skillCard({ status: "stale", outcome: "pin_removed", revision: 2 }), run: null };
+    jest.mocked(assistantApi.skillCardAction).mockResolvedValueOnce(answer);
+    await act(async () => {
+      await result.current.cardAction(skillCard(), "start");
+    });
+    expect(apply).toHaveBeenCalledWith(answer);
+    expect(result.current.state.notices["card-1"]).toBeUndefined();
+    expect(result.current.state.errors["card-1"]).toBeUndefined();
+  });
+
   it("translates refusals from status and error key, never from the message", async () => {
     const { result } = await renderHook(() =>
       useAssistantSkillActions({ conversationId: id, apply: jest.fn(), refresh: async () => undefined }),

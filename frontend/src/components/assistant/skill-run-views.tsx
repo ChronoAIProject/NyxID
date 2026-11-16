@@ -27,12 +27,21 @@ export const MAX_ALTERNATIVES = 2;
  * another open run, a full queue (nothing changed), or a Resume or Retry
  * refused as stale.
  */
-function answerNotice(outcome: string | undefined, reason?: string | null): string | undefined {
+/**
+ * A line for an answer the record's own state does not already show. A card
+ * that answers `stale` explains itself (its out-of-date footer), so only a
+ * Resume or Retry refused as stale gets the run's reason.
+ */
+function answerNotice(
+  target: "card" | "run",
+  outcome: string | undefined,
+  reason?: string | null,
+): string | undefined {
   if (outcome === "run_open") return cardOutcomeText("run_open");
   if (outcome === "queue_full") {
     return translateUi("This chat has too much queued work right now. Try again once the agent has caught up.");
   }
-  if (outcome === "stale") return runStaleText(reason || "unknown");
+  if (outcome === "stale" && target === "run") return runStaleText(reason || "unknown");
   return undefined;
 }
 
@@ -86,7 +95,7 @@ export function SkillProposalView({
       blocked={card.start_blocked ? t("Finish or stop the current skill first.") : null}
       busy={action.isPending && forCard(card)}
       error={action.isError && forCard(card) ? skillActionErrorMessage(action.error, "card") : null}
-      notice={action.isSuccess && forCard(card) ? answerNotice(action.data.outcome) : null}
+      notice={action.isSuccess && forCard(card) ? answerNotice("card", action.data.outcome) : null}
       onStart={card.actions.start ? press(card, "start") : undefined}
       onDismiss={card.actions.dismiss ? press(card, "dismiss") : undefined}
       onRefresh={card.actions.refresh ? press(card, "refresh") : undefined}
@@ -191,7 +200,7 @@ export function SkillRunView({
     runStaleText(run.stale),
     run.resume_pending ? t("Queued. It continues as soon as the agent is free.") : undefined,
     action.isSuccess && action.variables?.runId === run.id
-      ? answerNotice(action.data.outcome, action.data.reason)
+      ? answerNotice("run", action.data.outcome, action.data.reason)
       : undefined,
   ].filter((notice): notice is string => Boolean(notice));
   return (
