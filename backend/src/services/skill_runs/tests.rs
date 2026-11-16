@@ -1924,6 +1924,7 @@ async fn a_flag_on_thread_without_cards_or_runs_issues_no_skill_commands() {
         &f.owner,
         &current,
         &[],
+        None,
         std::slice::from_ref(&agent),
         &[SKILL_RUNS_FLAG_KEY.to_owned()],
     )
@@ -2297,7 +2298,7 @@ async fn a_full_queue_never_evicts_a_queued_start() {
 }
 
 #[tokio::test]
-async fn a_queue_of_protected_work_refuses_a_start_without_moving_the_card() {
+async fn a_queue_of_protected_work_answers_queue_full_without_moving_the_card() {
     let (f, ornn) = ready("skill_cards_queue_protected", &[RESEARCH]).await;
     let card_id = id(
         &propose(&f, &ornn, json!({"skill": RESEARCH, "reason": "Fits"}))
@@ -2317,10 +2318,13 @@ async fn a_queue_of_protected_work_refuses_a_start_without_moving_the_card() {
     let plan = cards::check_pins(&ornn, &ornn, &agent(&f).await, &shown)
         .await
         .unwrap();
-    let refused = cards::queue_start(&f.state.db, &shown, plan, &uuid::Uuid::new_v4().to_string())
-        .await
-        .unwrap_err();
-    assert!(matches!(&refused, AppError::Conflict(message) if message == cards::QUEUE_FULL));
+    // A business outcome, not an error: the card and the queue are unchanged.
+    assert_eq!(
+        cards::queue_start(&f.state.db, &shown, plan, &uuid::Uuid::new_v4().to_string())
+            .await
+            .unwrap(),
+        cards::Outcome::QueueFull
+    );
     let after = card(&f, &card_id).await;
     assert_eq!(
         (after.status, after.revision),

@@ -1201,6 +1201,7 @@ pub async fn history(
         &user_id,
         &conversation,
         &page_turns,
+        rows.first().map(|message| message.created_at),
         &agents,
         &features,
     )

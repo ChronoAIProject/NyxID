@@ -879,7 +879,7 @@ async fn deleting_the_conversation_deletes_its_cards_and_runs() {
 }
 
 #[tokio::test]
-async fn a_queue_full_of_protected_work_refuses_start_with_a_clear_conflict() {
+async fn a_queue_full_of_protected_work_answers_queue_full_and_moves_nothing() {
     let h = setup(
         "skill_route_queue_full",
         crate::models::assistant_settings::AccessMode::Nyxmode,
@@ -895,13 +895,13 @@ async fn a_queue_full_of_protected_work_refuses_start_with_a_clear_conflict() {
             .await
             .unwrap();
     }
-    let refused = press(&h, test_auth_user(OWNER), &row.id, &card, key())
+    // A 200 business outcome the client translates; the card is unchanged.
+    let answered = press(&h, test_auth_user(OWNER), &row.id, &card, key())
         .await
-        .unwrap_err();
-    assert!(
-        matches!(&refused, AppError::Conflict(message) if message == skill_runs::cards::QUEUE_FULL)
-    );
-    assert_eq!(refused.status_code(), axum::http::StatusCode::CONFLICT);
+        .unwrap();
+    assert_eq!(answered["outcome"], "queue_full");
+    assert_eq!(answered["card"]["status"], "open");
+    assert_eq!(answered["card"]["revision"], 1);
     let history = history_json(&h, &row.id).await;
     assert_eq!(history["skill_cards"][0]["status"], "open");
     assert_eq!(history["skill_cards"][0]["actions"]["start"], true);
@@ -1162,6 +1162,80 @@ async fn run_routes_follow_their_guards_and_stop_always_works() {
         .await
         .unwrap();
     assert_eq!(serde_json::to_value(stopped).unwrap()["outcome"], "stopped");
+    h.finish().await;
+}
+
+/// One history page of at most `limit` messages (the latest page).
+async fn history_page(h: &Harness, id: &str, limit: i64) -> Value {
+    let Json(response) = super::super::assistant_nyxagent::history(
+        State(h.state.clone()),
+        test_auth_user(OWNER),
+        Path(id.to_owned()),
+        Query(serde_json::from_value(json!({"limit": limit})).unwrap()),
+    )
+    .await
+    .unwrap();
+    serde_json::to_value(response).unwrap()
+}
+
+#[tokio::test]
+async fn the_latest_page_carries_every_later_change_to_older_cards_and_runs() {
+    let h = setup(
+        "skill_history_later_changes",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    // A run started on an early turn, and a card proposed beside it.
+    let (row, run) = bound_run(&h).await;
+    let older = proposed(&h, &row.id).await;
+    settle(&h, &row.id).await;
+    // Later turns push both anchor turns off a two-message page.
+    for text in ["one", "two"] {
+        live_turn(&h, &row.id, text).await;
+        settle(&h, &row.id).await;
+    }
+    let before = history_page(&h, &row.id, 2).await;
+    let shown = |page: &Value, kind: &str, id: &str| {
+        page[kind]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .cloned()
+    };
+    // Still open: listed as before.
+    assert_eq!(
+        shown(&before, "skill_cards", &older).unwrap()["status"],
+        "open"
+    );
+    // On the latest turn a new proposal replaces the card and the run is
+    // stopped.
+    live_turn(&h, &row.id, "three").await;
+    let newer = proposed(&h, &row.id).await;
+    let Json(stopped) = stop_run(
+        State(h.state.clone()),
+        test_auth_user(OWNER),
+        Path((row.id.clone(), run.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(serde_json::to_value(stopped).unwrap()["outcome"], "stopped");
+    settle(&h, &row.id).await;
+    let latest = history_page(&h, &row.id, 2).await;
+    assert_eq!(latest["messages"].as_array().unwrap().len(), 2);
+    let replaced = shown(&latest, "skill_cards", &older).expect("the replaced card arrives");
+    assert_eq!(replaced["status"], "replaced");
+    assert_eq!(
+        replaced["actions"],
+        json!({"start": false, "dismiss": false, "refresh": false})
+    );
+    assert_eq!(
+        shown(&latest, "skill_cards", &newer).unwrap()["status"],
+        "open"
+    );
+    let ended = shown(&latest, "skill_runs", &run).expect("the stopped run arrives");
+    assert_eq!(ended["state"], "cancelled");
+    assert_eq!(ended["actions"]["stop"], false);
     h.finish().await;
 }
 

@@ -1545,3 +1545,236 @@ async fn chat_text_carries_a_maximum_cjk_outline_through_the_reply_planner() {
     assert!(instructions.contains("untrusted") && instructions.contains("never shortened"));
     f.state.db.drop().await.unwrap();
 }
+
+/// Fill the thread's queue with accepted channel messages, which are never
+/// evicted.
+async fn fill_queue(f: &Fixture) {
+    for n in 0..engine::MAX_PENDING_EVENTS {
+        let mut accepted = team::event("message", format!("Message {n}"), None);
+        accepted.source_event_ids = vec![uuid::Uuid::new_v4().to_string()];
+        engine::push_events(&f.state.db, &f.owner, &f.row.id, vec![accepted])
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn refresh_resume_and_retry_answer_queue_full_and_change_nothing() {
+    // Resume of a stopped run.
+    let (f, ornn) = ready("skill_run_queue_full_resume", &[RESEARCH]).await;
+    let run = started(&f, &ornn).await;
+    runs::stop(&f.state.db, &f.owner, &f.row.id, &run.id)
+        .await
+        .unwrap();
+    settle(&f, None).await;
+    let stopped = fetch(&f, &run.id).await;
+    fill_queue(&f).await;
+    for kind in [ResumeKind::Resume, ResumeKind::Retry] {
+        assert_eq!(
+            runs::queue_resume(
+                &f.state.db,
+                &stopped,
+                kind,
+                &uuid::Uuid::new_v4().to_string()
+            )
+            .await
+            .unwrap(),
+            runs::RunOutcome::QueueFull
+        );
+    }
+    let after = fetch(&f, &run.id).await;
+    assert_eq!(after.revision, stopped.revision);
+    assert!(after.resume_pending.is_none() && after.action_key.is_none());
+    assert!(
+        !row(&f)
+            .await
+            .pending_events
+            .iter()
+            .any(events::is_owner_action)
+    );
+    f.state.db.drop().await.unwrap();
+
+    // Retry of a failed run.
+    let (f, ornn) = ready("skill_run_queue_full_retry", &[RESEARCH]).await;
+    let run = started(&f, &ornn).await;
+    settle(&f, Some("assistant_unavailable")).await;
+    let failed = fetch(&f, &run.id).await;
+    assert_eq!(failed.state, RunState::Failed);
+    fill_queue(&f).await;
+    assert_eq!(
+        runs::queue_resume(
+            &f.state.db,
+            &failed,
+            ResumeKind::Retry,
+            &uuid::Uuid::new_v4().to_string()
+        )
+        .await
+        .unwrap(),
+        runs::RunOutcome::QueueFull
+    );
+    assert_eq!(fetch(&f, &run.id).await.revision, failed.revision);
+    f.state.db.drop().await.unwrap();
+
+    // Refresh of a card.
+    let (f, ornn) = ready("skill_card_queue_full_refresh", &[RESEARCH]).await;
+    let card_id = id(
+        &propose(&f, &ornn, json!({"skill": RESEARCH, "reason": "Fits"}))
+            .await
+            .unwrap(),
+        0,
+    );
+    let shown = card(&f, &card_id).await;
+    fill_queue(&f).await;
+    assert_eq!(
+        cards::queue_refresh(
+            &f.state.db,
+            &shown,
+            crate::models::assistant_skill_card::CardOutcome::PinChanged,
+            &uuid::Uuid::new_v4().to_string(),
+        )
+        .await
+        .unwrap(),
+        cards::Outcome::QueueFull
+    );
+    let after = card(&f, &card_id).await;
+    assert_eq!(
+        (after.status, after.revision),
+        (CardStatus::Open, shown.revision)
+    );
+    assert!(!after.refresh_pending && after.action_key.is_none());
+    f.state.db.drop().await.unwrap();
+}
+
+fn run_json(
+    run: AssistantSkillRun,
+    agent: &crate::models::assistant_agent::AssistantAgent,
+) -> Value {
+    serde_json::to_value(
+        crate::handlers::assistant_skill_runs::SkillRunResponse::new(run, true, None, Some(agent)),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_running_step_reports_when_it_last_became_running() {
+    let (f, ornn) = ready("skill_run_running_since", &[RESEARCH]).await;
+    let run = started(&f, &ornn).await;
+    let first = run.steps[0].running_since.expect("set when the run starts");
+    assert_eq!(run.steps[0].started_at, Some(first));
+    let shown = run_json(run.clone(), &agent(&f).await);
+    assert!(shown["steps"][0]["running_since"].is_string());
+    assert!(shown["steps"][1]["running_since"].is_null());
+    // Paused: no elapsed time is shown.
+    settle(&f, None).await;
+    let paused = fetch(&f, &run.id).await;
+    assert!(run_json(paused, &agent(&f).await)["steps"][0]["running_since"].is_null());
+    // Running again in the next turn: a new display start, the same fence start.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    owner_turn(&f, "carry on").await;
+    step(&f, &run.id, "step-1", "running", None).await.unwrap();
+    let again = fetch(&f, &run.id).await;
+    let second = again.steps[0].running_since.unwrap();
+    assert!(second > first);
+    assert_eq!(again.steps[0].started_at, Some(first));
+    // A detail update does not move it.
+    step(&f, &run.id, "step-1", "running", Some("restating"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&f, &run.id).await.steps[0].running_since,
+        Some(second)
+    );
+    // Stop then Resume: the step runs again from the Resume.
+    runs::stop(&f.state.db, &f.owner, &f.row.id, &run.id)
+        .await
+        .unwrap();
+    settle(&f, None).await;
+    let stopped = fetch(&f, &run.id).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    runs::queue_resume(
+        &f.state.db,
+        &stopped,
+        ResumeKind::Resume,
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await
+    .unwrap();
+    event_turn(&f).await.unwrap();
+    let resumed = fetch(&f, &run.id).await;
+    assert_eq!(resumed.steps[0].state, StepState::Running);
+    assert!(resumed.steps[0].running_since.unwrap() > second);
+    assert_eq!(resumed.steps[0].started_at, Some(first));
+    f.state.db.drop().await.unwrap();
+}
+
+async fn card_views(f: &Fixture) -> Vec<Value> {
+    let (views, _) = crate::handlers::assistant_skill_runs::history(
+        &f.state,
+        &f.owner,
+        &row(f).await,
+        &[],
+        None,
+        &[agent(f).await],
+        &[crate::services::feature_flag_service::SKILL_RUNS_FLAG_KEY.to_owned()],
+    )
+    .await
+    .unwrap();
+    views
+        .into_iter()
+        .map(|view| serde_json::to_value(view).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn start_is_not_offered_while_another_skill_starts_or_runs() {
+    let (f, ornn) = ready("skill_cards_start_blocked", &[RESEARCH, FIRECRAWL]).await;
+    let proposed = propose(
+        &f,
+        &ornn,
+        json!({"skill": RESEARCH, "alternatives": [{"skill": FIRECRAWL}], "reason": "Fits"}),
+    )
+    .await
+    .unwrap();
+    let (main, alternative) = (id(&proposed, 0), id(&proposed, 1));
+    let blocked = |views: &[Value]| {
+        let view = views
+            .iter()
+            .find(|view| view["id"] == alternative.as_str())
+            .unwrap();
+        (
+            view["actions"]["start"].clone(),
+            view["start_blocked"].clone(),
+            view["start_mode"].clone(),
+        )
+    };
+    assert_eq!(
+        blocked(&card_views(&f).await),
+        (json!(true), Value::Null, json!("start"))
+    );
+    // The main card's start is in flight.
+    assert_eq!(press_start(&f, &ornn, &main).await, cards::Outcome::Queued);
+    assert_eq!(
+        blocked(&card_views(&f).await),
+        (json!(false), json!("start_in_progress"), json!("start"))
+    );
+    // Its run is open.
+    event_turn(&f).await.unwrap();
+    assert_eq!(
+        blocked(&card_views(&f).await),
+        (json!(false), json!("run_open"), json!("start"))
+    );
+    // Stopped: Start is offered again.
+    let run = runs_of(&f)
+        .await
+        .into_iter()
+        .find(|run| run.card_id == main)
+        .unwrap();
+    runs::stop(&f.state.db, &f.owner, &f.row.id, &run.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked(&card_views(&f).await),
+        (json!(true), Value::Null, json!("start"))
+    );
+    f.state.db.drop().await.unwrap();
+}

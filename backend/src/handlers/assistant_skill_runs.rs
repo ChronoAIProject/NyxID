@@ -20,7 +20,7 @@ use crate::{
         assistant_agent::{AssistantAgent, COLLECTION_NAME as AGENTS},
         assistant_conversation::AssistantConversation,
         assistant_skill_card::{AssistantSkillCard, CardRole, CardStatus},
-        assistant_skill_run::{AssistantSkillRun, ResumeKind, RunState, WaitKind},
+        assistant_skill_run::{AssistantSkillRun, ResumeKind, RunState, StepState, WaitKind},
         catalog_skill_revision::{SkillPin, SkillReference},
     },
     mw::auth::AuthUser,
@@ -283,6 +283,8 @@ async fn respond(
     let card = cards::get(&state.db, &ctx.owner, &ctx.row.id, &ctx.card.id)
         .await?
         .ok_or_else(|| AppError::NotFound("Skill card not found".into()))?;
+    let (open_run, other_in_flight) = cards::thread_busy(&state.db, &card).await?;
+    let blocked = cards::start_blocked(&card, open_run, other_in_flight);
     let run = match card
         .run_id
         .as_deref()
@@ -302,7 +304,7 @@ async fn respond(
     };
     Ok(Json(CardActionResponse {
         outcome: outcome.as_str(),
-        card: SkillCardResponse::new(card, &ctx.agent, enabled),
+        card: SkillCardResponse::new(card, &ctx.agent, enabled, blocked),
         run,
     }))
 }
@@ -707,6 +709,9 @@ pub struct SkillCardResponse {
     start_mode: Option<&'static str>,
     /// Why the card is stale or left an in-flight state (fixed code).
     outcome: Option<&'static str>,
+    /// Why Start is not offered while the thread is busy with another skill
+    /// (`run_open`, `start_in_progress`).
+    start_blocked: Option<&'static str>,
     run_id: Option<String>,
     refresh_pending: bool,
     revision: i64,
@@ -716,7 +721,14 @@ pub struct SkillCardResponse {
 }
 
 impl SkillCardResponse {
-    pub fn new(card: AssistantSkillCard, agent: &AssistantAgent, enabled: bool) -> Self {
+    /// `blocked`: why the thread cannot start another skill now
+    /// ([`cards::start_blocked`]).
+    pub fn new(
+        card: AssistantSkillCard,
+        agent: &AssistantAgent,
+        enabled: bool,
+        blocked: Option<&'static str>,
+    ) -> Self {
         let derived = (card.status == CardStatus::Open)
             .then(|| cards::stale_reason(agent, &card))
             .flatten();
@@ -728,9 +740,11 @@ impl SkillCardResponse {
             }
         });
         let stale = card.status == CardStatus::Stale || derived.is_some();
+        let blocked = blocked.filter(|_| start_mode.is_some());
         Self {
+            start_blocked: blocked,
             actions: CardActions {
-                start: enabled && start_mode.is_some(),
+                start: enabled && start_mode.is_some() && blocked.is_none(),
                 dismiss: matches!(card.status, CardStatus::Open | CardStatus::Stale),
                 refresh: enabled && stale && !card.refresh_pending,
             },
@@ -804,6 +818,8 @@ pub struct RunStepResponse {
     asks_you: bool,
     outcome: Option<StepOutcomeResponse>,
     wait: Option<StepWaitResponse>,
+    /// While the step runs: when it last became running (display only).
+    running_since: Option<DateTime<Utc>>,
 }
 
 #[derive(Serialize)]
@@ -873,6 +889,9 @@ impl SkillRunResponse {
                 .steps
                 .into_iter()
                 .map(|step| RunStepResponse {
+                    running_since: (step.state == StepState::Running)
+                        .then_some(step.running_since)
+                        .flatten(),
                     wait: step.current_wait().map(|wait| StepWaitResponse {
                         kind: wait.kind,
                         id: wait.id.clone(),
@@ -899,11 +918,15 @@ impl SkillRunResponse {
 }
 
 /// History's cards and runs: only threads with skill activity read them.
+/// `since`: the page's earliest message time; every card and run changed
+/// at or after it is included wherever it is anchored.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn history(
     state: &AppState,
     owner: &str,
     row: &AssistantConversation,
     turn_ids: &[String],
+    since: Option<DateTime<Utc>>,
     agents: &[AssistantAgent],
     features: &[String],
 ) -> AppResult<(Vec<SkillCardResponse>, Vec<SkillRunResponse>)> {
@@ -917,13 +940,23 @@ pub(crate) async fn history(
         .iter()
         .any(|key| key == crate::services::feature_flag_service::SKILL_RUNS_FLAG_KEY)
         && skill_runs::fleet_ready(&state.db).await.unwrap_or(false);
-    let cards = cards::for_history(&state.db, owner, &row.id, turn_ids).await?;
-    let runs = skill_runs::runs::for_history(&state.db, owner, &row.id, turn_ids).await?;
+    let cards = cards::for_history(&state.db, owner, &row.id, turn_ids, since).await?;
+    let runs = skill_runs::runs::for_history(&state.db, owner, &row.id, turn_ids, since).await?;
+    // In-flight cards and open runs are always loaded, so whether the thread
+    // is busy needs no further read.
+    let open_run = runs.iter().any(|run| run.open);
+    let in_flight: Vec<String> = cards
+        .iter()
+        .filter(|card| card.status.active())
+        .map(|card| card.id.clone())
+        .collect();
     let card_views = cards
         .into_iter()
         .filter_map(|card| {
             let agent = agents.iter().find(|agent| agent.id == card.agent_id)?;
-            Some(SkillCardResponse::new(card, agent, enabled))
+            let other = in_flight.iter().any(|id| *id != card.id);
+            let blocked = cards::start_blocked(&card, open_run, other);
+            Some(SkillCardResponse::new(card, agent, enabled, blocked))
         })
         .collect();
     let open = row.open_skill_run_id.as_deref();

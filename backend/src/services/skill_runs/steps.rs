@@ -243,6 +243,9 @@ fn apply_status(
     match status {
         StepState::Running => {
             step.started_at = Some(step.started_at.unwrap_or(now));
+            if current != StepState::Running {
+                step.running_since = Some(now);
+            }
             step.waits.retain(StepWait::server);
             step.ended_at = None;
             step.outcome = None;
@@ -344,6 +347,7 @@ pub fn restart(run: &mut AssistantSkillRun, now: DateTime<Utc>) {
         if index == first {
             step.state = StepState::Running;
             step.started_at = Some(step.started_at.unwrap_or(now));
+            step.running_since = Some(now);
         } else {
             step.state = StepState::ToDo;
         }

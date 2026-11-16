@@ -188,6 +188,7 @@ pub async fn reconcile(
         };
         if continues {
             step.state = StepState::Running;
+            step.running_since = Some(now);
             step.waits.retain(StepWait::pending);
             changed = true;
         } else if step.state == StepState::Waiting {
@@ -357,6 +358,7 @@ pub async fn bound(
                 && !question_pending(step)
             {
                 step.state = StepState::Running;
+                step.running_since = Some(now);
             }
         }
     }

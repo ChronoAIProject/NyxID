@@ -141,6 +141,14 @@ pub struct RunStep {
         skip_serializing_if = "Option::is_none"
     )]
     pub started_at: Option<DateTime<Utc>>,
+    /// When the step last became running, for display only (its elapsed
+    /// time); `started_at` keeps the first start for the duplicate fence.
+    #[serde(
+        default,
+        with = "super::bson_datetime::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub running_since: Option<DateTime<Utc>>,
     #[serde(
         default,
         with = "super::bson_datetime::optional",
@@ -308,6 +316,7 @@ mod tests {
                 outcome: None,
                 waits: Vec::new(),
                 started_at: None,
+                running_since: None,
                 ended_at: None,
                 progress_turn: None,
             }],

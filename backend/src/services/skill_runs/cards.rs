@@ -72,14 +72,20 @@ pub async fn for_history(
     owner: &str,
     conversation: &str,
     turn_ids: &[String],
+    since: Option<DateTime<Utc>>,
 ) -> AppResult<Vec<AssistantSkillCard>> {
+    let mut any = vec![
+        doc! {"turn_id": {"$in": turn_ids}},
+        doc! {"status": {"$in": ["open", "starting", "attaching", "stale"]}},
+    ];
+    // Every card changed since the page's earliest message, wherever it is
+    // anchored, so the latest page carries each later change (bounded by
+    // the thread's retention).
+    if let Some(since) = since {
+        any.push(doc! {"updated_at": {"$gte": bson::DateTime::from_chrono(since)}});
+    }
     Ok(collection(db)
-        .find(
-            doc! {"user_id": owner, "conversation_id": conversation, "$or": [
-                {"turn_id": {"$in": turn_ids}},
-                {"status": {"$in": ["open", "starting", "attaching", "stale"]}},
-            ]},
-        )
+        .find(doc! {"user_id": owner, "conversation_id": conversation, "$or": any})
         .sort(doc! {"created_at": 1, "position": 1})
         .limit(MAX_PER_THREAD as i64)
         .await?
@@ -1032,6 +1038,9 @@ pub enum Outcome {
     AlreadyQueued,
     Stale,
     RunOpen,
+    /// The thread's queue holds only work that is never evicted; the card is
+    /// unchanged and nothing was queued.
+    QueueFull,
 }
 
 impl Outcome {
@@ -1044,13 +1053,19 @@ impl Outcome {
             Self::AlreadyQueued => "already_queued",
             Self::Stale => "stale",
             Self::RunOpen => "run_open",
+            Self::QueueFull => "queue_full",
         }
     }
 }
 
-/// Refusal of a human action whose thread queue holds only work that is never
-/// evicted; nothing was changed.
-pub const QUEUE_FULL: &str = "This thread has too much queued work to take this skill action now. Try again once the agent has caught up.";
+/// Aborts a human action's transaction when the thread queue holds only work
+/// that is never evicted; callers answer `queue_full` with nothing changed.
+const QUEUE_FULL: &str = "This thread has too much queued work to take this skill action now. Try again once the agent has caught up.";
+
+/// Whether a human action's transaction aborted on a full queue.
+pub(crate) fn is_queue_full(error: &AppError) -> bool {
+    matches!(error, AppError::Conflict(message) if message == QUEUE_FULL)
+}
 
 /// Queue a card's owner-action event in the caller's transaction. A full
 /// queue of protected work aborts with a clear conflict, and a conversation
@@ -1180,8 +1195,53 @@ pub async fn queue_start(
         {
             Ok(Outcome::RunOpen)
         }
+        Err(error) if is_queue_full(&error) => Ok(Outcome::QueueFull),
         Err(error) => Err(error),
     }
+}
+
+/// Why Start is not offered on an open card while its thread is busy with
+/// another skill: an open run (`run_open`) or another card's start in flight
+/// (`start_in_progress`). Clients translate the code; the server refuses such a
+/// start anyway (`run_open`).
+pub fn start_blocked(
+    card: &AssistantSkillCard,
+    open_run: bool,
+    other_in_flight: bool,
+) -> Option<&'static str> {
+    if card.status != CardStatus::Open {
+        return None;
+    }
+    if open_run {
+        Some("run_open")
+    } else if other_in_flight {
+        Some("start_in_progress")
+    } else {
+        None
+    }
+}
+
+/// For a route answer: whether the card's thread has an open run, and
+/// whether another of its cards has a start in flight.
+pub async fn thread_busy(db: &Database, card: &AssistantSkillCard) -> AppResult<(bool, bool)> {
+    let open_run = db
+        .collection::<Document>(crate::models::assistant_skill_run::COLLECTION_NAME)
+        .find_one(
+            doc! {"user_id": &card.user_id, "conversation_id": &card.conversation_id,
+            "open": true},
+        )
+        .projection(doc! {"_id": 1})
+        .await?
+        .is_some();
+    let other = collection(db)
+        .find_one(
+            doc! {"user_id": &card.user_id, "conversation_id": &card.conversation_id,
+            "active": true, "_id": {"$ne": &card.id}},
+        )
+        .projection(doc! {"_id": 1})
+        .await?
+        .is_some();
+    Ok((open_run, other))
 }
 
 /// The outcome a repeated human Start reports for a card already moved.
@@ -1277,10 +1337,11 @@ pub async fn queue_refresh(
             super::super::api_key_mutation_service::transaction_result(operation)
         })
         .await
-        .map_err(super::super::api_key_mutation_service::map_transaction_error)?;
-    Ok(if moved {
-        Outcome::Queued
-    } else {
-        Outcome::AlreadyQueued
-    })
+        .map_err(super::super::api_key_mutation_service::map_transaction_error);
+    match moved {
+        Ok(true) => Ok(Outcome::Queued),
+        Ok(false) => Ok(Outcome::AlreadyQueued),
+        Err(error) if is_queue_full(&error) => Ok(Outcome::QueueFull),
+        Err(error) => Err(error),
+    }
 }

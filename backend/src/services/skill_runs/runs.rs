@@ -57,6 +57,7 @@ pub fn new_run(
                 outcome: None,
                 waits: Vec::new(),
                 started_at: (index == 0).then_some(now),
+                running_since: (index == 0).then_some(now),
                 ended_at: None,
                 progress_turn: None,
             })
@@ -186,21 +187,26 @@ pub async fn get(
         .await?)
 }
 
-/// Runs of a thread for history: those started by the given turns plus any
-/// open run (bounded by retention).
+/// Runs of a thread for history: those started by the given turns, any open
+/// run, and every run changed since the page's earliest message (`since`),
+/// so the latest page carries each later change (bounded by retention).
 pub async fn for_history(
     db: &Database,
     owner: &str,
     conversation: &str,
     turn_ids: &[String],
+    since: Option<DateTime<Utc>>,
 ) -> AppResult<Vec<AssistantSkillRun>> {
+    let mut any = vec![
+        doc! {"started_turn_id": {"$in": turn_ids}},
+        doc! {"open": true},
+    ];
+    if let Some(since) = since {
+        any.push(doc! {"updated_at": {"$gte": bson::DateTime::from_chrono(since)}});
+    }
     Ok(db
         .collection::<AssistantSkillRun>(RUNS)
-        .find(
-            doc! {"user_id": owner, "conversation_id": conversation, "$or": [
-                {"started_turn_id": {"$in": turn_ids}}, {"open": true},
-            ]},
-        )
+        .find(doc! {"user_id": owner, "conversation_id": conversation, "$or": any})
         .sort(doc! {"created_at": 1, "_id": 1})
         .limit(MAX_PER_THREAD as i64)
         .await?
@@ -217,6 +223,9 @@ pub enum RunOutcome {
     AlreadyQueued,
     Stale,
     RunOpen,
+    /// The thread's queue holds only work that is never evicted; the run is
+    /// unchanged and nothing was queued.
+    QueueFull,
 }
 
 impl RunOutcome {
@@ -228,6 +237,7 @@ impl RunOutcome {
             Self::AlreadyQueued => "already_queued",
             Self::Stale => "stale",
             Self::RunOpen => "run_open",
+            Self::QueueFull => "queue_full",
         }
     }
 }
@@ -420,6 +430,7 @@ pub async fn queue_resume(
         {
             Ok(RunOutcome::RunOpen)
         }
+        Err(error) if super::cards::is_queue_full(&error) => Ok(RunOutcome::QueueFull),
         Err(error) => Err(error),
     }
 }
