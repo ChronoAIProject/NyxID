@@ -9392,6 +9392,52 @@ controls optional model image rounds, so older NyxAgent deployments retain
 text-only behavior. See [Uploads](chat/10-uploads.md) for content limits and
 fallback behavior.
 
+## Assistant skill cards and runs
+
+Behind the default-off, per-person `assistant:skill-runs` flag and the
+`assistant:skill-runs-v1` readiness. First-party human sessions only; API keys,
+service accounts, delegated and relay tokens are refused. The contract is in
+[the NYX skill template](SKILL_TEMPLATES.md#skill-cards); DTOs are listed in
+[the engine contract](chat/08-nyxagent-engine.md#skill-cards-and-runs-2331).
+
+| Endpoint | Body | Response |
+| --- | --- | --- |
+| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-cards/{card_id}/start` | `{"idempotency_key": "<uuid>"}` | `{outcome, card, run?}` |
+| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-cards/{card_id}/dismiss` | none | `{outcome, card}` |
+| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-cards/{card_id}/refresh` | `{"idempotency_key": "<uuid>"}` | `{outcome, card}` |
+| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-runs/{run_id}/stop` | none | `{outcome, run}` |
+| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-runs/{run_id}/resume` | `{"idempotency_key": "<uuid>"}` | `{outcome, reason?, run}` |
+| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-runs/{run_id}/retry` | `{"idempotency_key": "<uuid>"}` | `{outcome, reason?, run}` |
+
+Outcomes (HTTP 200):
+
+| Outcome | Meaning |
+| --- | --- |
+| `queued` | Start, Refresh, Resume or Retry is queued for the thread's next turn (an idle thread starts at once). |
+| `attaching` | Add & start: NyxBot attaches the exact pin first. |
+| `already_started`, `already_queued` | The card or run already moved; nothing changed. |
+| `dismissed` | Not now. |
+| `stale` | The card's or run's exact pin, outline or the person's access changed; the card shows `outcome` and the run response `reason`. |
+| `run_open` | Another run is open in this thread. |
+| `queue_full` | The thread has too much queued work; nothing changed. |
+| `stopped`, `already_ended` | Stop cancelled the run, or it had already ended. |
+
+Repeating a request with the same `idempotency_key` returns the original
+outcome. Errors: 400 for a malformed key; 403 when the person's flag is off or
+the conversation is not the owner's own private thread with their personal
+agent; 404 for an unknown card or run; 409 when the card is closed or the run
+cannot take the action; 503 `security_readiness_unavailable` until every
+replica supports skill runs. Dismiss and Stop need neither the flag nor
+readiness.
+
+`GET /api/v1/assistant/nyxagent/conversations/{id}` adds `skill_cards` and
+`skill_runs` for threads with skill activity, and messages that carried a
+skill action add `skill_actions: [{kind, card_id, run_id?}]`. The owner's live
+stream (`GET /api/v1/assistant/nyxagent/live`) sends
+`{"type": "skill", "conversation_id", "kind": "card" | "run", "id", "revision"}`
+for every visible change; clients refetch history and keep the highest
+revision per record.
+
 ## Tools
 
 See [TOOLS.md](TOOLS.md) for the model, publication boundary, roles and CLI walkthrough.

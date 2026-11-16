@@ -9,6 +9,7 @@ The first Web-to-RN increment and remaining migration work are documented in [RN
 ## What it does
 
 - **Chats with NyxBot and specialists.** Open saved conversations, receive streaming responses, review scoped confirmations, stop work, and recover history after a connection interruption.
+- **Shows skill cards and run checklists.** With `assistant:skill-runs` on, a suggested skill shows its author's outline with Start (or Add & start) and Not now; alternatives expand to their outline. A started skill shows a live step checklist with each step's dependency, detail, a pointer to the action card or approval it waits for, and Stop, Resume or Retry as the server allows. See [skill templates](../docs/SKILL_TEMPLATES.md#skill-cards).
 - **Connects services.** Browse the catalog, connect supported API-key, token-exchange, OAuth, or platform-key services, and manage existing connections under the server's permissions.
 - **Opens SSH terminals.** Active certificate-mode SSH connections use an offline xterm renderer and an authenticated native socket through a bound credential node. No token enters the WebView.
 - **Manages agents.** Create personal specialists, edit authorized profiles and grants, manage memory, and open agent conversations.
