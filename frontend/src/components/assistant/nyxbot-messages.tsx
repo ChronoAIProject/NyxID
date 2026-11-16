@@ -5,6 +5,7 @@ import { Link } from "@tanstack/react-router";
 import {
   BellRing,
   CalendarClock,
+  Sparkles,
   ChevronRight,
   ListChecks,
   MessageCircle,
@@ -27,6 +28,7 @@ import {
 } from "@/lib/assistant/nyxbot-labels";
 import { cn } from "@/lib/utils";
 import { ACCORDION_MAX_W, BANNER_CHEVRON, BANNER_FRAME, BANNER_NEUTRAL, BANNER_ROW } from "@/lib/assistant/banner";
+import { NEUTRAL_SKILL_EVENT_LINES, skillActionText } from "@/lib/assistant/skill-run-copy";
 
 const TONE: Record<EventNoticeTone, string> = {
   neutral: "text-text-tertiary",
@@ -146,13 +148,25 @@ export function NyxBotEventNotice({ message }: { readonly message: ChatMessage }
   if (message.origin === "trigger" || message.automation) {
     return <AutomationNotice message={message} />;
   }
-  const notices = eventNotices(message.content).map(describeEventNotice);
+  // A skill action the owner took shows as its own translated line, named
+  // from the card or run; the server's neutral English line is not repeated.
+  const skillLines = message.skillActions ?? [];
+  const notices = eventNotices(message.content)
+    .filter((notice) => !skillLines.length || !NEUTRAL_SKILL_EVENT_LINES.includes(notice))
+    .map(describeEventNotice);
   return (
     <div
       role="group"
       aria-label={translateUi("NyxID updates")}
       className={cn(ACCORDION_MAX_W, BANNER_FRAME, BANNER_NEUTRAL, "divide-y divide-hairline")}
     >
+      {skillLines.map((line, index) => (
+        <EventRow
+          key={`skill-${String(index)}`}
+          notice={{ kind: "task", tone: "neutral", summary: skillActionText(line) }}
+          icon={<Sparkles aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-text-tertiary" />}
+        />
+      ))}
       {notices.map((notice, index) => (
         <EventRow key={index} notice={notice} />
       ))}

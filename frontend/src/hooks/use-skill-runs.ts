@@ -1,0 +1,111 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { translateUi } from "@/i18n/use-ui-translation";
+import { ApiError } from "@/lib/api-client";
+import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
+import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
+import { useAuthStore } from "@/stores/auth-store";
+import type { SkillCardActionResponse, SkillRunActionResponse } from "@/schemas/assistant-skill-runs";
+
+export type SkillCardActionKind = "start" | "dismiss" | "refresh";
+export type SkillRunActionKind = "stop" | "resume" | "retry";
+
+/**
+ * Idempotency keys for skill clicks (#2331): one key per click. A click that
+ * failed on the network keeps its key, so pressing the same button again
+ * retries that same request; any answer from the server ends it.
+ */
+const retainedKeys = new Map<string, string>();
+
+export function clickKey(slot: string): string {
+  const retained = retainedKeys.get(slot);
+  if (retained) return retained;
+  const key = crypto.randomUUID();
+  retainedKeys.set(slot, key);
+  return key;
+}
+
+function settleKey(slot: string, error?: unknown) {
+  if (!isNetworkError(error)) retainedKeys.delete(slot);
+}
+
+export function isNetworkError(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 0 || error.errorResponse.error === "network_error");
+}
+
+/** The server's fixed queue-full refusal (`skill_runs::cards::QUEUE_FULL`). */
+const QUEUE_FULL = /too much queued work/i;
+
+/** A translated message for a failed skill action. */
+export function skillActionErrorMessage(error: unknown, target: "card" | "run"): string {
+  if (isNetworkError(error)) return translateUi("Couldn't reach NyxID. Try again.");
+  if (error instanceof ApiError) {
+    if (error.status === 403) {
+      return translateUi("Skill cards are not available for your account in this conversation.");
+    }
+    if (error.status === 503 && error.errorResponse.error === "security_readiness_unavailable") {
+      return translateUi("NyxID is finishing an update. Try again in a minute.");
+    }
+    if (error.status === 409) {
+      if (QUEUE_FULL.test(error.message)) {
+        return translateUi("This chat has too much queued work right now. Try again once the agent has caught up.");
+      }
+      return target === "card"
+        ? translateUi("This skill card is closed.")
+        : translateUi("This skill run changed. Check its latest state.");
+    }
+  }
+  return translateUi("Couldn't update the skill. Try again.");
+}
+
+function useInvalidateHistory(conversationId: string | undefined) {
+  const queryClient = useQueryClient();
+  const userId = useAuthStore((state) => state.user?.id);
+  return () => {
+    if (!conversationId) return;
+    void queryClient.invalidateQueries({ queryKey: nyxBotQueryKeys.history(userId, conversationId) });
+  };
+}
+
+/** Start (or Add & start), Not now and Refresh on a skill card. */
+export function useSkillCardAction(conversationId: string | undefined) {
+  const invalidate = useInvalidateHistory(conversationId);
+  return useMutation<SkillCardActionResponse, Error, { readonly cardId: string; readonly action: SkillCardActionKind }>({
+    mutationFn: async ({ cardId, action }) => {
+      if (!conversationId) throw new Error(translateUi("Couldn't update the skill. Try again."));
+      // Not now carries no key: the server makes repeating it harmless.
+      const slot = `${conversationId}:card:${cardId}:${action}`;
+      const key = action === "dismiss" ? undefined : clickKey(slot);
+      try {
+        const response = await nyxAgentTransport.skillCardAction(conversationId, cardId, action, key);
+        settleKey(slot);
+        return response;
+      } catch (error) {
+        settleKey(slot, error);
+        throw error;
+      }
+    },
+    onSettled: invalidate,
+  });
+}
+
+/** Stop, Resume and Retry on a skill run. */
+export function useSkillRunAction(conversationId: string | undefined) {
+  const invalidate = useInvalidateHistory(conversationId);
+  return useMutation<SkillRunActionResponse, Error, { readonly runId: string; readonly action: SkillRunActionKind }>({
+    mutationFn: async ({ runId, action }) => {
+      if (!conversationId) throw new Error(translateUi("Couldn't update the skill. Try again."));
+      // Stop carries no key: stopping an ended run is already harmless.
+      const slot = `${conversationId}:run:${runId}:${action}`;
+      const key = action === "stop" ? undefined : clickKey(slot);
+      try {
+        const response = await nyxAgentTransport.skillRunAction(conversationId, runId, action, key);
+        settleKey(slot);
+        return response;
+      } catch (error) {
+        settleKey(slot, error);
+        throw error;
+      }
+    },
+    onSettled: invalidate,
+  });
+}

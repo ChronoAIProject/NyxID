@@ -60,6 +60,10 @@ export function nyxAgentLiveRefresh(
     case "notification":
       // The bell and an open feed follow at once; identifiers only.
       return { now: [notificationQueryKeys.root(userId)], lists: [] };
+    case "skill":
+      // A skill card or run changed: re-read that conversation's history,
+      // which keeps the highest revision it has seen per card and run.
+      return { now: [nyxBotQueryKeys.history(userId, event.conversation_id)], lists: [] };
     case "ready":
     case "resync":
       // (Re)connected or events were missed: re-read everything.

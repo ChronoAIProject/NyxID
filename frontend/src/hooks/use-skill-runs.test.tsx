@@ -1,0 +1,105 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ApiError } from "@/lib/api-client";
+import { transitionAssistantIdentity } from "@/lib/assistant/identity";
+import { skillCard, skillRun } from "@/lib/assistant/__fixtures__/skill-records";
+import { skillActionErrorMessage, useSkillCardAction, useSkillRunAction } from "./use-skill-runs";
+
+const id = `nyxa-${"4".repeat(32)}`;
+const json = (value: unknown, status = 200) =>
+  new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
+
+let keys: (string | undefined)[];
+let answers: (() => Response)[];
+
+function wrapper({ children }: { readonly children: ReactNode }) {
+  const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+  return createElement(QueryClientProvider, { client }, children);
+}
+
+beforeEach(() => {
+  transitionAssistantIdentity(null);
+  transitionAssistantIdentity("owner");
+  keys = [];
+  answers = [];
+  globalThis.__nyxidAssistantHttpMock = ({ init }) => {
+    const body = init.body ? (JSON.parse(String(init.body)) as { idempotency_key?: string }) : undefined;
+    keys.push(body?.idempotency_key);
+    const answer = answers.shift();
+    if (!answer) throw new TypeError("Failed to fetch");
+    return answer();
+  };
+});
+
+afterEach(() => {
+  globalThis.__nyxidAssistantHttpMock = undefined;
+  transitionAssistantIdentity(null);
+});
+
+const error = (status: number, body: Record<string, unknown>) => new ApiError(status, {
+  error: "conflict", error_code: 1004, message: "", ...body,
+});
+
+describe("skill action hooks", () => {
+  it("reuses one click's key after a network error and starts a new one after an answer", async () => {
+    const { result } = renderHook(() => useSkillCardAction(id), { wrapper });
+    // The network drops the first attempt: the retried click reuses its key.
+    await act(async () => {
+      await result.current.mutateAsync({ cardId: "card-1", action: "start" }).catch(() => undefined);
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(skillActionErrorMessage(result.current.error, "card")).toBe("Couldn't reach NyxID. Try again.");
+    answers.push(() => json({ outcome: "queued", card: skillCard({ status: "starting", revision: 2 }) }));
+    await act(async () => {
+      await result.current.mutateAsync({ cardId: "card-1", action: "start" });
+    });
+    expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(keys[1]).toBe(keys[0]);
+    // A later click is a new click.
+    answers.push(() => json({ outcome: "already_started", card: skillCard({ status: "started", revision: 3 }) }));
+    await act(async () => {
+      await result.current.mutateAsync({ cardId: "card-1", action: "start" });
+    });
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it("starts a new key after the server refused, and keys Resume and Retry the same way", async () => {
+    const { result } = renderHook(() => useSkillRunAction(id), { wrapper });
+    answers.push(() => json({ error: "conflict", error_code: 1004, message: "Only a failed skill run can be retried" }, 409));
+    await act(async () => {
+      await result.current.mutateAsync({ runId: "run-1", action: "retry" }).catch(() => undefined);
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(skillActionErrorMessage(result.current.error, "run")).toBe("This skill run changed. Check its latest state.");
+    answers.push(() => json({ outcome: "queued", run: skillRun({ state: "failed", resume_pending: true, revision: 4 }) }));
+    await act(async () => {
+      await result.current.mutateAsync({ runId: "run-1", action: "retry" });
+    });
+    expect(keys[1]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(keys[1]).not.toBe(keys[0]);
+    // Stop carries no key.
+    answers.push(() => json({ outcome: "stopped", run: skillRun({ state: "cancelled", revision: 5 }) }));
+    await act(async () => {
+      await result.current.mutateAsync({ runId: "run-1", action: "stop" });
+    });
+    expect(keys[2]).toBeUndefined();
+  });
+
+  it.each([
+    [error(403, { error: "forbidden", message: "Skill cards are not enabled for this account" }), "card", "Skill cards are not available for your account in this conversation."],
+    [error(503, { error: "security_readiness_unavailable" }), "run", "NyxID is finishing an update. Try again in a minute."],
+    [error(409, { message: "This skill card is closed" }), "card", "This skill card is closed."],
+    [
+      error(409, { message: "This thread has too much queued work to take this skill action now. Try again once the agent has caught up." }),
+      "card",
+      "This chat has too much queued work right now. Try again once the agent has caught up.",
+    ],
+    [error(409, { message: "This thread has too much queued work to take this skill action now." }), "run", "This chat has too much queued work right now. Try again once the agent has caught up."],
+    [error(503, { error: "service_unavailable" }), "card", "Couldn't update the skill. Try again."],
+    [new Error("boom"), "run", "Couldn't update the skill. Try again."],
+  ] as const)("translates %o", (failure, target, text) => {
+    expect(skillActionErrorMessage(failure, target)).toBe(text);
+  });
+});

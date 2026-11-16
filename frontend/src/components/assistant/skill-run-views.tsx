@@ -1,0 +1,209 @@
+import { useEffect, useState } from "react";
+import { useUiTranslation } from "@/i18n/use-ui-translation";
+import {
+  skillActionErrorMessage,
+  useSkillCardAction,
+  useSkillRunAction,
+  type SkillCardActionKind,
+  type SkillRunActionKind,
+} from "@/hooks/use-skill-runs";
+import {
+  cardOutcomeText,
+  formatElapsed,
+  runStaleText,
+  stepOutcomeText,
+  stepReasonText,
+  waitText,
+} from "@/lib/assistant/skill-run-copy";
+import type { SkillCard, SkillRun, SkillRunStepRecord } from "@/schemas/assistant-skill-runs";
+import { SkillRunChecklist, type SkillRunStep, type SkillRunStepStatus } from "./skill-run-checklist";
+import { SkillTemplateCard } from "./skill-template-card";
+
+/** At most this many alternatives show beside the main suggestion. */
+export const MAX_ALTERNATIVES = 2;
+
+function kindOf(skill: SkillCard["skill"]): "skill" | "skillset" {
+  return skill.dependencies.length ? "skillset" : "skill";
+}
+
+/**
+ * A route answer worth a line (others already show as the record's state):
+ * another open run, or a Resume or Retry refused as stale.
+ */
+function answerNotice(outcome: string | undefined, reason?: string | null): string | undefined {
+  if (outcome === "run_open") return cardOutcomeText("run_open");
+  if (outcome === "stale") return runStaleText(reason || "unknown");
+  return undefined;
+}
+
+/**
+ * One proposal under the reply that made it: the main card in full and up to
+ * two alternatives in brief. Start, Add & start, Not now and Refresh are
+ * offered only as the server allows (`actions`).
+ */
+export function SkillProposalView({
+  conversationId,
+  cards,
+}: {
+  readonly conversationId: string | undefined;
+  readonly cards: readonly SkillCard[];
+}) {
+  const { t } = useUiTranslation();
+  const action = useSkillCardAction(conversationId);
+  const [main, ...rest] = cards;
+  if (!main) return null;
+  const alternatives = rest.slice(0, MAX_ALTERNATIVES);
+  const press = (card: SkillCard, kind: SkillCardActionKind) => () =>
+    action.mutate({ cardId: card.id, action: kind });
+  const forCard = (card: SkillCard) => action.variables?.cardId === card.id;
+  const render = (card: SkillCard, compact: boolean) => (
+    <SkillTemplateCard
+      key={card.id}
+      label={compact ? t("Another option") : t("Suggested skill")}
+      name={card.skill.name}
+      version={card.skill.version}
+      kind={kindOf(card.skill)}
+      members={card.skill.dependencies.map((pin) => pin.name)}
+      outline={{
+        overview: card.outline.overview,
+        steps: card.outline.steps.map((step) => ({
+          id: step.id,
+          title: step.title,
+          text: step.text,
+          uses: step.uses ? { name: step.uses.name, version: step.uses.version } : null,
+          asks_you: step.asks_you,
+        })),
+        needs: card.outline.needs,
+        produces: card.outline.produces,
+      }}
+      needsAttach={card.start_mode === "add_and_start"}
+      state={card.status}
+      outcome={card.outcome}
+      reason={card.reason}
+      refreshPending={card.refresh_pending}
+      compact={compact || undefined}
+      busy={action.isPending && forCard(card)}
+      error={action.isError && forCard(card) ? skillActionErrorMessage(action.error, "card") : null}
+      notice={action.isSuccess && forCard(card) ? answerNotice(action.data.outcome) : null}
+      onStart={card.actions.start ? press(card, "start") : undefined}
+      onDismiss={card.actions.dismiss ? press(card, "dismiss") : undefined}
+      onRefresh={card.actions.refresh ? press(card, "refresh") : undefined}
+    />
+  );
+  return (
+    <div role="group" aria-label={t("Suggested skills")} className="space-y-2">
+      {render(main, false)}
+      {alternatives.length ? (
+        <div className="space-y-2">
+          <p className="type-group-label px-1 text-text-tertiary">{t("Other options")}</p>
+          {alternatives.map((card) => render(card, true))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+const STEP_STATUS: Record<SkillRunStepRecord["state"], SkillRunStepStatus> = {
+  to_do: "pending",
+  running: "running",
+  waiting: "needs_you",
+  paused: "paused",
+  done: "done",
+  skipped: "skipped",
+  failed: "failed",
+  cancelled: "cancelled",
+  unknown: "pending",
+};
+
+/**
+ * The running step's elapsed time, from when this page first saw it running
+ * (the run response carries no step start time). The clock ticks once a
+ * second while the run is open, so a step that starts later counts from a
+ * current time.
+ */
+function useElapsed(run: SkillRun): string | undefined {
+  const running = run.steps.find((step) => step.state === "running");
+  const key = running ? `${run.id}:${running.id}:${String(run.attempts)}` : undefined;
+  const open = run.state === "running" || run.state === "waiting" || run.state === "paused";
+  const [now, setNow] = useState(() => Date.now());
+  const [observed, setObserved] = useState(() => ({ key, at: now }));
+  if (observed.key !== key) setObserved({ key, at: now });
+  useEffect(() => {
+    if (!open) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [open]);
+  return key && observed.key === key ? formatElapsed(now - observed.at) : undefined;
+}
+
+/**
+ * A run's checklist under the reply of the turn that started it. Each
+ * waiting step points at what it waits for by ID; Stop, Resume and Retry
+ * follow the server's `actions`.
+ */
+export function SkillRunView({
+  conversationId,
+  run,
+  onShowWait,
+}: {
+  readonly conversationId: string | undefined;
+  readonly run: SkillRun;
+  /** Bring the action card or approval with this ID into view. */
+  readonly onShowWait?: (kind: "acknowledgement" | "approval", id: string) => void;
+}) {
+  const { t } = useUiTranslation();
+  const action = useSkillRunAction(conversationId);
+  const elapsed = useElapsed(run);
+  const press = (kind: SkillRunActionKind) => () => action.mutate({ runId: run.id, action: kind });
+  const steps: SkillRunStep[] = run.steps.map((step) => {
+    const status = STEP_STATUS[step.state];
+    const wait = step.wait && status === "needs_you"
+      ? (() => {
+          const { kind, id } = step.wait;
+          const target = (kind === "acknowledgement" || kind === "approval") && id ? { kind, id } : undefined;
+          return {
+            text: waitText(kind),
+            actionLabel: target?.kind === "acknowledgement"
+              ? t("Show the action card")
+              : target?.kind === "approval" ? t("Show the approval") : undefined,
+            onShow: target && onShowWait ? () => onShowWait(target.kind, target.id) : undefined,
+          };
+        })()
+      : null;
+    const outcome = step.outcome && (status === "failed" || status === "cancelled")
+      ? [stepOutcomeText(step.outcome.code), stepReasonText(step.outcome.reason)].filter(Boolean).join(" ")
+      : null;
+    return {
+      id: step.id,
+      title: step.title,
+      status,
+      uses: step.uses ? { name: step.uses.name, version: step.uses.version } : null,
+      detail: step.detail,
+      outcome,
+      wait,
+    };
+  });
+  const notices = [
+    runStaleText(run.stale),
+    run.resume_pending ? t("Queued. It continues as soon as the agent is free.") : undefined,
+    action.isSuccess && action.variables?.runId === run.id
+      ? answerNotice(action.data.outcome, action.data.reason)
+      : undefined,
+  ].filter((notice): notice is string => Boolean(notice));
+  return (
+    <SkillRunChecklist
+      name={run.skill.name}
+      version={run.skill.version}
+      kind={kindOf(run.skill)}
+      state={run.state}
+      steps={steps}
+      elapsed={elapsed}
+      busy={action.isPending}
+      notices={[...new Set(notices)]}
+      error={action.isError ? skillActionErrorMessage(action.error, "run") : null}
+      onStop={run.actions.stop ? press("stop") : undefined}
+      onResume={run.actions.resume ? press("resume") : undefined}
+      onRetry={run.actions.retry ? press("retry") : undefined}
+    />
+  );
+}

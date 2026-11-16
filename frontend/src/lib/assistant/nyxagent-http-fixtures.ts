@@ -20,6 +20,7 @@ import {
   type NyxAgentHistory,
   type NyxAgentMessageRole,
 } from "@/schemas/assistant-nyxagent";
+import { SkillFixtureScenarios, type SkillRowState } from "./nyxagent-skill-fixtures";
 
 const ROOT = "/assistant/nyxagent";
 /** A 1x1 PNG a fixture camera tool "returns". */
@@ -89,6 +90,8 @@ interface Row {
   reportTo?: string;
   /** Bot inventory at request time; only a submitted setup can advance it. */
   waitingForBotAfter?: number;
+  /** Skill cards and runs of this thread (#2331). */
+  skill?: SkillRowState;
 }
 
 interface GroupReply {
@@ -212,6 +215,18 @@ export class NyxAgentHttpFixtures {
   private channels: NyxAgentChannelAgent[] = [];
   private chats: NyxAgentChannelChat[] = [];
   private groups: GroupRecord[] = [];
+  private skills = new SkillFixtureScenarios({
+    startEventTurn: (row, text) => {
+      this.startServerTurn(row as Row, "event", text, "", 0);
+      return row.history.conversation.active_turn!.turn_id;
+    },
+    settleTurn: (row, reply) => {
+      (row as Row).reply = reply;
+      this.settle(row as Row);
+    },
+    stopTurn: (row) => this.settle(row as Row, true),
+    save: () => this.save(),
+  });
 
   constructor() {
     try {
@@ -525,6 +540,11 @@ export class NyxAgentHttpFixtures {
   private prepareReply(row: Row, text: string) {
     if (this.agentOf(row).kind === "specialist") {
       this.prepareSpecialistReply(row, text);
+      return;
+    }
+    const proposed = this.skills.propose(row, text);
+    if (proposed) {
+      row.reply = proposed;
       return;
     }
     const acknowledgements = row.history.acknowledgements;
@@ -1267,6 +1287,7 @@ export class NyxAgentHttpFixtures {
     for (const group of this.groups) {
       signatures.set(`group:${group.id}`, `${String(group.messages.length)}:${String(group.queue.length)}`);
     }
+    for (const [id, row] of this.rows) this.skills.signatures(id, row, signatures);
     return signatures;
   }
 
@@ -1278,7 +1299,10 @@ export class NyxAgentHttpFixtures {
       if (this.liveSignatures.get(key) === signature) continue;
       const [kind, id] = key.split(/:(.*)/s) as [string, string];
       const row = kind === "conversation" ? this.rows.get(id) : undefined;
-      const event = row
+      const [conversationId, skillKind, skillId] = kind === "skill" ? id.split(":") : [];
+      const event = kind === "skill"
+        ? { type: "skill", conversation_id: conversationId, kind: skillKind, id: skillId, revision: Number(signature) }
+        : row
         ? {
             type: "conversation",
             id,
@@ -1314,6 +1338,7 @@ export class NyxAgentHttpFixtures {
       }
     }
     this.settleGroups();
+    this.skills.tick(this.rows.values());
     this.emitLive();
   }
 
@@ -1462,6 +1487,8 @@ export class NyxAgentHttpFixtures {
         410,
       );
     }
+    const skillRoute = this.skills.route(url.pathname, method, (id) => this.rows.get(id));
+    if (skillRoute) return skillRoute;
     const decisionRoute = /\/conversations\/(nyxa-[a-f0-9]{32})\/acknowledgements\/([\w-]+)$/.exec(
       url.pathname,
     );
@@ -1481,6 +1508,7 @@ export class NyxAgentHttpFixtures {
       if (acknowledgement.kind === "action" && allow) {
         acknowledgement.expires_at = new Date(Date.now() + 600_000).toISOString();
       }
+      this.skills.decided(row, acknowledgement, allow);
       if (acknowledgement.decider === "orchestrator") {
         // NyxID resumes the specialist itself with an event turn.
         const agent = this.agentOf(row);
@@ -1513,10 +1541,11 @@ export class NyxAgentHttpFixtures {
       const row = this.rows.get(match[1]!);
       if (!row) return failure(404, "Conversation not found");
       if (match[2] && method === "POST") {
+        this.skills.turnStopped(row);
         this.settle(row, true);
         return new Response(null, { status: 204 });
       }
-      if (method === "GET") return json({ ...row.history, conversation: this.view(row) });
+      if (method === "GET") return json({ ...row.history, conversation: this.view(row), ...this.skills.history(row) });
       if (row.history.conversation.active_turn) {
         return json({ message: "A turn is already active", error: "turn_active" }, 409);
       }
@@ -1589,8 +1618,12 @@ export class NyxAgentHttpFixtures {
         const upload = this.uploads.get(`conversations/${id}/${attachmentId}`);
         return upload ? [upload.item] : [];
       });
-      this.prepareReply(row, request.text);
-      row.settleAt = Date.now() + (globalThis.__nyxidAssistantHttpFaults?.progressStallMs ?? 1300);
+      // An allowed card a skill step or Add & start waits for continues in
+      // this turn, which stays live until that work settles it.
+      if (!(request.acknowledgement_id && this.skills.continued(row, request.acknowledgement_id))) {
+        this.prepareReply(row, request.text);
+        row.settleAt = Date.now() + (globalThis.__nyxidAssistantHttpFaults?.progressStallMs ?? 1300);
+      }
       this.save();
       const current = row;
       let cursor = 0;
