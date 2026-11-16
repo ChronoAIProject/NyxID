@@ -143,10 +143,16 @@ export function AssistantSystemMessage({
   message,
   conversationId,
   onOpenAutomations,
+  skillLines,
 }: {
   message: AssistantMessage;
   conversationId?: string;
   onOpenAutomations: () => void;
+  /**
+   * Translated lines for the owner's skill actions (#2331). An event they
+   * admitted carries nothing else, so only these lines show.
+   */
+  skillLines?: readonly string[];
 }) {
   const { colors } = useTheme();
   if (message.role === "orchestrator")
@@ -181,7 +187,13 @@ export function AssistantSystemMessage({
       </View>
     );
   const automation = message.origin === "trigger" || !!message.automation;
-  const notices = automation
+  const notices = skillLines?.length
+    ? skillLines.map((summary) => ({
+        kind: "task" as const,
+        tone: "neutral" as const,
+        summary,
+      }))
+    : automation
     ? [
         {
           kind: "notice" as const,

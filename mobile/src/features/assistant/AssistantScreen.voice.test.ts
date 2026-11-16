@@ -428,6 +428,17 @@ function setup(
     "./AssistantAcknowledgementCard": {
       AssistantAcknowledgementCard: "AssistantAcknowledgementCard",
     },
+    "./AssistantSkillProposal": {
+      AssistantSkillProposal: "AssistantSkillProposal",
+    },
+    "./AssistantSkillRun": { AssistantSkillRun: "AssistantSkillRun" },
+    "./useAssistantSkillActions": {
+      useAssistantSkillActions: () => ({
+        state: { notices: {}, errors: {} },
+        cardAction: async () => {},
+        runAction: async () => {},
+      }),
+    },
     "./AssistantCmaOperation": {
       AssistantCmaOperation: "AssistantCmaOperation",
     },

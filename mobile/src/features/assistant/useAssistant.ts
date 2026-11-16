@@ -13,6 +13,7 @@ import { AppState } from "react-native";
 import { useIsFocused } from "@react-navigation/native";
 import NetInfo from "@react-native-community/netinfo";
 import { useQuery } from "@tanstack/react-query";
+import { applySkillRecords } from "./assistantSkillRevisions";
 import { assistantApi, streamAssistantTurn } from "../../lib/api/assistantApi";
 import { agentsApi } from "../../lib/api/agentsApi";
 import { ApiError } from "../../lib/api/ApiError";
@@ -867,6 +868,10 @@ export function useAssistant(
     retry,
     decide,
     decideApproval,
+    /** Apply a skill card or run from an action answer by the revision rule. */
+    applySkillRecords: (records: Parameters<typeof applySkillRecords>[1]) =>
+      updateHistory(applySkillRecords(latestHistory.current, records)),
+    refreshHistory,
     stop,
     loadOlder,
     loadMoreConversations: () =>

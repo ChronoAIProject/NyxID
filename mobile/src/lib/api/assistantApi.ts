@@ -23,6 +23,12 @@ import {
   type AssistantTurnInput,
 } from "../../features/assistant/assistantTurnRequest";
 import { assistantHistoryRequestPath } from "../../features/assistant/assistantHistoryTarget";
+import {
+  skillCardActionResponseSchema,
+  skillRunActionResponseSchema,
+  type SkillCardActionKind,
+  type SkillRunActionKind,
+} from "../../features/assistant/assistantSkillTypes";
 import { accessModeSchema } from "../../features/agents/agentContracts";
 import {
   composerSettingsSchema,
@@ -139,6 +145,48 @@ export const assistantApi = {
   },
   async stop(id: string) {
     await requestJson(`${path(id)}/stop`, { method: "POST" });
+  },
+  /** Start (or Add & start), Not now, or Refresh on a skill card. */
+  async skillCardAction(
+    id: string,
+    cardId: string,
+    action: SkillCardActionKind,
+    idempotencyKey?: string,
+  ) {
+    const result = skillCardActionResponseSchema.parse(
+      await requestJson(
+        `${path(id)}/skill-cards/${encodeURIComponent(cardId)}/${action}`,
+        {
+          method: "POST",
+          ...(idempotencyKey
+            ? { body: { idempotency_key: idempotencyKey } }
+            : {}),
+        },
+      ),
+    );
+    if (result.card.id !== cardId) throw new Error("Skill card mismatch.");
+    return result;
+  },
+  /** Stop, Resume or Retry a skill run. */
+  async skillRunAction(
+    id: string,
+    runId: string,
+    action: SkillRunActionKind,
+    idempotencyKey?: string,
+  ) {
+    const result = skillRunActionResponseSchema.parse(
+      await requestJson(
+        `${path(id)}/skill-runs/${encodeURIComponent(runId)}/${action}`,
+        {
+          method: "POST",
+          ...(idempotencyKey
+            ? { body: { idempotency_key: idempotencyKey } }
+            : {}),
+        },
+      ),
+    );
+    if (result.run.id !== runId) throw new Error("Skill run mismatch.");
+    return result;
   },
   async decide(
     id: string,

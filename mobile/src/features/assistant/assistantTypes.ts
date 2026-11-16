@@ -1,4 +1,10 @@
 import { historyEnum, isolateHistoryItems } from "./assistantHistoryCompat";
+import {
+  skillActionSchema,
+  skillCardSchema,
+  skillRunSchema,
+  tolerantArray,
+} from "./assistantSkillTypes";
 import { z } from "zod";
 
 export const conversationIdSchema = z.string().regex(/^nyxa-[a-f0-9]{32}$/);
@@ -189,6 +195,8 @@ export const messageSchema = z.object({
     })
     .nullish(),
   continuation_of: z.string().nullish(),
+  /** Human skill-card actions that admitted this turn (#2331): kind and IDs only. */
+  skill_actions: tolerantArray(skillActionSchema).optional(),
   recovery: recoverySchema.nullish(),
   upstream_error_code: z.string().nullish(),
   activity_total: z.number().int().nonnegative().nullish(),
@@ -295,6 +303,9 @@ const historyBodySchema = z.object({
       }),
     )
     .default([]),
+  /** Skill cards and runs (#2331); only threads with skill activity carry them. */
+  skill_cards: z.array(skillCardSchema).optional(),
+  skill_runs: z.array(skillRunSchema).optional(),
   before_seq: z.number().int().positive().nullable(),
 });
 export const historySchema = z.preprocess(
@@ -302,6 +313,8 @@ export const historySchema = z.preprocess(
     isolateHistoryItems(value, {
       acknowledgements: acknowledgementSchema,
       approvals: historyApprovalSchema,
+      skill_cards: skillCardSchema,
+      skill_runs: skillRunSchema,
     }),
   historyBodySchema,
 );
