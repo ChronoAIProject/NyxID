@@ -3485,6 +3485,18 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::assistant_voice::cancel),
         )
         .route(
+            "/assistant/nyxagent/conversations/{id}/skill-cards/{card_id}/start",
+            post(handlers::assistant_skill_runs::start),
+        )
+        .route(
+            "/assistant/nyxagent/conversations/{id}/skill-cards/{card_id}/dismiss",
+            post(handlers::assistant_skill_runs::dismiss),
+        )
+        .route(
+            "/assistant/nyxagent/conversations/{id}/skill-cards/{card_id}/refresh",
+            post(handlers::assistant_skill_runs::refresh),
+        )
+        .route(
             "/machines/updater-image",
             get(handlers::machine_update::updater_image),
         )

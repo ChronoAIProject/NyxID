@@ -357,6 +357,7 @@ fn orchestrator_chat() -> acks::ChatAuthority {
         guest: false,
         report_to: None,
         with_nyxbot: false,
+        skill_runs: Default::default(),
     }
 }
 

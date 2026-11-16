@@ -227,7 +227,13 @@ pub(crate) async fn wake(state: &AppState, owner: &str, id: &str) {
         let automation =
             crate::services::trigger_schedule::continuation::event_can_resume(&state.db, &row)
                 .await?;
+        // A queued human skill-card action (#2331), verified against the card
+        // transition its route made, is the owner's own request: it is not
+        // held back by the event-turn loop guards. Reads only when one is queued.
+        let owner_action =
+            crate::services::skill_runs::events::pending_owner_action(&state.db, &row).await?;
         if !automation
+            && !owner_action
             && crate::services::coordination_service::RateWindowStore::is_exhausted(
                 &state.db,
                 "assistant_event_turns",
@@ -258,7 +264,11 @@ pub(crate) async fn wake(state: &AppState, owner: &str, id: &str) {
         }) {
             return Ok(());
         }
-        if !automation && !row.is_subagent() && row.event_streak >= team::MAX_EVENT_STREAK {
+        if !automation
+            && !owner_action
+            && !row.is_subagent()
+            && row.event_streak >= team::MAX_EVENT_STREAK
+        {
             return Ok(());
         }
         // A destroyed agent never runs again; events that reached it late are dropped.
@@ -1379,6 +1389,7 @@ async fn execute_tool_inner(
     }
     if !chat.is_orchestrator()
         && !assistant_team_tools::is_agent_tool(name)
+        && !crate::services::skill_runs::is_tool(name)
         && !(name == "list_channel_chats"
             && chat
                 .org_agent_access
@@ -1523,6 +1534,10 @@ async fn execute_authorized_tool_impl(
                 | "machine_capabilities"
                 | "request_agent_operations"
                 | "request_agent_skills"
+                // Display-only skill cards: no card is asked for or consumed in
+                // any access mode (#2331).
+                | "propose_skill"
+                | "start_skill"
         ) {
             let class = acks::classify_owner_action(tool_name, args);
             let facts = if group_delegation || sharing_preview
@@ -1733,6 +1748,9 @@ fn dispatch<'a>(
         "machine_update" => Box::pin(super::machine_update::tool(state, chat, args)),
         "machine_capabilities" => Box::pin(super::machine_access::native(state, chat, args)),
         "machine_pair" => Box::pin(super::machine_setup::pair_tool(state, chat, args)),
+        "propose_skill" | "start_skill" => {
+            Box::pin(super::assistant_skill_runs::tool(state, chat, name, args))
+        }
         _ => Box::pin(async { Err(AppError::NotFound("NyxBot tool not found".into())) }),
     }
 }
@@ -4230,6 +4248,15 @@ pub fn spawn_sweeps(state: AppState) {
                 .is_err()
             {
                 tracing::debug!("Lark Base write maintenance deferred");
+            }
+            if state.shutdown.is_draining() {
+                break;
+            }
+            if crate::services::skill_runs::lifecycle::sweep(&state.db)
+                .await
+                .is_err()
+            {
+                tracing::debug!("Skill card maintenance deferred");
             }
             if state.shutdown.is_draining() {
                 break;

@@ -90,6 +90,7 @@ fn failed_message_response_serializes_error_detail_as_rfc3339() {
     let occurred_at = Utc::now();
     let response = MessageResponse::from(AssistantMessage {
         supplemental_result_claims: Vec::new(),
+        skill_actions: Vec::new(),
         automation_work: None,
         execution_task: None,
         delegated_images: Default::default(),

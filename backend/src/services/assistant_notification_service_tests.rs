@@ -1339,6 +1339,7 @@ fn chat_authority(row: &AssistantConversation, agent_id: &str) -> acks::ChatAuth
         turn_live: true,
         report_to: None,
         with_nyxbot: false,
+        skill_runs: Default::default(),
         machine_node_ids: Vec::new(),
         saved_login_ids: Vec::new(),
         confirmation_policy: None,

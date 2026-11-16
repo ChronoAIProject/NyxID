@@ -673,6 +673,7 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
         platform_origin: None,
         report_to: None,
         with_nyxbot: false,
+        skill_runs: Default::default(),
         org_agent_access: None,
         turn_id: None,
         turn_stopped: false,
@@ -711,6 +712,7 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
         invocation_id: None,
         report_to: None,
         with_nyxbot: false,
+        skill_runs: Default::default(),
         guest: true,
         role: crate::models::assistant_conversation::AgentRole::Orchestrator,
         ..chat

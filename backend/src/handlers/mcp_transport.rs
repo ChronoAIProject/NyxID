@@ -4907,7 +4907,10 @@ async fn handle_account_tool(
         let result = project_error(error, auth.chat.as_ref(), &state.config.frontend_url);
         return native_team_tool_result(request_id, name, &result.value, true);
     }
-    if crate::services::assistant_team_tools::is_team_tool(name) {
+    // Skill-card tools exist only where they are offered: otherwise the call
+    // takes the same path as any unknown name, exactly as before #2331.
+    let offered = crate::services::skill_runs::offered(&state.db, auth.chat.as_ref(), name).await;
+    if offered && crate::services::assistant_team_tools::is_team_tool(name) {
         let Some(chat) = auth.chat.as_ref() else {
             return tool_result(
                 request_id,
@@ -11730,6 +11733,7 @@ mod skill_authoring_discovery_tests {
             platform_origin: None,
             report_to: None,
             with_nyxbot: false,
+            skill_runs: Default::default(),
             org_agent_access: None,
             turn_id: Some("turn".into()),
             turn_stopped: false,

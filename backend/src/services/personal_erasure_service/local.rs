@@ -434,6 +434,7 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         ),
         (m::assistant_agent::COLLECTION_NAME, doc! {"user_id":owner}),
     ];
+    rows.extend(super::super::personal_erasure_registry::assistant_skill_records(owner));
     // This person's membership in another owner's learning scope is personal
     // participation, not ownership of its shared proposals or published skill.
     rows.push((

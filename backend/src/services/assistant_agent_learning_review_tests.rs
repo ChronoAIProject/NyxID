@@ -877,6 +877,7 @@ fn approval_refuses_non_owner_guest_and_non_orchestrator() {
         confirmation_policy: None,
         report_to: None,
         with_nyxbot: false,
+        skill_runs: Default::default(),
     };
     let agent = crate::models::assistant_agent::AssistantAgent {
         channel_checking_notice: false,
@@ -1594,6 +1595,7 @@ async fn seed_learned_proposal(name: &str) -> SeededLearned {
             .collection::<AssistantMessage>(crate::models::assistant_message::COLLECTION_NAME)
             .insert_one(AssistantMessage {
                 supplemental_result_claims: Vec::new(),
+                skill_actions: Vec::new(),
                 automation_work: None,
                 execution_task: None,
                 delegated_images: Default::default(),

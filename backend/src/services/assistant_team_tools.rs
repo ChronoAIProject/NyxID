@@ -154,9 +154,11 @@ pub fn settings_path(area: &str, _service: Option<&str>, org_id: Option<&str>) -
 }
 
 pub fn is_team_tool(tool_name: &str) -> bool {
-    tool_name
-        .strip_prefix("nyxid__")
-        .is_some_and(|name| TOOL_NAMES.contains(&name) || AGENT_TOOL_NAMES.contains(&name))
+    tool_name.strip_prefix("nyxid__").is_some_and(|name| {
+        TOOL_NAMES.contains(&name)
+            || AGENT_TOOL_NAMES.contains(&name)
+            || super::skill_runs::is_tool(name)
+    })
 }
 
 pub fn is_agent_tool(name: &str) -> bool {
@@ -329,6 +331,20 @@ pub fn schema(name: &str) -> Value {
         "preview_agent_skill" => (
             json!({"skill":string(64),"version":string(32)}),
             vec!["skill", "version"],
+        ),
+        "propose_skill" => {
+            let candidate = json!({"type":"object","properties":{"skill":string(256),"version":string(32)},
+                "required":["skill"],"additionalProperties":false});
+            (
+                json!({"skill":string(256),"version":string(32),
+                    "alternatives":{"type":"array","maxItems":super::skill_runs::MAX_ALTERNATIVES,"items":candidate},
+                    "reason":string(super::skill_runs::MAX_REASON_CHARS)}),
+                vec!["skill", "reason"],
+            )
+        }
+        "start_skill" => (
+            json!({"card_id":{"type":"string","minLength":36,"maxLength":36}}),
+            vec!["card_id"],
         ),
         "get_agent_skills" => (json!({"agent":subagent}), vec!["agent"]),
         "skill_read" => (
@@ -607,7 +623,8 @@ pub fn schema(name: &str) -> Value {
     if matches!(name, "remember" | "forget") {
         properties["agent"] = string(64);
     }
-    if !read_only(name) && name != "draft_agent_skill" {
+    // Skill-card tools never ask for or consume an owner card (#2331).
+    if !read_only(name) && name != "draft_agent_skill" && !super::skill_runs::is_tool(name) {
         properties["acknowledgement_id"] = string(64);
     }
     if matches!(
@@ -717,6 +734,12 @@ pub(crate) fn description(name: &str) -> &'static str {
         "agent_skill_versions" => "List immutable versions of an Ornn skill by GUID, newest first.",
         "preview_agent_skill" => {
             "Verify an exact Ornn skill version and dependencies; returns complete pins, description and archive size for explicit attachment."
+        }
+        "propose_skill" => {
+            "Show the owner a skill card for a skill with a NYX outline: the skill's own overview and steps, with Start (or Add & start for a skill not attached yet) and Not now. Pass skill (an attached skill's GUID or name; NyxBot may pass an Ornn GUID with the exact version it previewed), up to two alternatives, and reason (one plain line, at most 200 characters). Specialists suggest only their own attached skills. A new suggestion replaces the thread's open cards; a skill the owner put off with Not now is suggested again only when they name it. Never asks for confirmation and never starts anything: in your reply name the skill and say how to start it."
+        }
+        "start_skill" => {
+            "Start a skill card the owner picked by reply. Only in a turn started by the owner's own message, for a card shown before that message, when that message names the card's skill or is a plain yes and the card is the only one shown since their previous message. Otherwise ask which skill. The run attaches to this turn. Starting grants nothing: every action still needs its normal confirmation."
         }
         "get_agent_skills" => {
             "Read attached pins and current revision. Specialists may read only their own agent."
@@ -921,6 +944,12 @@ pub fn endpoints() -> Vec<McpToolEndpoint> {
 /// Memory tools every agent gets.
 pub fn agent_endpoints() -> Vec<McpToolEndpoint> {
     endpoints_for(AGENT_TOOL_NAMES)
+}
+
+/// Skill-card tools (#2331), listed only for eligible owner turns with
+/// `assistant:skill-runs` on and the fleet ready.
+pub fn skill_run_endpoints() -> Vec<McpToolEndpoint> {
+    endpoints_for(super::skill_runs::TOOL_NAMES)
 }
 
 fn endpoints_for(names: &[&str]) -> Vec<McpToolEndpoint> {

@@ -1720,6 +1720,24 @@ async fn execute_turn_inner(
     guidance.push_str(&crate::services::skill_outline::instructions(
         outlines, authoring,
     ));
+    // Skill cards and runs (#2331): static guidance in the flag-on stable
+    // instructions; card and run state in fresh turn input, so state changes
+    // never reset the upstream context. Nothing without the flag.
+    if outlines
+        && let Some(agent) = agent.as_ref()
+        && crate::services::skill_runs::fleet_ready(&state.db)
+            .await
+            .unwrap_or(false)
+    {
+        guidance.push_str(crate::services::skill_runs::notes::guidance(
+            true, row, agent,
+        ));
+        decisions.push_str(
+            &crate::services::skill_runs::notes::turn_input(&state.db, row, agent, true)
+                .await
+                .unwrap_or_default(),
+        );
+    }
     if !row.guest_model_setup
         && !row.guest_turn
         && row.group_id.is_none()

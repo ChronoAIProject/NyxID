@@ -117,6 +117,8 @@ async fn erase_thread(
         m::nyxbot_image_delivery::COLLECTION_NAME,
         m::nyxbot_image_delivery::LEGACY_COLLECTION_NAME,
         m::assistant_message_feedback::COLLECTION_NAME,
+        m::assistant_skill_card::COLLECTION_NAME,
+        m::assistant_skill_run::COLLECTION_NAME,
     ] {
         db.collection::<bson::Document>(collection)
             .delete_many(doc! {"conversation_id":&row.id,"collaboration_group_id":null})

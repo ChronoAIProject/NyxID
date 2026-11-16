@@ -427,6 +427,13 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
     if name == "cma_save_attachment" {
         return Some(Change);
     }
+    // Skill cards and checklists (#2331) only display work: they never call a
+    // service, approve, consume a card, grant or change the access mode, so
+    // no access mode asks for them. They write their own display records, so
+    // `assistant_team_tools::read_only` (and readOnlyHint) stays false.
+    if super::skill_runs::is_tool(name) {
+        return Some(Read);
+    }
     if account::TOOL_NAMES.contains(&name) {
         return Some(if account::read_only(name) {
             Read
@@ -1019,6 +1026,7 @@ mod access_mode_tests {
             .iter()
             .chain(crate::services::assistant_team_tools::TOOL_NAMES)
             .chain(crate::services::assistant_team_tools::AGENT_TOOL_NAMES)
+            .chain(crate::services::skill_runs::TOOL_NAMES)
             .map(|name| format!("nyxid__{name}"));
         let meta = crate::services::mcp_service::generate_tool_definitions(&[], None)
             .into_iter()
@@ -1080,6 +1088,7 @@ mod access_mode_tests {
             confirmation_policy: Some(crate::models::trigger_schedule::ConfirmationPolicy::Changes),
             report_to: None,
             with_nyxbot: false,
+            skill_runs: Default::default(),
         };
         assert!(webhook_confirmation_required(&chat, false, false));
         chat.confirmation_policy =
@@ -1134,6 +1143,9 @@ pub struct ChatAuthority {
     /// The live turn runs in a personal group chat the owner's NyxBot is a
     /// member of (snapshot taken at admission).
     pub with_nyxbot: bool,
+    /// Skill-card eligibility and thread markers (#2331), computed from the
+    /// rows this authority already loaded. `Default` is ineligible.
+    pub skill_runs: super::skill_runs::ChatContext,
 }
 impl ChatAuthority {
     /// The adapter chooses interaction capability once; approval writers use
@@ -1364,6 +1376,7 @@ async fn notify_nyxbot_denied(
                 ).await?;
                 let message = AssistantMessage {
             supplemental_result_claims: Vec::new(),
+            skill_actions: Vec::new(),
             automation_work: None,
                     execution_task: None,
                     delegated_images: Default::default(),
@@ -1778,6 +1791,7 @@ pub async fn for_key_with_access(
         } else {
             AgentRole::Subagent
         },
+        skill_runs: super::skill_runs::ChatContext::for_row(&conversation, &agent, user, live),
         agent_id: agent.id,
         agent_name: agent.name,
         guest: conversation.guest_turn,
@@ -3378,6 +3392,7 @@ pub(crate) async fn decide_in_session(
             .is_some_and(|turn| !turn.stop_requested),
         report_to,
         with_nyxbot,
+        skill_runs: Default::default(),
         machine_node_ids: Vec::new(),
         saved_login_ids: Vec::new(),
         confirmation_policy: None,
@@ -3569,6 +3584,9 @@ pub(crate) async fn decide_in_session(
         "decided",
     )
     .await?;
+    // A denied Add & start attachment returns its skill card to open (#2331).
+    // Threads without skill activity read nothing more.
+    super::skill_runs::attach::decided_in_session(db, session, &target, &row, allow).await?;
     if allow && row.kind == "skills" && !by_nyxbot {
         // Internal outbox marker: the saved approval always has
         // durable work, even if the deciding process exits before

@@ -806,3 +806,68 @@ async fn machine_declarations_track_instruction_for_each_exact_connection() {
     );
     f.state.db.drop().await.unwrap();
 }
+
+/// #2331: a run started with the skill card's Start button is a NyxID event
+/// turn, never the owner's own message, so it carries no owner instruction.
+/// An organization-owned connection used inside it still asks for the owner's
+/// card, including in Full access.
+#[tokio::test]
+async fn button_started_skill_runs_still_ask_for_organization_connections_in_full_access() {
+    use crate::services::skill_runs::tests as skill;
+    let (f, ornn) = skill::ready("skill_run_org_instruction", &[skill::RESEARCH]).await;
+    activate(&f).await;
+    let owner = org(&f).await;
+    let id = connection(&f, &owner, "github", None).await;
+    mode(&f, AccessMode::Autopilot).await;
+    let card = skill::id(
+        &skill::propose(
+            &f,
+            &ornn,
+            json!({"skill": skill::RESEARCH, "reason": "Fits"}),
+        )
+        .await
+        .unwrap(),
+        0,
+    );
+    skill::press_start(&f, &ornn, &card).await;
+    let started = skill::event_turn(&f).await.unwrap();
+    assert_eq!(skill::runs_of(&f).await.len(), 1);
+    assert!(!started.active_turn.as_ref().unwrap().owner_choice);
+    let chat = skill::chat(&f).await;
+    let decision = check(
+        &f.state.db,
+        &f.state.node_ws_manager,
+        &chat,
+        &id,
+        &owner,
+        &json!({"method":"GET","path":"/user/repos"}),
+        acks::ActionFacts::of(acks::OwnerActionClass::Read),
+        None,
+        "Read selected service",
+        false,
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let refusal = decision
+        .refusal
+        .expect("the organization connection still asks in Full access");
+    let stored = f
+        .state
+        .db
+        .collection::<Document>("assistant_acknowledgements")
+        .find_one(doc! {"_id": refusal["acknowledgement_id"].as_str().unwrap()})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored
+            .get_document("confirmation")
+            .unwrap()
+            .get_str("reason"),
+        Ok("org_connection")
+    );
+    f.state.db.drop().await.unwrap();
+}
