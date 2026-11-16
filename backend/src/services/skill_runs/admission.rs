@@ -1,15 +1,24 @@
-//! Turn admission: carry out queued owner actions and bind the open run, in
+//! Turn admission: carry out queued owner actions (Start, Add & start,
+//! Refresh, Resume, Retry) and bind the open run, in
 //! `begin_owner_turn_in_session`'s transaction. Threads without skill events,
 //! an open run or a pending Add & start continuation return before any read.
+//!
+//! Binding rule: an eligible owner turn (User, Channel or Event origin, no
+//! trigger, automation, invocation, voice, report-to or group) admitted with
+//! the flag on and the fleet ready becomes the only turn allowed to update
+//! the thread's open run; binding reconciles the run's waits first. A turn
+//! admitted otherwise never binds, so it cannot update the run.
 
 use chrono::{DateTime, Utc};
 use mongodb::{
     ClientSession, Database,
     bson::{self, doc},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{PinState, cards, eligible_start, eligible_thread, events, pin_state, runs};
+use super::{
+    PinState, cards, eligible_start, eligible_thread, events, fence, pin_state, runs, steps, waits,
+};
 use crate::{
     errors::AppResult,
     models::{
@@ -19,6 +28,7 @@ use crate::{
             AssistantSkillCard, COLLECTION_NAME as CARDS, CardOutcome, CardStatus, OwnerAction,
             OwnerActionKind, StartKind,
         },
+        assistant_skill_run::{AssistantSkillRun, COLLECTION_NAME as RUNS, MAX_TURN_IDS},
     },
     services::assistant_nyxagent::TurnStart,
 };
@@ -32,8 +42,11 @@ pub(crate) struct Admitted {
     pub owner_action: bool,
     /// Markers for the turn's input message (translated by clients).
     pub actions: Vec<OwnerAction>,
-    /// `assistant_skill_run_started` payloads, audited after the commit.
-    pub audits: Vec<serde_json::Value>,
+    /// Audit records (run started, resumed, retried, step changes), written
+    /// after the commit.
+    pub audits: Vec<(&'static str, Value)>,
+    /// The Resume/Retry duplicate fence for this turn (`retry_digests`).
+    pub retry_digests: Vec<String>,
 }
 
 /// Whether an admission carries queued owner actions: an ordinary event wake
@@ -75,10 +88,7 @@ pub(crate) async fn take_owner_actions_in_session(
     }
     let mut current = Vec::new();
     for event in actions {
-        if events::current_card_in_session(db, session, &row.user_id, &row.id, &event)
-            .await?
-            .is_some()
-        {
+        if events::is_current_in_session(db, session, &row.user_id, &row.id, &event).await? {
             current.push(event);
         }
     }
@@ -136,6 +146,27 @@ pub(crate) async fn admit_in_session(
     for event in events {
         if !events::is_owner_action(&event) {
             admitted.events.push(event);
+            continue;
+        }
+        if events::parse(&event.id).is_some_and(|(kind, _)| events::on_run(kind)) {
+            if !turn {
+                row.pending_events.push(event);
+                continue;
+            }
+            let thread_agent = agent.as_ref().filter(|_| thread);
+            Box::pin(run_action(
+                db,
+                session,
+                owner,
+                row,
+                event,
+                thread_agent,
+                enabled,
+                turn_id,
+                now,
+                &mut admitted,
+            ))
+            .await?;
             continue;
         }
         let Some(card) =
@@ -257,14 +288,204 @@ pub(crate) async fn admit_in_session(
             .actions
             .iter()
             .any(|a| a.run_id.as_deref() == Some(run_id.as_str()))
-        && !runs::bind_in_session(db, session, owner, &row.id, &run_id, turn_id).await?
-        && runs::open_run_in_session(db, session, owner, &row.id)
-            .await?
-            .is_none()
     {
-        row.open_skill_run_id = None;
+        bind(
+            db,
+            session,
+            row,
+            &run_id,
+            turn_id,
+            start.acknowledgement_id.as_deref(),
+            now,
+            &mut admitted.audits,
+        )
+        .await?;
     }
     Ok(admitted)
+}
+
+/// Bind the open run to the admitted turn, applying what the server sees
+/// first: a connect link completed meanwhile, or the continuation of the
+/// exact allowed card, continues its step in this turn.
+#[allow(clippy::too_many_arguments)]
+async fn bind(
+    db: &Database,
+    session: &mut ClientSession,
+    row: &mut AssistantConversation,
+    run_id: &str,
+    turn_id: &str,
+    acknowledgement: Option<&str>,
+    now: DateTime<Utc>,
+    audits: &mut Vec<(&'static str, Value)>,
+) -> AppResult<()> {
+    let run = db
+        .collection::<AssistantSkillRun>(RUNS)
+        .find_one(
+            doc! {"_id": run_id, "user_id": &row.user_id, "conversation_id": &row.id,
+            "open": true},
+        )
+        .session(&mut *session)
+        .await?;
+    let Some(run) = run else {
+        row.open_skill_run_id = runs::open_run_in_session(db, session, &row.user_id, &row.id)
+            .await?
+            .map(|run| run.id);
+        return Ok(());
+    };
+    let mut next = run.clone();
+    // A turn is admitted only when none is live: a run still bound to another
+    // turn lost that turn, which ends first (its running step fails).
+    let mut changed = false;
+    if run
+        .turn_id
+        .as_deref()
+        .is_some_and(|previous| previous != turn_id)
+    {
+        changed |= steps::fold_pending(&mut next);
+        waits::reconcile(
+            db,
+            Some(&mut *session),
+            &mut next,
+            now,
+            waits::Mode::TurnEnd,
+        )
+        .await?;
+        steps::turn_ended(&mut next, Some("turn_lost"), now);
+        next.turn_id = None;
+        changed |= next.steps != run.steps;
+        steps::derive(&mut next, now);
+        if !next.open {
+            steps::bump(&mut next, now);
+            steps::store(db, Some(&mut *session), &run, &next, doc! {}).await?;
+            audits.extend(steps::audits(&run, &next));
+            row.open_skill_run_id = None;
+            return Ok(());
+        }
+    }
+    changed |= waits::reconcile(
+        db,
+        Some(&mut *session),
+        &mut next,
+        now,
+        waits::Mode::Admission { acknowledgement },
+    )
+    .await?;
+    next.turn_id = Some(turn_id.to_owned());
+    remember(&mut next, turn_id);
+    if changed {
+        steps::bump(&mut next, now);
+        steps::store(db, Some(&mut *session), &run, &next, doc! {}).await?;
+        audits.extend(steps::audits(&run, &next));
+        if !next.open {
+            row.open_skill_run_id = None;
+        }
+    } else {
+        db.collection::<AssistantSkillRun>(RUNS)
+            .update_one(
+                doc! {"_id": &run.id, "revision": run.revision},
+                doc! {"$set": {"turn_id": turn_id, "turn_ids": &next.turn_ids}},
+            )
+            .session(&mut *session)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Remember a turn the run executes in (newest kept, bounded).
+fn remember(run: &mut AssistantSkillRun, turn_id: &str) {
+    if !run.turn_ids.iter().any(|id| id == turn_id) {
+        run.turn_ids.push(turn_id.to_owned());
+    }
+    let excess = run.turn_ids.len().saturating_sub(MAX_TURN_IDS);
+    run.turn_ids.drain(..excess);
+}
+
+/// A queued Resume or Retry, carried out in this turn: the same checks as
+/// Start (flag, readiness, eligible thread, the exact pin still attached and
+/// enabled), then the first unfinished step runs again with the duplicate
+/// fence on the turn. A Resume or Retry that can no longer proceed is
+/// cleared, leaving the run as it was.
+#[allow(clippy::too_many_arguments)]
+async fn run_action(
+    db: &Database,
+    session: &mut ClientSession,
+    owner: &str,
+    row: &mut AssistantConversation,
+    event: AgentEvent,
+    agent: Option<&AssistantAgent>,
+    enabled: bool,
+    turn_id: &str,
+    now: DateTime<Utc>,
+    admitted: &mut Admitted,
+) -> AppResult<()> {
+    let Some(run) = events::current_run_in_session(db, session, owner, &row.id, &event).await?
+    else {
+        return Ok(());
+    };
+    let Some((kind, _)) = events::parse(&event.id) else {
+        return Ok(());
+    };
+    let proceed = enabled
+        && agent.is_some_and(|agent| {
+            agent.id == run.agent_id && pin_state(agent, &run.skill) == PinState::Attached
+        });
+    let mut next = run.clone();
+    if !proceed {
+        next.resume_pending = None;
+        steps::bump(&mut next, now);
+        steps::store(
+            db,
+            Some(&mut *session),
+            &run,
+            &next,
+            doc! {"resume_pending.event_id": &event.id},
+        )
+        .await?;
+        if !next.open && row.open_skill_run_id.as_deref() == Some(run.id.as_str()) {
+            row.open_skill_run_id = None;
+        }
+        return Ok(());
+    }
+    let fenced = fence::compute(db, Some(&mut *session), &run).await?;
+    steps::restart(&mut next, now);
+    next.resume_pending = None;
+    next.attempts = run.attempts.max(1) + 1;
+    next.turn_id = Some(turn_id.to_owned());
+    remember(&mut next, turn_id);
+    steps::bump(&mut next, now);
+    if !steps::store(
+        db,
+        Some(&mut *session),
+        &run,
+        &next,
+        doc! {"resume_pending.event_id": &event.id},
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    row.skill_activity = true;
+    row.open_skill_run_id = Some(run.id.clone());
+    admitted.retry_digests.extend(fenced.digests);
+    admitted.owner_action = true;
+    admitted.actions.push(OwnerAction {
+        kind,
+        card_id: run.card_id.clone(),
+        run_id: Some(run.id.clone()),
+    });
+    admitted.audits.extend(steps::audits(&run, &next));
+    admitted.audits.push((
+        "assistant_skill_run_started",
+        json!({
+            "conversation_id": run.conversation_id, "agent_id": run.agent_id,
+            "card_id": run.card_id, "run_id": run.id, "skill_id": run.skill.skill_id,
+            "version": run.skill.version, "steps": run.steps.len(),
+            "start_kind": if kind == OwnerActionKind::Resumed { "resumed" } else { "retried" },
+            "attempt": next.attempts,
+        }),
+    ));
+    admitted.events.push(event);
+    Ok(())
 }
 
 /// A queued owner action that cannot proceed ends its card with a fixed code.
@@ -297,7 +518,7 @@ async fn start_run(
     kind: StartKind,
     turn_id: &str,
     now: DateTime<Utc>,
-    audits: &mut Vec<serde_json::Value>,
+    audits: &mut Vec<(&'static str, Value)>,
 ) -> AppResult<Option<String>> {
     if runs::open_run_in_session(db, session, owner, &row.id)
         .await?
@@ -320,11 +541,14 @@ async fn start_run(
     runs::insert_in_session(db, session, &run).await?;
     row.skill_activity = true;
     row.open_skill_run_id = Some(run_id.clone());
-    audits.push(json!({
-        "conversation_id": run.conversation_id, "agent_id": run.agent_id,
-        "card_id": run.card_id, "run_id": run.id, "skill_id": run.skill.skill_id,
-        "version": run.skill.version, "steps": run.steps.len(),
-        "start_kind": run.start_kind, "attempt": 1,
-    }));
+    audits.push((
+        "assistant_skill_run_started",
+        json!({
+            "conversation_id": run.conversation_id, "agent_id": run.agent_id,
+            "card_id": run.card_id, "run_id": run.id, "skill_id": run.skill.skill_id,
+            "version": run.skill.version, "steps": run.steps.len(),
+            "start_kind": run.start_kind, "attempt": 1,
+        }),
+    ));
     Ok(Some(run_id))
 }

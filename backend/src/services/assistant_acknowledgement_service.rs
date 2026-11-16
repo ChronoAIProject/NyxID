@@ -734,6 +734,7 @@ pub async fn record_auto_allowed_for_activity(
     }
     let now = Utc::now();
     let row = AssistantAcknowledgement {
+        skill_run_id: None,
         activity_execution: None,
         automation_work: chat.automation_work.clone(),
         execution_task: super::execution_permission_dispatch::tasks::child(chat),
@@ -2406,6 +2407,7 @@ async fn prepare_request_candidate(
     let now = Utc::now();
     let orchestrated = !chat.is_orchestrator() && request.kind != "action";
     let candidate = AssistantAcknowledgement {
+        skill_run_id: None,
         activity_execution: None,
         automation_work: chat.automation_work.clone(),
         execution_task: super::execution_permission_dispatch::tasks::child(chat),
@@ -3587,6 +3589,7 @@ pub(crate) async fn decide_in_session(
     // A denied Add & start attachment returns its skill card to open (#2331).
     // Threads without skill activity read nothing more.
     super::skill_runs::attach::decided_in_session(db, session, &target, &row, allow).await?;
+    super::skill_runs::waits::decided_in_session(db, session, &row, allow).await?;
     if allow && row.kind == "skills" && !by_nyxbot {
         // Internal outbox marker: the saved approval always has
         // durable work, even if the deciding process exits before

@@ -373,6 +373,11 @@ pub(crate) async fn owner_denial_decided(
     if row.automation_work.is_some() {
         return;
     }
+    // A denied card that held a skill run step already failed that step
+    // (`declined`); no turn starts just to explain it (#2331).
+    if row.skill_run_id.is_some() {
+        return;
+    }
     if row.decider != "user"
         || row.status != "denied"
         || row.trigger_run_id.is_some()
@@ -1538,6 +1543,7 @@ async fn execute_authorized_tool_impl(
                 // any access mode (#2331).
                 | "propose_skill"
                 | "start_skill"
+                | "skill_step"
         ) {
             let class = acks::classify_owner_action(tool_name, args);
             let facts = if group_delegation || sharing_preview
@@ -1748,7 +1754,7 @@ fn dispatch<'a>(
         "machine_update" => Box::pin(super::machine_update::tool(state, chat, args)),
         "machine_capabilities" => Box::pin(super::machine_access::native(state, chat, args)),
         "machine_pair" => Box::pin(super::machine_setup::pair_tool(state, chat, args)),
-        "propose_skill" | "start_skill" => {
+        "propose_skill" | "start_skill" | "skill_step" => {
             Box::pin(super::assistant_skill_runs::tool(state, chat, name, args))
         }
         _ => Box::pin(async { Err(AppError::NotFound("NyxBot tool not found".into())) }),

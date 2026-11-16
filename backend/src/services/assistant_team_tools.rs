@@ -346,6 +346,16 @@ pub fn schema(name: &str) -> Value {
             json!({"card_id":{"type":"string","minLength":36,"maxLength":36}}),
             vec!["card_id"],
         ),
+        "skill_step" => (
+            json!({
+                "run_id":{"type":"string","minLength":36,"maxLength":36},
+                "step_id":{"type":"string","pattern":"^step-([1-9]|10)$"},
+                "status":{"type":"string","enum":["running","waiting","done","skipped","failed"]},
+                "detail":{"type":"string","minLength":1,
+                    "maxLength":super::skill_runs::steps::MAX_DETAIL_CHARS},
+            }),
+            vec!["run_id", "step_id", "status"],
+        ),
         "get_agent_skills" => (json!({"agent":subagent}), vec!["agent"]),
         "skill_read" => (
             json!({"skill":string(256),"dependency":string(256),"path":string(256),"offset":{"type":"integer","minimum":0,"maximum":8388608}}),
@@ -737,6 +747,9 @@ pub(crate) fn description(name: &str) -> &'static str {
         }
         "propose_skill" => {
             "Show the owner a skill card for a skill with a NYX outline: the skill's own overview and steps, with Start (or Add & start for a skill not attached yet) and Not now. Pass skill (an attached skill's GUID or name; NyxBot may pass an Ornn GUID with the exact version it previewed), up to two alternatives, and reason (one plain line, at most 200 characters). Specialists suggest only their own attached skills. A new suggestion replaces the thread's open cards; a skill the owner put off with Not now is suggested again only when they name it. Never asks for confirmation and never starts anything: in your reply name the skill and say how to start it."
+        }
+        "skill_step" => {
+            "Update one step of this thread's skill run checklist: status running when you begin a step, done when you finish it (skipped if it does not apply), failed if it cannot be done, or waiting when you asked the owner a question. Steps go in order, one at a time. detail is an optional plain line (at most 80 characters) about progress, such as \"reading 3 of 5 pages\"; send it at most every few seconds. A tick only records what you report, never proof an action succeeded. While NyxID waits for the owner on an action card, approval or connection link, only the detail can change. Never asks for confirmation."
         }
         "start_skill" => {
             "Start a skill card the owner picked by reply. Only in a turn started by the owner's own message, for a card shown before that message, when that message names the card's skill or is a plain yes and the card is the only one shown since their previous message. Otherwise ask which skill. The run attaches to this turn. Starting grants nothing: every action still needs its normal confirmation."

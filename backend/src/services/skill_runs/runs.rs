@@ -14,8 +14,8 @@ use crate::{
         assistant_conversation::COLLECTION_NAME as CONVERSATIONS,
         assistant_skill_card::{AssistantSkillCard, StartKind},
         assistant_skill_run::{
-            AssistantSkillRun, COLLECTION_NAME as RUNS, MAX_PER_THREAD, MAX_TURN_IDS, RunState,
-            RunStep, StepState,
+            AssistantSkillRun, COLLECTION_NAME as RUNS, MAX_PER_THREAD, ResumeKind, ResumePending,
+            RunState, RunStep, StepState,
         },
     },
 };
@@ -58,12 +58,18 @@ pub fn new_run(
                 waits: Vec::new(),
                 started_at: (index == 0).then_some(now),
                 ended_at: None,
+                progress_turn: None,
             })
             .collect(),
         turn_id: Some(turn_id.to_owned()),
         started_turn_id: turn_id.to_owned(),
         turn_ids: vec![turn_id.to_owned()],
         resume_pending: None,
+        action_key: None,
+        attempts: 1,
+        pending_detail: None,
+        detail_at: None,
+        wait_check_at: None,
         revision: 1,
         created_at: now,
         updated_at: now,
@@ -168,51 +174,6 @@ pub async fn mark_thread_in_session(
     Ok(())
 }
 
-/// Binding rule: an eligible owner turn admitted with the flag on and the
-/// fleet ready becomes the only turn allowed to update the thread's open
-/// run. A turn admitted while the flag is off never binds, so it cannot
-/// update the run. Binding is not a visible change: no revision bump.
-pub async fn bind_in_session(
-    db: &Database,
-    session: &mut ClientSession,
-    owner: &str,
-    conversation: &str,
-    run_id: &str,
-    turn_id: &str,
-) -> AppResult<bool> {
-    let run = db
-        .collection::<AssistantSkillRun>(RUNS)
-        .find_one(
-            doc! {"_id": run_id, "user_id": owner, "conversation_id": conversation,
-            "open": true},
-        )
-        .session(&mut *session)
-        .await?;
-    let Some(run) = run else {
-        return Ok(false);
-    };
-    let mut turn_ids = run.turn_ids.clone();
-    if !turn_ids.iter().any(|id| id == turn_id) {
-        turn_ids.push(turn_id.to_owned());
-    }
-    let excess = turn_ids.len().saturating_sub(MAX_TURN_IDS);
-    turn_ids.drain(..excess);
-    let previous = run
-        .turn_id
-        .as_deref()
-        .map_or(bson::Bson::Null, |t| t.into());
-    Ok(db
-        .collection::<Document>(RUNS)
-        .update_one(
-            doc! {"_id": run_id, "turn_id": previous, "open": true},
-            doc! {"$set": {"turn_id": turn_id, "turn_ids": turn_ids}},
-        )
-        .session(session)
-        .await?
-        .modified_count
-        == 1)
-}
-
 pub async fn get(
     db: &Database,
     owner: &str,
@@ -245,4 +206,224 @@ pub async fn for_history(
         .await?
         .try_collect()
         .await?)
+}
+
+/// What a human Stop, Resume or Retry did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunOutcome {
+    Stopped,
+    AlreadyEnded,
+    Queued,
+    AlreadyQueued,
+    Stale,
+    RunOpen,
+}
+
+impl RunOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::AlreadyEnded => "already_ended",
+            Self::Queued => "queued",
+            Self::AlreadyQueued => "already_queued",
+            Self::Stale => "stale",
+            Self::RunOpen => "run_open",
+        }
+    }
+}
+
+/// What a Stop committed.
+pub struct Stopped {
+    /// The live turn the run was bound to; the caller stops it too.
+    pub turn_id: Option<String>,
+    pub audits: Vec<(&'static str, serde_json::Value)>,
+}
+
+/// Stop (no flag or readiness needed): in one transaction the run and its
+/// running, waiting and paused steps become cancelled, its queued Resume or
+/// Retry is dropped and the thread's marker clears. Nothing resumes by
+/// itself. `None`: the run had already ended.
+pub async fn stop(
+    db: &Database,
+    owner: &str,
+    conversation: &str,
+    run_id: &str,
+) -> AppResult<Option<Stopped>> {
+    let db_tx = db.clone();
+    let (owner, conversation, run_id) =
+        (owner.to_owned(), conversation.to_owned(), run_id.to_owned());
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .and_run2(async move |session| {
+            let operation: AppResult<Option<Stopped>> = Box::pin(async {
+                let Some(run) = db_tx
+                    .collection::<AssistantSkillRun>(RUNS)
+                    .find_one(doc! {"_id": &run_id, "user_id": &owner,
+                    "conversation_id": &conversation})
+                    .session(&mut *session)
+                    .await?
+                else {
+                    return Err(AppError::NotFound("Skill run not found".into()));
+                };
+                if !run.open {
+                    return Ok(None);
+                }
+                let now = Utc::now();
+                let mut next = run.clone();
+                super::steps::fold_pending(&mut next);
+                super::steps::cancel(&mut next, now, super::steps::code::STOPPED);
+                let turn_id = next.turn_id.take();
+                super::steps::bump(&mut next, now);
+                if !super::steps::store(&db_tx, Some(&mut *session), &run, &next, doc! {}).await? {
+                    return Err(AppError::Conflict(
+                        "The skill run changed; try Stop again".into(),
+                    ));
+                }
+                let queued = bson::Regex {
+                    pattern: format!("^skill-(resume|retry):{}:", next.id),
+                    options: String::new(),
+                };
+                db_tx
+                    .collection::<Document>(CONVERSATIONS)
+                    .update_one(
+                        doc! {"_id": &conversation, "user_id": &owner},
+                        doc! {"$pull": {"pending_events": {"kind": super::EVENT_KIND,
+                        "id": queued}}},
+                    )
+                    .session(&mut *session)
+                    .await?;
+                super::steps::clear_marker(&db_tx, Some(&mut *session), &next).await?;
+                let audits = super::steps::audits(&run, &next);
+                Ok(Some(Stopped { turn_id, audits }))
+            })
+            .await;
+            super::super::api_key_mutation_service::transaction_result(operation)
+        })
+        .await
+        .map_err(super::super::api_key_mutation_service::map_transaction_error)
+}
+
+/// Resume and Retry recheck the run's exact pins and the person's access the
+/// way Start does. `Some(reason)`: the run can no longer continue as it was.
+pub async fn check_pins(
+    reader: &impl super::super::agent_skill_service::OrnnReader,
+    agent: &crate::models::assistant_agent::AssistantAgent,
+    run: &AssistantSkillRun,
+) -> AppResult<Option<crate::models::assistant_skill_card::CardOutcome>> {
+    use super::PinState;
+    use crate::models::assistant_skill_card::CardOutcome;
+    match super::pin_state(agent, &run.skill) {
+        PinState::Attached => {}
+        PinState::Changed => return Ok(Some(CardOutcome::PinChanged)),
+        PinState::Disabled => return Ok(Some(CardOutcome::PinDisabled)),
+        PinState::NotAttached => return Ok(Some(CardOutcome::PinRemoved)),
+    }
+    match Box::pin(super::super::agent_skill_service::exact_outline(
+        reader, &run.skill,
+    ))
+    .await
+    {
+        Ok(Some(outline)) => {
+            let outline = super::stored_outline(outline);
+            let same = outline.steps.len() == run.steps.len()
+                && outline
+                    .steps
+                    .iter()
+                    .zip(&run.steps)
+                    .all(|(step, ran)| step.id == ran.id && step.title == ran.title);
+            Ok((!same).then_some(CardOutcome::OutlineChanged))
+        }
+        Ok(None) => Ok(Some(CardOutcome::OutlineChanged)),
+        Err(super::super::agent_skill_service::PreviewFailure::Mismatch(_)) => {
+            Ok(Some(CardOutcome::Unreadable))
+        }
+        Err(super::super::agent_skill_service::PreviewFailure::Read(error)) => {
+            if super::cards::denial(&error) {
+                Ok(Some(CardOutcome::AccessLost))
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Queue a human Resume (paused or cancelled run) or Retry (failed run): the
+/// run's `resume_pending` (fenced by the idempotency key) and its owner-action
+/// event commit together; the run counts as open so no other run starts
+/// meanwhile. The caller wakes the thread.
+pub async fn queue_resume(
+    db: &Database,
+    run: &AssistantSkillRun,
+    kind: ResumeKind,
+    key: &str,
+) -> AppResult<RunOutcome> {
+    let action = match kind {
+        ResumeKind::Resume => crate::models::assistant_skill_card::OwnerActionKind::Resumed,
+        ResumeKind::Retry => crate::models::assistant_skill_card::OwnerActionKind::Retried,
+    };
+    let event = super::events::event(action, &run.id, run.revision + 1);
+    let now = Utc::now();
+    let mut next = run.clone();
+    next.resume_pending = Some(ResumePending {
+        key: key.to_owned(),
+        kind,
+        event_id: event.id.clone(),
+    });
+    next.action_key = Some(key.to_owned());
+    super::steps::bump(&mut next, now);
+    let db_tx = db.clone();
+    let before = run.clone();
+    let mut session = db.client().start_session().await?;
+    let queued = session
+        .start_transaction()
+        .and_run2(async move |session| {
+            let operation: AppResult<bool> = Box::pin(async {
+                if !super::steps::store(
+                    &db_tx,
+                    Some(&mut *session),
+                    &before,
+                    &next,
+                    doc! {"resume_pending": {"$exists": false}},
+                )
+                .await?
+                {
+                    return Ok(false);
+                }
+                super::cards::queue_event_in_session(
+                    &db_tx,
+                    session,
+                    &before.user_id,
+                    &before.conversation_id,
+                    &event,
+                )
+                .await?;
+                // Pressing Resume or Retry is an app interaction: a later
+                // answer belongs in the app.
+                db_tx
+                    .collection::<Document>(CONVERSATIONS)
+                    .update_one(
+                        doc! {"_id": &before.conversation_id, "user_id": &before.user_id},
+                        doc! {"$set": {"skill_activity": true, "open_skill_run_id": &before.id,
+                        "reply_channel": bson::Bson::Null}},
+                    )
+                    .session(&mut *session)
+                    .await?;
+                Ok(true)
+            })
+            .await;
+            super::super::api_key_mutation_service::transaction_result(operation)
+        })
+        .await
+        .map_err(super::super::api_key_mutation_service::map_transaction_error);
+    match queued {
+        Ok(true) => Ok(RunOutcome::Queued),
+        Ok(false) => Ok(RunOutcome::AlreadyQueued),
+        Err(AppError::DatabaseError(error))
+            if super::super::assistant_team_service::is_duplicate(&error) =>
+        {
+            Ok(RunOutcome::RunOpen)
+        }
+        Err(error) => Err(error),
+    }
 }

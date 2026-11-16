@@ -1161,6 +1161,7 @@ async fn confirmation_waits_and_resumes(kind: &str) {
         .db
         .collection::<AssistantAcknowledgement>(ACKS)
         .insert_one(AssistantAcknowledgement {
+            skill_run_id: None,
             activity_execution: None,
             automation_work: None,
             execution_task: None,

@@ -3077,7 +3077,9 @@ pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde
         }
         // Display records only (#2331): not read-only, never destructive or
         // open-world.
-        "nyxid__propose_skill" | "nyxid__start_skill" => (false, false, false),
+        "nyxid__propose_skill" | "nyxid__start_skill" | "nyxid__skill_step" => {
+            (false, false, false)
+        }
         "nyx__search_tools"
         | "nyx__discover_services"
         | "nyx__list_connected_services"
@@ -3132,6 +3134,7 @@ pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
         "nyxid__read_tool_result" => "Read a retained tool result",
         "nyxid__propose_skill" => "Propose a skill card",
         "nyxid__start_skill" => "Start a proposed skill",
+        "nyxid__skill_step" => "Update a skill step",
         "nyx__resource_get" => "Retrieve a source image",
         "nyx__search_tools" => "Search service tools",
         "nyx__call_tool" => "Call a service tool",

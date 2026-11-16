@@ -111,6 +111,10 @@ async fn bind_inner(
     mut session: Option<&mut ClientSession>,
     publish_flags: bool,
 ) -> AppResult<Option<ActivityBinding>> {
+    // A card or approval raised by a skill run's bound turn holds the run's
+    // step; using the decision continues it (#2331). No read without an open
+    // run on this thread.
+    super::skill_runs::waits::bound(db, chat, kind, id, executing, session.as_deref_mut()).await?;
     let Some(execution) = execution(chat) else {
         return Ok(None);
     };

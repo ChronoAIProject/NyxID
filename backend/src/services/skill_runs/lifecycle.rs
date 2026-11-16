@@ -13,7 +13,9 @@ use mongodb::{
     bson::{self, Document, doc},
 };
 
-use super::{cards, events};
+use serde_json::Value;
+
+use super::{cards, events, steps, waits};
 use crate::{
     errors::AppResult,
     models::{
@@ -25,7 +27,7 @@ use crate::{
         assistant_skill_card::{
             AssistantSkillCard, AttachAttempt, COLLECTION_NAME as CARDS, CardOutcome, CardStatus,
         },
-        assistant_skill_run::COLLECTION_NAME as RUNS,
+        assistant_skill_run::{AssistantSkillRun, COLLECTION_NAME as RUNS},
     },
 };
 
@@ -61,17 +63,138 @@ fn decision(ack: Option<&AssistantAcknowledgement>, now: DateTime<Utc>) -> CardD
 
 /// Turn settlement (and the admission reclaim of a lost turn), inside the
 /// settlement transaction. `row` is the conversation settlement writes back,
-/// so queued events dropped here are dropped with the commit.
+/// so queued events dropped here are dropped with the commit. Returns the
+/// run's audit records, written by the caller after the commit.
 pub(crate) async fn settle_in_session(
     db: &Database,
     session: &mut ClientSession,
     row: &mut AssistantConversation,
     turn: &ActiveTurn,
     error: Option<&str>,
-) -> AppResult<()> {
-    if !row.skill_activity {
-        return Ok(());
+) -> AppResult<Vec<(&'static str, Value)>> {
+    let mut audits = Vec::new();
+    if row.skill_activity {
+        settle_cards_in_session(db, session, row, turn, error).await?;
     }
+    if row.open_skill_run_id.is_some() {
+        settle_run_in_session(db, session, row, turn, error, &mut audits).await?;
+    }
+    Ok(audits)
+}
+
+/// The thread's open run when a turn ends. Only the turn the run is bound to
+/// changes its steps: Stop cancels it, a failed or lost turn fails the
+/// running step, a normal end pauses it (waits keep waiting; a proxy approval
+/// still pending expires). Stop also drops the run's queued Resume or Retry.
+async fn settle_run_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    row: &mut AssistantConversation,
+    turn: &ActiveTurn,
+    error: Option<&str>,
+    audits: &mut Vec<(&'static str, Value)>,
+) -> AppResult<()> {
+    let Some(run_id) = row.open_skill_run_id.clone() else {
+        return Ok(());
+    };
+    let run = db
+        .collection::<AssistantSkillRun>(RUNS)
+        .find_one(doc! {"_id": &run_id, "user_id": &row.user_id, "conversation_id": &row.id})
+        .session(&mut *session)
+        .await?;
+    let Some(run) = run.filter(|run| run.open) else {
+        row.open_skill_run_id = None;
+        return Ok(());
+    };
+    let now = Utc::now();
+    let stopped = error == Some("cancelled");
+    let bound = run.turn_id.as_deref() == Some(turn.turn_id.as_str());
+    let mut next = run.clone();
+    let mut visible = false;
+    if stopped && events::drop_for_run(&mut row.pending_events, &run.id) {
+        next.resume_pending = None;
+        visible = true;
+    }
+    if stopped && next.resume_pending.take().is_some() {
+        visible = true;
+    }
+    if bound {
+        visible |= steps::fold_pending(&mut next);
+        if stopped {
+            steps::cancel(&mut next, now, steps::code::STOPPED);
+        } else {
+            waits::reconcile(
+                db,
+                Some(&mut *session),
+                &mut next,
+                now,
+                waits::Mode::TurnEnd,
+            )
+            .await?;
+            steps::turn_ended(&mut next, error, now);
+        }
+        next.turn_id = None;
+        visible |= next.steps != run.steps || next.state != run.state;
+    }
+    if visible {
+        steps::bump(&mut next, now);
+        steps::store(db, Some(&mut *session), &run, &next, doc! {}).await?;
+        audits.extend(steps::audits(&run, &next));
+    } else if bound {
+        db.collection::<Document>(RUNS)
+            .update_one(
+                doc! {"_id": &run.id, "revision": run.revision},
+                doc! {"$set": {"turn_id": bson::Bson::Null}},
+            )
+            .session(&mut *session)
+            .await?;
+    }
+    if !next.open {
+        row.open_skill_run_id = None;
+    }
+    Ok(())
+}
+
+/// Destroying an agent (its threads become read-only) cancels its open runs
+/// and clears their markers, in the destroy transaction: no run stays open
+/// on a thread that can never run again. Returns the audit records.
+pub(crate) async fn agent_destroyed_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    agent_id: &str,
+) -> AppResult<Vec<(&'static str, Value)>> {
+    let open: Vec<AssistantSkillRun> = db
+        .collection::<AssistantSkillRun>(RUNS)
+        .find(doc! {"agent_id": agent_id, "open": true})
+        .session(&mut *session)
+        .await?
+        .stream(&mut *session)
+        .try_collect()
+        .await?;
+    let now = Utc::now();
+    let mut audits = Vec::new();
+    for run in open {
+        let mut next = run.clone();
+        steps::fold_pending(&mut next);
+        steps::cancel(&mut next, now, steps::code::AGENT_UNAVAILABLE);
+        next.turn_id = None;
+        steps::bump(&mut next, now);
+        if steps::store(db, Some(&mut *session), &run, &next, doc! {}).await? {
+            steps::clear_marker(db, Some(&mut *session), &next).await?;
+            audits.extend(steps::audits(&run, &next));
+        }
+    }
+    Ok(audits)
+}
+
+/// Cards in flight when a turn ends (A1).
+async fn settle_cards_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    row: &mut AssistantConversation,
+    turn: &ActiveTurn,
+    error: Option<&str>,
+) -> AppResult<()> {
     let pending: Vec<AssistantSkillCard> = db
         .collection::<AssistantSkillCard>(CARDS)
         .find(doc! {"user_id": &row.user_id, "conversation_id": &row.id,
@@ -221,17 +344,113 @@ fn after(db: &Database, walk: Walk, mut filter: Document) -> Document {
     filter
 }
 
-/// Backstops for in-flight cards and the thread markers, from the existing
-/// assistant sweep. Each tick reads one batch per walk through the new
-/// collections' indexes and writes only where a record needs a change.
-pub async fn sweep(db: &Database) -> AppResult<()> {
-    sweep_batch(db, SWEEP_LIMIT).await
+/// The marker walks repair a state only an old binary can create, so they
+/// run on every `MARKER_EVERY`th tick (the first tick included).
+pub(crate) const MARKER_EVERY: u64 = 20;
+
+/// Per-database sweep tick counters (progress only, like the positions).
+static TICKS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn tick(db: &Database) -> u64 {
+    TICKS.lock().map_or(0, |mut ticks| {
+        let counter = ticks.entry(db.name().to_owned()).or_insert(0);
+        let current = *counter;
+        *counter = counter.wrapping_add(1);
+        current
+    })
 }
 
-pub(crate) async fn sweep_batch(db: &Database, limit: i64) -> AppResult<()> {
+/// Backstops from the existing assistant sweep. Every tick: in-flight cards,
+/// run waits due for a recheck, and held details whose window ended. Every
+/// `MARKER_EVERY`th tick: the marker walks. Each walk reads one bounded batch
+/// through the new collections' indexes and writes only where a record needs
+/// a change.
+pub async fn sweep(db: &Database) -> AppResult<()> {
+    let markers = tick(db).is_multiple_of(MARKER_EVERY);
+    every_tick(db, SWEEP_LIMIT).await?;
+    if markers {
+        sweep_markers(db, SWEEP_LIMIT).await?;
+    }
+    Ok(())
+}
+
+async fn every_tick(db: &Database, limit: i64) -> AppResult<()> {
     in_flight(db, limit).await?;
+    run_waits(db, limit).await?;
+    steps::flush_due(db, limit).await
+}
+
+/// Both marker walks (one batch each).
+pub(crate) async fn sweep_markers(db: &Database, limit: i64) -> AppResult<()> {
     restore_run_markers(db, limit).await?;
     restore_card_markers(db, limit).await
+}
+
+/// Every walk at once (tests use a small `limit`).
+#[cfg(test)]
+pub(crate) async fn sweep_batch(db: &Database, limit: i64) -> AppResult<()> {
+    every_tick(db, limit).await?;
+    sweep_markers(db, limit).await
+}
+
+/// Runs whose server waits are due for a recheck (an expiry, or a
+/// connect link's status): what the server sees is applied without waking
+/// anything. A recheck that changes nothing only moves `wait_check_at`.
+async fn run_waits(db: &Database, limit: i64) -> AppResult<()> {
+    let now = Utc::now();
+    let due: Vec<AssistantSkillRun> = db
+        .collection::<AssistantSkillRun>(RUNS)
+        .find(doc! {"wait_check_at": {"$lte": bson::DateTime::from_chrono(now)}})
+        .sort(doc! {"wait_check_at": 1})
+        .limit(limit)
+        .await?
+        .try_collect()
+        .await?;
+    for run in due {
+        let mut next = run.clone();
+        if waits::reconcile(db, None, &mut next, now, waits::Mode::Background).await? {
+            steps::bump(&mut next, now);
+            if steps::store(db, None, &run, &next, doc! {}).await? {
+                steps::clear_marker(db, None, &next).await?;
+                steps::emit(db, &run.user_id, None, &steps::audits(&run, &next)).await;
+            }
+        } else {
+            steps::derive(&mut next, now);
+            db.collection::<Document>(RUNS)
+                .update_one(
+                    doc! {"_id": &run.id, "revision": run.revision},
+                    doc! {"$set": {"wait_check_at": next
+                    .wait_check_at
+                    .map_or(bson::Bson::Null, |at| bson::DateTime::from_chrono(at).into())}},
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// A run left bound to a turn that no longer exists (an old binary settled
+/// it without the hook) ends that turn as lost, so nothing stays running.
+async fn settle_lost(db: &Database, owner: &str, run_id: &str, turn: &str) -> AppResult<()> {
+    let Some(run) = db
+        .collection::<AssistantSkillRun>(RUNS)
+        .find_one(doc! {"_id": run_id, "user_id": owner, "turn_id": turn, "open": true})
+        .await?
+    else {
+        return Ok(());
+    };
+    let now = Utc::now();
+    let mut next = run.clone();
+    steps::fold_pending(&mut next);
+    waits::reconcile(db, None, &mut next, now, waits::Mode::TurnEnd).await?;
+    steps::turn_ended(&mut next, Some("turn_lost"), now);
+    next.turn_id = None;
+    steps::bump(&mut next, now);
+    if steps::store(db, None, &run, &next, doc! {"turn_id": turn}).await? {
+        steps::clear_marker(db, None, &next).await?;
+        steps::emit(db, owner, None, &steps::audits(&run, &next)).await;
+    }
+    Ok(())
 }
 
 /// In-flight cards (one per thread, walked by `conversation_id` on the
@@ -348,7 +567,7 @@ async fn restore_run_markers(db: &Database, limit: i64) -> AppResult<()> {
         .find(after(db, Walk::RunMarkers, doc! {"open": true}))
         .sort(doc! {"conversation_id": 1})
         .limit(limit)
-        .projection(doc! {"_id": 1, "user_id": 1, "conversation_id": 1})
+        .projection(doc! {"_id": 1, "user_id": 1, "conversation_id": 1, "turn_id": 1})
         .await?
         .try_collect()
         .await?;
@@ -369,7 +588,10 @@ async fn restore_run_markers(db: &Database, limit: i64) -> AppResult<()> {
     let rows: Vec<Document> = db
         .collection::<Document>(CONVERSATIONS)
         .find(doc! {"_id": {"$in": ids.clone()}})
-        .projection(doc! {"user_id": 1, "skill_activity": 1, "open_skill_run_id": 1})
+        .projection(
+            doc! {"user_id": 1, "skill_activity": 1, "open_skill_run_id": 1,
+            "active_turn.turn_id": 1},
+        )
         .await?
         .try_collect()
         .await?;
@@ -387,6 +609,16 @@ async fn restore_run_markers(db: &Database, limit: i64) -> AppResult<()> {
         let Some(row) = marked.filter(|row| row.get_str("user_id").ok() == Some(owner)) else {
             continue;
         };
+        let live = row
+            .get_document("active_turn")
+            .ok()
+            .and_then(|turn| turn.get_str("turn_id").ok());
+        if let Ok(bound) = run.get_str("turn_id")
+            && live != Some(bound)
+        {
+            settle_lost(db, owner, id, bound).await?;
+            continue;
+        }
         if row.get_bool("skill_activity").ok() == Some(true)
             && row.get_str("open_skill_run_id").ok() == Some(id)
         {
@@ -404,6 +636,25 @@ async fn restore_run_markers(db: &Database, limit: i64) -> AppResult<()> {
     Ok(())
 }
 
+/// The next `limit` distinct card-holding threads after `after`, ascending.
+/// `$sort` then `$group` on the `{conversation_id, status}` index is a
+/// streaming distinct scan, and the final `$limit` stops it: the keys
+/// examined stay within a small multiple of `limit`, however many threads
+/// hold cards (asserted with `explain` in the tests). No `$sort` may follow
+/// the `$group`: that would make the scan read every remaining thread.
+pub(crate) fn card_marker_pipeline(after: Option<&str>, limit: i64) -> Vec<Document> {
+    let filter = after.map_or_else(
+        Document::new,
+        |after| doc! {"conversation_id": {"$gt": after}},
+    );
+    vec![
+        doc! {"$match": filter},
+        doc! {"$sort": {"conversation_id": 1}},
+        doc! {"$group": {"_id": "$conversation_id"}},
+        doc! {"$limit": limit},
+    ]
+}
+
 /// Every thread with cards keeps `skill_activity`, so history and the hooks
 /// find them. One batch of distinct threads with cards (grouped by
 /// `conversation_id` on the conversation/status index, so a tick covers
@@ -412,13 +663,10 @@ async fn restore_run_markers(db: &Database, limit: i64) -> AppResult<()> {
 async fn restore_card_markers(db: &Database, limit: i64) -> AppResult<()> {
     let batch: Vec<Document> = db
         .collection::<Document>(CARDS)
-        .aggregate(vec![
-            doc! {"$match": after(db, Walk::CardMarkers, doc! {})},
-            doc! {"$sort": {"conversation_id": 1}},
-            doc! {"$group": {"_id": "$conversation_id"}},
-            doc! {"$sort": {"_id": 1}},
-            doc! {"$limit": limit},
-        ])
+        .aggregate(card_marker_pipeline(
+            position(db, Walk::CardMarkers).as_deref(),
+            limit,
+        ))
         .await?
         .try_collect()
         .await?;

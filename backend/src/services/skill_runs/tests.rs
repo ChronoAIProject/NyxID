@@ -35,17 +35,17 @@ use std::{
 };
 
 pub(crate) const RESEARCH: &str = "6f4c1d3e-1111-4222-8333-944455556666";
-const FIRECRAWL: &str = "7f4c1d3e-1111-4222-8333-944455556666";
-const GITHUB: &str = "9f4c1d3e-1111-4222-8333-944455556666";
-const LEGACY: &str = "8f4c1d3e-1111-4222-8333-944455556666";
+pub(crate) const FIRECRAWL: &str = "7f4c1d3e-1111-4222-8333-944455556666";
+pub(crate) const GITHUB: &str = "9f4c1d3e-1111-4222-8333-944455556666";
+pub(crate) const LEGACY: &str = "8f4c1d3e-1111-4222-8333-944455556666";
 
-fn outline_md(subject: &str) -> String {
+pub(crate) fn outline_md(subject: &str) -> String {
     format!(
         "---\nname: x\ndescription: d\n---\n## Overview\nYou get one {subject}.\n\n## Approach\n1. **Agree the question.** I restate the topic.\n   Asks you\n2. **Research it.** I read the most relevant pages.\n3. **Open the issue.** I create it and send you the link.\n\n## Needs and produces\nNeeds: GitHub.\nProduces: one {subject}.\n\n## Details\nUse the existing tools.\n"
     )
 }
 
-fn archive(skill_md: &str) -> Vec<u8> {
+pub(crate) fn archive(skill_md: &str) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file("SKILL.md", zip::write::SimpleFileOptions::default())
         .unwrap();
@@ -91,7 +91,7 @@ impl Ornn {
         ornn
     }
 
-    fn publish(&self, id: &str, name: &str, version: &str, skill_md: &str) {
+    pub(crate) fn publish(&self, id: &str, name: &str, version: &str, skill_md: &str) {
         self.packages.lock().unwrap().insert(
             id.into(),
             Package {
@@ -160,7 +160,7 @@ pub(crate) async fn enable(f: &Fixture) {
     .unwrap();
 }
 
-async fn disable(f: &Fixture) {
+pub(crate) async fn disable(f: &Fixture) {
     set_platform_override(
         &f.state.db,
         SKILL_RUNS_FLAG_KEY,
@@ -228,7 +228,7 @@ pub(crate) async fn settle(f: &Fixture, error: Option<&'static str>) {
     .unwrap();
 }
 
-fn request(f: &Fixture, text: &str) -> engine::TurnRequest {
+pub(crate) fn request(f: &Fixture, text: &str) -> engine::TurnRequest {
     engine::TurnRequest {
         acknowledgement_id: None,
         retry_of: None,
@@ -274,7 +274,7 @@ pub(crate) async fn propose(f: &Fixture, ornn: &Ornn, args: Value) -> Result<Val
     .unwrap()
 }
 
-async fn start_reply(f: &Fixture, ornn: &Ornn, card: &str) -> Result<Value, Value> {
+pub(crate) async fn start_reply(f: &Fixture, ornn: &Ornn, card: &str) -> Result<Value, Value> {
     let chat = chat(f).await;
     let agent = agent(f).await;
     cards::start_by_reply(&f.state.db, ornn, ornn, &chat, &agent, card)
@@ -333,7 +333,7 @@ pub(crate) async fn ready(name: &str, attached: &[&str]) -> (Fixture, Ornn) {
     (f, ornn)
 }
 
-async fn audits(f: &Fixture, event: &str) -> Vec<AuditLog> {
+pub(crate) async fn audits(f: &Fixture, event: &str) -> Vec<AuditLog> {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     f.state
         .db
@@ -1085,7 +1085,7 @@ async fn start_checks_refuse_stale_cards_and_never_swap_versions() {
 // ── Add & start ─────────────────────────────────────────────────────────
 
 /// Press Add & start and admit the event turn that carries it.
-async fn add_and_start(f: &Fixture, ornn: &Ornn) -> String {
+pub(crate) async fn add_and_start(f: &Fixture, ornn: &Ornn) -> String {
     let card_id = id(
         &propose(
             f,
@@ -1111,7 +1111,7 @@ async fn add_and_start(f: &Fixture, ornn: &Ornn) -> String {
 }
 
 /// The `set_agent_skills` call NyxBot makes, with its Add & start chain.
-async fn attach_call(
+pub(crate) async fn attach_call(
     f: &Fixture,
     ornn: &Ornn,
     selection: &Selection,
@@ -1155,7 +1155,7 @@ async fn attach_call(
     }
 }
 
-async fn exact(f: &Fixture, ornn: &Ornn) -> Selection {
+pub(crate) async fn exact(f: &Fixture, ornn: &Ornn) -> Selection {
     let agent = agent(f).await;
     let mut skills = agent.skills.clone();
     skills.push(ornn.reference(FIRECRAWL));
@@ -1165,7 +1165,7 @@ async fn exact(f: &Fixture, ornn: &Ornn) -> Selection {
     }
 }
 
-async fn set_mode(f: &Fixture, mode: crate::models::assistant_settings::AccessMode) {
+pub(crate) async fn set_mode(f: &Fixture, mode: crate::models::assistant_settings::AccessMode) {
     crate::services::assistant_settings_service::update(
         &f.state.db,
         &f.owner,
@@ -1500,21 +1500,33 @@ async fn only_flag_on_eligible_owner_turns_bind_the_open_run() {
         .as_str()
         .unwrap()
         .to_owned();
+    // The starting turn ends (its running step pauses), then the next
+    // eligible owner turn binds the run.
+    settle(&f, None).await;
+    let settled = runs::get(&f.state.db, &f.owner, &f.row.id, &run_id)
+        .await
+        .unwrap()
+        .unwrap();
     let next = owner_turn(&f, "go on").await;
     let run = runs::get(&f.state.db, &f.owner, &f.row.id, &run_id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(run.turn_id, next.active_turn.map(|t| t.turn_id));
-    assert_eq!(run.revision, 1, "binding is not a visible change");
+    assert_eq!(
+        run.revision, settled.revision,
+        "binding is not a visible change"
+    );
     disable(&f).await;
     let off = owner_turn(&f, "and now?").await;
     let still = runs::get(&f.state.db, &f.owner, &f.row.id, &run_id)
         .await
         .unwrap()
         .unwrap();
+    // The bound turn's settlement unbound the run; the flag-off turn never
+    // binds it, so it cannot update it.
     assert_ne!(still.turn_id, off.active_turn.map(|t| t.turn_id));
-    assert_eq!(still.turn_id, run.turn_id, "a flag-off turn never binds");
+    assert_eq!(still.turn_id, None, "a flag-off turn never binds");
     f.state.db.drop().await.unwrap();
 }
 
@@ -1786,7 +1798,11 @@ async fn flag_off_tools_instructions_and_results_are_unchanged() {
         ""
     );
     // A call to a new name takes the same path as any unknown name.
-    for name in ["nyxid__propose_skill", "nyxid__start_skill"] {
+    for name in [
+        "nyxid__propose_skill",
+        "nyxid__start_skill",
+        "nyxid__skill_step",
+    ] {
         assert!(!offered(&f.state.db, Some(&chat), name).await);
         let tools = f.tools();
         let unknown = tools
@@ -1836,7 +1852,7 @@ async fn new_work_needs_every_replica_ready() {
 }
 
 /// A client recording every command it starts, on the fixture's database.
-async fn monitored(
+pub(crate) async fn monitored(
     f: &Fixture,
     name: &str,
 ) -> (
@@ -1860,7 +1876,7 @@ async fn monitored(
 }
 
 /// `(command name, collection)` of the recorded commands that target `collection`.
-fn commands_on(
+pub(crate) fn commands_on(
     commands: &std::sync::Arc<Mutex<Vec<bson::Document>>>,
     collection: &str,
 ) -> Vec<String> {
@@ -1914,6 +1930,20 @@ async fn a_flag_on_thread_without_cards_or_runs_issues_no_skill_commands() {
     .await
     .unwrap();
     assert!(cards.is_empty() && runs.is_empty());
+    // The trusted gate binder and the connect-link hook (no open run).
+    crate::services::assistant_activity_decision::bind(
+        &db,
+        &chat,
+        "acknowledgement",
+        &uuid::Uuid::new_v4().to_string(),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    waits::connect_link(&db, &chat, &uuid::Uuid::new_v4().to_string())
+        .await
+        .unwrap();
     assert!(
         attach::candidate(
             &db,
@@ -2166,7 +2196,7 @@ async fn in_flight_cards_survive_unrelated_failures_and_end_when_unavailable() {
 
 /// Propose and press Start while the proposing turn runs, then let that turn
 /// end: the Start is queued and its card is `starting`.
-async fn queued_start(f: &Fixture, ornn: &Ornn) -> (String, String) {
+pub(crate) async fn queued_start(f: &Fixture, ornn: &Ornn) -> (String, String) {
     let card_id = id(
         &propose(f, ornn, json!({"skill": RESEARCH, "reason": "Fits"}))
             .await
@@ -2180,7 +2210,7 @@ async fn queued_start(f: &Fixture, ornn: &Ornn) -> (String, String) {
 }
 
 /// The Start is still waiting: card `starting`, event queued, no run.
-async fn still_queued(f: &Fixture, card_id: &str, event: &str) {
+pub(crate) async fn still_queued(f: &Fixture, card_id: &str, event: &str) {
     assert_eq!(card(f, card_id).await.status, CardStatus::Starting);
     assert!(
         row(f).await.pending_events.iter().any(|e| e.id == event),
@@ -2190,7 +2220,7 @@ async fn still_queued(f: &Fixture, card_id: &str, event: &str) {
 }
 
 /// The thread's next wake carries the Start alone and runs it there.
-async fn runs_in_next_wake(f: &Fixture, card_id: &str, event: &str) -> String {
+pub(crate) async fn runs_in_next_wake(f: &Fixture, card_id: &str, event: &str) -> String {
     let admitted = event_turn(f).await.unwrap();
     let turn = admitted.active_turn.unwrap();
     assert_eq!(
@@ -2207,7 +2237,7 @@ async fn runs_in_next_wake(f: &Fixture, card_id: &str, event: &str) -> String {
     turn.turn_id
 }
 
-async fn voice_turn(f: &Fixture, text: &str) -> AssistantConversation {
+pub(crate) async fn voice_turn(f: &Fixture, text: &str) -> AssistantConversation {
     use crate::services::assistant_voice as voice;
     voice::ensure_indexes(&f.state.db).await.unwrap();
     set_platform_override(
@@ -2674,7 +2704,7 @@ async fn a_dismissed_card_outlives_newer_replaced_cards_and_keeps_not_now() {
 
 /// Copies of the fixture's conversation (real model struct) under new IDs,
 /// without skill markers, as an old writer would leave them.
-async fn unmarked_threads(f: &Fixture, count: usize) -> Vec<AssistantConversation> {
+pub(crate) async fn unmarked_threads(f: &Fixture, count: usize) -> Vec<AssistantConversation> {
     let mut template = row(f).await;
     template.skill_activity = false;
     template.open_skill_run_id = None;
@@ -2696,7 +2726,7 @@ async fn unmarked_threads(f: &Fixture, count: usize) -> Vec<AssistantConversatio
 }
 
 /// The proposed card as a template for records in other threads.
-fn card_in(template: &AssistantSkillCard, conversation: &str) -> AssistantSkillCard {
+pub(crate) fn card_in(template: &AssistantSkillCard, conversation: &str) -> AssistantSkillCard {
     AssistantSkillCard {
         id: uuid::Uuid::new_v4().to_string(),
         conversation_id: conversation.into(),
@@ -2724,13 +2754,15 @@ async fn the_sweep_walks_every_open_run_and_card_and_then_writes_nothing() {
     for thread in &threads {
         let mut started = card_in(&template, &thread.id);
         started.status = CardStatus::Started;
-        let run = runs::new_run(
+        let mut run = runs::new_run(
             &started,
             &uuid::Uuid::new_v4().to_string(),
             "turn-old",
             crate::models::assistant_skill_card::StartKind::Button,
             chrono::Utc::now(),
         );
+        // Between turns: open and not bound to any turn.
+        run.turn_id = None;
         started.run_id = Some(run.id.clone());
         shown.push(bson::to_document(&started).unwrap());
         runs.push(bson::to_document(&run).unwrap());
@@ -2747,9 +2779,13 @@ async fn the_sweep_walks_every_open_run_and_card_and_then_writes_nothing() {
         .insert_many(runs)
         .await
         .unwrap();
-    // One pass of each walk takes two ticks; the second completes it.
-    lifecycle::sweep(&f.state.db).await.unwrap();
-    lifecycle::sweep(&f.state.db).await.unwrap();
+    // One pass of each walk takes two batches; the second completes it.
+    lifecycle::sweep_batch(&f.state.db, lifecycle::SWEEP_LIMIT)
+        .await
+        .unwrap();
+    lifecycle::sweep_batch(&f.state.db, lifecycle::SWEEP_LIMIT)
+        .await
+        .unwrap();
     for thread in &threads {
         let restored = engine::get(&f.state.db, &f.owner, &thread.id)
             .await
@@ -2765,12 +2801,14 @@ async fn the_sweep_walks_every_open_run_and_card_and_then_writes_nothing() {
         assert!(restored.skill_activity);
         assert_eq!(restored.open_skill_run_id.as_deref(), Some(run.id.as_str()));
     }
-    // Steady state: every tick reads one batch per walk (plus the batch's
+    // Steady state: every pass reads one batch per walk (plus the batch's
     // conversations) and writes nothing.
     let (monitor, db, commands) = monitored(&f, "skill_cards_sweep_walk_monitor").await;
     for _ in 0..3 {
         commands.lock().unwrap().clear();
-        lifecycle::sweep(&db).await.unwrap();
+        lifecycle::sweep_batch(&db, lifecycle::SWEEP_LIMIT)
+            .await
+            .unwrap();
         let observed = commands.lock().unwrap().clone();
         let names: Vec<String> = observed
             .iter()
@@ -2782,7 +2820,8 @@ async fn the_sweep_walks_every_open_run_and_card_and_then_writes_nothing() {
                 .all(|name| name == "find" || name == "aggregate"),
             "reads only: {names:?}"
         );
-        assert_eq!(commands_on(&commands, RUNS), ["find"]);
+        // Waits due, held details, then the open-run walk.
+        assert_eq!(commands_on(&commands, RUNS), ["find", "find", "find"]);
         assert_eq!(commands_on(&commands, CARDS), ["find", "aggregate"]);
         assert_eq!(
             commands_on(
@@ -2847,9 +2886,13 @@ async fn the_card_walk_covers_a_full_batch_of_threads_per_tick() {
         .unwrap();
     // One tick covers a full batch of threads (the fixture's own thread may
     // be one of them), not a batch of cards.
-    lifecycle::sweep(&f.state.db).await.unwrap();
+    lifecycle::sweep_markers(&f.state.db, lifecycle::SWEEP_LIMIT)
+        .await
+        .unwrap();
     assert!(marked(&f, &threads).await >= lifecycle::SWEEP_LIMIT as usize - 1);
-    lifecycle::sweep(&f.state.db).await.unwrap();
+    lifecycle::sweep_markers(&f.state.db, lifecycle::SWEEP_LIMIT)
+        .await
+        .unwrap();
     assert_eq!(marked(&f, &threads).await, threads.len());
     f.state.db.drop().await.unwrap();
 }
@@ -2986,7 +3029,7 @@ async fn an_ineligible_turn_keeps_the_stable_guidance_and_lists_no_skill_tools()
             )
             .await
         ),
-        2
+        TOOL_NAMES.len()
     );
     let stable = notes::guidance(true, &owner_row, &agent);
     assert!(stable.contains("only in a turn whose tool list includes nyxid__propose_skill"));

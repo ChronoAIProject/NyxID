@@ -352,8 +352,10 @@ async fn start_runs_the_card_in_a_normal_turn_and_history_shows_both() {
     let history = history_json(&h, &row.id).await;
     let runs = history["skill_runs"].as_array().unwrap();
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["state"], "running");
-    assert_eq!(runs[0]["steps"][0]["state"], "running");
+    // The Start turn ended normally before the run finished: its running
+    // step is paused until the next turn, nothing left spinning (Part 3).
+    assert_eq!(runs[0]["state"], "paused");
+    assert_eq!(runs[0]["steps"][0]["state"], "paused");
     assert_eq!(runs[0]["steps"][0]["title"], "Agree the question");
     let cards = history["skill_cards"].as_array().unwrap();
     assert_eq!(cards[0]["status"], "started");
@@ -911,5 +913,377 @@ async fn a_queue_full_of_protected_work_refuses_start_with_a_clear_conflict() {
             .iter()
             .any(events::is_owner_action)
     );
+    h.finish().await;
+}
+
+// ── Skill runs (A2) ─────────────────────────────────────────────────────
+
+/// A run started by the owner's reply in a live turn (no worker), so the run
+/// stays bound to that turn while the test drives it.
+async fn bound_run(h: &Harness) -> (AssistantConversation, String) {
+    let row = live_thread(h).await;
+    attach_skill(h, row.agent_id.as_deref().unwrap()).await;
+    let card = proposed(h, &row.id).await;
+    settle(h, &row.id).await;
+    let mut start = engine::TurnStart::from(&engine::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: None,
+        conversation_id: Some(row.id.clone()),
+        text: "start research-to-github-issue".into(),
+        model: None,
+        access_mode: None,
+    });
+    start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
+    engine::begin_turn(&h.state.db, OWNER, start, &h.state.encryption_keys)
+        .await
+        .unwrap();
+    let (started, refused) = tool(
+        &h.state,
+        &chat(h, &row.id).await,
+        "start_skill",
+        &json!({"card_id": card}),
+    )
+    .await
+    .unwrap();
+    assert!(!refused, "{started}");
+    (row, started["run_id"].as_str().unwrap().to_owned())
+}
+
+async fn run_of(
+    h: &Harness,
+    id: &str,
+    run: &str,
+) -> crate::models::assistant_skill_run::AssistantSkillRun {
+    skill_runs::runs::get(&h.state.db, OWNER, id, run)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn step_args(run: &str, step: &str, status: &str, detail: Option<&str>) -> Value {
+    let mut args = json!({"run_id": run, "step_id": step, "status": status});
+    if let Some(detail) = detail {
+        args["detail"] = json!(detail);
+    }
+    args
+}
+
+fn fixed_key(key: &str) -> Json<ActionRequest> {
+    Json(serde_json::from_value(json!({"idempotency_key": key})).unwrap())
+}
+
+#[tokio::test]
+async fn the_trailing_detail_becomes_visible_within_about_two_seconds() {
+    let h = setup(
+        "skill_run_trailing_flush",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (row, run) = bound_run(&h).await;
+    let chat = chat(&h, &row.id).await;
+    let (first, refused) = tool(
+        &h.state,
+        &chat,
+        "skill_step",
+        &step_args(&run, "step-1", "running", Some("reading 1 of 5")),
+    )
+    .await
+    .unwrap();
+    assert!(!refused, "{first}");
+    let window = std::time::Instant::now();
+    tool(
+        &h.state,
+        &chat,
+        "skill_step",
+        &step_args(&run, "step-1", "running", Some("reading 2 of 5")),
+    )
+    .await
+    .unwrap();
+    let held = run_of(&h, &row.id, &run).await;
+    assert_eq!(held.steps[0].detail.as_deref(), Some("reading 1 of 5"));
+    assert!(held.pending_detail.is_some());
+    // The accepting replica's tracked flush makes it visible when the window
+    // ends; no sweep runs in this test.
+    let visible = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current = run_of(&h, &row.id, &run).await;
+            if current.steps[0].detail.as_deref() == Some("reading 2 of 5") {
+                return current;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("flushed by the accepting replica");
+    assert!(
+        window.elapsed() < Duration::from_millis(3_000),
+        "{:?}",
+        window.elapsed()
+    );
+    assert!(visible.pending_detail.is_none());
+    assert_eq!(visible.revision, held.revision + 1);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn run_routes_follow_their_guards_and_stop_always_works() {
+    let h = setup(
+        "skill_run_route_guards",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (row, run) = bound_run(&h).await;
+    let path = || Path((row.id.clone(), run.clone()));
+    // Non-human callers are refused before any state.
+    let mut agent_key = test_auth_user(OWNER);
+    agent_key.auth_method = crate::mw::auth::AuthMethod::ApiKey;
+    agent_key.api_key_id = Some(row.credential_api_key_id.clone());
+    assert!(
+        stop_run(State(h.state.clone()), agent_key, path())
+            .await
+            .is_err()
+    );
+    // A running run cannot be resumed.
+    assert!(matches!(
+        resume_run(State(h.state.clone()), test_auth_user(OWNER), path(), key()).await,
+        Err(AppError::Conflict(_))
+    ));
+    // Stop works with the flag off and stops the live turn it was bound to.
+    set_platform_override(
+        &h.state.db,
+        SKILL_RUNS_FLAG_KEY,
+        &FlagTarget::User(OWNER.into()),
+        false,
+        OWNER,
+    )
+    .await
+    .unwrap();
+    let Json(stopped) = stop_run(State(h.state.clone()), test_auth_user(OWNER), path())
+        .await
+        .unwrap();
+    let stopped = serde_json::to_value(stopped).unwrap();
+    assert_eq!(stopped["outcome"], "stopped");
+    assert_eq!(stopped["run"]["state"], "cancelled");
+    assert_eq!(
+        stopped["run"]["actions"],
+        json!({"stop": false, "resume": false, "retry": false})
+    );
+    let thread = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
+    assert!(thread.active_turn.as_ref().unwrap().stop_requested);
+    settle(&h, &row.id).await;
+    assert_eq!(run_of(&h, &row.id, &run).await.state, RunState::Cancelled);
+    // Resume and Retry need the flag (403) ...
+    assert!(matches!(
+        resume_run(State(h.state.clone()), test_auth_user(OWNER), path(), key()).await,
+        Err(AppError::Forbidden(_))
+    ));
+    set_platform_override(
+        &h.state.db,
+        SKILL_RUNS_FLAG_KEY,
+        &FlagTarget::User(OWNER.into()),
+        true,
+        OWNER,
+    )
+    .await
+    .unwrap();
+    let history = history_json(&h, &row.id).await;
+    assert_eq!(
+        history["skill_runs"][0]["actions"],
+        json!({"stop": false, "resume": true, "retry": false})
+    );
+    // Retry is only for a failed run; Resume queues once per key while a turn
+    // is running (the queued action waits for it).
+    assert!(matches!(
+        retry_run(State(h.state.clone()), test_auth_user(OWNER), path(), key()).await,
+        Err(AppError::Conflict(_))
+    ));
+    let mut busy = engine::TurnStart::from(&engine::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: None,
+        conversation_id: Some(row.id.clone()),
+        text: "one more thing".into(),
+        model: None,
+        access_mode: None,
+    });
+    busy.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
+    engine::begin_turn(&h.state.db, OWNER, busy, &h.state.encryption_keys)
+        .await
+        .unwrap();
+    let pressed = uuid::Uuid::new_v4().to_string();
+    for expected in ["queued", "queued"] {
+        let Json(queued) = resume_run(
+            State(h.state.clone()),
+            test_auth_user(OWNER),
+            path(),
+            fixed_key(&pressed),
+        )
+        .await
+        .unwrap();
+        assert_eq!(serde_json::to_value(queued).unwrap()["outcome"], expected);
+    }
+    let Json(again) = resume_run(State(h.state.clone()), test_auth_user(OWNER), path(), key())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(again).unwrap()["outcome"],
+        "already_queued"
+    );
+    let queued = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
+    assert_eq!(
+        queued
+            .pending_events
+            .iter()
+            .filter(|e| events::is_owner_action(e))
+            .count(),
+        1
+    );
+    // Resume and Retry also need every replica's support (503); Stop does not.
+    let old =
+        crate::services::security_readiness_service::overlapping_test_replica(&h.state.db).await;
+    crate::services::security_readiness_service::remove_test_replica_capability(
+        &h.state.db,
+        &old,
+        skill_runs::READINESS,
+    )
+    .await;
+    assert!(matches!(
+        resume_run(State(h.state.clone()), test_auth_user(OWNER), path(), key()).await,
+        Err(AppError::SecurityReadinessUnavailable)
+    ));
+    assert!(matches!(
+        retry_run(State(h.state.clone()), test_auth_user(OWNER), path(), key()).await,
+        Err(AppError::SecurityReadinessUnavailable)
+    ));
+    let Json(stopped) = stop_run(State(h.state.clone()), test_auth_user(OWNER), path())
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(stopped).unwrap()["outcome"], "stopped");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn history_shows_the_same_run_with_its_wait_on_every_reload() {
+    let h = setup(
+        "skill_run_history_reload",
+        crate::models::assistant_settings::AccessMode::AskEveryTime,
+    )
+    .await;
+    let (row, run) = bound_run(&h).await;
+    let chat = chat(&h, &row.id).await;
+    tool(
+        &h.state,
+        &chat,
+        "skill_step",
+        &step_args(&run, "step-1", "done", None),
+    )
+    .await
+    .unwrap();
+    tool(
+        &h.state,
+        &chat,
+        "skill_step",
+        &step_args(&run, "step-2", "running", None),
+    )
+    .await
+    .unwrap();
+    let need = acks::ConfirmationNeed {
+        org_instruction: acks::OrgInstructionRequirement::None,
+        class: acks::OwnerActionClass::Change,
+        mode: Some(crate::models::assistant_settings::AccessMode::AskEveryTime),
+        webhook: false,
+        policy: false,
+        delegation: false,
+    };
+    let ack = acks::confirm_action(
+        &h.state.db,
+        &chat,
+        "nyxid__set_service_enabled",
+        &json!({"service": "github", "enabled": true}),
+        &need,
+        "Enable GitHub",
+    )
+    .await
+    .unwrap()
+    .unwrap()["acknowledgement_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first = history_json(&h, &row.id).await;
+    let second = history_json(&h, &row.id).await;
+    assert_eq!(
+        first["skill_runs"], second["skill_runs"],
+        "a reload shows the same state"
+    );
+    let shown = &first["skill_runs"][0];
+    assert_eq!(shown["state"], "waiting");
+    assert_eq!(shown["steps"][1]["state"], "waiting");
+    assert_eq!(
+        shown["steps"][1]["wait"],
+        json!({"kind": "acknowledgement", "id": ack})
+    );
+    assert_eq!(
+        shown["actions"],
+        json!({"stop": true, "resume": false, "retry": false})
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_progress_line_is_claimed_once_per_step_per_turn_and_never_in_the_app() {
+    let h = setup(
+        "skill_run_progress_line",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (row, run) = bound_run(&h).await;
+    let chat = chat(&h, &row.id).await;
+    let turn = chat.turn_id.clone().unwrap();
+    let current = run_of(&h, &row.id, &run).await;
+    assert!(
+        skill_runs::steps::claim_progress(&h.state.db, &current, 0, &turn)
+            .await
+            .unwrap()
+    );
+    let claimed = run_of(&h, &row.id, &run).await;
+    assert_eq!(
+        claimed.steps[0].progress_turn.as_deref(),
+        Some(turn.as_str())
+    );
+    assert_eq!(
+        claimed.revision, current.revision,
+        "the claim is not a visible change"
+    );
+    assert!(
+        !skill_runs::steps::claim_progress(&h.state.db, &claimed, 0, &turn)
+            .await
+            .unwrap(),
+        "once per step per turn"
+    );
+    // Progress is a progress purpose: native gateway sources skip it.
+    assert!(super::super::nyxbot::supplemental::Purpose::SkillProgress.progress());
+    // A step starting in an app turn sends no chat line, with the agent's
+    // channel progress setting on or off; detail updates never do.
+    tool(
+        &h.state,
+        &chat,
+        "skill_step",
+        &step_args(&run, "step-1", "done", None),
+    )
+    .await
+    .unwrap();
+    tool(
+        &h.state,
+        &chat,
+        "skill_step",
+        &step_args(&run, "step-2", "running", Some("a")),
+    )
+    .await
+    .unwrap();
+    let after = run_of(&h, &row.id, &run).await;
+    assert!(after.steps[1].progress_turn.is_none());
     h.finish().await;
 }

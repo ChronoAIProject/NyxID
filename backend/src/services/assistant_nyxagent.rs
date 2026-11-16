@@ -2349,8 +2349,9 @@ pub(crate) struct OwnerTurnClaim {
     /// A human skill-card action was admitted (#2331): exempt from the hourly
     /// event-turn budget, like an owner message.
     pub(crate) skill_owner_action: bool,
-    /// `assistant_skill_run_started` payloads, audited after the commit.
-    pub(crate) skill_audits: Vec<serde_json::Value>,
+    /// Skill run audit records (started, resumed, retried, a lost turn's
+    /// step changes), written after the commit.
+    pub(crate) skill_audits: Vec<(&'static str, serde_json::Value)>,
     pub conversation: AssistantConversation,
     pub credential: super::assistant_agent_credential_service::AssistantCredential,
 }
@@ -3059,9 +3060,10 @@ pub(crate) async fn begin_owner_turn_in_session(
         )
         .await?;
     }
+    let mut lost_skill_audits = Vec::new();
     if let Some(lost) = row.active_turn.take() {
         let lost_turn = lost.clone();
-        Box::pin(super::skill_runs::lifecycle::settle_in_session(
+        lost_skill_audits = Box::pin(super::skill_runs::lifecycle::settle_in_session(
             db,
             session,
             &mut row,
@@ -3386,10 +3388,15 @@ pub(crate) async fn begin_owner_turn_in_session(
         machine_scopes: Vec::new(),
         platform_origin: platform.cloned(),
         activity_count: Some(0),
+        // A retried failed turn, or a skill run's Resume/Retry (#2331),
+        // carries the existing duplicate-action fence.
         retry_digests: retry
             .as_ref()
             .map(|retry| retry.digests.clone())
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .into_iter()
+            .chain(skill.retry_digests.iter().cloned())
+            .collect(),
         retry_of: start.retry_of.clone(),
         running_response: None,
         channel_event_id: start.channel_event_id.clone(),
@@ -3921,7 +3928,10 @@ pub(crate) async fn begin_owner_turn_in_session(
         trace_sources,
         reclaimed,
         skill_owner_action: skill.owner_action,
-        skill_audits: skill.audits,
+        skill_audits: {
+            lost_skill_audits.extend(skill.audits);
+            lost_skill_audits
+        },
         conversation: row,
         credential,
     })))
@@ -4084,16 +4094,7 @@ pub async fn begin_turn_with_voice(
 
     let claim = claim.into_started()?;
     claim.log_reclaimed();
-    for audit in &claim.skill_audits {
-        super::skill_runs::audit(
-            &audit_db,
-            &audit_user,
-            None,
-            "assistant_skill_run_started",
-            audit.clone(),
-        )
-        .await;
-    }
+    super::skill_runs::steps::emit(&audit_db, &audit_user, None, &claim.skill_audits).await;
     super::assistant_agent_credential_service::audit_provision(
         &audit_db,
         &audit_user,
@@ -4602,13 +4603,14 @@ async fn finish_turn_inner(
         .turn_id
         .clone();
     let mut session = db.client().start_session().await?;
+    let audit_db = db.clone();
     let db = db.clone();
     let row = row.clone();
     let result = result.clone();
     let credential_id = credential_id.to_owned();
     let message_id = message_id.to_owned();
     let log_row = row.clone();
-    let (error, settled) = session
+    let (error, settled, skill_audits) = session
         .start_transaction()
         .and_run2(async move |session| {
             // Settlement includes media finalization and invocation bookkeeping.
@@ -4653,7 +4655,7 @@ artifact_recovery_target: None,
                             error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms());
                         }
                         error
-                    }), None));
+                    }), None, Vec::new()));
                 }
                 let collection = db.collection::<AssistantConversation>(CONVERSATIONS);
                 let mut active_filter = doc! {
@@ -4699,13 +4701,15 @@ artifact_recovery_target: None,
                     |turn| super::assistant_model_observer::attribute(&error, turn, Utc::now()),
                 ));
                 super::generated_artifacts::prepare_settlement_in_session(&db, &mut current, session).await?;
-                // Skill cards (#2331): Stop drops queued skill actions; an
-                // Add & start this turn owned ends with a fixed outcome.
+                // Skill cards and runs (#2331): Stop drops queued skill
+                // actions and cancels the bound run; an Add & start this turn
+                // owned ends with a fixed outcome; the bound run's steps end.
                 // Threads without skill activity pay nothing here.
-                if current.skill_activity
+                let mut skill_audits = Vec::new();
+                if (current.skill_activity || current.open_skill_run_id.is_some())
                     && let Some(turn) = current.active_turn.clone()
                 {
-                    Box::pin(super::skill_runs::lifecycle::settle_in_session(
+                    skill_audits = Box::pin(super::skill_runs::lifecycle::settle_in_session(
                         &db,
                         session,
                         &mut current,
@@ -4978,7 +4982,7 @@ artifact_recovery_target: None,
                     .replace_one(doc! {"_id": &row.id, "user_id": &row.user_id}, current)
                     .session(&mut *session)
                     .await?;
-                Ok((error, settled_turn))
+                Ok((error, settled_turn, skill_audits))
             })
             .await;
             transactions::transaction_result(operation)
@@ -4988,6 +4992,7 @@ artifact_recovery_target: None,
     if let Some(turn) = settled.as_ref() {
         super::assistant_turn_observability::settled(&log_row, turn, error.as_ref(), Utc::now());
     }
+    super::skill_runs::steps::emit(&audit_db, &log_row.user_id, None, &skill_audits).await;
     Ok(error)
 }
 

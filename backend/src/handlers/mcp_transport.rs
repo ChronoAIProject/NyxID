@@ -2481,6 +2481,7 @@ fn native_activity_names() -> &'static std::collections::HashSet<String> {
                 .iter()
                 .chain(crate::services::assistant_team_tools::TOOL_NAMES)
                 .chain(crate::services::assistant_team_tools::AGENT_TOOL_NAMES)
+                .chain(crate::services::skill_runs::TOOL_NAMES)
             {
                 names.insert(format!("nyxid__{name}"));
             }
@@ -6495,6 +6496,15 @@ async fn handle_meta_connect(
                     .await
                     {
                         Ok(()) => {
+                            // The link holds a skill run's current step
+                            // (#2331); no read without an open run.
+                            if let Err(error) = crate::services::skill_runs::waits::connect_link(
+                                &state.db, chat, &link_id,
+                            )
+                            .await
+                            {
+                                tracing::debug!(%error, "Skill run connect-link wait not recorded");
+                            }
                             result["note"] = serde_json::json!(
                                 "Give the user the link and end your turn. Do not ask them to \
                                 reply when done: NyxID resumes this conversation as soon as \

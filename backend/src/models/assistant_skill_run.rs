@@ -11,6 +11,8 @@ pub const COLLECTION_NAME: &str = "assistant_skill_runs";
 pub const MAX_PER_THREAD: u64 = 50;
 /// Turns remembered per run (newest kept).
 pub const MAX_TURN_IDS: usize = 20;
+/// Waits remembered per step.
+pub const MAX_WAITS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +89,23 @@ pub struct StepWait {
         skip_serializing_if = "Option::is_none"
     )]
     pub expires_at: Option<DateTime<Utc>>,
+    /// The owner allowed it; the step continues the way that wait resumes
+    /// (in the follow-on turn for an action card).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allowed: bool,
+}
+
+impl StepWait {
+    /// A wait NyxID observes (an action card, approval or connect link),
+    /// as opposed to a question the agent asked.
+    pub fn server(&self) -> bool {
+        self.kind != WaitKind::Question
+    }
+
+    /// Still holding the step: not yet allowed or completed.
+    pub fn pending(&self) -> bool {
+        !self.allowed
+    }
 }
 
 /// Why a step ended without being done: a fixed code plus an existing
@@ -128,6 +147,38 @@ pub struct RunStep {
         skip_serializing_if = "Option::is_none"
     )]
     pub ended_at: Option<DateTime<Utc>>,
+    /// The turn whose chat-app progress line announced this step; one line
+    /// per step per turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_turn: Option<String>,
+}
+
+impl RunStep {
+    /// The wait clients point at: the first one still holding the step.
+    pub fn current_wait(&self) -> Option<&StepWait> {
+        matches!(self.state, StepState::Waiting | StepState::Paused)
+            .then(|| self.waits.iter().find(|wait| wait.pending()))
+            .flatten()
+    }
+
+    /// A server-observed wait still holds the step: the agent may change only
+    /// its detail ("what the server sees wins").
+    pub fn server_wait_pending(&self) -> bool {
+        self.waits
+            .iter()
+            .any(|wait| wait.server() && wait.pending())
+    }
+}
+
+/// A detail update held inside the coalescing window: not yet visible (no
+/// revision change), folded into the next visible write or flushed when the
+/// window ends.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingDetail {
+    pub step_id: String,
+    pub text: String,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub at: DateTime<Utc>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +221,29 @@ pub struct AssistantSkillRun {
     pub turn_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_pending: Option<ResumePending>,
+    /// The idempotency key of the last Resume or Retry, kept after it ran so
+    /// a repeated press returns the original outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    /// How many times the run was started (1, plus each Resume or Retry).
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_detail: Option<PendingDetail>,
+    /// When a detail last became visible (the coalescing window start).
+    #[serde(
+        default,
+        with = "super::bson_datetime::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub detail_at: Option<DateTime<Utc>>,
+    /// The earliest expiry among pending server waits (sweep index).
+    #[serde(
+        default,
+        with = "super::bson_datetime::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub wait_check_at: Option<DateTime<Utc>>,
     /// Increases by one with every visible change; clients keep the highest.
     pub revision: i64,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
@@ -235,11 +309,17 @@ mod tests {
                 waits: Vec::new(),
                 started_at: None,
                 ended_at: None,
+                progress_turn: None,
             }],
             turn_id: Some("turn".into()),
             started_turn_id: "turn".into(),
             turn_ids: vec!["turn".into()],
             resume_pending: None,
+            action_key: None,
+            attempts: 1,
+            pending_detail: None,
+            detail_at: None,
+            wait_check_at: None,
             revision: 1,
             created_at: Utc::now(),
             updated_at: Utc::now(),

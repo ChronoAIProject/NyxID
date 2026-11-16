@@ -16,10 +16,13 @@ pub mod admission;
 pub mod attach;
 pub mod cards;
 pub mod events;
+pub mod fence;
 pub mod lifecycle;
 pub mod notes;
 pub mod reply;
 pub mod runs;
+pub mod steps;
+pub mod waits;
 
 use chrono::{DateTime, Utc};
 use mongodb::{
@@ -46,7 +49,7 @@ pub const READINESS: &str = "assistant:skill-runs-v1";
 /// `AgentEvent::kind` of owner-action events (Start, Add & start, Refresh).
 pub const EVENT_KIND: &str = "skill_run";
 /// Native tools this module serves (`nyxid__` names without the prefix).
-pub const TOOL_NAMES: &[&str] = &["propose_skill", "start_skill"];
+pub const TOOL_NAMES: &[&str] = &["propose_skill", "start_skill", "skill_step"];
 pub const MAX_REASON_CHARS: usize = 200;
 pub const MAX_ALTERNATIVES: usize = 2;
 
@@ -64,6 +67,9 @@ pub struct ChatContext {
     /// The live turn was started by the owner's own message.
     pub owner_choice: bool,
     pub skill_activity: bool,
+    /// The thread's open run (`AssistantConversation::open_skill_run_id`):
+    /// gates the wait hooks at trusted gates without a read.
+    pub open_run_id: Option<String>,
     pub turn_started_at: Option<DateTime<Utc>>,
     pub initiating_seq: Option<i64>,
 }
@@ -85,6 +91,7 @@ impl ChatContext {
                         && matches!(turn.origin, TurnOrigin::User | TurnOrigin::Channel)
                 }),
             skill_activity: row.skill_activity,
+            open_run_id: row.open_skill_run_id.clone().filter(|_| eligible),
             turn_started_at: live.map(|turn| turn.started_at),
             initiating_seq: live.and_then(|turn| turn.initiating_message_seq),
         }
@@ -347,6 +354,33 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                         .build(),
                 )
                 .build(),
+            // Waits due for a recheck (expiry, connect-link status).
+            IndexModel::builder()
+                .keys(doc! {"wait_check_at": 1})
+                .options(
+                    partial(doc! {"wait_check_at": {"$exists": true}})
+                        .name("run_wait_check".to_owned())
+                        .build(),
+                )
+                .build(),
+            // Held details (the coalescing flush backstop).
+            IndexModel::builder()
+                .keys(doc! {"pending_detail.at": 1})
+                .options(
+                    partial(doc! {"pending_detail.at": {"$exists": true}})
+                        .name("run_pending_detail".to_owned())
+                        .build(),
+                )
+                .build(),
+            // Open runs of an agent (destroying it cancels them).
+            IndexModel::builder()
+                .keys(doc! {"agent_id": 1})
+                .options(
+                    partial(doc! {"open": true})
+                        .name("open_run_agent".to_owned())
+                        .build(),
+                )
+                .build(),
         ])
         .await?;
     Ok(())
@@ -355,3 +389,7 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
 #[cfg(test)]
 #[path = "tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "run_tests.rs"]
+mod run_tests;

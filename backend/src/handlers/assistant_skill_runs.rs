@@ -1,7 +1,7 @@
-//! Skill cards and runs (#2331): the `nyxid__propose_skill` and
-//! `nyxid__start_skill` tools, the first-party human card routes, and the
-//! dedicated history projection. Business rules live in
-//! `services::skill_runs`.
+//! Skill cards and runs (#2331): the `nyxid__propose_skill`,
+//! `nyxid__start_skill` and `nyxid__skill_step` tools, the first-party human
+//! card and run routes, and the dedicated history projection. Business rules
+//! live in `services::skill_runs`.
 
 use axum::{
     Json,
@@ -19,14 +19,20 @@ use crate::{
         assistant_agent::AssistantAgent,
         assistant_conversation::AssistantConversation,
         assistant_skill_card::{AssistantSkillCard, CardRole, CardStatus},
-        assistant_skill_run::AssistantSkillRun,
+        assistant_skill_run::{AssistantSkillRun, ResumeKind, RunState, WaitKind},
         catalog_skill_revision::{SkillPin, SkillReference},
     },
     mw::auth::AuthUser,
     services::{
         assistant_acknowledgement_service::ChatAuthority,
         assistant_nyxagent as engine, assistant_team_service as team,
-        skill_runs::{self, cards, cards::Outcome, eligible_thread},
+        skill_runs::{
+            self, cards,
+            cards::Outcome,
+            eligible_thread,
+            runs::{self, RunOutcome},
+            steps,
+        },
     },
 };
 
@@ -67,16 +73,14 @@ pub(crate) async fn tool(
     let bound = reader.bound_skill(&agent);
     let outcome = match name {
         "propose_skill" => {
+            let mut input = cards::parse_propose(args);
+            input.in_chat = answers_in_chat(state, chat).await?;
             Box::pin(cards::propose(
-                &state.db,
-                &bound,
-                &reader,
-                chat,
-                &agent,
-                cards::parse_propose(args),
+                &state.db, &bound, &reader, chat, &agent, input,
             ))
             .await?
         }
+        "skill_step" => Box::pin(skill_step(state, chat, &agent, args)).await?,
         "start_skill" => {
             Box::pin(cards::start_by_reply(
                 &state.db,
@@ -94,6 +98,126 @@ pub(crate) async fn tool(
         Ok(value) => (value, false),
         Err(refusal) => (refusal, true),
     })
+}
+
+/// Whether the live turn answers in a chat app (the owner's private bot
+/// chat continuing this thread), where cards do not show.
+async fn answers_in_chat(state: &AppState, chat: &ChatAuthority) -> AppResult<bool> {
+    let row = engine::get(&state.db, &chat.user_id, &chat.conversation_id).await?;
+    Ok(
+        row.active_turn.as_ref().map(|turn| turn.turn_id.as_str()) == chat.turn_id.as_deref()
+            && crate::services::assistant_checking_notice::destination(&row).is_some(),
+    )
+}
+
+/// `nyxid__skill_step`: the bound turn updates a step. A held detail is
+/// flushed on this replica when its coalescing window ends; a step that
+/// starts may send one chat progress line.
+async fn skill_step(
+    state: &AppState,
+    chat: &ChatAuthority,
+    agent: &AssistantAgent,
+    args: &Value,
+) -> AppResult<Result<Value, Value>> {
+    let request = match steps::parse_request(args) {
+        Ok(request) => request,
+        Err(refused) => return Ok(Err(refused)),
+    };
+    let applied = match steps::agent_update(&state.db, chat, &request).await? {
+        Ok(applied) => applied,
+        Err(refused) => return Ok(Err(refused)),
+    };
+    steps::emit(
+        &state.db,
+        &chat.user_id,
+        Some(chat.api_key_id.as_str()),
+        &applied.audits,
+    )
+    .await;
+    if let Some(at) = applied.flush_at {
+        schedule_flush(state, &chat.user_id, &applied.run.id, at);
+    }
+    if let Some(index) = applied.started {
+        Box::pin(progress_line(state, chat, agent, &applied.run, index)).await;
+    }
+    let run = &applied.run;
+    Ok(Ok(serde_json::json!({
+        "status": "updated",
+        "run_id": run.id,
+        "state": run.state.as_str(),
+        "steps": run.steps.iter().map(|step| serde_json::json!({
+            "step_id": step.id, "state": step.state.as_str(),
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+/// The trailing edge of the coalescing window, on the replica that accepted
+/// the held detail (tracked background work; the sweep is the crash
+/// backstop). The row stays the only source of truth: the flush is a
+/// compare-and-set on the exact held update.
+fn schedule_flush(state: &AppState, owner: &str, run_id: &str, at: DateTime<Utc>) {
+    let db = state.db.clone();
+    let runtime = state.shutdown.clone();
+    let (owner, run_id) = (owner.to_owned(), run_id.to_owned());
+    state.shutdown.spawn(async move {
+        let wait = (at - Utc::now()).to_std().unwrap_or_default();
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = runtime.intake_stopped() => {}
+        }
+        if let Err(error) = steps::flush(&db, &owner, &run_id).await {
+            tracing::debug!(%error, "Skill run detail flush left to the sweep");
+        }
+    });
+}
+
+/// One `Step N of M: <title>` line in the owner's private bot chat when a
+/// step starts: only with the agent's channel progress reply setting on and a
+/// chat destination, once per step per turn, never for detail updates.
+/// Native gateway sources skip it like other progress.
+async fn progress_line(
+    state: &AppState,
+    chat: &ChatAuthority,
+    agent: &AssistantAgent,
+    run: &AssistantSkillRun,
+    index: usize,
+) {
+    if !agent.channel_checking_notice {
+        return;
+    }
+    let Some(turn) = chat.turn_id.as_deref() else {
+        return;
+    };
+    let Ok(row) = engine::get(&state.db, &chat.user_id, &chat.conversation_id).await else {
+        return;
+    };
+    if row.active_turn.as_ref().map(|t| t.turn_id.as_str()) != Some(turn) {
+        return;
+    }
+    let Some(origin) = crate::services::assistant_checking_notice::destination(&row) else {
+        return;
+    };
+    if !steps::claim_progress(&state.db, run, index, turn)
+        .await
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let line = format!(
+        "Step {} of {}: {}",
+        index + 1,
+        run.steps.len(),
+        run.steps[index].title
+    );
+    super::nyxbot::deliver_to_for(
+        state,
+        &row,
+        &origin,
+        &line,
+        None,
+        super::nyxbot::supplemental::Purpose::SkillProgress,
+    )
+    .await;
 }
 
 // ── Human routes ────────────────────────────────────────────────────────
@@ -165,7 +289,7 @@ async fn respond(
     {
         Some(run_id) => skill_runs::runs::get(&state.db, &ctx.owner, &ctx.row.id, run_id)
             .await?
-            .map(SkillRunResponse::from),
+            .map(|run| SkillRunResponse::new(run, enabled, ctx.row.open_skill_run_id.as_deref())),
         None => None,
     };
     Ok(Json(CardActionResponse {
@@ -287,6 +411,180 @@ pub async fn refresh(
         Box::pin(super::assistant_team::wake(&state, &ctx.owner, &ctx.row.id)).await;
     }
     respond(&state, &ctx, outcome, true).await
+}
+
+// ── Run routes ──────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+pub struct RunActionResponse {
+    outcome: &'static str,
+    /// Why a Resume or Retry was refused as stale (fixed code).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    run: SkillRunResponse,
+}
+
+struct RunContext {
+    owner: String,
+    row: AssistantConversation,
+    run: AssistantSkillRun,
+}
+
+async fn run_context(
+    state: &AppState,
+    auth: &AuthUser,
+    conversation: &str,
+    run_id: &str,
+) -> AppResult<RunContext> {
+    super::login_client_context::require_first_party_human(auth)?;
+    let owner = auth.user_id.to_string();
+    engine::require_enabled(&state.db, &owner).await?;
+    let row = engine::get(&state.db, &owner, conversation).await?;
+    let run = runs::get(&state.db, &owner, &row.id, run_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Skill run not found".into()))?;
+    Ok(RunContext { owner, row, run })
+}
+
+async fn respond_run(
+    state: &AppState,
+    ctx: &RunContext,
+    outcome: RunOutcome,
+    reason: Option<&'static str>,
+) -> AppResult<Json<RunActionResponse>> {
+    let row = engine::get(&state.db, &ctx.owner, &ctx.row.id).await?;
+    let run = runs::get(&state.db, &ctx.owner, &row.id, &ctx.run.id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Skill run not found".into()))?;
+    let enabled = skill_runs::available(&state.db, &ctx.owner).await?;
+    Ok(Json(RunActionResponse {
+        outcome: outcome.as_str(),
+        reason,
+        run: SkillRunResponse::new(run, enabled, row.open_skill_run_id.as_deref()),
+    }))
+}
+
+/// `POST …/skill-runs/{run_id}/stop`: cancel the run and its running,
+/// waiting and paused steps and drop its queued Resume or Retry; if its turn
+/// is still working, stop that turn too. Works with the flag off and without
+/// fleet readiness. Nothing resumes by itself.
+pub async fn stop_run(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, run_id)): Path<(String, String)>,
+) -> AppResult<Json<RunActionResponse>> {
+    let ctx = run_context(&state, &auth, &id, &run_id).await?;
+    let outcome = match runs::stop(&state.db, &ctx.owner, &ctx.row.id, &ctx.run.id).await? {
+        None => RunOutcome::AlreadyEnded,
+        Some(stopped) => {
+            steps::emit(&state.db, &ctx.owner, None, &stopped.audits).await;
+            if let Some(turn) = stopped.turn_id {
+                let row = engine::get(&state.db, &ctx.owner, &ctx.row.id).await?;
+                if engine::live_turn(&row, Utc::now()).is_some_and(|live| live.turn_id == turn) {
+                    Box::pin(super::assistant_nyxagent::stop_thread(
+                        &state, &ctx.owner, &row.id,
+                    ))
+                    .await?;
+                }
+            }
+            RunOutcome::Stopped
+        }
+    };
+    respond_run(&state, &ctx, outcome, None).await
+}
+
+/// `POST …/skill-runs/{run_id}/resume`: continue a paused or stopped run at
+/// its first unfinished step.
+pub async fn resume_run(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, run_id)): Path<(String, String)>,
+    Json(body): Json<ActionRequest>,
+) -> AppResult<Json<RunActionResponse>> {
+    queue_run_action(&state, &auth, &id, &run_id, &body, ResumeKind::Resume).await
+}
+
+/// `POST …/skill-runs/{run_id}/retry`: retry a failed run from its first
+/// unfinished step.
+pub async fn retry_run(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, run_id)): Path<(String, String)>,
+    Json(body): Json<ActionRequest>,
+) -> AppResult<Json<RunActionResponse>> {
+    queue_run_action(&state, &auth, &id, &run_id, &body, ResumeKind::Retry).await
+}
+
+/// Resume and Retry: the idempotency key, the flag (403) and fleet readiness
+/// (503), the same pin and access recheck as Start, and one open run per
+/// thread. The queued owner action runs in the thread's next ordinary wake.
+async fn queue_run_action(
+    state: &AppState,
+    auth: &AuthUser,
+    conversation: &str,
+    run_id: &str,
+    body: &ActionRequest,
+    kind: ResumeKind,
+) -> AppResult<Json<RunActionResponse>> {
+    let key = body.key()?.to_owned();
+    let ctx = run_context(state, auth, conversation, run_id).await?;
+    // The same key returns the original outcome, also after it ran.
+    if ctx.run.action_key.as_deref() == Some(key.as_str()) {
+        return respond_run(state, &ctx, RunOutcome::Queued, None).await;
+    }
+    if !skill_runs::flag_enabled(&state.db, &ctx.owner).await? {
+        return Err(AppError::Forbidden(
+            "Skill cards are not enabled for this account".into(),
+        ));
+    }
+    if !skill_runs::fleet_ready(&state.db).await? {
+        return Err(AppError::SecurityReadinessUnavailable);
+    }
+    let agent = team::agent(&state.db, &ctx.owner, &ctx.run.agent_id).await?;
+    if !eligible_thread(&ctx.row, &agent, &ctx.owner) {
+        return Err(AppError::Forbidden(
+            "Skill runs are not available in this conversation".into(),
+        ));
+    }
+    let allowed = match kind {
+        ResumeKind::Resume => matches!(ctx.run.state, RunState::Paused | RunState::Cancelled),
+        ResumeKind::Retry => ctx.run.state == RunState::Failed,
+    };
+    if ctx.run.resume_pending.is_some() {
+        return respond_run(state, &ctx, RunOutcome::AlreadyQueued, None).await;
+    }
+    if !allowed {
+        return Err(AppError::Conflict(match kind {
+            ResumeKind::Resume => "Only a paused or stopped skill run can be resumed".into(),
+            ResumeKind::Retry => "Only a failed skill run can be retried".into(),
+        }));
+    }
+    if ctx
+        .row
+        .open_skill_run_id
+        .as_deref()
+        .is_some_and(|open| open != ctx.run.id)
+    {
+        return respond_run(state, &ctx, RunOutcome::RunOpen, None).await;
+    }
+    let reader = Reader {
+        state,
+        person: &ctx.owner,
+        thread_key: None,
+        scopes: None,
+        chat: None,
+    };
+    let bound = reader.bound_skill(&agent);
+    if let Some(reason) = Box::pin(runs::check_pins(&bound, &agent, &ctx.run)).await? {
+        return respond_run(state, &ctx, RunOutcome::Stale, Some(reason.as_str())).await;
+    }
+    let outcome = runs::queue_resume(&state.db, &ctx.run, kind, &key).await?;
+    if outcome == RunOutcome::Queued {
+        // Starts the turn now when the thread is idle; otherwise the queued
+        // action waits for the running turn (after_turn and the sweep wake it).
+        Box::pin(super::assistant_team::wake(state, &ctx.owner, &ctx.row.id)).await;
+    }
+    respond_run(state, &ctx, outcome, None).await
 }
 
 // ── History projection ──────────────────────────────────────────────────
@@ -468,6 +766,15 @@ pub struct StepOutcomeResponse {
     reason: Option<String>,
 }
 
+/// The wait a step shows ("waiting for you"): its kind and the ID of the
+/// action card, approval or connect link, so clients can point at it.
+#[derive(Serialize)]
+pub struct StepWaitResponse {
+    kind: WaitKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct RunStepResponse {
     id: String,
@@ -478,6 +785,14 @@ pub struct RunStepResponse {
     uses: Option<PinResponse>,
     asks_you: bool,
     outcome: Option<StepOutcomeResponse>,
+    wait: Option<StepWaitResponse>,
+}
+
+#[derive(Serialize)]
+pub struct RunActions {
+    stop: bool,
+    resume: bool,
+    retry: bool,
 }
 
 /// A skill run's checklist. Step titles and details are untrusted plain text.
@@ -490,15 +805,32 @@ pub struct SkillRunResponse {
     state: &'static str,
     steps: Vec<RunStepResponse>,
     started_turn_id: String,
+    attempts: u32,
+    resume_pending: bool,
     revision: i64,
+    actions: RunActions,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     ended_at: Option<DateTime<Utc>>,
 }
 
-impl From<AssistantSkillRun> for SkillRunResponse {
-    fn from(run: AssistantSkillRun) -> Self {
+impl SkillRunResponse {
+    /// `enabled`: the person's flag and the fleet's readiness (new work).
+    /// `open_run`: the thread's open run, if any (one per thread). Stop is
+    /// offered whenever the run is open, flag or not.
+    pub fn new(run: AssistantSkillRun, enabled: bool, open_run: Option<&str>) -> Self {
+        let free =
+            run.resume_pending.is_none() && open_run.is_none_or(|open| open == run.id.as_str());
         Self {
+            actions: RunActions {
+                stop: run.open,
+                resume: enabled
+                    && free
+                    && matches!(run.state, RunState::Paused | RunState::Cancelled),
+                retry: enabled && free && run.state == RunState::Failed,
+            },
+            attempts: run.attempts.max(1),
+            resume_pending: run.resume_pending.is_some(),
             id: run.id,
             card_id: run.card_id,
             agent_id: run.agent_id,
@@ -508,6 +840,10 @@ impl From<AssistantSkillRun> for SkillRunResponse {
                 .steps
                 .into_iter()
                 .map(|step| RunStepResponse {
+                    wait: step.current_wait().map(|wait| StepWaitResponse {
+                        kind: wait.kind,
+                        id: wait.id.clone(),
+                    }),
                     id: step.id,
                     title: step.title,
                     state: step.state.as_str(),
@@ -557,9 +893,12 @@ pub(crate) async fn history(
             Some(SkillCardResponse::new(card, agent, enabled))
         })
         .collect();
+    let open = row.open_skill_run_id.as_deref();
     Ok((
         card_views,
-        runs.into_iter().map(SkillRunResponse::from).collect(),
+        runs.into_iter()
+            .map(|run| SkillRunResponse::new(run, enabled, open))
+            .collect(),
     ))
 }
 

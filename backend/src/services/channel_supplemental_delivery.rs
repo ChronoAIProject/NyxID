@@ -25,6 +25,8 @@ pub enum Purpose {
     TeamResult,
     TeamAdditionalResult,
     PermissionResult,
+    /// A skill run's `Step N of M` line (#2331).
+    SkillProgress,
 }
 impl Purpose {
     pub fn result(self) -> bool {
@@ -34,7 +36,10 @@ impl Purpose {
     pub fn progress(self) -> bool {
         matches!(
             self,
-            Self::CheckingNotice | Self::CapacityNotice | Self::MachineDesktopNotice
+            Self::CheckingNotice
+                | Self::CapacityNotice
+                | Self::MachineDesktopNotice
+                | Self::SkillProgress
         )
     }
 }

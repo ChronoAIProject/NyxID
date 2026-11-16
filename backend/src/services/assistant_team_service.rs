@@ -2381,7 +2381,7 @@ pub async fn destroy(db: &Database, owner: &str, agent_id: &str) -> AppResult<As
     let db_owned = db.clone();
     let owner_owned = owner.to_owned();
     let agent_id = agent_id.to_owned();
-    let (agent, _children) = session
+    let (agent, _children, skill_audits) = session
         .start_transaction()
         .and_run2(async move |session| {
             let db = &db_owned;
@@ -2484,7 +2484,13 @@ pub async fn destroy(db: &Database, owner: &str, agent_id: &str) -> AppResult<As
                     )
                     .await?;
                 }
-                Ok((agent, children))
+                let skill_audits = Box::pin(
+                    super::skill_runs::lifecycle::agent_destroyed_in_session(
+                        db, session, &agent.id,
+                    ),
+                )
+                .await?;
+                Ok((agent, children, skill_audits))
             }
             .await;
             transactions::transaction_result(operation)
@@ -2498,6 +2504,7 @@ pub async fn destroy(db: &Database, owner: &str, agent_id: &str) -> AppResult<As
         serde_json::json!({"agent_id": &agent.id, "owner_id": &agent.user_id}),
     )
     .await;
+    super::skill_runs::steps::emit(db, owner, None, &skill_audits).await;
     Ok(agent)
 }
 

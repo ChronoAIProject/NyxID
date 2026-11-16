@@ -3497,6 +3497,18 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::assistant_skill_runs::refresh),
         )
         .route(
+            "/assistant/nyxagent/conversations/{id}/skill-runs/{run_id}/stop",
+            post(handlers::assistant_skill_runs::stop_run),
+        )
+        .route(
+            "/assistant/nyxagent/conversations/{id}/skill-runs/{run_id}/resume",
+            post(handlers::assistant_skill_runs::resume_run),
+        )
+        .route(
+            "/assistant/nyxagent/conversations/{id}/skill-runs/{run_id}/retry",
+            post(handlers::assistant_skill_runs::retry_run),
+        )
+        .route(
             "/machines/updater-image",
             get(handlers::machine_update::updater_image),
         )
