@@ -2537,7 +2537,7 @@ fn chat_activity_label(params: &serde_json::Value) -> String {
 /// Key-order independent identity of a call: the tool name and its canonical
 /// arguments. `nyx__call_tool` carries its inner arguments as a JSON string,
 /// which is parsed so reordered inner keys digest identically too.
-fn chat_activity_digest(params: &serde_json::Value) -> String {
+pub(crate) fn chat_activity_digest(params: &serde_json::Value) -> String {
     let name = params
         .get("name")
         .cloned()
@@ -2561,7 +2561,7 @@ fn chat_activity_digest(params: &serde_json::Value) -> String {
 /// Schedule creation has no client-generated object ID. Approval handles and
 /// the universal-tool wrapper are transport, not a different creation. Keep the
 /// old digest as a lookup candidate for replies written by older replicas.
-fn chat_retry_digest(params: &serde_json::Value) -> String {
+pub(crate) fn chat_retry_digest(params: &serde_json::Value) -> String {
     let (name, mut arguments) = if params["name"] == "nyx__call_tool" {
         let arguments = params["arguments"]["arguments_json"]
             .as_str()

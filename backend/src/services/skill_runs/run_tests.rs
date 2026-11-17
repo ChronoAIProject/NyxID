@@ -1782,3 +1782,162 @@ async fn start_is_not_offered_while_another_skill_starts_or_runs() {
     );
     f.state.db.drop().await.unwrap();
 }
+
+// ── Raw file uploads (#2431) inside a skill run ─────────────────────────
+
+/// A raw upload's confirmation floor (`attachment_policy_floor`) goes
+/// through the same gate as every service call: in Auto it raises the
+/// owner's card in the bound turn and the step waits for it; in Full access
+/// it is allowed with a receipt and the step keeps running.
+#[tokio::test]
+async fn a_raw_upload_floor_in_a_bound_run_holds_the_step_on_its_card() {
+    for (mode, held) in [
+        (crate::models::assistant_settings::AccessMode::Nyxmode, true),
+        (
+            crate::models::assistant_settings::AccessMode::Autopilot,
+            false,
+        ),
+    ] {
+        let (f, ornn) = ready("skill_run_raw_floor", &[RESEARCH]).await;
+        set_mode(&f, mode).await;
+        let run = started(&f, &ornn).await;
+        let chat = chat(&f).await;
+        let gate = acks::confirmation_needed(
+            &f.state.db,
+            &chat,
+            acks::ActionFacts::of(acks::OwnerActionClass::Change),
+            true,
+        )
+        .await
+        .unwrap();
+        if held {
+            let need = gate.ask().expect("the floor asks the owner in Auto");
+            let refusal = acks::confirm_action(
+                &f.state.db,
+                &chat,
+                "api-drive__upload_file",
+                &json!({"attachment_id": uuid::Uuid::new_v4().to_string(), "name": "report.pdf"}),
+                &need,
+                "Upload report.pdf to Drive",
+            )
+            .await
+            .unwrap()
+            .expect("a card");
+            let card = refusal["acknowledgement_id"].as_str().unwrap();
+            let waiting = fetch(&f, &run.id).await;
+            assert_eq!(waiting.steps[0].state, StepState::Waiting);
+            assert!(waiting.steps[0].waits.iter().any(|wait| {
+                wait.kind == crate::models::assistant_skill_run::WaitKind::Acknowledgement
+                    && wait.id.as_deref() == Some(card)
+            }));
+        } else {
+            assert!(gate.auto_allowed().is_some(), "Full access: a receipt");
+            assert_eq!(fetch(&f, &run.id).await.steps[0].state, StepState::Running);
+        }
+        f.state.db.drop().await.unwrap();
+    }
+}
+
+/// A retried run continues in a new turn. A tool file the failed turn
+/// retained belongs to that turn, so the new turn cannot upload it by its
+/// handle; an upload of a chat upload (whose handle lasts) that completed
+/// under the unfinished step is refused as a duplicate by the same fence as
+/// any other completed call.
+#[tokio::test]
+async fn a_retried_run_respects_file_handle_turns_and_the_duplicate_fence() {
+    let (f, ornn) = ready("skill_run_raw_retry", &[RESEARCH]).await;
+    let run = started(&f, &ornn).await;
+    let first = chat(&f).await;
+    crate::services::assistant_agent_credential_service::load_or_provision(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &f.row.id,
+    )
+    .await
+    .unwrap();
+    let note = crate::services::assistant_tool_files::retain(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &first,
+        "report.pdf",
+        "application/pdf",
+        b"%PDF-1.4 a small report",
+    )
+    .await
+    .unwrap();
+    let tool_file =
+        serde_json::from_str::<Value>(note.lines().next().unwrap()).unwrap()["attachment_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    assert!(
+        crate::services::assistant_upload_service::for_file_egress(&f.state.db, &first, &tool_file)
+            .await
+            .is_ok(),
+        "usable in the turn that retained it"
+    );
+    // An upload by a chat upload's handle completes under the running step,
+    // recorded with the identities the MCP transport uses.
+    let upload = json!({"name": "api-drive__upload_file", "arguments": {
+        "attachment_id": uuid::Uuid::new_v4().to_string(), "name": "report.pdf"}});
+    let exact = crate::handlers::mcp_transport::chat_activity_digest(&upload);
+    let identity = crate::handlers::mcp_transport::chat_retry_digest(&upload);
+    let turn = row(&f).await.active_turn.unwrap().turn_id;
+    let activity = engine::activity_started_with_identity(
+        &f.state.db,
+        &f.owner,
+        &f.row.id,
+        &turn,
+        "api-drive__upload_file",
+        Some(&exact),
+        Some(&identity),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    engine::activity_finished_for_turn(
+        &f.state.db,
+        &f.owner,
+        &f.row.id,
+        &turn,
+        &activity,
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    settle(&f, Some("assistant_unavailable")).await;
+    let failed = fetch(&f, &run.id).await;
+    assert_eq!(failed.state, RunState::Failed);
+    runs::queue_resume(
+        &f.state.db,
+        &failed,
+        ResumeKind::Retry,
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await
+    .unwrap();
+    let retried = event_turn(&f).await.unwrap();
+    let next = chat(&f).await;
+    assert_ne!(next.turn_id, first.turn_id);
+    assert!(
+        crate::services::assistant_upload_service::for_file_egress(&f.state.db, &next, &tool_file)
+            .await
+            .is_err(),
+        "the earlier turn's tool file is not this turn's"
+    );
+    assert!(
+        engine::retry_duplicate_any(
+            &f.state.db,
+            &f.owner,
+            &f.row.id,
+            &retried.active_turn.as_ref().unwrap().turn_id,
+            &[identity.as_str(), exact.as_str()],
+        )
+        .await
+        .unwrap(),
+        "the same upload by the same handle is a duplicate"
+    );
+    f.state.db.drop().await.unwrap();
+}
