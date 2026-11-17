@@ -110,19 +110,7 @@ async fn a_wait_expiry_and_its_marker_clear_commit_together() {
     )
     .await;
     let (row, run) = bound_run(&h).await;
-    let link = uuid::Uuid::new_v4().to_string();
-    let now = bson::DateTime::now();
-    h.state
-        .db
-        .collection::<bson::Document>(crate::models::connect_link::COLLECTION_NAME)
-        .insert_one(doc! {
-            "_id": &link, "user_id": OWNER, "service_slug": "api-github",
-            "service_id": uuid::Uuid::new_v4().to_string(), "token_hash": "hash",
-            "status": "pending", "created_at": now,
-            "expires_at": bson::DateTime::from_chrono(Utc::now() + chrono::Duration::minutes(15)),
-        })
-        .await
-        .unwrap();
+    let link = super::stop::new_link(&h).await;
     skill_runs::waits::connect_link(&h.state.db, &chat(&h, &row.id).await, &link)
         .await
         .unwrap();
@@ -179,5 +167,64 @@ async fn a_lost_turn_and_its_marker_clear_commit_together() {
     )
     .await;
     retried_turn_settles_the_run(&h, &row, &run).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn marker_repair_cannot_restore_a_run_that_expires_after_its_read() {
+    let h = setup(
+        "skill_run_marker_expiry_race",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (row, run) = bound_run(&h).await;
+    let link = super::stop::new_link(&h).await;
+    super::stop::watched(&h, &row, &link).await;
+    skill_runs::waits::connect_link(&h.state.db, &chat(&h, &row.id).await, &link)
+        .await
+        .unwrap();
+    settle(&h, &row.id).await;
+    h.state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&row.id},
+            doc! {"$unset":{"open_skill_run_id":""}},
+        )
+        .await
+        .unwrap();
+    resume_after(
+        "skill_run_marker_read",
+        skill_runs::lifecycle::restore_run_marker(&h.state.db, OWNER, &row.id, &run),
+        async {
+            h.state
+                .db
+                .collection::<bson::Document>(crate::models::connect_link::COLLECTION_NAME)
+                .update_one(doc! {"_id":&link}, doc! {"$set":{"status":"expired"}})
+                .await
+                .unwrap();
+            h.state
+                .db
+                .collection::<bson::Document>(RUNS)
+                .update_one(
+                    doc! {"_id":&run},
+                    doc! {"$set":{"wait_check_at":bson::DateTime::now()}},
+                )
+                .await
+                .unwrap();
+            skill_runs::lifecycle::sweep_batch(&h.state.db, 10)
+                .await
+                .unwrap();
+            assert_eq!(run_of(&h, &row.id, &run).await.state, RunState::Failed);
+        },
+    )
+    .await;
+    assert!(
+        engine::get(&h.state.db, OWNER, &row.id)
+            .await
+            .unwrap()
+            .open_skill_run_id
+            .is_none()
+    );
     h.finish().await;
 }

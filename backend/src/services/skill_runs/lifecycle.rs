@@ -636,10 +636,10 @@ async fn restore_run_markers(db: &Database, limit: i64) -> AppResult<()> {
 /// Repair one thread's marker for `run_id` in a transaction that re-reads
 /// the run and the conversation: the marker is set only while that run is
 /// still open and the conversation names no other open run, so a valid
-/// marker is never replaced. A run started (or a marker cleared) after the
-/// transaction's reads writes the same conversation, so the repair conflicts
-/// and retries against what is there now.
-async fn restore_run_marker(
+/// marker is never replaced. A real run write fences terminal transitions,
+/// including when their marker clear matches nothing. A run started after
+/// the reads writes the same conversation, so repair retries against it.
+pub(crate) async fn restore_run_marker(
     db: &Database,
     owner: &str,
     conversation: &str,
@@ -701,6 +701,10 @@ async fn restore_run_marker(
                 #[cfg(test)]
                 if pause {
                     crate::services::durable_wake_tests::after("skill_run_marker_read").await;
+                }
+                if runs.update_one(open(run_id), doc! {"$inc": {"marker_repair_fence": 1_i64}})
+                    .session(&mut *session).await?.matched_count != 1 {
+                    return Ok(());
                 }
                 db.collection::<Document>(CONVERSATIONS)
                     .update_one(
