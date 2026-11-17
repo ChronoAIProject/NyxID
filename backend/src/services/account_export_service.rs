@@ -22,6 +22,8 @@ pub const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// Total source-read budget, starting at export admission (before any reads).
 pub const BUILD_BUDGET: Duration = Duration::from_secs(60);
 pub const FILE_PAYLOADS_METADATA_ONLY: bool = true;
+/// Collections whose projected step arrays retain positions with explicit nulls.
+const ALIGNED_ARRAY_COLLECTIONS: &[&str] = &["assistant_skill_cards", "assistant_skill_runs"];
 
 #[derive(Debug, thiserror::Error)]
 #[error("no account-export allowlist for collection {0}")]
@@ -310,9 +312,14 @@ fn insert_path(
 }
 
 fn safe_item(row: &Document, fields: &[&str]) -> serde_json::Value {
-    // Only cards and runs export this identity. Keep their step positions;
-    // every existing collection retains its original sparse projection.
-    let aligned = fields.contains(&"skill.name");
+    safe_item_with_alignment(row, fields, false)
+}
+
+fn safe_collection_item(collection: &str, row: &Document, fields: &[&str]) -> serde_json::Value {
+    safe_item_with_alignment(row, fields, ALIGNED_ARRAY_COLLECTIONS.contains(&collection))
+}
+
+fn safe_item_with_alignment(row: &Document, fields: &[&str], aligned: bool) -> serde_json::Value {
     let mut result = serde_json::Map::new();
     for field in fields {
         if *field == "_id" || forbidden_key(field) {
@@ -1767,7 +1774,7 @@ async fn query_rows(
             truncated = true;
             break;
         }
-        let item = safe_item(&row, fields);
+        let item = safe_collection_item(collection, &row, fields);
         if !budget.admit(&item) {
             truncated = true;
             break;
@@ -2642,6 +2649,30 @@ mod tests {
         assert_eq!(value["usages"]["user_id"][0], "opaque-1");
         assert_eq!(value["usages"]["user_id"][1], "opaque-2");
         assert!(value["usages"].get("email").is_none());
+    }
+
+    #[test]
+    fn array_alignment_depends_on_collection_not_exported_skill_identity() {
+        let row = doc! {"skill": {"name": "Example"}, "steps": [
+            {"title": "First"}, {"title": "Second", "detail": "Visible"},
+        ]};
+        let fields = &["skill.name", "steps.title", "steps.detail"];
+        let sparse = safe_collection_item("another_collection", &row, fields);
+        assert_eq!(sparse["skill"]["name"], "Example");
+        assert_eq!(sparse["steps"]["detail"], serde_json::json!(["Visible"]));
+        assert_eq!(safe_item(&row, fields), sparse);
+        for collection in ALIGNED_ARRAY_COLLECTIONS {
+            let aligned = safe_collection_item(collection, &row, fields);
+            assert_eq!(
+                aligned["steps"]["detail"],
+                serde_json::json!([null, "Visible"])
+            );
+            // Removing identity from the allowlist must not remove alignment.
+            assert_eq!(
+                safe_collection_item(collection, &row, &["steps.detail"])["steps"]["detail"],
+                aligned["steps"]["detail"],
+            );
+        }
     }
 
     #[test]
