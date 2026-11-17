@@ -826,3 +826,53 @@ async fn an_unmarked_watch_retired_by_stop_is_not_published_on_the_legacy_path()
     );
     h.finish().await;
 }
+
+// ── A cancelled turn's own cleanup never reaches the next turn ──────────
+
+/// A turn's runtime ends `cancelled` only after something else settled it
+/// (its fence was lost) and the owner's next message was admitted. Its
+/// machine cleanup is keyed to that turn: the new turn is not asked to stop
+/// and its job keeps running, while the old turn's job is finished.
+#[tokio::test]
+async fn a_late_cancelled_turn_never_stops_the_next_turn() {
+    let h = setup(
+        "runtime_cancel_own_turn",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let row = live_thread(&h).await;
+    used_node(&h, &row).await;
+    // The snapshot the turn's runtime holds.
+    let started = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
+    let first = turn_of(&started);
+    let first_job = job(&h, &started, &first).await;
+    settle(&h, &row.id).await;
+    let mut message = engine::TurnStart::from(&engine::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: None,
+        conversation_id: Some(row.id.clone()),
+        text: "and one more thing".into(),
+        model: None,
+        access_mode: None,
+    });
+    message.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
+    let next = engine::begin_turn(&h.state.db, OWNER, message, &h.state.encryption_keys)
+        .await
+        .unwrap();
+    let second = turn_of(&next);
+    let second_job = job(&h, &next, &second).await;
+    crate::services::assistant_nyxagent_runtime::cancel_own_machine_work(
+        &h.state, &started, &first,
+    )
+    .await
+    .unwrap();
+    let current = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
+    let active = current.active_turn.as_ref().unwrap();
+    assert_eq!(active.turn_id, second);
+    assert!(!active.stop_requested, "the next turn is not stopped");
+    assert_eq!(state_of(&h, JOBS, &second_job).await, "running");
+    assert_eq!(state_of(&h, JOBS, &first_job).await, "finished");
+    h.finish().await;
+}

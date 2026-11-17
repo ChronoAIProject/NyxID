@@ -984,20 +984,7 @@ pub(crate) async fn run_owner_turn(
         .as_ref()
         .is_some_and(|error| error.code == "cancelled")
     {
-        // Platform revocation already captured durable exact effects. App Stop
-        // keeps its ordinary broader cancellation at its explicit endpoint.
-        if row
-            .active_turn
-            .as_ref()
-            .is_none_or(|turn| turn.platform_origin.is_none() && turn.invocation_id.is_none())
-        {
-            let _ = crate::services::machine_service::cancel_conversation(
-                &state,
-                &row.user_id,
-                &row.id,
-            )
-            .await;
-        }
+        let _ = cancel_own_machine_work(&state, &row, &turn_id).await;
     }
     // Never echo the system-managed credential, even if an upstream reflects it.
     result.text = result
@@ -1236,6 +1223,28 @@ async fn clear_session(
         )
         .await
     }
+}
+
+/// A turn that ended `cancelled` cancels its own machine work. Platform
+/// revocation already captured durable exact effects, and App Stop keeps its
+/// ordinary broader cancellation at its explicit endpoint. Keyed to this
+/// exact turn (`row` is the snapshot it started from): it can run after the
+/// turn already settled and another was admitted (a lost fence ends as
+/// `cancelled` too), and must never stop that next turn or its jobs.
+pub(crate) async fn cancel_own_machine_work(
+    state: &AppState,
+    row: &AssistantConversation,
+    turn_id: &str,
+) -> crate::errors::AppResult<()> {
+    let Some(turn) = row
+        .active_turn
+        .as_ref()
+        .filter(|turn| turn.turn_id == turn_id)
+        .filter(|turn| turn.platform_origin.is_none() && turn.invocation_id.is_none())
+    else {
+        return Ok(());
+    };
+    crate::services::machine_service::cancel_turn(state, &row.user_id, &row.id, turn).await
 }
 
 #[allow(clippy::too_many_arguments)]
