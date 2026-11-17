@@ -16,7 +16,7 @@ fn later() -> chrono::DateTime<chrono::Utc> {
     chrono::Utc::now() + chrono::Duration::minutes(2)
 }
 
-async fn owner_turn(h: &Harness, id: &str, enrolled: bool) -> AssistantConversation {
+pub(super) async fn owner_turn(h: &Harness, id: &str, enrolled: bool) -> AssistantConversation {
     let mut start = engine::TurnStart::from(&engine::TurnRequest {
         conversation_id: Some(id.into()),
         text: "continue researching".into(),

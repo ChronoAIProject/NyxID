@@ -130,12 +130,12 @@ pub(crate) async fn retire_cancelled_run_watch(
     Ok(true)
 }
 
-/// Legacy (pre-durable-wake) settlement of a claimed connect-link watch: its
-/// exact claimed state moves to done (or failed) and its continuation event
+/// Legacy (pre-durable-wake) publication of an owned connect-link watch: its
+/// exact pending state moves to done (or failed) and its continuation event
 /// is queued in one transaction. A skill run's Stop that retires the watch
 /// (#2331) writes the same watch, so it either sees the queued event (and
 /// drops it) or wins the watch first, and then nothing is queued. `false`:
-/// the watch was no longer exactly claimed, or its conversation is gone.
+/// the watch was no longer exactly pending, or its conversation is gone.
 pub async fn settle_and_publish(
     db: &mongodb::Database,
     watch: &NyxbotWatch,
@@ -149,7 +149,7 @@ pub async fn settle_and_publish(
                 return Ok(false);
             }
             let mut filter = super::assistant_wake_service::watch::snapshot(watch);
-            filter.insert("status", "claimed");
+            filter.insert("status", "pending");
             let settled = db
                 .collection::<bson::Document>(
                     crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME,

@@ -606,11 +606,13 @@ async fn stop_preserves_failed_watch_diagnostics_and_removes_queued_wakes() {
         let (row, run) = bound_run(&h).await;
         let link = handed_out(&h, &row, false).await;
         completed(&h, &link).await;
-        drop_after(
-            "connect_link_claimed",
-            crate::handlers::nyxbot::process_watches(&h.state),
-        )
-        .await;
+        if durable {
+            drop_after(
+                "connect_link_claimed",
+                crate::handlers::nyxbot::process_watches(&h.state),
+            )
+            .await;
+        }
         let claimed: NyxbotWatch = bson::from_document(watch_row(&h, &link).await).unwrap();
         let publish = || async {
             if durable {
@@ -663,7 +665,7 @@ async fn stop_during_a_link_completion_leaves_no_continuation_on_both_wake_paths
     for (durable, site) in [
         (true, "connect_link_claimed"),
         (true, "watch_settled"),
-        (false, "connect_link_claimed"),
+        (false, "connect_link_pending"),
         (false, "watch_settled"),
     ] {
         let h = setup(
@@ -1364,4 +1366,64 @@ async fn owned_watch_of_a_run_evicted_by_retention_never_publishes() {
         assert!(!continuation_queued(&h, &row, &link).await);
         h.finish().await;
     }
+}
+
+#[tokio::test]
+async fn owned_legacy_watch_stays_pending_when_protected_queue_is_full_then_publishes_once() {
+    let h = setup(
+        "skill_runs_legacy_watch_queue",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    wake_path(&h, false).await;
+    let (row, _) = bound_run(&h).await;
+    let link = handed_out(&h, &row, false).await;
+    for n in 0..engine::MAX_PENDING_EVENTS {
+        let mut event = team::event("message", format!("Accepted message {n}"), None);
+        event.source_event_ids = vec![uuid::Uuid::new_v4().to_string()];
+        engine::push_events(&h.state.db, OWNER, &row.id, vec![event])
+            .await
+            .unwrap();
+    }
+    completed(&h, &link).await;
+    crate::handlers::nyxbot::process_watches(&h.state)
+        .await
+        .unwrap();
+    assert_eq!(watch_row(&h, &link).await.get_str("status"), Ok("pending"));
+    assert!(!continuation_queued(&h, &row, &link).await);
+    settle(&h, &row.id).await;
+    super::version::owner_turn(&h, &row.id, false).await;
+    assert!(
+        engine::get(&h.state.db, OWNER, &row.id)
+            .await
+            .unwrap()
+            .pending_events
+            .is_empty()
+    );
+    crate::handlers::nyxbot::process_watches(&h.state)
+        .await
+        .unwrap();
+    assert_eq!(watch_row(&h, &link).await.get_str("status"), Ok("done"));
+    let before = engine::get(&h.state.db, OWNER, &row.id)
+        .await
+        .unwrap()
+        .pending_events;
+    assert_eq!(
+        before
+            .iter()
+            .filter(|event| event.id.starts_with("watch:"))
+            .count(),
+        1
+    );
+    crate::handlers::nyxbot::process_watches(&h.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        engine::get(&h.state.db, OWNER, &row.id)
+            .await
+            .unwrap()
+            .pending_events,
+        before
+    );
+    h.finish().await;
 }
