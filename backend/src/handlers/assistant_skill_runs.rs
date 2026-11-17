@@ -485,9 +485,12 @@ async fn respond_run(
 }
 
 /// `POST …/skill-runs/{run_id}/stop`: cancel the run and its running,
-/// waiting and paused steps and drop its queued Resume or Retry; if its turn
-/// is still working, stop that turn too. Works with the flag off and without
-/// fleet readiness. Nothing resumes by itself.
+/// waiting and paused steps and drop its queued Resume or Retry; if it was
+/// bound to a turn, that exact turn is asked to stop in the same transaction
+/// and its remaining cancellation follows ([`finish_turn_stop`]). A repeated
+/// Stop of an ended run whose turn stop is still outstanding completes it.
+/// Works with the flag off and without fleet readiness. Nothing resumes by
+/// itself.
 pub async fn stop_run(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -498,19 +501,74 @@ pub async fn stop_run(
         None => RunOutcome::AlreadyEnded,
         Some(stopped) => {
             steps::emit(&state.db, &ctx.owner, None, &stopped.audits).await;
-            if let Some(turn) = stopped.turn_id {
-                let row = engine::get(&state.db, &ctx.owner, &ctx.row.id).await?;
-                if engine::live_turn(&row, Utc::now()).is_some_and(|live| live.turn_id == turn) {
-                    Box::pin(super::assistant_nyxagent::stop_thread(
-                        &state, &ctx.owner, &row.id,
-                    ))
-                    .await?;
-                }
+            #[cfg(test)]
+            crate::services::durable_wake_tests::after("skill_run_stop_committed").await;
+            if let Some(turn_stop) = &stopped.turn_stop {
+                Box::pin(finish_turn_stop(
+                    &state,
+                    &ctx.owner,
+                    &ctx.row.id,
+                    &ctx.run.id,
+                    turn_stop,
+                ))
+                .await?;
             }
             RunOutcome::Stopped
         }
     };
     respond_run(&state, &ctx, outcome, None).await
+}
+
+/// The rest of a skill run's Stop, keyed to the exact turn the run was bound
+/// to and never re-resolved from the conversation: while that turn still
+/// holds the fence, its execution-permission task and forced settlement;
+/// whether or not it does, the async watches, pending generated files and
+/// running machine jobs that turn issued. Every step is idempotent, so a
+/// repeated Stop or the maintenance sweep can run it again after a failure;
+/// the run's record of the stop clears only once all of it succeeded.
+pub(crate) async fn finish_turn_stop(
+    state: &AppState,
+    owner: &str,
+    conversation: &str,
+    run_id: &str,
+    turn_stop: &crate::models::assistant_skill_run::TurnStop,
+) -> AppResult<()> {
+    let turn = turn_stop.turn_id.as_str();
+    engine::stop_exact_turn(&state.db, owner, conversation, turn).await?;
+    crate::services::async_service_operation::cancel_turn(&state.db, owner, conversation, turn)
+        .await?;
+    super::mcp_transport::async_operations::drain_cancellations(state, owner, conversation).await?;
+    crate::services::machine_service::cancel_turn_nodes(
+        state,
+        owner,
+        conversation,
+        turn,
+        &turn_stop.machine_node_ids,
+    )
+    .await?;
+    runs::turn_stop_done(&state.db, owner, conversation, run_id, turn).await
+}
+
+/// The sweep's backstop for [`finish_turn_stop`]: Stops whose turn
+/// cancellation did not complete (the process stopped, or a step failed).
+pub(crate) async fn finish_outstanding_turn_stops(state: &AppState) -> AppResult<()> {
+    for run in runs::outstanding_turn_stops(&state.db, skill_runs::lifecycle::SWEEP_LIMIT).await? {
+        let Some(turn_stop) = run.turn_stop.as_ref() else {
+            continue;
+        };
+        if let Err(error) = Box::pin(finish_turn_stop(
+            state,
+            &run.user_id,
+            &run.conversation_id,
+            &run.id,
+            turn_stop,
+        ))
+        .await
+        {
+            tracing::debug!(code = error.error_code(), "Skill run turn stop deferred");
+        }
+    }
+    Ok(())
 }
 
 /// `POST …/skill-runs/{run_id}/resume`: continue a paused or stopped run at

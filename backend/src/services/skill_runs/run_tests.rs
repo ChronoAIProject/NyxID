@@ -935,7 +935,7 @@ async fn stop_drops_a_queued_resume_and_nothing_resumes() {
         .await
         .unwrap()
         .unwrap();
-    assert!(stopped.turn_id.is_none());
+    assert!(stopped.turn_stop.is_none());
     let after = fetch(&f, &run.id).await;
     assert_eq!(after.state, RunState::Cancelled);
     assert!(after.resume_pending.is_none());

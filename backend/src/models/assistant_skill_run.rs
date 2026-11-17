@@ -196,6 +196,20 @@ pub enum ResumeKind {
     Retry,
 }
 
+/// The bound turn a Stop asked to stop, recorded in the transaction that
+/// cancelled the run while the rest of that turn's cancellation (its
+/// execution-permission task, async watches, machine jobs and forced
+/// settlement) is outstanding. Everything it drives is keyed to `turn_id`,
+/// never re-resolved from the conversation, so a later turn is untouched; a
+/// repeated Stop and the maintenance sweep finish it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnStop {
+    pub turn_id: String,
+    /// The machine nodes the turn had used when it was stopped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machine_node_ids: Vec<String>,
+}
+
 /// A queued Resume or Retry, fenced by the owner's idempotency key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumePending {
@@ -229,6 +243,9 @@ pub struct AssistantSkillRun {
     pub turn_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_pending: Option<ResumePending>,
+    /// A Stop's outstanding turn cancellation (see [`TurnStop`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_stop: Option<TurnStop>,
     /// The idempotency key of the last Resume or Retry, kept after it ran so
     /// a repeated press returns the original outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,6 +341,7 @@ mod tests {
             started_turn_id: "turn".into(),
             turn_ids: vec!["turn".into()],
             resume_pending: None,
+            turn_stop: None,
             action_key: None,
             attempts: 1,
             pending_detail: None,

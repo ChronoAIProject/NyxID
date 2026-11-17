@@ -821,9 +821,21 @@ pub(crate) async fn cancel_turn(
     id: &str,
     turn: &crate::models::assistant_conversation::ActiveTurn,
 ) -> AppResult<()> {
-    let filter = doc! {"conversation_id": id, "user_id": user, "issuing_turn_id": &turn.turn_id, "state": "running"};
-    let mut nodes: std::collections::HashSet<String> =
-        turn.machine_node_ids.iter().cloned().collect();
+    cancel_turn_nodes(state, user, id, &turn.turn_id, &turn.machine_node_ids).await
+}
+
+/// [`cancel_turn`] from a recorded turn ID and the nodes it had used (a skill
+/// run's Stop keeps both): only jobs that exact turn issued, never a later
+/// turn's.
+pub(crate) async fn cancel_turn_nodes(
+    state: &AppState,
+    user: &str,
+    id: &str,
+    turn_id: &str,
+    machine_node_ids: &[String],
+) -> AppResult<()> {
+    let filter = doc! {"conversation_id": id, "user_id": user, "issuing_turn_id": turn_id, "state": "running"};
+    let mut nodes: std::collections::HashSet<String> = machine_node_ids.iter().cloned().collect();
     let mut job_ids = std::collections::HashMap::<String, Vec<String>>::new();
     let mut jobs = state
         .db
@@ -848,7 +860,7 @@ pub(crate) async fn cancel_turn(
             state,
             &node,
             id,
-            &turn.turn_id,
+            turn_id,
             job_ids.remove(&node).unwrap_or_default(),
         )
         .await;

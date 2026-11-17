@@ -4264,6 +4264,14 @@ pub fn spawn_sweeps(state: AppState) {
             {
                 tracing::debug!("Skill card maintenance deferred");
             }
+            if Box::pin(super::assistant_skill_runs::finish_outstanding_turn_stops(
+                &state,
+            ))
+            .await
+            .is_err()
+            {
+                tracing::debug!("Skill run turn stops deferred");
+            }
             if state.shutdown.is_draining() {
                 break;
             }

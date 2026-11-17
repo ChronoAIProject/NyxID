@@ -4441,11 +4441,21 @@ pub(crate) async fn request_stop_row_target(
             .await?;
         }
     }
-    // A legacy row has no worker liveness signal. Keep its historical Stop
-    // behavior: the worker may observe the durable flag, while an absent worker
-    // is reclaimed only by the existing lease/TTL path.
+    schedule_forced_stop(db, &row, stale_before);
+    Ok(Some(row))
+}
+
+/// Settle a stopped turn whose worker does not: at once for a stale
+/// heartbeat, after the grace period otherwise. A legacy row has no worker
+/// liveness signal and keeps its historical Stop behavior: the worker may
+/// observe the durable flag, while an absent worker is reclaimed only by the
+/// existing lease/TTL path. The settlement is fenced on the exact turn.
+fn schedule_forced_stop(db: &Database, row: &AssistantConversation, stale_before: DateTime<Utc>) {
+    let Some(turn) = row.active_turn.as_ref() else {
+        return;
+    };
     let Some(heartbeat) = turn.heartbeat_at else {
-        return Ok(Some(row));
+        return;
     };
     let turn_id = turn.turn_id.clone();
     let delay = if heartbeat <= stale_before {
@@ -4454,8 +4464,8 @@ pub(crate) async fn request_stop_row_target(
         Duration::from_secs(STOP_SETTLEMENT_GRACE_SECS)
     };
     let db = db.clone();
-    let user_id = user_id.to_owned();
-    let id = id.to_owned();
+    let user_id = row.user_id.clone();
+    let id = row.id.clone();
     crate::services::shutdown::process().spawn(async move {
         tokio::time::sleep(delay).await;
         if let Err(error) = force_stop(&db, &user_id, &id, &turn_id).await
@@ -4464,6 +4474,35 @@ pub(crate) async fn request_stop_row_target(
             tracing::debug!(conversation_id = %id, turn_id = %turn_id, %error, "Forced assistant stop deferred");
         }
     });
+}
+
+/// Stop exactly `turn_id` of a conversation, never another turn: its stop
+/// flag (idempotent; a skill run's Stop already set it in its own
+/// transaction), its execution-permission task and its forced settlement,
+/// only while that very turn still holds the conversation's fence. `None`:
+/// it no longer does (it settled, or another turn replaced it), and nothing
+/// was changed. Transports (async watches, machine jobs) are cancelled by
+/// the caller, keyed to the same turn.
+pub async fn stop_exact_turn(
+    db: &Database,
+    owner: &str,
+    id: &str,
+    turn_id: &str,
+) -> AppResult<Option<AssistantConversation>> {
+    let Some(row) = db
+        .collection::<AssistantConversation>(CONVERSATIONS)
+        .find_one_and_update(
+            doc! {"_id": id, "user_id": owner, "active_turn.turn_id": turn_id},
+            doc! {"$set": {"active_turn.stop_requested": true}},
+        )
+        .return_document(ReturnDocument::After)
+        .await?
+    else {
+        return Ok(None);
+    };
+    super::execution_permission_dispatch::tasks::stop(db, &row).await?;
+    let stale_before = Utc::now() - chrono::Duration::seconds(ACTIVE_TURN_HEARTBEAT_STALE_SECS);
+    schedule_forced_stop(db, &row, stale_before);
     Ok(Some(row))
 }
 
