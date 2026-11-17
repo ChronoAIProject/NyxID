@@ -58,7 +58,7 @@ describe("skill action hooks", () => {
     expect(skillActionErrorMessage(result.current.error, "card")).toBe("Couldn't reach NyxID. Try again.");
     answers.push(() => json({ outcome: "queued", card: skillCard({ status: "starting", revision: 2 }) }));
     await act(async () => {
-      await result.current.mutateAsync({ conversationId: id, cardId: "card-1", action: "start", revision: 1 });
+      await result.current.mutateAsync({ conversationId: id, cardId: "card-1", action: "start", revision: 19 });
     });
     expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
     expect(keys[1]).toBe(keys[0]);
@@ -82,7 +82,7 @@ describe("skill action hooks", () => {
     expect(skillActionErrorMessage(result.current.error, "run")).toBe("This skill run changed. Check its latest state.");
     answers.push(() => json({ outcome: "queued", run: skillRun({ state: "failed", resume_pending: true, revision: 4 }) }));
     await act(async () => {
-      await result.current.mutateAsync({ conversationId: id, runId: "run-1", action: "retry", revision: 3 });
+      await result.current.mutateAsync({ conversationId: id, runId: "run-1", action: "retry", revision: 23 });
     });
     expect(keys[1]).toMatch(/^[0-9a-f-]{36}$/);
     expect(keys[1]).not.toBe(keys[0]);
@@ -92,7 +92,21 @@ describe("skill action hooks", () => {
       await result.current.mutateAsync({ conversationId: id, runId: "run-1", action: "stop", revision: 4 });
     });
     expect(keys[2]).toBeUndefined();
-    expect(revisions).toEqual([3, 3, undefined]);
+    expect(revisions).toEqual([3, 23, undefined]);
+  });
+
+  it.each(["resume", "retry"] as const)("retains the revision with a %s key through a network failure", async (action) => {
+    const { result } = renderHook(() => useSkillRunAction(), { wrapper });
+    answers.push(() => { throw new TypeError("offline"); });
+    await act(async () => {
+      await result.current.mutateAsync({ conversationId: id, runId: `network-${action}`, action, revision: 3 }).catch(() => undefined);
+    });
+    answers.push(() => json({ outcome: "changed", run: skillRun({ id: `network-${action}`, revision: 23 }) }));
+    await act(async () => {
+      await result.current.mutateAsync({ conversationId: id, runId: `network-${action}`, action, revision: 23 });
+    });
+    expect(keys[1]).toBe(keys[0]);
+    expect(revisions).toEqual([3, 3]);
   });
 
   it.each([

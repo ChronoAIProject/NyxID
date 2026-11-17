@@ -16,14 +16,14 @@ export type SkillRunActionKind = "stop" | "resume" | "retry";
  * click also carries the record's revision on screen: the server acts on a
  * new key only at that revision and otherwise answers `changed`.
  */
-const retainedKeys = new Map<string, string>();
+const retainedKeys = new Map<string, { key: string; revision: number }>();
 
-export function clickKey(slot: string): string {
+export function clickKey(slot: string, revision: number): { key: string; revision: number } {
   const retained = retainedKeys.get(slot);
   if (retained) return retained;
-  const key = crypto.randomUUID();
-  retainedKeys.set(slot, key);
-  return key;
+  const press = { key: crypto.randomUUID(), revision };
+  retainedKeys.set(slot, press);
+  return press;
 }
 
 function settleKey(slot: string, error?: unknown) {
@@ -91,7 +91,7 @@ export function useSkillCardAction() {
       if (!conversationId) throw new Error(translateUi("Couldn't update the skill. Try again."));
       // Not now carries no key: the server makes repeating it harmless.
       const slot = `${conversationId}:card:${cardId}:${action}`;
-      const keyed = action === "dismiss" ? undefined : { key: clickKey(slot), revision };
+      const keyed = action === "dismiss" ? undefined : clickKey(slot, revision);
       try {
         const response = await nyxAgentTransport.skillCardAction(conversationId, cardId, action, keyed);
         settleKey(slot);
@@ -113,7 +113,7 @@ export function useSkillRunAction() {
       if (!conversationId) throw new Error(translateUi("Couldn't update the skill. Try again."));
       // Stop carries no key: stopping an ended run is already harmless.
       const slot = `${conversationId}:run:${runId}:${action}`;
-      const keyed = action === "stop" ? undefined : { key: clickKey(slot), revision };
+      const keyed = action === "stop" ? undefined : clickKey(slot, revision);
       try {
         const response = await nyxAgentTransport.skillRunAction(conversationId, runId, action, keyed);
         settleKey(slot);

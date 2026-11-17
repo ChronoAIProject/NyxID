@@ -120,7 +120,7 @@ export function useAssistantSkillActions({
       // Not now carries no key: repeating it is harmless.
       const slot = `${conversationId}:card:${card.id}:${action}`;
       const keyed =
-        action === "dismiss" ? undefined : { key: keys.claim(slot), revision: card.revision };
+        action === "dismiss" ? undefined : keys.claim(slot, card.revision);
       begin(origin, card.id, press);
       try {
         const answer = await assistantApi.skillCardAction(conversationId, card.id, action, keyed);
@@ -145,7 +145,7 @@ export function useAssistantSkillActions({
       // Stop carries no key: stopping an ended run is already harmless.
       const slot = `${conversationId}:run:${run.id}:${action}`;
       const keyed =
-        action === "stop" ? undefined : { key: keys.claim(slot), revision: run.revision };
+        action === "stop" ? undefined : keys.claim(slot, run.revision);
       begin(origin, run.id, press);
       try {
         const answer = await assistantApi.skillRunAction(conversationId, run.id, action, keyed);

@@ -7,7 +7,7 @@ import { cardOutcomeText, runStaleText, type Translate } from "./assistantSkillC
  * retries that same request; any answer from the server ends it.
  */
 export class SkillPressKeys {
-  private readonly retained = new Map<string, string>();
+  private readonly retained = new Map<string, { key: string; revision: number }>();
   private readonly newKey: () => string;
 
   constructor(newKey: () => string) {
@@ -15,12 +15,12 @@ export class SkillPressKeys {
   }
 
   /** The key for a press on `slot` (one action on one card or run). */
-  claim(slot: string): string {
+  claim(slot: string, revision: number): { key: string; revision: number } {
     const kept = this.retained.get(slot);
     if (kept) return kept;
-    const key = this.newKey();
-    this.retained.set(slot, key);
-    return key;
+    const press = { key: this.newKey(), revision };
+    this.retained.set(slot, press);
+    return press;
   }
 
   /** A server answer ends the press; a network failure keeps its key. */

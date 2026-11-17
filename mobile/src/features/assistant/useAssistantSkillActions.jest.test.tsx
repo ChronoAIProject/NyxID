@@ -66,7 +66,7 @@ describe("useAssistantSkillActions", () => {
     const answer = { outcome: "queued", card: skillCard({ status: "starting", revision: 2 }), run: null };
     jest.mocked(assistantApi.skillCardAction).mockResolvedValueOnce(answer);
     await act(async () => {
-      await result.current.cardAction(skillCard(), "start");
+      await result.current.cardAction(skillCard({ revision: 19 }), "start");
     });
     const calls = jest.mocked(assistantApi.skillCardAction).mock.calls;
     // The same key and the card's revision on screen when pressed.
@@ -81,6 +81,19 @@ describe("useAssistantSkillActions", () => {
       await result.current.cardAction(skillCard(), "start");
     });
     expect(calls[2]![3]).toEqual({ key: "key-2", revision: 1 });
+  });
+
+  it("retains a run press revision after history advances during a network retry", async () => {
+    const { result } = await renderHook(() =>
+      useAssistantSkillActions({ conversationId: id, scope, apply: jest.fn(), refresh: async () => undefined }),
+    );
+    jest.mocked(assistantApi.skillRunAction).mockRejectedValueOnce(network());
+    await act(async () => { await result.current.runAction(skillRun({ revision: 3 }), "retry"); });
+    jest.mocked(assistantApi.skillRunAction).mockResolvedValueOnce({ outcome: "changed", reason: null, run: skillRun({ revision: 23 }) });
+    await act(async () => { await result.current.runAction(skillRun({ revision: 23 }), "retry"); });
+    const calls = jest.mocked(assistantApi.skillRunAction).mock.calls;
+    expect(calls[0]![3]).toEqual({ key: "key-1", revision: 3 });
+    expect(calls[1]![3]).toEqual({ key: "key-1", revision: 3 });
   });
 
   it("sends no key with Not now or Stop, and says a full queue or a stale run in words", async () => {

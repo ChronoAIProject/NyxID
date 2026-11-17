@@ -155,14 +155,14 @@ test("one key per press, reused only after a network failure", () => {
   const keys = new SkillPressKeys(() => `key-${++n}`);
   const network = new ApiError({ errorKey: "network_error", errorCode: -1, statusCode: 0, message: "offline" });
   const refused = new ApiError({ errorKey: "conflict", errorCode: 1004, statusCode: 409, message: "closed" });
-  assert.equal(keys.claim("start:c"), "key-1");
+  assert.deepEqual(keys.claim("start:c", 1), { key: "key-1", revision: 1 });
   keys.settle("start:c", network);
-  assert.equal(keys.claim("start:c"), "key-1");
+  assert.deepEqual(keys.claim("start:c", 19), { key: "key-1", revision: 1 });
   keys.settle("start:c");
-  assert.equal(keys.claim("start:c"), "key-2");
+  assert.deepEqual(keys.claim("start:c", 19), { key: "key-2", revision: 19 });
   keys.settle("start:c", refused);
-  assert.equal(keys.claim("start:c"), "key-3");
-  assert.equal(keys.claim("resume:r"), "key-4");
+  assert.deepEqual(keys.claim("start:c", 19), { key: "key-3", revision: 19 });
+  assert.deepEqual(keys.claim("resume:r", 8), { key: "key-4", revision: 8 });
 });
 
 test("action failures and answers are translated, never read from the server's message", () => {
