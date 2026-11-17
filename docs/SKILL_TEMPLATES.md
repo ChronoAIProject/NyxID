@@ -295,7 +295,7 @@ with the first step running.
   next attempt's marker. Older replicas drop the markers when they rewrite
   a conversation; the maintenance sweep restores the marker in a
   transaction that re-reads the run and the conversation, writes an internal
-  run fence (without a visible revision bump) to contend with terminal
+  run version (without a visible revision bump) to contend with terminal
   transitions, sets it only while that run is still open and the conversation names no other open
   run, and never replaces a valid marker (a run started meanwhile writes
   the same conversation, so the repair retries against it).
@@ -308,6 +308,13 @@ with the first step running.
   by one. Clients keep the highest revision; for an equal revision they take
   the newer observation unless it is identical (derived fields such as
   `actions`, `stale` and `start_blocked` can change without a new revision).
+  Runs also have an internal `version`, defaulting to zero on old documents
+  and advanced by every write, including binding, unbinding, held details,
+  progress claims, wait checks and publication/marker fences. Document
+  replacements compare this version so a stale snapshot cannot undo an
+  invisible write. It is never returned to clients or included in account
+  exports. Invisible races retry from fresh reads, or on the next sweep
+  tick; they do not cause a keyed owner action to answer `changed`.
 
 ## Waits
 
@@ -378,10 +385,15 @@ not offered.
   the cancelling transaction. Each such watch carries `skill_run_id` from
   its insert, using the bound turn's in-memory markers and the same gate as
   wait registration. Its ownership does not depend on a step wait being
-  recorded. Both legacy settlement/publication and durable-wake publication
-  fence on the owned run inside their transaction. If the run is cancelled,
-  the watch retires and queues nothing, including a watch inserted after
-  Stop committed. Open, done, failed and resumed runs publish as before.
+  recorded. Both legacy and durable-wake publication fence on the owned run
+  inside their transaction. An owned watch whose run is missing (including
+  after retention eviction) or closed and cancelled retires and queues
+  nothing, including a watch inserted after Stop committed. Open, done,
+  failed and resumed runs publish as before. Owned legacy watches move from
+  their exact pending snapshot to settled and queue their event in one
+  transaction; a full protected queue rolls back to pending for the next
+  sweep. Settled watches retain their final status and diagnostics when
+  cancellation removes their queued wakes.
   Link completion still connects the service; unowned watches, notifications
   and action cards retain their ordinary behavior.
 - **Resume** continues a paused or stopped run at its first unfinished step;
