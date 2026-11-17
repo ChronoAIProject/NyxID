@@ -935,7 +935,7 @@ async fn stop_drops_a_queued_resume_and_nothing_resumes() {
         .await
         .unwrap()
         .unwrap();
-    assert!(stopped.turn_stop.is_none());
+    assert!(stopped.turn_id.is_none() && !stopped.repeat);
     let after = fetch(&f, &run.id).await;
     assert_eq!(after.state, RunState::Cancelled);
     assert!(after.resume_pending.is_none());
@@ -944,12 +944,15 @@ async fn stop_drops_a_queued_resume_and_nothing_resumes() {
     assert!(!thread.pending_events.iter().any(events::is_owner_action));
     assert!(thread.open_skill_run_id.is_none());
     assert!(matches!(event_turn(&f).await, Err(AppError::Conflict(_))));
-    assert!(
-        runs::stop(&f.state.db, &f.owner, &f.row.id, &run.id)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    // A second Stop changes nothing: it only names the run's last turn, for
+    // the caller to cancel again while that turn is still stopping.
+    let repeated = runs::stop(&f.state.db, &f.owner, &f.row.id, &run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(repeated.repeat && repeated.audits.is_empty());
+    assert_eq!(repeated.turn_id, after.turn_ids.last().cloned());
+    assert_eq!(fetch(&f, &run.id).await.revision, after.revision);
     f.state.db.drop().await.unwrap();
 }
 

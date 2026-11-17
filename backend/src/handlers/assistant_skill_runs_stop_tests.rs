@@ -1,6 +1,7 @@
-//! A skill run's Stop and its bound turn (#2331): the exact turn is asked to
-//! stop in the transaction that cancels the run, and the rest of that turn's
-//! cancellation is keyed to it, durable and retryable.
+//! A skill run's Stop and its bound turn (#2331): the exact turn's stop flag
+//! is set in the transaction that cancels the run (the one durable fact), and
+//! the chat Stop's transport cancellation for that turn follows, best effort
+//! and keyed to it.
 
 use super::*;
 use crate::{
@@ -146,14 +147,73 @@ fn turn_of(row: &AssistantConversation) -> String {
     row.active_turn.as_ref().unwrap().turn_id.clone()
 }
 
-/// The process stops right after the Stop transaction commits. The run is
-/// cancelled and its exact turn already carries the stop request (they
-/// committed together); the turn's transports wait. A repeated Stop on the
-/// ended run completes that cancellation, and a third answers already_ended.
+/// The process stops right after the Stop transaction commits. What survives
+/// is what a chat Stop leaves at the same point: the exact turn carries the
+/// stop flag (here committed together with the run's cancellation) and its
+/// transports are not cancelled yet. The flagged turn then ends `cancelled`
+/// through the ordinary paths, even when its worker reports success, and its
+/// own cleanup cancels the machine work it used.
 #[tokio::test]
-async fn a_stop_that_dies_after_its_commit_is_completed_by_pressing_stop_again() {
+async fn a_stop_that_dies_after_its_commit_leaves_a_flagged_turn_that_ends_cancelled() {
     let h = setup(
         "skill_run_stop_crash",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (row, run) = bound_run(&h).await;
+    // The worker's snapshot is taken at admission, before its machine calls
+    // add nodes to the stored turn.
+    let admitted = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
+    used_node(&h, &row).await;
+    let turn = turn_of(&admitted);
+    let job_id = job(&h, &admitted, &turn).await;
+    drop_after(
+        "skill_run_stop_committed",
+        stop_run(
+            State(h.state.clone()),
+            test_auth_user(OWNER),
+            Path((row.id.clone(), run.clone())),
+        ),
+    )
+    .await;
+    let ended = run_of(&h, &row.id, &run).await;
+    assert_eq!(ended.state, RunState::Cancelled);
+    assert!(!ended.open);
+    let thread = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
+    let active = thread.active_turn.as_ref().unwrap();
+    assert_eq!(active.turn_id, turn);
+    assert!(active.stop_requested, "set with the run's cancellation");
+    assert_eq!(state_of(&h, JOBS, &job_id).await, "running");
+    // The worker sees the flag and ends `cancelled`: its own cleanup.
+    crate::services::assistant_nyxagent_runtime::cancel_own_machine_work(
+        &h.state, &admitted, &turn,
+    )
+    .await
+    .unwrap();
+    assert_eq!(state_of(&h, JOBS, &job_id).await, "finished");
+    // Whatever the worker reports, the flagged turn settles as cancelled.
+    settle(&h, &row.id).await;
+    let history = engine::messages(&h.state.db, OWNER, &row.id, 20, None)
+        .await
+        .unwrap();
+    let reply = history
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant")
+        .unwrap();
+    assert_eq!(reply.error_code.as_deref(), Some("cancelled"));
+    assert_eq!(run_of(&h, &row.id, &run).await.state, RunState::Cancelled);
+    h.finish().await;
+}
+
+/// A repeated Stop on the stopped run reruns the exact turn's cancellation
+/// while that turn is still the conversation's active turn with its stop
+/// flag set (here the first Stop's process stopped after its commit), and
+/// answers `already_ended` once the turn has ended.
+#[tokio::test]
+async fn a_repeated_stop_reruns_the_cancellation_only_while_its_turn_is_stopping() {
+    let h = setup(
+        "skill_run_stop_repeat",
         crate::models::assistant_settings::AccessMode::Nyxmode,
     )
     .await;
@@ -172,57 +232,20 @@ async fn a_stop_that_dies_after_its_commit_is_completed_by_pressing_stop_again()
         ),
     )
     .await;
-    let ended = run_of(&h, &row.id, &run).await;
-    assert_eq!(ended.state, RunState::Cancelled);
-    assert!(!ended.open);
-    let outstanding = ended.turn_stop.clone().expect("the turn stop is recorded");
-    assert_eq!(outstanding.turn_id, turn);
-    assert_eq!(outstanding.machine_node_ids, vec![NODE.to_owned()]);
-    let thread = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
-    let active = thread.active_turn.as_ref().unwrap();
-    assert_eq!(active.turn_id, turn);
-    assert!(
-        active.stop_requested,
-        "requested with the run's cancellation"
-    );
     assert_eq!(state_of(&h, WATCHES, &watch_id).await, "waiting");
     assert_eq!(state_of(&h, JOBS, &job_id).await, "running");
-    // The owner presses Stop again: the outstanding cancellation runs.
     let again = press_stop(&h, &row, &run).await;
     assert_eq!(again["outcome"], "stopped", "{again}");
     assert_eq!(again["run"]["state"], "cancelled");
     assert_eq!(state_of(&h, WATCHES, &watch_id).await, "cancelling");
     assert_eq!(state_of(&h, JOBS, &job_id).await, "finished");
-    assert!(run_of(&h, &row.id, &run).await.turn_stop.is_none());
-    assert_eq!(press_stop(&h, &row, &run).await["outcome"], "already_ended");
-    h.finish().await;
-}
-
-/// Without a second press, the maintenance sweep finishes the cancellation.
-#[tokio::test]
-async fn the_sweep_finishes_a_turn_stop_left_outstanding() {
-    let h = setup(
-        "skill_run_stop_sweep",
-        crate::models::assistant_settings::AccessMode::Nyxmode,
-    )
-    .await;
-    let (row, run) = bound_run(&h).await;
-    let live = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
-    let turn = turn_of(&live);
-    let watch_id = watch(&h, &live, &turn).await;
-    drop_after(
-        "skill_run_stop_committed",
-        stop_run(
-            State(h.state.clone()),
-            test_auth_user(OWNER),
-            Path((row.id.clone(), run.clone())),
-        ),
-    )
-    .await;
-    assert!(run_of(&h, &row.id, &run).await.turn_stop.is_some());
-    finish_outstanding_turn_stops(&h.state).await.unwrap();
+    // Still stopping: another press reruns the idempotent cancellation.
+    assert_eq!(press_stop(&h, &row, &run).await["outcome"], "stopped");
     assert_eq!(state_of(&h, WATCHES, &watch_id).await, "cancelling");
-    assert!(run_of(&h, &row.id, &run).await.turn_stop.is_none());
+    stopped_turn_ends(&h, &row).await;
+    assert_eq!(press_stop(&h, &row, &run).await["outcome"], "already_ended");
+    let ended = run_of(&h, &row.id, &run).await;
+    assert_eq!(ended.state, RunState::Cancelled);
     h.finish().await;
 }
 
@@ -288,9 +311,13 @@ async fn a_replacement_turn_admitted_before_the_cancellation_is_never_stopped() 
     assert_eq!(state_of(&h, JOBS, &next_job).await, "running");
     assert_eq!(state_of(&h, WATCHES, &old_watch).await, "cancelling");
     assert_eq!(state_of(&h, JOBS, &old_job).await, "finished");
-    let ended = run_of(&h, &row.id, &run).await;
-    assert_eq!(ended.state, RunState::Cancelled);
-    assert!(ended.turn_stop.is_none());
+    assert_eq!(run_of(&h, &row.id, &run).await.state, RunState::Cancelled);
+    // A repeated Stop finds another turn active: nothing is cancelled again.
+    assert_eq!(press_stop(&h, &row, &run).await["outcome"], "already_ended");
+    let current = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
+    assert!(!current.active_turn.as_ref().unwrap().stop_requested);
+    assert_eq!(state_of(&h, WATCHES, &next_watch).await, "waiting");
+    assert_eq!(state_of(&h, JOBS, &next_job).await, "running");
     h.finish().await;
 }
 

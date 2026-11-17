@@ -15,7 +15,7 @@ use crate::{
         assistant_skill_card::{AssistantSkillCard, StartKind},
         assistant_skill_run::{
             AssistantSkillRun, COLLECTION_NAME as RUNS, MAX_PER_THREAD, ResumeKind, ResumePending,
-            RunState, RunStep, StepState, TurnStop,
+            RunState, RunStep, StepState,
         },
     },
 };
@@ -66,7 +66,6 @@ pub fn new_run(
         started_turn_id: turn_id.to_owned(),
         turn_ids: vec![turn_id.to_owned()],
         resume_pending: None,
-        turn_stop: None,
         action_key: None,
         receipts: Vec::new(),
         attempts: 1,
@@ -259,24 +258,29 @@ impl RunOutcome {
     }
 }
 
-/// What a Stop committed.
+/// What a Stop found or committed.
 pub struct Stopped {
-    /// The bound turn whose stop was requested in the same transaction and
-    /// whose remaining cancellation the caller finishes (keyed to that turn).
-    pub turn_stop: Option<TurnStop>,
+    /// The bound turn whose stop flag was set in the same transaction; for a
+    /// repeated Stop (`repeat`), the turn the cancelled run was bound to last.
+    /// The caller runs that turn's transport cancellation, keyed to it.
+    pub turn_id: Option<String>,
+    /// The run had already been stopped: nothing changed here.
+    pub repeat: bool,
     pub audits: Vec<(&'static str, serde_json::Value)>,
 }
 
 /// Stop (no flag or readiness needed): in one transaction the run and its
 /// running, waiting and paused steps become cancelled, its queued Resume or
 /// Retry is dropped, the thread's marker clears and, when the run was bound
-/// to a turn, exactly that turn is asked to stop (fenced on its ID, so a turn
-/// that settled and was replaced meanwhile is never touched) and recorded as
-/// the run's outstanding [`TurnStop`]. Nothing resumes by itself.
+/// to a turn, exactly that turn's stop flag is set (fenced on its ID, so a
+/// turn that settled and was replaced meanwhile is never touched). That flag
+/// is the one durable fact; the caller then runs the chat Stop's transport
+/// cancellation for that turn, best effort. Nothing resumes by itself.
 ///
-/// An already ended run whose turn stop is still outstanding (the process
-/// stopped between the commit and the cancellation) returns that stop again
-/// so a repeated Stop completes it. `None`: the run had already ended.
+/// A run already cancelled returns the turn it was bound to last (`repeat`),
+/// so a repeated Stop can rerun that cancellation while the turn is still
+/// the conversation's active turn with its stop flag set. `None`: the run had
+/// otherwise already ended.
 pub async fn stop(
     db: &Database,
     owner: &str,
@@ -301,8 +305,9 @@ pub async fn stop(
                     return Err(AppError::NotFound("Skill run not found".into()));
                 };
                 if !run.open {
-                    return Ok(run.turn_stop.clone().map(|turn_stop| Stopped {
-                        turn_stop: Some(turn_stop),
+                    return Ok((run.state == RunState::Cancelled).then(|| Stopped {
+                        turn_id: run.turn_ids.last().cloned(),
+                        repeat: true,
                         audits: Vec::new(),
                     }));
                 }
@@ -311,26 +316,17 @@ pub async fn stop(
                 super::steps::fold_pending(&mut next);
                 super::steps::cancel(&mut next, now, super::steps::code::STOPPED);
                 retire_link_continuations(&db_tx, &mut *session, &run).await?;
-                if let Some(turn) = next.turn_id.take() {
-                    let live = db_tx
-                        .collection::<crate::models::assistant_conversation::AssistantConversation>(
-                            CONVERSATIONS,
-                        )
-                        .find_one_and_update(
+                let turn_id = next.turn_id.take();
+                if let Some(turn) = turn_id.as_deref() {
+                    db_tx
+                        .collection::<Document>(CONVERSATIONS)
+                        .update_one(
                             doc! {"_id": &conversation, "user_id": &owner,
-                            "active_turn.turn_id": &turn},
+                            "active_turn.turn_id": turn},
                             doc! {"$set": {"active_turn.stop_requested": true}},
                         )
-                        .return_document(mongodb::options::ReturnDocument::After)
                         .session(&mut *session)
                         .await?;
-                    next.turn_stop = Some(TurnStop {
-                        turn_id: turn,
-                        machine_node_ids: live
-                            .and_then(|row| row.active_turn)
-                            .map(|active| active.machine_node_ids)
-                            .unwrap_or_default(),
-                    });
                 }
                 super::steps::bump(&mut next, now);
                 if !super::steps::store(&db_tx, Some(&mut *session), &run, &next, doc! {}).await? {
@@ -354,7 +350,8 @@ pub async fn stop(
                 super::steps::clear_marker(&db_tx, Some(&mut *session), &next).await?;
                 let audits = super::steps::audits(&run, &next);
                 Ok(Some(Stopped {
-                    turn_stop: next.turn_stop.clone(),
+                    turn_id,
+                    repeat: false,
                     audits,
                 }))
             })
@@ -484,40 +481,6 @@ pub(crate) async fn retire_link_continuations(
 /// The status of a watch whose continuation a skill run's Stop retired. No
 /// watch worker selects it; its TTL removes it.
 pub const RETIRED_WATCH: &str = "retired";
-
-/// The turn stop `turn` has been carried out: drop the run's record of it.
-/// Not a visible change (the run already ended), so no revision bump.
-pub async fn turn_stop_done(
-    db: &Database,
-    owner: &str,
-    conversation: &str,
-    run_id: &str,
-    turn: &str,
-) -> AppResult<()> {
-    db.collection::<Document>(RUNS)
-        .update_one(
-            doc! {"_id": run_id, "user_id": owner, "conversation_id": conversation,
-            "turn_stop.turn_id": turn},
-            doc! {"$unset": {"turn_stop": ""}},
-        )
-        .await?;
-    Ok(())
-}
-
-/// Runs whose Stop still has an outstanding turn cancellation (for the
-/// maintenance sweep; partial index on `turn_stop`).
-pub async fn outstanding_turn_stops(
-    db: &Database,
-    limit: i64,
-) -> AppResult<Vec<AssistantSkillRun>> {
-    Ok(db
-        .collection::<AssistantSkillRun>(RUNS)
-        .find(doc! {"turn_stop.turn_id": {"$exists": true}})
-        .limit(limit)
-        .await?
-        .try_collect()
-        .await?)
-}
 
 /// Resume and Retry recheck the run's exact pins and the person's access the
 /// way Start does. `Some(reason)`: the run can no longer continue as it was.

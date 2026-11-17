@@ -408,15 +408,6 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                         .build(),
                 )
                 .build(),
-            // Stops whose turn cancellation is outstanding (the sweep backstop).
-            IndexModel::builder()
-                .keys(doc! {"turn_stop.turn_id": 1})
-                .options(
-                    partial(doc! {"turn_stop.turn_id": {"$exists": true}})
-                        .name("run_turn_stop".to_owned())
-                        .build(),
-                )
-                .build(),
         ])
         .await?;
     Ok(())

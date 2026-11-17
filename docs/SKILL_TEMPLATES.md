@@ -332,16 +332,36 @@ not offered.
 
 ## Stop, Resume and Retry
 
-- **Stop** cancels the run and its running, waiting and paused steps, drops a
-  queued Resume or Retry and, when the run is bound to a turn, asks exactly
-  that turn to stop: the stop request commits in the same transaction that
-  cancels the run, fenced on the turn's ID, so a turn that settled and was
-  replaced meanwhile is never stopped. The rest of that turn's cancellation
-  (its execution-permission task, the async watches, pending generated files
-  and machine jobs it issued, and its forced settlement) follows, keyed to
-  the same turn and recorded on the run until it has run (`turn_stop`); a
-  repeated Stop of the ended run, or the maintenance sweep, completes it. It
-  works with the flag off and without fleet readiness.
+- **Stop** cancels the run and its running, waiting and paused steps and
+  drops a queued Resume or Retry. It works with the flag off and without
+  fleet readiness. When the run is bound to a turn:
+  - The one durable fact is the stop flag on the exact bound turn, set in
+    the transaction that cancels the run (fenced on the turn's ID, so a turn
+    that settled and was replaced meanwhile is never flagged).
+  - After the commit, the same transport cancellation the chat Stop runs
+    runs, keyed to that exact turn, best effort: its execution-permission
+    task and forced settlement while it still holds the conversation, and
+    the async watches, pending generated files and machine work it issued
+    (its stored node list, or the one it settled with).
+  - There is no `turn_stop` record, no sweep for it and no index. A repeated
+    Stop on an ended run reruns the exact-turn cancellation when that turn
+    is still the conversation's active turn with its stop flag set;
+    otherwise it answers `already_ended`.
+  - If the process dies after the commit, the flagged turn ends as
+    `cancelled` through the existing paths (its worker sees the flag, or the
+    forced or orphan settlement records it) and its own cleanup cancels its
+    machine work.
+
+  This is at least what the chat Stop guarantees in each case. After a crash
+  following the commit, both leave only the flag on the turn; the chat
+  Stop's flag is its own single write. If a replacement turn was admitted
+  before the cancellation, the run's Stop never flags it or touches its work,
+  while the legacy chat Stop cancels every watch and machine job in the
+  conversation. A repeated Stop cancels the bound turn again while it is
+  still stopping. Once that turn has ended, a repeated run Stop does nothing
+  (`already_ended`); a repeated chat Stop would cancel every remaining watch
+  in the conversation, so it stays the owner's way to clear watches left by
+  a crash.
 - **Nothing resumes by itself.** Every path that cancels a run (its Stop,
   the chat's Stop of the turn it is bound to, its agent destroyed, its pin
   gone when the next turn is admitted) also retires the run's own
@@ -458,8 +478,7 @@ working. Changing the flag changes the stable instructions, so an existing
 conversation's upstream context resets once.
 
 To roll back a binary: turn the flag off, Stop or wait out every open run,
-let queued skill actions drain and let the sweep finish every outstanding
-turn stop (no run with `turn_stop` left), then roll back. Old binaries ignore
-the new fields (`turn_stop`, `receipts`) and never select a `retired` watch;
+let queued skill actions drain, then roll back. Old binaries ignore the new
+field `receipts` and never select a `retired` watch;
 a run left bound to a turn an old binary settled is ended as `turn_lost`
 once a current binary sees it.
