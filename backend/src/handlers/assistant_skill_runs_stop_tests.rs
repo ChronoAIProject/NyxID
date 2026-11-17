@@ -1424,8 +1424,25 @@ async fn owned_legacy_watch_stays_pending_when_protected_queue_is_full_then_publ
         .unwrap();
     assert_eq!(watch_row(&h, &link).await.get_str("status"), Ok("pending"));
     assert!(!continuation_queued(&h, &row, &link).await);
-    settle(&h, &row.id).await;
-    super::version::owner_turn(&h, &row.id, false).await;
+    // Accepted source questions are consumed one per event turn; an ordinary
+    // owner turn deliberately leaves these protected questions queued.
+    for _ in 0..engine::MAX_PENDING_EVENTS {
+        settle(&h, &row.id).await;
+        let mut start = engine::TurnStart::from(&engine::TurnRequest {
+            conversation_id: Some(row.id.clone()),
+            text: String::new(),
+            agent_id: None,
+            model: None,
+            access_mode: None,
+            attachment_ids: vec![],
+            acknowledgement_id: None,
+            retry_of: None,
+        });
+        start.origin = crate::models::assistant_conversation::TurnOrigin::Event;
+        engine::begin_turn(&h.state.db, OWNER, start, &h.state.encryption_keys)
+            .await
+            .unwrap();
+    }
     assert!(
         engine::get(&h.state.db, OWNER, &row.id)
             .await
