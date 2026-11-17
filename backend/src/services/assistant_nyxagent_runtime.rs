@@ -1227,24 +1227,32 @@ async fn clear_session(
 
 /// A turn that ended `cancelled` cancels its own machine work. Platform
 /// revocation already captured durable exact effects, and App Stop keeps its
-/// ordinary broader cancellation at its explicit endpoint. Keyed to this
-/// exact turn (`row` is the snapshot it started from): it can run after the
-/// turn already settled and another was admitted (a lost fence ends as
-/// `cancelled` too), and must never stop that next turn or its jobs.
+/// ordinary broader cancellation at its explicit endpoint. `row` is the
+/// snapshot the turn started from, whose node list is usually still empty:
+/// the nodes come from the stored turn (or the list kept when it settled),
+/// keyed to this exact turn. It can run after the turn already settled and
+/// another was admitted (a lost fence ends as `cancelled` too), and must
+/// never stop that next turn or its work.
 pub(crate) async fn cancel_own_machine_work(
     state: &AppState,
     row: &AssistantConversation,
     turn_id: &str,
 ) -> crate::errors::AppResult<()> {
-    let Some(turn) = row
+    if row
         .active_turn
         .as_ref()
         .filter(|turn| turn.turn_id == turn_id)
-        .filter(|turn| turn.platform_origin.is_none() && turn.invocation_id.is_none())
-    else {
+        .is_none_or(|turn| turn.platform_origin.is_some() || turn.invocation_id.is_some())
+    {
         return Ok(());
-    };
-    crate::services::machine_service::cancel_turn(state, &row.user_id, &row.id, turn).await
+    }
+    crate::services::machine_service::cancel_turn_machine_work(
+        state,
+        &row.user_id,
+        &row.id,
+        turn_id,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]

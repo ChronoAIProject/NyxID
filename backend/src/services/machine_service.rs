@@ -821,18 +821,80 @@ pub(crate) async fn cancel_turn(
     id: &str,
     turn: &crate::models::assistant_conversation::ActiveTurn,
 ) -> AppResult<()> {
-    cancel_turn_nodes(state, user, id, &turn.turn_id, &turn.machine_node_ids).await
+    cancel_turn_nodes(
+        state,
+        user,
+        id,
+        &turn.turn_id,
+        &turn.machine_node_ids,
+        false,
+    )
+    .await
 }
 
-/// [`cancel_turn`] from a recorded turn ID and the nodes it had used (a skill
-/// run's Stop keeps both): only jobs that exact turn issued, never a later
-/// turn's.
+/// Cancel the machine work of exactly `turn_id`: the nodes that turn
+/// admitted, read fenced on it while it still holds the conversation, else
+/// the list kept when it settled (`settled_machine_turn`); never a later
+/// turn's. Exact-cancel nodes stop that turn's operations (browser and
+/// computer included, which create no job row) and its jobs. A node without
+/// exact cancellation gets the turn-scoped `Cancel` only while the turn still
+/// holds the conversation (that node also preempts the conversation's jobs,
+/// and no later turn exists then); otherwise only that turn's jobs, one by
+/// one, and its in-flight non-job operations are not reachable there.
+pub(crate) async fn cancel_turn_machine_work(
+    state: &AppState,
+    user: &str,
+    id: &str,
+    turn_id: &str,
+) -> AppResult<()> {
+    let Some(row) = state
+        .db
+        .collection::<bson::Document>(CONVERSATIONS)
+        .find_one(doc! {"_id": id, "user_id": user})
+        .projection(
+            doc! {"active_turn.turn_id": 1, "active_turn.machine_node_ids": 1,
+            "settled_machine_turn": 1},
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let nodes = |record: &bson::Document| -> Vec<String> {
+        record
+            .get_array("machine_node_ids")
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .filter_map(|node| node.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let exact = |record: &&bson::Document| record.get_str("turn_id").ok() == Some(turn_id);
+    let (machine_node_ids, holds) = match row.get_document("active_turn").ok().filter(exact) {
+        Some(turn) => (nodes(turn), true),
+        None => (
+            row.get_document("settled_machine_turn")
+                .ok()
+                .filter(exact)
+                .map(nodes)
+                .unwrap_or_default(),
+            false,
+        ),
+    };
+    cancel_turn_nodes(state, user, id, turn_id, &machine_node_ids, holds).await
+}
+
+/// [`cancel_turn`] from a turn ID and the nodes it had used: only jobs that
+/// exact turn issued, never a later turn's. `holds`: the turn still holds the
+/// conversation (see [`cancel_turn_machine_work`]).
 pub(crate) async fn cancel_turn_nodes(
     state: &AppState,
     user: &str,
     id: &str,
     turn_id: &str,
     machine_node_ids: &[String],
+    holds: bool,
 ) -> AppResult<()> {
     let filter = doc! {"conversation_id": id, "user_id": user, "issuing_turn_id": turn_id, "state": "running"};
     let mut nodes: std::collections::HashSet<String> = machine_node_ids.iter().cloned().collect();
@@ -856,16 +918,32 @@ pub(crate) async fn cancel_turn_nodes(
         )
         .await?;
     for node in nodes {
-        send_cancel_exact(
-            state,
-            &node,
-            id,
-            turn_id,
-            job_ids.remove(&node).unwrap_or_default(),
-        )
-        .await;
+        let jobs = job_ids.remove(&node).unwrap_or_default();
+        if holds && !exact_cancel_node(state, &node).await {
+            send_cancel(
+                state,
+                &node,
+                json!({"conversation_id": id, "turn_id": turn_id}),
+            )
+            .await;
+        } else {
+            send_cancel_exact(state, &node, id, turn_id, jobs).await;
+        }
     }
     Ok(())
+}
+
+/// Whether `node_id` can cancel exactly one turn's work (`CancelExact`).
+async fn exact_cancel_node(state: &AppState, node_id: &str) -> bool {
+    state
+        .db
+        .collection::<Node>(NODES)
+        .find_one(doc! {"_id": node_id})
+        .await
+        .ok()
+        .flatten()
+        .and_then(|node| node.machine)
+        .is_some_and(|machine| machine.exact_cancel)
 }
 
 pub(crate) async fn send_cancel(state: &AppState, id: &str, args: serde_json::Value) {

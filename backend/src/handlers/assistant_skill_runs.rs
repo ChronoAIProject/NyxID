@@ -589,6 +589,7 @@ pub(crate) async fn finish_turn_stop(
         conversation,
         turn,
         &turn_stop.machine_node_ids,
+        false,
     )
     .await?;
     runs::turn_stop_done(&state.db, owner, conversation, run_id, turn).await

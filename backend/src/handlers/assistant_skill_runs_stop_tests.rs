@@ -840,10 +840,19 @@ async fn a_late_cancelled_turn_never_stops_the_next_turn() {
         crate::models::assistant_settings::AccessMode::Nyxmode,
     )
     .await;
-    let row = live_thread(&h).await;
+    // The snapshot the turn's runtime holds is taken at admission, before
+    // its machine calls add nodes to the stored turn.
+    let started = live_thread(&h).await;
+    let row = started.clone();
     used_node(&h, &row).await;
-    // The snapshot the turn's runtime holds.
-    let started = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
+    assert!(
+        started
+            .active_turn
+            .as_ref()
+            .unwrap()
+            .machine_node_ids
+            .is_empty()
+    );
     let first = turn_of(&started);
     let first_job = job(&h, &started, &first).await;
     settle(&h, &row.id).await;

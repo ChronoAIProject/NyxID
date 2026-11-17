@@ -1648,6 +1648,129 @@ async fn machine_screenshots_use_owner_attachments_with_magic_and_turn_limits() 
     f.state.db.drop().await.unwrap();
 }
 
+/// A turn that ends `cancelled` without the Stop endpoint (a cancelled voice
+/// task, a lost fence) cancels its own machine work with skill cards off. Its
+/// runtime's snapshot predates its machine calls, so the nodes come from the
+/// stored turn while it holds the conversation and from the list kept when
+/// it settled otherwise. A computer operation creates no job row: an
+/// exact-cancel node is told to stop that turn; a node without exact
+/// cancellation gets the turn-scoped Cancel only while the turn still holds
+/// the conversation. A later turn is never stopped.
+#[tokio::test]
+async fn a_cancelled_turns_cleanup_reaches_the_nodes_its_computer_calls_used() {
+    for (exact, settled_first) in [(true, false), (true, true), (false, false), (false, true)] {
+        let f = orchestrator_fixture("machine_cancelled_turn_cleanup").await;
+        let mut node = node(&f, &f.owner).await;
+        node.machine.as_mut().unwrap().exact_cancel = exact;
+        f.state
+            .db
+            .collection::<Node>(crate::models::node::COLLECTION_NAME)
+            .replace_one(doc! {"_id": &node.id}, &node)
+            .await
+            .unwrap();
+        // The snapshot the turn's runtime holds, taken at admission.
+        let snapshot = super::assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+            .await
+            .unwrap();
+        let turn = snapshot.active_turn.as_ref().unwrap().turn_id.clone();
+        assert!(
+            snapshot
+                .active_turn
+                .as_ref()
+                .unwrap()
+                .machine_node_ids
+                .is_empty()
+        );
+        let (task, mut requests) = peer(&f, &node, json!({"ok": true})).await;
+        call(
+            &f.state,
+            &f.chat,
+            "nyx__machine_computer",
+            json!({"machine":node.id,"tool":"get_window_state","arguments":{}}),
+        )
+        .await
+        .unwrap();
+        let issued = requests.recv().await.unwrap();
+        assert_eq!(issued.parameters["turn_id"], turn.as_str());
+        if settled_first {
+            let current = super::assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+                .await
+                .unwrap();
+            super::assistant_nyxagent::finish_turn(
+                &f.state.db,
+                &current,
+                &current.credential_api_key_id,
+                &Uuid::new_v4().to_string(),
+                &super::assistant_nyxagent::TurnResult {
+                    text: String::new(),
+                    session_id: None,
+                    response_id: None,
+                    error: Some(super::assistant_nyxagent::TurnError::new("cancelled")),
+                },
+            )
+            .await
+            .unwrap();
+            let mut next = super::assistant_nyxagent::TurnStart::from(
+                &super::assistant_nyxagent::TurnRequest {
+                    acknowledgement_id: None,
+                    retry_of: None,
+                    attachment_ids: Vec::new(),
+                    agent_id: None,
+                    conversation_id: Some(f.row.id.clone()),
+                    text: "and the next thing".into(),
+                    model: None,
+                    access_mode: None,
+                },
+            );
+            next.owner_instruction_source =
+                Some(super::assistant_nyxagent::OwnerInstructionSource::FirstPartyOwner);
+            super::assistant_nyxagent::begin_turn(
+                &f.state.db,
+                &f.owner,
+                next,
+                &f.state.encryption_keys,
+            )
+            .await
+            .unwrap();
+        }
+        super::assistant_nyxagent_runtime::cancel_own_machine_work(&f.state, &snapshot, &turn)
+            .await
+            .unwrap();
+        let sent = tokio::time::timeout(std::time::Duration::from_millis(500), requests.recv())
+            .await
+            .ok()
+            .flatten();
+        match (exact, settled_first) {
+            (true, _) => {
+                let cancel = sent.expect("the turn's node is told");
+                assert_eq!(cancel.operation, Operation::CancelExact);
+                assert_eq!(cancel.parameters["turn_id"], turn.as_str());
+                assert_eq!(cancel.parameters["job_ids"], json!([]));
+            }
+            (false, false) => {
+                let cancel = sent.expect("the turn's node is told");
+                assert_eq!(cancel.operation, Operation::Cancel);
+                assert_eq!(cancel.parameters["conversation_id"], f.row.id.as_str());
+                assert_eq!(cancel.parameters["turn_id"], turn.as_str());
+            }
+            (false, true) => assert!(
+                sent.is_none(),
+                "no conversation-wide preemption once another turn may exist"
+            ),
+        }
+        let current = super::assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+            .await
+            .unwrap();
+        if settled_first {
+            let next = current.active_turn.as_ref().unwrap();
+            assert_ne!(next.turn_id, turn);
+            assert!(!next.stop_requested, "the next turn is never stopped");
+        }
+        task.abort();
+        f.state.db.drop().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn stop_fences_issued_machine_turns_cancels_signed_jobs_and_allows_a_new_turn() {
     let f = orchestrator_fixture("machine_stop_turn").await;

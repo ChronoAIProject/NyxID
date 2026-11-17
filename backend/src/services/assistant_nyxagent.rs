@@ -2486,6 +2486,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             guest_turn: false,
             skill_activity: false,
             open_skill_run_id: None,
+            settled_machine_turn: None,
         }
     };
     if row.collaboration.is_some() {
@@ -3063,6 +3064,11 @@ pub(crate) async fn begin_owner_turn_in_session(
     let mut lost_skill_audits = Vec::new();
     if let Some(lost) = row.active_turn.take() {
         let lost_turn = lost.clone();
+        if let Some(record) =
+            crate::models::assistant_conversation::SettledMachineTurn::of(&lost_turn)
+        {
+            row.settled_machine_turn = Some(record);
+        }
         lost_skill_audits = Box::pin(super::skill_runs::lifecycle::settle_in_session(
             db,
             session,
@@ -4878,6 +4884,13 @@ artifact_recovery_target: None,
                             "role":{"$ne":"assistant"},"media_event_ids.0":{"$exists":true}})
                         .projection(doc! {"_id":1}).session(&mut *session).await?.is_some();
                 let settled_turn = current.active_turn.take();
+                // A late cleanup of this exact turn still reaches its nodes.
+                if let Some(record) = settled_turn
+                    .as_ref()
+                    .and_then(crate::models::assistant_conversation::SettledMachineTurn::of)
+                {
+                    current.settled_machine_turn = Some(record);
+                }
                 // A disposable upstream session may retain fetched pixels or
                 // injected document text. Never carry it into another guest's
                 // turn; only the ordinary transcript survives settlement.
