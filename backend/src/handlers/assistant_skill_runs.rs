@@ -19,7 +19,9 @@ use crate::{
     models::{
         assistant_agent::{AssistantAgent, COLLECTION_NAME as AGENTS},
         assistant_conversation::AssistantConversation,
-        assistant_skill_card::{AssistantSkillCard, CardRole, CardStatus},
+        assistant_skill_card::{
+            ActionReceipt, AssistantSkillCard, CardRole, CardStatus, ReceiptKind,
+        },
         assistant_skill_run::{AssistantSkillRun, ResumeKind, RunState, StepState, WaitKind},
         catalog_skill_revision::{SkillPin, SkillReference},
     },
@@ -309,6 +311,29 @@ async fn respond(
     }))
 }
 
+/// The original outcome of an action the card or run already accepted under
+/// `key` (its `ActionReceipt`), whatever its state is now: a replay never
+/// moves it or queues another event. A key used for another kind of action
+/// is refused.
+fn replay<T>(
+    receipts: &[ActionReceipt],
+    key: &str,
+    kind: ReceiptKind,
+    parse: fn(&str) -> Option<T>,
+) -> AppResult<Option<T>> {
+    let Some(receipt) = crate::models::assistant_skill_card::receipt(receipts, key) else {
+        return Ok(None);
+    };
+    if receipt.kind != kind {
+        return Err(AppError::Conflict(
+            "This idempotency key was used for another action".into(),
+        ));
+    }
+    parse(&receipt.outcome)
+        .map(Some)
+        .ok_or_else(|| AppError::Internal("Unknown skill action receipt".into()))
+}
+
 /// New work needs the person's flag (403 when off) and every replica's
 /// support (503 `security_readiness_unavailable` while the fleet is not
 /// ready), then an eligible thread.
@@ -340,6 +365,16 @@ pub async fn start(
 ) -> AppResult<Json<CardActionResponse>> {
     let key = body.key()?.to_owned();
     let ctx = context(&state, &auth, &id, &card_id).await?;
+    if let Some(outcome) = replay(
+        &ctx.card.receipts,
+        &key,
+        ReceiptKind::Start,
+        Outcome::from_code,
+    )? {
+        let enabled = skill_runs::available(&state.db, &ctx.owner).await?;
+        return respond(&state, &ctx, outcome, enabled).await;
+    }
+    // Cards written before receipts existed.
     if ctx.card.action_key.as_deref() == Some(key.as_str())
         && let Some(outcome) = cards::repeat_outcome(&ctx.card)
     {
@@ -402,6 +437,16 @@ pub async fn refresh(
 ) -> AppResult<Json<CardActionResponse>> {
     let key = body.key()?.to_owned();
     let ctx = context(&state, &auth, &id, &card_id).await?;
+    if let Some(outcome) = replay(
+        &ctx.card.receipts,
+        &key,
+        ReceiptKind::Refresh,
+        Outcome::from_code,
+    )? {
+        let enabled = skill_runs::available(&state.db, &ctx.owner).await?;
+        return respond(&state, &ctx, outcome, enabled).await;
+    }
+    // Cards written before receipts existed.
     if ctx.card.action_key.as_deref() == Some(key.as_str()) && ctx.card.refresh_pending {
         let enabled = skill_runs::available(&state.db, &ctx.owner).await?;
         return respond(&state, &ctx, Outcome::Queued, enabled).await;
@@ -606,7 +651,16 @@ async fn queue_run_action(
 ) -> AppResult<Json<RunActionResponse>> {
     let key = body.key()?.to_owned();
     let ctx = run_context(state, auth, conversation, run_id).await?;
-    // The same key returns the original outcome, also after it ran.
+    // The same key returns the original outcome, also after it ran and
+    // after later presses with other keys.
+    let receipt_kind = match kind {
+        ResumeKind::Resume => ReceiptKind::Resume,
+        ResumeKind::Retry => ReceiptKind::Retry,
+    };
+    if let Some(outcome) = replay(&ctx.run.receipts, &key, receipt_kind, RunOutcome::from_code)? {
+        return respond_run(state, &ctx, outcome, None).await;
+    }
+    // Runs written before receipts existed.
     if ctx.run.action_key.as_deref() == Some(key.as_str()) {
         return respond_run(state, &ctx, RunOutcome::Queued, None).await;
     }

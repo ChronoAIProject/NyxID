@@ -21,8 +21,9 @@ use crate::{
         assistant_conversation::COLLECTION_NAME as CONVERSATIONS,
         assistant_message::{AssistantMessage, COLLECTION_NAME as MESSAGES},
         assistant_skill_card::{
-            AssistantSkillCard, AttachAttempt, COLLECTION_NAME as CARDS, CardOutcome, CardRole,
-            CardStatus, MAX_PER_THREAD, OwnerActionKind, StartKind,
+            ActionReceipt, AssistantSkillCard, AttachAttempt, COLLECTION_NAME as CARDS,
+            CardOutcome, CardRole, CardStatus, MAX_PER_THREAD, OwnerActionKind, ReceiptKind,
+            StartKind, with_receipt,
         },
         assistant_skill_run::AssistantSkillRun,
         catalog_skill_revision::SkillReference,
@@ -504,6 +505,7 @@ pub async fn propose(
             attach_attempt: AttachAttempt::None,
             attach_check_at: None,
             refresh_pending: false,
+            receipts: Vec::new(),
             outcome: None,
             revision: 1,
             created_at: now,
@@ -1056,6 +1058,41 @@ impl Outcome {
             Self::QueueFull => "queue_full",
         }
     }
+
+    /// The outcome a receipt recorded (`as_str`).
+    pub fn from_code(code: &str) -> Option<Self> {
+        [
+            Self::Queued,
+            Self::Dismissed,
+            Self::Attaching,
+            Self::AlreadyStarted,
+            Self::AlreadyQueued,
+            Self::Stale,
+            Self::RunOpen,
+            Self::QueueFull,
+        ]
+        .into_iter()
+        .find(|outcome| outcome.as_str() == code)
+    }
+}
+
+/// The receipt of an accepted action, stored in the card write that accepts
+/// it (see `ActionReceipt`).
+fn receipt_set(
+    card: &AssistantSkillCard,
+    key: &str,
+    kind: ReceiptKind,
+    outcome: Outcome,
+) -> AppResult<bson::Bson> {
+    bson::to_bson(&with_receipt(
+        &card.receipts,
+        ActionReceipt {
+            key: key.to_owned(),
+            kind,
+            outcome: outcome.as_str().to_owned(),
+        },
+    ))
+    .map_err(|_| AppError::Internal("Invalid skill card receipt".into()))
 }
 
 /// Aborts a human action's transaction when the thread queue holds only work
@@ -1119,6 +1156,19 @@ pub async fn queue_start(
     let mut set = status_set(status, None);
     set.insert("action_key", key);
     set.insert("action_event_id", &event.id);
+    set.insert(
+        "receipts",
+        receipt_set(
+            card,
+            key,
+            ReceiptKind::Start,
+            if status == CardStatus::Starting {
+                Outcome::Queued
+            } else {
+                Outcome::Attaching
+            },
+        )?,
+    );
     set.insert(
         "start_kind",
         bson::to_bson(&start_kind).map_err(|_| AppError::Internal("Invalid start kind".into()))?,
@@ -1301,7 +1351,8 @@ pub async fn queue_refresh(
         &card.id,
         card.revision + 1,
     );
-    let mut set = doc! {"refresh_pending": true, "action_key": key, "action_event_id": &event.id};
+    let mut set = doc! {"refresh_pending": true, "action_key": key, "action_event_id": &event.id,
+    "receipts": receipt_set(card, key, ReceiptKind::Refresh, Outcome::Queued)?};
     if card.status == CardStatus::Open {
         set.extend(status_set(CardStatus::Stale, Some(reason)));
     }

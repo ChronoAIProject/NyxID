@@ -68,6 +68,7 @@ pub fn new_run(
         resume_pending: None,
         turn_stop: None,
         action_key: None,
+        receipts: Vec::new(),
         attempts: 1,
         pending_detail: None,
         detail_at: None,
@@ -240,6 +241,21 @@ impl RunOutcome {
             Self::RunOpen => "run_open",
             Self::QueueFull => "queue_full",
         }
+    }
+
+    /// The outcome a receipt recorded (`as_str`).
+    pub fn from_code(code: &str) -> Option<Self> {
+        [
+            Self::Stopped,
+            Self::AlreadyEnded,
+            Self::Queued,
+            Self::AlreadyQueued,
+            Self::Stale,
+            Self::RunOpen,
+            Self::QueueFull,
+        ]
+        .into_iter()
+        .find(|outcome| outcome.as_str() == code)
     }
 }
 
@@ -566,6 +582,17 @@ pub async fn queue_resume(
         event_id: event.id.clone(),
     });
     next.action_key = Some(key.to_owned());
+    next.receipts = crate::models::assistant_skill_card::with_receipt(
+        &run.receipts,
+        crate::models::assistant_skill_card::ActionReceipt {
+            key: key.to_owned(),
+            kind: match kind {
+                ResumeKind::Resume => crate::models::assistant_skill_card::ReceiptKind::Resume,
+                ResumeKind::Retry => crate::models::assistant_skill_card::ReceiptKind::Retry,
+            },
+            outcome: RunOutcome::Queued.as_str().to_owned(),
+        },
+    );
     super::steps::bump(&mut next, now);
     let db_tx = db.clone();
     let before = run.clone();

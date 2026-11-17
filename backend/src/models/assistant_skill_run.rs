@@ -250,6 +250,10 @@ pub struct AssistantSkillRun {
     /// a repeated press returns the original outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
+    /// Every Resume and Retry this run accepted, so any of their keys
+    /// replays its original outcome (bounded; see `ActionReceipt`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<super::assistant_skill_card::ActionReceipt>,
     /// How many times the run was started (1, plus each Resume or Retry).
     #[serde(default)]
     pub attempts: u32,
@@ -343,6 +347,7 @@ mod tests {
             resume_pending: None,
             turn_stop: None,
             action_key: None,
+            receipts: Vec::new(),
             attempts: 1,
             pending_detail: None,
             detail_at: None,

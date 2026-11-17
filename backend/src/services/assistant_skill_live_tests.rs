@@ -60,6 +60,7 @@ fn card(owner: &str) -> AssistantSkillCard {
         attach_attempt: AttachAttempt::None,
         attach_check_at: None,
         refresh_pending: false,
+        receipts: Vec::new(),
         outcome: None,
         revision: 1,
         created_at: chrono::Utc::now(),

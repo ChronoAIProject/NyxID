@@ -147,6 +147,50 @@ pub struct OwnerAction {
 }
 
 /// One Approach step as the author wrote it (`skill_outline::OutlineStep`).
+/// The kind of owner action a receipt records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptKind {
+    Start,
+    Refresh,
+    Resume,
+    Retry,
+}
+
+/// An owner action the server accepted (its transition and owner-action
+/// event committed), kept with the card or run it changed so the same
+/// idempotency key answers the original outcome whatever has happened to
+/// that record since (admission, Stop, an attach failure, a later press).
+/// A replay never moves the record or queues another event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionReceipt {
+    pub key: String,
+    pub kind: ReceiptKind,
+    /// The fixed outcome code the action answered.
+    pub outcome: String,
+}
+
+/// Receipts kept per card or run; the oldest is dropped beyond this.
+pub const MAX_RECEIPTS: usize = 8;
+
+/// `receipts` plus `receipt`, keeping the newest [`MAX_RECEIPTS`].
+pub fn with_receipt(receipts: &[ActionReceipt], receipt: ActionReceipt) -> Vec<ActionReceipt> {
+    let mut kept: Vec<ActionReceipt> = receipts
+        .iter()
+        .filter(|kept| kept.key != receipt.key)
+        .cloned()
+        .collect();
+    kept.push(receipt);
+    let excess = kept.len().saturating_sub(MAX_RECEIPTS);
+    kept.drain(..excess);
+    kept
+}
+
+/// The receipt for `key`, if this record accepted it.
+pub fn receipt<'a>(receipts: &'a [ActionReceipt], key: &str) -> Option<&'a ActionReceipt> {
+    receipts.iter().find(|receipt| receipt.key == key)
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutlineStep {
     pub id: String,
@@ -235,6 +279,9 @@ pub struct AssistantSkillCard {
     /// Refresh was requested and its owner-action event is queued.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refresh_pending: bool,
+    /// The owner actions accepted on this card (see [`ActionReceipt`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<ActionReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<CardOutcome>,
     pub revision: i64,
@@ -313,6 +360,7 @@ mod tests {
             attach_attempt: AttachAttempt::None,
             attach_check_at: None,
             refresh_pending: false,
+            receipts: Vec::new(),
             outcome: None,
             revision: 1,
             created_at: Utc::now(),
