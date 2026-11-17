@@ -1514,10 +1514,14 @@ async fn chat_text_carries_a_maximum_cjk_outline_through_the_reply_planner() {
             .iter()
             .filter_map(|part| part.text.as_deref())
             .collect();
-        // Markdown platforms escape punctuation; the text itself is complete.
+        // Markdown platforms protect literal syntax (Discord with a
+        // backslash, WhatsApp by wrapping it in backticks, as in "1`.`");
+        // the text itself is complete. The card text has no backticks of its
+        // own, so dropping them only drops those wrappers.
+        assert!(!text.contains('`'));
         let squeeze = |s: &str| {
             s.chars()
-                .filter(|c| !c.is_whitespace() && *c != '\\')
+                .filter(|c| !c.is_whitespace() && !matches!(c, '\\' | '`'))
                 .collect::<String>()
         };
         assert_eq!(
