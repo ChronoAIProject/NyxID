@@ -111,7 +111,8 @@ pub(crate) async fn retire_cancelled_run_watch(
         return Ok(false);
     }
     db.collection::<bson::Document>(crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME)
-        .update_one(doc! {"_id": &watch.id, "user_id": &watch.user_id, "skill_run_id": run_id},
+        .update_one(doc! {"_id": &watch.id, "user_id": &watch.user_id, "skill_run_id": run_id,
+            "status": {"$in": ["pending", "claimed"]}},
             doc! {"$set": {"status": super::skill_runs::runs::RETIRED_WATCH, "last_error": "skill_run_stopped"}})
         .session(&mut *tx).await?;
     let queued = bson::Regex {

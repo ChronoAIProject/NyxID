@@ -564,15 +564,14 @@ async fn stop_drops_a_queued_link_continuation_on_both_wake_paths() {
             .unwrap();
         assert!(continuation_queued(&h, &row, &link).await);
         assert!(continuation_queued(&h, &row, &other).await);
+        let settled_watch = watch_row(&h, &link).await;
+        assert_eq!(settled_watch.get_str("status"), Ok("done"));
         assert_eq!(press_stop(&h, &row, &run).await["outcome"], "stopped");
         assert!(
             !continuation_queued(&h, &row, &link).await,
             "durable={durable}"
         );
-        assert_eq!(
-            watch_row(&h, &link).await.get_str("status").unwrap(),
-            "retired"
-        );
+        assert_eq!(watch_row(&h, &link).await, settled_watch);
         assert!(continuation_queued(&h, &row, &other).await);
         assert_ne!(
             watch_row(&h, &other).await.get_str("status").unwrap(),
@@ -588,6 +587,70 @@ async fn stop_drops_a_queued_link_continuation_on_both_wake_paths() {
             .unwrap()
             .unwrap();
         assert_eq!(connection.get_str("status").unwrap(), "completed");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn stop_preserves_failed_watch_diagnostics_and_removes_queued_wakes() {
+    use crate::models::nyxbot_channel::NyxbotWatch;
+    use crate::services::{assistant_wake_service, nyxbot_watch_service};
+
+    for durable in [true, false] {
+        let h = setup(
+            "skill_run_failed_watch_stop",
+            crate::models::assistant_settings::AccessMode::Nyxmode,
+        )
+        .await;
+        wake_path(&h, durable).await;
+        let (row, run) = bound_run(&h).await;
+        let link = handed_out(&h, &row, false).await;
+        completed(&h, &link).await;
+        drop_after(
+            "connect_link_claimed",
+            crate::handlers::nyxbot::process_watches(&h.state),
+        )
+        .await;
+        let claimed: NyxbotWatch = bson::from_document(watch_row(&h, &link).await).unwrap();
+        let publish = || async {
+            if durable {
+                assistant_wake_service::watch::settle(
+                    &h.state.db,
+                    &claimed,
+                    "connection_finished",
+                    Some("upstream_failed"),
+                )
+                .await
+                .unwrap()
+            } else {
+                let mut event = nyxbot_watch_service::watch_event(
+                    &claimed,
+                    "connection_finished",
+                    "Connection failed".into(),
+                );
+                event.id = format!("watch:{}:legacy", claimed.id);
+                nyxbot_watch_service::settle_and_publish(
+                    &h.state.db,
+                    &claimed,
+                    Some("upstream_failed"),
+                    event,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        assert!(publish().await);
+        let failed = watch_row(&h, &link).await;
+        assert_eq!(failed.get_str("status"), Ok("failed"));
+        assert_eq!(failed.get_str("last_error"), Ok("upstream_failed"));
+        assert!(continuation_queued(&h, &row, &link).await);
+        assert_eq!(press_stop(&h, &row, &run).await["outcome"], "stopped");
+        assert_eq!(watch_row(&h, &link).await, failed);
+        assert!(!continuation_queued(&h, &row, &link).await);
+        // A late publisher must also preserve the settled diagnostic.
+        assert!(!publish().await);
+        assert_eq!(watch_row(&h, &link).await, failed);
+        assert!(!continuation_queued(&h, &row, &link).await);
         h.finish().await;
     }
 }
@@ -635,7 +698,11 @@ async fn stop_during_a_link_completion_leaves_no_continuation_on_both_wake_paths
         );
         assert_eq!(
             watch_row(&h, &link).await.get_str("status").unwrap(),
-            "retired"
+            if site == "watch_settled" {
+                "done"
+            } else {
+                "retired"
+            }
         );
         same_card(&h, &card).await;
         assert_eq!(run_of(&h, &row.id, &run).await.state, RunState::Cancelled);
@@ -690,7 +757,7 @@ async fn a_link_finished_before_its_wait_is_recorded_is_published_fenced_on_both
         .await;
         assert_eq!(
             watch_row(&h, &link).await.get_str("status").unwrap(),
-            "retired"
+            "done"
         );
         assert!(
             !continuation_queued(&h, &row, &link).await,
@@ -826,7 +893,7 @@ async fn the_chat_stop_retires_the_runs_link_continuation_on_both_wake_paths() {
         assert_eq!(ended.state, RunState::Cancelled, "durable={durable}");
         assert_eq!(
             watch_row(&h, &link).await.get_str("status").unwrap(),
-            "retired"
+            if completed_first { "done" } else { "retired" }
         );
         assert!(!continuation_queued(&h, &row, &link).await);
         same_card(&h, &card).await;
@@ -885,7 +952,7 @@ async fn a_run_cancelled_at_admission_drops_its_link_continuation_on_both_wake_p
         }));
         assert_eq!(
             watch_row(&h, &link).await.get_str("status").unwrap(),
-            "retired"
+            "done"
         );
         assert!(!continuation_queued(&h, &row, &link).await);
         assert!(

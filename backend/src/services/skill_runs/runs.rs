@@ -368,7 +368,7 @@ pub async fn stop(
         .map_err(super::super::api_key_mutation_service::map_transaction_error)
 }
 
-/// The connect-link watches a run cancellation retired (see
+/// The connect-link watches whose continuations a run cancellation retired (see
 /// [`retire_link_watches`]).
 #[derive(Debug, Default)]
 pub(crate) struct RetiredLinks {
@@ -392,9 +392,10 @@ impl RetiredLinks {
 /// Every path that cancels a run (its Stop, the Stop of its bound turn, its
 /// agent destroyed, its pin gone at admission) retires exactly that run
 /// continuation in the cancelling transaction: connect-link watches owned
-/// by its `skill_run_id` move to `retired`, even before wait registration
-/// (whatever their state, so a claim or a legacy publication racing the
-/// transaction loses its exact-state predicate). `run` is the run as read
+/// by its `skill_run_id` move from pending/claimed to `retired`, even before
+/// wait registration, so a racing claim or publication loses its exact-state
+/// predicate. Settled watches keep their final status and diagnostics; only
+/// their queued wakes are removed. `run` is the run as read
 /// before the cancellation. The caller drops the queued wakes of the returned
 /// watches from wherever its transaction keeps the thread's events. The
 /// connection itself still completes for the owner; other watches, events
@@ -405,7 +406,7 @@ pub(crate) async fn retire_link_watches(
     run: &AssistantSkillRun,
 ) -> AppResult<RetiredLinks> {
     use crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME as WATCHES;
-    let filter = doc! {"user_id": &run.user_id, "conversation_id": &run.conversation_id,
+    let mut filter = doc! {"user_id": &run.user_id, "conversation_id": &run.conversation_id,
     "kind": "connect_link", "skill_run_id": &run.id,
     "status": {"$in": ["pending", "claimed", "done", "failed"]}};
     let watches: Vec<Document> = db
@@ -422,6 +423,7 @@ pub(crate) async fn retire_link_watches(
         .filter_map(|watch| watch.get_str("_id").ok().map(str::to_owned))
         .collect();
     if !watch_ids.is_empty() {
+        filter.insert("status", doc! {"$in": ["pending", "claimed"]});
         db.collection::<Document>(WATCHES)
             .update_many(
                 filter,
