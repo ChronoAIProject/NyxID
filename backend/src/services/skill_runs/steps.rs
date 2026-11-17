@@ -402,6 +402,38 @@ pub(crate) async fn store(
     Ok(result.modified_count == 1)
 }
 
+/// [`store`] a visible change that may end the run; when it does, the
+/// thread's marker clears in the same transaction. Retry and Resume reuse the
+/// run's ID and set the marker again, so a separate, later clear could erase
+/// the marker of the next attempt and leave its step running unattended.
+pub(crate) async fn store_ending(
+    db: &Database,
+    before: &AssistantSkillRun,
+    after: &AssistantSkillRun,
+    fence: Document,
+) -> AppResult<bool> {
+    if after.open {
+        return store(db, None, before, after, fence).await;
+    }
+    let context = (db.clone(), before.clone(), after.clone(), fence);
+    super::super::transaction_service::run_db_only(
+        db,
+        &context,
+        |session, (db, before, after, fence)| {
+            Box::pin(async move {
+                if !store(db, Some(&mut *session), before, after, fence.clone()).await? {
+                    return Ok(false);
+                }
+                #[cfg(test)]
+                crate::services::durable_wake_tests::after("skill_run_ended_stored").await;
+                clear_marker(db, Some(session), after).await?;
+                Ok(true)
+            })
+        },
+    )
+    .await
+}
+
 /// Prepare `next` for a visible write.
 pub fn bump(next: &mut AssistantSkillRun, now: DateTime<Utc>) {
     next.revision += 1;
@@ -591,7 +623,7 @@ pub async fn agent_update(
         let fence = doc! {"agent_id": &chat.agent_id, "turn_id": turn, "open": true};
         let stored = if visible {
             bump(&mut next, now);
-            store(db, None, &run, &next, fence).await?
+            store_ending(db, &run, &next, fence).await?
         } else {
             let mut filter = doc! {"_id": &run.id, "user_id": &run.user_id,
             "revision": run.revision};
@@ -609,7 +641,6 @@ pub async fn agent_update(
         if !stored {
             continue;
         }
-        clear_marker(db, None, &next).await?;
         let started = (status_change
             && request.status == StepState::Running
             && current != StepState::Running)

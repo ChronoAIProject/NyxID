@@ -40,6 +40,9 @@ use wiremock::{
 #[path = "assistant_skill_runs_stop_tests.rs"]
 mod stop;
 
+#[path = "assistant_skill_runs_marker_tests.rs"]
+mod marker;
+
 const OWNER: &str = "22345678-1234-4123-8123-123456789abc";
 const SKILL: &str = "6f4c1d3e-1111-4222-8333-944455556666";
 const SKILL_MD: &str = "---\nname: research-to-github-issue\ndescription: d\n---\n## Overview\nGive me a topic and a repository; you get one GitHub issue.\n\n## Approach\n1. **Agree the question.** I restate the topic.\n   Asks you\n2. **Research it.** I read the most relevant pages.\n3. **Open the issue.** I create it and send you the link.\n\n## Needs and produces\nNeeds: GitHub.\nProduces: one GitHub issue link.\n";

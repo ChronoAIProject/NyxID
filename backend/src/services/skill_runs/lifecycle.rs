@@ -416,8 +416,7 @@ async fn run_waits(db: &Database, limit: i64) -> AppResult<()> {
         let mut next = run.clone();
         if waits::reconcile(db, None, &mut next, now, waits::Mode::Background).await? {
             steps::bump(&mut next, now);
-            if steps::store(db, None, &run, &next, doc! {}).await? {
-                steps::clear_marker(db, None, &next).await?;
+            if steps::store_ending(db, &run, &next, doc! {}).await? {
                 steps::emit(db, &run.user_id, None, &steps::audits(&run, &next)).await;
             }
         } else {
@@ -452,8 +451,7 @@ async fn settle_lost(db: &Database, owner: &str, run_id: &str, turn: &str) -> Ap
     steps::turn_ended(&mut next, Some("turn_lost"), now);
     next.turn_id = None;
     steps::bump(&mut next, now);
-    if steps::store(db, None, &run, &next, doc! {"turn_id": turn}).await? {
-        steps::clear_marker(db, None, &next).await?;
+    if steps::store_ending(db, &run, &next, doc! {"turn_id": turn}).await? {
         steps::emit(db, owner, None, &steps::audits(&run, &next)).await;
     }
     Ok(())
