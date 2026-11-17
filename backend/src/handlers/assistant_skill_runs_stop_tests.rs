@@ -1424,9 +1424,10 @@ async fn owned_legacy_watch_stays_pending_when_protected_queue_is_full_then_publ
         .unwrap();
     assert_eq!(watch_row(&h, &link).await.get_str("status"), Ok("pending"));
     assert!(!continuation_queued(&h, &row, &link).await);
-    // Accepted source questions are consumed one per event turn; an ordinary
-    // owner turn deliberately leaves these protected questions queued.
-    for _ in 0..engine::MAX_PENDING_EVENTS {
+    // Ordinary owner turns leave protected source questions queued. Event
+    // admission removes one at a time, committing Drained when its source is
+    // no longer retained (these queued references have no source rows).
+    for remaining in (0..engine::MAX_PENDING_EVENTS).rev() {
         settle(&h, &row.id).await;
         let mut start = engine::TurnStart::from(&engine::TurnRequest {
             conversation_id: Some(row.id.clone()),
@@ -1439,9 +1440,18 @@ async fn owned_legacy_watch_stays_pending_when_protected_queue_is_full_then_publ
             retry_of: None,
         });
         start.origin = crate::models::assistant_conversation::TurnOrigin::Event;
-        engine::begin_turn(&h.state.db, OWNER, start, &h.state.encryption_keys)
-            .await
-            .unwrap();
+        assert!(matches!(
+            engine::begin_turn(&h.state.db, OWNER, start, &h.state.encryption_keys).await,
+            Err(AppError::Conflict(reason)) if reason == "No eligible pending events"
+        ));
+        assert_eq!(
+            engine::get(&h.state.db, OWNER, &row.id)
+                .await
+                .unwrap()
+                .pending_events
+                .len(),
+            remaining
+        );
     }
     assert!(
         engine::get(&h.state.db, OWNER, &row.id)
