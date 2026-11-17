@@ -229,10 +229,6 @@ pub struct AssistantSkillRun {
     pub turn_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_pending: Option<ResumePending>,
-    /// The idempotency key of the last Resume or Retry, kept after it ran so
-    /// a repeated press returns the original outcome.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action_key: Option<String>,
     /// Every Resume and Retry this run accepted, so any of their keys
     /// replays its original outcome (bounded; see `ActionReceipt`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -328,7 +324,6 @@ mod tests {
             started_turn_id: "turn".into(),
             turn_ids: vec!["turn".into()],
             resume_pending: None,
-            action_key: None,
             receipts: Vec::new(),
             attempts: 1,
             pending_detail: None,

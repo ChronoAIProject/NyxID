@@ -9402,12 +9402,15 @@ service accounts, delegated and relay tokens are refused. The contract is in
 
 | Endpoint | Body | Response |
 | --- | --- | --- |
-| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-cards/{card_id}/start` | `{"idempotency_key": "<uuid>"}` | `{outcome, card, run?}` |
+| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-cards/{card_id}/start` | `{"idempotency_key": "<uuid>", "revision": <int>}` | `{outcome, card, run?}` |
 | `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-cards/{card_id}/dismiss` | none | `{outcome, card}` |
-| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-cards/{card_id}/refresh` | `{"idempotency_key": "<uuid>"}` | `{outcome, card}` |
+| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-cards/{card_id}/refresh` | `{"idempotency_key": "<uuid>", "revision": <int>}` | `{outcome, card}` |
 | `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-runs/{run_id}/stop` | none | `{outcome, run}` |
-| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-runs/{run_id}/resume` | `{"idempotency_key": "<uuid>"}` | `{outcome, reason?, run}` |
-| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-runs/{run_id}/retry` | `{"idempotency_key": "<uuid>"}` | `{outcome, reason?, run}` |
+| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-runs/{run_id}/resume` | `{"idempotency_key": "<uuid>", "revision": <int>}` | `{outcome, reason?, run}` |
+| `POST /api/v1/assistant/nyxagent/conversations/{id}/skill-runs/{run_id}/retry` | `{"idempotency_key": "<uuid>", "revision": <int>}` | `{outcome, reason?, run}` |
+
+`revision` is the card's or run's `revision` the client showed when the
+owner pressed (required with every keyed action).
 
 Outcomes (HTTP 200):
 
@@ -9416,6 +9419,7 @@ Outcomes (HTTP 200):
 | `queued` | Start, Refresh, Resume or Retry is queued for the thread's next turn (an idle thread starts at once). |
 | `attaching` | Add & start: NyxBot attaches the exact pin first. |
 | `already_started`, `already_queued` | The card or run already moved; nothing changed. |
+| `changed` | The key is unknown to the card or run and `revision` is not its current revision (it moved since the client showed it, or the key's receipt was evicted); nothing moved and nothing was queued. Clients say "This changed. Check the latest state and try again." |
 | `dismissed` | Not now. |
 | `stale` | The card's or run's exact pin, outline or the person's access changed; the card shows `outcome` and the run response `reason`. |
 | `run_open` | Another run is open in this thread. |
@@ -9423,7 +9427,9 @@ Outcomes (HTTP 200):
 | `stopped`, `already_ended` | Stop cancelled the run, or it had already ended. |
 
 Repeating a request with the same `idempotency_key` returns the original
-outcome. Errors: 400 for a malformed key; 403 when the person's flag is off or
+outcome while the card or run keeps that key's receipt (its newest eight). A
+key it has no receipt for acts only at the current `revision` and otherwise
+answers `changed`. Errors: 400 for a malformed key; 403 when the person's flag is off or
 the conversation is not the owner's own private thread with their personal
 agent; 404 for an unknown card or run; 409 when the card is closed or the run
 cannot take the action; 503 `security_readiness_unavailable` until every

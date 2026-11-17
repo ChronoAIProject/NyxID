@@ -250,14 +250,20 @@ transient Ornn failure changes nothing.
   access. The run starts by itself once that exact pin is attached; a
   declined, expired or different attachment closes the card with a fixed code.
 
-Buttons send an `idempotency_key` (a UUID). The card or run that accepts a
-Start, Add & start, Refresh, Resume or Retry keeps a receipt of it (the key,
-the kind of action and the original outcome; the newest eight per card or
-run). Pressing again with the same key returns that original outcome and
-changes nothing, whatever happened since: after the action was admitted,
-after a Stop, after an attach failure that put the card back to open, or
-after later presses with other keys. A key already used for another kind of
-action is refused (`409`). A new key is a new press.
+Buttons send an `idempotency_key` (a UUID) and the card's or run's
+`revision` they showed when pressed. The card or run that accepts a Start,
+Add & start, Refresh, Resume or Retry keeps a receipt of it (the key, the
+kind of action and the original outcome; the newest eight per card or run).
+The server answers a stored receipt first: pressing again with the same key
+returns that original outcome and changes nothing, whatever happened since:
+after the action was admitted, after a Stop, after an attach failure that
+put the card back to open, or after later presses with other keys. A key
+already used for another kind of action is refused (`409`). A key the record
+has no receipt for (a new press, or a key whose receipt was evicted by eight
+later accepted actions) acts only when its `revision` is the record's
+current one; otherwise the answer is the fixed outcome `changed` (200,
+nothing moved, nothing queued), which clients show as "This changed. Check
+the latest state and try again." There is no other fallback.
 
 ## Runs and steps
 

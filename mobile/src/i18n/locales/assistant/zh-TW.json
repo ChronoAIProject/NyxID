@@ -114,6 +114,7 @@
   "The start was stopped.": "啟動已被停止。",
   "The turn that was starting this skill failed.": "啟動此技能的回合失敗了。",
   "The turn that was starting this skill was interrupted.": "啟動此技能的回合被中斷了。",
+  "This changed. Check the latest state and try again.": "內容已變更。請檢視最新狀態後再試一次。",
   "This chat has too much queued work right now. Try again once the agent has caught up.": "此聊天目前排入佇列的工作過多。請在代理程式處理完畢後重試。",
   "This device doesn't have a speech recognition service available. You can keep typing.": "此裝置沒有可用的語音辨識服務。你可以繼續打字。",
   "This run can no longer continue as it was.": "此執行已無法照原樣繼續。",

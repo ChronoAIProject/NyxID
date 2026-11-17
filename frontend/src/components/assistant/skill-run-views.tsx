@@ -23,12 +23,9 @@ import { SkillTemplateCard } from "./skill-template-card";
 export const MAX_ALTERNATIVES = 2;
 
 /**
- * A route answer worth a line (others already show as the record's state):
- * another open run, a full queue (nothing changed), or a Resume or Retry
- * refused as stale.
- */
-/**
- * A line for an answer the record's own state does not already show. A card
+ * A line for an answer the record's own state does not already show: another
+ * open run, a full queue or a record that changed since it was pressed
+ * (nothing moved in either), or a Resume or Retry refused as stale. A card
  * that answers `stale` explains itself (its out-of-date footer), so only a
  * Resume or Retry refused as stale gets the run's reason.
  */
@@ -38,6 +35,7 @@ function answerNotice(
   reason?: string | null,
 ): string | undefined {
   if (outcome === "run_open") return cardOutcomeText("run_open");
+  if (outcome === "changed") return translateUi("This changed. Check the latest state and try again.");
   if (outcome === "queue_full") {
     return translateUi("This chat has too much queued work right now. Try again once the agent has caught up.");
   }
@@ -63,7 +61,7 @@ export function SkillProposalView({
   if (!main) return null;
   const alternatives = rest.slice(0, MAX_ALTERNATIVES);
   const press = (card: SkillCard, kind: SkillCardActionKind) => () =>
-    action.mutate({ conversationId, cardId: card.id, action: kind });
+    action.mutate({ conversationId, cardId: card.id, action: kind, revision: card.revision });
   // A click's state shows only on its own card in its own conversation.
   const forCard = (card: SkillCard) =>
     action.variables?.cardId === card.id && action.variables.conversationId === conversationId;
@@ -170,7 +168,7 @@ export function SkillRunView({
   const action = useSkillRunAction();
   const elapsed = useElapsed(run);
   const press = (kind: SkillRunActionKind) => () =>
-    action.mutate({ conversationId, runId: run.id, action: kind });
+    action.mutate({ conversationId, runId: run.id, action: kind, revision: run.revision });
   // A click's state shows only on its own run in its own conversation.
   const forRun = action.variables?.runId === run.id && action.variables.conversationId === conversationId;
   const steps: SkillRunStep[] = run.steps.map((step) => {

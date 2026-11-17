@@ -1591,7 +1591,7 @@ async fn refresh_resume_and_retry_answer_queue_full_and_change_nothing() {
     }
     let after = fetch(&f, &run.id).await;
     assert_eq!(after.revision, stopped.revision);
-    assert!(after.resume_pending.is_none() && after.action_key.is_none());
+    assert!(after.resume_pending.is_none() && after.receipts.is_empty());
     assert!(
         !row(&f)
             .await
@@ -1648,7 +1648,7 @@ async fn refresh_resume_and_retry_answer_queue_full_and_change_nothing() {
         (after.status, after.revision),
         (CardStatus::Open, shown.revision)
     );
-    assert!(!after.refresh_pending && after.action_key.is_none());
+    assert!(!after.refresh_pending && after.receipts.is_empty());
     f.state.db.drop().await.unwrap();
 }
 

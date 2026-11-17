@@ -16,7 +16,7 @@ async fn retry_cannot_interleave(h: &Harness, row: &AssistantConversation, run: 
         State(h.state.clone()),
         test_auth_user(OWNER),
         Path((row.id.clone(), run.to_owned())),
-        key(),
+        run_key(h, &row.id, run).await,
     )
     .await;
     assert!(
@@ -40,7 +40,7 @@ async fn retried_turn_settles_the_run(h: &Harness, row: &AssistantConversation, 
         State(h.state.clone()),
         test_auth_user(OWNER),
         Path((row.id.clone(), run.to_owned())),
-        key(),
+        run_key(h, &row.id, run).await,
     )
     .await
     .unwrap();

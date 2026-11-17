@@ -2569,7 +2569,7 @@ async fn a_queue_of_protected_work_answers_queue_full_without_moving_the_card() 
         (after.status, after.revision),
         (CardStatus::Open, shown.revision)
     );
-    assert!(after.action_key.is_none());
+    assert!(after.receipts.is_empty() && after.action_event_id.is_none());
     assert!(
         !row(&f)
             .await

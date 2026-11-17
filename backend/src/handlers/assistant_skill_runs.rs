@@ -229,6 +229,10 @@ async fn progress_line(
 #[serde(deny_unknown_fields)]
 pub struct ActionRequest {
     idempotency_key: String,
+    /// The card's or run's `revision` the owner saw when pressing. A key the
+    /// record has no receipt for acts only at that exact revision; otherwise
+    /// the answer is `changed` and nothing moves.
+    revision: i64,
 }
 
 impl ActionRequest {
@@ -355,8 +359,10 @@ async fn require_available(state: &AppState, ctx: &Context) -> AppResult<()> {
 }
 
 /// `POST /assistant/nyxagent/conversations/{id}/skill-cards/{card_id}/start`:
-/// Start, or Add & start for a skill that is not attached yet. The owner's
-/// idempotency key fences the card; a running turn makes the start wait.
+/// Start, or Add & start for a skill that is not attached yet. A key the card
+/// has a receipt for answers its original outcome; a new key acts only at
+/// the card revision the owner saw (else `changed`). A running turn makes
+/// the start wait.
 pub async fn start(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -374,12 +380,9 @@ pub async fn start(
         let enabled = skill_runs::available(&state.db, &ctx.owner).await?;
         return respond(&state, &ctx, outcome, enabled).await;
     }
-    // Cards written before receipts existed.
-    if ctx.card.action_key.as_deref() == Some(key.as_str())
-        && let Some(outcome) = cards::repeat_outcome(&ctx.card)
-    {
+    if body.revision != ctx.card.revision {
         let enabled = skill_runs::available(&state.db, &ctx.owner).await?;
-        return respond(&state, &ctx, outcome, enabled).await;
+        return respond(&state, &ctx, Outcome::Changed, enabled).await;
     }
     require_available(&state, &ctx).await?;
     match ctx.card.status {
@@ -387,10 +390,11 @@ pub async fn start(
         CardStatus::Dismissed | CardStatus::Replaced => {
             return Err(AppError::Conflict("This skill card is closed".into()));
         }
-        _ => {
-            let outcome = cards::repeat_outcome(&ctx.card).unwrap_or(Outcome::AlreadyStarted);
-            return respond(&state, &ctx, outcome, true).await;
+        CardStatus::Starting | CardStatus::Attaching => {
+            return respond(&state, &ctx, Outcome::AlreadyQueued, true).await;
         }
+        CardStatus::Started => return respond(&state, &ctx, Outcome::AlreadyStarted, true).await,
+        CardStatus::Stale => return respond(&state, &ctx, Outcome::Stale, true).await,
     }
     let reader = Reader {
         state: &state,
@@ -446,10 +450,9 @@ pub async fn refresh(
         let enabled = skill_runs::available(&state.db, &ctx.owner).await?;
         return respond(&state, &ctx, outcome, enabled).await;
     }
-    // Cards written before receipts existed.
-    if ctx.card.action_key.as_deref() == Some(key.as_str()) && ctx.card.refresh_pending {
+    if body.revision != ctx.card.revision {
         let enabled = skill_runs::available(&state.db, &ctx.owner).await?;
-        return respond(&state, &ctx, Outcome::Queued, enabled).await;
+        return respond(&state, &ctx, Outcome::Changed, enabled).await;
     }
     require_available(&state, &ctx).await?;
     let reason = match ctx.card.status {
@@ -640,8 +643,9 @@ async fn queue_run_action(
 ) -> AppResult<Json<RunActionResponse>> {
     let key = body.key()?.to_owned();
     let ctx = run_context(state, auth, conversation, run_id).await?;
-    // The same key returns the original outcome, also after it ran and
-    // after later presses with other keys.
+    // A key with a receipt returns the original outcome, also after it ran
+    // and after later presses with other keys; an unknown key acts only at
+    // the revision the owner saw.
     let receipt_kind = match kind {
         ResumeKind::Resume => ReceiptKind::Resume,
         ResumeKind::Retry => ReceiptKind::Retry,
@@ -649,9 +653,8 @@ async fn queue_run_action(
     if let Some(outcome) = replay(&ctx.run.receipts, &key, receipt_kind, RunOutcome::from_code)? {
         return respond_run(state, &ctx, outcome, None).await;
     }
-    // Runs written before receipts existed.
-    if ctx.run.action_key.as_deref() == Some(key.as_str()) {
-        return respond_run(state, &ctx, RunOutcome::Queued, None).await;
+    if body.revision != ctx.run.revision {
+        return respond_run(state, &ctx, RunOutcome::Changed, None).await;
     }
     if !skill_runs::flag_enabled(&state.db, &ctx.owner).await? {
         return Err(AppError::Forbidden(

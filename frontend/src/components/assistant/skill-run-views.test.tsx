@@ -69,7 +69,10 @@ describe("SkillProposalView", () => {
     fireEvent.click(starts[0]!);
     await waitFor(() => expect(requests).toHaveLength(1));
     expect(requests[0]?.endpoint).toBe(`/assistant/nyxagent/conversations/${id}/skill-cards/card-1/start`);
-    expect((requests[0]?.body as { idempotency_key: string }).idempotency_key).toMatch(/^[0-9a-f-]{36}$/);
+    const body = requests[0]?.body as { idempotency_key: string; revision: number };
+    expect(body.idempotency_key).toMatch(/^[0-9a-f-]{36}$/);
+    // The card's revision on screen when pressed.
+    expect(body.revision).toBe(1);
   });
 
   it("shows a refused action's translated error on that card only", async () => {
@@ -136,6 +139,14 @@ describe("SkillProposalView", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(screen.queryByText("This run can no longer continue as it was.")).not.toBeInTheDocument();
+  });
+
+  it("says the card changed when the press found a newer revision, and moves nothing", async () => {
+    view(<SkillProposalView conversationId={id} cards={[skillCard()]} />);
+    answer = () => json({ outcome: "changed", card: skillCard({ revision: 2 }) });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(await screen.findByText("This changed. Check the latest state and try again.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start" })).toBeEnabled();
   });
 
   it("tells the owner when another run is already open", async () => {
@@ -206,13 +217,24 @@ describe("SkillRunView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Resume" }));
     await waitFor(() => expect(requests).toHaveLength(1));
     expect(requests[0]?.endpoint).toBe(`/assistant/nyxagent/conversations/${id}/skill-runs/run-1/resume`);
-    expect((requests[0]?.body as { idempotency_key: string }).idempotency_key).toMatch(/^[0-9a-f-]{36}$/);
+    const body = requests[0]?.body as { idempotency_key: string; revision: number };
+    expect(body.idempotency_key).toMatch(/^[0-9a-f-]{36}$/);
+    expect(body.revision).toBe(2);
     rerender(
       <QueryClientProvider client={new QueryClient()}>
         <SkillRunView conversationId={id} run={skillRun({ state: "paused", resume_pending: true, actions: { stop: true, resume: false, retry: false } })} />
       </QueryClientProvider>,
     );
     expect(screen.getByText("Queued. It continues as soon as the agent is free.")).toBeInTheDocument();
+  });
+
+  it("says the run changed when Resume found a newer revision", async () => {
+    view(
+      <SkillRunView conversationId={id} run={skillRun({ state: "paused", actions: { stop: true, resume: true, retry: false }, steps: skillRun().steps.map((step) => step.state === "running" ? { ...step, state: "paused" as const } : step) })} />,
+    );
+    answer = () => json({ outcome: "changed", run: skillRun({ state: "running", revision: 3 }) });
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    expect(await screen.findByText("This changed. Check the latest state and try again.")).toBeInTheDocument();
   });
 
   it("keeps a click with the conversation it was made in when the view switches before the answer", async () => {

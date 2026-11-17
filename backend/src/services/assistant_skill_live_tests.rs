@@ -52,7 +52,6 @@ fn card(owner: &str) -> AssistantSkillCard {
         status: CardStatus::Open,
         active: false,
         start_kind: None,
-        action_key: None,
         action_event_id: None,
         run_id: None,
         attach_turn_id: None,

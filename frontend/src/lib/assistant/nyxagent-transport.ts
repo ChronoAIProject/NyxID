@@ -45,6 +45,15 @@ import {
 import { mergeByRevision } from "./skill-revisions";
 
 const ROOT = "/assistant/nyxagent";
+
+/**
+ * A keyed skill action (#2331): the click's idempotency key and the card's
+ * or run's revision on screen when it was pressed.
+ */
+export interface SkillActionKey {
+  readonly key: string;
+  readonly revision: number;
+}
 export const CONTEXT_RESET_NOTICE =
   "The last turn failed, so the assistant continues in a fresh context with a recap of its completed actions, failures and attachments. Rerun only what did not complete.";
 
@@ -660,12 +669,17 @@ export class NyxAgentTransport {
   }
 
   /** Start (or Add & start), Not now, or Refresh on a skill card. */
-  async skillCardAction(id: string, cardId: string, action: "start" | "dismiss" | "refresh", key?: string) {
+  async skillCardAction(
+    id: string,
+    cardId: string,
+    action: "start" | "dismiss" | "refresh",
+    keyed?: SkillActionKey,
+  ) {
     const generation = this.identity();
     const response = skillCardActionResponseSchema.parse(
       await assistantJson(`${path(id)}/skill-cards/${encodeURIComponent(cardId)}/${action}`, {
         method: "POST",
-        ...(key ? { body: { idempotency_key: key } } : {}),
+        ...(keyed ? { body: { idempotency_key: keyed.key, revision: keyed.revision } } : {}),
       }),
     );
     this.current(generation);
@@ -675,12 +689,17 @@ export class NyxAgentTransport {
   }
 
   /** Stop, Resume or Retry a skill run. */
-  async skillRunAction(id: string, runId: string, action: "stop" | "resume" | "retry", key?: string) {
+  async skillRunAction(
+    id: string,
+    runId: string,
+    action: "stop" | "resume" | "retry",
+    keyed?: SkillActionKey,
+  ) {
     const generation = this.identity();
     const response = skillRunActionResponseSchema.parse(
       await assistantJson(`${path(id)}/skill-runs/${encodeURIComponent(runId)}/${action}`, {
         method: "POST",
-        ...(key ? { body: { idempotency_key: key } } : {}),
+        ...(keyed ? { body: { idempotency_key: keyed.key, revision: keyed.revision } } : {}),
       }),
     );
     this.current(generation);

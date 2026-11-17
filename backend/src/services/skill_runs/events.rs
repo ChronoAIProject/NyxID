@@ -119,7 +119,7 @@ fn transition_filter(
     }
     let mut filter = doc! {
         "_id": target, "user_id": owner, "conversation_id": conversation,
-        "action_event_id": &event.id, "action_key": {"$type": "string"},
+        "action_event_id": &event.id,
     };
     match kind {
         OwnerActionKind::Started => {

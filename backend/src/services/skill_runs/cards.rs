@@ -497,7 +497,6 @@ pub async fn propose(
             status: CardStatus::Open,
             active: false,
             start_kind: None,
-            action_key: None,
             action_event_id: None,
             run_id: None,
             attach_turn_id: None,
@@ -1043,6 +1042,9 @@ pub enum Outcome {
     /// The thread's queue holds only work that is never evicted; the card is
     /// unchanged and nothing was queued.
     QueueFull,
+    /// A new key at a revision the card has moved past: nothing moved and
+    /// nothing was queued; the owner checks the latest state.
+    Changed,
 }
 
 impl Outcome {
@@ -1056,6 +1058,7 @@ impl Outcome {
             Self::Stale => "stale",
             Self::RunOpen => "run_open",
             Self::QueueFull => "queue_full",
+            Self::Changed => "changed",
         }
     }
 
@@ -1070,6 +1073,7 @@ impl Outcome {
             Self::Stale,
             Self::RunOpen,
             Self::QueueFull,
+            Self::Changed,
         ]
         .into_iter()
         .find(|outcome| outcome.as_str() == code)
@@ -1154,7 +1158,6 @@ pub async fn queue_start(
         _ => (CardStatus::Attaching, StartKind::AddAndStart),
     };
     let mut set = status_set(status, None);
-    set.insert("action_key", key);
     set.insert("action_event_id", &event.id);
     set.insert(
         "receipts",
@@ -1182,7 +1185,7 @@ pub async fn queue_start(
     let moved = session
         .start_transaction()
         .and_run2(async move |session| {
-            let operation: AppResult<bool> = Box::pin(async {
+            let operation: AppResult<Outcome> = Box::pin(async {
                 if runs::open_run_in_session(
                     &db_tx,
                     session,
@@ -1192,7 +1195,7 @@ pub async fn queue_start(
                 .await?
                 .is_some()
                 {
-                    return Ok(false);
+                    return Ok(Outcome::RunOpen);
                 }
                 // One start in flight per thread; the unique partial index
                 // backs this check against a concurrent press.
@@ -1203,10 +1206,11 @@ pub async fn queue_start(
                     .await?
                     .is_some()
                 {
-                    return Ok(false);
+                    return Ok(Outcome::RunOpen);
                 }
+                // The card moved since the owner's revision was checked.
                 if !transition(&db_tx, Some(&mut *session), &card_tx, set.clone()).await? {
-                    return Ok(false);
+                    return Ok(Outcome::Changed);
                 }
                 queue_event_in_session(
                     &db_tx,
@@ -1226,7 +1230,11 @@ pub async fn queue_start(
                     )
                     .session(&mut *session)
                     .await?;
-                Ok(true)
+                Ok(if kind == OwnerActionKind::Started {
+                    Outcome::Queued
+                } else {
+                    Outcome::Attaching
+                })
             })
             .await;
             super::super::api_key_mutation_service::transaction_result(operation)
@@ -1234,12 +1242,7 @@ pub async fn queue_start(
         .await
         .map_err(super::super::api_key_mutation_service::map_transaction_error);
     match moved {
-        Ok(true) => Ok(if kind == OwnerActionKind::Started {
-            Outcome::Queued
-        } else {
-            Outcome::Attaching
-        }),
-        Ok(false) => Ok(Outcome::RunOpen),
+        Ok(outcome) => Ok(outcome),
         Err(AppError::DatabaseError(error))
             if super::super::assistant_team_service::is_duplicate(&error) =>
         {
@@ -1294,17 +1297,6 @@ pub async fn thread_busy(db: &Database, card: &AssistantSkillCard) -> AppResult<
     Ok((open_run, other))
 }
 
-/// The outcome a repeated human Start reports for a card already moved.
-pub fn repeat_outcome(card: &AssistantSkillCard) -> Option<Outcome> {
-    match card.status {
-        CardStatus::Starting => Some(Outcome::Queued),
-        CardStatus::Attaching => Some(Outcome::Attaching),
-        CardStatus::Started => Some(Outcome::AlreadyStarted),
-        CardStatus::Stale => Some(Outcome::Stale),
-        _ => None,
-    }
-}
-
 /// Not now: an open or stale card closes; the skill is not suggested again in
 /// this thread unless the owner names it.
 pub async fn dismiss(db: &Database, card: &AssistantSkillCard) -> AppResult<bool> {
@@ -1351,7 +1343,7 @@ pub async fn queue_refresh(
         &card.id,
         card.revision + 1,
     );
-    let mut set = doc! {"refresh_pending": true, "action_key": key, "action_event_id": &event.id,
+    let mut set = doc! {"refresh_pending": true, "action_event_id": &event.id,
     "receipts": receipt_set(card, key, ReceiptKind::Refresh, Outcome::Queued)?};
     if card.status == CardStatus::Open {
         set.extend(status_set(CardStatus::Stale, Some(reason)));
@@ -1391,7 +1383,8 @@ pub async fn queue_refresh(
         .map_err(super::super::api_key_mutation_service::map_transaction_error);
     match moved {
         Ok(true) => Ok(Outcome::Queued),
-        Ok(false) => Ok(Outcome::AlreadyQueued),
+        // The card moved since the owner's revision was checked.
+        Ok(false) => Ok(Outcome::Changed),
         Err(error) if is_queue_full(&error) => Ok(Outcome::QueueFull),
         Err(error) => Err(error),
     }

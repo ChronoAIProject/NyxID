@@ -124,17 +124,17 @@ describe("NyxAgent transport skill rows", () => {
     expect(transport.getHistory(id)?.skill_runs?.[0]?.revision).toBe(6);
   });
 
-  it("sends one idempotency key with card actions and none with Not now or Stop", async () => {
+  it("sends one idempotency key and the pressed revision with card actions and none with Not now or Stop", async () => {
     served = page({ skill_cards: [skillCard()] });
     await transport.history(id);
     served = { outcome: "queued", card: skillCard({ status: "starting", revision: 2 }) };
-    await transport.skillCardAction(id, "card-1", "start", "11111111-1111-4111-8111-111111111111");
+    await transport.skillCardAction(id, "card-1", "start", { key: "11111111-1111-4111-8111-111111111111", revision: 1 });
     served = { outcome: "dismissed", card: skillCard({ status: "dismissed", revision: 3 }) };
     await transport.skillCardAction(id, "card-1", "dismiss");
     served = { outcome: "stopped", run: skillRun({ revision: 9 }) };
     await transport.skillRunAction(id, "run-1", "stop");
     expect(requests.slice(1)).toEqual([
-      { endpoint: `/assistant/nyxagent/conversations/${id}/skill-cards/card-1/start`, body: { idempotency_key: "11111111-1111-4111-8111-111111111111" } },
+      { endpoint: `/assistant/nyxagent/conversations/${id}/skill-cards/card-1/start`, body: { idempotency_key: "11111111-1111-4111-8111-111111111111", revision: 1 } },
       { endpoint: `/assistant/nyxagent/conversations/${id}/skill-cards/card-1/dismiss`, body: undefined },
       { endpoint: `/assistant/nyxagent/conversations/${id}/skill-runs/run-1/stop`, body: undefined },
     ]);

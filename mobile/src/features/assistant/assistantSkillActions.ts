@@ -66,6 +66,7 @@ export function skillAnswerText(
   reason?: string | null,
 ): string | undefined {
   if (outcome === "run_open") return cardOutcomeText(t, "run_open");
+  if (outcome === "changed") return t("This changed. Check the latest state and try again.");
   if (outcome === "queue_full")
     return t("This chat has too much queued work right now. Try again once the agent has caught up.");
   if (outcome === "stale" && target === "run") return runStaleText(t, reason || "unknown");

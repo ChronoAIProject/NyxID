@@ -12,6 +12,7 @@ const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 
 let keys: (string | undefined)[];
+let revisions: (number | undefined)[];
 let answers: (() => Response)[];
 
 function wrapper({ children }: { readonly children: ReactNode }) {
@@ -23,10 +24,14 @@ beforeEach(() => {
   transitionAssistantIdentity(null);
   transitionAssistantIdentity("owner");
   keys = [];
+  revisions = [];
   answers = [];
   globalThis.__nyxidAssistantHttpMock = ({ init }) => {
-    const body = init.body ? (JSON.parse(String(init.body)) as { idempotency_key?: string }) : undefined;
+    const body = init.body
+      ? (JSON.parse(String(init.body)) as { idempotency_key?: string; revision?: number })
+      : undefined;
     keys.push(body?.idempotency_key);
+    revisions.push(body?.revision);
     const answer = answers.shift();
     if (!answer) throw new TypeError("Failed to fetch");
     return answer();
@@ -47,20 +52,22 @@ describe("skill action hooks", () => {
     const { result } = renderHook(() => useSkillCardAction(), { wrapper });
     // The network drops the first attempt: the retried click reuses its key.
     await act(async () => {
-      await result.current.mutateAsync({ conversationId: id, cardId: "card-1", action: "start" }).catch(() => undefined);
+      await result.current.mutateAsync({ conversationId: id, cardId: "card-1", action: "start", revision: 1 }).catch(() => undefined);
     });
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(skillActionErrorMessage(result.current.error, "card")).toBe("Couldn't reach NyxID. Try again.");
     answers.push(() => json({ outcome: "queued", card: skillCard({ status: "starting", revision: 2 }) }));
     await act(async () => {
-      await result.current.mutateAsync({ conversationId: id, cardId: "card-1", action: "start" });
+      await result.current.mutateAsync({ conversationId: id, cardId: "card-1", action: "start", revision: 1 });
     });
     expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
     expect(keys[1]).toBe(keys[0]);
+    // Every keyed request carries the revision the owner pressed at.
+    expect(revisions.slice(0, 2)).toEqual([1, 1]);
     // A later click is a new click.
     answers.push(() => json({ outcome: "already_started", card: skillCard({ status: "started", revision: 3 }) }));
     await act(async () => {
-      await result.current.mutateAsync({ conversationId: id, cardId: "card-1", action: "start" });
+      await result.current.mutateAsync({ conversationId: id, cardId: "card-1", action: "start", revision: 1 });
     });
     expect(keys[2]).not.toBe(keys[0]);
   });
@@ -69,22 +76,23 @@ describe("skill action hooks", () => {
     const { result } = renderHook(() => useSkillRunAction(), { wrapper });
     answers.push(() => json({ error: "conflict", error_code: 1004, message: "Only a failed skill run can be retried" }, 409));
     await act(async () => {
-      await result.current.mutateAsync({ conversationId: id, runId: "run-1", action: "retry" }).catch(() => undefined);
+      await result.current.mutateAsync({ conversationId: id, runId: "run-1", action: "retry", revision: 3 }).catch(() => undefined);
     });
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(skillActionErrorMessage(result.current.error, "run")).toBe("This skill run changed. Check its latest state.");
     answers.push(() => json({ outcome: "queued", run: skillRun({ state: "failed", resume_pending: true, revision: 4 }) }));
     await act(async () => {
-      await result.current.mutateAsync({ conversationId: id, runId: "run-1", action: "retry" });
+      await result.current.mutateAsync({ conversationId: id, runId: "run-1", action: "retry", revision: 3 });
     });
     expect(keys[1]).toMatch(/^[0-9a-f-]{36}$/);
     expect(keys[1]).not.toBe(keys[0]);
     // Stop carries no key.
     answers.push(() => json({ outcome: "stopped", run: skillRun({ state: "cancelled", revision: 5 }) }));
     await act(async () => {
-      await result.current.mutateAsync({ conversationId: id, runId: "run-1", action: "stop" });
+      await result.current.mutateAsync({ conversationId: id, runId: "run-1", action: "stop", revision: 4 });
     });
     expect(keys[2]).toBeUndefined();
+    expect(revisions).toEqual([3, 3, undefined]);
   });
 
   it.each([

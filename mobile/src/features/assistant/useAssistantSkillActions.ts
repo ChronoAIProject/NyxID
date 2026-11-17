@@ -51,7 +51,8 @@ const NO_PRESSES: SkillPressState = { notices: {}, errors: {} };
 
 /**
  * Skill card and run actions in one conversation (#2331): one idempotency
- * key per press (kept for a retry after a network failure), the answer's
+ * key per press (kept for a retry after a network failure) sent with the
+ * record's revision on screen, the answer's
  * card or run applied by the revision rule, then a history refresh. Press
  * state belongs to the conversation that pressed: switching conversations or
  * accounts hides it, and a late answer only clears its own busy mark.
@@ -118,10 +119,11 @@ export function useAssistantSkillActions({
       const press = ++presses.current;
       // Not now carries no key: repeating it is harmless.
       const slot = `${conversationId}:card:${card.id}:${action}`;
-      const key = action === "dismiss" ? undefined : keys.claim(slot);
+      const keyed =
+        action === "dismiss" ? undefined : { key: keys.claim(slot), revision: card.revision };
       begin(origin, card.id, press);
       try {
-        const answer = await assistantApi.skillCardAction(conversationId, card.id, action, key);
+        const answer = await assistantApi.skillCardAction(conversationId, card.id, action, keyed);
         keys.settle(slot);
         const live = scope.current(origin);
         if (live) apply(origin, answer);
@@ -142,10 +144,11 @@ export function useAssistantSkillActions({
       const press = ++presses.current;
       // Stop carries no key: stopping an ended run is already harmless.
       const slot = `${conversationId}:run:${run.id}:${action}`;
-      const key = action === "stop" ? undefined : keys.claim(slot);
+      const keyed =
+        action === "stop" ? undefined : { key: keys.claim(slot), revision: run.revision };
       begin(origin, run.id, press);
       try {
-        const answer = await assistantApi.skillRunAction(conversationId, run.id, action, key);
+        const answer = await assistantApi.skillRunAction(conversationId, run.id, action, keyed);
         keys.settle(slot);
         const live = scope.current(origin);
         if (live) apply(origin, answer);

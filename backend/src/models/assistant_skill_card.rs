@@ -251,9 +251,6 @@ pub struct AssistantSkillCard {
     pub active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_kind: Option<StartKind>,
-    /// Idempotency key of the human action that last moved the card.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action_key: Option<String>,
     /// The owner-action event that action queued, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_event_id: Option<String>,
@@ -352,7 +349,6 @@ mod tests {
             status: CardStatus::Open,
             active: false,
             start_kind: None,
-            action_key: None,
             action_event_id: None,
             run_id: None,
             attach_turn_id: None,

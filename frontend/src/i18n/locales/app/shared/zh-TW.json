@@ -1867,6 +1867,7 @@
   "This ": "此 ",
   "This Telegram bot is operated by the platform. Telegram bot chats are not end-to-end encrypted.": "此 Telegram 機器人由平台營運。 Telegram 機器人聊天未進行端對端加密。",
   "This account and OAuth client share one Machine grant across connections. First approval and reauthorization use the application’s OAuth consent flow.": "此帳號和 OAuth 用戶端在所有連線中共用一項機器授權。首次核准和重新授權使用該應用程式的 OAuth 同意流程。",
+  "This changed. Check the latest state and try again.": "內容已變更。請檢視最新狀態後再試一次。",
   "This chat has too much queued work right now. Try again once the agent has caught up.": "此聊天目前排入佇列的工作過多。請在代理程式處理完畢後重試。",
   "This code expires in": "此代碼將在",
   "This connection request is {{value1}}.": "此連線請求的狀態為：{{value1}}。",

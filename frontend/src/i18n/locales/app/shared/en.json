@@ -1867,6 +1867,7 @@
   "This ": "This ",
   "This Telegram bot is operated by the platform. Telegram bot chats are not end-to-end encrypted.": "This Telegram bot is operated by the platform. Telegram bot chats are not end-to-end encrypted.",
   "This account and OAuth client share one Machine grant across connections. First approval and reauthorization use the application’s OAuth consent flow.": "This account and OAuth client share one Machine grant across connections. First approval and reauthorization use the application’s OAuth consent flow.",
+  "This changed. Check the latest state and try again.": "This changed. Check the latest state and try again.",
   "This chat has too much queued work right now. Try again once the agent has caught up.": "This chat has too much queued work right now. Try again once the agent has caught up.",
   "This code expires in": "This code expires in",
   "This connection request is {{value1}}.": "This connection request is {{value1}}.",

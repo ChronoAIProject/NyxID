@@ -36,6 +36,16 @@ import {
 } from "../../features/assistant/composerSettings";
 
 const ROOT = "/assistant/nyxagent";
+
+/**
+ * A keyed skill action (#2331): the press's idempotency key and the card's
+ * or run's revision on screen when it was pressed. The server acts on a new
+ * key only at that revision and otherwise answers `changed`.
+ */
+export interface SkillActionKey {
+  readonly key: string;
+  readonly revision: number;
+}
 const path = (id: string) =>
   `${ROOT}/conversations/${conversationIdSchema.parse(id)}`;
 
@@ -151,15 +161,15 @@ export const assistantApi = {
     id: string,
     cardId: string,
     action: SkillCardActionKind,
-    idempotencyKey?: string,
+    keyed?: SkillActionKey,
   ) {
     const result = skillCardActionResponseSchema.parse(
       await requestJson(
         `${path(id)}/skill-cards/${encodeURIComponent(cardId)}/${action}`,
         {
           method: "POST",
-          ...(idempotencyKey
-            ? { body: { idempotency_key: idempotencyKey } }
+          ...(keyed
+            ? { body: { idempotency_key: keyed.key, revision: keyed.revision } }
             : {}),
         },
       ),
@@ -172,15 +182,15 @@ export const assistantApi = {
     id: string,
     runId: string,
     action: SkillRunActionKind,
-    idempotencyKey?: string,
+    keyed?: SkillActionKey,
   ) {
     const result = skillRunActionResponseSchema.parse(
       await requestJson(
         `${path(id)}/skill-runs/${encodeURIComponent(runId)}/${action}`,
         {
           method: "POST",
-          ...(idempotencyKey
-            ? { body: { idempotency_key: idempotencyKey } }
+          ...(keyed
+            ? { body: { idempotency_key: keyed.key, revision: keyed.revision } }
             : {}),
         },
       ),

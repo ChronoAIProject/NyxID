@@ -177,6 +177,8 @@ test("action failures and answers are translated, never read from the server's m
   assert.equal(skillAnswerText(en, "card", "queue_full"), "This chat has too much queued work right now. Try again once the agent has caught up.");
   assert.equal(skillAnswerText(en, "run", "queue_full"), "This chat has too much queued work right now. Try again once the agent has caught up.");
   assert.equal(skillAnswerText(en, "card", "run_open"), "Another skill run is already open in this chat.");
+  assert.equal(skillAnswerText(en, "card", "changed"), "This changed. Check the latest state and try again.");
+  assert.equal(skillAnswerText(en, "run", "changed"), "This changed. Check the latest state and try again.");
   assert.equal(skillAnswerText(en, "run", "stale", "pin_disabled"), "This skill is turned off for the agent.");
   // A card that answers stale explains itself; no run wording under it.
   assert.equal(skillAnswerText(en, "card", "stale"), undefined);

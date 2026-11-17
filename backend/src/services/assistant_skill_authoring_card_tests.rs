@@ -434,10 +434,14 @@ async fn propose(f: &Fixture, skill_id: &str) -> (Value, bool) {
     .await
 }
 
-/// `POST …/skill-cards/{card_id}/start`, the owner's Start button.
+/// `POST …/skill-cards/{card_id}/start`, the owner's Start button, at the
+/// card revision the app shows.
 async fn press_start(f: &Fixture, card_id: &str) -> Value {
-    let request =
-        serde_json::from_value(json!({"idempotency_key": Uuid::new_v4().to_string()})).unwrap();
+    let revision = runs::card(f, card_id).await.revision;
+    let request = serde_json::from_value(
+        json!({"idempotency_key": Uuid::new_v4().to_string(), "revision": revision}),
+    )
+    .unwrap();
     let Json(response) = Box::pin(assistant_skill_runs::start(
         State(f.state.clone()),
         crate::test_utils::test_auth_user(&f.owner),

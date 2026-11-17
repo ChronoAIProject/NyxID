@@ -66,7 +66,6 @@ pub fn new_run(
         started_turn_id: turn_id.to_owned(),
         turn_ids: vec![turn_id.to_owned()],
         resume_pending: None,
-        action_key: None,
         receipts: Vec::new(),
         attempts: 1,
         pending_detail: None,
@@ -227,6 +226,9 @@ pub enum RunOutcome {
     /// The thread's queue holds only work that is never evicted; the run is
     /// unchanged and nothing was queued.
     QueueFull,
+    /// A new key at a revision the run has moved past: nothing moved and
+    /// nothing was queued; the owner checks the latest state.
+    Changed,
 }
 
 impl RunOutcome {
@@ -239,6 +241,7 @@ impl RunOutcome {
             Self::Stale => "stale",
             Self::RunOpen => "run_open",
             Self::QueueFull => "queue_full",
+            Self::Changed => "changed",
         }
     }
 
@@ -252,6 +255,7 @@ impl RunOutcome {
             Self::Stale,
             Self::RunOpen,
             Self::QueueFull,
+            Self::Changed,
         ]
         .into_iter()
         .find(|outcome| outcome.as_str() == code)
@@ -544,7 +548,6 @@ pub async fn queue_resume(
         kind,
         event_id: event.id.clone(),
     });
-    next.action_key = Some(key.to_owned());
     next.receipts = crate::models::assistant_skill_card::with_receipt(
         &run.receipts,
         crate::models::assistant_skill_card::ActionReceipt {
@@ -603,7 +606,8 @@ pub async fn queue_resume(
         .map_err(super::super::api_key_mutation_service::map_transaction_error);
     match queued {
         Ok(true) => Ok(RunOutcome::Queued),
-        Ok(false) => Ok(RunOutcome::AlreadyQueued),
+        // The run moved since the owner's revision was checked.
+        Ok(false) => Ok(RunOutcome::Changed),
         Err(AppError::DatabaseError(error))
             if super::super::assistant_team_service::is_duplicate(&error) =>
         {

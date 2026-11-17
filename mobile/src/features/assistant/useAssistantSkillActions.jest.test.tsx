@@ -69,8 +69,9 @@ describe("useAssistantSkillActions", () => {
       await result.current.cardAction(skillCard(), "start");
     });
     const calls = jest.mocked(assistantApi.skillCardAction).mock.calls;
-    expect(calls[0]).toEqual([id, "card-1", "start", "key-1"]);
-    expect(calls[1]).toEqual([id, "card-1", "start", "key-1"]);
+    // The same key and the card's revision on screen when pressed.
+    expect(calls[0]).toEqual([id, "card-1", "start", { key: "key-1", revision: 1 }]);
+    expect(calls[1]).toEqual([id, "card-1", "start", { key: "key-1", revision: 1 }]);
     expect(apply).toHaveBeenCalledWith(expect.objectContaining({ conversationId: id }), answer);
     expect(result.current.state.errors["card-1"]).toBeUndefined();
     expect(refresh).toHaveBeenCalledWith(id);
@@ -79,7 +80,7 @@ describe("useAssistantSkillActions", () => {
     await act(async () => {
       await result.current.cardAction(skillCard(), "start");
     });
-    expect(calls[2]![3]).toBe("key-2");
+    expect(calls[2]![3]).toEqual({ key: "key-2", revision: 1 });
   });
 
   it("sends no key with Not now or Stop, and says a full queue or a stale run in words", async () => {
@@ -103,10 +104,29 @@ describe("useAssistantSkillActions", () => {
     expect(result.current.state.notices["run-1"]).toBe(
       "This chat has too much queued work right now. Try again once the agent has caught up.",
     );
+    // A keyed run press carries the run's revision on screen.
+    expect(jest.mocked(assistantApi.skillRunAction).mock.calls[1]![3]).toEqual({
+      key: expect.any(String),
+      revision: 2,
+    });
     await act(async () => {
       await result.current.runAction(skillRun(), "retry");
     });
     expect(result.current.state.notices["run-1"]).toBe("This skill is no longer attached to the agent.");
+  });
+
+  it("says a press found a newer revision in words and applies the current record", async () => {
+    const apply = jest.fn();
+    const { result } = await renderHook(() =>
+      useAssistantSkillActions({ conversationId: id, scope, apply, refresh: async () => undefined }),
+    );
+    const answer = { outcome: "changed", card: skillCard({ revision: 2 }), run: null };
+    jest.mocked(assistantApi.skillCardAction).mockResolvedValueOnce(answer);
+    await act(async () => {
+      await result.current.cardAction(skillCard(), "start");
+    });
+    expect(result.current.state.notices["card-1"]).toBe("This changed. Check the latest state and try again.");
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ conversationId: id }), answer);
   });
 
   it("adds no run wording when Start finds the card out of date; the card explains itself", async () => {

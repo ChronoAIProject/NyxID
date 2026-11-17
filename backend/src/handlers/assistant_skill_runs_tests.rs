@@ -297,10 +297,25 @@ async fn idle(h: &Harness, id: &str) -> AssistantConversation {
     .expect("turn settled")
 }
 
-fn key() -> Json<ActionRequest> {
-    Json(
-        serde_json::from_value(json!({"idempotency_key": uuid::Uuid::new_v4().to_string()}))
-            .unwrap(),
+/// A request with idempotency `key` at the record `revision` the owner saw.
+fn keyed(key: &str, revision: i64) -> Json<ActionRequest> {
+    Json(serde_json::from_value(json!({"idempotency_key": key, "revision": revision})).unwrap())
+}
+
+/// A new press of `card` at the revision it has now.
+async fn card_key(h: &Harness, id: &str, card: &str) -> Json<ActionRequest> {
+    let revision = cards::get(&h.state.db, OWNER, id, card)
+        .await
+        .unwrap()
+        .map_or(0, |card| card.revision);
+    keyed(&uuid::Uuid::new_v4().to_string(), revision)
+}
+
+/// A new press of `run` at the revision it has now.
+async fn run_key(h: &Harness, id: &str, run: &str) -> Json<ActionRequest> {
+    keyed(
+        &uuid::Uuid::new_v4().to_string(),
+        run_of(h, id, run).await.revision,
     )
 }
 
@@ -353,9 +368,15 @@ async fn start_runs_the_card_in_a_normal_turn_and_history_shows_both() {
     attach_skill(&h, row.agent_id.as_deref().unwrap()).await;
     let card = proposed(&h, &row.id).await;
     settle(&h, &row.id).await;
-    let response = press(&h, test_auth_user(OWNER), &row.id, &card, key())
-        .await
-        .unwrap();
+    let response = press(
+        &h,
+        test_auth_user(OWNER),
+        &row.id,
+        &card,
+        card_key(&h, &row.id, &card).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(response["outcome"], "queued");
     let after = idle(&h, &row.id).await;
     let history = history_json(&h, &row.id).await;
@@ -419,13 +440,18 @@ async fn start_waits_for_a_running_turn_and_double_presses_make_one_run() {
     attach_skill(&h, row.agent_id.as_deref().unwrap()).await;
     let card = proposed(&h, &row.id).await;
     // NyxBot is still working: Start waits instead of failing.
-    let same: Value = json!({"idempotency_key": uuid::Uuid::new_v4().to_string()});
+    let same = uuid::Uuid::new_v4().to_string();
+    let shown = cards::get(&h.state.db, OWNER, &row.id, &card)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
     let first = press(
         &h,
         test_auth_user(OWNER),
         &row.id,
         &card,
-        Json(serde_json::from_value(same.clone()).unwrap()),
+        keyed(&same, shown),
     )
     .await
     .unwrap();
@@ -435,26 +461,38 @@ async fn start_waits_for_a_running_turn_and_double_presses_make_one_run() {
         test_auth_user(OWNER),
         &row.id,
         &card,
-        Json(serde_json::from_value(same).unwrap()),
+        keyed(&same, shown),
     )
     .await
     .unwrap();
     assert_eq!(again["outcome"], "queued", "same key: same answer");
-    let other = press(&h, test_auth_user(OWNER), &row.id, &card, key())
-        .await
-        .unwrap();
+    let other = press(
+        &h,
+        test_auth_user(OWNER),
+        &row.id,
+        &card,
+        card_key(&h, &row.id, &card).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        other["outcome"], "queued",
-        "a second press joins the first start"
+        other["outcome"], "already_queued",
+        "a second press with a new key joins the first start: nothing new is queued"
     );
     assert_eq!(count(&h, RUNS).await, 0);
     settle(&h, &row.id).await;
     super::super::assistant_team::wake(&h.state, OWNER, &row.id).await;
     idle(&h, &row.id).await;
     assert_eq!(count(&h, RUNS).await, 1);
-    let late = press(&h, test_auth_user(OWNER), &row.id, &card, key())
-        .await
-        .unwrap();
+    let late = press(
+        &h,
+        test_auth_user(OWNER),
+        &row.id,
+        &card,
+        card_key(&h, &row.id, &card).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(late["outcome"], "already_started");
     assert_eq!(count(&h, RUNS).await, 1);
     h.finish().await;
@@ -496,9 +534,15 @@ async fn start_never_raises_or_uses_an_action_card_in_any_mode() {
             .unwrap()
             .to_owned();
         settle(&h, &row.id).await;
-        press(&h, test_auth_user(OWNER), &row.id, &card, key())
-            .await
-            .unwrap();
+        press(
+            &h,
+            test_auth_user(OWNER),
+            &row.id,
+            &card,
+            card_key(&h, &row.id, &card).await,
+        )
+        .await
+        .unwrap();
         idle(&h, &row.id).await;
         assert_eq!(count(&h, RUNS).await, 1, "{mode:?}");
         let rows = acks::history(&h.state.db, OWNER, &row.id).await.unwrap();
@@ -546,9 +590,15 @@ async fn only_a_human_start_is_exempt_from_the_event_turn_guards() {
     assert!(held.pending_events.iter().any(|e| e.id == forged.id));
     assert_eq!(count(&h, RUNS).await, 0);
     // The owner's own click is exempt, like a message.
-    let response = press(&h, test_auth_user(OWNER), &row.id, &card, key())
-        .await
-        .unwrap();
+    let response = press(
+        &h,
+        test_auth_user(OWNER),
+        &row.id,
+        &card,
+        card_key(&h, &row.id, &card).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(response["outcome"], "queued");
     idle(&h, &row.id).await;
     assert_eq!(count(&h, RUNS).await, 1);
@@ -600,9 +650,15 @@ async fn stale_cards_block_start_and_refresh_asks_for_a_new_suggestion() {
         shown["skill_cards"][0]["actions"],
         json!({"start": false, "dismiss": true, "refresh": true})
     );
-    let response = press(&h, test_auth_user(OWNER), &row.id, &card, key())
-        .await
-        .unwrap();
+    let response = press(
+        &h,
+        test_auth_user(OWNER),
+        &row.id,
+        &card,
+        card_key(&h, &row.id, &card).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(response["outcome"], "stale");
     assert_eq!(response["card"]["outcome"], "pin_removed");
     assert_eq!(count(&h, RUNS).await, 0);
@@ -610,7 +666,7 @@ async fn stale_cards_block_start_and_refresh_asks_for_a_new_suggestion() {
         State(h.state.clone()),
         test_auth_user(OWNER),
         Path((row.id.clone(), card.clone())),
-        key(),
+        card_key(&h, &row.id, &card).await,
     )
     .await
     .unwrap();
@@ -643,7 +699,17 @@ async fn routes_are_human_only_flagged_ready_and_owner_scoped() {
     let mut agent_key = test_auth_user(OWNER);
     agent_key.auth_method = crate::mw::auth::AuthMethod::ApiKey;
     agent_key.api_key_id = Some(row.credential_api_key_id.clone());
-    assert!(press(&h, agent_key, &row.id, &card, key()).await.is_err());
+    assert!(
+        press(
+            &h,
+            agent_key,
+            &row.id,
+            &card,
+            card_key(&h, &row.id, &card).await
+        )
+        .await
+        .is_err()
+    );
     // Another person sees not-found.
     let stranger = "32345678-1234-4123-8123-123456789abc";
     h.state
@@ -662,19 +728,19 @@ async fn routes_are_human_only_flagged_ready_and_owner_scoped() {
     .await
     .unwrap();
     assert!(matches!(
-        press(&h, test_auth_user(stranger), &row.id, &card, key()).await,
+        press(
+            &h,
+            test_auth_user(stranger),
+            &row.id,
+            &card,
+            card_key(&h, &row.id, &card).await
+        )
+        .await,
         Err(AppError::NotFound(_))
     ));
     // A malformed idempotency key is refused.
     assert!(matches!(
-        press(
-            &h,
-            test_auth_user(OWNER),
-            &row.id,
-            &card,
-            Json(serde_json::from_value(json!({"idempotency_key": "x"})).unwrap())
-        )
-        .await,
+        press(&h, test_auth_user(OWNER), &row.id, &card, keyed("x", 1)).await,
         Err(AppError::ValidationError(_))
     ));
     // Flag off blocks new starts; Not now still works.
@@ -688,7 +754,14 @@ async fn routes_are_human_only_flagged_ready_and_owner_scoped() {
     .await
     .unwrap();
     assert!(matches!(
-        press(&h, test_auth_user(OWNER), &row.id, &card, key()).await,
+        press(
+            &h,
+            test_auth_user(OWNER),
+            &row.id,
+            &card,
+            card_key(&h, &row.id, &card).await
+        )
+        .await,
         Err(AppError::Forbidden(_))
     ));
     let history = history_json(&h, &row.id).await;
@@ -732,9 +805,15 @@ async fn routes_are_human_only_flagged_ready_and_owner_scoped() {
         skill_runs::READINESS,
     )
     .await;
-    let refused = press(&h, test_auth_user(OWNER), &shown.id, &shown_card, key())
-        .await
-        .unwrap_err();
+    let refused = press(
+        &h,
+        test_auth_user(OWNER),
+        &shown.id,
+        &shown_card,
+        card_key(&h, &shown.id, &shown_card).await,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(refused, AppError::SecurityReadinessUnavailable));
     assert_eq!(
         refused.status_code(),
@@ -789,9 +868,15 @@ async fn add_and_start_runs_through_set_agent_skills_and_a_silent_turn_ends_it()
     let row = live_thread(&h).await;
     let card = proposed(&h, &row.id).await;
     settle(&h, &row.id).await;
-    let response = press(&h, test_auth_user(OWNER), &row.id, &card, key())
-        .await
-        .unwrap();
+    let response = press(
+        &h,
+        test_auth_user(OWNER),
+        &row.id,
+        &card,
+        card_key(&h, &row.id, &card).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(response["outcome"], "attaching");
     assert_eq!(response["card"]["start_mode"], json!(null));
     idle(&h, &row.id).await;
@@ -822,9 +907,15 @@ async fn add_and_start_runs_through_set_agent_skills_and_a_silent_turn_ends_it()
     // Pressed while NyxBot is busy, so the attach event waits for a turn this
     // test drives by hand.
     assert_eq!(
-        press(&h, test_auth_user(OWNER), &row.id, &card, key())
-            .await
-            .unwrap()["outcome"],
+        press(
+            &h,
+            test_auth_user(OWNER),
+            &row.id,
+            &card,
+            card_key(&h, &row.id, &card).await
+        )
+        .await
+        .unwrap()["outcome"],
         "attaching"
     );
     settle(&h, &row.id).await;
@@ -877,9 +968,15 @@ async fn deleting_the_conversation_deletes_its_cards_and_runs() {
     attach_skill(&h, row.agent_id.as_deref().unwrap()).await;
     let card = proposed(&h, &row.id).await;
     settle(&h, &row.id).await;
-    press(&h, test_auth_user(OWNER), &row.id, &card, key())
-        .await
-        .unwrap();
+    press(
+        &h,
+        test_auth_user(OWNER),
+        &row.id,
+        &card,
+        card_key(&h, &row.id, &card).await,
+    )
+    .await
+    .unwrap();
     idle(&h, &row.id).await;
     assert_eq!((count(&h, CARDS).await, count(&h, RUNS).await), (1, 1));
     engine::delete(&h.state.db, OWNER, &row.id).await.unwrap();
@@ -905,9 +1002,15 @@ async fn a_queue_full_of_protected_work_answers_queue_full_and_moves_nothing() {
             .unwrap();
     }
     // A 200 business outcome the client translates; the card is unchanged.
-    let answered = press(&h, test_auth_user(OWNER), &row.id, &card, key())
-        .await
-        .unwrap();
+    let answered = press(
+        &h,
+        test_auth_user(OWNER),
+        &row.id,
+        &card,
+        card_key(&h, &row.id, &card).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(answered["outcome"], "queue_full");
     assert_eq!(answered["card"]["status"], "open");
     assert_eq!(answered["card"]["revision"], 1);
@@ -977,10 +1080,6 @@ fn step_args(run: &str, step: &str, status: &str, detail: Option<&str>) -> Value
         args["detail"] = json!(detail);
     }
     args
-}
-
-fn fixed_key(key: &str) -> Json<ActionRequest> {
-    Json(serde_json::from_value(json!({"idempotency_key": key})).unwrap())
 }
 
 #[tokio::test]
@@ -1056,7 +1155,13 @@ async fn run_routes_follow_their_guards_and_stop_always_works() {
     );
     // A running run cannot be resumed.
     assert!(matches!(
-        resume_run(State(h.state.clone()), test_auth_user(OWNER), path(), key()).await,
+        resume_run(
+            State(h.state.clone()),
+            test_auth_user(OWNER),
+            path(),
+            run_key(&h, &row.id, &run).await,
+        )
+        .await,
         Err(AppError::Conflict(_))
     ));
     // Stop works with the flag off and stops the live turn it was bound to.
@@ -1085,7 +1190,13 @@ async fn run_routes_follow_their_guards_and_stop_always_works() {
     assert_eq!(run_of(&h, &row.id, &run).await.state, RunState::Cancelled);
     // Resume and Retry need the flag (403) ...
     assert!(matches!(
-        resume_run(State(h.state.clone()), test_auth_user(OWNER), path(), key()).await,
+        resume_run(
+            State(h.state.clone()),
+            test_auth_user(OWNER),
+            path(),
+            run_key(&h, &row.id, &run).await,
+        )
+        .await,
         Err(AppError::Forbidden(_))
     ));
     set_platform_override(
@@ -1105,7 +1216,13 @@ async fn run_routes_follow_their_guards_and_stop_always_works() {
     // Retry is only for a failed run; Resume queues once per key while a turn
     // is running (the queued action waits for it).
     assert!(matches!(
-        retry_run(State(h.state.clone()), test_auth_user(OWNER), path(), key()).await,
+        retry_run(
+            State(h.state.clone()),
+            test_auth_user(OWNER),
+            path(),
+            run_key(&h, &row.id, &run).await,
+        )
+        .await,
         Err(AppError::Conflict(_))
     ));
     let mut busy = engine::TurnStart::from(&engine::TurnRequest {
@@ -1123,20 +1240,26 @@ async fn run_routes_follow_their_guards_and_stop_always_works() {
         .await
         .unwrap();
     let pressed = uuid::Uuid::new_v4().to_string();
+    let seen = run_of(&h, &row.id, &run).await.revision;
     for expected in ["queued", "queued"] {
         let Json(queued) = resume_run(
             State(h.state.clone()),
             test_auth_user(OWNER),
             path(),
-            fixed_key(&pressed),
+            keyed(&pressed, seen),
         )
         .await
         .unwrap();
         assert_eq!(serde_json::to_value(queued).unwrap()["outcome"], expected);
     }
-    let Json(again) = resume_run(State(h.state.clone()), test_auth_user(OWNER), path(), key())
-        .await
-        .unwrap();
+    let Json(again) = resume_run(
+        State(h.state.clone()),
+        test_auth_user(OWNER),
+        path(),
+        run_key(&h, &row.id, &run).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         serde_json::to_value(again).unwrap()["outcome"],
         "already_queued"
@@ -1160,11 +1283,23 @@ async fn run_routes_follow_their_guards_and_stop_always_works() {
     )
     .await;
     assert!(matches!(
-        resume_run(State(h.state.clone()), test_auth_user(OWNER), path(), key()).await,
+        resume_run(
+            State(h.state.clone()),
+            test_auth_user(OWNER),
+            path(),
+            run_key(&h, &row.id, &run).await,
+        )
+        .await,
         Err(AppError::SecurityReadinessUnavailable)
     ));
     assert!(matches!(
-        retry_run(State(h.state.clone()), test_auth_user(OWNER), path(), key()).await,
+        retry_run(
+            State(h.state.clone()),
+            test_auth_user(OWNER),
+            path(),
+            run_key(&h, &row.id, &run).await,
+        )
+        .await,
         Err(AppError::SecurityReadinessUnavailable)
     ));
     let Json(stopped) = stop_run(State(h.state.clone()), test_auth_user(OWNER), path())
@@ -1344,7 +1479,7 @@ async fn a_disabled_pin_cancels_the_open_run_at_admission_and_history_shows_it_s
         State(h.state.clone()),
         test_auth_user(OWNER),
         Path((row.id.clone(), run.clone())),
-        key(),
+        run_key(&h, &row.id, &run).await,
     )
     .await
     .unwrap();

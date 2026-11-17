@@ -1004,12 +1004,12 @@ Paths below are relative to `/api/v1/assistant/nyxagent`.
 | `GET /conversations/{id}/attachments/{attachment_id}` | no body | image bytes (owner only; see Tool images) |
 | `POST /turns` | closed `{conversation_id?,agent_id?,text,model?,access_mode?}` (`agent_id` for new threads; `access_mode` ignored) | NyxID SSE events |
 | `GET /models` | no body | `[{id,label}]` |
-| `POST /conversations/{id}/skill-cards/{card_id}/start` | closed `{idempotency_key}` (UUID) | `{outcome,card,run?}` (see Skill cards and runs) |
+| `POST /conversations/{id}/skill-cards/{card_id}/start` | closed `{idempotency_key, revision}` (UUID, the card revision shown) | `{outcome,card,run?}` (see Skill cards and runs) |
 | `POST /conversations/{id}/skill-cards/{card_id}/dismiss` | no body | `{outcome,card}` |
-| `POST /conversations/{id}/skill-cards/{card_id}/refresh` | closed `{idempotency_key}` | `{outcome,card}` |
+| `POST /conversations/{id}/skill-cards/{card_id}/refresh` | closed `{idempotency_key, revision}` | `{outcome,card}` |
 | `POST /conversations/{id}/skill-runs/{run_id}/stop` | no body | `{outcome,run}` |
-| `POST /conversations/{id}/skill-runs/{run_id}/resume` | closed `{idempotency_key}` | `{outcome,reason?,run}` |
-| `POST /conversations/{id}/skill-runs/{run_id}/retry` | closed `{idempotency_key}` | `{outcome,reason?,run}` |
+| `POST /conversations/{id}/skill-runs/{run_id}/resume` | closed `{idempotency_key, revision}` | `{outcome,reason?,run}` |
+| `POST /conversations/{id}/skill-runs/{run_id}/retry` | closed `{idempotency_key, revision}` | `{outcome,reason?,run}` |
 
 Conversation DTO: `id,title,model,access_mode,created_at,last_message_at,message_count,
 pending_acknowledgements,active_turn,context_reset_at,role,agent,pending_events,channel`.
@@ -2734,7 +2734,8 @@ replaces the current object only when its JSON differs).
 
 Route outcomes: `queued`, `attaching`, `already_started`, `already_queued`,
 `dismissed`, `stale`, `run_open`, `queue_full` (the thread's event queue is
-full; nothing changed), `stopped` and `already_ended`. Errors: 403 when the
+full; nothing changed), `changed` (an unknown key at a revision the record
+has moved past; nothing moved or queued), `stopped` and `already_ended`. Errors: 403 when the
 person's flag is off or the thread is not eligible, 503
 `security_readiness_unavailable` until the fleet is ready, 409 when the card
 is closed or the run changed, 404 for another person's or an unknown card or

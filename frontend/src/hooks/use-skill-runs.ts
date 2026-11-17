@@ -12,7 +12,9 @@ export type SkillRunActionKind = "stop" | "resume" | "retry";
 /**
  * Idempotency keys for skill clicks (#2331): one key per click. A click that
  * failed on the network keeps its key, so pressing the same button again
- * retries that same request; any answer from the server ends it.
+ * retries that same request; any answer from the server ends it. A keyed
+ * click also carries the record's revision on screen: the server acts on a
+ * new key only at that revision and otherwise answers `changed`.
  */
 const retainedKeys = new Map<string, string>();
 
@@ -69,25 +71,29 @@ export interface SkillCardClick {
   readonly conversationId: string | undefined;
   readonly cardId: string;
   readonly action: SkillCardActionKind;
+  /** The card's revision on screen when pressed. */
+  readonly revision: number;
 }
 
 export interface SkillRunClick {
   readonly conversationId: string | undefined;
   readonly runId: string;
   readonly action: SkillRunActionKind;
+  /** The run's revision on screen when pressed. */
+  readonly revision: number;
 }
 
 /** Start (or Add & start), Not now and Refresh on a skill card. */
 export function useSkillCardAction() {
   const invalidate = useInvalidateHistory();
   return useMutation<SkillCardActionResponse, Error, SkillCardClick>({
-    mutationFn: async ({ conversationId, cardId, action }) => {
+    mutationFn: async ({ conversationId, cardId, action, revision }) => {
       if (!conversationId) throw new Error(translateUi("Couldn't update the skill. Try again."));
       // Not now carries no key: the server makes repeating it harmless.
       const slot = `${conversationId}:card:${cardId}:${action}`;
-      const key = action === "dismiss" ? undefined : clickKey(slot);
+      const keyed = action === "dismiss" ? undefined : { key: clickKey(slot), revision };
       try {
-        const response = await nyxAgentTransport.skillCardAction(conversationId, cardId, action, key);
+        const response = await nyxAgentTransport.skillCardAction(conversationId, cardId, action, keyed);
         settleKey(slot);
         return response;
       } catch (error) {
@@ -103,13 +109,13 @@ export function useSkillCardAction() {
 export function useSkillRunAction() {
   const invalidate = useInvalidateHistory();
   return useMutation<SkillRunActionResponse, Error, SkillRunClick>({
-    mutationFn: async ({ conversationId, runId, action }) => {
+    mutationFn: async ({ conversationId, runId, action, revision }) => {
       if (!conversationId) throw new Error(translateUi("Couldn't update the skill. Try again."));
       // Stop carries no key: stopping an ended run is already harmless.
       const slot = `${conversationId}:run:${runId}:${action}`;
-      const key = action === "stop" ? undefined : clickKey(slot);
+      const keyed = action === "stop" ? undefined : { key: clickKey(slot), revision };
       try {
-        const response = await nyxAgentTransport.skillRunAction(conversationId, runId, action, key);
+        const response = await nyxAgentTransport.skillRunAction(conversationId, runId, action, keyed);
         settleKey(slot);
         return response;
       } catch (error) {
