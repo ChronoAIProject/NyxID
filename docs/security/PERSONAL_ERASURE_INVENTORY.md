@@ -228,7 +228,7 @@ per-effect reconciliation disclosure.
 ### Upgrade compatibility and repair cadence
 
 An in-flight job whose `local_inventory` checkpoint was completed by an older
-binary re-runs that domain when `local_inventory_revision` is below 4, before
+binary re-runs that domain when `local_inventory_revision` is below 5, before
 continuing to source cleanup. This binary stamps the current revision when its
 local-inventory checkpoint completes; its newly completed jobs need no repair
 scan.

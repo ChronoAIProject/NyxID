@@ -1626,3 +1626,43 @@ async fn a_progress_line_is_claimed_once_per_step_per_turn_and_never_in_the_app(
     assert!(after.steps[1].progress_turn.is_none());
     h.finish().await;
 }
+
+#[tokio::test]
+async fn personal_erasure_revision_four_completion_revisits_real_skill_rows() {
+    let h = setup(
+        "skill_runs_erasure_revision_five",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (row, _run) = bound_run(&h).await;
+    settle(&h, &row.id).await;
+    let accepted =
+        crate::services::personal_erasure_service::accept(&h.state.db, OWNER, OWNER, None)
+            .await
+            .unwrap();
+    // Old-format completion: revision 4 did not cover the two skill collections.
+    h.state.db.collection::<bson::Document>(crate::models::personal_erasure::COLLECTION_NAME)
+        .update_one(doc!{"_id":&accepted.id},vec![doc!{"$set":{"status":"complete","local_inventory_revision":4_i32,"retry_at":"$$NOW"}}]).await.unwrap();
+    assert!(
+        crate::services::personal_erasure_service::reconcile_completed_for_test(&h.state)
+            .await
+            .unwrap()
+    );
+    for collection in [CARDS, RUNS] {
+        assert_eq!(
+            h.state
+                .db
+                .collection::<bson::Document>(collection)
+                .count_documents(doc! {"user_id":OWNER})
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    let current = crate::services::personal_erasure_service::status(&h.state.db, OWNER)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.local_inventory_revision, 5);
+    h.finish().await;
+}
