@@ -1990,6 +1990,172 @@ async fn a_flag_on_thread_without_cards_or_runs_issues_no_skill_commands() {
     f.state.db.drop().await.unwrap();
 }
 
+/// A NyxAgent stand-in that answers every turn with one completed reply.
+struct Completed;
+
+#[async_trait::async_trait]
+impl crate::services::platform_manager_contract::NyxAgentEgress for Completed {
+    async fn request(
+        &self,
+        _: &crate::services::platform_manager_contract::NyxAgentExecutionContext,
+        _: &crate::services::platform_manager_contract::RuntimeCredential,
+        request: crate::services::platform_manager_contract::NyxAgentRequest,
+    ) -> AppResult<axum::response::Response> {
+        if request.method != "POST" {
+            return Ok(axum::response::Response::new(axum::body::Body::from("{}")));
+        }
+        let terminal = json!({"type":"response.completed","sequence_number":1,"response":{
+            "id":"resp_1234567890abcdef1234567890abcdef_1234567890abcdef1234567890abcdef",
+            "conversation":{"id":"conv_1234567890abcdef1234567890abcdef"},"status":"completed",
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Completed reply"}]}]}});
+        Ok(axum::response::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(format!("data: {terminal}\n\n")))
+            .unwrap())
+    }
+}
+
+/// Every command (name and target) of a live owner turn's full runtime
+/// preparation (the real `execute_owner_turn` against the stand-in) and of
+/// its tool listing, sorted.
+async fn turn_commands(name: &str, flag: bool, eligible: bool) -> Vec<(String, String)> {
+    let f = orchestrator_fixture(name).await;
+    ensure_indexes(&f.state.db).await.unwrap();
+    if flag {
+        enable(&f).await;
+    }
+    if !eligible {
+        // A dedicated automation thread of the owner's own NyxBot.
+        f.state
+            .db
+            .collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id": &f.row.id},
+                doc! {"$set": {"automation_thread": true}},
+            )
+            .await
+            .unwrap();
+    }
+    let (monitor, db, commands) = monitored(&f, &format!("{name}_monitor")).await;
+    let mut state = f.state.clone();
+    state.db = db.clone();
+    let row = engine::get(&db, &f.owner, &f.row.id).await.unwrap();
+    let chat = acks::for_key(&db, &f.owner, Some(&row.credential_api_key_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut credential = crate::services::assistant_agent_credential_service::load_or_provision(
+        &db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &row.id,
+    )
+    .await
+    .unwrap();
+    let (sender, _) = tokio::sync::broadcast::channel(32);
+    let mut events = crate::services::assistant_nyxagent_runtime::Events {
+        checkpoint: None,
+        sender,
+        cursor: 0,
+        reset_notified: false,
+    };
+    commands.lock().unwrap().clear();
+    let result = Box::pin(
+        crate::services::assistant_nyxagent_runtime::execute_owner_turn(
+            &state,
+            &Completed,
+            &crate::services::assistant_nyxagent_runtime::owner_context(&row).unwrap(),
+            &row,
+            "Please answer",
+            &mut credential,
+            None,
+            &mut events,
+            "reply",
+            &mut String::new(),
+            &mut None,
+        ),
+    )
+    .await;
+    let reply = result.unwrap_or_else(|error| panic!("the turn ran: {:?}", error.code));
+    assert_eq!(reply.text, "Completed reply");
+    let listed = crate::services::assistant_account_tools::virtual_service_for(&db, &chat).await;
+    assert_eq!(
+        listed.endpoints.iter().any(|e| e.name == "propose_skill"),
+        flag && eligible
+    );
+    let mut observed: Vec<(String, String)> = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|command| {
+            let (name, target) = command.iter().next()?;
+            Some((name.clone(), target.as_str().unwrap_or_default().to_owned()))
+        })
+        .collect();
+    observed.sort();
+    monitor.drop().await.unwrap();
+    f.state.db.drop().await.unwrap();
+    observed
+}
+
+/// Without `other`'s commands, what `all` issued (a multiset difference).
+fn beyond(all: &[(String, String)], other: &[(String, String)]) -> Vec<(String, String)> {
+    let mut rest = other.to_vec();
+    let mut extra = Vec::new();
+    for command in all {
+        match rest.iter().position(|seen| seen == command) {
+            Some(index) => {
+                rest.remove(index);
+            }
+            None => extra.push(command.clone()),
+        }
+    }
+    assert!(
+        rest.is_empty(),
+        "flag-off commands missing with the flag on: {rest:?}"
+    );
+    extra
+}
+
+/// With the flag on, a thread that is not the owner's own eligible thread
+/// issues exactly the commands it issues with the flag off: no readiness and
+/// no skill-record reads, in the runtime's preparation or the tool listing.
+/// The owner's own eligible thread adds only fleet-readiness reads (one
+/// report in preparation, one in the listing) and nothing on the skill
+/// collections while it has no card or run.
+#[tokio::test]
+async fn flag_on_turns_add_readiness_reads_only_in_the_owners_eligible_thread() {
+    let off = turn_commands("skill_reads_off_ineligible", false, false).await;
+    let on = turn_commands("skill_reads_on_ineligible", true, false).await;
+    assert_eq!(on, off, "an ineligible thread issues no extra command");
+    let off = turn_commands("skill_reads_off_eligible", false, true).await;
+    let on = turn_commands("skill_reads_on_eligible", true, true).await;
+    let extra = beyond(&on, &off);
+    let readiness = [
+        crate::models::security_replica::COLLECTION_NAME,
+        crate::models::security_capability_activation::COLLECTION_NAME,
+    ];
+    assert!(!extra.is_empty());
+    assert!(
+        extra
+            .iter()
+            .all(|(_, target)| readiness.contains(&target.as_str())),
+        "only readiness reads: {extra:?}"
+    );
+    assert!(
+        extra
+            .iter()
+            .all(|(name, _)| name == "find" || name == "aggregate"),
+        "{extra:?}"
+    );
+    let per_report = extra.len() / 2;
+    assert_eq!(extra.len(), per_report * 2, "two equal reports: {extra:?}");
+    assert!(
+        !on.iter()
+            .any(|(_, target)| target == CARDS || target == RUNS)
+    );
+}
+
 /// `skill_activity` is permanent: a later ordinary turn of a thread whose
 /// cards are all closed and that has no run reads the cards collection twice
 /// (its fresh turn input and its settlement) and does nothing else with

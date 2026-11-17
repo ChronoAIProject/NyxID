@@ -1731,9 +1731,13 @@ async fn execute_turn_inner(
     ));
     // Skill cards and runs (#2331): static guidance in the flag-on stable
     // instructions; card and run state in fresh turn input, so state changes
-    // never reset the upstream context. Nothing without the flag.
+    // never reset the upstream context. Nothing without the flag, and fleet
+    // readiness is read only for the owner's own eligible thread (the
+    // guidance is thread-stable; `turn_input` adds its own turn and activity
+    // checks before any read).
     if outlines
         && let Some(agent) = agent.as_ref()
+        && crate::services::skill_runs::notes::thread_offered(row, agent)
         && crate::services::skill_runs::fleet_ready(&state.db)
             .await
             .unwrap_or(false)

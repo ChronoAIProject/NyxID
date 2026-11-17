@@ -27,12 +27,21 @@ pub const GUIDANCE: &str = "\nSkill cards (only in a turn whose tool list includ
 /// Specialists suggest only their own attached skills.
 pub const SPECIALIST_GUIDANCE: &str = "\nSkill cards (only in a turn whose tool list includes nyxid__propose_skill; otherwise ignore this paragraph and answer as usual): when the owner names one of your attached skills, or asks for multi-step work one covers and it has a NYX outline, call nyxid__propose_skill with that attached skill (up to two attached alternatives) and reason (one plain line) instead of restating the outline. In your reply, name the skill and say how to start it: press Start on the card, or reply \"start <skill name>\". Never start a skill on your own: call nyxid__start_skill only when the owner's own latest message picks that card. Starting is not an approval. While a skill run is attached to your turn, record progress with nyxid__skill_step (running, done, skipped, failed, or waiting for a question you asked), in order, one step at a time; a tick is never proof that an action succeeded.";
 
+/// Whether skill-card guidance belongs in this thread's stable instructions:
+/// the owner's own eligible thread with their personal agent, never a guest
+/// turn. A thread-level fact, so the instructions (and the upstream context
+/// they fingerprint) stay the same across its turns; checked before any
+/// readiness read, so other threads issue no skill-run command.
+pub fn thread_offered(row: &AssistantConversation, agent: &AssistantAgent) -> bool {
+    !row.guest_turn && eligible_thread(row, agent, &row.user_id)
+}
+
 pub fn guidance(
     enabled: bool,
     row: &AssistantConversation,
     agent: &AssistantAgent,
 ) -> &'static str {
-    if !enabled || row.guest_turn || !eligible_thread(row, agent, &row.user_id) {
+    if !enabled || !thread_offered(row, agent) {
         ""
     } else if agent.is_nyxbot() {
         GUIDANCE
