@@ -3109,10 +3109,23 @@ async fn connect_link_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<
             return Ok(());
         }
     };
-    if watch.skill_run_id.is_some()
-        && watch.invocation_id.is_none()
-        && !crate::services::assistant_wake_service::enabled(&state.db).await?
-    {
+    if watch.skill_run_id.is_some() && watch.invocation_id.is_none() {
+        // Choose once: a readiness change must not fall through to a
+        // standalone legacy claim after selecting the durable path.
+        let durable = crate::services::assistant_wake_service::enabled(&state.db).await?;
+        #[cfg(test)]
+        crate::services::durable_wake_tests::after("connect_link_wake_path").await;
+        if durable {
+            let Some(watch) =
+                crate::services::assistant_wake_service::watch::claim(&state.db, watch, doc! {})
+                    .await?
+            else {
+                return Ok(());
+            };
+            #[cfg(test)]
+            crate::services::durable_wake_tests::after("connect_link_claimed").await;
+            return settle_and_wake(state, &watch, "connection_finished", text, None).await;
+        }
         // Owned legacy watches publish directly from pending. A failed append
         // rolls back settlement, so the next sweep can try the pending watch.
         #[cfg(test)]
