@@ -445,7 +445,11 @@ button in the app moves later answers back to the app.
 | Waits remembered per step | 4 |
 
 Cards and runs have no time-based expiry. They are deleted with their
-conversation, with group cleanup, and in personal erasure.
+conversation, with group cleanup, and in personal erasure (both are
+registered in `personal_data_registry` with exact `user_id` ownership and
+local-inventory erasure). The person's account export includes them in its
+`assistant` section: a card's status, reason and outline copy, and a run's
+state and its steps' titles, states and details.
 
 ## Privacy and audit
 

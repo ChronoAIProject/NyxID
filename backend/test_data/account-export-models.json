@@ -1064,6 +1064,66 @@
       }
     }
   ],
+  "assistant_skill_cards": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "conversation_id": "fixture-value",
+      "agent_id": "fixture-value",
+      "turn_id": "fixture-value",
+      "proposal_id": "fixture-value",
+      "role": "main",
+      "position": 0,
+      "skill": {
+        "source": "ornn",
+        "skill_id": "6f4c1d3e-1111-4222-8333-944455556666",
+        "name": "research-to-github-issue",
+        "version": "1.0",
+        "sha256": "7b9c5d80a9cdfdf414b7fd693620286d6e9e5c6a78e0bbc3db412ffbf62442d7",
+        "dependencies": []
+      },
+      "attached_at_proposal": true,
+      "outline": {
+        "overview": "You get one GitHub issue.",
+        "steps": [
+          {
+            "id": "step-1",
+            "title": "Agree the question",
+            "text": "I restate the topic.",
+            "asks_you": true
+          },
+          {
+            "id": "step-2",
+            "title": "Research it",
+            "text": "I read the most relevant pages."
+          },
+          {
+            "id": "step-3",
+            "title": "Open the issue",
+            "text": "I create it and send you the link."
+          }
+        ],
+        "needs": "GitHub.",
+        "produces": "one GitHub issue."
+      },
+      "reason": "Fits the question",
+      "status": "started",
+      "active": false,
+      "revision": 2,
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "updated_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "run_id": "fixture-value",
+      "start_kind": "reply"
+    }
+  ],
   "assistant_skill_draft_attempts": [
     {
       "_id": "fixture-value",
@@ -1072,6 +1132,98 @@
       "turn_id": "fixture-value",
       "rejections": 1,
       "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
+  "assistant_skill_runs": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "conversation_id": "fixture-value",
+      "agent_id": "fixture-value",
+      "card_id": "fixture-value",
+      "skill": {
+        "source": "ornn",
+        "skill_id": "6f4c1d3e-1111-4222-8333-944455556666",
+        "name": "research-to-github-issue",
+        "version": "1.0",
+        "sha256": "7b9c5d80a9cdfdf414b7fd693620286d6e9e5c6a78e0bbc3db412ffbf62442d7",
+        "dependencies": []
+      },
+      "start_kind": "reply",
+      "state": "done",
+      "open": false,
+      "steps": [
+        {
+          "id": "step-1",
+          "title": "Agree the question",
+          "asks_you": true,
+          "state": "done",
+          "started_at": {
+            "$date": {
+              "$numberLong": "1700000000000"
+            }
+          },
+          "ended_at": {
+            "$date": {
+              "$numberLong": "1700000000000"
+            }
+          },
+          "detail": "fixture-value"
+        },
+        {
+          "id": "step-2",
+          "title": "Research it",
+          "state": "done",
+          "started_at": {
+            "$date": {
+              "$numberLong": "1700000000000"
+            }
+          },
+          "ended_at": {
+            "$date": {
+              "$numberLong": "1700000000000"
+            }
+          },
+          "detail": "fixture-value"
+        },
+        {
+          "id": "step-3",
+          "title": "Open the issue",
+          "state": "done",
+          "started_at": {
+            "$date": {
+              "$numberLong": "1700000000000"
+            }
+          },
+          "ended_at": {
+            "$date": {
+              "$numberLong": "1700000000000"
+            }
+          },
+          "detail": "fixture-value"
+        }
+      ],
+      "started_turn_id": "fixture-value",
+      "turn_ids": [
+        "fixture-value"
+      ],
+      "attempts": 1,
+      "revision": 1,
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "updated_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "ended_at": {
         "$date": {
           "$numberLong": "1700000000000"
         }

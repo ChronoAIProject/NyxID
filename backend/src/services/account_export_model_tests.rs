@@ -301,9 +301,15 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "assistant_settings" => {
             roundtrip::<crate::models::assistant_settings::AssistantSettings>(row)
         }
+        "assistant_skill_cards" => {
+            roundtrip::<crate::models::assistant_skill_card::AssistantSkillCard>(row)
+        }
         "assistant_skill_draft_attempts" => roundtrip::<
             crate::models::assistant_skill_draft_attempt::AssistantSkillDraftAttempt,
         >(row),
+        "assistant_skill_runs" => {
+            roundtrip::<crate::models::assistant_skill_run::AssistantSkillRun>(row)
+        }
         "assistant_tool_results" => {
             roundtrip::<crate::models::assistant_tool_result::AssistantToolResult>(row)
         }
