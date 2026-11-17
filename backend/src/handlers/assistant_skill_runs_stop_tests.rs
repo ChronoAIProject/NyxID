@@ -1340,7 +1340,7 @@ async fn owned_watch_of_a_run_evicted_by_retention_never_publishes() {
                 &card,
                 &uuid::Uuid::new_v4().to_string(),
                 authority.turn_id.as_deref().unwrap(),
-                StartKind::Button,
+                crate::models::assistant_skill_card::StartKind::Button,
                 chrono::Utc::now(),
             );
             crate::services::transaction_service::run_db_only(&h.state.db, &next, |tx, next| {
@@ -1419,11 +1419,14 @@ async fn owned_legacy_watch_stays_pending_when_protected_queue_is_full_then_publ
         .await
         .unwrap();
     assert_eq!(
-        engine::get(&h.state.db, OWNER, &row.id)
-            .await
-            .unwrap()
-            .pending_events,
-        before
+        serde_json::to_value(
+            engine::get(&h.state.db, OWNER, &row.id)
+                .await
+                .unwrap()
+                .pending_events
+        )
+        .unwrap(),
+        serde_json::to_value(before).unwrap()
     );
     h.finish().await;
 }

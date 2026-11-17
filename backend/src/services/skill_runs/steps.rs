@@ -393,8 +393,8 @@ pub(crate) fn match_version(filter: &mut Document, version: i64) {
     );
 }
 
-/// Store a visible change: the whole run, fenced on the revision it was read
-/// at plus `fence`. The live stream sees it (the revision changed).
+/// Store a visible change: the whole run, fenced on its internal version,
+/// visible revision and `fence`. The live stream sees the changed revision.
 pub(crate) async fn store(
     db: &Database,
     session: Option<&mut ClientSession>,
