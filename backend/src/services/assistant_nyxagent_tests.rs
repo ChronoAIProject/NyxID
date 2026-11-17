@@ -1392,7 +1392,6 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         deliver_also: Vec::new(),
         skill_activity: false,
         open_skill_run_id: None,
-        settled_machine_turn: None,
     }
 }
 

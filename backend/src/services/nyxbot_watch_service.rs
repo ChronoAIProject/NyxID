@@ -88,6 +88,46 @@ pub fn watch_event(watch: &NyxbotWatch, kind: &str, text: String) -> AgentEvent 
     }
 }
 
+/// Fence publication against cancellation even when the watch was inserted
+/// after Stop, before its step wait was recorded. The increment creates a
+/// real write conflict with every cancellation; no visible revision changes.
+/// Unowned watches add no command and retain their existing path.
+pub(crate) async fn retire_cancelled_run_watch(
+    db: &mongodb::Database,
+    tx: &mut mongodb::ClientSession,
+    watch: &NyxbotWatch,
+) -> crate::errors::AppResult<bool> {
+    let Some(run_id) = watch.skill_run_id.as_deref() else {
+        return Ok(false);
+    };
+    let run = db.collection::<bson::Document>(crate::models::assistant_skill_run::COLLECTION_NAME)
+        .find_one_and_update(
+            doc! {"_id": run_id, "user_id": &watch.user_id, "conversation_id": &watch.conversation_id},
+            doc! {"$inc": {"watch_publication_fence": 1_i64}},
+        ).session(&mut *tx).await?;
+    if !run.as_ref().is_some_and(|run| {
+        run.get_str("state").ok() == Some("cancelled") && run.get_bool("open").ok() != Some(true)
+    }) {
+        return Ok(false);
+    }
+    db.collection::<bson::Document>(crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME)
+        .update_one(doc! {"_id": &watch.id, "user_id": &watch.user_id, "skill_run_id": run_id},
+            doc! {"$set": {"status": super::skill_runs::runs::RETIRED_WATCH, "last_error": "skill_run_stopped"}})
+        .session(&mut *tx).await?;
+    let queued = bson::Regex {
+        pattern: format!("^watch:{}:", watch.id),
+        options: String::new(),
+    };
+    db.collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &watch.conversation_id, "user_id": &watch.user_id},
+            doc! {"$pull": {"pending_events": {"id": queued}}},
+        )
+        .session(tx)
+        .await?;
+    Ok(true)
+}
+
 /// Legacy (pre-durable-wake) settlement of a claimed connect-link watch: its
 /// exact claimed state moves to done (or failed) and its continuation event
 /// is queued in one transaction. A skill run's Stop that retires the watch
@@ -103,6 +143,9 @@ pub async fn settle_and_publish(
     let context = (db.clone(), watch.clone(), error.map(str::to_owned), event);
     super::transaction_service::run_db_only(db, &context, |tx, (db, watch, error, event)| {
         Box::pin(async move {
+            if retire_cancelled_run_watch(db, tx, watch).await? {
+                return Ok(false);
+            }
             let mut filter = super::assistant_wake_service::watch::snapshot(watch);
             filter.insert("status", "claimed");
             let settled = db

@@ -277,8 +277,8 @@ pub struct Stopped {
 /// running, waiting and paused steps become cancelled, its queued Resume or
 /// Retry is dropped, the thread's marker clears and, when the run was bound
 /// to a turn, exactly that turn's stop flag is set (fenced on its ID, so a
-/// turn that settled and was replaced meanwhile is never touched). That flag
-/// is the one durable fact; the caller then runs the chat Stop's transport
+/// turn that settled and was replaced meanwhile is never touched). Enrolled execution tasks are revoked in the same transaction.
+/// The caller then runs the chat Stop's transport
 /// cancellation for that turn, best effort. Nothing resumes by itself.
 ///
 /// A run already cancelled returns the turn it was bound to last (`repeat`),
@@ -322,15 +322,16 @@ pub async fn stop(
                 retire_link_continuations(&db_tx, &mut *session, &run).await?;
                 let turn_id = next.turn_id.take();
                 if let Some(turn) = turn_id.as_deref() {
-                    db_tx
-                        .collection::<Document>(CONVERSATIONS)
-                        .update_one(
-                            doc! {"_id": &conversation, "user_id": &owner,
-                            "active_turn.turn_id": turn},
-                            doc! {"$set": {"active_turn.stop_requested": true}},
-                        )
-                        .session(&mut *session)
-                        .await?;
+                    // Read enrollment from the exact bound turn in this
+                    // transaction; settlement/replacement writes the same row.
+                    if let Some(row) = db_tx.collection::<crate::models::assistant_conversation::AssistantConversation>(CONVERSATIONS)
+                        .find_one_and_update(doc! {"_id": &conversation, "user_id": &owner, "active_turn.turn_id": turn},
+                            doc! {"$set": {"active_turn.stop_requested": true}})
+                        .session(&mut *session).await? {
+                        super::super::execution_permission_dispatch::tasks::stop_in_session(
+                            &db_tx, &mut *session, &row,
+                        ).await?;
+                    }
                 }
                 super::steps::bump(&mut next, now);
                 if !super::steps::store(&db_tx, Some(&mut *session), &run, &next, doc! {}).await? {
@@ -366,27 +367,6 @@ pub async fn stop(
         .map_err(super::super::api_key_mutation_service::map_transaction_error)
 }
 
-/// The connect links the run's unfinished steps wait for: this attempt's
-/// continuations (Resume and Retry clear an unfinished step's waits).
-fn connect_link_waits(run: &AssistantSkillRun) -> Vec<String> {
-    let mut links: Vec<String> = run
-        .steps
-        .iter()
-        .filter(|step| {
-            matches!(
-                step.state,
-                StepState::Running | StepState::Waiting | StepState::Paused
-            )
-        })
-        .flat_map(|step| &step.waits)
-        .filter(|wait| wait.kind == crate::models::assistant_skill_run::WaitKind::ConnectLink)
-        .filter_map(|wait| wait.id.clone())
-        .collect();
-    links.sort();
-    links.dedup();
-    links
-}
-
 /// The connect-link watches a run cancellation retired (see
 /// [`retire_link_watches`]).
 #[derive(Debug, Default)]
@@ -410,8 +390,8 @@ impl RetiredLinks {
 
 /// Every path that cancels a run (its Stop, the Stop of its bound turn, its
 /// agent destroyed, its pin gone at admission) retires exactly that run
-/// attempt's continuation in the cancelling transaction: the thread's watches
-/// of the connect links its unfinished steps wait for move to `retired`
+/// continuation in the cancelling transaction: connect-link watches owned
+/// by its `skill_run_id` move to `retired`, even before wait registration
 /// (whatever their state, so a claim or a legacy publication racing the
 /// transaction loses its exact-state predicate). `run` is the run as read
 /// before the cancellation. The caller drops the queued wakes of the returned
@@ -424,13 +404,9 @@ pub(crate) async fn retire_link_watches(
     run: &AssistantSkillRun,
 ) -> AppResult<RetiredLinks> {
     use crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME as WATCHES;
-    let links = connect_link_waits(run);
-    if links.is_empty() {
-        return Ok(RetiredLinks::default());
-    }
     let filter = doc! {"user_id": &run.user_id, "conversation_id": &run.conversation_id,
-    "kind": "connect_link", "connect_link_id": {"$in": &links},
-    "status": {"$in": ["pending", "claimed", "done"]}};
+    "kind": "connect_link", "skill_run_id": &run.id,
+    "status": {"$in": ["pending", "claimed", "done", "failed"]}};
     let watches: Vec<Document> = db
         .collection::<Document>(WATCHES)
         .find(filter.clone())

@@ -2643,7 +2643,7 @@ pub(crate) async fn watch_connect_link(
     conversation_id: &str,
     connect_link_id: &str,
     provenance: crate::services::nyxbot_watch_service::ReportProvenance,
-    skill_run_wait: bool,
+    skill_run_id: Option<String>,
 ) -> AppResult<()> {
     let link = db
         .collection::<crate::models::connect_link::ConnectLink>(
@@ -2655,7 +2655,7 @@ pub(crate) async fn watch_connect_link(
     let now = Utc::now();
     let invocation_id = provenance.invocation_id.clone();
     let watch = NyxbotWatch {
-        skill_run_wait,
+        skill_run_id,
         wake_claim: None,
         source_connect_link_id: None,
         source_turn_id: None,
@@ -2760,7 +2760,7 @@ async fn settle_and_wake(
             ))
             .await;
         }
-    } else if watch.kind == "connect_link" && watch.skill_run_wait {
+    } else if watch.kind == "connect_link" && watch.skill_run_id.is_some() {
         // Born marked: a turn bound to an open skill run handed out this
         // link, so the run's Stop may retire its continuation (#2331).
         // Settling the watch and queuing its event commit together, under an
@@ -8121,7 +8121,7 @@ pub(crate) async fn trigger_setup_link(
     let id = Uuid::new_v4().to_string();
     let invocation_id = provenance.invocation_id.clone();
     let watch = NyxbotWatch {
-        skill_run_wait: false,
+        skill_run_id: None,
         wake_claim: None,
         source_connect_link_id: None,
         source_turn_id: None,

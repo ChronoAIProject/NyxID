@@ -522,8 +522,8 @@ pub struct NyxbotWatch {
     /// A skill run's step waits on this connect link (#2331): the run's Stop
     /// may retire this continuation, so the legacy wake path publishes it
     /// fenced. Absent on every other watch, which keeps its publication.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub skill_run_wait: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_run_id: Option<String>,
     /// Binds setup origin to the exact hosted request. Legacy writers replacing
     /// a pending watch may leave unknown fields behind; a mismatch is unknown context.
     #[serde(default, skip_serializing_if = "Option::is_none")]

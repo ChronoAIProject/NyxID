@@ -1688,7 +1688,7 @@ async fn finished_connect_links_resume_the_chat_that_sent_them() {
         &home.id,
         &link_id,
         LEGACY_PROVENANCE,
-        false,
+        None,
     )
     .await
     .unwrap();
@@ -2104,7 +2104,7 @@ async fn live_changes_resume_waiting_chats_without_the_sweep() {
         &home.id,
         &link_id,
         LEGACY_PROVENANCE,
-        false,
+        None,
     )
     .await
     .unwrap();
@@ -6033,7 +6033,7 @@ async fn watch_completions_are_bound_from_the_causing_turns_snapshot() {
         &home.id,
         &owner_link,
         ReportProvenance::LEGACY,
-        false,
+        None,
     )
     .await
     .unwrap();
@@ -6064,7 +6064,7 @@ async fn watch_completions_are_bound_from_the_causing_turns_snapshot() {
         &home.id,
         &assigned_link,
         ReportProvenance::from_chat(&assigned_chat),
-        false,
+        None,
     )
     .await
     .unwrap();
@@ -7628,7 +7628,7 @@ async fn durable_wake_watch_survives_crash_after_source_settlement() {
         &f.row.id,
         &link_id,
         LEGACY_PROVENANCE,
-        false,
+        None,
     )
     .await
     .unwrap();

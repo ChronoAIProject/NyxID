@@ -727,29 +727,6 @@ pub struct AssistantConversation {
     /// The thread's open skill run. Gates the run hooks without extra reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_skill_run_id: Option<String>,
-    /// The last turn that had admitted machine nodes, kept when it settles,
-    /// so a late cleanup of exactly that turn still reaches its nodes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub settled_machine_turn: Option<SettledMachineTurn>,
-}
-
-/// The machine nodes one turn had admitted when it settled (see
-/// `AssistantConversation::settled_machine_turn`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SettledMachineTurn {
-    pub turn_id: String,
-    #[serde(default)]
-    pub machine_node_ids: Vec<String>,
-}
-
-impl SettledMachineTurn {
-    /// The record for `turn` when it had admitted machine nodes.
-    pub fn of(turn: &ActiveTurn) -> Option<Self> {
-        (!turn.machine_node_ids.is_empty()).then(|| Self {
-            turn_id: turn.turn_id.clone(),
-            machine_node_ids: turn.machine_node_ids.clone(),
-        })
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

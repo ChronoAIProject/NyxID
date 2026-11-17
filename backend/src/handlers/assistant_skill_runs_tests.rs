@@ -1033,6 +1033,10 @@ async fn a_queue_full_of_protected_work_answers_queue_full_and_moves_nothing() {
 /// A run started by the owner's reply in a live turn (no worker), so the run
 /// stays bound to that turn while the test drives it.
 async fn bound_run(h: &Harness) -> (AssistantConversation, String) {
+    bound_run_enrollment(h, false).await
+}
+
+async fn bound_run_enrollment(h: &Harness, enrolled: bool) -> (AssistantConversation, String) {
     let row = live_thread(h).await;
     attach_skill(h, row.agent_id.as_deref().unwrap()).await;
     let card = proposed(h, &row.id).await;
@@ -1047,6 +1051,7 @@ async fn bound_run(h: &Harness) -> (AssistantConversation, String) {
         model: None,
         access_mode: None,
     });
+    start.execution_enrollment = enrolled;
     start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
     engine::begin_turn(&h.state.db, OWNER, start, &h.state.encryption_keys)
         .await

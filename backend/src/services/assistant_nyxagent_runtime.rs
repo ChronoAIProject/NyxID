@@ -984,7 +984,17 @@ pub(crate) async fn run_owner_turn(
         .as_ref()
         .is_some_and(|error| error.code == "cancelled")
     {
-        let _ = cancel_own_machine_work(&state, &row, &turn_id).await;
+        // Platform revocation already captured durable exact effects. App Stop
+        // keeps its ordinary broader cancellation at its explicit endpoint.
+        if row
+            .active_turn
+            .as_ref()
+            .is_none_or(|turn| turn.platform_origin.is_none() && turn.invocation_id.is_none())
+        {
+            let _ = crate::services::machine_service::cancel_cancelled_turn(
+                &state, &row.user_id, &row.id, &turn_id,
+            ).await;
+        }
     }
     // Never echo the system-managed credential, even if an upstream reflects it.
     result.text = result
@@ -1223,36 +1233,6 @@ async fn clear_session(
         )
         .await
     }
-}
-
-/// A turn that ended `cancelled` cancels its own machine work. Platform
-/// revocation already captured durable exact effects, and App Stop keeps its
-/// ordinary broader cancellation at its explicit endpoint. `row` is the
-/// snapshot the turn started from, whose node list is usually still empty:
-/// the nodes come from the stored turn (or the list kept when it settled),
-/// keyed to this exact turn. It can run after the turn already settled and
-/// another was admitted (a lost fence ends as `cancelled` too), and must
-/// never stop that next turn or its work.
-pub(crate) async fn cancel_own_machine_work(
-    state: &AppState,
-    row: &AssistantConversation,
-    turn_id: &str,
-) -> crate::errors::AppResult<()> {
-    if row
-        .active_turn
-        .as_ref()
-        .filter(|turn| turn.turn_id == turn_id)
-        .is_none_or(|turn| turn.platform_origin.is_some() || turn.invocation_id.is_some())
-    {
-        return Ok(());
-    }
-    crate::services::machine_service::cancel_turn_machine_work(
-        state,
-        &row.user_id,
-        &row.id,
-        turn_id,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]

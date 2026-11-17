@@ -1,109 +1,128 @@
 //! A skill run's Stop and its bound turn (#2331): the exact turn's stop flag
-//! is set in the transaction that cancels the run (the one durable fact), and
+//! and enrolled task revocation commit with the run cancellation;
 //! the chat Stop's transport cancellation for that turn follows, best effort
 //! and keyed to it.
 
 use super::*;
 use crate::{
     models::{
-        assistant_conversation::{REPORT_PROVENANCE_V1, TurnOrigin},
-        async_service_operation::{
-            AsyncOperationContract, AsyncServiceOperation, COLLECTION_NAME as WATCHES,
-            DeliveryBinding,
-        },
+        assistant_conversation::TurnOrigin,
+        async_service_operation::{AsyncOperationContract, COLLECTION_NAME as WATCHES},
         machine_job::COLLECTION_NAME as JOBS,
     },
     services::durable_wake_tests::{drop_after, resume_after},
 };
 
-const NODE: &str = "7a4c1d3e-1111-4222-8333-944455556666";
-
 /// An async watch `turn` submitted that is still waiting on the service. It
-/// has no operation ID yet, so cancelling it never calls the service.
+/// has no cancel operation, so cancelling it never calls the service.
 async fn watch(h: &Harness, row: &AssistantConversation, turn: &str) -> String {
-    let now = Utc::now();
-    let id = uuid::Uuid::new_v4().to_string();
-    h.state
-        .db
-        .collection::<AsyncServiceOperation>(WATCHES)
-        .insert_one(AsyncServiceOperation {
-            artifact_catalog_service_id: None,
-            artifact_mode: None,
-            artifact_result: None,
-            artifact_event_turn_id: None,
-            execution_task: None,
-            instruction_receipt_version: 0,
-            shared_execution: None,
-            secret_context_versions: Default::default(),
-            cma: None,
-            id: id.clone(),
-            user_id: OWNER.into(),
-            conversation_id: row.id.clone(),
-            agent_id: row.agent_id.clone().unwrap(),
-            turn_id: turn.into(),
-            api_key_id: row.credential_api_key_id.clone(),
-            service_id: "test-service".into(),
-            submit_endpoint_id: "submit".into(),
-            contract: AsyncOperationContract {
-                presentation: None,
-                status_operation: "status".into(),
-                result_operation: "result".into(),
-                cancel_operation: None,
-                id_field: "id".into(),
-                id_parameter: "id".into(),
-                status_field: "status".into(),
-                success_states: vec!["done".into()],
-                failure_states: vec!["failed".into()],
-                error_field: None,
-            },
-            delivery: DeliveryBinding {
-                automation_work: None,
-                invocation_id: None,
-                platform_reply: None,
-                platform_origin: None,
-                origin: TurnOrigin::User,
-                channel: None,
-                reply_channel: None,
-                group_id: None,
-                group_request_id: None,
-                voice_request_id: None,
-                trigger_run_id: None,
-                report_to: None,
-                report_provenance: REPORT_PROVENANCE_V1,
-            },
-            operation_id: None,
-            execution_binding: None,
-            authority_version: 0,
-            contract_binding: None,
-            state: "waiting".into(),
-            reason: None,
-            attempts: 0,
-            lease_id: None,
-            lease_until: None,
-            created_at: now,
-            deadline: now + chrono::Duration::hours(1),
-            poll_at: now + chrono::Duration::hours(1),
-            expires_at: now + chrono::Duration::hours(1),
-            result_encrypted: None,
-        })
+    use crate::services::{async_service_operation as operations, mcp_service::*};
+    let contract = AsyncOperationContract {
+        presentation: None,
+        status_operation: "status".into(),
+        result_operation: "result".into(),
+        cancel_operation: None,
+        id_field: "/id".into(),
+        id_parameter: "id".into(),
+        status_field: "/status".into(),
+        success_states: vec!["done".into()],
+        failure_states: vec!["failed".into()],
+        error_field: None,
+    };
+    let endpoint = |name: &str, method: &str, path: &str| McpToolEndpoint {
+        attachment_input: None,
+        async_operation: None,
+        target_id: None,
+        endpoint_id: name.into(),
+        name: name.into(),
+        description: None,
+        method: method.into(),
+        path: path.into(),
+        parameters: Some(json!([{"name":"id","in":"path","required":true}])),
+        request_body_schema: None,
+        request_content_type: None,
+        request_body_required: false,
+        response_description: None,
+        response: Default::default(),
+    };
+    let mut submit = endpoint("submit", "POST", "/jobs");
+    submit.async_operation = Some(contract);
+    let service = McpToolService {
+        workspace_destinations_pending: false,
+        service_id: "test-service".into(),
+        service_name: "Async".into(),
+        service_slug: "async".into(),
+        description: None,
+        service_category: "external".into(),
+        endpoints: vec![
+            submit,
+            endpoint("status", "GET", "/jobs/{id}"),
+            endpoint("result", "GET", "/jobs/{id}/result"),
+        ],
+        durable_endpoint_metadata: Default::default(),
+        source: McpToolSource::Internal,
+        executable: true,
+        is_generic_proxy: false,
+        invalid_openapi_contract: false,
+        recommended_skills: vec![],
+        recommended_skill_refs: None,
+        skills_revision: None,
+        proxy_operation_policy: None,
+    };
+    let authority = chat(h, &row.id).await;
+    assert_eq!(authority.turn_id.as_deref(), Some(turn));
+    let watch = operations::reserve(&h.state.db, &authority, &service, &service.endpoints[0])
         .await
         .unwrap();
-    id
+    operations::submitted(
+        &h.state,
+        &watch,
+        &Ok(McpToolExecutionOutcome::Response(
+            ToolResponse::execution_receipt(
+                200,
+                json!({"id":uuid::Uuid::new_v4().to_string()}).to_string(),
+            ),
+        )),
+    )
+    .await
+    .unwrap();
+    watch.id
 }
 
 /// A machine job `turn` issued that is still running.
-async fn job(h: &Harness, row: &AssistantConversation, turn: &str) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    let now = bson::DateTime::now();
-    h.state
+async fn machine_fixture(
+    h: &Harness,
+    row: &AssistantConversation,
+) -> crate::services::assistant_authority_tests::Fixture {
+    crate::services::assistant_authority_tests::Fixture {
+        state: h.state.clone(),
+        owner: OWNER.into(),
+        row: row.clone(),
+        chat: chat(h, &row.id).await,
+        auth: test_auth_user(OWNER),
+        nyxbot_thread: row.id.clone(),
+    }
+}
+
+async fn machine_node(h: &Harness, row: &AssistantConversation) -> crate::models::node::Node {
+    let nodes = h
+        .state
         .db
-        .collection::<bson::Document>(JOBS)
-        .insert_one(doc! {"_id": &id, "user_id": OWNER, "node_id": NODE,
-        "conversation_id": &row.id, "issuing_turn_id": turn, "state": "running",
-        "created_at": now, "expires_at": bson::DateTime::from_chrono(Utc::now() + chrono::Duration::hours(1))})
+        .collection::<crate::models::node::Node>(crate::models::node::COLLECTION_NAME);
+    if let Some(node) = nodes.find_one(doc! {"user_id":OWNER}).await.unwrap() {
+        return node;
+    }
+    crate::services::machine_integration_tests::node(&machine_fixture(h, row).await, OWNER).await
+}
+
+async fn job(h: &Harness, row: &AssistantConversation, turn: &str) -> String {
+    let authority = chat(h, &row.id).await;
+    assert_eq!(authority.turn_id.as_deref(), Some(turn));
+    let node = machine_node(h, row).await;
+    crate::services::machine_service::issue_job(&h.state.db, &authority, &node, 300, vec![])
         .await
-        .unwrap();
-    id
+        .unwrap()
+        .id
 }
 
 async fn state_of(h: &Harness, collection: &str, id: &str) -> String {
@@ -132,29 +151,24 @@ async fn press_stop(h: &Harness, row: &AssistantConversation, run: &str) -> Valu
 
 /// Bind the run's turn to a machine node, as a machine tool call does.
 async fn used_node(h: &Harness, row: &AssistantConversation) {
-    h.state
-        .db
-        .collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME)
-        .update_one(
-            doc! {"_id": &row.id},
-            doc! {"$addToSet": {"active_turn.machine_node_ids": NODE}},
-        )
-        .await
-        .unwrap();
+    let node = machine_node(h, row).await;
+    crate::services::machine_service::admit_turn_operation(
+        &h.state.db,
+        &chat(h, &row.id).await,
+        &node,
+    )
+    .await
+    .unwrap();
 }
 
 fn turn_of(row: &AssistantConversation) -> String {
     row.active_turn.as_ref().unwrap().turn_id.clone()
 }
 
-/// The process stops right after the Stop transaction commits. What survives
-/// is what a chat Stop leaves at the same point: the exact turn carries the
-/// stop flag (here committed together with the run's cancellation) and its
-/// transports are not cancelled yet. The flagged turn then ends `cancelled`
-/// through the ordinary paths, even when its worker reports success, and its
-/// own cleanup cancels the machine work it used.
+/// Drop post-commit work, then explicitly exercise the cleanup helper and
+/// ordinary settlement. This proves durable flagging, not crash recovery.
 #[tokio::test]
-async fn a_stop_that_dies_after_its_commit_leaves_a_flagged_turn_that_ends_cancelled() {
+async fn a_stop_commit_flags_the_turn_and_manual_cleanup_and_settlement_remain_possible() {
     let h = setup(
         "skill_run_stop_crash",
         crate::models::assistant_settings::AccessMode::Nyxmode,
@@ -185,11 +199,9 @@ async fn a_stop_that_dies_after_its_commit_leaves_a_flagged_turn_that_ends_cance
     assert!(active.stop_requested, "set with the run's cancellation");
     assert_eq!(state_of(&h, JOBS, &job_id).await, "running");
     // The worker sees the flag and ends `cancelled`: its own cleanup.
-    crate::services::assistant_nyxagent_runtime::cancel_own_machine_work(
-        &h.state, &admitted, &turn,
-    )
-    .await
-    .unwrap();
+    crate::services::machine_service::cancel_cancelled_turn(&h.state, OWNER, &admitted.id, &turn)
+        .await
+        .unwrap();
     assert_eq!(state_of(&h, JOBS, &job_id).await, "finished");
     // Whatever the worker reports, the flagged turn settles as cancelled.
     settle(&h, &row.id).await;
@@ -326,21 +338,52 @@ async fn a_replacement_turn_admitted_before_the_cancellation_is_never_stopped() 
 const LINKS: &str = crate::models::connect_link::COLLECTION_NAME;
 const NYXBOT_WATCHES: &str = crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME;
 
-async fn new_link(h: &Harness) -> String {
-    let link = uuid::Uuid::new_v4().to_string();
-    let now = bson::DateTime::now();
-    h.state
+pub(super) async fn new_link(h: &Harness) -> String {
+    use crate::services::connect_link_service::{self as links, CreateInput};
+    if h.state
         .db
-        .collection::<bson::Document>(LINKS)
-        .insert_one(doc! {
-            "_id": &link, "user_id": OWNER, "service_slug": "api-github",
-            "service_id": uuid::Uuid::new_v4().to_string(), "token_hash": "hash",
-            "status": "pending", "created_at": now,
-            "expires_at": bson::DateTime::from_chrono(Utc::now() + chrono::Duration::minutes(15)),
-        })
+        .collection::<DownstreamService>(SERVICES)
+        .find_one(doc! {"slug":"api-github"})
+        .await
+        .unwrap()
+        .is_none()
+    {
+        let mut service = crate::models::downstream_service::test_helpers::dummy_service();
+        service.id = uuid::Uuid::new_v4().to_string();
+        service.slug = "api-github".into();
+        service.is_active = true;
+        service.service_type = "http".into();
+        crate::services::catalog_skill_service::create(
+            &h.state.db,
+            &service,
+            OWNER,
+            &Default::default(),
+            &uuid::Uuid::new_v4().to_string(),
+            "skill-run-connect-fixture",
+        )
         .await
         .unwrap();
-    link
+    }
+    links::create(
+        &h.state.db,
+        CreateInput {
+            user_id: OWNER.into(),
+            service_slug: "api-github".into(),
+            use_platform_key: None,
+            assistant_intent_locked: false,
+            scopes: vec![],
+            label: None,
+            endpoint_url: None,
+            requested_by: None,
+            callback_url: None,
+            ttl_secs: None,
+            oauth_client_id: None,
+        },
+    )
+    .await
+    .unwrap()
+    .link
+    .id
 }
 
 /// What `nyx__connect_service` does in the thread's live turn: the hosted
@@ -360,7 +403,7 @@ async fn handed_out(h: &Harness, row: &AssistantConversation, wait: bool) -> Str
 
 /// The watch `nyx__connect_service` records for `link`, marked as production
 /// marks it: from the chat's in-memory markers.
-async fn watched(h: &Harness, row: &AssistantConversation, link: &str) {
+pub(super) async fn watched(h: &Harness, row: &AssistantConversation, link: &str) {
     let chat = chat(h, &row.id).await;
     crate::handlers::nyxbot::watch_connect_link(
         &h.state.db,
@@ -372,6 +415,22 @@ async fn watched(h: &Harness, row: &AssistantConversation, link: &str) {
     )
     .await
     .unwrap();
+}
+
+/// A watch created outside the run's bound authority (legacy caller).
+async fn unrelated_link(h: &Harness, row: &AssistantConversation) -> String {
+    let link = new_link(h).await;
+    crate::handlers::nyxbot::watch_connect_link(
+        &h.state.db,
+        OWNER,
+        &row.id,
+        &link,
+        crate::services::nyxbot_watch_service::ReportProvenance::LEGACY,
+        None,
+    )
+    .await
+    .unwrap();
+    link
 }
 
 /// The owner finishes connecting: the connection exists either way.
@@ -436,16 +495,23 @@ async fn wake_path(h: &Harness, durable: bool) {
 
 /// A pending action card in the thread that Stop must leave alone.
 async fn pending_card(h: &Harness, row: &AssistantConversation) -> bson::Document {
-    let card = doc! {"_id": uuid::Uuid::new_v4().to_string(), "user_id": OWNER,
-    "conversation_id": &row.id, "status": "pending", "kind": "action",
-    "created_at": bson::DateTime::now()};
-    h.state
-        .db
-        .collection::<bson::Document>(ACKS)
-        .insert_one(card.clone())
-        .await
-        .unwrap();
-    card
+    let authority = chat(h, &row.id).await;
+    let arguments = json!({"operation":"unrelated"});
+    let card = acks::request(
+        &h.state.db,
+        &authority,
+        acks::Request {
+            kind: "action",
+            service: None,
+            tool: Some("test_unrelated_action"),
+            arguments: Some(&arguments),
+            summary: "Unrelated pending action",
+            platform: false,
+        },
+    )
+    .await
+    .unwrap();
+    bson::to_document(&card).unwrap()
 }
 
 async fn same_card(h: &Harness, card: &bson::Document) {
@@ -479,14 +545,13 @@ async fn stop_drops_a_queued_link_continuation_on_both_wake_paths() {
         wake_path(&h, durable).await;
         let (row, run) = bound_run(&h).await;
         let link = handed_out(&h, &row, true).await;
-        let other = handed_out(&h, &row, false).await;
-        // Both were handed out by the bound turn, so both are born marked;
-        // only `link` holds a step. A marked watch with no wait is harmless:
-        // Stop leaves it, and it wakes the thread as any watch does.
-        for id in [&link, &other] {
+        let other = unrelated_link(&h, &row).await;
+        // The run owns the first watch; the other was created by an
+        // unrelated legacy caller and retains its existing behavior.
+        for id in [&link] {
             assert_eq!(
-                watch_row(&h, id).await.get_bool("skill_run_wait").ok(),
-                Some(true)
+                watch_row(&h, id).await.get_str("skill_run_id").ok(),
+                Some(run.as_str())
             );
         }
         let card = pending_card(&h, &row).await;
@@ -578,12 +643,8 @@ async fn stop_during_a_link_completion_leaves_no_continuation_on_both_wake_paths
     }
 }
 
-/// The watch is born marked, so a completion processed before the run's
-/// wait is recorded already uses the fenced publication. Recording the wait
-/// then finds the link completed and records nothing, so a Stop at
-/// `watch_settled` leaves that continuation (it was never the run's) and it
-/// wakes the thread as any finished link does. With the wait recorded first,
-/// the same interleaving drops it (above).
+/// Ownership is fixed at insert: completion before wait registration does
+/// not allow a continuation to survive Stop on either wake path.
 #[tokio::test]
 async fn a_link_finished_before_its_wait_is_recorded_is_published_fenced_on_both_wake_paths() {
     for durable in [true, false] {
@@ -601,8 +662,8 @@ async fn a_link_finished_before_its_wait_is_recorded_is_published_fenced_on_both
         let link = new_link(&h).await;
         watched(&h, &row, &link).await;
         assert_eq!(
-            watch_row(&h, &link).await.get_bool("skill_run_wait").ok(),
-            Some(true),
+            watch_row(&h, &link).await.get_str("skill_run_id").ok(),
+            Some(run.as_str()),
             "marked in its insert"
         );
         completed(&h, &link).await;
@@ -629,10 +690,10 @@ async fn a_link_finished_before_its_wait_is_recorded_is_published_fenced_on_both
         .await;
         assert_eq!(
             watch_row(&h, &link).await.get_str("status").unwrap(),
-            "done"
+            "retired"
         );
         assert!(
-            continuation_queued(&h, &row, &link).await,
+            !continuation_queued(&h, &row, &link).await,
             "durable={durable}"
         );
         stopped_turn_ends(&h, &row).await;
@@ -642,7 +703,7 @@ async fn a_link_finished_before_its_wait_is_recorded_is_published_fenced_on_both
         .await;
         idle(&h, &row.id).await;
         assert!(
-            asked(&h).await.contains(&format!("connect_link_id {link}")),
+            !asked(&h).await.contains(&format!("connect_link_id {link}")),
             "durable={durable}"
         );
         assert_eq!(run_of(&h, &row.id, &run).await.state, RunState::Cancelled);
@@ -667,7 +728,7 @@ async fn a_link_finished_after_stop_never_wakes_the_thread_on_both_wake_paths() 
         wake_path(&h, durable).await;
         let (row, run) = bound_run(&h).await;
         let link = handed_out(&h, &row, true).await;
-        let other = handed_out(&h, &row, false).await;
+        let other = unrelated_link(&h, &row).await;
         assert_eq!(press_stop(&h, &row, &run).await["outcome"], "stopped");
         settle(&h, &row.id).await;
         assert_eq!(
@@ -744,7 +805,7 @@ async fn the_chat_stop_retires_the_runs_link_continuation_on_both_wake_paths() {
         wake_path(&h, durable).await;
         let (row, run) = bound_run(&h).await;
         let link = handed_out(&h, &row, true).await;
-        let other = handed_out(&h, &row, false).await;
+        let other = unrelated_link(&h, &row).await;
         let card = pending_card(&h, &row).await;
         if completed_first {
             completed(&h, &link).await;
@@ -851,7 +912,7 @@ async fn a_link_no_run_waited_on_publishes_exactly_as_before_on_the_legacy_path(
     let row = live_thread(&h).await;
     let link = handed_out(&h, &row, false).await;
     // Unmarked: the watch has the shape older binaries wrote.
-    assert!(watch_row(&h, &link).await.get("skill_run_wait").is_none());
+    assert!(watch_row(&h, &link).await.get("skill_run_id").is_none());
     // A watch as written before this change.
     let older = new_link(&h).await;
     let now = Utc::now();
@@ -928,32 +989,250 @@ async fn a_late_cancelled_turn_never_stops_the_next_turn() {
     let first = turn_of(&started);
     let first_job = job(&h, &started, &first).await;
     settle(&h, &row.id).await;
-    let mut message = engine::TurnStart::from(&engine::TurnRequest {
-        acknowledgement_id: None,
-        retry_of: None,
-        attachment_ids: Vec::new(),
-        agent_id: None,
-        conversation_id: Some(row.id.clone()),
-        text: "and one more thing".into(),
-        model: None,
-        access_mode: None,
-    });
-    message.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
-    let next = engine::begin_turn(&h.state.db, OWNER, message, &h.state.encryption_keys)
-        .await
-        .unwrap();
-    let second = turn_of(&next);
-    let second_job = job(&h, &next, &second).await;
-    crate::services::assistant_nyxagent_runtime::cancel_own_machine_work(
-        &h.state, &started, &first,
+    let replacement = std::sync::Arc::new(Mutex::new(None));
+    resume_after(
+        "cancelled_machine_after_fence",
+        crate::services::machine_service::cancel_cancelled_turn(
+            &h.state,
+            OWNER,
+            &started.id,
+            &first,
+        ),
+        async {
+            let mut message = engine::TurnStart::from(&engine::TurnRequest {
+                acknowledgement_id: None,
+                retry_of: None,
+                attachment_ids: Vec::new(),
+                agent_id: None,
+                conversation_id: Some(row.id.clone()),
+                text: "and one more thing".into(),
+                model: None,
+                access_mode: None,
+            });
+            message.owner_instruction_source =
+                Some(engine::OwnerInstructionSource::FirstPartyOwner);
+            let next = engine::begin_turn(&h.state.db, OWNER, message, &h.state.encryption_keys)
+                .await
+                .unwrap();
+            let second = turn_of(&next);
+            let second_job = job(&h, &next, &second).await;
+            *replacement.lock().await = Some((second, second_job));
+        },
     )
-    .await
-    .unwrap();
+    .await;
+    let (second, second_job) = replacement.lock().await.clone().unwrap();
     let current = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
     let active = current.active_turn.as_ref().unwrap();
     assert_eq!(active.turn_id, second);
     assert!(!active.stop_requested, "the next turn is not stopped");
     assert_eq!(state_of(&h, JOBS, &second_job).await, "running");
     assert_eq!(state_of(&h, JOBS, &first_job).await, "finished");
+    h.finish().await;
+}
+
+/// The task revocation survives even when post-commit transport work never
+/// runs, and when settlement occurs before that work starts.
+#[tokio::test]
+async fn enrolled_skill_stop_commits_root_and_descendant_revocation() {
+    use crate::services::execution_permission_dispatch::{phase_b_tests, tasks};
+    for settle_first in [false, true] {
+        let h = setup(
+            "skill_run_stop_task_transaction",
+            crate::models::assistant_settings::AccessMode::Nyxmode,
+        )
+        .await;
+        phase_b_tests::enroll(&h.state.db, OWNER).await;
+        let (row, run) = bound_run_enrollment(&h, true).await;
+        let parent_chat = chat(&h, &row.id).await;
+        let task = parent_chat.execution_task.clone().unwrap();
+        let mut child = engine::TurnStart::from(&engine::TurnRequest {
+            conversation_id: None,
+            text: "delegate".into(),
+            agent_id: None,
+            model: None,
+            access_mode: None,
+            attachment_ids: vec![],
+            acknowledgement_id: None,
+            retry_of: None,
+        });
+        child.origin = TurnOrigin::Orchestrator;
+        child.execution_parent = tasks::parent(&parent_chat);
+        let child = engine::begin_turn(&h.state.db, OWNER, child, &h.state.encryption_keys)
+            .await
+            .unwrap();
+        let mut event = team::event("subagent_settled", "task event".into(), None);
+        event.execution_task = Some(task.clone());
+        engine::push_events(&h.state.db, OWNER, &child.id, vec![event])
+            .await
+            .unwrap();
+        drop_after(
+            "skill_run_stop_committed",
+            stop_run(
+                State(h.state.clone()),
+                test_auth_user(OWNER),
+                Path((row.id.clone(), run.clone())),
+            ),
+        )
+        .await;
+        if settle_first {
+            settle(&h, &row.id).await;
+        }
+        let root = h
+            .state
+            .db
+            .collection::<bson::Document>(tasks::collection(&task.task))
+            .find_one(doc! {"_id":&task.task.root_id})
+            .await
+            .unwrap()
+            .unwrap();
+        let root = root.get_document("execution_task").unwrap();
+        assert_eq!(root.get_bool("cancelled"), Ok(true));
+        assert_eq!(root.get_i64("epoch"), Ok(task.epoch + 1));
+        let child = engine::get(&h.state.db, OWNER, &child.id).await.unwrap();
+        assert!(child.active_turn.as_ref().unwrap().stop_requested);
+        assert!(
+            child
+                .pending_events
+                .iter()
+                .all(|e| e.execution_task.is_none())
+        );
+        if settle_first {
+            stop_bound_turn(
+                &h.state,
+                OWNER,
+                &row.id,
+                parent_chat.turn_id.as_deref().unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        let root = h
+            .state
+            .db
+            .collection::<bson::Document>(tasks::collection(&task.task))
+            .find_one(doc! {"_id":&task.task.root_id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            root.get_document("execution_task")
+                .unwrap()
+                .get_i64("epoch"),
+            Ok(task.epoch + 1)
+        );
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn owned_link_watches_obey_cancellation_before_wait_or_after_insert_and_resume() {
+    for durable in [true, false] {
+        for insert_after_stop in [true, false] {
+            let h = setup(
+                "skill_run_owned_link_race",
+                crate::models::assistant_settings::AccessMode::Nyxmode,
+            )
+            .await;
+            wake_path(&h, durable).await;
+            let (row, run) = bound_run(&h).await;
+            let authority = chat(&h, &row.id).await;
+            let link = new_link(&h).await;
+            if !insert_after_stop {
+                watched(&h, &row, &link).await;
+            }
+            assert_eq!(press_stop(&h, &row, &run).await["outcome"], "stopped");
+            if insert_after_stop {
+                crate::handlers::nyxbot::watch_connect_link(
+                    &h.state.db,
+                    OWNER,
+                    &row.id,
+                    &link,
+                    crate::services::nyxbot_watch_service::ReportProvenance::from_chat(&authority),
+                    skill_runs::waits::marks_link_watch(&authority),
+                )
+                .await
+                .unwrap();
+            }
+            completed(&h, &link).await;
+            crate::handlers::nyxbot::process_watches(&h.state)
+                .await
+                .unwrap();
+            assert_eq!(watch_row(&h, &link).await.get_str("status"), Ok("retired"));
+            assert!(!continuation_queued(&h, &row, &link).await);
+            h.finish().await;
+        }
+        let h = setup(
+            "skill_run_owned_link_resumed",
+            crate::models::assistant_settings::AccessMode::Nyxmode,
+        )
+        .await;
+        wake_path(&h, durable).await;
+        let (row, run) = bound_run(&h).await;
+        let authority = chat(&h, &row.id).await;
+        press_stop(&h, &row, &run).await;
+        let cancelled = run_of(&h, &row.id, &run).await;
+        skill_runs::runs::queue_resume(
+            &h.state.db,
+            &cancelled,
+            ResumeKind::Resume,
+            &uuid::Uuid::new_v4().to_string(),
+        )
+        .await
+        .unwrap();
+        // Resume reopens the run while it is queued, before the next admission.
+        let link = new_link(&h).await;
+        crate::handlers::nyxbot::watch_connect_link(
+            &h.state.db,
+            OWNER,
+            &row.id,
+            &link,
+            crate::services::nyxbot_watch_service::ReportProvenance::from_chat(&authority),
+            skill_runs::waits::marks_link_watch(&authority),
+        )
+        .await
+        .unwrap();
+        completed(&h, &link).await;
+        crate::handlers::nyxbot::process_watches(&h.state)
+            .await
+            .unwrap();
+        assert_eq!(watch_row(&h, &link).await.get_str("status"), Ok("done"));
+        assert!(continuation_queued(&h, &row, &link).await);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn skill_stop_retries_conversation_cancel_after_failed_node_delivery() {
+    let h = setup(
+        "skill_run_stop_detached_machine",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (row, run) = bound_run(&h).await;
+    let mut node = machine_node(&h, &row).await;
+    node.machine.as_mut().unwrap().exact_cancel = true;
+    h.state
+        .db
+        .collection::<crate::models::node::Node>(crate::models::node::COLLECTION_NAME)
+        .replace_one(doc! {"_id":&node.id}, &node)
+        .await
+        .unwrap();
+    let job = job(
+        &h,
+        &row,
+        &turn_of(&engine::get(&h.state.db, OWNER, &row.id).await.unwrap()),
+    )
+    .await;
+    // No transport peer: first Cancel cannot reach the detached command.
+    assert_eq!(press_stop(&h, &row, &run).await["outcome"], "stopped");
+    assert_eq!(state_of(&h, JOBS, &job).await, "finished");
+    let f = machine_fixture(&h, &row).await;
+    let (peer, mut requests) =
+        crate::services::machine_integration_tests::peer(&f, &node, json!({"ok":true})).await;
+    assert_eq!(press_stop(&h, &row, &run).await["outcome"], "stopped");
+    let cancel = requests.recv().await.unwrap();
+    assert_eq!(cancel.operation, nyxid_machine::Operation::Cancel);
+    assert_eq!(cancel.parameters["conversation_id"], row.id);
+    peer.abort();
     h.finish().await;
 }

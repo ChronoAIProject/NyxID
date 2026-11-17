@@ -899,7 +899,6 @@ async fn create_thread_with_kind(
         deliver_also: Vec::new(),
         skill_activity: false,
         open_skill_run_id: None,
-        settled_machine_turn: None,
     };
     let collection = db.collection::<AssistantConversation>(CONVERSATIONS);
     collection.insert_one(&row).session(&mut *session).await?;

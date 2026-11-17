@@ -376,14 +376,14 @@ pub async fn bound(
     Ok(())
 }
 
-/// Whether a connect-link watch `chat` creates is born marked
-/// (`skill_run_wait`): its turn is bound to an open run, so the run's step
+/// The run ID a connect-link watch `chat` creates owns from insertion
+/// (`skill_run_id`): its turn is bound to an open run, so the run's step
 /// may wait on the link and a Stop may retire its continuation. Decided from
 /// the markers already in memory (no read), by the same gate [`connect_link`]
 /// requires before it records a wait, so every watch a wait can name is
 /// marked in its own insert.
-pub fn marks_link_watch(chat: &ChatAuthority) -> bool {
-    gate(chat).is_some()
+pub fn marks_link_watch(chat: &ChatAuthority) -> Option<String> {
+    gate(chat).map(|(run, _)| run.to_owned())
 }
 
 /// After `nyx__connect_service` hands out a hosted link (and its watch is

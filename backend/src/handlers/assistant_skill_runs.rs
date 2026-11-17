@@ -575,14 +575,10 @@ pub async fn stop_run(
     respond_run(&state, &ctx, outcome, None).await
 }
 
-/// The chat Stop's transport cancellation for the exact turn a skill run was
-/// bound to, never re-resolved from the conversation: while that turn still
-/// holds the fence, its execution-permission task and forced settlement;
-/// whether or not it does, the async watches and pending generated files and
-/// the machine work that turn issued (its stored node list, or the one it
-/// settled with). Best effort and not recorded: every step runs, the first
-/// failure is returned, and a repeated Stop reruns all of it while the turn
-/// is still active with its stop flag set. Each step is idempotent.
+/// Post-commit transport cleanup of the exact bound turn. Its execution-task
+/// revocation already committed with the run. Forced settlement, async work,
+/// generated files and fenced machine cleanup are best effort; each step runs
+/// even if another fails. Repeated Stop retries while the turn is active.
 pub(crate) async fn stop_bound_turn(
     state: &AppState,
     owner: &str,
@@ -598,13 +594,9 @@ pub(crate) async fn stop_bound_turn(
     let drained =
         super::mcp_transport::async_operations::drain_cancellations(state, owner, conversation)
             .await;
-    let machines = crate::services::machine_service::cancel_turn_machine_work(
-        state,
-        owner,
-        conversation,
-        turn,
-    )
-    .await;
+    let machines =
+        crate::services::machine_service::cancel_cancelled_turn(state, owner, conversation, turn)
+            .await;
     flagged.and(watches).and(drained).and(machines)
 }
 
