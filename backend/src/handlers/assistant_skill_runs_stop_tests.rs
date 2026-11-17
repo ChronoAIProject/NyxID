@@ -1343,9 +1343,14 @@ async fn owned_watch_of_a_run_evicted_by_retention_never_publishes() {
                 crate::models::assistant_skill_card::StartKind::Button,
                 chrono::Utc::now(),
             );
-            crate::services::transaction_service::run_db_only(&h.state.db, &next, |tx, next| {
-                Box::pin(async { skill_runs::runs::insert_in_session(&h.state.db, tx, next).await })
-            })
+            let context = (h.state.db.clone(), &next);
+            crate::services::transaction_service::run_db_only(
+                &h.state.db,
+                &context,
+                |tx, (db, next)| {
+                    Box::pin(async move { skill_runs::runs::insert_in_session(db, tx, next).await })
+                },
+            )
             .await
             .unwrap();
             skill_runs::runs::stop(&h.state.db, OWNER, &row.id, &next.id)
