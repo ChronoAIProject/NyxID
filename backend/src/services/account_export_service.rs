@@ -252,24 +252,35 @@ fn forbidden_key(key: &str) -> bool {
         || key.contains("nonce")
         || key.contains("signature")
 }
+#[cfg(test)]
 fn get_path(row: &Document, path: &str) -> Option<Bson> {
-    fn descend(value: &Bson, segments: &[&str]) -> Option<Bson> {
+    get_path_aligned(row, path, false)
+}
+
+fn get_path_aligned(row: &Document, path: &str, aligned: bool) -> Option<Bson> {
+    fn descend(value: &Bson, segments: &[&str], aligned: bool) -> Option<Bson> {
         let Some(segment) = segments.first() else {
             return Some(value.clone());
         };
         match value {
-            Bson::Document(document) => descend(document.get(*segment)?, &segments[1..]),
+            Bson::Document(document) => descend(document.get(*segment)?, &segments[1..], aligned),
             Bson::Array(values) => Some(Bson::Array(
                 values
                     .iter()
-                    .filter_map(|value| descend(value, segments))
+                    .filter_map(|value| {
+                        descend(value, segments, aligned).or_else(|| aligned.then_some(Bson::Null))
+                    })
                     .collect(),
             )),
             _ => None,
         }
     }
     let segments = path.split('.').collect::<Vec<_>>();
-    descend(row.get(segments.first().copied()?)?, &segments[1..])
+    descend(
+        row.get(segments.first().copied()?)?,
+        &segments[1..],
+        aligned,
+    )
 }
 
 fn insert_path(
@@ -299,12 +310,15 @@ fn insert_path(
 }
 
 fn safe_item(row: &Document, fields: &[&str]) -> serde_json::Value {
+    // Only cards and runs export this identity. Keep their step positions;
+    // every existing collection retains its original sparse projection.
+    let aligned = fields.contains(&"skill.name");
     let mut result = serde_json::Map::new();
     for field in fields {
         if *field == "_id" || forbidden_key(field) {
             continue;
         }
-        if let Some(value) = get_path(row, field)
+        if let Some(value) = get_path_aligned(row, field, aligned)
             .as_ref()
             .and_then(|value| sanitize_bson(value, field, is_free_text_field(field)))
         {
@@ -782,6 +796,8 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
         "assistant_skill_cards" => &[
             "user_id",
             "conversation_id",
+            "skill.name",
+            "skill.version",
             "status",
             "reason",
             "outline.overview",
@@ -796,10 +812,13 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
         "assistant_skill_runs" => &[
             "user_id",
             "conversation_id",
+            "skill.name",
+            "skill.version",
             "state",
             "steps.title",
             "steps.state",
             "steps.detail",
+            "steps.outcome.code",
             "created_at",
             "updated_at",
             "ended_at",

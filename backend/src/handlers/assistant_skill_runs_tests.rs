@@ -1627,6 +1627,106 @@ async fn a_progress_line_is_claimed_once_per_step_per_turn_and_never_in_the_app(
     h.finish().await;
 }
 
+/// Export rows come from the proposal, run and step writers, with a missing
+/// first detail and a present second detail so position loss is observable.
+#[tokio::test]
+async fn skill_runs_account_export_keeps_step_positions_and_public_identity() {
+    let h = setup(
+        "skill_runs_export_positions",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (row, run) = bound_run(&h).await;
+    let authority = chat(&h, &row.id).await;
+    tool(
+        &h.state,
+        &authority,
+        "skill_step",
+        &step_args(&run, "step-1", "done", None),
+    )
+    .await
+    .unwrap();
+    tool(
+        &h.state,
+        &authority,
+        "skill_step",
+        &step_args(&run, "step-2", "running", None),
+    )
+    .await
+    .unwrap();
+    tool(
+        &h.state,
+        &authority,
+        "skill_step",
+        &step_args(&run, "step-2", "failed", Some("No usable sources")),
+    )
+    .await
+    .unwrap();
+    let export = crate::services::account_export_service::build_admitted(
+        &h.state.db,
+        OWNER,
+        tokio::time::Instant::now(),
+    )
+    .await
+    .unwrap();
+    let exported = serde_json::to_value(export).unwrap();
+    let assistant = &exported["sections"]["assistant"];
+    let run_export = &assistant["assistant_skill_runs"]["items"][0];
+    assert_eq!(
+        run_export["skill"],
+        json!({"name":"research-to-github-issue","version":"1.0"})
+    );
+    assert_eq!(
+        run_export["steps"]["detail"],
+        json!([null, "No usable sources", null])
+    );
+    assert_eq!(
+        run_export["steps"]["state"],
+        json!(["done", "failed", "to_do"])
+    );
+    assert_eq!(
+        run_export["steps"]["outcome"]["code"],
+        json!([null, "reported_failed", null])
+    );
+    let card = &assistant["assistant_skill_cards"]["items"][0];
+    assert_eq!(card["skill"], run_export["skill"]);
+    assert_eq!(
+        card["outline"]["steps"]["title"].as_array().unwrap().len(),
+        3
+    );
+    for internal in ["sha256", "receipts", "turn_id", "event_id", "step-1"] {
+        assert!(
+            !serde_json::to_string(&json!([card, run_export]))
+                .unwrap()
+                .contains(internal),
+            "{internal}"
+        );
+    }
+    if std::env::var_os("UPDATE_SKILL_EXPORT_FIXTURES").is_some() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test_data/account-export-models.json");
+        let mut fixtures = std::fs::read_to_string(&path).unwrap();
+        for collection in [CARDS, RUNS] {
+            let stored = h
+                .state
+                .db
+                .collection::<bson::Document>(collection)
+                .find_one(doc! {"conversation_id":&row.id})
+                .await
+                .unwrap()
+                .unwrap();
+            let key = format!("  \"{collection}\": ");
+            let start = fixtures.find(&key).unwrap() + key.len();
+            let end = start + fixtures[start..].find("\n  ],").unwrap() + 4;
+            let rows = serde_json::to_string_pretty(&vec![stored]).unwrap();
+            let rows = rows.replace('\n', "\n  ");
+            fixtures.replace_range(start..end, &rows);
+        }
+        std::fs::write(path, fixtures).unwrap();
+    }
+    h.finish().await;
+}
+
 #[tokio::test]
 async fn personal_erasure_revision_four_completion_revisits_real_skill_rows() {
     let h = setup(

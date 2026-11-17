@@ -1066,12 +1066,12 @@
   ],
   "assistant_skill_cards": [
     {
-      "_id": "fixture-value",
-      "user_id": "fixture-value",
-      "conversation_id": "fixture-value",
-      "agent_id": "fixture-value",
-      "turn_id": "fixture-value",
-      "proposal_id": "fixture-value",
+      "_id": "d8b4034e-403c-40c7-8080-68f3c3ffd453",
+      "user_id": "22345678-1234-4123-8123-123456789abc",
+      "conversation_id": "nyxa-da066d136d6f4802948369b19777b2d4",
+      "agent_id": "58bfb222-979f-4960-87d8-bd3fdf67097c",
+      "turn_id": "157c0415-3599-4b79-a532-6c8769f5dfe8",
+      "proposal_id": "d291d768-a64d-491b-ab6d-c85caffefc5f",
       "role": "main",
       "position": 0,
       "skill": {
@@ -1079,12 +1079,12 @@
         "skill_id": "6f4c1d3e-1111-4222-8333-944455556666",
         "name": "research-to-github-issue",
         "version": "1.0",
-        "sha256": "7b9c5d80a9cdfdf414b7fd693620286d6e9e5c6a78e0bbc3db412ffbf62442d7",
+        "sha256": "b3c01057f38507c45e766d7b3ca08b9df2669979d866a93c02e35460bc9f66c6",
         "dependencies": []
       },
       "attached_at_proposal": true,
       "outline": {
-        "overview": "You get one GitHub issue.",
+        "overview": "Give me a topic and a repository; you get one GitHub issue.",
         "steps": [
           {
             "id": "step-1",
@@ -1104,23 +1104,26 @@
           }
         ],
         "needs": "GitHub.",
-        "produces": "one GitHub issue."
+        "produces": "one GitHub issue link."
       },
-      "reason": "Fits the question",
+      "reason": "It fits this task",
       "status": "started",
       "active": false,
       "revision": 2,
       "created_at": {
         "$date": {
-          "$numberLong": "1700000000000"
+          "$numberLong": "1794943199287"
         }
       },
       "updated_at": {
         "$date": {
-          "$numberLong": "1700000000000"
+          "$numberLong": "1794943199351"
         }
       },
-      "run_id": "fixture-value",
+      "attach_check_at": null,
+      "attach_turn_id": null,
+      "outcome": null,
+      "run_id": "70418923-0d6b-4805-b383-417a20894e09",
       "start_kind": "reply"
     }
   ],
@@ -1140,21 +1143,21 @@
   ],
   "assistant_skill_runs": [
     {
-      "_id": "fixture-value",
-      "user_id": "fixture-value",
-      "conversation_id": "fixture-value",
-      "agent_id": "fixture-value",
-      "card_id": "fixture-value",
+      "_id": "70418923-0d6b-4805-b383-417a20894e09",
+      "user_id": "22345678-1234-4123-8123-123456789abc",
+      "conversation_id": "nyxa-da066d136d6f4802948369b19777b2d4",
+      "agent_id": "58bfb222-979f-4960-87d8-bd3fdf67097c",
+      "card_id": "d8b4034e-403c-40c7-8080-68f3c3ffd453",
       "skill": {
         "source": "ornn",
         "skill_id": "6f4c1d3e-1111-4222-8333-944455556666",
         "name": "research-to-github-issue",
         "version": "1.0",
-        "sha256": "7b9c5d80a9cdfdf414b7fd693620286d6e9e5c6a78e0bbc3db412ffbf62442d7",
+        "sha256": "b3c01057f38507c45e766d7b3ca08b9df2669979d866a93c02e35460bc9f66c6",
         "dependencies": []
       },
       "start_kind": "reply",
-      "state": "done",
+      "state": "failed",
       "open": false,
       "steps": [
         {
@@ -1164,68 +1167,75 @@
           "state": "done",
           "started_at": {
             "$date": {
-              "$numberLong": "1700000000000"
+              "$numberLong": "1794943199351"
+            }
+          },
+          "running_since": {
+            "$date": {
+              "$numberLong": "1794943199351"
             }
           },
           "ended_at": {
             "$date": {
-              "$numberLong": "1700000000000"
+              "$numberLong": "1794943199361"
             }
-          },
-          "detail": "fixture-value"
+          }
         },
         {
           "id": "step-2",
           "title": "Research it",
-          "state": "done",
+          "state": "failed",
+          "detail": "No usable sources",
+          "outcome": {
+            "code": "reported_failed"
+          },
           "started_at": {
             "$date": {
-              "$numberLong": "1700000000000"
+              "$numberLong": "1794943199367"
+            }
+          },
+          "running_since": {
+            "$date": {
+              "$numberLong": "1794943199367"
             }
           },
           "ended_at": {
             "$date": {
-              "$numberLong": "1700000000000"
+              "$numberLong": "1794943199375"
             }
-          },
-          "detail": "fixture-value"
+          }
         },
         {
           "id": "step-3",
           "title": "Open the issue",
-          "state": "done",
-          "started_at": {
-            "$date": {
-              "$numberLong": "1700000000000"
-            }
-          },
-          "ended_at": {
-            "$date": {
-              "$numberLong": "1700000000000"
-            }
-          },
-          "detail": "fixture-value"
+          "state": "to_do"
         }
       ],
-      "started_turn_id": "fixture-value",
+      "turn_id": "093de03b-9e5e-45ee-a188-7fe55555a131",
+      "started_turn_id": "093de03b-9e5e-45ee-a188-7fe55555a131",
       "turn_ids": [
-        "fixture-value"
+        "093de03b-9e5e-45ee-a188-7fe55555a131"
       ],
       "attempts": 1,
-      "revision": 1,
+      "detail_at": {
+        "$date": {
+          "$numberLong": "1794943199375"
+        }
+      },
+      "revision": 4,
       "created_at": {
         "$date": {
-          "$numberLong": "1700000000000"
+          "$numberLong": "1794943199351"
         }
       },
       "updated_at": {
         "$date": {
-          "$numberLong": "1700000000000"
+          "$numberLong": "1794943199375"
         }
       },
       "ended_at": {
         "$date": {
-          "$numberLong": "1700000000000"
+          "$numberLong": "1794943199375"
         }
       }
     }
