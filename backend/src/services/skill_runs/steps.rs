@@ -381,17 +381,31 @@ pub fn turn_ended(run: &mut AssistantSkillRun, error: Option<&str>, now: DateTim
     }
 }
 
+/// Match old documents whose default internal version has not yet been stored.
+pub(crate) fn match_version(filter: &mut Document, version: i64) {
+    filter.insert(
+        "version",
+        if version == 0 {
+            bson::Bson::Document(doc! {"$in": [0_i64, bson::Bson::Null]})
+        } else {
+            bson::Bson::Int64(version)
+        },
+    );
+}
+
 /// Store a visible change: the whole run, fenced on the revision it was read
 /// at plus `fence`. The live stream sees it (the revision changed).
 pub(crate) async fn store(
     db: &Database,
     session: Option<&mut ClientSession>,
     before: &AssistantSkillRun,
-    after: &AssistantSkillRun,
+    after: &mut AssistantSkillRun,
     fence: Document,
 ) -> AppResult<bool> {
     let mut filter = doc! {"_id": &before.id, "user_id": &before.user_id,
     "revision": before.revision};
+    match_version(&mut filter, before.version);
+    after.version = before.version + 1;
     filter.extend(fence);
     let runs = db.collection::<AssistantSkillRun>(RUNS);
     let replace = runs.replace_one(filter, after);
@@ -409,19 +423,21 @@ pub(crate) async fn store(
 pub(crate) async fn store_ending(
     db: &Database,
     before: &AssistantSkillRun,
-    after: &AssistantSkillRun,
+    after: &mut AssistantSkillRun,
     fence: Document,
 ) -> AppResult<bool> {
     if after.open {
         return store(db, None, before, after, fence).await;
     }
+    after.version = before.version + 1;
     let context = (db.clone(), before.clone(), after.clone(), fence);
     super::super::transaction_service::run_db_only(
         db,
         &context,
         |session, (db, before, after, fence)| {
             Box::pin(async move {
-                if !store(db, Some(&mut *session), before, after, fence.clone()).await? {
+                let mut next = after.clone();
+                if !store(db, Some(&mut *session), before, &mut next, fence.clone()).await? {
                     return Ok(false);
                 }
                 #[cfg(test)]
@@ -535,7 +551,7 @@ pub async fn agent_update(
         .turn_id
         .as_deref()
         .ok_or(AppError::AssistantTurnRequired)?;
-    for _ in 0..WRITE_ATTEMPTS {
+    for _attempt in 0..WRITE_ATTEMPTS {
         let now = Utc::now();
         let run = super::runs::get(db, &chat.user_id, &chat.conversation_id, &request.run_id)
             .await?
@@ -620,19 +636,24 @@ pub async fn agent_update(
                 audits: Vec::new(),
             }));
         };
+        #[cfg(test)]
+        if _attempt == 0 {
+            crate::services::durable_wake_tests::after("skill_run_step_read").await;
+        }
         let fence = doc! {"agent_id": &chat.agent_id, "turn_id": turn, "open": true};
         let stored = if visible {
             bump(&mut next, now);
-            store_ending(db, &run, &next, fence).await?
+            store_ending(db, &run, &mut next, fence).await?
         } else {
             let mut filter = doc! {"_id": &run.id, "user_id": &run.user_id,
             "revision": run.revision};
+            match_version(&mut filter, run.version);
             filter.extend(fence);
             db.collection::<Document>(RUNS)
                 .update_one(
                     filter,
                     doc! {"$set": {"pending_detail": bson::to_bson(&next.pending_detail)
-                    .map_err(|_| AppError::Internal("Invalid skill run detail".into()))?}},
+                    .map_err(|_| AppError::Internal("Invalid skill run detail".into()))?}, "$inc": {"version": 1_i64}},
                 )
                 .await?
                 .modified_count
@@ -641,6 +662,7 @@ pub async fn agent_update(
         if !stored {
             continue;
         }
+        next.version = run.version + 1;
         let started = (status_change
             && request.status == StepState::Running
             && current != StepState::Running)
@@ -676,7 +698,7 @@ pub async fn claim_progress(
             doc! {"_id": &run.id, "revision": run.revision,
             format!("steps.{index}.id"): &step.id,
             format!("steps.{index}.progress_turn"): {"$ne": turn}},
-            doc! {"$set": {format!("steps.{index}.progress_turn"): turn}},
+            doc! {"$set": {format!("steps.{index}.progress_turn"): turn}, "$inc": {"version": 1_i64}},
         )
         .await?
         .modified_count
@@ -707,7 +729,7 @@ pub async fn flush(db: &Database, owner: &str, run_id: &str) -> AppResult<bool> 
             db,
             None,
             &run,
-            &next,
+            &mut next,
             doc! {"pending_detail.at": bson::DateTime::from_chrono(pending.at)},
         )
         .await?

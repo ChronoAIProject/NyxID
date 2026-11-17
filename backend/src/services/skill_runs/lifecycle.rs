@@ -143,13 +143,13 @@ async fn settle_run_in_session(
     }
     if visible {
         steps::bump(&mut next, now);
-        steps::store(db, Some(&mut *session), &run, &next, doc! {}).await?;
+        steps::store(db, Some(&mut *session), &run, &mut next, doc! {}).await?;
         audits.extend(steps::audits(&run, &next));
     } else if bound {
         db.collection::<Document>(RUNS)
             .update_one(
                 doc! {"_id": &run.id, "revision": run.revision},
-                doc! {"$set": {"turn_id": bson::Bson::Null}},
+                doc! {"$set": {"turn_id": bson::Bson::Null}, "$inc": {"version": 1_i64}},
             )
             .session(&mut *session)
             .await?;
@@ -185,7 +185,7 @@ pub(crate) async fn agent_destroyed_in_session(
         runs::retire_link_continuations(db, &mut *session, &run).await?;
         next.turn_id = None;
         steps::bump(&mut next, now);
-        if steps::store(db, Some(&mut *session), &run, &next, doc! {}).await? {
+        if steps::store(db, Some(&mut *session), &run, &mut next, doc! {}).await? {
             steps::clear_marker(db, Some(&mut *session), &next).await?;
             audits.extend(steps::audits(&run, &next));
         }
@@ -403,7 +403,10 @@ pub(crate) async fn sweep_batch(db: &Database, limit: i64) -> AppResult<()> {
 /// connect link's status): what the server sees is applied without waking
 /// anything. A recheck that changes nothing only moves `wait_check_at`.
 async fn run_waits(db: &Database, limit: i64) -> AppResult<()> {
-    let now = Utc::now();
+    run_waits_at(db, limit, Utc::now()).await
+}
+
+pub(crate) async fn run_waits_at(db: &Database, limit: i64, now: DateTime<Utc>) -> AppResult<()> {
     let due: Vec<AssistantSkillRun> = db
         .collection::<AssistantSkillRun>(RUNS)
         .find(doc! {"wait_check_at": {"$lte": bson::DateTime::from_chrono(now)}})
@@ -413,20 +416,24 @@ async fn run_waits(db: &Database, limit: i64) -> AppResult<()> {
         .try_collect()
         .await?;
     for run in due {
+        #[cfg(test)]
+        crate::services::durable_wake_tests::after("skill_run_wait_read").await;
         let mut next = run.clone();
         if waits::reconcile(db, None, &mut next, now, waits::Mode::Background).await? {
             steps::bump(&mut next, now);
-            if steps::store_ending(db, &run, &next, doc! {}).await? {
+            if steps::store_ending(db, &run, &mut next, doc! {}).await? {
                 steps::emit(db, &run.user_id, None, &steps::audits(&run, &next)).await;
             }
         } else {
             steps::derive(&mut next, now);
+            let mut filter = doc! {"_id": &run.id, "revision": run.revision};
+            steps::match_version(&mut filter, run.version);
             db.collection::<Document>(RUNS)
                 .update_one(
-                    doc! {"_id": &run.id, "revision": run.revision},
+                    filter,
                     doc! {"$set": {"wait_check_at": next
                     .wait_check_at
-                    .map_or(bson::Bson::Null, |at| bson::DateTime::from_chrono(at).into())}},
+                    .map_or(bson::Bson::Null, |at| bson::DateTime::from_chrono(at).into())}, "$inc": {"version": 1_i64}},
                 )
                 .await?;
         }
@@ -451,7 +458,7 @@ async fn settle_lost(db: &Database, owner: &str, run_id: &str, turn: &str) -> Ap
     steps::turn_ended(&mut next, Some("turn_lost"), now);
     next.turn_id = None;
     steps::bump(&mut next, now);
-    if steps::store_ending(db, &run, &next, doc! {"turn_id": turn}).await? {
+    if steps::store_ending(db, &run, &mut next, doc! {"turn_id": turn}).await? {
         steps::emit(db, owner, None, &steps::audits(&run, &next)).await;
     }
     Ok(())
@@ -702,7 +709,7 @@ pub(crate) async fn restore_run_marker(
                 if pause {
                     crate::services::durable_wake_tests::after("skill_run_marker_read").await;
                 }
-                if runs.update_one(open(run_id), doc! {"$inc": {"write_fence": 1_i64}})
+                if runs.update_one(open(run_id), doc! {"$inc": {"version": 1_i64}})
                     .session(&mut *session).await?.matched_count != 1 {
                     return Ok(());
                 }

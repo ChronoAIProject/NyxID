@@ -434,7 +434,7 @@ async fn unrelated_link(h: &Harness, row: &AssistantConversation) -> String {
 }
 
 /// The owner finishes connecting: the connection exists either way.
-async fn completed(h: &Harness, link: &str) {
+pub(super) async fn completed(h: &Harness, link: &str) {
     h.state
         .db
         .collection::<bson::Document>(LINKS)

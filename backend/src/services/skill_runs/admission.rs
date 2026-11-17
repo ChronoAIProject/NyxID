@@ -362,7 +362,7 @@ async fn bind(
         steps::derive(&mut next, now);
         if !next.open {
             steps::bump(&mut next, now);
-            steps::store(db, Some(&mut *session), &run, &next, doc! {}).await?;
+            steps::store(db, Some(&mut *session), &run, &mut next, doc! {}).await?;
             audits.extend(steps::audits(&run, &next));
             row.open_skill_run_id = None;
             return Ok(());
@@ -373,7 +373,7 @@ async fn bind(
         steps::cancel_unpinned(&mut next, now, outcome.as_str());
         next.turn_id = None;
         steps::bump(&mut next, now);
-        steps::store(db, Some(&mut *session), &run, &next, doc! {}).await?;
+        steps::store(db, Some(&mut *session), &run, &mut next, doc! {}).await?;
         audits.extend(steps::audits(&run, &next));
         row.open_skill_run_id = None;
         // The cancelled run's connect-link continuation retires with it,
@@ -395,7 +395,7 @@ async fn bind(
     remember(&mut next, turn_id);
     if changed {
         steps::bump(&mut next, now);
-        steps::store(db, Some(&mut *session), &run, &next, doc! {}).await?;
+        steps::store(db, Some(&mut *session), &run, &mut next, doc! {}).await?;
         audits.extend(steps::audits(&run, &next));
         if !next.open {
             row.open_skill_run_id = None;
@@ -404,7 +404,7 @@ async fn bind(
         db.collection::<AssistantSkillRun>(RUNS)
             .update_one(
                 doc! {"_id": &run.id, "revision": run.revision},
-                doc! {"$set": {"turn_id": turn_id, "turn_ids": &next.turn_ids}},
+                doc! {"$set": {"turn_id": turn_id, "turn_ids": &next.turn_ids}, "$inc": {"version": 1_i64}},
             )
             .session(&mut *session)
             .await?;
@@ -458,7 +458,7 @@ async fn run_action(
             db,
             Some(&mut *session),
             &run,
-            &next,
+            &mut next,
             doc! {"resume_pending.event_id": &event.id},
         )
         .await?;
@@ -478,7 +478,7 @@ async fn run_action(
         db,
         Some(&mut *session),
         &run,
-        &next,
+        &mut next,
         doc! {"resume_pending.event_id": &event.id},
     )
     .await?

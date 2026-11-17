@@ -254,11 +254,10 @@ pub struct AssistantSkillRun {
     pub wait_check_at: Option<DateTime<Utc>>,
     /// Increases by one with every visible change; clients keep the highest.
     pub revision: i64,
-    /// Transactions that otherwise only read the run increment this counter
-    /// to conflict with a concurrent terminal write. Its value has no meaning
-    /// and never advances the visible `revision`.
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub write_fence: i64,
+    /// Internal version advanced by every write, including invisible bookkeeping.
+    /// It fences document replacements and is never exposed as the visible revision.
+    #[serde(default)]
+    pub version: i64,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub created_at: DateTime<Utc>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
@@ -269,10 +268,6 @@ pub struct AssistantSkillRun {
         skip_serializing_if = "Option::is_none"
     )]
     pub ended_at: Option<DateTime<Utc>>,
-}
-
-fn is_zero_i64(value: &i64) -> bool {
-    *value == 0
 }
 
 /// Identifiers, states and counts only: never step titles or details.
@@ -339,7 +334,7 @@ mod tests {
             detail_at: None,
             wait_check_at: None,
             revision: 1,
-            write_fence: 0,
+            version: 0,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             ended_at: None,

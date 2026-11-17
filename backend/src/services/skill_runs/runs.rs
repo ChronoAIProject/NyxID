@@ -72,7 +72,7 @@ pub fn new_run(
         detail_at: None,
         wait_check_at: None,
         revision: 1,
-        write_fence: 0,
+        version: 0,
         created_at: now,
         updated_at: now,
         ended_at: None,
@@ -335,7 +335,7 @@ pub async fn stop(
                     }
                 }
                 super::steps::bump(&mut next, now);
-                if !super::steps::store(&db_tx, Some(&mut *session), &run, &next, doc! {}).await? {
+                if !super::steps::store(&db_tx, Some(&mut *session), &run, &mut next, doc! {}).await? {
                     return Err(AppError::Conflict(
                         "The skill run changed; try Stop again".into(),
                     ));
@@ -521,36 +521,61 @@ pub async fn queue_resume(
     };
     let event = super::events::event(action, &run.id, run.revision + 1);
     let now = Utc::now();
-    let mut next = run.clone();
-    next.resume_pending = Some(ResumePending {
-        key: key.to_owned(),
-        kind,
-        event_id: event.id.clone(),
-    });
-    next.receipts = crate::models::assistant_skill_card::with_receipt(
-        &run.receipts,
-        crate::models::assistant_skill_card::ActionReceipt {
-            key: key.to_owned(),
-            kind: match kind {
-                ResumeKind::Resume => crate::models::assistant_skill_card::ReceiptKind::Resume,
-                ResumeKind::Retry => crate::models::assistant_skill_card::ReceiptKind::Retry,
-            },
-            outcome: RunOutcome::Queued.as_str().to_owned(),
-        },
-    );
-    super::steps::bump(&mut next, now);
     let db_tx = db.clone();
     let before = run.clone();
+    let key = key.to_owned();
+    #[cfg(test)]
+    let mut first = true;
     let mut session = db.client().start_session().await?;
     let queued = session
         .start_transaction()
         .and_run2(async move |session| {
+            #[cfg(test)]
+            let pause = std::mem::replace(&mut first, false);
             let operation: AppResult<bool> = Box::pin(async {
+                let Some(current) = db_tx
+                    .collection::<AssistantSkillRun>(RUNS)
+                    .find_one(doc! {"_id": &before.id, "user_id": &before.user_id,
+                    "conversation_id": &before.conversation_id})
+                    .session(&mut *session)
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if current.revision != before.revision {
+                    return Ok(false);
+                }
+                #[cfg(test)]
+                if pause {
+                    super::super::durable_wake_tests::after("skill_run_resume_read").await;
+                }
+                let mut next = current.clone();
+                next.resume_pending = Some(ResumePending {
+                    key: key.to_owned(),
+                    kind,
+                    event_id: event.id.clone(),
+                });
+                next.receipts = crate::models::assistant_skill_card::with_receipt(
+                    &current.receipts,
+                    crate::models::assistant_skill_card::ActionReceipt {
+                        key: key.to_owned(),
+                        kind: match kind {
+                            ResumeKind::Resume => {
+                                crate::models::assistant_skill_card::ReceiptKind::Resume
+                            }
+                            ResumeKind::Retry => {
+                                crate::models::assistant_skill_card::ReceiptKind::Retry
+                            }
+                        },
+                        outcome: RunOutcome::Queued.as_str().to_owned(),
+                    },
+                );
+                super::steps::bump(&mut next, now);
                 if !super::steps::store(
                     &db_tx,
                     Some(&mut *session),
-                    &before,
-                    &next,
+                    &current,
+                    &mut next,
                     doc! {"resume_pending": {"$exists": false}},
                 )
                 .await?

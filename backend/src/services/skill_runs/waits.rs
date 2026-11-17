@@ -280,7 +280,7 @@ async fn hold(
             db,
             session.as_deref_mut(),
             &run,
-            &next,
+            &mut next,
             doc! {"turn_id": turn, "open": true},
         )
         .await?
@@ -342,36 +342,43 @@ pub async fn bound(
         }
         return Ok(());
     }
-    let Some(run) = bound_run(db, session.as_deref_mut(), chat, run_id, turn).await? else {
-        return Ok(());
-    };
-    let mut next = run.clone();
-    let mut found = false;
-    for step in next.steps.iter_mut() {
-        let before = step.waits.len();
-        step.waits
-            .retain(|w| !(w.kind == wait_kind && w.id.as_deref() == Some(id)));
-        if step.waits.len() != before {
-            found = true;
-            if matches!(step.state, StepState::Waiting | StepState::Paused)
-                && !step.server_wait_pending()
-                && !question_pending(step)
-            {
-                step.state = StepState::Running;
-                step.running_since = Some(now);
+    for _ in 0..3 {
+        let Some(run) = bound_run(db, session.as_deref_mut(), chat, run_id, turn).await? else {
+            return Ok(());
+        };
+        let mut next = run.clone();
+        let mut found = false;
+        for step in next.steps.iter_mut() {
+            let before = step.waits.len();
+            step.waits
+                .retain(|w| !(w.kind == wait_kind && w.id.as_deref() == Some(id)));
+            if step.waits.len() != before {
+                found = true;
+                if matches!(step.state, StepState::Waiting | StepState::Paused)
+                    && !step.server_wait_pending()
+                    && !question_pending(step)
+                {
+                    step.state = StepState::Running;
+                    step.running_since = Some(now);
+                }
             }
         }
-    }
-    if found {
-        steps::bump(&mut next, now);
-        steps::store(
-            db,
-            session,
-            &run,
-            &next,
-            doc! {"turn_id": turn, "open": true},
-        )
-        .await?;
+        if found {
+            steps::bump(&mut next, now);
+            if steps::store(
+                db,
+                session.as_deref_mut(),
+                &run,
+                &mut next,
+                doc! {"turn_id": turn, "open": true},
+            )
+            .await?
+            {
+                break;
+            }
+        } else {
+            break;
+        }
     }
     Ok(())
 }
@@ -457,7 +464,7 @@ pub async fn decided_in_session(
         return Ok(());
     }
     steps::bump(&mut next, now);
-    if steps::store(db, Some(&mut *session), &run, &next, doc! {}).await? {
+    if steps::store(db, Some(&mut *session), &run, &mut next, doc! {}).await? {
         steps::clear_marker(db, Some(session), &next).await?;
     }
     Ok(())

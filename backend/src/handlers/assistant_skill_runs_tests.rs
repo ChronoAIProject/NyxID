@@ -43,6 +43,9 @@ mod stop;
 #[path = "assistant_skill_runs_marker_tests.rs"]
 mod marker;
 
+#[path = "assistant_skill_runs_version_tests.rs"]
+mod version;
+
 #[path = "assistant_skill_runs_receipt_tests.rs"]
 mod receipt;
 

@@ -608,26 +608,25 @@ pub(super) fn model_fixture(collection: &str) -> Document {
 }
 
 #[test]
-fn skill_run_write_fence_survives_model_roundtrip_but_is_not_exported() {
+fn skill_run_internal_version_survives_model_roundtrip_but_is_not_exported() {
     let collection = crate::models::assistant_skill_run::COLLECTION_NAME;
     let mut row = model_fixture(collection);
-    assert!(!row.contains_key("write_fence"));
-    assert!(!fields_for(collection).unwrap().contains(&"write_fence"));
+    assert_eq!(row.get_i64("version"), Ok(0));
+    assert!(!fields_for(collection).unwrap().contains(&"version"));
     let revision = row.get_i64("revision").unwrap();
-    row.insert("write_fence", 7_i64);
+    row.insert("version", 7_i64);
     let stored = stored_fixture(collection, &row).unwrap();
-    assert_eq!(stored.get_i64("write_fence"), Ok(7));
+    assert_eq!(stored.get_i64("version"), Ok(7));
     assert_eq!(stored.get_i64("revision"), Ok(revision));
     assert!(
         safe_item(&stored, fields_for(collection).unwrap())
-            .get("write_fence")
+            .get("version")
             .is_none()
     );
-    row.insert("write_fence", 0_i64);
-    assert!(
-        !stored_fixture(collection, &row)
-            .unwrap()
-            .contains_key("write_fence")
+    row.remove("version");
+    assert_eq!(
+        stored_fixture(collection, &row).unwrap().get_i64("version"),
+        Ok(0)
     );
 }
 
