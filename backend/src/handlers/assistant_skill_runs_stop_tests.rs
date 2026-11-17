@@ -1303,3 +1303,65 @@ async fn skill_stop_retries_conversation_cancel_after_failed_node_delivery() {
     peer.abort();
     h.finish().await;
 }
+
+#[tokio::test]
+async fn owned_watch_of_a_run_evicted_by_retention_never_publishes() {
+    for durable in [true, false] {
+        let h = setup(
+            "skill_runs_evicted_watch",
+            crate::models::assistant_settings::AccessMode::Nyxmode,
+        )
+        .await;
+        wake_path(&h, durable).await;
+        let (row, run) = bound_run(&h).await;
+        let authority = chat(&h, &row.id).await;
+        let original = run_of(&h, &row.id, &run).await;
+        let card = skill_runs::cards::get(&h.state.db, OWNER, &row.id, &original.card_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let link = new_link(&h).await;
+        press_stop(&h, &row, &run).await;
+        // The in-flight call still holds the authority captured before Stop.
+        crate::handlers::nyxbot::watch_connect_link(
+            &h.state.db,
+            OWNER,
+            &row.id,
+            &link,
+            crate::services::nyxbot_watch_service::ReportProvenance::from_chat(&authority),
+            skill_runs::waits::marks_link_watch(&authority),
+        )
+        .await
+        .unwrap();
+        for _ in 0..crate::models::assistant_skill_run::MAX_PER_THREAD {
+            let next = skill_runs::runs::new_run(
+                &card,
+                &uuid::Uuid::new_v4().to_string(),
+                authority.turn_id.as_deref().unwrap(),
+                StartKind::Button,
+                chrono::Utc::now(),
+            );
+            crate::services::transaction_service::run_db_only(&h.state.db, &next, |tx, next| {
+                Box::pin(async { skill_runs::runs::insert_in_session(&h.state.db, tx, next).await })
+            })
+            .await
+            .unwrap();
+            skill_runs::runs::stop(&h.state.db, OWNER, &row.id, &next.id)
+                .await
+                .unwrap();
+        }
+        assert!(
+            skill_runs::runs::get(&h.state.db, OWNER, &row.id, &run)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        completed(&h, &link).await;
+        crate::handlers::nyxbot::process_watches(&h.state)
+            .await
+            .unwrap();
+        assert_eq!(watch_row(&h, &link).await.get_str("status"), Ok("retired"));
+        assert!(!continuation_queued(&h, &row, &link).await);
+        h.finish().await;
+    }
+}

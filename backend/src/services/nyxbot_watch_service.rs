@@ -89,7 +89,8 @@ pub fn watch_event(watch: &NyxbotWatch, kind: &str, text: String) -> AgentEvent 
 }
 
 /// Fence publication against cancellation even when the watch was inserted
-/// after Stop, before its step wait was recorded. The increment creates a
+/// after Stop, before its step wait was recorded, or its run was evicted.
+/// An owned watch without its run cannot publish. The increment creates a
 /// real write conflict with every cancellation; no visible revision changes.
 /// Unowned watches add no command and retain their existing path.
 pub(crate) async fn retire_cancelled_run_watch(
@@ -105,8 +106,8 @@ pub(crate) async fn retire_cancelled_run_watch(
             doc! {"_id": run_id, "user_id": &watch.user_id, "conversation_id": &watch.conversation_id},
             doc! {"$inc": {"version": 1_i64}},
         ).session(&mut *tx).await?;
-    if !run.as_ref().is_some_and(|run| {
-        run.get_str("state").ok() == Some("cancelled") && run.get_bool("open").ok() != Some(true)
+    if run.as_ref().is_some_and(|run| {
+        run.get_str("state").ok() != Some("cancelled") || run.get_bool("open").ok() == Some(true)
     }) {
         return Ok(false);
     }
