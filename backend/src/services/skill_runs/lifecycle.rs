@@ -563,8 +563,8 @@ async fn in_flight(db: &Database, limit: i64) -> AppResult<()> {
 
 /// Old replicas rewrite conversations without the skill markers; restore them
 /// from the records. One batch of open runs (walked by `conversation_id` on
-/// the open-run index) is compared with its conversations in one read, and
-/// only a mismatch is written.
+/// the open-run index) is compared with its conversations in one read; only
+/// a mismatch is repaired, by [`restore_run_marker`].
 async fn restore_run_markers(db: &Database, limit: i64) -> AppResult<()> {
     let open: Vec<Document> = db
         .collection::<Document>(RUNS)
@@ -628,16 +628,92 @@ async fn restore_run_markers(db: &Database, limit: i64) -> AppResult<()> {
         {
             continue;
         }
-        db.collection::<Document>(CONVERSATIONS)
-            .update_one(
-                doc! {"_id": conversation, "user_id": owner, "$or": [
-                    {"open_skill_run_id": {"$ne": id}}, {"skill_activity": {"$ne": true}},
-                ]},
-                doc! {"$set": {"open_skill_run_id": id, "skill_activity": true}},
-            )
-            .await?;
+        restore_run_marker(db, owner, conversation, id).await?;
     }
     Ok(())
+}
+
+/// Repair one thread's marker for `run_id` in a transaction that re-reads
+/// the run and the conversation: the marker is set only while that run is
+/// still open and the conversation names no other open run, so a valid
+/// marker is never replaced. A run started (or a marker cleared) after the
+/// transaction's reads writes the same conversation, so the repair conflicts
+/// and retries against what is there now.
+async fn restore_run_marker(
+    db: &Database,
+    owner: &str,
+    conversation: &str,
+    run_id: &str,
+) -> AppResult<()> {
+    let context = (
+        db.clone(),
+        owner.to_owned(),
+        conversation.to_owned(),
+        run_id.to_owned(),
+    );
+    #[cfg(test)]
+    let mut first = true;
+    crate::services::transaction_service::run_db_only(
+        db,
+        &context,
+        move |session, (db, owner, conversation, run_id)| {
+            #[cfg(test)]
+            let pause = std::mem::replace(&mut first, false);
+            Box::pin(async move {
+                let open = |id: &str| {
+                    doc! {"_id": id, "user_id": owner, "conversation_id": conversation,
+                    "open": true}
+                };
+                let runs = db.collection::<Document>(RUNS);
+                if runs
+                    .find_one(open(run_id))
+                    .projection(doc! {"_id": 1})
+                    .session(&mut *session)
+                    .await?
+                    .is_none()
+                {
+                    return Ok(());
+                }
+                let Some(row) = db
+                    .collection::<Document>(CONVERSATIONS)
+                    .find_one(doc! {"_id": conversation, "user_id": owner})
+                    .projection(doc! {"skill_activity": 1, "open_skill_run_id": 1})
+                    .session(&mut *session)
+                    .await?
+                else {
+                    return Ok(());
+                };
+                let named = row.get_str("open_skill_run_id").ok();
+                if named == Some(run_id.as_str()) && row.get_bool("skill_activity").ok() == Some(true)
+                {
+                    return Ok(());
+                }
+                if let Some(other) = named.filter(|other| *other != run_id.as_str())
+                    && runs
+                        .find_one(open(other))
+                        .projection(doc! {"_id": 1})
+                        .session(&mut *session)
+                        .await?
+                        .is_some()
+                {
+                    return Ok(());
+                }
+                #[cfg(test)]
+                if pause {
+                    crate::services::durable_wake_tests::after("skill_run_marker_read").await;
+                }
+                db.collection::<Document>(CONVERSATIONS)
+                    .update_one(
+                        doc! {"_id": conversation, "user_id": owner},
+                        doc! {"$set": {"open_skill_run_id": run_id.as_str(), "skill_activity": true}},
+                    )
+                    .session(&mut *session)
+                    .await?;
+                Ok(())
+            })
+        },
+    )
+    .await
 }
 
 /// The next `limit` distinct card-holding threads after `after`, ascending.

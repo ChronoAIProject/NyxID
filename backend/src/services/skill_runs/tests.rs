@@ -1611,6 +1611,79 @@ async fn the_sweep_restores_markers_old_writers_dropped() {
     f.state.db.drop().await.unwrap();
 }
 
+/// The marker walk read run R1 open with its marker dropped by an old
+/// writer. Before its repair writes, the owner stops R1 and starts R2. The
+/// repair re-reads both in its transaction (R2's start wrote the same
+/// conversation, so the repair retries) and leaves R2's marker; a later walk
+/// never replaces it either.
+#[tokio::test]
+async fn the_marker_repair_never_replaces_the_marker_of_a_run_started_meanwhile() {
+    let (f, ornn) = ready("skill_cards_marker_race", &[RESEARCH, FIRECRAWL]).await;
+    let first_card = id(
+        &propose(&f, &ornn, json!({"skill": RESEARCH, "reason": "Fits"}))
+            .await
+            .unwrap(),
+        0,
+    );
+    owner_turn(&f, "start research-to-github-issue").await;
+    let first = start_reply(&f, &ornn, &first_card).await.unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut legacy = bson::to_document(&row(&f).await).unwrap();
+    legacy.remove("skill_activity");
+    legacy.remove("open_skill_run_id");
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME)
+        .replace_one(doc! {"_id": &f.row.id}, legacy)
+        .await
+        .unwrap();
+    let second = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+    let started = second.clone();
+    crate::services::durable_wake_tests::resume_after(
+        "skill_run_marker_read",
+        lifecycle::sweep_markers(&f.state.db, lifecycle::SWEEP_LIMIT),
+        async {
+            runs::stop(&f.state.db, &f.owner, &f.row.id, &first)
+                .await
+                .unwrap()
+                .unwrap();
+            owner_turn(&f, "something else then").await;
+            let card_id = id(
+                &propose(&f, &ornn, json!({"skill": FIRECRAWL, "reason": "Next"}))
+                    .await
+                    .unwrap(),
+                0,
+            );
+            owner_turn(&f, "start firecrawl-via-nyxid").await;
+            let run = start_reply(&f, &ornn, &card_id).await.unwrap()["run_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                row(&f).await.open_skill_run_id.as_deref(),
+                Some(run.as_str())
+            );
+            *started.lock().await = run;
+        },
+    )
+    .await;
+    let second = second.lock().await.clone();
+    assert_ne!(second, first);
+    let after = row(&f).await;
+    assert!(after.skill_activity);
+    assert_eq!(after.open_skill_run_id.as_deref(), Some(second.as_str()));
+    lifecycle::sweep_markers(&f.state.db, lifecycle::SWEEP_LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(
+        row(&f).await.open_skill_run_id.as_deref(),
+        Some(second.as_str())
+    );
+    f.state.db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn erasure_and_deletion_remove_cards_and_runs() {
     let (f, ornn) = ready("skill_cards_erasure", &[RESEARCH]).await;

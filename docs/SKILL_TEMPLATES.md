@@ -283,7 +283,12 @@ with the first step running.
 - **Thread marker.** Every write that ends a run clears the thread's
   open-run marker in the same transaction. Resume and Retry reuse the run's
   ID and set the marker again, so no later, separate clear can remove the
-  next attempt's marker.
+  next attempt's marker. Older replicas drop the markers when they rewrite
+  a conversation; the maintenance sweep restores the marker in a
+  transaction that re-reads the run and the conversation, sets it only
+  while that run is still open and the conversation names no other open
+  run, and never replaces a valid marker (a run started meanwhile writes
+  the same conversation, so the repair retries against it).
 - **Binding.** An eligible owner turn (the owner's message in the app or the
   private bot chat, or a NyxID event) admitted with the flag on and the fleet
   ready becomes the only turn that may update the thread's open run. Turns
