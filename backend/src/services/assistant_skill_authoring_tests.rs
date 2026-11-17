@@ -22,6 +22,9 @@ mod validation_regressions;
 #[path = "assistant_learning_recovery_tests.rs"]
 mod recovery;
 
+#[path = "assistant_skill_authoring_card_tests.rs"]
+mod own_skill_cards;
+
 fn input(agent: &str) -> Value {
     json!({"scope":{"status":"complete","omissions":[]},"agent":agent,"name":"weekly-review","description":"Prepare a weekly review", "skill_md":"# Weekly review\n1. Check outstanding work.\n2. Write a concise report.","files":[{"path":"references/checklist.md","content":"Verify dates before publishing."}]})
 }
