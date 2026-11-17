@@ -1460,9 +1460,12 @@ async fn owned_legacy_watch_stays_pending_when_protected_queue_is_full_then_publ
             .pending_events
             .is_empty()
     );
-    crate::handlers::nyxbot::process_watches(&h.state)
-        .await
-        .unwrap();
+    // Inspect the committed event before the wake worker can consume it.
+    crate::services::durable_wake_tests::drop_after(
+        "watch_settled",
+        crate::handlers::nyxbot::process_watches(&h.state),
+    )
+    .await;
     assert_eq!(watch_row(&h, &link).await.get_str("status"), Ok("done"));
     let before = engine::get(&h.state.db, OWNER, &row.id)
         .await
