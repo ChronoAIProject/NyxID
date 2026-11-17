@@ -371,11 +371,16 @@ not offered.
   later still connects the service for the owner but wakes nothing; a link
   completion racing the cancellation either has its wake dropped or finds its
   watch retired. Other watches, notifications and action cards are
-  untouched. When a run's step starts waiting on a link, the link's watch is
-  marked (`skill_run_wait`); on the legacy wake path (before
-  `assistant:durable-wakes-v1` readiness) only marked watches settle and
-  queue their wake in one transaction; every other watch keeps its previous
-  publication.
+  untouched. A link handed out by a turn bound to an open run gets its watch
+  marked in the watch's own insert (`skill_run_wait`, from the turn's
+  markers already in memory: no extra read, no second write); the step's
+  wait is recorded afterwards through the same gate, so no unmarked watch
+  can carry a run's wait. On the legacy wake path (before
+  `assistant:durable-wakes-v1` readiness) a marked watch settles and queues
+  its wake in one transaction, under an ID the Stop can drop; a marked watch
+  no step waits on is published the same way and wakes the thread as
+  before. Unmarked watches (threads without a bound run, rows written
+  before this change) keep their previous publication byte for byte.
 - **Resume** continues a paused or stopped run at its first unfinished step;
   **Retry** does the same for a failed run. Both recheck the exact pins and
   the person's access the way Start does (a mismatch answers `stale` with a

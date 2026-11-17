@@ -2643,6 +2643,7 @@ pub(crate) async fn watch_connect_link(
     conversation_id: &str,
     connect_link_id: &str,
     provenance: crate::services::nyxbot_watch_service::ReportProvenance,
+    skill_run_wait: bool,
 ) -> AppResult<()> {
     let link = db
         .collection::<crate::models::connect_link::ConnectLink>(
@@ -2654,7 +2655,7 @@ pub(crate) async fn watch_connect_link(
     let now = Utc::now();
     let invocation_id = provenance.invocation_id.clone();
     let watch = NyxbotWatch {
-        skill_run_wait: false,
+        skill_run_wait,
         wake_claim: None,
         source_connect_link_id: None,
         source_turn_id: None,
@@ -2712,21 +2713,12 @@ async fn claim(
 }
 
 async fn settle(state: &AppState, watch: &NyxbotWatch, error: Option<&'static str>) {
-    settle_checked(state, watch, error).await;
-}
-
-/// [`settle`], reporting whether it moved the watch (`None` on a store error).
-async fn settle_checked(
-    state: &AppState,
-    watch: &NyxbotWatch,
-    error: Option<&'static str>,
-) -> Option<bool> {
     let mut filter = watch_snapshot(watch);
     filter.insert("status", watch.status.clone());
     if let Some(claim) = &watch.wake_claim {
         filter.insert("wake_claim.id", claim.id.clone());
     }
-    state
+    let _ = state
         .db
         .collection::<NyxbotWatch>(WATCHES)
         .update_one(
@@ -2734,22 +2726,7 @@ async fn settle_checked(
             doc! {"$set": {"status": if error.is_some() { "failed" } else { "done" },
             "last_error": error}},
         )
-        .await
-        .ok()
-        .map(|result| result.modified_count == 1)
-}
-
-/// A skill run's Stop retired this watch (#2331): its continuation must not
-/// be published. Read only after a settlement found the watch changed.
-async fn retired(state: &AppState, watch: &NyxbotWatch) -> bool {
-    state
-        .db
-        .collection::<bson::Document>(WATCHES)
-        .find_one(doc! {"_id": &watch.id, "user_id": &watch.user_id,
-        "status": crate::services::skill_runs::runs::RETIRED_WATCH})
-        .projection(doc! {"_id": 1})
-        .await
-        .is_ok_and(|row| row.is_some())
+        .await;
 }
 
 async fn settle_and_wake(
@@ -2784,10 +2761,11 @@ async fn settle_and_wake(
             .await;
         }
     } else if watch.kind == "connect_link" && watch.skill_run_wait {
-        // A skill run's step waits on this link, so its Stop may retire this
-        // continuation (#2331): settling the watch and queuing its event
-        // commit together, under an ID the Stop can find. Every other watch
-        // keeps the publication below.
+        // Born marked: a turn bound to an open skill run handed out this
+        // link, so the run's Stop may retire its continuation (#2331).
+        // Settling the watch and queuing its event commit together, under an
+        // ID the Stop can find. Every unmarked watch keeps the publication
+        // below.
         let mut event = crate::services::nyxbot_watch_service::watch_event(watch, kind, text);
         event.id = format!("watch:{}:legacy", watch.id);
         if !crate::services::nyxbot_watch_service::settle_and_publish(
@@ -2806,12 +2784,7 @@ async fn settle_and_wake(
         ))
         .await;
     } else {
-        if settle_checked(state, watch, error).await == Some(false)
-            && watch.kind == "connect_link"
-            && retired(state, watch).await
-        {
-            return Ok(());
-        }
+        settle(state, watch, error).await;
         #[cfg(test)]
         crate::services::durable_wake_tests::after("watch_settled").await;
         // A notification can start a complete assistant turn. Box its future

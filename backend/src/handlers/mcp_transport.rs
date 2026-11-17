@@ -6486,12 +6486,15 @@ async fn handle_meta_connect(
                         .and_then(|value| value.as_str())
                         .map(str::to_owned),
                 ) {
+                    // A turn bound to an open skill run marks the watch in
+                    // its insert (#2331), from the markers already in memory.
                     match super::nyxbot::watch_connect_link(
                         &state.db,
                         &chat.user_id,
                         &chat.conversation_id,
                         &link_id,
                         crate::services::nyxbot_watch_service::ReportProvenance::from_chat(chat),
+                        crate::services::skill_runs::waits::marks_link_watch(chat),
                     )
                     .await
                     {

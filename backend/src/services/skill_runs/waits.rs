@@ -292,21 +292,6 @@ async fn hold(
     let Some(run_id) = held else {
         return Ok(());
     };
-    if kind == WaitKind::ConnectLink {
-        // The run's Stop may retire this link's continuation: its watch is
-        // published fenced on the legacy wake path (`skill_run_wait`).
-        let watches =
-            db.collection::<Document>(crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME);
-        let tag = watches.update_many(
-            doc! {"user_id": &chat.user_id, "conversation_id": &chat.conversation_id,
-            "kind": "connect_link", "connect_link_id": id},
-            doc! {"$set": {"skill_run_wait": true}},
-        );
-        match session.as_deref_mut() {
-            Some(session) => tag.session(session).await?,
-            None => tag.await?,
-        };
-    }
     if kind == WaitKind::Acknowledgement {
         let acks = db.collection::<Document>(ACKS);
         let link = acks.update_one(
@@ -391,8 +376,19 @@ pub async fn bound(
     Ok(())
 }
 
-/// After `nyxid__connect_service` hands out a hosted link (and its watch is
-/// recorded): the link holds the bound run's current step.
+/// Whether a connect-link watch `chat` creates is born marked
+/// (`skill_run_wait`): its turn is bound to an open run, so the run's step
+/// may wait on the link and a Stop may retire its continuation. Decided from
+/// the markers already in memory (no read), by the same gate [`connect_link`]
+/// requires before it records a wait, so every watch a wait can name is
+/// marked in its own insert.
+pub fn marks_link_watch(chat: &ChatAuthority) -> bool {
+    gate(chat).is_some()
+}
+
+/// After `nyx__connect_service` hands out a hosted link (and its watch is
+/// recorded, marked by [`marks_link_watch`]): the link holds the bound run's
+/// current step.
 pub async fn connect_link(db: &Database, chat: &ChatAuthority, link_id: &str) -> AppResult<()> {
     if gate(chat).is_none() {
         return Ok(());
