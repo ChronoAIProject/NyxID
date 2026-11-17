@@ -1813,14 +1813,6 @@ pub async fn stop(
 ) -> AppResult<StatusCode> {
     let user_id = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user_id).await?;
-    Box::pin(stop_thread(&state, &user_id, &id)).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// The chat Stop sequence for a thread's live turn (also used by a skill
-/// run's Stop when its turn is still working).
-pub(crate) async fn stop_thread(state: &AppState, user_id: &str, id: &str) -> AppResult<()> {
-    let (state, user_id, id) = (state.clone(), user_id.to_owned(), id.to_owned());
     match engine::request_stop_target(&state.db, &user_id, &id).await? {
         engine::StopTarget::Scoped(snapshot) => {
             super::mcp_transport::async_operations::drain_cancellations(&state, &user_id, &id)
@@ -1846,7 +1838,7 @@ pub(crate) async fn stop_thread(state: &AppState, user_id: &str, id: &str) -> Ap
             super::machine_cancel::conversation(&state, &user_id, &id).await?;
         }
     }
-    Ok(())
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn delete(
