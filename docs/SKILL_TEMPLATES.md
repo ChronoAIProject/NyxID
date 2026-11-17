@@ -474,13 +474,17 @@ cards, Start, Refresh, Resume, Retry and the three tools) also needs the
    ignore them and show the stored action sentence.
 3. Pilot with a personal override for `assistant:skill-runs`.
 
-Cost with the flag on: a thread that is not the owner's own eligible thread
-(groups, automations, shared and organization agents, guests and the rest)
-issues no skill-run command at all, not even a readiness read. In the
-owner's own thread, preparing a turn reads fleet readiness once (the
-guidance is part of the thread's stable instructions) and listing its tools
-reads it once more; cards and runs are read only once the thread has skill
-activity.
+Cost: with the flag off, no thread issues a skill-run command. With the
+flag on, a thread that is not the owner's own eligible thread (groups,
+automations, shared and organization agents, guests and the rest) issues
+exactly the commands it issues with the flag off, not even a readiness read.
+Only in the owner's own eligible thread, and only with the flag on, a turn
+adds two fleet-readiness reports: one when the turn is prepared (the
+guidance is part of the thread's stable instructions) and one when its
+tools are listed. Cards and runs are read only once the thread has skill
+activity. The test
+`flag_on_turns_add_readiness_reads_only_in_the_owners_eligible_thread`
+pins these reads.
 
 The acceptance flow needs template-format skills published in Ornn:
 `research-to-github-issue` and its two dependencies. Publishing them happens
