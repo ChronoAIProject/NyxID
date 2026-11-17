@@ -250,8 +250,14 @@ transient Ornn failure changes nothing.
   access. The run starts by itself once that exact pin is attached; a
   declined, expired or different attachment closes the card with a fixed code.
 
-Buttons send an `idempotency_key` (a UUID). Pressing again with the same key
-returns the original outcome and changes nothing.
+Buttons send an `idempotency_key` (a UUID). The card or run that accepts a
+Start, Add & start, Refresh, Resume or Retry keeps a receipt of it (the key,
+the kind of action and the original outcome; the newest eight per card or
+run). Pressing again with the same key returns that original outcome and
+changes nothing, whatever happened since: after the action was admitted,
+after a Stop, after an attach failure that put the card back to open, or
+after later presses with other keys. A key already used for another kind of
+action is refused (`409`). A new key is a new press.
 
 ## Runs and steps
 
@@ -274,6 +280,10 @@ with the first step running.
   agent reported, never proof that an action succeeded. Detail-only updates
   become visible at most once per run every two seconds; a later one inside
   the window is held and shown when the window ends.
+- **Thread marker.** Every write that ends a run clears the thread's
+  open-run marker in the same transaction. Resume and Retry reuse the run's
+  ID and set the marker again, so no later, separate clear can remove the
+  next attempt's marker.
 - **Binding.** An eligible owner turn (the owner's message in the app or the
   private bot chat, or a NyxID event) admitted with the flag on and the fleet
   ready becomes the only turn that may update the thread's open run. Turns
@@ -323,8 +333,29 @@ not offered.
 ## Stop, Resume and Retry
 
 - **Stop** cancels the run and its running, waiting and paused steps, drops a
-  queued Resume or Retry and stops the run's live turn. It works with the flag
-  off and without fleet readiness. Nothing resumes by itself.
+  queued Resume or Retry and, when the run is bound to a turn, asks exactly
+  that turn to stop: the stop request commits in the same transaction that
+  cancels the run, fenced on the turn's ID, so a turn that settled and was
+  replaced meanwhile is never stopped. The rest of that turn's cancellation
+  (its execution-permission task, the async watches, pending generated files
+  and machine jobs it issued, and its forced settlement) follows, keyed to
+  the same turn and recorded on the run until it has run (`turn_stop`); a
+  repeated Stop of the ended run, or the maintenance sweep, completes it. It
+  works with the flag off and without fleet readiness.
+- **Nothing resumes by itself.** Every path that cancels a run (its Stop,
+  the chat's Stop of the turn it is bound to, its agent destroyed, its pin
+  gone when the next turn is admitted) also retires the run's own
+  continuation in the cancelling transaction: the watches of the hosted
+  connect links its unfinished steps were waiting for, and any wake already
+  queued for them (or being admitted with that turn). Finishing such a link
+  later still connects the service for the owner but wakes nothing; a link
+  completion racing the cancellation either has its wake dropped or finds its
+  watch retired. Other watches, notifications and action cards are
+  untouched. When a run's step starts waiting on a link, the link's watch is
+  marked (`skill_run_wait`); on the legacy wake path (before
+  `assistant:durable-wakes-v1` readiness) only marked watches settle and
+  queue their wake in one transaction; every other watch keeps its previous
+  publication.
 - **Resume** continues a paused or stopped run at its first unfinished step;
   **Retry** does the same for a failed run. Both recheck the exact pins and
   the person's access the way Start does (a mismatch answers `stale` with a
@@ -407,6 +438,14 @@ cards, Start, Refresh, Resume, Retry and the three tools) also needs the
    ignore them and show the stored action sentence.
 3. Pilot with a personal override for `assistant:skill-runs`.
 
+Cost with the flag on: a thread that is not the owner's own eligible thread
+(groups, automations, shared and organization agents, guests and the rest)
+issues no skill-run command at all, not even a readiness read. In the
+owner's own thread, preparing a turn reads fleet readiness once (the
+guidance is part of the thread's stable instructions) and listing its tools
+reads it once more; cards and runs are read only once the thread has skill
+activity.
+
 The acceptance flow needs template-format skills published in Ornn:
 `research-to-github-issue` and its two dependencies. Publishing them happens
 outside this repository.
@@ -418,7 +457,9 @@ without Start, Refresh, Resume or Retry; **Not now** and **Stop** keep
 working. Changing the flag changes the stable instructions, so an existing
 conversation's upstream context resets once.
 
-To roll back a binary: turn the flag off, Stop or wait out every open run and
-let queued skill actions drain, then roll back. Old binaries ignore the new
-fields; a run left bound to a turn an old binary settled is ended as
-`turn_lost` once a current binary sees it.
+To roll back a binary: turn the flag off, Stop or wait out every open run,
+let queued skill actions drain and let the sweep finish every outstanding
+turn stop (no run with `turn_stop` left), then roll back. Old binaries ignore
+the new fields (`turn_stop`, `receipts`) and never select a `retired` watch;
+a run left bound to a turn an old binary settled is ended as `turn_lost`
+once a current binary sees it.
