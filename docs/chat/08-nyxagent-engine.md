@@ -2701,6 +2701,31 @@ Owner turns in the owner's own private thread with their personal agent add:
   completed call identities to `ActiveTurn.retry_digests`, so an identical
   call is refused with `retry_duplicate_action` as for owner Retry.
 
+Run Stop commits cancellation, the exact bound turn's stop flag and, for
+an enrolled turn, execution-task revocation in one transaction. Post-commit
+forced settlement, async-operation and pending-generated-file cleanup are best
+effort and keyed to that turn; async operations from earlier turns survive.
+Machine cleanup fences on the bound turn: if still active, chat Stop's
+conversation-wide Cancel also reaches earlier background jobs; otherwise only
+jobs issued by the bound turn are cancelled. Repeated Stop re-sends cleanup
+while that flagged turn is active; after it ends the answer is `already_ended`.
+Replacement between the fenced update and node dispatch remains the same
+window chat Stop has. Shutdown drain, forced settlement, lost-turn reclaim
+and direct voice-tool turns do not run runtime machine cleanup, on main or
+here; cancellation does not promise delivery to all nodes on every path.
+
+A connect-link watch is born with its `skill_run_id` from the bound turn's
+markers. Run cancellation retires watches by that ownership and removes their
+queued wakes in the same transaction, even before wait registration. Both
+legacy and durable publication check the owned run transactionally; a cancelled
+run retires a late-inserted watch without queuing a wake. Open, done, failed or
+resumed runs publish normally. Watches without a run owner keep the existing
+path. A helper invoked explicitly by a test does not prove crash recovery.
+
+Clients retain `{key, revision}` together after a network failure. A new press
+can legitimately answer `changed` when a visible write occurs after the
+client's read; the answer contains the latest record and a second press works.
+
 History (`GET /conversations/{id}`) adds, only for threads with skill
 activity:
 

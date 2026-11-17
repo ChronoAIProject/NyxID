@@ -263,7 +263,10 @@ has no receipt for (a new press, or a key whose receipt was evicted by eight
 later accepted actions) acts only when its `revision` is the record's
 current one; otherwise the answer is the fixed outcome `changed` (200,
 nothing moved, nothing queued), which clients show as "This changed. Check
-the latest state and try again." There is no other fallback.
+the latest state and try again." There is no other fallback. Clients retain
+the original `{key, revision}` pair after a network failure. A legitimate new press can answer `changed`
+when a visible write lands between the client read and the press. The answer
+carries the latest record; after checking it, a second press works.
 
 ## Runs and steps
 
@@ -291,8 +294,9 @@ with the first step running.
   ID and set the marker again, so no later, separate clear can remove the
   next attempt's marker. Older replicas drop the markers when they rewrite
   a conversation; the maintenance sweep restores the marker in a
-  transaction that re-reads the run and the conversation, sets it only
-  while that run is still open and the conversation names no other open
+  transaction that re-reads the run and the conversation, writes an internal
+  run fence (without a visible revision bump) to contend with terminal
+  transitions, sets it only while that run is still open and the conversation names no other open
   run, and never replaces a valid marker (a run started meanwhile writes
   the same conversation, so the repair retries against it).
 - **Binding.** An eligible owner turn (the owner's message in the app or the
@@ -345,53 +349,41 @@ not offered.
 
 - **Stop** cancels the run and its running, waiting and paused steps and
   drops a queued Resume or Retry. It works with the flag off and without
-  fleet readiness. When the run is bound to a turn:
-  - The one durable fact is the stop flag on the exact bound turn, set in
-    the transaction that cancels the run (fenced on the turn's ID, so a turn
-    that settled and was replaced meanwhile is never flagged).
-  - After the commit, the same transport cancellation the chat Stop runs
-    runs, keyed to that exact turn, best effort: its execution-permission
-    task and forced settlement while it still holds the conversation, and
-    the async watches, pending generated files and machine work it issued
-    (its stored node list, or the one it settled with).
-  - There is no `turn_stop` record, no sweep for it and no index. A repeated
-    Stop on an ended run reruns the exact-turn cancellation when that turn
-    is still the conversation's active turn with its stop flag set;
-    otherwise it answers `already_ended`.
-  - If the process dies after the commit, the flagged turn ends as
-    `cancelled` through the existing paths (its worker sees the flag, or the
-    forced or orphan settlement records it) and its own cleanup cancels its
-    machine work.
+  fleet readiness. The run cancellation, the exact bound turn's stop flag
+  and, for an enrolled turn, its execution-task revocation commit together:
+  root cancellation and epoch, descendant stop flags, pending proposals,
+  acknowledgements and queued task events. A replaced turn is never flagged.
+  After commit, best effort and keyed to that turn, Stop schedules forced
+  settlement and cancels that turn's async operations and pending generated
+  files. Async operations started by earlier turns are not cancelled.
+  Machine cleanup atomically checks the turn fence: while the bound turn is
+  still active it uses chat Stop's conversation-wide Cancel, including
+  background jobs from earlier turns; otherwise it cancels only jobs issued
+  by that turn. A repeated run Stop re-sends Cancel while its flagged turn
+  is still active, including after failed delivery left a detached job.
+  After the bound turn ends, repeated run Stop answers `already_ended`.
+  A turn replaced between the fenced update and node dispatch is the same
+  window chat Stop has (chat Stop itself has no turn fence).
 
-  This is at least what the chat Stop guarantees in each case. After a crash
-  following the commit, both leave only the flag on the turn; the chat
-  Stop's flag is its own single write. If a replacement turn was admitted
-  before the cancellation, the run's Stop never flags it or touches its work,
-  while the legacy chat Stop cancels every watch and machine job in the
-  conversation. A repeated Stop cancels the bound turn again while it is
-  still stopping. Once that turn has ended, a repeated run Stop does nothing
-  (`already_ended`); a repeated chat Stop would cancel every remaining watch
-  in the conversation, so it stays the owner's way to clear watches left by
-  a crash.
-- **Nothing resumes by itself.** Every path that cancels a run (its Stop,
-  the chat's Stop of the turn it is bound to, its agent destroyed, its pin
-  gone when the next turn is admitted) also retires the run's own
-  continuation in the cancelling transaction: the watches of the hosted
-  connect links its unfinished steps were waiting for, and any wake already
-  queued for them (or being admitted with that turn). Finishing such a link
-  later still connects the service for the owner but wakes nothing; a link
-  completion racing the cancellation either has its wake dropped or finds its
-  watch retired. Other watches, notifications and action cards are
-  untouched. A link handed out by a turn bound to an open run gets its watch
-  marked in the watch's own insert (`skill_run_wait`, from the turn's
-  markers already in memory: no extra read, no second write); the step's
-  wait is recorded afterwards through the same gate, so no unmarked watch
-  can carry a run's wait. On the legacy wake path (before
-  `assistant:durable-wakes-v1` readiness) a marked watch settles and queues
-  its wake in one transaction, under an ID the Stop can drop; a marked watch
-  no step waits on is published the same way and wakes the thread as
-  before. Unmarked watches (threads without a bound run, rows written
-  before this change) keep their previous publication byte for byte.
+  There is no extra stop record or recovery sweep. Runtime cleanup runs only
+  when its execution select ends `cancelled` and main's platform/invocation
+  guard permits it (including a snapshot with no active turn). Shutdown
+  drain, forced settlement, lost-turn reclaim and direct voice-tool turns
+  do not run this cleanup, on main or here. Durable cancellation does not
+  guarantee node delivery or cleanup on every path. A test explicitly calling
+  the helper after a commit proves that helper, not crash recovery.
+- **Nothing resumes by itself.** Every path that cancels a run (run Stop,
+  chat Stop of its bound turn, agent destroyed, pin gone at admission)
+  retires its connect-link watches and queued `watch:{id}:...` events in
+  the cancelling transaction. Each such watch carries `skill_run_id` from
+  its insert, using the bound turn's in-memory markers and the same gate as
+  wait registration. Its ownership does not depend on a step wait being
+  recorded. Both legacy settlement/publication and durable-wake publication
+  fence on the owned run inside their transaction. If the run is cancelled,
+  the watch retires and queues nothing, including a watch inserted after
+  Stop committed. Open, done, failed and resumed runs publish as before.
+  Link completion still connects the service; unowned watches, notifications
+  and action cards retain their ordinary behavior.
 - **Resume** continues a paused or stopped run at its first unfinished step;
   **Retry** does the same for a failed run. Both recheck the exact pins and
   the person's access the way Start does (a mismatch answers `stale` with a
@@ -449,7 +441,10 @@ conversation, with group cleanup, and in personal erasure (both are
 registered in `personal_data_registry` with exact `user_id` ownership and
 local-inventory erasure). The person's account export includes them in its
 `assistant` section: a card's status, reason and outline copy, and a run's
-state and its steps' titles, states and details.
+state and its steps' titles, states, details and visible outcome codes. Both
+include the skill's public name and version. Step arrays keep aligned
+positions with explicit nulls for absent fields; internal receipts, hashes,
+turn IDs and event IDs are excluded.
 
 ## Privacy and audit
 
