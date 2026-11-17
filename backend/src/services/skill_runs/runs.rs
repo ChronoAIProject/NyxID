@@ -72,6 +72,7 @@ pub fn new_run(
         detail_at: None,
         wait_check_at: None,
         revision: 1,
+        write_fence: 0,
         created_at: now,
         updated_at: now,
         ended_at: None,

@@ -702,7 +702,7 @@ pub(crate) async fn restore_run_marker(
                 if pause {
                     crate::services::durable_wake_tests::after("skill_run_marker_read").await;
                 }
-                if runs.update_one(open(run_id), doc! {"$inc": {"marker_repair_fence": 1_i64}})
+                if runs.update_one(open(run_id), doc! {"$inc": {"write_fence": 1_i64}})
                     .session(&mut *session).await?.matched_count != 1 {
                     return Ok(());
                 }

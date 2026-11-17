@@ -608,6 +608,30 @@ pub(super) fn model_fixture(collection: &str) -> Document {
 }
 
 #[test]
+fn skill_run_write_fence_survives_model_roundtrip_but_is_not_exported() {
+    let collection = crate::models::assistant_skill_run::COLLECTION_NAME;
+    let mut row = model_fixture(collection);
+    assert!(!row.contains_key("write_fence"));
+    assert!(!fields_for(collection).unwrap().contains(&"write_fence"));
+    let revision = row.get_i64("revision").unwrap();
+    row.insert("write_fence", 7_i64);
+    let stored = stored_fixture(collection, &row).unwrap();
+    assert_eq!(stored.get_i64("write_fence"), Ok(7));
+    assert_eq!(stored.get_i64("revision"), Ok(revision));
+    assert!(
+        safe_item(&stored, fields_for(collection).unwrap())
+            .get("write_fence")
+            .is_none()
+    );
+    row.insert("write_fence", 0_i64);
+    assert!(
+        !stored_fixture(collection, &row)
+            .unwrap()
+            .contains_key("write_fence")
+    );
+}
+
+#[test]
 fn every_export_path_exists_in_serialized_storage_models() {
     let mut problems = Vec::new();
     let mut specs = personal_data_registry::entries()
