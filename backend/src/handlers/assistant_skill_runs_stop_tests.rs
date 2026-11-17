@@ -249,11 +249,11 @@ async fn a_repeated_stop_reruns_the_cancellation_only_while_its_turn_is_stopping
     let again = press_stop(&h, &row, &run).await;
     assert_eq!(again["outcome"], "stopped", "{again}");
     assert_eq!(again["run"]["state"], "cancelled");
-    assert_eq!(state_of(&h, WATCHES, &watch_id).await, "cancelling");
+    assert_eq!(state_of(&h, WATCHES, &watch_id).await, "cancelled");
     assert_eq!(state_of(&h, JOBS, &job_id).await, "finished");
     // Still stopping: another press reruns the idempotent cancellation.
     assert_eq!(press_stop(&h, &row, &run).await["outcome"], "stopped");
-    assert_eq!(state_of(&h, WATCHES, &watch_id).await, "cancelling");
+    assert_eq!(state_of(&h, WATCHES, &watch_id).await, "cancelled");
     stopped_turn_ends(&h, &row).await;
     assert_eq!(press_stop(&h, &row, &run).await["outcome"], "already_ended");
     let ended = run_of(&h, &row.id, &run).await;
@@ -321,7 +321,7 @@ async fn a_replacement_turn_admitted_before_the_cancellation_is_never_stopped() 
     assert!(!active.stop_requested, "the new turn is never stopped");
     assert_eq!(state_of(&h, WATCHES, &next_watch).await, "waiting");
     assert_eq!(state_of(&h, JOBS, &next_job).await, "running");
-    assert_eq!(state_of(&h, WATCHES, &old_watch).await, "cancelling");
+    assert_eq!(state_of(&h, WATCHES, &old_watch).await, "cancelled");
     assert_eq!(state_of(&h, JOBS, &old_job).await, "finished");
     assert_eq!(run_of(&h, &row.id, &run).await.state, RunState::Cancelled);
     // A repeated Stop finds another turn active: nothing is cancelled again.
