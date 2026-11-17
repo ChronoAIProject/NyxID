@@ -2878,6 +2878,32 @@ async fn handle_tools_call_inner(
         );
         return app_error_to_rpc(request.id.clone(), &error);
     }
+    // Unoffered skill tools follow the unknown account-tool refusal before
+    // continuation or activity bookkeeping, including wrapped calls.
+    if let Some(params) = request.params.as_ref() {
+        let outer = params
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let name = if outer == "nyx__call_tool" {
+            params
+                .pointer("/arguments/tool_name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        } else {
+            outer
+        };
+        if !crate::services::skill_runs::offered(&state.db, auth.chat.as_ref(), name).await {
+            return Box::pin(handle_account_tool(
+                state,
+                auth,
+                name,
+                &serde_json::json!({}),
+                request.id.clone(),
+            ))
+            .await;
+        }
+    }
     // A retried turn may not repeat a call its failed turn completed. Checked
     // before the call counts as continuation progress or is dispatched.
     if let Some(chat) = &auth.chat
@@ -5289,6 +5315,17 @@ async fn handle_meta_call_tool(
             }
             serde_json::Value::Object(flat)
         };
+
+    if !crate::services::skill_runs::offered(&state.db, auth.chat.as_ref(), tool_name).await {
+        return Box::pin(handle_account_tool(
+            state,
+            auth,
+            tool_name,
+            &inner_args,
+            request_id,
+        ))
+        .await;
+    }
 
     if native_activity_names().contains(tool_name) && tool_name != "nyx__call_tool" {
         update_activity_label(state, auth, tool_name).await;
@@ -8299,6 +8336,93 @@ mod tests {
                 && !serialized.contains("published")
         );
         db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unoffered_skill_tools_record_no_activity_and_match_unknown_refusal() {
+        let f = crate::services::assistant_authority_tests::orchestrator_fixture(
+            "skill_runs_unoffered_activity",
+        )
+        .await;
+        let auth = super::machine_mcp_tests::authenticated_machine_chat(&f).await;
+        crate::services::feature_flag_service::set_platform_override(
+            &f.state.db,
+            crate::services::feature_flag_service::SKILL_RUNS_FLAG_KEY,
+            &crate::services::feature_flag_service::FlagTarget::User(f.owner.clone()),
+            false,
+            &f.owner,
+        )
+        .await
+        .unwrap();
+        let before = crate::services::assistant_nyxagent::get(
+            &f.state.db,
+            &f.owner,
+            &f.chat.conversation_id,
+        )
+        .await
+        .unwrap()
+        .active_turn
+        .unwrap()
+        .activities;
+        let expected = handle_account_tool(
+            &f.state,
+            &auth,
+            "nyxid__unknown",
+            &serde_json::json!({}),
+            Some(serde_json::json!(1)),
+        )
+        .await;
+        let expected = axum::body::to_bytes(expected.into_body(), 65536)
+            .await
+            .unwrap();
+        for name in [
+            "nyxid__propose_skill",
+            "nyxid__start_skill",
+            "nyxid__skill_step",
+        ] {
+            for wrapped in [true, false] {
+                let params = if wrapped {
+                    serde_json::json!({"name":"nyx__call_tool","arguments":{"tool_name":name,"arguments_json":"{}"}})
+                } else {
+                    serde_json::json!({"name":name,"arguments":{}})
+                };
+                let response = Box::pin(handle_tools_call(
+                    &f.state,
+                    &auth,
+                    None,
+                    &JsonRpcRequest {
+                        jsonrpc: JSONRPC_VERSION.into(),
+                        id: Some(serde_json::json!(1)),
+                        method: "tools/call".into(),
+                        params: Some(params),
+                    },
+                    false,
+                    crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+                ))
+                .await;
+                assert_eq!(
+                    axum::body::to_bytes(response.into_body(), 65536)
+                        .await
+                        .unwrap(),
+                    expected
+                );
+                let after = crate::services::assistant_nyxagent::get(
+                    &f.state.db,
+                    &f.owner,
+                    &f.chat.conversation_id,
+                )
+                .await
+                .unwrap()
+                .active_turn
+                .unwrap()
+                .activities;
+                assert_eq!(
+                    serde_json::to_value(&after).unwrap(),
+                    serde_json::to_value(&before).unwrap()
+                );
+            }
+        }
+        f.state.db.drop().await.unwrap();
     }
 
     #[tokio::test]
