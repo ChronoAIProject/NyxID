@@ -298,7 +298,7 @@ pub(crate) async fn admit_in_session(
             turn_id,
             start.acknowledgement_id.as_deref(),
             now,
-            &mut admitted.audits,
+            &mut admitted,
         )
         .await?;
     }
@@ -321,8 +321,9 @@ async fn bind(
     turn_id: &str,
     acknowledgement: Option<&str>,
     now: DateTime<Utc>,
-    audits: &mut Vec<(&'static str, Value)>,
+    admitted: &mut Admitted,
 ) -> AppResult<()> {
+    let audits = &mut admitted.audits;
     let run = db
         .collection::<AssistantSkillRun>(RUNS)
         .find_one(
@@ -375,6 +376,11 @@ async fn bind(
         steps::store(db, Some(&mut *session), &run, &next, doc! {}).await?;
         audits.extend(steps::audits(&run, &next));
         row.open_skill_run_id = None;
+        // The cancelled run's connect-link continuation retires with it,
+        // including a wake this very admission was about to carry.
+        let retired = runs::retire_link_watches(db, &mut *session, &run).await?;
+        row.pending_events.retain(|event| !retired.wakes(event));
+        admitted.events.retain(|event| !retired.wakes(event));
         return Ok(());
     }
     changed |= waits::reconcile(

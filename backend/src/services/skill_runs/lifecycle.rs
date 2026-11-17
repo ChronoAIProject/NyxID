@@ -15,7 +15,7 @@ use mongodb::{
 
 use serde_json::Value;
 
-use super::{cards, events, steps, waits};
+use super::{cards, events, runs, steps, waits};
 use crate::{
     errors::AppResult,
     models::{
@@ -122,6 +122,11 @@ async fn settle_run_in_session(
         visible |= steps::fold_pending(&mut next);
         if stopped {
             steps::cancel(&mut next, now, steps::code::STOPPED);
+            // Nothing resumes by itself: the run's connect-link continuation
+            // retires with it, and `row` (written with this commit) drops
+            // any wake already queued for it.
+            let retired = runs::retire_link_watches(db, &mut *session, &run).await?;
+            row.pending_events.retain(|event| !retired.wakes(event));
         } else {
             waits::reconcile(
                 db,
@@ -177,6 +182,7 @@ pub(crate) async fn agent_destroyed_in_session(
         let mut next = run.clone();
         steps::fold_pending(&mut next);
         steps::cancel(&mut next, now, steps::code::AGENT_UNAVAILABLE);
+        runs::retire_link_continuations(db, &mut *session, &run).await?;
         next.turn_id = None;
         steps::bump(&mut next, now);
         if steps::store(db, Some(&mut *session), &run, &next, doc! {}).await? {

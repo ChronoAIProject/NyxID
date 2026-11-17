@@ -2654,6 +2654,7 @@ pub(crate) async fn watch_connect_link(
     let now = Utc::now();
     let invocation_id = provenance.invocation_id.clone();
     let watch = NyxbotWatch {
+        skill_run_wait: false,
         wake_claim: None,
         source_connect_link_id: None,
         source_turn_id: None,
@@ -2711,12 +2712,21 @@ async fn claim(
 }
 
 async fn settle(state: &AppState, watch: &NyxbotWatch, error: Option<&'static str>) {
+    settle_checked(state, watch, error).await;
+}
+
+/// [`settle`], reporting whether it moved the watch (`None` on a store error).
+async fn settle_checked(
+    state: &AppState,
+    watch: &NyxbotWatch,
+    error: Option<&'static str>,
+) -> Option<bool> {
     let mut filter = watch_snapshot(watch);
     filter.insert("status", watch.status.clone());
     if let Some(claim) = &watch.wake_claim {
         filter.insert("wake_claim.id", claim.id.clone());
     }
-    let _ = state
+    state
         .db
         .collection::<NyxbotWatch>(WATCHES)
         .update_one(
@@ -2724,7 +2734,22 @@ async fn settle(state: &AppState, watch: &NyxbotWatch, error: Option<&'static st
             doc! {"$set": {"status": if error.is_some() { "failed" } else { "done" },
             "last_error": error}},
         )
-        .await;
+        .await
+        .ok()
+        .map(|result| result.modified_count == 1)
+}
+
+/// A skill run's Stop retired this watch (#2331): its continuation must not
+/// be published. Read only after a settlement found the watch changed.
+async fn retired(state: &AppState, watch: &NyxbotWatch) -> bool {
+    state
+        .db
+        .collection::<bson::Document>(WATCHES)
+        .find_one(doc! {"_id": &watch.id, "user_id": &watch.user_id,
+        "status": crate::services::skill_runs::runs::RETIRED_WATCH})
+        .projection(doc! {"_id": 1})
+        .await
+        .is_ok_and(|row| row.is_some())
 }
 
 async fn settle_and_wake(
@@ -2758,8 +2783,35 @@ async fn settle_and_wake(
             ))
             .await;
         }
+    } else if watch.kind == "connect_link" && watch.skill_run_wait {
+        // A skill run's step waits on this link, so its Stop may retire this
+        // continuation (#2331): settling the watch and queuing its event
+        // commit together, under an ID the Stop can find. Every other watch
+        // keeps the publication below.
+        let mut event = crate::services::nyxbot_watch_service::watch_event(watch, kind, text);
+        event.id = format!("watch:{}:legacy", watch.id);
+        if !crate::services::nyxbot_watch_service::settle_and_publish(
+            &state.db, watch, error, event,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+        #[cfg(test)]
+        crate::services::durable_wake_tests::after("watch_settled").await;
+        Box::pin(super::assistant_team::wake(
+            state,
+            &watch.user_id,
+            &watch.conversation_id,
+        ))
+        .await;
     } else {
-        settle(state, watch, error).await;
+        if settle_checked(state, watch, error).await == Some(false)
+            && watch.kind == "connect_link"
+            && retired(state, watch).await
+        {
+            return Ok(());
+        }
         #[cfg(test)]
         crate::services::durable_wake_tests::after("watch_settled").await;
         // A notification can start a complete assistant turn. Box its future
@@ -3110,6 +3162,8 @@ async fn connect_link_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<
     let Some(watch) = claim(state, watch, doc! {}).await? else {
         return Ok(());
     };
+    #[cfg(test)]
+    crate::services::durable_wake_tests::after("connect_link_claimed").await;
     settle_and_wake(state, &watch, "connection_finished", text, None).await?;
     Ok(())
 }
@@ -8094,6 +8148,7 @@ pub(crate) async fn trigger_setup_link(
     let id = Uuid::new_v4().to_string();
     let invocation_id = provenance.invocation_id.clone();
     let watch = NyxbotWatch {
+        skill_run_wait: false,
         wake_claim: None,
         source_connect_link_id: None,
         source_turn_id: None,

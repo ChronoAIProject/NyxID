@@ -293,3 +293,536 @@ async fn a_replacement_turn_admitted_before_the_cancellation_is_never_stopped() 
     assert!(ended.turn_stop.is_none());
     h.finish().await;
 }
+
+// ── Stop retires the run's connect-link continuation ────────────────────
+
+const LINKS: &str = crate::models::connect_link::COLLECTION_NAME;
+const NYXBOT_WATCHES: &str = crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME;
+
+async fn new_link(h: &Harness) -> String {
+    let link = uuid::Uuid::new_v4().to_string();
+    let now = bson::DateTime::now();
+    h.state
+        .db
+        .collection::<bson::Document>(LINKS)
+        .insert_one(doc! {
+            "_id": &link, "user_id": OWNER, "service_slug": "api-github",
+            "service_id": uuid::Uuid::new_v4().to_string(), "token_hash": "hash",
+            "status": "pending", "created_at": now,
+            "expires_at": bson::DateTime::from_chrono(Utc::now() + chrono::Duration::minutes(15)),
+        })
+        .await
+        .unwrap();
+    link
+}
+
+/// What `nyx__connect_service` does in the thread's live turn: the hosted
+/// link, its watch and, when `wait` (the run's step needs it), the step's
+/// wait.
+async fn handed_out(h: &Harness, row: &AssistantConversation, wait: bool) -> String {
+    let link = new_link(h).await;
+    let chat = chat(h, &row.id).await;
+    crate::handlers::nyxbot::watch_connect_link(
+        &h.state.db,
+        OWNER,
+        &row.id,
+        &link,
+        crate::services::nyxbot_watch_service::ReportProvenance::from_chat(&chat),
+    )
+    .await
+    .unwrap();
+    if wait {
+        skill_runs::waits::connect_link(&h.state.db, &chat, &link)
+            .await
+            .unwrap();
+    }
+    link
+}
+
+/// The owner finishes connecting: the connection exists either way.
+async fn completed(h: &Harness, link: &str) {
+    h.state
+        .db
+        .collection::<bson::Document>(LINKS)
+        .update_one(doc! {"_id": link}, doc! {"$set": {"status": "completed"}})
+        .await
+        .unwrap();
+}
+
+async fn watch_row(h: &Harness, link: &str) -> bson::Document {
+    h.state
+        .db
+        .collection::<bson::Document>(NYXBOT_WATCHES)
+        .find_one(doc! {"connect_link_id": link})
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Whether the watch of `link` has a wake queued in the thread: a durable or
+/// fenced legacy wake (`watch:{watch}:…`), or a legacy publication of a link
+/// no run waited on (its own event ID, naming the link in its text).
+async fn continuation_queued(h: &Harness, row: &AssistantConversation, link: &str) -> bool {
+    let watch = watch_row(h, link).await;
+    let prefix = format!("watch:{}:", watch.get_str("_id").unwrap());
+    let named = format!("connect_link_id {link}");
+    engine::get(&h.state.db, OWNER, &row.id)
+        .await
+        .unwrap()
+        .pending_events
+        .iter()
+        .any(|event| {
+            event.id.starts_with(&prefix)
+                || (event.kind == "connection_finished" && event.text.contains(&named))
+        })
+}
+
+/// Durable wakes are on in this harness; `false` turns them off the way an
+/// old replica in the fleet does (the legacy wake path).
+async fn wake_path(h: &Harness, durable: bool) {
+    if !durable {
+        let old =
+            crate::services::security_readiness_service::overlapping_test_replica(&h.state.db)
+                .await;
+        crate::services::security_readiness_service::remove_test_replica_capability(
+            &h.state.db,
+            &old,
+            crate::services::assistant_wake_service::READINESS,
+        )
+        .await;
+    }
+    assert_eq!(
+        crate::services::assistant_wake_service::enabled(&h.state.db)
+            .await
+            .unwrap(),
+        durable
+    );
+}
+
+/// A pending action card in the thread that Stop must leave alone.
+async fn pending_card(h: &Harness, row: &AssistantConversation) -> bson::Document {
+    let card = doc! {"_id": uuid::Uuid::new_v4().to_string(), "user_id": OWNER,
+    "conversation_id": &row.id, "status": "pending", "kind": "action",
+    "created_at": bson::DateTime::now()};
+    h.state
+        .db
+        .collection::<bson::Document>(ACKS)
+        .insert_one(card.clone())
+        .await
+        .unwrap();
+    card
+}
+
+async fn same_card(h: &Harness, card: &bson::Document) {
+    let now = h
+        .state
+        .db
+        .collection::<bson::Document>(ACKS)
+        .find_one(doc! {"_id": card.get_str("_id").unwrap()})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&now, card, "the action card is untouched");
+}
+
+/// The link completes while the run's turn is still working, so its wake is
+/// queued; Stop drops exactly that wake and retires its watch. An unrelated
+/// link's wake in the same thread, the pending action card and the
+/// connection itself are untouched.
+#[tokio::test]
+async fn stop_drops_a_queued_link_continuation_on_both_wake_paths() {
+    for durable in [true, false] {
+        let h = setup(
+            if durable {
+                "skill_run_link_before_durable"
+            } else {
+                "skill_run_link_before_legacy"
+            },
+            crate::models::assistant_settings::AccessMode::Nyxmode,
+        )
+        .await;
+        wake_path(&h, durable).await;
+        let (row, run) = bound_run(&h).await;
+        let link = handed_out(&h, &row, true).await;
+        let other = handed_out(&h, &row, false).await;
+        // Only the watch the run waits on is marked for the fenced path.
+        assert_eq!(
+            watch_row(&h, &link).await.get_bool("skill_run_wait").ok(),
+            Some(true)
+        );
+        assert!(watch_row(&h, &other).await.get("skill_run_wait").is_none());
+        let card = pending_card(&h, &row).await;
+        let waiting = run_of(&h, &row.id, &run).await;
+        assert_eq!(waiting.steps[0].state, StepState::Waiting);
+        completed(&h, &link).await;
+        completed(&h, &other).await;
+        crate::handlers::nyxbot::process_watches(&h.state)
+            .await
+            .unwrap();
+        assert!(continuation_queued(&h, &row, &link).await);
+        assert!(continuation_queued(&h, &row, &other).await);
+        assert_eq!(press_stop(&h, &row, &run).await["outcome"], "stopped");
+        assert!(
+            !continuation_queued(&h, &row, &link).await,
+            "durable={durable}"
+        );
+        assert_eq!(
+            watch_row(&h, &link).await.get_str("status").unwrap(),
+            "retired"
+        );
+        assert!(continuation_queued(&h, &row, &other).await);
+        assert_ne!(
+            watch_row(&h, &other).await.get_str("status").unwrap(),
+            "retired"
+        );
+        same_card(&h, &card).await;
+        let connection = h
+            .state
+            .db
+            .collection::<bson::Document>(LINKS)
+            .find_one(doc! {"_id": &link})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(connection.get_str("status").unwrap(), "completed");
+        h.finish().await;
+    }
+}
+
+/// Stop lands while the link's completion is being processed: after its
+/// watch was claimed (and, on the durable path, its wake queued) and after
+/// it settled. Either way no continuation survives the Stop.
+#[tokio::test]
+async fn stop_during_a_link_completion_leaves_no_continuation_on_both_wake_paths() {
+    for (durable, site) in [
+        (true, "connect_link_claimed"),
+        (true, "watch_settled"),
+        (false, "connect_link_claimed"),
+        (false, "watch_settled"),
+    ] {
+        let h = setup(
+            &format!(
+                "skill_run_link_during_{}_{}",
+                if durable { "durable" } else { "legacy" },
+                if site == "watch_settled" {
+                    "settled"
+                } else {
+                    "claimed"
+                }
+            ),
+            crate::models::assistant_settings::AccessMode::Nyxmode,
+        )
+        .await;
+        wake_path(&h, durable).await;
+        let (row, run) = bound_run(&h).await;
+        let link = handed_out(&h, &row, true).await;
+        let card = pending_card(&h, &row).await;
+        completed(&h, &link).await;
+        resume_after(
+            site,
+            crate::handlers::nyxbot::process_watches(&h.state),
+            async {
+                assert_eq!(press_stop(&h, &row, &run).await["outcome"], "stopped");
+            },
+        )
+        .await;
+        assert!(
+            !continuation_queued(&h, &row, &link).await,
+            "durable={durable} site={site}"
+        );
+        assert_eq!(
+            watch_row(&h, &link).await.get_str("status").unwrap(),
+            "retired"
+        );
+        same_card(&h, &card).await;
+        assert_eq!(run_of(&h, &row.id, &run).await.state, RunState::Cancelled);
+        h.finish().await;
+    }
+}
+
+/// The owner stops the run first and finishes the link later: the
+/// connection completes, and nothing wakes the thread for it.
+#[tokio::test]
+async fn a_link_finished_after_stop_never_wakes_the_thread_on_both_wake_paths() {
+    for durable in [true, false] {
+        let h = setup(
+            if durable {
+                "skill_run_link_after_durable"
+            } else {
+                "skill_run_link_after_legacy"
+            },
+            crate::models::assistant_settings::AccessMode::Nyxmode,
+        )
+        .await;
+        wake_path(&h, durable).await;
+        let (row, run) = bound_run(&h).await;
+        let link = handed_out(&h, &row, true).await;
+        let other = handed_out(&h, &row, false).await;
+        assert_eq!(press_stop(&h, &row, &run).await["outcome"], "stopped");
+        settle(&h, &row.id).await;
+        assert_eq!(
+            watch_row(&h, &link).await.get_str("status").unwrap(),
+            "retired"
+        );
+        assert_eq!(
+            watch_row(&h, &other).await.get_str("status").unwrap(),
+            "pending"
+        );
+        completed(&h, &link).await;
+        crate::handlers::nyxbot::process_watches(&h.state)
+            .await
+            .unwrap();
+        assert!(!continuation_queued(&h, &row, &link).await);
+        assert_eq!(
+            watch_row(&h, &link).await.get_str("status").unwrap(),
+            "retired"
+        );
+        assert!(
+            engine::get(&h.state.db, OWNER, &row.id)
+                .await
+                .unwrap()
+                .active_turn
+                .is_none(),
+            "nothing woke the thread"
+        );
+        h.finish().await;
+    }
+}
+
+/// The run's turn ends as Stopped (`cancelled`), as the worker or the forced
+/// settlement records it after the owner pressed the chat's Stop.
+async fn stopped_turn_ends(h: &Harness, row: &AssistantConversation) {
+    let live = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
+    engine::finish_turn(
+        &h.state.db,
+        &live,
+        &live.credential_api_key_id,
+        &uuid::Uuid::new_v4().to_string(),
+        &engine::TurnResult {
+            text: String::new(),
+            session_id: None,
+            response_id: None,
+            error: Some(engine::TurnError::internal("cancelled", "stop")),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// What the NyxAgent stand-in was asked, as text.
+async fn asked(h: &Harness) -> String {
+    serde_json::to_string(&*h.inputs.lock().await).unwrap()
+}
+
+/// The owner presses the chat's Stop (not the run's) while the step waits on
+/// its link: settling the stopped turn cancels the run and retires its link
+/// continuation in the same commit, whether the link completed before the
+/// Stop (its queued wake is dropped) or after it (nothing is published). An
+/// unrelated link in the same thread still wakes it.
+#[tokio::test]
+async fn the_chat_stop_retires_the_runs_link_continuation_on_both_wake_paths() {
+    for (durable, completed_first) in [(true, true), (true, false), (false, true), (false, false)] {
+        let h = setup(
+            &format!(
+                "skill_run_chat_stop_link_{}_{}",
+                if durable { "durable" } else { "legacy" },
+                if completed_first { "before" } else { "after" }
+            ),
+            crate::models::assistant_settings::AccessMode::Nyxmode,
+        )
+        .await;
+        wake_path(&h, durable).await;
+        let (row, run) = bound_run(&h).await;
+        let link = handed_out(&h, &row, true).await;
+        let other = handed_out(&h, &row, false).await;
+        let card = pending_card(&h, &row).await;
+        if completed_first {
+            completed(&h, &link).await;
+            crate::handlers::nyxbot::process_watches(&h.state)
+                .await
+                .unwrap();
+            assert!(continuation_queued(&h, &row, &link).await);
+        }
+        Box::pin(crate::handlers::assistant_nyxagent::stop(
+            State(h.state.clone()),
+            test_auth_user(OWNER),
+            Path(row.id.clone()),
+        ))
+        .await
+        .unwrap();
+        stopped_turn_ends(&h, &row).await;
+        let ended = run_of(&h, &row.id, &run).await;
+        assert_eq!(ended.state, RunState::Cancelled, "durable={durable}");
+        assert_eq!(
+            watch_row(&h, &link).await.get_str("status").unwrap(),
+            "retired"
+        );
+        assert!(!continuation_queued(&h, &row, &link).await);
+        same_card(&h, &card).await;
+        // Later: the link completes (again a no-op if it already had), and an
+        // unrelated link completes and wakes the thread as before.
+        completed(&h, &link).await;
+        completed(&h, &other).await;
+        crate::handlers::nyxbot::process_watches(&h.state)
+            .await
+            .unwrap();
+        idle(&h, &row.id).await;
+        let input = asked(&h).await;
+        assert!(
+            !input.contains(&format!("connect_link_id {link}")),
+            "durable={durable}"
+        );
+        assert!(
+            input.contains(&format!("connect_link_id {other}")),
+            "durable={durable}"
+        );
+        h.finish().await;
+    }
+}
+
+/// A run whose pin is gone is cancelled when the next turn is admitted. If
+/// that turn was woken by the run's own link completion, the admission drops
+/// that continuation with the run: the agent is never asked to continue it.
+#[tokio::test]
+async fn a_run_cancelled_at_admission_drops_its_link_continuation_on_both_wake_paths() {
+    for durable in [true, false] {
+        let h = setup(
+            if durable {
+                "skill_run_admission_link_durable"
+            } else {
+                "skill_run_admission_link_legacy"
+            },
+            crate::models::assistant_settings::AccessMode::Nyxmode,
+        )
+        .await;
+        wake_path(&h, durable).await;
+        let (row, run) = bound_run(&h).await;
+        let link = handed_out(&h, &row, true).await;
+        settle(&h, &row.id).await;
+        set_pins(&h, row.agent_id.as_deref().unwrap(), Vec::new()).await;
+        completed(&h, &link).await;
+        crate::handlers::nyxbot::process_watches(&h.state)
+            .await
+            .unwrap();
+        idle(&h, &row.id).await;
+        let ended = run_of(&h, &row.id, &run).await;
+        assert_eq!(ended.state, RunState::Cancelled, "durable={durable}");
+        assert!(ended.steps.iter().any(|step| {
+            step.outcome
+                .as_ref()
+                .is_some_and(|o| o.code == "pin_removed")
+        }));
+        assert_eq!(
+            watch_row(&h, &link).await.get_str("status").unwrap(),
+            "retired"
+        );
+        assert!(!continuation_queued(&h, &row, &link).await);
+        assert!(
+            !asked(&h).await.contains(&format!("connect_link_id {link}")),
+            "durable={durable}"
+        );
+        h.finish().await;
+    }
+}
+
+/// Threads where no skill run waited on the link keep the legacy wake path's
+/// publication exactly: settle, then queue one `connection_finished` event
+/// with its own event ID and the same text, once (a second pass finds the
+/// watch done). That holds for a watch shaped as older binaries wrote it.
+#[tokio::test]
+async fn a_link_no_run_waited_on_publishes_exactly_as_before_on_the_legacy_path() {
+    let h = setup(
+        "skill_run_link_unchanged_legacy",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    wake_path(&h, false).await;
+    // The owner's thread, busy with an ordinary turn and no skill run.
+    let row = live_thread(&h).await;
+    let link = handed_out(&h, &row, false).await;
+    // A watch as written before this change.
+    let older = new_link(&h).await;
+    let now = Utc::now();
+    h.state
+        .db
+        .collection::<bson::Document>(NYXBOT_WATCHES)
+        .insert_one(
+            doc! {"_id": uuid::Uuid::new_v4().to_string(), "user_id": OWNER,
+            "conversation_id": &row.id, "kind": "connect_link", "connect_link_id": &older,
+            "status": "pending", "created_at": bson::DateTime::from_chrono(now),
+            "expires_at": bson::DateTime::from_chrono(now + chrono::Duration::hours(1))},
+        )
+        .await
+        .unwrap();
+    completed(&h, &link).await;
+    completed(&h, &older).await;
+    for _ in 0..2 {
+        crate::handlers::nyxbot::process_watches(&h.state)
+            .await
+            .unwrap();
+    }
+    let queued = engine::get(&h.state.db, OWNER, &row.id)
+        .await
+        .unwrap()
+        .pending_events;
+    for id in [&link, &older] {
+        let events: Vec<_> = queued
+            .iter()
+            .filter(|event| event.text.contains(&format!("connect_link_id {id}")))
+            .collect();
+        assert_eq!(events.len(), 1, "one event per watch");
+        let event = events[0];
+        assert_eq!(event.kind, "connection_finished");
+        assert_eq!(
+            event.text,
+            format!(
+                "The user finished connecting api-github (connect_link_id {id}). Continue the task \
+                that needed it now; do not ask them to confirm."
+            )
+        );
+        assert!(uuid::Uuid::parse_str(&event.id).is_ok(), "its own event ID");
+        assert!(!event.id.starts_with("watch:"));
+        assert_eq!(watch_row(&h, id).await.get_str("status").unwrap(), "done");
+    }
+    h.finish().await;
+}
+
+/// A run's wait recorded by an older replica leaves its watch unmarked, so
+/// the legacy wake path publishes it the previous way. A Stop landing after
+/// the claim still retires it, and that publication then finds the watch
+/// retired and queues nothing.
+#[tokio::test]
+async fn an_unmarked_watch_retired_by_stop_is_not_published_on_the_legacy_path() {
+    let h = setup(
+        "skill_run_link_unmarked_legacy",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    wake_path(&h, false).await;
+    let (row, run) = bound_run(&h).await;
+    let link = handed_out(&h, &row, true).await;
+    h.state
+        .db
+        .collection::<bson::Document>(NYXBOT_WATCHES)
+        .update_one(
+            doc! {"connect_link_id": &link},
+            doc! {"$unset": {"skill_run_wait": ""}},
+        )
+        .await
+        .unwrap();
+    completed(&h, &link).await;
+    resume_after(
+        "connect_link_claimed",
+        crate::handlers::nyxbot::process_watches(&h.state),
+        async {
+            assert_eq!(press_stop(&h, &row, &run).await["outcome"], "stopped");
+        },
+    )
+    .await;
+    assert!(!continuation_queued(&h, &row, &link).await);
+    assert_eq!(
+        watch_row(&h, &link).await.get_str("status").unwrap(),
+        "retired"
+    );
+    h.finish().await;
+}

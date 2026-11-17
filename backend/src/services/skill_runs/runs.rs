@@ -294,6 +294,7 @@ pub async fn stop(
                 let mut next = run.clone();
                 super::steps::fold_pending(&mut next);
                 super::steps::cancel(&mut next, now, super::steps::code::STOPPED);
+                retire_link_continuations(&db_tx, &mut *session, &run).await?;
                 if let Some(turn) = next.turn_id.take() {
                     let live = db_tx
                         .collection::<crate::models::assistant_conversation::AssistantConversation>(
@@ -347,6 +348,126 @@ pub async fn stop(
         .await
         .map_err(super::super::api_key_mutation_service::map_transaction_error)
 }
+
+/// The connect links the run's unfinished steps wait for: this attempt's
+/// continuations (Resume and Retry clear an unfinished step's waits).
+fn connect_link_waits(run: &AssistantSkillRun) -> Vec<String> {
+    let mut links: Vec<String> = run
+        .steps
+        .iter()
+        .filter(|step| {
+            matches!(
+                step.state,
+                StepState::Running | StepState::Waiting | StepState::Paused
+            )
+        })
+        .flat_map(|step| &step.waits)
+        .filter(|wait| wait.kind == crate::models::assistant_skill_run::WaitKind::ConnectLink)
+        .filter_map(|wait| wait.id.clone())
+        .collect();
+    links.sort();
+    links.dedup();
+    links
+}
+
+/// The connect-link watches a run cancellation retired (see
+/// [`retire_link_watches`]).
+#[derive(Debug, Default)]
+pub(crate) struct RetiredLinks {
+    watch_ids: Vec<String>,
+}
+
+impl RetiredLinks {
+    /// Whether `event` is a queued wake of one of these watches: durable
+    /// `watch:{watch}:{claim}` or fenced legacy `watch:{watch}:legacy`.
+    pub(crate) fn wakes(&self, event: &crate::models::assistant_conversation::AgentEvent) -> bool {
+        self.watch_ids.iter().any(|watch| {
+            event
+                .id
+                .strip_prefix("watch:")
+                .and_then(|rest| rest.strip_prefix(watch.as_str()))
+                .is_some_and(|rest| rest.starts_with(':'))
+        })
+    }
+}
+
+/// Every path that cancels a run (its Stop, the Stop of its bound turn, its
+/// agent destroyed, its pin gone at admission) retires exactly that run
+/// attempt's continuation in the cancelling transaction: the thread's watches
+/// of the connect links its unfinished steps wait for move to `retired`
+/// (whatever their state, so a claim or a legacy publication racing the
+/// transaction loses its exact-state predicate). `run` is the run as read
+/// before the cancellation. The caller drops the queued wakes of the returned
+/// watches from wherever its transaction keeps the thread's events. The
+/// connection itself still completes for the owner; other watches, events
+/// and action cards are untouched.
+pub(crate) async fn retire_link_watches(
+    db: &Database,
+    session: &mut ClientSession,
+    run: &AssistantSkillRun,
+) -> AppResult<RetiredLinks> {
+    use crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME as WATCHES;
+    let links = connect_link_waits(run);
+    if links.is_empty() {
+        return Ok(RetiredLinks::default());
+    }
+    let filter = doc! {"user_id": &run.user_id, "conversation_id": &run.conversation_id,
+    "kind": "connect_link", "connect_link_id": {"$in": &links},
+    "status": {"$in": ["pending", "claimed", "done"]}};
+    let watches: Vec<Document> = db
+        .collection::<Document>(WATCHES)
+        .find(filter.clone())
+        .projection(doc! {"_id": 1})
+        .session(&mut *session)
+        .await?
+        .stream(&mut *session)
+        .try_collect()
+        .await?;
+    let watch_ids: Vec<String> = watches
+        .iter()
+        .filter_map(|watch| watch.get_str("_id").ok().map(str::to_owned))
+        .collect();
+    if !watch_ids.is_empty() {
+        db.collection::<Document>(WATCHES)
+            .update_many(
+                filter,
+                doc! {"$set": {"status": RETIRED_WATCH, "last_error": "skill_run_stopped"}},
+            )
+            .session(&mut *session)
+            .await?;
+    }
+    Ok(RetiredLinks { watch_ids })
+}
+
+/// [`retire_link_watches`] for paths that do not write the conversation
+/// themselves: the queued wakes are pulled from it in the same transaction.
+pub(crate) async fn retire_link_continuations(
+    db: &Database,
+    session: &mut ClientSession,
+    run: &AssistantSkillRun,
+) -> AppResult<()> {
+    let retired = retire_link_watches(db, &mut *session, run).await?;
+    if retired.watch_ids.is_empty() {
+        return Ok(());
+    }
+    // Watch IDs are UUIDs (no pattern syntax).
+    let queued = bson::Regex {
+        pattern: format!("^watch:({}):", retired.watch_ids.join("|")),
+        options: String::new(),
+    };
+    db.collection::<Document>(CONVERSATIONS)
+        .update_one(
+            doc! {"_id": &run.conversation_id, "user_id": &run.user_id},
+            doc! {"$pull": {"pending_events": {"id": queued}}},
+        )
+        .session(session)
+        .await?;
+    Ok(())
+}
+
+/// The status of a watch whose continuation a skill run's Stop retired. No
+/// watch worker selects it; its TTL removes it.
+pub const RETIRED_WATCH: &str = "retired";
 
 /// The turn stop `turn` has been carried out: drop the run's record of it.
 /// Not a visible change (the run already ended), so no revision bump.

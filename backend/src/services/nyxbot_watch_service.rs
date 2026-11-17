@@ -88,6 +88,50 @@ pub fn watch_event(watch: &NyxbotWatch, kind: &str, text: String) -> AgentEvent 
     }
 }
 
+/// Legacy (pre-durable-wake) settlement of a claimed connect-link watch: its
+/// exact claimed state moves to done (or failed) and its continuation event
+/// is queued in one transaction. A skill run's Stop that retires the watch
+/// (#2331) writes the same watch, so it either sees the queued event (and
+/// drops it) or wins the watch first, and then nothing is queued. `false`:
+/// the watch was no longer exactly claimed, or its conversation is gone.
+pub async fn settle_and_publish(
+    db: &mongodb::Database,
+    watch: &NyxbotWatch,
+    error: Option<&str>,
+    event: AgentEvent,
+) -> crate::errors::AppResult<bool> {
+    let context = (db.clone(), watch.clone(), error.map(str::to_owned), event);
+    super::transaction_service::run_db_only(db, &context, |tx, (db, watch, error, event)| {
+        Box::pin(async move {
+            let mut filter = super::assistant_wake_service::watch::snapshot(watch);
+            filter.insert("status", "claimed");
+            let settled = db
+                .collection::<bson::Document>(
+                    crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME,
+                )
+                .update_one(
+                    filter,
+                    doc! {"$set": {"status": if error.is_some() { "failed" } else { "done" },
+                    "last_error": error.clone()}},
+                )
+                .session(&mut *tx)
+                .await?;
+            if settled.modified_count != 1 {
+                return Ok(false);
+            }
+            super::assistant_nyxagent::append_events_in_session(
+                db,
+                &watch.user_id,
+                &watch.conversation_id,
+                std::slice::from_ref(event),
+                tx,
+            )
+            .await
+        })
+    })
+    .await
+}
+
 /// Invocation watch creation shares the root fence with cancellation and
 /// terminalization. Ordinary watch creation retains its existing fast path.
 pub async fn upsert(

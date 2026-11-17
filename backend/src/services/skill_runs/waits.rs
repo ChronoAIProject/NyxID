@@ -292,6 +292,21 @@ async fn hold(
     let Some(run_id) = held else {
         return Ok(());
     };
+    if kind == WaitKind::ConnectLink {
+        // The run's Stop may retire this link's continuation: its watch is
+        // published fenced on the legacy wake path (`skill_run_wait`).
+        let watches =
+            db.collection::<Document>(crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME);
+        let tag = watches.update_many(
+            doc! {"user_id": &chat.user_id, "conversation_id": &chat.conversation_id,
+            "kind": "connect_link", "connect_link_id": id},
+            doc! {"$set": {"skill_run_wait": true}},
+        );
+        match session.as_deref_mut() {
+            Some(session) => tag.session(session).await?,
+            None => tag.await?,
+        };
+    }
     if kind == WaitKind::Acknowledgement {
         let acks = db.collection::<Document>(ACKS);
         let link = acks.update_one(
