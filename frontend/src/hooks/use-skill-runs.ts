@@ -51,20 +51,37 @@ export function skillActionErrorMessage(error: unknown, target: "card" | "run"):
   return translateUi("Couldn't update the skill. Try again.");
 }
 
-function useInvalidateHistory(conversationId: string | undefined) {
+function useInvalidateHistory() {
   const queryClient = useQueryClient();
   const userId = useAuthStore((state) => state.user?.id);
-  return () => {
+  return (conversationId: string | undefined) => {
     if (!conversationId) return;
     void queryClient.invalidateQueries({ queryKey: nyxBotQueryKeys.history(userId, conversationId) });
   };
 }
 
+/**
+ * A click carries the conversation it was made in, so its request and the
+ * history refresh after it stay with that conversation even if the view
+ * switched to another one while the answer was on its way (#2331).
+ */
+export interface SkillCardClick {
+  readonly conversationId: string | undefined;
+  readonly cardId: string;
+  readonly action: SkillCardActionKind;
+}
+
+export interface SkillRunClick {
+  readonly conversationId: string | undefined;
+  readonly runId: string;
+  readonly action: SkillRunActionKind;
+}
+
 /** Start (or Add & start), Not now and Refresh on a skill card. */
-export function useSkillCardAction(conversationId: string | undefined) {
-  const invalidate = useInvalidateHistory(conversationId);
-  return useMutation<SkillCardActionResponse, Error, { readonly cardId: string; readonly action: SkillCardActionKind }>({
-    mutationFn: async ({ cardId, action }) => {
+export function useSkillCardAction() {
+  const invalidate = useInvalidateHistory();
+  return useMutation<SkillCardActionResponse, Error, SkillCardClick>({
+    mutationFn: async ({ conversationId, cardId, action }) => {
       if (!conversationId) throw new Error(translateUi("Couldn't update the skill. Try again."));
       // Not now carries no key: the server makes repeating it harmless.
       const slot = `${conversationId}:card:${cardId}:${action}`;
@@ -78,15 +95,15 @@ export function useSkillCardAction(conversationId: string | undefined) {
         throw error;
       }
     },
-    onSettled: invalidate,
+    onSettled: (_data, _error, click) => invalidate(click.conversationId),
   });
 }
 
 /** Stop, Resume and Retry on a skill run. */
-export function useSkillRunAction(conversationId: string | undefined) {
-  const invalidate = useInvalidateHistory(conversationId);
-  return useMutation<SkillRunActionResponse, Error, { readonly runId: string; readonly action: SkillRunActionKind }>({
-    mutationFn: async ({ runId, action }) => {
+export function useSkillRunAction() {
+  const invalidate = useInvalidateHistory();
+  return useMutation<SkillRunActionResponse, Error, SkillRunClick>({
+    mutationFn: async ({ conversationId, runId, action }) => {
       if (!conversationId) throw new Error(translateUi("Couldn't update the skill. Try again."));
       // Stop carries no key: stopping an ended run is already harmless.
       const slot = `${conversationId}:run:${runId}:${action}`;
@@ -100,6 +117,6 @@ export function useSkillRunAction(conversationId: string | undefined) {
         throw error;
       }
     },
-    onSettled: invalidate,
+    onSettled: (_data, _error, click) => invalidate(click.conversationId),
   });
 }

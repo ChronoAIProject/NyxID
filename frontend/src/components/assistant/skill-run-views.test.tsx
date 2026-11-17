@@ -215,6 +215,44 @@ describe("SkillRunView", () => {
     expect(screen.getByText("Queued. It continues as soon as the agent is free.")).toBeInTheDocument();
   });
 
+  it("keeps a click with the conversation it was made in when the view switches before the answer", async () => {
+    const other = `nyxa-${"6".repeat(32)}`;
+    const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    let release!: () => void;
+    const answered = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    answer = () => json({ outcome: "queued", run: skillRun({ state: "paused", resume_pending: true, revision: 3 }) });
+    const mock = globalThis.__nyxidAssistantHttpMock!;
+    globalThis.__nyxidAssistantHttpMock = async (request) => {
+      await answered;
+      return mock(request);
+    };
+    const paused = skillRun({ state: "paused", actions: { stop: true, resume: true, retry: false }, steps: skillRun().steps.map((step) => step.state === "running" ? { ...step, state: "paused" as const } : step) });
+    const { rerender } = render(
+      <QueryClientProvider client={client}>
+        <SkillRunView conversationId={id} run={paused} />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Resume" })).toBeDisabled());
+    // The view now shows another conversation before the answer arrives.
+    rerender(
+      <QueryClientProvider client={client}>
+        <SkillRunView conversationId={other} run={paused} />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("button", { name: "Resume" })).not.toBeDisabled();
+    release();
+    await waitFor(() => expect(invalidate).toHaveBeenCalled());
+    const keys = invalidate.mock.calls.map(([filters]) => JSON.stringify(filters?.queryKey));
+    expect(keys.some((key) => key.includes(id))).toBe(true);
+    expect(keys.some((key) => key.includes(other))).toBe(false);
+    expect(requests[0]?.endpoint).toBe(`/assistant/nyxagent/conversations/${id}/skill-runs/run-1/resume`);
+    expect(screen.queryByText("Queued. It continues as soon as the agent is free.")).not.toBeInTheDocument();
+  });
+
   it("counts the running step's elapsed time from when an older server's step was first seen", () => {
     vi.useFakeTimers();
     view(<SkillRunView conversationId={id} run={skillRun()} />);

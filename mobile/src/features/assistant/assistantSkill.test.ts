@@ -85,6 +85,16 @@ test("the six route answers parse, including queue_full and stale", () => {
   assert.equal(skillRunActionResponseSchema.parse({ outcome: "stale", reason: "pin_changed", run: skillRun() }).reason, "pin_changed");
 });
 
+test("an action answer only ever lands in the conversation it was pressed in", () => {
+  const shown = page({ skill_cards: [skillCard()] });
+  const late = { card: skillCard({ status: "starting", revision: 2 }) };
+  // The owner pressed Start in another conversation and switched here.
+  assert.equal(applySkillRecords(shown, late, `nyxa-${"9".repeat(32)}`), shown);
+  // Pressed here, it applies by the revision rule.
+  const here = applySkillRecords(shown, late, shown.conversation.id)!;
+  assert.equal(here.skill_cards![0]!.status, "starting");
+});
+
 test("the revision rule: a slow poll never rewinds a card or run", () => {
   const current = skillRun({ revision: 5, state: "waiting" });
   assert.equal(newerRecord(current, skillRun({ revision: 4 })), current);

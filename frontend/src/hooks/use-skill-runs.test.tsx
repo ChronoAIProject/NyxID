@@ -44,45 +44,45 @@ const error = (status: number, body: Record<string, unknown>) => new ApiError(st
 
 describe("skill action hooks", () => {
   it("reuses one click's key after a network error and starts a new one after an answer", async () => {
-    const { result } = renderHook(() => useSkillCardAction(id), { wrapper });
+    const { result } = renderHook(() => useSkillCardAction(), { wrapper });
     // The network drops the first attempt: the retried click reuses its key.
     await act(async () => {
-      await result.current.mutateAsync({ cardId: "card-1", action: "start" }).catch(() => undefined);
+      await result.current.mutateAsync({ conversationId: id, cardId: "card-1", action: "start" }).catch(() => undefined);
     });
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(skillActionErrorMessage(result.current.error, "card")).toBe("Couldn't reach NyxID. Try again.");
     answers.push(() => json({ outcome: "queued", card: skillCard({ status: "starting", revision: 2 }) }));
     await act(async () => {
-      await result.current.mutateAsync({ cardId: "card-1", action: "start" });
+      await result.current.mutateAsync({ conversationId: id, cardId: "card-1", action: "start" });
     });
     expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
     expect(keys[1]).toBe(keys[0]);
     // A later click is a new click.
     answers.push(() => json({ outcome: "already_started", card: skillCard({ status: "started", revision: 3 }) }));
     await act(async () => {
-      await result.current.mutateAsync({ cardId: "card-1", action: "start" });
+      await result.current.mutateAsync({ conversationId: id, cardId: "card-1", action: "start" });
     });
     expect(keys[2]).not.toBe(keys[0]);
   });
 
   it("starts a new key after the server refused, and keys Resume and Retry the same way", async () => {
-    const { result } = renderHook(() => useSkillRunAction(id), { wrapper });
+    const { result } = renderHook(() => useSkillRunAction(), { wrapper });
     answers.push(() => json({ error: "conflict", error_code: 1004, message: "Only a failed skill run can be retried" }, 409));
     await act(async () => {
-      await result.current.mutateAsync({ runId: "run-1", action: "retry" }).catch(() => undefined);
+      await result.current.mutateAsync({ conversationId: id, runId: "run-1", action: "retry" }).catch(() => undefined);
     });
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(skillActionErrorMessage(result.current.error, "run")).toBe("This skill run changed. Check its latest state.");
     answers.push(() => json({ outcome: "queued", run: skillRun({ state: "failed", resume_pending: true, revision: 4 }) }));
     await act(async () => {
-      await result.current.mutateAsync({ runId: "run-1", action: "retry" });
+      await result.current.mutateAsync({ conversationId: id, runId: "run-1", action: "retry" });
     });
     expect(keys[1]).toMatch(/^[0-9a-f-]{36}$/);
     expect(keys[1]).not.toBe(keys[0]);
     // Stop carries no key.
     answers.push(() => json({ outcome: "stopped", run: skillRun({ state: "cancelled", revision: 5 }) }));
     await act(async () => {
-      await result.current.mutateAsync({ runId: "run-1", action: "stop" });
+      await result.current.mutateAsync({ conversationId: id, runId: "run-1", action: "stop" });
     });
     expect(keys[2]).toBeUndefined();
   });

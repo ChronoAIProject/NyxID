@@ -39,12 +39,19 @@ export function mergeByRevision<T extends Revisioned>(
   return [...merged.values()];
 }
 
-/** Apply a card or run from an action answer by the revision rule. */
+/**
+ * Apply a card or run from an action answer by the revision rule. With
+ * `conversationId` (where the press started), a history of any other
+ * conversation is returned unchanged.
+ */
 export function applySkillRecords(
   history: AssistantHistory | undefined,
   records: { card?: SkillCard | null; run?: SkillRun | null },
+  conversationId?: string,
 ): AssistantHistory | undefined {
   if (!history || (!records.card && !records.run)) return history;
+  if (conversationId !== undefined && history.conversation.id !== conversationId)
+    return history;
   return {
     ...history,
     skill_cards: records.card

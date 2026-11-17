@@ -309,6 +309,7 @@ export function AssistantScreen({
   );
   const skills = useAssistantSkillActions({
     conversationId: assistant.conversationId,
+    scope: assistant.skillActionScope,
     apply: assistant.applySkillRecords,
     refresh: assistant.refreshHistory,
   });

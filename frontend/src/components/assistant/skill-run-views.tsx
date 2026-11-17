@@ -58,13 +58,15 @@ export function SkillProposalView({
   readonly cards: readonly SkillCard[];
 }) {
   const { t } = useUiTranslation();
-  const action = useSkillCardAction(conversationId);
+  const action = useSkillCardAction();
   const [main, ...rest] = cards;
   if (!main) return null;
   const alternatives = rest.slice(0, MAX_ALTERNATIVES);
   const press = (card: SkillCard, kind: SkillCardActionKind) => () =>
-    action.mutate({ cardId: card.id, action: kind });
-  const forCard = (card: SkillCard) => action.variables?.cardId === card.id;
+    action.mutate({ conversationId, cardId: card.id, action: kind });
+  // A click's state shows only on its own card in its own conversation.
+  const forCard = (card: SkillCard) =>
+    action.variables?.cardId === card.id && action.variables.conversationId === conversationId;
   const render = (card: SkillCard, compact: boolean) => (
     <SkillTemplateCard
       key={card.id}
@@ -165,9 +167,12 @@ export function SkillRunView({
   readonly onShowWait?: (kind: "acknowledgement" | "approval", id: string) => void;
 }) {
   const { t } = useUiTranslation();
-  const action = useSkillRunAction(conversationId);
+  const action = useSkillRunAction();
   const elapsed = useElapsed(run);
-  const press = (kind: SkillRunActionKind) => () => action.mutate({ runId: run.id, action: kind });
+  const press = (kind: SkillRunActionKind) => () =>
+    action.mutate({ conversationId, runId: run.id, action: kind });
+  // A click's state shows only on its own run in its own conversation.
+  const forRun = action.variables?.runId === run.id && action.variables.conversationId === conversationId;
   const steps: SkillRunStep[] = run.steps.map((step) => {
     const status = STEP_STATUS[step.state];
     const wait = step.wait && status === "needs_you"
@@ -199,7 +204,7 @@ export function SkillRunView({
   const notices = [
     runStaleText(run.stale),
     run.resume_pending ? t("Queued. It continues as soon as the agent is free.") : undefined,
-    action.isSuccess && action.variables?.runId === run.id
+    action.isSuccess && forRun
       ? answerNotice("run", action.data.outcome, action.data.reason)
       : undefined,
   ].filter((notice): notice is string => Boolean(notice));
@@ -211,9 +216,9 @@ export function SkillRunView({
       state={run.state}
       steps={steps}
       elapsed={elapsed}
-      busy={action.isPending}
+      busy={action.isPending && forRun}
       notices={[...new Set(notices)]}
-      error={action.isError ? skillActionErrorMessage(action.error, "run") : null}
+      error={action.isError && forRun ? skillActionErrorMessage(action.error, "run") : null}
       onStop={run.actions.stop ? press("stop") : undefined}
       onResume={run.actions.resume ? press("resume") : undefined}
       onRetry={run.actions.retry ? press("retry") : undefined}
