@@ -271,6 +271,7 @@ pub(crate) async fn admit_in_session(
         && turn
         && let Some(ack) = start.acknowledgement_id.as_deref()
     {
+        // Invisible binding needs no revision bump: every card writer updates fields in place.
         db.collection::<AssistantSkillCard>(CARDS)
             .update_one(
                 doc! {"user_id": owner, "conversation_id": &row.id, "status": "attaching",
