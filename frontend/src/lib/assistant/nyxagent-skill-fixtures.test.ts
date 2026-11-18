@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NyxAgentHttpFixtures } from "./nyxagent-http-fixtures";
 import { SKILL_FIXTURE_PROMPTS } from "./nyxagent-skill-fixtures";
@@ -87,6 +89,24 @@ afterEach(() => {
 });
 
 describe("NyxAgent skill fixture scenarios", () => {
+  it("shows Jolly Chili’s packaged outline and finishes both practice calls", async () => {
+    const { id, card } = await started(SKILL_FIXTURE_PROMPTS.jolly);
+    expect(card.skill.name).toBe("jolly-chili-front-desk");
+    const jollyMarkdown = readFileSync(
+      resolve(__dirname, "../../../../docs/examples/skill-templates/jolly-chili-front-desk/SKILL.md"), "utf8",
+    );
+    const { overview, steps, needs, produces } = card.outline;
+    const approach = steps.map((step, index) =>
+      `${index + 1}. **${step.title}.** ${step.text}${step.asks_you ? "\n   Asks you" : ""}`
+    ).join("\n");
+    expect(jollyMarkdown).toContain(
+      `## Overview\n${overview}\n\n## Approach\n${approach}\n\n## Needs and produces\nNeeds: ${needs}\nProduces: ${produces}\n`
+    );
+    const page = await until(id, (current) => lastRun(current)?.state === "done");
+    expect(lastRun(page).steps.map((step) => step.state)).toEqual(["done", "done", "done", "done"]);
+    expect(page.messages.at(-1)?.text).toContain("DEMO42");
+  });
+
   it("proposes a card with one alternative and runs Start through to done with live details", async () => {
     const { id, card, pressed, proposed } = await started(SKILL_FIXTURE_PROMPTS.plain);
     expect(proposed.skill_cards!.map((row) => [row.role, row.start_mode, row.actions.start])).toEqual([

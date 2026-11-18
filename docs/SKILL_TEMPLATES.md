@@ -53,8 +53,9 @@ Needs: Firecrawl, GitHub (write to issues).
 Produces: one GitHub issue link.
 ```
 
-Skills live in Ornn, not in this repository; published examples are listed
-under [Capability skills and skillsets](#capability-skills-and-skillsets).
+Live skills are read from Ornn. See [Capability skills and skillsets](#capability-skills-and-skillsets)
+for published examples and [Rollout and rollback](#rollout-and-rollback) for the
+local Jolly Chili pilot package.
 
 ## Limits
 
@@ -502,9 +503,13 @@ activity. The test
 `flag_on_turns_add_readiness_reads_only_in_the_owners_eligible_thread`
 pins these reads.
 
-The acceptance flow needs template-format skills published in Ornn:
-`research-to-github-issue` and its two dependencies. Publishing them happens
-outside this repository.
+The first restaurant pilot uses [Jolly Chili’s front-desk template](examples/skill-templates/jolly-chili-front-desk/SKILL.md).
+In the local web preview, open `/assistant?mock=1&nyxbot=1`, send
+“Use the Jolly Chili template” and press **Start**. The preview supplies sample
+owner replies. For a live pilot, the package needs an Ornn pin available to the
+pilot account. It has no skill dependencies. The separate combined-skill
+acceptance case uses `research-to-github-issue` with `firecrawl-via-nyxid` and
+`github-via-nyxid`.
 
 Flag off restores the previous behavior on the next tool listing and turn:
 instructions, tool list and tool results are as before, and no new card,
