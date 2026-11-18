@@ -145,6 +145,17 @@ pub async fn settle_and_publish(
     let context = (db.clone(), watch.clone(), error.map(str::to_owned), event);
     super::transaction_service::run_db_only(db, &context, |tx, (db, watch, error, event)| {
         Box::pin(async move {
+            #[cfg(test)]
+            {
+                // Establish the losing replica's snapshot before its publication fence.
+                db.collection::<NyxbotWatch>(
+                    crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME,
+                )
+                .find_one(doc! {"_id": &watch.id})
+                .session(&mut *tx)
+                .await?;
+                crate::services::durable_wake_tests::after("owned_legacy_watch_publish").await;
+            }
             if retire_cancelled_run_watch(db, tx, watch).await? {
                 return Ok(false);
             }

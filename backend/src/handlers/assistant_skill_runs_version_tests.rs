@@ -384,6 +384,49 @@ async fn execution_wait_removal_retries_three_consecutive_invisible_writes() {
 }
 
 #[tokio::test]
+async fn legacy_run_without_version_accepts_first_write_and_fences_stale_snapshot() {
+    let h = setup(
+        "skill_runs_legacy_version",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (row, run) = bound_run(&h).await;
+    // Deliberately reconstruct the old persisted format of a run made by real writers.
+    h.state
+        .db
+        .collection::<bson::Document>(RUNS)
+        .update_one(doc! {"_id": &run}, doc! {"$unset": {"version": ""}})
+        .await
+        .unwrap();
+    let before = run_of(&h, &row.id, &run).await;
+    assert_eq!(before.version, 0);
+    let mut first = before.clone();
+    // Even an invisible first replacement must establish the version fence.
+    assert!(
+        skill_runs::steps::store(&h.state.db, None, &before, &mut first, doc! {})
+            .await
+            .unwrap()
+    );
+    let persisted = h
+        .state
+        .db
+        .collection::<bson::Document>(RUNS)
+        .find_one(doc! {"_id": &run})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.get_i64("version"), Ok(1));
+    let mut stale = before.clone();
+    assert!(
+        !skill_runs::steps::store(&h.state.db, None, &before, &mut stale, doc! {})
+            .await
+            .unwrap()
+    );
+    assert_eq!(run_of(&h, &row.id, &run).await.version, 1);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn caller_transaction_retries_wait_hold_with_its_pending_card() {
     let h = setup(
         "skill_runs_wait_card_retries",

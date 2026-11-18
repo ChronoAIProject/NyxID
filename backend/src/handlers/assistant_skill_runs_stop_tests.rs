@@ -339,6 +339,10 @@ const LINKS: &str = crate::models::connect_link::COLLECTION_NAME;
 const NYXBOT_WATCHES: &str = crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME;
 
 pub(super) async fn new_link(h: &Harness) -> String {
+    new_link_record(h).await.link.id
+}
+
+async fn new_link_record(h: &Harness) -> crate::services::connect_link_service::CreatedLink {
     use crate::services::connect_link_service::{self as links, CreateInput};
     if h.state
         .db
@@ -382,8 +386,6 @@ pub(super) async fn new_link(h: &Harness) -> String {
     )
     .await
     .unwrap()
-    .link
-    .id
 }
 
 /// What `nyx__connect_service` does in the thread's live turn: the hosted
@@ -1490,6 +1492,92 @@ async fn owned_legacy_watch_stays_pending_when_protected_queue_is_full_then_publ
         )
         .unwrap(),
         serde_json::to_value(before).unwrap()
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn two_owned_legacy_watch_publishers_queue_exactly_one_event_and_settle_once() {
+    use crate::models::nyxbot_channel::NyxbotWatch;
+    use crate::services::nyxbot_watch_service;
+    let h = setup(
+        "skill_runs_legacy_watch_publishers",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    wake_path(&h, false).await;
+    let (row, _) = bound_run(&h).await;
+    let created = new_link_record(&h).await;
+    let link = created.link.id.clone();
+    watched(&h, &row, &link).await;
+    let completed = crate::services::connect_link_service::complete(
+        &h.state.db,
+        &h.state.encryption_keys,
+        OWNER,
+        &created.raw_token,
+        crate::services::connect_link_service::CompleteInput {
+            credential: Some("fixture-key"),
+            ..Default::default()
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        completed,
+        crate::services::connect_link_service::CompleteResult::Completed(_)
+    ));
+    let pending: NyxbotWatch = bson::from_document(watch_row(&h, &link).await).unwrap();
+    assert_eq!(pending.status, "pending");
+    assert!(pending.skill_run_id.is_some());
+    let publish = |replica: &str| {
+        let mut event = nyxbot_watch_service::watch_event(
+            &pending,
+            "connection_finished",
+            "Connection finished".into(),
+        );
+        // Different event IDs ensure the watch's exact snapshot elects one publisher.
+        event.id = format!("watch:{}:{replica}", pending.id);
+        async {
+            nyxbot_watch_service::settle_and_publish(&h.state.db, &pending, None, event)
+                .await
+                .unwrap()
+        }
+    };
+    crate::services::durable_wake_tests::resume_after_n(
+        "owned_legacy_watch_publish",
+        async {
+            assert!(!publish("loser").await);
+        },
+        1,
+        async |_| {
+            assert!(publish("winner").await);
+        },
+    )
+    .await;
+    let settled = watch_row(&h, &link).await;
+    assert_eq!(settled.get_str("status"), Ok("done"));
+    let events = engine::get(&h.state.db, OWNER, &row.id)
+        .await
+        .unwrap()
+        .pending_events;
+    let continuations: Vec<_> = events
+        .iter()
+        .filter(|event| event.id.starts_with("watch:"))
+        .collect();
+    assert_eq!(continuations.len(), 1);
+    assert_eq!(continuations[0].id, format!("watch:{}:winner", pending.id));
+    assert!(!publish("third").await);
+    assert_eq!(watch_row(&h, &link).await, settled);
+    assert_eq!(
+        serde_json::to_value(
+            engine::get(&h.state.db, OWNER, &row.id)
+                .await
+                .unwrap()
+                .pending_events
+        )
+        .unwrap(),
+        serde_json::to_value(events).unwrap()
     );
     h.finish().await;
 }

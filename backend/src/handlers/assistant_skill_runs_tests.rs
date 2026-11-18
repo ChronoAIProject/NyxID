@@ -1071,6 +1071,18 @@ async fn bound_run_enrollment(h: &Harness, enrolled: bool) -> (AssistantConversa
     (row, started["run_id"].as_str().unwrap().to_owned())
 }
 
+/// Share the real run/Ornn fixture with MCP transport's activity regression.
+pub(crate) async fn with_bound_skill_run(work: impl AsyncFnOnce(&AppState, &ChatAuthority, &str)) {
+    let h = setup(
+        "mcp_transport_offered_skill_activity",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (row, run) = bound_run(&h).await;
+    work(&h.state, &chat(&h, &row.id).await, &run).await;
+    h.finish().await;
+}
+
 async fn run_of(
     h: &Harness,
     id: &str,

@@ -8431,6 +8431,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offered_skill_tool_through_wrapper_records_completed_native_activity() {
+        crate::handlers::assistant_skill_runs::tests::with_bound_skill_run(async |state, chat, run| {
+            let mut auth = McpAuthContext::user(chat.user_id.clone(), AuthMethod::ApiKey);
+            auth.api_key_id = Some(chat.api_key_id.clone());
+            auth.chat = Some(chat.clone());
+            assert!(crate::services::skill_runs::offered(&state.db, Some(chat), "nyxid__skill_step").await);
+            let before = crate::services::assistant_nyxagent::get(&state.db, &chat.user_id, &chat.conversation_id).await.unwrap().active_turn.unwrap().activities;
+            let response = Box::pin(handle_tools_call(state, &auth, None, &JsonRpcRequest {
+                jsonrpc: JSONRPC_VERSION.into(), id: Some(serde_json::json!(1)), method: "tools/call".into(),
+                params: Some(serde_json::json!({"name":"nyx__call_tool", "arguments": {
+                    "tool_name":"nyxid__skill_step", "arguments_json": serde_json::json!({
+                        "run_id": run, "step_id":"step-1", "status":"running", "detail":"Reading sources"
+                    }).to_string()
+                }})),
+            }, false, crate::services::billing::route_inventory::internal_node_dispatch_permit())).await;
+            let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(body.get("error").is_none(), "{body}");
+            assert_ne!(body["result"]["isError"], true, "{body}");
+            let after = crate::services::assistant_nyxagent::get(&state.db, &chat.user_id, &chat.conversation_id).await.unwrap().active_turn.unwrap().activities;
+            assert_eq!(after.len(), before.len() + 1);
+            let activity = after.last().unwrap();
+            assert_eq!(activity.label, "nyxid__skill_step");
+            assert_eq!(activity.status, "completed");
+            assert!(activity.ended_at.is_some());
+            assert!(activity.digest.is_some());
+            assert!(activity.retry_identity.is_some());
+            let updated = crate::services::skill_runs::runs::get(&state.db, &chat.user_id, &chat.conversation_id, run).await.unwrap().unwrap();
+            assert_eq!(updated.steps[0].detail.as_deref(), Some("Reading sources"));
+        }).await;
+    }
+
+    #[tokio::test]
     async fn universal_native_calls_use_compiled_activity_labels() {
         use crate::services::{
             assistant_acknowledgement_service as acks, assistant_nyxagent as engine,

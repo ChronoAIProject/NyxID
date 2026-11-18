@@ -1069,4 +1069,4 @@ pub(crate) async fn history(
 
 #[cfg(test)]
 #[path = "assistant_skill_runs_tests.rs"]
-mod tests;
+pub(super) mod tests;
