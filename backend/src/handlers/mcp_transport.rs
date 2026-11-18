@@ -6538,12 +6538,17 @@ async fn handle_meta_connect(
                         Ok(()) => {
                             // The link holds a skill run's current step
                             // (#2331); no read without an open run.
-                            if let Err(error) = crate::services::skill_runs::waits::connect_link(
+                            if crate::services::skill_runs::waits::connect_link(
                                 &state.db, chat, &link_id,
                             )
                             .await
+                            .is_err()
                             {
-                                tracing::debug!(%error, "Skill run connect-link wait not recorded");
+                                tracing::warn!(
+                                    run_id = chat.skill_runs.open_run_id.as_deref(),
+                                    wait_kind = "connect_link",
+                                    "Skill run wait bookkeeping failed"
+                                );
                             }
                             result["note"] = serde_json::json!(
                                 "Give the user the link and end your turn. Do not ask them to \

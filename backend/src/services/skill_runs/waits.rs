@@ -14,7 +14,7 @@ use serde_json::json;
 
 use super::steps::{self, code};
 use crate::{
-    errors::AppResult,
+    errors::{AppError, AppResult},
     models::{
         approval_request::COLLECTION_NAME as APPROVALS,
         assistant_acknowledgement::{AssistantAcknowledgement, COLLECTION_NAME as ACKS},
@@ -236,72 +236,90 @@ async fn bound_run(
 /// Record a new server wait on the bound run's current step.
 async fn hold(
     db: &Database,
-    mut session: Option<&mut ClientSession>,
+    session: Option<&mut ClientSession>,
     chat: &ChatAuthority,
     kind: WaitKind,
     id: &str,
     expires_at: DateTime<Utc>,
 ) -> AppResult<()> {
-    let Some((run_id, turn)) = gate(chat) else {
+    if gate(chat).is_none() {
         return Ok(());
-    };
-    let mut held = None;
-    for _ in 0..3 {
-        let Some(run) = bound_run(db, session.as_deref_mut(), chat, run_id, turn).await? else {
-            return Ok(());
-        };
-        let Some(index) = current_step(&run) else {
-            return Ok(());
-        };
-        let now = Utc::now();
-        let mut next = run.clone();
-        let step = &mut next.steps[index];
-        if step.state == StepState::Waiting
-            && step
-                .waits
-                .iter()
-                .any(|w| w.kind == kind && w.id.as_deref() == Some(id))
-        {
-            return Ok(());
-        }
-        steps::push_wait(
-            &mut step.waits,
-            StepWait {
-                kind,
-                id: Some(id.to_owned()),
-                expires_at: Some(expires_at),
-                allowed: false,
-            },
-        );
-        step.state = StepState::Waiting;
-        step.started_at = Some(step.started_at.unwrap_or(now));
-        steps::bump(&mut next, now);
-        if steps::store(
-            db,
-            session.as_deref_mut(),
-            &run,
-            &mut next,
-            doc! {"turn_id": turn, "open": true},
-        )
-        .await?
-        {
-            held = Some(run.id);
-            break;
+    }
+    match session {
+        Some(session) => hold_in_session(db, session, chat, kind, id, expires_at).await,
+        None => {
+            let context = (db.clone(), chat.clone(), kind, id.to_owned(), expires_at);
+            crate::services::transaction_service::run_db_only(
+                db,
+                &context,
+                |session, (db, chat, kind, id, expires_at)| {
+                    Box::pin(hold_in_session(db, session, chat, *kind, id, *expires_at))
+                },
+            )
+            .await
         }
     }
-    let Some(run_id) = held else {
+}
+
+async fn hold_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    chat: &ChatAuthority,
+    kind: WaitKind,
+    id: &str,
+    expires_at: DateTime<Utc>,
+) -> AppResult<()> {
+    let (run_id, turn) = gate(chat).expect("wait gate checked before transaction");
+    let Some(run) = bound_run(db, Some(&mut *session), chat, run_id, turn).await? else {
         return Ok(());
     };
+    let Some(index) = current_step(&run) else {
+        return Ok(());
+    };
+    let now = Utc::now();
+    let mut next = run.clone();
+    let step = &mut next.steps[index];
+    if step.state == StepState::Waiting
+        && step
+            .waits
+            .iter()
+            .any(|w| w.kind == kind && w.id.as_deref() == Some(id))
+    {
+        return Ok(());
+    }
+    steps::push_wait(
+        &mut step.waits,
+        StepWait {
+            kind,
+            id: Some(id.to_owned()),
+            expires_at: Some(expires_at),
+            allowed: false,
+        },
+    );
+    step.state = StepState::Waiting;
+    step.started_at = Some(step.started_at.unwrap_or(now));
+    steps::bump(&mut next, now);
+    #[cfg(test)]
+    crate::services::durable_wake_tests::after("skill_run_hold_read").await;
+    if !steps::store(
+        db,
+        Some(&mut *session),
+        &run,
+        &mut next,
+        doc! {"turn_id": turn, "open": true},
+    )
+    .await?
+    {
+        return Err(AppError::Conflict("Skill run wait was not recorded".into()));
+    }
     if kind == WaitKind::Acknowledgement {
-        let acks = db.collection::<Document>(ACKS);
-        let link = acks.update_one(
-            doc! {"_id": id, "user_id": &chat.user_id},
-            doc! {"$set": {"skill_run_id": &run_id}},
-        );
-        match session {
-            Some(session) => link.session(session).await?,
-            None => link.await?,
-        };
+        db.collection::<Document>(ACKS)
+            .update_one(
+                doc! {"_id": id, "user_id": &chat.user_id},
+                doc! {"$set": {"skill_run_id": run_id}},
+            )
+            .session(session)
+            .await?;
     }
     Ok(())
 }
@@ -323,9 +341,9 @@ pub async fn bound(
         "approval" => WaitKind::Approval,
         _ => return Ok(()),
     };
-    let Some((run_id, turn)) = gate(chat) else {
+    if gate(chat).is_none() {
         return Ok(());
-    };
+    }
     let now = Utc::now();
     if !executing {
         if let Seen::Hold { expires_at } = seen(
@@ -342,42 +360,65 @@ pub async fn bound(
         }
         return Ok(());
     }
-    for _ in 0..3 {
-        let Some(run) = bound_run(db, session.as_deref_mut(), chat, run_id, turn).await? else {
-            return Ok(());
-        };
-        let mut next = run.clone();
-        let mut found = false;
-        for step in next.steps.iter_mut() {
-            let before = step.waits.len();
-            step.waits
-                .retain(|w| !(w.kind == wait_kind && w.id.as_deref() == Some(id)));
-            if step.waits.len() != before {
-                found = true;
-                if matches!(step.state, StepState::Waiting | StepState::Paused)
-                    && !step.server_wait_pending()
-                    && !question_pending(step)
-                {
-                    step.state = StepState::Running;
-                    step.running_since = Some(now);
-                }
+    match session {
+        Some(session) => executing_in_session(db, session, chat, wait_kind, id).await,
+        None => {
+            let context = (db.clone(), chat.clone(), wait_kind, id.to_owned());
+            crate::services::transaction_service::run_db_only(
+                db,
+                &context,
+                |session, (db, chat, kind, id)| {
+                    Box::pin(executing_in_session(db, session, chat, *kind, id))
+                },
+            )
+            .await
+        }
+    }
+}
+
+async fn executing_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    chat: &ChatAuthority,
+    wait_kind: WaitKind,
+    id: &str,
+) -> AppResult<()> {
+    let (run_id, turn) = gate(chat).expect("wait gate checked before transaction");
+    let Some(run) = bound_run(db, Some(&mut *session), chat, run_id, turn).await? else {
+        return Ok(());
+    };
+    let now = Utc::now();
+    let mut next = run.clone();
+    let mut found = false;
+    for step in next.steps.iter_mut() {
+        let before = step.waits.len();
+        step.waits
+            .retain(|w| !(w.kind == wait_kind && w.id.as_deref() == Some(id)));
+        if step.waits.len() != before {
+            found = true;
+            if matches!(step.state, StepState::Waiting | StepState::Paused)
+                && !step.server_wait_pending()
+                && !question_pending(step)
+            {
+                step.state = StepState::Running;
+                step.running_since = Some(now);
             }
         }
-        if found {
-            steps::bump(&mut next, now);
-            if steps::store(
-                db,
-                session.as_deref_mut(),
-                &run,
-                &mut next,
-                doc! {"turn_id": turn, "open": true},
-            )
-            .await?
-            {
-                break;
-            }
-        } else {
-            break;
+    }
+    if found {
+        steps::bump(&mut next, now);
+        #[cfg(test)]
+        crate::services::durable_wake_tests::after("skill_run_execution_wait_read").await;
+        if !steps::store(
+            db,
+            Some(session),
+            &run,
+            &mut next,
+            doc! {"turn_id": turn, "open": true},
+        )
+        .await?
+        {
+            return Err(AppError::Conflict("Skill run wait was not removed".into()));
         }
     }
     Ok(())

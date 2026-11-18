@@ -268,3 +268,191 @@ async fn keyed_resume_retries_an_invisible_progress_write_without_changed() {
     idle(&h, &row.id).await;
     h.finish().await;
 }
+
+#[tokio::test]
+async fn wait_hold_retries_three_consecutive_invisible_writes_and_records_once() {
+    let h = setup(
+        "skill_runs_wait_hold_retries",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (row, run) = bound_run(&h).await;
+    let link = super::stop::new_link(&h).await;
+    super::stop::watched(&h, &row, &link).await;
+    let authority = chat(&h, &row.id).await;
+    let before = run_of(&h, &row.id, &run).await;
+    crate::services::durable_wake_tests::resume_after_n(
+        "skill_run_hold_read",
+        async {
+            skill_runs::waits::connect_link(&h.state.db, &authority, &link)
+                .await
+                .unwrap();
+        },
+        3,
+        async |index| {
+            assert!(
+                skill_runs::steps::claim_progress(
+                    &h.state.db,
+                    &before,
+                    index,
+                    authority.turn_id.as_deref().unwrap()
+                )
+                .await
+                .unwrap()
+            );
+        },
+    )
+    .await;
+    // Repeating the hook is idempotent, including after transaction retries.
+    skill_runs::waits::connect_link(&h.state.db, &authority, &link)
+        .await
+        .unwrap();
+    let held = run_of(&h, &row.id, &run).await;
+    assert_eq!(
+        held.steps[0].state,
+        crate::models::assistant_skill_run::StepState::Waiting
+    );
+    assert_eq!(held.steps[0].waits.len(), 1);
+    assert_eq!(held.steps[0].waits[0].id.as_deref(), Some(link.as_str()));
+    assert_eq!(held.revision, before.revision + 1);
+    assert_eq!(held.version, before.version + 4);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn execution_wait_removal_retries_three_consecutive_invisible_writes() {
+    let h = setup(
+        "skill_runs_wait_execution_retries",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (row, run) = bound_run(&h).await;
+    let authority = chat(&h, &row.id).await;
+    let need = acks::ConfirmationNeed {
+        org_instruction: acks::OrgInstructionRequirement::None,
+        class: acks::OwnerActionClass::Change,
+        mode: Some(crate::models::assistant_settings::AccessMode::AskEveryTime),
+        webhook: false,
+        policy: false,
+        delegation: false,
+    };
+    let pending = acks::confirm_action(
+        &h.state.db,
+        &authority,
+        "test_action",
+        &json!({}),
+        &need,
+        "An owner action",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ack = pending["acknowledgement_id"].as_str().unwrap();
+    let before = run_of(&h, &row.id, &run).await;
+    assert_eq!(before.steps[0].waits.len(), 1);
+    crate::services::durable_wake_tests::resume_after_n(
+        "skill_run_execution_wait_read",
+        async {
+            skill_runs::waits::bound(&h.state.db, &authority, "acknowledgement", ack, true, None)
+                .await
+                .unwrap();
+        },
+        3,
+        async |index| {
+            assert!(
+                skill_runs::steps::claim_progress(
+                    &h.state.db,
+                    &before,
+                    index,
+                    authority.turn_id.as_deref().unwrap()
+                )
+                .await
+                .unwrap()
+            );
+        },
+    )
+    .await;
+    let continued = run_of(&h, &row.id, &run).await;
+    assert!(continued.steps[0].waits.is_empty());
+    assert_eq!(
+        continued.steps[0].state,
+        crate::models::assistant_skill_run::StepState::Running
+    );
+    assert_eq!(continued.revision, before.revision + 1);
+    assert_eq!(continued.version, before.version + 4);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn caller_transaction_retries_wait_hold_with_its_pending_card() {
+    let h = setup(
+        "skill_runs_wait_card_retries",
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (row, run) = bound_run(&h).await;
+    let authority = chat(&h, &row.id).await;
+    let before = run_of(&h, &row.id, &run).await;
+    let need = acks::ConfirmationNeed {
+        org_instruction: acks::OrgInstructionRequirement::None,
+        class: acks::OwnerActionClass::Change,
+        mode: Some(crate::models::assistant_settings::AccessMode::AskEveryTime),
+        webhook: false,
+        policy: false,
+        delegation: false,
+    };
+    crate::services::durable_wake_tests::resume_after_n(
+        "skill_run_hold_read",
+        async {
+            let result = acks::confirm_action(
+                &h.state.db,
+                &authority,
+                "test_action",
+                &json!({}),
+                &need,
+                "An owner action",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(result["acknowledgement_id"].is_string());
+        },
+        3,
+        async |index| {
+            assert!(
+                skill_runs::steps::claim_progress(
+                    &h.state.db,
+                    &before,
+                    index,
+                    authority.turn_id.as_deref().unwrap()
+                )
+                .await
+                .unwrap()
+            );
+        },
+    )
+    .await;
+    let held = run_of(&h, &row.id, &run).await;
+    assert_eq!(held.steps[0].waits.len(), 1);
+    let ack = held.steps[0].waits[0].id.as_ref().unwrap();
+    assert_eq!(
+        h.state
+            .db
+            .collection::<bson::Document>(ACKS)
+            .count_documents(doc! {"conversation_id": &row.id, "tool_name": "test_action"})
+            .await
+            .unwrap(),
+        1
+    );
+    let card = h
+        .state
+        .db
+        .collection::<bson::Document>(ACKS)
+        .find_one(doc! {"_id": ack})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(card.get_str("skill_run_id"), Ok(run.as_str()));
+    assert_eq!(held.version, before.version + 4);
+    h.finish().await;
+}

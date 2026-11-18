@@ -332,6 +332,11 @@ wait holds the step, the agent can change only its detail.
   fails the step with reason `approval_wait_timed_out`.
 - A connect link is re-read at least every minute until it completes or ends.
 
+Wait registration and execution-side removal use DB-only transactions, joining
+an existing gate transaction when supplied. Concurrent run writes retry from a
+fresh read. A bookkeeping failure is warned with only the run ID and wait kind;
+an already returned link, raised card or executed call keeps its own outcome.
+
 Clients point from a waiting step to its action card or approval.
 
 ## When a turn ends
