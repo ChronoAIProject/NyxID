@@ -542,8 +542,13 @@ async fn respond_run(
         .await?;
     let view = match agent.as_ref() {
         Some(agent) if eligible_thread(&row, agent, &ctx.owner) => Some(
-            skill_runs::pin_view(&state.db, agent, enabled && !run.open
-                && skill_runs::run_needs_builtins(agent, &run), None).await?
+            skill_runs::pin_view(
+                &state.db,
+                agent,
+                enabled && !run.open && skill_runs::run_needs_builtins(agent, &run),
+                None,
+            )
+            .await?,
         ),
         _ => None,
     };
@@ -719,8 +724,12 @@ async fn queue_run_action(
     };
     let bound = reader.bound_skill(&agent);
     let view = skill_runs::pin_view(
-        &state.db, &agent, skill_runs::run_needs_builtins(&agent, &ctx.run), None,
-    ).await?;
+        &state.db,
+        &agent,
+        skill_runs::run_needs_builtins(&agent, &ctx.run),
+        None,
+    )
+    .await?;
     if let Some(reason) = Box::pin(runs::check_pins(&bound, &view, &ctx.run)).await? {
         return respond_run(state, &ctx, RunOutcome::Stale, Some(reason.as_str())).await;
     }
@@ -1068,19 +1077,27 @@ pub(crate) async fn history(
         && skill_runs::fleet_ready(&state.db).await.unwrap_or(false);
     let cards = cards::for_history(&state.db, owner, &row.id, turn_ids, since).await?;
     let runs = skill_runs::runs::for_history(&state.db, owner, &row.id, turn_ids, since).await?;
-    let system_flag = features.iter().any(|key|
-        key == crate::services::feature_flag_service::SYSTEM_SKILLS_FLAG_KEY
-    );
+    let system_flag = features
+        .iter()
+        .any(|key| key == crate::services::feature_flag_service::SYSTEM_SKILLS_FLAG_KEY);
     let mut views = std::collections::HashMap::new();
     if enabled && system_flag {
-        for agent in agents.iter().filter(|agent| eligible_thread(row, agent, owner)) {
-            let needed = cards.iter().any(|card| card.agent_id == agent.id
-                && card.status == CardStatus::Open && cards::needs_builtins(agent, card))
-                || runs.iter().any(|run| run.agent_id == agent.id && !run.open
-                    && skill_runs::run_needs_builtins(agent, run));
+        for agent in agents
+            .iter()
+            .filter(|agent| eligible_thread(row, agent, owner))
+        {
+            let needed = cards.iter().any(|card| {
+                card.agent_id == agent.id
+                    && card.status == CardStatus::Open
+                    && cards::needs_builtins(agent, card)
+            }) || runs.iter().any(|run| {
+                run.agent_id == agent.id && !run.open && skill_runs::run_needs_builtins(agent, run)
+            });
             if needed {
-                views.insert(agent.id.as_str(),
-                    skill_runs::pin_view(&state.db, agent, true, Some(true)).await?);
+                views.insert(
+                    agent.id.as_str(),
+                    skill_runs::pin_view(&state.db, agent, true, Some(true)).await?,
+                );
             }
         }
     }
@@ -1098,7 +1115,9 @@ pub(crate) async fn history(
             let agent = agents.iter().find(|agent| agent.id == card.agent_id)?;
             let other = in_flight.iter().any(|id| *id != card.id);
             let blocked = cards::start_blocked(&card, open_run, other);
-            let agent = views.get(agent.id.as_str()).map_or(agent, |view| view.as_ref());
+            let agent = views
+                .get(agent.id.as_str())
+                .map_or(agent, |view| view.as_ref());
             Some(SkillCardResponse::new(card, agent, enabled, blocked))
         })
         .collect();
@@ -1107,8 +1126,14 @@ pub(crate) async fn history(
         card_views,
         runs.into_iter()
             .map(|run| {
-                let agent = agents.iter().find(|agent| agent.id == run.agent_id)
-                    .map(|agent| views.get(agent.id.as_str()).map_or(agent, |view| view.as_ref()));
+                let agent = agents
+                    .iter()
+                    .find(|agent| agent.id == run.agent_id)
+                    .map(|agent| {
+                        views
+                            .get(agent.id.as_str())
+                            .map_or(agent, |view| view.as_ref())
+                    });
                 SkillRunResponse::new(run, enabled, open, agent)
             })
             .collect(),

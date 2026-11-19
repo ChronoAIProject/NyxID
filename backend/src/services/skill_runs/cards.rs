@@ -364,8 +364,10 @@ async fn resolve(
     Ok(
         match Box::pin(skills::preview_checked(previewer, label, version)).await {
             Ok(preview) if pin_state(view, &preview.reference) != PinState::NotAttached => {
-                Err(refusal("skill_pin_already_configured",
-                    "This skill already has a pin. Propose its configured GUID and version."))
+                Err(refusal(
+                    "skill_pin_already_configured",
+                    "This skill already has a pin. Propose its configured GUID and version.",
+                ))
             }
             Ok(preview) => match skills::preview_outline(&preview) {
                 Some(outline) => Ok(Resolved {
@@ -436,7 +438,10 @@ pub async fn propose(
         .ok_or(AppError::AssistantTurnRequired)?;
     let mut resolved: Vec<Resolved> = Vec::new();
     let needs_builtins = input.candidates.iter().any(|candidate| {
-        !agent.skills.iter().any(|pin| pin.skill_id == candidate.skill || pin.name == candidate.skill)
+        !agent
+            .skills
+            .iter()
+            .any(|pin| pin.skill_id == candidate.skill || pin.name == candidate.skill)
     });
     let view = super::pin_view(db, agent, needs_builtins, None).await?;
     for candidate in &input.candidates {

@@ -203,7 +203,11 @@ fn choice(
     }
 }
 
-pub(crate) fn choice_enabled(agent: &AssistantAgent, context: &Context, skill: &SystemSkill) -> bool {
+pub(crate) fn choice_enabled(
+    agent: &AssistantAgent,
+    context: &Context,
+    skill: &SystemSkill,
+) -> bool {
     choice(agent, context, skill).0
 }
 

@@ -211,8 +211,8 @@ pub(crate) async fn admit_in_session(
                 admitted.events.push(event);
             }
             OwnerActionKind::Started | OwnerActionKind::AttachRequested => {
-                let view = super::pin_view(db, agent, cards::needs_builtins(agent, &card), None)
-                    .await?;
+                let view =
+                    super::pin_view(db, agent, cards::needs_builtins(agent, &card), None).await?;
                 match pin_state(&view, &card.skill) {
                     PinState::Attached => {
                         let mut card = card;
@@ -376,9 +376,9 @@ async fn bind(
         }
     }
     let view = match agent {
-        Some(agent) => Some(super::pin_view(
-            db, agent, super::run_needs_builtins(agent, &next), None,
-        ).await?),
+        Some(agent) => {
+            Some(super::pin_view(db, agent, super::run_needs_builtins(agent, &next), None).await?)
+        }
         None => None,
     };
     if let Some(outcome) = super::run_stale(view.as_deref(), &next) {
@@ -461,9 +461,8 @@ async fn run_action(
     };
     let proceed = match agent {
         Some(agent) if enabled && agent.id == run.agent_id => {
-            let view = super::pin_view(
-                db, agent, super::run_needs_builtins(agent, &run), None,
-            ).await?;
+            let view =
+                super::pin_view(db, agent, super::run_needs_builtins(agent, &run), None).await?;
             pin_state(&view, &run.skill) == PinState::Attached
         }
         _ => false,

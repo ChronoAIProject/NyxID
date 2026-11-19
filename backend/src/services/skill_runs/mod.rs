@@ -261,7 +261,10 @@ pub fn pin_outcome(
     }
 }
 
-pub(crate) fn run_needs_builtins(agent: &AssistantAgent, run: &run_model::AssistantSkillRun) -> bool {
+pub(crate) fn run_needs_builtins(
+    agent: &AssistantAgent,
+    run: &run_model::AssistantSkillRun,
+) -> bool {
     run.inherited_pin && pin_state(agent, &run.skill) == PinState::NotAttached
 }
 

@@ -1784,3 +1784,6 @@ async fn personal_erasure_revision_four_completion_revisits_real_skill_rows() {
     );
     h.finish().await;
 }
+
+#[path = "assistant_skill_runs_inherited_tests.rs"]
+mod inherited;
