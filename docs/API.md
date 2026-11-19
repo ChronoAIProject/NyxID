@@ -9837,94 +9837,79 @@ CMA runtime price configuration: `GET /api/v1/admin/billing/cma-rate-cards`
 list and publish immutable effective-dated resource prices. See
 [CMA billing](CMA_BILLING.md#enablement-and-runtime-rate-configuration) for
 exact decimal payloads, validation, audit and activation semantics.
-### Account data export
-
-`POST /api/v1/users/me/export` returns the bounded `nyxid.account-export` JSON
-attachment described in [ACCOUNT_DATA_EXPORT.md](ACCOUNT_DATA_EXPORT.md). It is
-first-party human only and rate limited to three requests per account per hour.
-Source reads share a 60-second total build budget from admission; unread sources
-and any subsection whose redistribution reread is in flight become unavailable at
-expiry (its earlier page was released to stay within the byte budget), while
-completed pages not being reread are kept. Unavailable subsections count toward
-the mostly-unavailable refund.
-The response has an exact serialized-byte `Content-Length` and streams in slices
-of at most 64 KiB. A 120-second total delivery deadline discards the remaining
-buffer and aborts the body with an error; it refunds the delivery slot, while
-leaving the attempt charged. The frontend nginx export route disables gzip and
-buffering. Clients must reject body errors and a byte count differing from a
-present length when encoding is absent or identity. Do not compress this route
-at any ingress; for nonidentity encoding clients fall back to JSON/structural
-validation rather than compare wire and decoded byte counts. With a matching
-unencoded length, web checks outer braces through bounded blob slices and saves
-the blob without a full read or parse; otherwise it parses the JSON and checks
-the export format. Without a usable length, mobile requires clean
-transport completion and a bounded check of the first and last non-whitespace
-bytes (`{` / `}`), tracked while writing; it never reads back or parses the full
-file. Mobile bounds headers to 75 seconds (60-second server build budget plus margin),
-then aborts after 30 seconds without new bytes or 195 seconds overall,
-removes its temporary file, and bounds native reader cancellation to one second
-before showing the existing export error. Network deadlines stop before the
-user-controlled share sheet. See the export document for the client validation
-contract.
-
-Orphan application appends a chained `user.account.erasure_orphan_sweep_started`
-event containing the reviewed digest before any mutation, and a chained
-`user.account.erasure_orphan_sweep` completion event afterwards. Application
-rechecks account, service-account and erasure-job liveness under the same
-majority transaction as the deletion or redaction and closes the durable writer
-admission barrier. Joined children are removed only if their authoritative
-parent is still absent inside that transaction. Every mutation also writes the
-current, unexpired sweep lease fence.
-
-Organization accounts count as live owners. Once an organization account is
-absent, structurally orphaned rows in the registry's permitted cleanup classes
-are in scope, subject to the same terminal-state and external-effect guards.
-Financial records, audit records, billing ledger entries and retained recovery
-receipts are never orphan-sweep deletion candidates.
 
 
-Orphan apply selects the completed dry-run by its returned SHA-256 digest and
-consumes that job's persisted candidate pages. It does not rescan the database;
-new orphans need a new dry-run. Only one pending apply can hold a reviewed digest,
-even across different source dry runs. Admission inserts a fence keyed by digest
-in `personal_erasure_orphan_sweep_fences` and claims `active_apply_job_id` on the
-source in the same transaction as inserting the apply. The default `_id` index
-provides exclusivity; no secondary index is added. Admission also checks pending
-applies created before digest fences existed. A concurrent apply returns `1004 conflict` with
-`An apply is already pending for this digest`. Every terminal transition,
-including failure after an expired claim reaches the retry cap, releases both
-source and digest fences in the same transaction. A later apply can process previously
-blocked rows after their blocker clears. Every mutation still checks current
-account and parent liveness transactionally. `candidate_count` is the reviewed count;
-`noop_count` counts vanished, re-parented or already-redacted candidates;
-`skipped_count` separately counts blocked candidates, including owners that are
-live again, remote cleanup still pending, or lifecycle predicates refusing a
-delete. Row mutations, both counts and page advancement commit in one majority
-transaction, so page retries cannot double-count outcomes. A completion audit
-means the reviewed page set was processed; skipped rows need a later apply after
-their blocker clears, even when a new dry-run has the same digest.
-Eight consecutive failed page attempts, including expired leases and abandoned
-claims, terminate the job as `failed` with `page_retry_limit_exceeded`.
-Deployment interruptions count: a worker killed mid-page leaves an abandoned
-claim, and the next claim records one failure when that lease expires. Each
-successful page checkpoint resets the consecutive-failure streak. After eight
-consecutive failures, inspect and resolve the cause, then start a fresh apply
-from the still-valid reviewed dry-run; if its pages have expired or been purged,
-run a new dry-run first. The failed job remains terminal; recovery uses a new job.
-Finished jobs and identifier-only pages are eligible for cleanup after seven
-days. Each worker pass purges at most 128 pages from each of at most 16 finished
-jobs; pending apply jobs pin their source dry-run pages. After retention expires,
-apply admission returns `1004 conflict` with
-`Reviewed dry-run expired or unavailable; run a new dry-run`. It also refuses a
-source whose page purge has started, checking retention and purge state again
-inside the admission transaction. Run a fresh dry-run before applying.
-No additional large-collection index is
-needed: page reads and deletion use the existing `_id` prefix.
+### Assistant built-in skills
 
-An erasure-domain retry following `remote_cleanup_wait_exceeded` returns:
-`Erasure domain queued for evidence re-evaluation. Resolve the remaining remote cleanup dependencies. For a node-blocked Stop, bring the node online or, if permanently gone, have an administrator delete it via DELETE /api/v1/admin/nodes/{id}, then retry. Unresolved cleanup immediately returns to operator_action (remote_cleanup_wait_exceeded)`.
-Pending domain status has reason `remote_cleanup_verification_required`.
-Retry preserves the original wait clock; it neither attests remote completion
-nor restarts the 24-hour bound. Follow the remote-cleanup operator procedure in
-[PERSONAL_ERASURE_INVENTORY.md](security/PERSONAL_ERASURE_INVENTORY.md) before
-submitting the retry, and poll status for verified progress.
+Platform administrators manage the ordered public Ornn default skill set. These
+configuration endpoints follow the admin-only profile-routes posture and are
+independent of the rollout flag. Mutations require a first-party human session;
+API keys, service accounts, delegated/relay tokens and OAuth-client tokens are
+refused.
+
+- `GET /api/v1/admin/assistant/system-skills` returns
+  `{revision, skills, updated_by, updated_at}`. An absent document returns revision
+  `0`, `skills: []` and null update fields. Each skill contains `skill_id`, `name`,
+  `version`, `sha256`, `dependencies`, `description` and `size_bytes`.
+- Admin catalog reads use `GET /api/v1/admin/assistant/system-skills/search?q=...&page=1`,
+  `GET /api/v1/admin/assistant/system-skills/{skill_id}/versions?page=1`, and
+  `GET /api/v1/admin/assistant/system-skills/{skill_id}/versions/{version}/preview`.
+  They require a first-party human admin and use that admin's own signed Ornn
+  identity, independently of the personal NyxAgent engine flag. OAuth-client
+  tokens are refused even when the person is an admin. Packages are fetched
+  only through GET requests.
+- `PUT /api/v1/admin/assistant/system-skills` accepts exactly
+  `{"expected_revision":0,"skills":[{"skill":"nyxbot","version":"1.0"}]}`.
+  Up to eight entries, exact GUIDs or unambiguous exact names, literal Ornn
+  major.minor versions; `skills: []` clears the set. Hashes, descriptions and
+  dependency pins are resolved and checked server-side, including public
+  visibility of every dependency. Unknown fields are rejected. Duplicate
+  resolved IDs/names or unconfirmed public visibility return 400; stale revision
+  returns 409 (`System skills changed; reload the current revision`). A save
+  increments the revision and returns the same shape as GET.
+- `PUT /api/v1/assistant/nyxagent/agents/{id}/system-skills/{skill_id}` accepts
+  exactly `{"enabled":true|false|null}` and returns the agent skills response.
+  Requires a first-party human who maintains the agent and whose personal
+  `assistant:system-skills` flag is enabled (403 otherwise). Unknown agent or
+  unavailable membership returns 404. Destroyed agents are refused. A non-null
+  choice requires a configured skill ID; null clears even a stale ID and means
+  inherit. Atomic map-key updates retain at most 32 explicit choices. A specialist
+  write in the acting person's override mode returns 409 with
+  `Built-in skills for specialists are managed by NyxBot settings`.
+- `GET` / `PUT /api/v1/assistant/nyxagent/settings` include
+  `system_skills_for_specialists`, `"default"` (the default) or `"override"`,
+  only when the acting person’s rollout flag is enabled. Agent-list `limits`
+  and native settings-update responses use the same omission rule.
+  Writing this field requires `assistant:system-skills` for the acting person
+  (403 otherwise); other settings remain writable with the flag off.
+  Human settings updates audit the previous and new values. The native
+  `nyxid__update_settings` tool cannot change this field.
+
+With the flag on and a nonempty admin set, GET and PUT
+`/assistant/nyxagent/agents/{id}/skills` and `nyxid__get_agent_skills` add
+`system_skills`, an array of
+`{skill_id,name,version,description,enabled,shadowed_by_pin,override,effective,source}`.
+`override` is this agent's stored boolean or null. `enabled` is the resolved
+choice before pin shadowing; `effective` also excludes shadowed skills and destroyed
+agents. `source` is `agent`, `nyxbot_default`, `nyxbot_override`, `platform`, or
+`pin`. Responses also carry the acting person's `system_skills_for_specialists`
+mode. These fields are omitted when the set is empty or the requester's flag is off.
+NyxBot inherits enabled from the platform. Specialists inherit the acting person's
+NyxBot choice; their own explicit choice wins in default mode and is retained
+but ignored in override mode. Org specialists use the acting member's mode and
+NyxBot. Own pins, including disabled pins, shadow by ID or name. The existing
+skill preview GET and `nyxid__skill_read` share the bound-skill reader, whose
+allowed set adds effective built-ins to enabled attached pins/dependencies.
+It revalidates that live set before dispatch and never follows redirects.
+Org specialists retain the owning-org connection and purpose-limited membership
+callback, with the acting person's signed identity; specialist reads issue no
+resource-request proof. Own-pin write, preload and improve contracts are unchanged.
+Effective built-in guidance changes reset affected sessions once on their next
+turn. Legacy sessions without an instruction fingerprint reset when adopting
+non-empty built-in guidance; authoring and preloaded guidance retain their
+existing legacy-session behavior.
+`assistant_system_skills_updated` audits revision/count/IDs;
+`assistant_system_skill_toggled` audits agent ID/skill ID/enabled (null when cleared) and is included
+in the agent's Skills history. Neither audit contains skill content.
+See [NyxBot built-in skills](chat/09-nyxbot-orchestrator.md#built-in-system-skills)
+for session reset and rollout requirements.
