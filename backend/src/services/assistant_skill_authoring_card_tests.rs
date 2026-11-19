@@ -151,8 +151,9 @@ fn packaged_skill_md(bytes: &[u8]) -> Option<String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
     let name = archive
         .file_names()
+        .filter_map(Result::ok)
         .find(|name| name.ends_with("SKILL.md"))?
-        .to_owned();
+        .into_owned();
     let mut text = String::new();
     archive
         .by_name(&name)
