@@ -261,6 +261,10 @@ pub fn pin_outcome(
     }
 }
 
+pub(crate) fn run_needs_builtins(agent: &AssistantAgent, run: &run_model::AssistantSkillRun) -> bool {
+    run.inherited_pin && pin_state(agent, &run.skill) == PinState::NotAttached
+}
+
 /// Why a run can no longer continue as it was, from the agent already loaded
 /// (no network): its agent is gone or destroyed, or its exact pin is no
 /// longer attached and enabled. `None`: Resume and Retry may proceed.
@@ -420,3 +424,38 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[path = "run_tests.rs"]
 mod run_tests;
+
+/// Resolve built-in pins only on card work that can use them. Keep disabled
+/// entries in this temporary view so cards distinguish disable from removal.
+/// The view is for pin checks only and must never reach an attachment write.
+pub(crate) async fn pin_view<'a>(
+    db: &Database,
+    agent: &'a AssistantAgent,
+    needed: bool,
+    flag: Option<bool>,
+) -> AppResult<std::borrow::Cow<'a, AssistantAgent>> {
+    use super::assistant_system_skills_service as system;
+    use std::borrow::Cow;
+    if !needed || agent.destroyed_at.is_some() {
+        return Ok(Cow::Borrowed(agent));
+    }
+    let enabled = match flag {
+        Some(enabled) => enabled,
+        None => system::enabled(db, &agent.user_id).await?,
+    };
+    if !enabled {
+        return Ok(Cow::Borrowed(agent));
+    }
+    let Some(context) = system::for_enabled_agent(db, agent).await? else {
+        return Ok(Cow::Borrowed(agent));
+    };
+    let mut view = agent.clone();
+    for entry in &context.system.skills {
+        if !system::shadowed(agent, entry) {
+            let mut pin = entry.reference.clone();
+            pin.disabled = !system::choice_enabled(agent, &context, entry);
+            view.skills.push(pin);
+        }
+    }
+    Ok(Cow::Owned(view))
+}

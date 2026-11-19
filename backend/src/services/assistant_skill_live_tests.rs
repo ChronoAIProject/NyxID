@@ -36,6 +36,7 @@ fn card(owner: &str) -> AssistantSkillCard {
             disabled: false,
         },
         attached_at_proposal: true,
+        inherited_pin: false,
         outline: Outline {
             overview: "must-never-leave-mongodb".into(),
             steps: vec![OutlineStep {

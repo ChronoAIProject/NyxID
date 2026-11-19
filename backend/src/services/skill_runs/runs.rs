@@ -35,6 +35,7 @@ pub fn new_run(
         agent_id: card.agent_id.clone(),
         card_id: card.id.clone(),
         skill: card.skill.clone(),
+        inherited_pin: card.inherited_pin,
         start_kind,
         state: RunState::Running,
         open: true,

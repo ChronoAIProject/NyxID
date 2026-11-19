@@ -214,6 +214,9 @@ pub struct AssistantSkillRun {
     pub card_id: String,
     /// The exact root and dependency pins the run follows.
     pub skill: SkillReference,
+    /// This run started on an inherited platform pin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherited_pin: bool,
     pub start_kind: super::assistant_skill_card::StartKind,
     pub state: RunState,
     /// `state.open()` or a queued resume; backs the one-open-run unique index.
@@ -307,6 +310,7 @@ mod tests {
                 dependencies: Vec::new(),
                 disabled: false,
             },
+            inherited_pin: false,
             start_kind: super::super::assistant_skill_card::StartKind::Button,
             state: RunState::Running,
             open: true,

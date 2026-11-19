@@ -506,8 +506,44 @@ pins these reads.
 The first restaurant pilot uses [Jolly Chili’s front-desk template](examples/skill-templates/jolly-chili-front-desk/SKILL.md).
 In the local web preview, open `/assistant?mock=1&nyxbot=1`, send
 “Use the Jolly Chili template” and press **Start**. The preview supplies sample
-owner replies. For a live pilot, the package needs an Ornn pin available to the
-pilot account. It has no skill dependencies. The separate combined-skill
+owner replies.
+
+For a private staging pilot, publish the package privately under the pilot
+person's Ornn identity, select its exact GUID and version, and attach that
+pin to the pilot's own NyxBot or specialist under Skills. An explicit Ornn
+share to the pilot person also works. Enable only that person's
+`assistant:skill-runs` override after the readiness window. Ask “Use the
+Jolly Chili template” in the pilot person's private thread and press
+**Start**. The package has no dependencies. The outline and run remain
+subject to the same action confirmations and service grants as an
+ordinary chat.
+
+For a fresh-account test with zero attachments, the optional public path
+uses the admin-selected built-in skill list. After upgrading every API
+replica and worker with support for inherited cards and runs, publish the
+package publicly, then add its verified GUID and exact version to the
+existing ordered list under **Admin → Built-in skills**. Preserve other
+entries and use the current revision. Enable both
+`assistant:system-skills` and `assistant:skill-runs` for a staging test person.
+Check the fresh NyxBot and a personal specialist with empty Skills
+attachments. A proposal should offer **Start**, and the person can also
+start it by a clear reply. A disable or re-pin makes existing cards stale
+and ends matching open runs at the next eligible admission. A specialist's
+own settings and the NyxBot inheritance policy determine whether that
+pin is still available. A personal pin, including a disabled personal pin,
+takes precedence. Keep the global defaults off. Before rolling back to a
+release without inherited card and run support, first turn off the pilot
+flags, stop open runs, and drain their queued actions.
+
+Built-in pin lookup happens during candidate resolution only when a
+candidate misses the personal pins, and on Start, Refresh, Resume, Retry
+or turn admission when that specific card or run may need a built-in pin.
+History reuses the request's flag results and resolves inheritance once
+per eligible agent on a page that needs it. A personal pin match skips
+inheritance reads. Ordinary turn admission, history without skill
+activity and ineligible threads keep the existing query boundary.
+
+The separate combined-skill
 acceptance case uses `research-to-github-issue` with `firecrawl-via-nyxid` and
 `github-via-nyxid`.
 

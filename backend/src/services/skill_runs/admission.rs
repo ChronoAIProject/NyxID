@@ -211,8 +211,14 @@ pub(crate) async fn admit_in_session(
                 admitted.events.push(event);
             }
             OwnerActionKind::Started | OwnerActionKind::AttachRequested => {
-                match pin_state(agent, &card.skill) {
+                let view = super::pin_view(db, agent, cards::needs_builtins(agent, &card), None)
+                    .await?;
+                match pin_state(&view, &card.skill) {
                     PinState::Attached => {
+                        let mut card = card;
+                        if pin_state(agent, &card.skill) == PinState::NotAttached {
+                            card.inherited_pin = true;
+                        }
                         let start_kind = if kind == OwnerActionKind::Started {
                             StartKind::Button
                         } else {
@@ -369,7 +375,13 @@ async fn bind(
             return Ok(());
         }
     }
-    if let Some(outcome) = super::run_stale(agent, &next) {
+    let view = match agent {
+        Some(agent) => Some(super::pin_view(
+            db, agent, super::run_needs_builtins(agent, &next), None,
+        ).await?),
+        None => None,
+    };
+    if let Some(outcome) = super::run_stale(view.as_deref(), &next) {
         steps::fold_pending(&mut next);
         steps::cancel_unpinned(&mut next, now, outcome.as_str());
         next.turn_id = None;
@@ -447,10 +459,15 @@ async fn run_action(
     let Some((kind, _)) = events::parse(&event.id) else {
         return Ok(());
     };
-    let proceed = enabled
-        && agent.is_some_and(|agent| {
-            agent.id == run.agent_id && pin_state(agent, &run.skill) == PinState::Attached
-        });
+    let proceed = match agent {
+        Some(agent) if enabled && agent.id == run.agent_id => {
+            let view = super::pin_view(
+                db, agent, super::run_needs_builtins(agent, &run), None,
+            ).await?;
+            pin_state(&view, &run.skill) == PinState::Attached
+        }
+        _ => false,
+    };
     let mut next = run.clone();
     if !proceed {
         next.resume_pending = None;

@@ -157,6 +157,13 @@ pub(crate) async fn exit_in_session(
     transition(db, Some(session), card, set).await
 }
 
+/// A card's durable personal pin takes precedence. An inherited card or a
+/// prospective Add & start can also match a current built-in.
+pub(crate) fn needs_builtins(agent: &AssistantAgent, card: &AssistantSkillCard) -> bool {
+    (card.inherited_pin || !card.attached_at_proposal)
+        && pin_state(agent, &card.skill) == PinState::NotAttached
+}
+
 /// Stale reason for a card whose pin no longer matches the agent.
 pub fn stale_reason(agent: &AssistantAgent, card: &AssistantSkillCard) -> Option<CardOutcome> {
     match pin_state(agent, &card.skill) {
@@ -286,6 +293,7 @@ pub(crate) fn refusal(code: &str, instructions: &str) -> Value {
 struct Resolved {
     skill: SkillReference,
     attached: bool,
+    inherited: bool,
     outline: crate::models::assistant_skill_card::Outline,
 }
 
@@ -294,10 +302,11 @@ async fn resolve(
     previewer: &impl OrnnReader,
     chat: &ChatAuthority,
     agent: &AssistantAgent,
+    view: &AssistantAgent,
     candidate: &Candidate,
 ) -> AppResult<Result<Resolved, Value>> {
     let label = &candidate.skill;
-    if let Some(pin) = agent
+    if let Some(pin) = view
         .skills
         .iter()
         .find(|pin| pin.skill_id == *label || pin.name == *label)
@@ -306,7 +315,7 @@ async fn resolve(
             return Ok(Err(refusal(
                 "skill_disabled",
                 &format!(
-                    "Skill {label} is attached but disabled. Explain it without a card, or ask the owner to turn it back on."
+                    "Skill {label} is disabled. Explain it without a card, or ask the owner to turn it back on."
                 ),
             )));
         }
@@ -329,6 +338,7 @@ async fn resolve(
             Ok(Some(outline)) => Ok(Resolved {
                 skill,
                 attached: true,
+                inherited: !agent.skills.contains(pin),
                 outline: stored_outline(outline),
             }),
             Ok(None) => Err(no_outline(label)),
@@ -353,10 +363,15 @@ async fn resolve(
     };
     Ok(
         match Box::pin(skills::preview_checked(previewer, label, version)).await {
+            Ok(preview) if pin_state(view, &preview.reference) != PinState::NotAttached => {
+                Err(refusal("skill_pin_already_configured",
+                    "This skill already has a pin. Propose its configured GUID and version."))
+            }
             Ok(preview) => match skills::preview_outline(&preview) {
                 Some(outline) => Ok(Resolved {
                     skill: preview.reference.clone(),
                     attached: false,
+                    inherited: false,
                     outline: stored_outline(outline),
                 }),
                 None => Err(no_outline(label)),
@@ -420,8 +435,12 @@ pub async fn propose(
         .clone()
         .ok_or(AppError::AssistantTurnRequired)?;
     let mut resolved: Vec<Resolved> = Vec::new();
+    let needs_builtins = input.candidates.iter().any(|candidate| {
+        !agent.skills.iter().any(|pin| pin.skill_id == candidate.skill || pin.name == candidate.skill)
+    });
+    let view = super::pin_view(db, agent, needs_builtins, None).await?;
     for candidate in &input.candidates {
-        match resolve(bound, previewer, chat, agent, candidate).await? {
+        match resolve(bound, previewer, chat, agent, &view, candidate).await? {
             Ok(found) => {
                 if !resolved
                     .iter()
@@ -492,6 +511,7 @@ pub async fn propose(
             position: position as i32,
             skill: found.skill,
             attached_at_proposal: found.attached,
+            inherited_pin: found.inherited,
             outline: found.outline,
             reason: input.reason.clone(),
             status: CardStatus::Open,
@@ -779,7 +799,7 @@ pub async fn start_by_reply(
     let card = get(db, &chat.user_id, &chat.conversation_id, card_id)
         .await?
         .filter(|card| card.agent_id == chat.agent_id);
-    let Some(card) = card else {
+    let Some(mut card) = card else {
         return Ok(Err(refusal(
             "card_not_found",
             "No such skill card in this thread. Use a card_id from this thread's skill cards.",
@@ -828,13 +848,17 @@ pub async fn start_by_reply(
             "The owner's message does not clearly pick this skill card. Ask which skill they want to start (by name), or that they press Start on the card.",
         )));
     }
-    let plan = Box::pin(check_pins(bound, previewer, agent, &card)).await?;
+    let view = super::pin_view(db, agent, needs_builtins(agent, &card), None).await?;
+    let plan = Box::pin(check_pins(bound, previewer, &view, &card)).await?;
     match plan {
         StartPlan::Stale(reason) => {
             persist_stale(db, &card, reason).await?;
             Ok(Err(stale_refusal(reason)))
         }
         StartPlan::Start => {
+            if pin_state(agent, &card.skill) == PinState::NotAttached {
+                card.inherited_pin = true;
+            }
             let run_id = uuid::Uuid::new_v4().to_string();
             match start_now(db, chat, &card, &run_id, &turn_id, StartKind::Reply).await? {
                 Some(run) => Ok(Ok(started_result(

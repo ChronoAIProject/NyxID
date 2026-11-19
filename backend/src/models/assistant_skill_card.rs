@@ -243,6 +243,9 @@ pub struct AssistantSkillCard {
     pub skill: SkillReference,
     /// The pin was attached and enabled on the agent when proposed.
     pub attached_at_proposal: bool,
+    /// The available pin was inherited from the platform at proposal time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherited_pin: bool,
     pub outline: Outline,
     /// NyxBot's one line on why it fits (untrusted, at most 200 characters).
     pub reason: String,
@@ -333,6 +336,7 @@ mod tests {
                 disabled: false,
             },
             attached_at_proposal: true,
+            inherited_pin: false,
             outline: Outline {
                 overview: "PRIVATE OVERVIEW".into(),
                 steps: vec![OutlineStep {
