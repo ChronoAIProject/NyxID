@@ -331,7 +331,6 @@ async fn expired_group_loss_is_revalidated_after_renewal_or_finish() {
                         engine::mark_queued(
                             &state.db,
                             &member,
-                            &turn.turn_id,
                             now,
                             now + Duration::seconds(30)
                         )
@@ -389,7 +388,6 @@ async fn expired_group_loss_is_revalidated_after_renewal_or_finish() {
                 !engine::mark_queued(
                     &state.db,
                     &member,
-                    &turn.turn_id,
                     now,
                     now + Duration::seconds(30)
                 )
