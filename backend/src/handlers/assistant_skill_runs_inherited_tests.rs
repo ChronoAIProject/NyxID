@@ -261,3 +261,57 @@ async fn fresh_specialist_can_start_by_reply_and_retry_only_the_live_exact_built
     no_grant_or_attachment(&h, &row).await;
     h.finish().await;
 }
+
+#[tokio::test]
+async fn an_in_flight_attachment_does_not_copy_a_newly_built_in_pin() {
+    let h = setup(
+        "skill_card_inherited_after_queue",
+        crate::models::assistant_settings::AccessMode::Autopilot,
+    )
+    .await;
+    let row = live_thread(&h).await;
+    let card = proposed(&h, &row.id).await;
+    let pressed = press(
+        &h,
+        test_auth_user(OWNER),
+        &row.id,
+        &card,
+        card_key(&h, &row.id, &card).await,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pressed["outcome"], "attaching");
+    settle(&h, &row.id).await;
+    let mut event = engine::TurnStart::from(&engine::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: None,
+        conversation_id: Some(row.id.clone()),
+        text: String::new(),
+        model: None,
+        access_mode: None,
+    });
+    event.origin = crate::models::assistant_conversation::TurnOrigin::Event;
+    engine::begin_turn(&h.state.db, OWNER, event, &h.state.encryption_keys)
+        .await
+        .unwrap();
+    publish_fixture(&h).await;
+    set_flag(&h, SYSTEM_SKILLS_FLAG_KEY, true).await;
+
+    let chat = chat(&h, &row.id).await;
+    let result = super::super::super::agent_skills::dispatch(
+        &h.state, &chat, "set_agent_skills",
+        &json!({"agent": chat.agent_id, "selection": {"expected_revision": 0, "skills": [h.pin()]}}),
+    ).await;
+    assert!(matches!(result, Err(AppError::Conflict(_))), "{result:?}");
+    let shown = cards::get(&h.state.db, OWNER, &row.id, &card)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.status, CardStatus::Stale);
+    assert_eq!(shown.outcome, Some(CardOutcome::PinChanged));
+    assert_eq!(count(&h, RUNS).await, 0);
+    no_grant_or_attachment(&h, &row).await;
+    h.finish().await;
+}
