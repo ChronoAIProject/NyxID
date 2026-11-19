@@ -75,7 +75,7 @@ export function stepOutcomeText(t: Translate, outcome: NonNullable<SkillRunStep[
     }
   })();
   return outcome.reason === "approval_wait_timed_out"
-    ? `${base} ${t("The approval was still pending when the turn ended.")}`
+    ? t("{{outcome}} The approval was still pending when the turn ended.", { outcome: base })
     : base;
 }
 

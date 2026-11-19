@@ -1869,13 +1869,13 @@ pub(crate) async fn chat_for_key_version(
         },
         user_id: user.into(),
         api_key_id: key.into(),
+        skill_runs: super::skill_runs::ChatContext::for_row(&conversation, &agent, user, live),
         conversation_id: conversation.id,
         role: if agent.is_nyxbot() {
             AgentRole::Orchestrator
         } else {
             AgentRole::Subagent
         },
-        skill_runs: super::skill_runs::ChatContext::for_row(&conversation, &agent, user, live),
         agent_id: agent.id,
         agent_name: agent.name,
         guest: conversation.guest_turn,

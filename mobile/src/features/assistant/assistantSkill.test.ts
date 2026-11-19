@@ -241,7 +241,7 @@ const SKILL_PHRASES: readonly string[] = [
   "Stopped.",
   "The agent reported that this step failed.",
   "This step ended.",
-  "The approval was still pending when the turn ended.",
+  "{{outcome}} The approval was still pending when the turn ended.",
   "Waiting for you to decide the action card.",
   "Waiting for your approval.",
   "Waiting for you to finish the connection link.",
