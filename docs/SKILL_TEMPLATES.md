@@ -55,7 +55,7 @@ Produces: one GitHub issue link.
 
 Live skills are read from Ornn. See [Capability skills and skillsets](#capability-skills-and-skillsets)
 for published examples and [Rollout and rollback](#rollout-and-rollback) for the
-local Jolly Chili pilot package.
+optional local Jolly Chili example.
 
 ## Limits
 
@@ -489,7 +489,8 @@ cards, Start, Refresh, Resume, Retry and the three tools) also needs the
 2. Release the web app (it ships with the backend) and a mobile build that
    reads `skill_cards`, `skill_runs` and `skill_actions`. Older mobile builds
    ignore them and show the stored action sentence.
-3. Pilot with a personal override for `assistant:skill-runs`.
+3. Choose an eligible skill with a valid template by exact Ornn GUID and
+   version. Pilot with a personal override for `assistant:skill-runs`.
 
 Cost: with the flag off, no thread issues a skill-run command. With the
 flag on, a thread that is not the owner's own eligible thread (groups,
@@ -503,25 +504,24 @@ activity. The test
 `flag_on_turns_add_readiness_reads_only_in_the_owners_eligible_thread`
 pins these reads.
 
-The first restaurant pilot uses [Jolly Chili’s front-desk template](examples/skill-templates/jolly-chili-front-desk/SKILL.md).
+Jolly Chili’s front-desk template is an optional restaurant example with no
+dependencies. [Example package](examples/skill-templates/jolly-chili-front-desk/SKILL.md)
 In the local web preview, open `/assistant?mock=1&nyxbot=1`, send
 “Use the Jolly Chili template” and press **Start**. The preview supplies sample
 owner replies.
 
-For a private staging pilot, publish the package privately under the pilot
-person's Ornn identity, select its exact GUID and version, and attach that
-pin to the pilot's own NyxBot or specialist under Skills. An explicit Ornn
-share to the pilot person also works. Enable only that person's
-`assistant:skill-runs` override after the readiness window. Ask “Use the
-Jolly Chili template” in the pilot person's private thread and press
-**Start**. The package has no dependencies. The outline and run remain
-subject to the same action confirmations and service grants as an
-ordinary chat.
+For a private staging pilot, choose any eligible skill the pilot can read in
+Ornn, such as their own private package or an explicitly shared package.
+Attach its exact GUID and version to the pilot's own NyxBot or specialist
+under Skills. Enable only that person's `assistant:skill-runs` override after
+the readiness window. Ask to use the selected skill in the pilot person's
+private thread and press **Start**. The outline and run remain subject to the
+same action confirmations and service grants as an ordinary chat.
 
 For a fresh-account test with zero attachments, the optional public path
 uses the admin-selected built-in skill list. After upgrading every API
-replica and worker with support for inherited cards and runs, publish the
-package publicly, then add its verified GUID and exact version to the
+replica and worker with support for inherited cards and runs, choose any
+eligible public skill and add its verified GUID and exact version to the
 existing ordered list under **Admin → Built-in skills**. Preserve other
 entries and use the current revision. Enable both
 `assistant:system-skills` and `assistant:skill-runs` for a staging test person.
