@@ -454,11 +454,19 @@ pub(crate) async fn pin_view<'a>(
     };
     let mut view = agent.clone();
     for entry in &context.system.skills {
-        if !system::shadowed(agent, entry) {
-            let mut pin = entry.reference.clone();
-            pin.disabled = !system::choice_enabled(agent, &context, entry);
-            view.skills.push(pin);
+        if view
+            .skills
+            .iter()
+            .any(|pin| pin.skill_id == entry.reference.skill_id)
+        {
+            continue;
         }
+        let mut pin = entry.reference.clone();
+        // A personal pin with the same name also shadows this GUID. Keep it
+        // unavailable in the view to prevent catalog fallback by GUID.
+        pin.disabled =
+            system::shadowed(agent, entry) || !system::choice_enabled(agent, &context, entry);
+        view.skills.push(pin);
     }
     Ok(Cow::Owned(view))
 }
