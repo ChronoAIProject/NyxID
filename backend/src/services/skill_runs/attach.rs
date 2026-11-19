@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::{cards, same_pin};
 use crate::{
-    errors::AppResult,
+    errors::{AppError, AppResult},
     models::{
         assistant_acknowledgement::{AssistantAcknowledgement, COLLECTION_NAME as ACKS},
         assistant_agent::AssistantAgent,
@@ -89,6 +89,20 @@ pub async fn candidate(
         .any(|pin| pin.skill_id == card.skill.skill_id)
     {
         return Ok(None);
+    }
+    // An administrator can configure this skill after Add & start was
+    // queued. Refresh the card before the model can copy the built-in pin
+    // into the personal list as part of the obsolete attachment action.
+    if cards::needs_builtins(agent, &card) {
+        let view = super::pin_view(db, agent, true, None).await?;
+        let state = super::pin_state(&view, &card.skill);
+        if state != super::PinState::NotAttached {
+            let reason = super::pin_outcome(&view, &card.skill).unwrap_or(CardOutcome::PinChanged);
+            cards::persist_stale(db, &card, reason).await?;
+            return Err(AppError::Conflict(
+                "The skill card changed. Refresh it before starting.".into(),
+            ));
+        }
     }
     let exact = exact_selection(agent, selection, &card.skill);
     Ok(Some(Chain { card, exact }))

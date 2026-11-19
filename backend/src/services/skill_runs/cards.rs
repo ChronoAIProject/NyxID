@@ -311,11 +311,13 @@ async fn resolve(
         .iter()
         .find(|pin| pin.skill_id == *label || pin.name == *label)
     {
+        let inherited = !agent.skills.contains(pin);
+        let available_as = if inherited { "built in" } else { "attached" };
         if pin.disabled {
             return Ok(Err(refusal(
                 "skill_disabled",
                 &format!(
-                    "Skill {label} is disabled. Explain it without a card, or ask the owner to turn it back on."
+                    "Skill {label} is {available_as} but disabled. Explain it without a card, or ask the owner to turn it back on."
                 ),
             )));
         }
@@ -324,13 +326,18 @@ async fn resolve(
             .as_deref()
             .is_some_and(|v| v != pin.version)
         {
-            return Ok(Err(refusal(
-                "skill_version_mismatch",
-                &format!(
+            let instructions = if inherited {
+                format!(
+                    "Skill {label} is built in at version {}. Suggest that exact version.",
+                    pin.version
+                )
+            } else {
+                format!(
                     "Skill {label} is attached at version {}. Suggest the attached version; re-pinning is a separate set_agent_skills change.",
                     pin.version
-                ),
-            )));
+                )
+            };
+            return Ok(Err(refusal("skill_version_mismatch", &instructions)));
         }
         let mut skill = pin.clone();
         skill.disabled = false;
@@ -338,7 +345,7 @@ async fn resolve(
             Ok(Some(outline)) => Ok(Resolved {
                 skill,
                 attached: true,
-                inherited: !agent.skills.contains(pin),
+                inherited,
                 outline: stored_outline(outline),
             }),
             Ok(None) => Err(no_outline(label)),
@@ -989,6 +996,9 @@ pub(crate) async fn start_now(
                 }
                 let mut set = status_set(CardStatus::Started, None);
                 set.insert("run_id", &write.id);
+                if write.inherited_pin {
+                    set.insert("inherited_pin", true);
+                }
                 set.insert(
                     "start_kind",
                     bson::to_bson(&kind)
