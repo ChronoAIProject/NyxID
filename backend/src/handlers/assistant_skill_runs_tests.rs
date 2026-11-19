@@ -1778,6 +1778,9 @@ async fn personal_erasure_revision_four_completion_revisits_real_skill_rows() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.local_inventory_revision, 5);
+    assert_eq!(
+        current.local_inventory_revision,
+        crate::services::personal_erasure_service::local::LOCAL_INVENTORY_REVISION
+    );
     h.finish().await;
 }
