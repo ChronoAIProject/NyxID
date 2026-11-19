@@ -1,3 +1,4 @@
+import { validateCliAuthUrl } from "@/pages/cli-auth.helpers";
 import { PlatformModelsPage } from "@/pages/platform-models";
 import { AdminPlatformModelsPage, AdminPlatformModelDetailPage } from "@/pages/admin-platform-models";
 import { CmaSessionProvider } from "@/components/assistant/cma-session-provider";
@@ -127,6 +128,8 @@ import {
   AdminUploadRetentionPage,
   AdminPlatformCredentialsPage,
   AdminIntegrityPage,
+  AdminCrashReportsPage,
+  AdminCrashReportPage,
   AdminCreditsPage,
   AdminBillingPage,
   AdminInviteCodesPage,
@@ -1215,6 +1218,17 @@ const adminUsageRoute = createRoute({
   },
 });
 
+const adminCrashReportsRoute = createRoute({
+  path: "crash-reports",
+  getParentRoute: () => adminLayout,
+  component: AdminCrashReportsPage,
+});
+const adminCrashReportRoute = createRoute({
+  path: "crash-reports/$id",
+  getParentRoute: () => adminLayout,
+  component: AdminCrashReportPage,
+});
+
 const adminIntegrityRoute = createRoute({
   path: "integrity",
   getParentRoute: () => adminLayout,
@@ -1391,6 +1405,8 @@ const routeTree = rootRoute.addChildren([
       adminUsageRoute,
       adminAnalyticsRoute,
       adminIntegrityRoute,
+      adminCrashReportsRoute,
+      adminCrashReportRoute,
       adminCreditsRoute,
       adminBillingRoute,
       adminModelsRoute,
@@ -1406,7 +1422,12 @@ const routeTree = rootRoute.addChildren([
 
 export const router = createRouter({
   routeTree,
-  rewrite: channelBotSetupRewrite,
+  rewrite: {
+    input: ({ url }) =>
+      /^\/cli-auth\/?$/i.test(url.pathname)
+        ? validateCliAuthUrl(url)
+        : channelBotSetupRewrite.input({ url }),
+  },
   defaultPreload: "intent",
   defaultNotFoundComponent: AppNotFound,
   // Without an error component the router's CatchBoundary renders nothing on a

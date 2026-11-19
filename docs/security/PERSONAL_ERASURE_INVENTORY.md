@@ -419,7 +419,10 @@ contain the sentinel name/email; both immutable-chain fixtures remain identical.
 The personal-data registry covers production collection constants and literal collection calls. Tests resolve aliases and associated constants, reject unregistered literals and constants, reject stale entries, compare every local inventory owner predicate with its registry entry, check export mappings and retained policy phrases, and keep the orphan sweep registry-driven. The worker tests cover bounded passes, lease fencing and completed-job reconciliation. The integration table covers seeded local, joined-child and redacted rows, bystanders, organization ownership, retained rows and interruption/resume when the MongoDB test replica set is available. The worker reconciliation pass
 also revisits completed jobs created before the current local-inventory revision
 under the surviving admission barrier, so mixed-fleet completion does not leave
-newly covered personal rows behind.
+newly covered personal rows behind. Revision 6 revisits jobs stamped with
+revision 5 because the crash-report and skill-run inventories independently
+used that revision. The reconciliation removes any remaining crash reports,
+skill cards, and skill runs by exact personal owner.
 
 ## Model-reference discovery appendix
 
@@ -862,3 +865,21 @@ exports still retain their query timeouts and report unavailable subsections.
 | `service_pool_member_health.owner_id` | **ShortTtl**: service_pool_health_service::HEALTH_RETENTION_MS=3600000; current health expires one hour after an observation. |
 | `telegram_bot_claims.owner_user_id` | **SmallOrResourceBounded**: telegram_new_claims uniquely fences manager/bot claims. Redeemed claims intentionally unset purge_after, so their bound is bot provisioning metadata, not the initial 15-minute expiry. |
 | `telegram_bot_requests.owner_user_id` | **SmallOrResourceBounded**: telegram_new_service keeps one active provisioning request per actor. Terminal requests purge after one day; provisioning/connected are exempt from expiry and are resource lifecycle records, not short-TTL event history. |
+
+## Crash diagnostics collections
+
+`client_error_reports` is owner-linked by `user_id` and is deleted by the local
+personal-erasure inventory. Revision 5 reopens revision-4 and earlier local
+checkpoints, including completed jobs, to remove these reports. Admission uses
+the existing owner erasure barrier.
+`client_error_report_counters` contains only anonymous hourly platform/outcome
+counts with a 30-day TTL and has no owner to erase. Crash rows expire within 30
+days and all reads enforce expiry. Sentry events have no person/account/IP/UA
+mapping; local row removal deletes the only event-to-person link. Vendor expiry
+and owner acceptance are specified in [CRASH_REPORTING.md](../CRASH_REPORTING.md).
+
+`client_release_registry` has a **shared attribution** classification and a
+**retained-with-reason** disposition. Its optional `registered_by` retains only
+the opaque admin user ID, never names or emails. Personal erasure does not delete
+these rows: they preserve operational release identity and verification for
+reports from every account, independently of the registering administrator.
