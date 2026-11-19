@@ -1115,9 +1115,13 @@ pub(crate) async fn history(
             let agent = agents.iter().find(|agent| agent.id == card.agent_id)?;
             let other = in_flight.iter().any(|id| *id != card.id);
             let blocked = cards::start_blocked(&card, open_run, other);
-            let agent = views
-                .get(agent.id.as_str())
-                .map_or(agent, |view| view.as_ref());
+            let agent = if cards::needs_builtins(agent, &card) {
+                views
+                    .get(agent.id.as_str())
+                    .map_or(agent, |view| view.as_ref())
+            } else {
+                agent
+            };
             Some(SkillCardResponse::new(card, agent, enabled, blocked))
         })
         .collect();
@@ -1130,9 +1134,13 @@ pub(crate) async fn history(
                     .iter()
                     .find(|agent| agent.id == run.agent_id)
                     .map(|agent| {
-                        views
-                            .get(agent.id.as_str())
-                            .map_or(agent, |view| view.as_ref())
+                        if skill_runs::run_needs_builtins(agent, &run) {
+                            views
+                                .get(agent.id.as_str())
+                                .map_or(agent, |view| view.as_ref())
+                        } else {
+                            agent
+                        }
                     });
                 SkillRunResponse::new(run, enabled, open, agent)
             })

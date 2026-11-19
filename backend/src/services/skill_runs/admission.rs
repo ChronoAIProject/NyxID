@@ -572,6 +572,9 @@ async fn start_run(
     let run = runs::new_run(card, &run_id, turn_id, kind, now);
     let mut set = cards::status_set(CardStatus::Started, None);
     set.insert("run_id", &run_id);
+    if run.inherited_pin {
+        set.insert("inherited_pin", true);
+    }
     set.insert("attach_turn_id", bson::Bson::Null);
     if !cards::transition(db, Some(&mut *session), card, set).await? {
         return Ok(None);
