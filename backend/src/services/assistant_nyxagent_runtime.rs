@@ -1862,6 +1862,9 @@ async fn execute_turn_inner(
         guidance.push_str(crate::services::skill_runs::notes::guidance(
             true, row, agent,
         ));
+        if !system_guidance.is_empty() {
+            guidance.push_str(crate::services::skill_runs::notes::BUILT_IN_GUIDANCE);
+        }
         decisions.push_str(
             &crate::services::skill_runs::notes::turn_input(&state.db, row, agent, true)
                 .await
