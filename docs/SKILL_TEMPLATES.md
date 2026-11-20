@@ -55,7 +55,7 @@ Produces: one GitHub issue link.
 
 Live skills are read from Ornn. See [Capability skills and skillsets](#capability-skills-and-skillsets)
 for published examples and [Rollout and rollback](#rollout-and-rollback) for the
-optional local Jolly Chili example.
+optional local restaurant front-desk example.
 
 ## Limits
 
@@ -504,10 +504,10 @@ activity. The test
 `flag_on_turns_add_readiness_reads_only_in_the_owners_eligible_thread`
 pins these reads.
 
-Jolly Chili’s front-desk template is an optional restaurant example with no
-dependencies. [Example package](examples/skill-templates/jolly-chili-front-desk/SKILL.md)
+The restaurant front-desk template is an optional restaurant example with no
+dependencies. [Example package](examples/skill-templates/restaurant-front-desk/SKILL.md)
 In the local web preview, open `/assistant?mock=1&nyxbot=1`, send
-“Use the Jolly Chili template” and press **Start**. The preview supplies sample
+“Use the Restaurant front desk template” and press **Start**. The preview supplies sample
 owner replies.
 
 For a private staging pilot, choose any eligible skill the pilot can read in

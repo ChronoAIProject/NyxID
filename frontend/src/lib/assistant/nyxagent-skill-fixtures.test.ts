@@ -89,17 +89,17 @@ afterEach(() => {
 });
 
 describe("NyxAgent skill fixture scenarios", () => {
-  it("shows Jolly Chili’s packaged outline and finishes both practice calls", async () => {
-    const { id, card } = await started(SKILL_FIXTURE_PROMPTS.jolly);
-    expect(card.skill.name).toBe("jolly-chili-front-desk");
-    const jollyMarkdown = readFileSync(
-      resolve(__dirname, "../../../../docs/examples/skill-templates/jolly-chili-front-desk/SKILL.md"), "utf8",
+  it("shows the packaged restaurant front-desk outline and finishes both practice calls", async () => {
+    const { id, card } = await started(SKILL_FIXTURE_PROMPTS.restaurantFrontDesk);
+    expect(card.skill.name).toBe("restaurant-front-desk");
+    const restaurantMarkdown = readFileSync(
+      resolve(__dirname, "../../../../docs/examples/skill-templates/restaurant-front-desk/SKILL.md"), "utf8",
     );
     const { overview, steps, needs, produces } = card.outline;
     const approach = steps.map((step, index) =>
       `${index + 1}. **${step.title}.** ${step.text}${step.asks_you ? "\n   Asks you" : ""}`
     ).join("\n");
-    expect(jollyMarkdown).toContain(
+    expect(restaurantMarkdown).toContain(
       `## Overview\n${overview}\n\n## Approach\n${approach}\n\n## Needs and produces\nNeeds: ${needs}\nProduces: ${produces}\n`
     );
     const page = await until(id, (current) => lastRun(current)?.state === "done");

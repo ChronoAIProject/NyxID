@@ -1,5 +1,5 @@
 {
-  "overview": "Give me your restaurant’s menu and house rules. I’ll adapt Jolly Chili’s front desk so you can hear how a caller would book a table, order takeaway or ask for help in English or Mandarin.\n\nYou’ll get instructions for your own specialist and practice calls you can try before connecting a phone number.",
+  "overview": "Give me your restaurant’s menu and house rules. I’ll draft your front-desk instructions so you can hear how a caller would book a table, order takeaway or ask for help in English or Mandarin.\n\nYou’ll get instructions for your own specialist and practice calls you can try before connecting a phone number.",
   "steps": [
     {
       "id": "step-1",

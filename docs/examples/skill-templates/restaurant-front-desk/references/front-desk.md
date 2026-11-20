@@ -1,4 +1,4 @@
-# Restaurant facts
+# Restaurant front-desk worksheet
 
 Fill these in with the owner. Record the source and any open questions beside each answer.
 

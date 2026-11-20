@@ -1,6 +1,6 @@
 import type { NyxAgentAcknowledgement, NyxAgentHistory } from "@/schemas/assistant-nyxagent";
 import type { SkillAction, SkillCard, SkillRun } from "@/schemas/assistant-skill-runs";
-import jollyOutline from "./__fixtures__/jolly-chili-outline.json";
+import restaurantOutline from "./__fixtures__/restaurant-front-desk-outline.json";
 
 /**
  * Dev fixture only (`?mock=1`): skill cards and runs (#2331) as the server
@@ -13,10 +13,10 @@ import jollyOutline from "./__fixtures__/jolly-chili-outline.json";
  * - "Suggest a slow skill": slow steps, to try Stop and then Resume.
  * - "Suggest an outdated skill": a stale card with Refresh.
  * - "Suggest a new skill": Add & start with its attach confirmation.
- * - "Use the Jolly Chili template": rehearse the front desk with sample owner replies.
+ * - "Use the Restaurant front desk template": rehearse the front desk with sample owner replies.
  */
 export const SKILL_FIXTURE_PROMPTS = {
-  jolly: "Use the Jolly Chili template",
+  restaurantFrontDesk: "Use the Restaurant front desk template",
   plain: "Suggest a skill",
   asks: "Suggest a skill that asks first",
   slow: "Suggest a slow skill",
@@ -76,8 +76,8 @@ export interface SkillFixtureHost {
 
 const pin = (skill_id: string, name: string) => ({ skill_id, name, version: "1.0" });
 // Local fixture ID. Live proposals resolve the published Ornn GUID and package hash.
-const JOLLY = {
-  ...pin("6f4c1d3e-5555-4222-8333-944455556666", "jolly-chili-front-desk"),
+const RESTAURANT_FRONT_DESK = {
+  ...pin("6f4c1d3e-5555-4222-8333-944455556666", "restaurant-front-desk"),
   sha256: "b0f283e99a029d1631d807b916f896f000bc8b4039be5233afdb2ce8a3ffae88",
   dependencies: [],
 };
@@ -133,7 +133,7 @@ const FIRECRAWL_OUTLINE: SkillCard["outline"] = {
 
 /** Per skill: live details per step, each step's final line, and the closing reply. */
 const SCRIPTS: Record<string, { steps: readonly { live: readonly string[]; final: string }[]; done: string }> = {
-  [JOLLY.name]: {
+  [RESTAURANT_FRONT_DESK.name]: {
     steps: [
       { live: ["Reading the sample owner’s answers"], final: "Menu and seating rules filled in" },
       { live: ["Drafting the greeting and booking read-back"], final: "Bilingual specialist role drafted" },
@@ -308,11 +308,11 @@ export class SkillFixtureScenarios {
     const proposal = crypto.randomUUID();
     const cards = state(row).cards;
     switch (text) {
-      case SKILL_FIXTURE_PROMPTS.jolly:
-        cards.push(newCard(turnId, proposal, JOLLY, jollyOutline, {
-          reason: "You can adapt Jolly Chili’s booking and takeaway workflow to your restaurant.",
+      case SKILL_FIXTURE_PROMPTS.restaurantFrontDesk:
+        cards.push(newCard(turnId, proposal, RESTAURANT_FRONT_DESK, restaurantOutline, {
+          reason: "You can rehearse your restaurant’s booking and takeaway workflow.",
         }));
-        return "Press Start to try the Jolly Chili template with sample owner replies and two practice calls.";
+        return "Press Start to try the Restaurant front desk template with sample owner replies and two practice calls.";
       case SKILL_FIXTURE_PROMPTS.plain:
       case SKILL_FIXTURE_PROMPTS.asks:
       case SKILL_FIXTURE_PROMPTS.slow: {
