@@ -276,8 +276,24 @@ async fn proposed(h: &Harness, id: &str) -> String {
 
 async fn settle(h: &Harness, id: &str) {
     let row = engine::get(&h.state.db, OWNER, id).await.unwrap();
-    if row.active_turn.is_some() {
-        engine::finish_turn(
+    if let Some(turn) = row.active_turn.as_ref() {
+        crate::services::durable_wake_tests::after("skill_test_settle_read").await;
+        if turn.origin == crate::models::assistant_conversation::TurnOrigin::Event {
+            // Start/Resume/Retry wake a real runner. Let it finish its own turn,
+            // rather than racing it with a second, synthetic reply.
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let current = engine::get(&h.state.db, OWNER, id).await.unwrap();
+                    let Some(active) = current.active_turn.as_ref() else {
+                        break;
+                    };
+                    assert_eq!(active.turn_id, turn.turn_id, "turn replaced during settle");
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the real event runner settled its turn");
+        } else if let Err(error) = engine::finish_turn(
             &h.state.db,
             &row,
             &row.credential_api_key_id,
@@ -290,8 +306,46 @@ async fn settle(h: &Harness, id: &str) {
             },
         )
         .await
-        .unwrap();
+        {
+            // Stop callers can also race the scheduled forced settlement. Its
+            // exact cancelled reply and empty turn are required below.
+            assert!(
+                turn.stop_requested && matches!(&error, AppError::NotFound(_)),
+                "unexpected fixture settlement failure: {error:?}"
+            );
+        }
+        let reply = h
+            .state
+            .db
+            .collection::<crate::models::assistant_message::AssistantMessage>(
+                crate::models::assistant_message::COLLECTION_NAME,
+            )
+            .find_one(doc! {"user_id": OWNER, "conversation_id": id,
+            "turn_id": &turn.turn_id, "role": "assistant"})
+            .await
+            .unwrap()
+            .expect("the exact turn has a durable settled reply");
+        assert_eq!(
+            reply.error_code.as_deref(),
+            turn.stop_requested.then_some("cancelled")
+        );
+        assert_eq!(
+            reply.status,
+            if turn.stop_requested {
+                "failed"
+            } else {
+                "completed"
+            }
+        );
     }
+    assert!(
+        engine::get(&h.state.db, OWNER, id)
+            .await
+            .unwrap()
+            .active_turn
+            .is_none(),
+        "settle leaves no active or replacement turn"
+    );
 }
 
 async fn idle(h: &Harness, id: &str) -> AssistantConversation {
