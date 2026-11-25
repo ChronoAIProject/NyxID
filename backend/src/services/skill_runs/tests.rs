@@ -449,6 +449,32 @@ async fn specialists_suggest_only_their_own_attached_skills() {
 }
 
 #[tokio::test]
+async fn specialist_offered_skill_tool_metadata_matches_effective_pin_guidance() {
+    let f = direct_fixture("skill_runs_specialist_tool_metadata").await;
+    enable(&f).await;
+    let chat = chat(&f).await;
+    let service =
+        crate::services::assistant_account_tools::virtual_service_for(&f.state.db, &chat).await;
+    let tool = service
+        .endpoints
+        .iter()
+        .find(|tool| tool.name == "propose_skill")
+        .expect("offered skill tool");
+    let description = tool.description.as_deref().unwrap();
+    assert!(
+        description.contains("enabled attached skills or enabled built-in skills listed for them")
+    );
+    assert!(description.contains("including alternatives"));
+    assert!(description.contains("effective pin shown in this turn"));
+    assert!(!description.contains("Specialists suggest only their own attached skills."));
+    let guidance = notes::guidance(true, &row(&f).await, &agent(&f).await);
+    assert!(guidance.contains("enabled built-in skill listed for you"));
+    assert!(guidance.contains("effective pin shown in this turn"));
+    assert!(guidance.contains("do not attach it or request new skills access"));
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn nyxbot_suggests_an_unattached_ornn_skill_as_add_and_start() {
     let (f, ornn) = ready("skill_cards_unattached", &[]).await;
     let refused = propose(&f, &ornn, json!({"skill": FIRECRAWL, "reason": "Fits"}))

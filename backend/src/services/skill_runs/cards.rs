@@ -356,7 +356,7 @@ async fn resolve(
         return Ok(Err(refusal(
             "skill_not_attached",
             &format!(
-                "Skill {label} is not attached to you. Suggest only your own attached skills (get_agent_skills); NyxBot manages your skills."
+                "Skill {label} is not enabled for you. Suggest only your own enabled attached skills or enabled built-in skills listed for you at their effective pins; NyxBot manages attachments."
             ),
         )));
     }
