@@ -13,6 +13,9 @@ use crate::{
     services::durable_wake_tests::{drop_after, resume_after},
 };
 
+#[path = "assistant_skill_runs_recovery_stop_tests.rs"]
+mod recovery;
+
 /// An async watch `turn` submitted that is still waiting on the service. It
 /// has no cancel operation, so cancelling it never calls the service.
 async fn watch(h: &Harness, row: &AssistantConversation, turn: &str) -> String {

@@ -93,6 +93,14 @@ fn package(skill_md: &str) -> Vec<u8> {
 /// A NyxAgent stand-in answering every turn, an Ornn registry with one
 /// templated skill, the flag on for OWNER and every replica ready.
 async fn setup(name: &str, mode: crate::models::assistant_settings::AccessMode) -> Harness {
+    setup_with_upstream(name, mode, Router::new()).await
+}
+
+async fn setup_with_upstream(
+    name: &str,
+    mode: crate::models::assistant_settings::AccessMode,
+    upstream: Router,
+) -> Harness {
     let db = connect_transaction_test_database(name).await;
     engine::ensure_indexes(&db).await.unwrap();
     skill_runs::ensure_indexes(&db).await.unwrap();
@@ -110,7 +118,7 @@ async fn setup(name: &str, mode: crate::models::assistant_settings::AccessMode) 
         .unwrap();
     let inputs: Inputs = Arc::new(Mutex::new(Vec::new()));
     let sink = inputs.clone();
-    let upstream = Router::new().route(
+    let upstream = upstream.route(
         "/v1/responses",
         post(move |_: HeaderMap, Json(body): Json<Value>| {
             let sink = sink.clone();
@@ -246,7 +254,7 @@ async fn attach_skill(h: &Harness, agent_id: &str) {
 
 async fn chat(h: &Harness, id: &str) -> ChatAuthority {
     let row = engine::get(&h.state.db, OWNER, id).await.unwrap();
-    acks::for_key(&h.state.db, OWNER, Some(&row.credential_api_key_id))
+    acks::chat_for_conversation(&h.state.db, &row)
         .await
         .unwrap()
         .unwrap()

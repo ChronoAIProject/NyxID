@@ -366,14 +366,21 @@ not offered.
   and, for an enrolled turn, its execution-task revocation commit together:
   root cancellation and epoch, descendant stop flags, pending proposals,
   acknowledgements and queued task events. A replaced turn is never flagged.
-  After commit, best effort and keyed to that turn, Stop schedules forced
-  settlement and cancels that turn's async operations and pending generated
-  files. Async operations started by earlier turns are not cancelled.
-  Machine cleanup atomically checks the turn fence: while the bound turn is
+  After commit, best effort and keyed to that turn, Stop first runs machine
+  cleanup before requesting settlement, which can immediately end a recovery-enrolled
+  turn. Machine cleanup atomically checks the turn fence: while the bound turn is
   still active it uses chat Stop's conversation-wide Cancel, including
   background jobs from earlier turns; otherwise it cancels only jobs issued
   by that turn. A repeated run Stop re-sends Cancel while its flagged turn
   is still active, including after failed delivery left a detached job.
+  Stop then requests settlement and, for a recovery-enrolled turn, spawns the
+  same bounded upstream cancellation as chat Stop using the captured stopped
+  turn's request window and credential, never a later turn. Cancellation is
+  best effort: an unconfirmed provider result retains the stopped window.
+  Finally, it cancels that turn's async operations and pending generated files
+  and drains cancellation work; both work after settlement. Async operations
+  started by earlier turns are not cancelled. Each cleanup step runs even if
+  another fails.
   After the bound turn ends, repeated run Stop answers `already_ended`.
   A turn replaced between the fenced update and node dispatch is the same
   window chat Stop has (chat Stop itself has no turn fence).

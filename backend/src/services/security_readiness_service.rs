@@ -923,6 +923,16 @@ pub(crate) async fn ready_test_replica(db: &Database) {
     drop(ready_test_replica_inner(db, false, None).await);
 }
 
+/// Refresh the production process readiness cache after seeding rollout evidence.
+#[cfg(test)]
+pub(crate) async fn ready_turn_restart_test_replica(db: &Database) {
+    ready_test_replica(db).await;
+    observe_with_automation(db, runtime().expect("test runtime"), false)
+        .await
+        .unwrap();
+    assert!(turn_restart_enrollment_ready());
+}
+
 #[cfg(test)]
 pub(crate) async fn ready_automation_test_replica(db: &Database) {
     drop(ready_test_replica_inner(db, true, None).await);

@@ -608,28 +608,39 @@ pub async fn stop_run(
 }
 
 /// Post-commit transport cleanup of the exact bound turn. Its execution-task
-/// revocation already committed with the run. Forced settlement, async work,
-/// generated files and fenced machine cleanup are best effort; each step runs
-/// even if another fails. Repeated Stop retries while the turn is active.
+/// revocation already committed with the run. Fence machine cleanup before
+/// forced settlement can end a recovery turn, then cancel its captured upstream
+/// response, async work and generated files best effort, even if a step fails.
+/// Repeated Stop retries while the turn is active.
 pub(crate) async fn stop_bound_turn(
     state: &AppState,
     owner: &str,
     conversation: &str,
     turn: &str,
 ) -> AppResult<()> {
-    let flagged = engine::stop_exact_turn(&state.db, owner, conversation, turn)
-        .await
-        .map(|_| ());
+    let machines =
+        crate::services::machine_service::cancel_cancelled_turn(state, owner, conversation, turn)
+            .await;
+    let flagged = engine::stop_exact_turn(&state.db, owner, conversation, turn).await;
+    if let Ok(Some(row)) = flagged.as_ref()
+        && row
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.restart_admission.is_some())
+    {
+        let state = state.clone();
+        let row = row.clone();
+        state.shutdown.clone().spawn(async move {
+            super::assistant_nyxagent::survivor::cancel(&state, &row).await;
+        });
+    }
     let watches =
         crate::services::async_service_operation::cancel_turn(&state.db, owner, conversation, turn)
             .await;
     let drained =
         super::mcp_transport::async_operations::drain_cancellations(state, owner, conversation)
             .await;
-    let machines =
-        crate::services::machine_service::cancel_cancelled_turn(state, owner, conversation, turn)
-            .await;
-    flagged.and(watches).and(drained).and(machines)
+    flagged.map(|_| ()).and(watches).and(drained).and(machines)
 }
 
 /// `POST …/skill-runs/{run_id}/resume`: continue a paused or stopped run at
