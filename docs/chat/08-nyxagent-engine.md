@@ -2703,8 +2703,14 @@ Owner turns in the owner's own private thread with their personal agent add:
 
 Run Stop commits cancellation, the exact bound turn's stop flag and, for
 an enrolled turn, execution-task revocation in one transaction. Post-commit
-forced settlement, async-operation and pending-generated-file cleanup are best
-effort and keyed to that turn; async operations from earlier turns survive.
+machine cleanup, forced settlement, and that turn's async-watch and
+pending-generated-file cleanup are best effort; async operations from
+earlier turns survive. Watch selection, pending-file cleanup and local watch
+retirement work after settlement. While a recovery-enrolled turn's
+`stopped_window` is set, authentication can refuse an ordinary async
+operation's declared provider-side cancel call. The watch is then retired as
+cancelled without notifying the provider, so the operation may keep running
+there. Chat Stop on `dev` has the same limitation.
 Machine cleanup fences on the bound turn: if still active, chat Stop's
 conversation-wide Cancel also reaches earlier background jobs; otherwise only
 jobs issued by the bound turn are cancelled. Repeated Stop re-sends cleanup

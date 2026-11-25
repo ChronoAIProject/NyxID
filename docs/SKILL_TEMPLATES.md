@@ -377,10 +377,16 @@ not offered.
   same bounded upstream cancellation as chat Stop using the captured stopped
   turn's request window and credential, never a later turn. Cancellation is
   best effort: an unconfirmed provider result retains the stopped window.
-  Finally, it cancels that turn's async operations and pending generated files
-  and drains cancellation work; both work after settlement. Async operations
-  started by earlier turns are not cancelled. Each cleanup step runs even if
-  another fails.
+  Finally, it selects that turn's async watches for cancellation, discards its
+  pending generated files and drains cancellation work to retire the watches.
+  Watch selection, pending-file cleanup and local watch retirement work after
+  settlement. For an ordinary async operation with a declared cancel endpoint,
+  authentication can refuse the provider-side cancel call while the
+  recovery-enrolled turn's `stopped_window` is still set. The watch is then
+  retired as cancelled without notifying the provider, and the operation may
+  keep running there. Chat Stop on `dev` has the same limitation. Async
+  operations started by earlier turns are not cancelled. Each cleanup step
+  runs even if another fails.
   After the bound turn ends, repeated run Stop answers `already_ended`.
   A turn replaced between the fenced update and node dispatch is the same
   window chat Stop has (chat Stop itself has no turn fence).
