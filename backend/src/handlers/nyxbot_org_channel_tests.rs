@@ -649,25 +649,31 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
         .with_state(state.clone());
     let observations: Calls = Default::default();
     let sink = observations.clone();
+    let (callback_deadline_tx, callback_deadline_rx) =
+        tokio::sync::watch::channel(None::<tokio::time::Instant>);
+    let callback_timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let callback_timeout_sink = callback_timed_out.clone();
     let db = state.db.clone();
     let setup_state = state.clone();
     let (_, mcp_router) = crate::routes::build_router_with_state(state.clone());
     let mcp_router = mcp_router.with_state(state.clone());
-    let partition_router = mcp_router.clone();
     let upstream=Router::new().route("/v1/responses",post(move |headers:HeaderMap,Json(body):Json<Value>| {
         let callbacks=callbacks.clone();let sink=sink.clone();let db=db.clone();let mcp_router=mcp_router.clone();let setup_state=setup_state.clone();
+        let mut callback_deadline=callback_deadline_rx.clone();let callback_timeout_sink=callback_timeout_sink.clone();
         async move {
-            // Setup may stop its engine response as soon as model admission succeeds.
-            // Let the simulated provider finish and record settlement after that disconnect.
-            tokio::spawn(async move {
+            let setup_call=body["input"]==crate::services::assistant_guest_model_setup::INSTRUCTION;
+            let callback=Box::pin(async move {
             let bearer=headers["authorization"].clone();
             let (_,key,_)=key_service::validate_api_key(&db,bearer.to_str().unwrap().strip_prefix("Bearer ").unwrap()).await.unwrap();
             let conversation=db.collection::<AssistantConversation>(CONVERSATIONS).find_one(doc!{"credential_api_key_id":&key.id}).await.unwrap().unwrap();
+            if followed {
+                assert_eq!(conversation.guest_model_setup,setup_call,"fixture setup classification follows the authenticated conversation");
+            }
             if followed && conversation.guest_model_setup {
                 Box::pin(enrolled_follow::pending_authority(&setup_state,&conversation)).await;
             }
             let discovery = if followed && conversation.guest_turn {
-                enrolled_follow::live_discovery(mcp_router,bearer.clone()).await
+                enrolled_follow::live_discovery(mcp_router,&setup_state,&conversation,bearer.clone()).await
             } else {Value::Null};
             let response=callbacks.oneshot(axum::http::Request::builder().method("POST").uri("/api/v1/proxy/s/fixture-model/responses")
                 .header("authorization",bearer).header("content-type","application/json").header("accept","*/*")
@@ -680,7 +686,23 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
             let event=json!({"type":"response.completed","sequence_number":0,"response":{"id":format!("resp_{}_{}",&session[5..],Uuid::new_v4().simple()),
                 "conversation":{"id":session},"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Organization answer"}]}]}});
             axum::response::Sse::new(futures::stream::iter([Ok::<_,Infallible>(Event::default().data(event.to_string()))])).into_response()
-            }).await.unwrap()
+            });
+            if followed && !setup_call {
+                // respond returns independently of model dispatch. Wait for
+                // its original post-ingress deadline, then bound the whole
+                // guest callback, including credential reads and observations.
+                let deadline=(*callback_deadline.wait_for(Option::is_some).await.expect("native response publishes its deadline")).unwrap();
+                match tokio::time::timeout_at(deadline,callback).await {
+                    Ok(response)=>response,
+                    Err(_)=>{
+                        callback_timeout_sink.store(true,std::sync::atomic::Ordering::SeqCst);
+                        (StatusCode::GATEWAY_TIMEOUT,Json(json!({"error":{"code":"fixture_guest_callback_timeout","message":"The guest callback exhausted the native response budget"}}))).into_response()
+                    }
+                }
+            } else {
+                // Hidden setup keeps its existing completion after disconnect.
+                tokio::spawn(callback).await.unwrap()
+            }
         }
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -854,93 +876,27 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
             "org-cold-first",
         )
     });
-    let worker = expected_response_id.as_deref().map(|response_id| {
-        crate::services::channel_guest_access::test_hooks::pause_native_worker(
-            &state.db,
-            response_id,
-        )
-    });
     let body = message("502", "Hello, first visitor");
     let response = respond(&state, &key, &body, "org-cold-first").await;
-    // Start where the original fixture first polled SSE. Share the native
-    // 55-second budget across checkpoint wait and drain without resetting it.
+    // The original native budget starts with SSE consumption. It covers the
+    // active callback's entire mounted probe, observation lock and native drain.
     let deadline =
         followed.then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(55));
-    let mut partition_probe_failure = None;
-    if let Some(mut worker) = worker {
-        use crate::services::channel_guest_access::test_hooks::WorkerOutcome;
-        let response_id = response
-            .headers()
-            .get("x-cma-response-id")
-            .and_then(|id| id.to_str().ok())
-            .map(str::to_owned);
-        // Keep the native SSE body unpolled until the exact live turn's
-        // partition probe is restored. The settlement hook also guarantees
-        // execution and its stop watcher cannot observe the deliberate denial.
-        // An early terminal response also wakes this wait. Release the gate
-        // before draining it so native/provider failures keep their evidence.
-        if response.status() == StatusCode::OK
-            && let Some(response_id) = response_id.as_deref()
-            && Some(response_id) == expected_response_id.as_deref()
-        {
-            match tokio::time::timeout_at(deadline.unwrap(), worker.wait_for_outcome()).await {
-                Ok(WorkerOutcome::BeforeSettlement {
-                    conversation_id,
-                    turn_id,
-                }) => {
-                    let guest = observations
-                        .lock()
-                        .await
-                        .iter()
-                        .find(|call| {
-                            call["guest"] == true
-                                && call["status"] == 200
-                                && call["conversation_id"] == conversation_id
-                                && call["turn_id"] == turn_id
-                        })
-                        .cloned();
-                    if let Some(guest) = guest {
-                        Box::pin(enrolled_follow::partition_fence(
-                            &state,
-                            partition_router,
-                            &row,
-                            &guest,
-                        ))
-                        .await;
-                    } else {
-                        partition_probe_failure = Some(format!(
-                            "settlement receipt has no successful matching guest callback: conversation={conversation_id}, turn={turn_id}"
-                        ));
-                    }
-                }
-                Ok(WorkerOutcome::NativeTerminal {
-                    response_id: terminal,
-                }) => {
-                    partition_probe_failure = Some(format!(
-                        "native response became terminal before the guest settlement probe: expected={response_id}, terminal={terminal}"
-                    ));
-                }
-                Err(_) => {
-                    partition_probe_failure =
-                    Some("guest settlement/terminal outcome did not arrive within the native response budget".into());
-                }
-            }
-        } else {
-            partition_probe_failure = Some(format!(
-                "native funded acceptance returned {} with response identity {response_id:?}, expected {expected_response_id:?}",
-                response.status(),
-            ));
-        }
-        drop(worker);
-    }
+    let _ = callback_deadline_tx.send_replace(deadline);
+    let actual_response_id = response
+        .headers()
+        .get("x-cma-response-id")
+        .and_then(|id| id.to_str().ok())
+        .map(str::to_owned);
+    let native_header_valid = expected_response_id.as_deref().is_none_or(|expected| {
+        response.status() == StatusCode::OK && actual_response_id.as_deref() == Some(expected)
+    });
     let response = if let Some(deadline) = deadline {
         match tokio::time::timeout_at(deadline, body_text(response)).await {
             Ok(response) => response,
             Err(_) => {
-                partition_probe_failure.get_or_insert_with(|| {
-                    "native response did not complete within its shared 55-second budget".into()
-                });
-                "native response drain exhausted its existing budget".into()
+                "native response and its callback probe exhausted the existing 55-second budget"
+                    .into()
             }
         }
     } else {
@@ -950,9 +906,7 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
         .as_deref()
         .is_none_or(|expected| enrolled_follow::completed_native_response(&response, expected));
     let diagnostic = if followed
-        && (!response.contains("Organization answer")
-            || partition_probe_failure.is_some()
-            || !native_completed)
+        && (!response.contains("Organization answer") || !native_header_valid || !native_completed)
     {
         enrolled_follow::diagnostic(&state, &row).await
     } else {
@@ -960,17 +914,14 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
     };
     assert!(
         response.contains("Organization answer"),
-        "{response}; partition_probe={partition_probe_failure:?}; authority={diagnostic}; callbacks={:?}",
+        "{response}; callback_timeout={}; response_id={actual_response_id:?}; expected={expected_response_id:?}; authority={diagnostic}; callbacks={:?}",
+        callback_timed_out.load(std::sync::atomic::Ordering::SeqCst),
         observations.lock().await
     );
     assert!(
-        partition_probe_failure.is_none(),
-        "{response}; partition_probe={partition_probe_failure:?}; authority={diagnostic}; callbacks={:?}",
-        observations.lock().await
-    );
-    assert!(
-        native_completed,
-        "native response must complete without an error frame: {response}; authority={diagnostic}; callbacks={:?}",
+        native_header_valid && native_completed,
+        "native response must identify event 502 and complete without an error frame: {response}; callback_timeout={}; response_id={actual_response_id:?}; expected={expected_response_id:?}; authority={diagnostic}; callbacks={:?}",
+        callback_timed_out.load(std::sync::atomic::Ordering::SeqCst),
         observations.lock().await
     );
     let mut seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {

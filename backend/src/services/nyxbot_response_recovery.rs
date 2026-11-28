@@ -301,8 +301,6 @@ pub async fn finish(
         )
         .await?;
     if changed.modified_count == 1 {
-        #[cfg(test)]
-        super::channel_guest_access::test_hooks::native_terminal(db, &row.response_id);
         super::audit_service::log_async(
             db.clone(),
             Some(row.user_id.clone()),

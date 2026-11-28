@@ -1353,7 +1353,7 @@ async fn drive_owner_turn(
         );
     }
     #[cfg(test)]
-    super::channel_guest_access::test_hooks::wait_before_settlement(&state.db, &row).await;
+    super::channel_guest_access::test_hooks::wait_before_settlement(&state.db, &row.id).await;
     let settled = complete_turn(
         &state.db,
         &row,

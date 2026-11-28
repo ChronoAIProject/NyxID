@@ -100,7 +100,12 @@ pub(super) async fn diagnostic(state: &AppState, channel: &NyxbotChannel) -> Val
     json!({"event":event,"setup":setup})
 }
 
-pub(super) async fn live_discovery(router: Router, bearer: axum::http::HeaderValue) -> Value {
+pub(super) async fn live_discovery(
+    router: Router,
+    state: &AppState,
+    row: &AssistantConversation,
+    bearer: axum::http::HeaderValue,
+) -> Value {
     // NyxAgent's NyxID toolbox forwards the model bearer key as x-api-key
     // for MCP (docs/chat/08-nyxagent-engine.md, Upstream contract trace).
     let api_key = bearer
@@ -157,6 +162,7 @@ pub(super) async fn live_discovery(router: Router, bearer: axum::http::HeaderVal
             .iter()
             .any(|t| t["name"] == "nyx__resource_get")
     );
+    partition_fence(state, router, row, api_key).await;
     discovery
 }
 
@@ -172,115 +178,97 @@ fn discovery_request(api_key: &str, method: &str, params: Value) -> axum::http::
         .unwrap()
 }
 
-/// The caller holds settlement paused and has never polled the native SSE.
-pub(super) async fn partition_fence(
+/// Only the negative request sees a mismatched copy of the persisted origin.
+/// Native streaming, execution and every stored row retain the real partition.
+async fn partition_fence(
     state: &AppState,
     router: Router,
-    channel: &NyxbotChannel,
-    seen: &Value,
+    observed: &AssistantConversation,
+    api_key: &str,
 ) {
-    assert_eq!(seen["status"], 200);
+    use crate::services::org_channel_service::partition_test_hooks::{self, PartitionProbe};
+    assert!(observed.guest_turn && !observed.guest_model_setup);
+    let original = observed.channel.as_ref().unwrap();
+    let turn = engine::live_turn(observed, Utc::now())
+        .expect("the guest callback uses the admitted live turn");
+    assert!(!turn.stop_requested);
     let event = state
         .db
         .collection::<bson::Document>(EVENTS)
-        .find_one(doc! {"channel_id":&channel.id,"event_id":"discord:100:502"})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        event.get_str("conversation_id").unwrap(),
-        seen["conversation_id"].as_str().unwrap()
-    );
-    assert_eq!(
-        event.get_str("turn_id").unwrap(),
-        seen["turn_id"].as_str().unwrap()
-    );
-    let row = state
-        .db
-        .collection::<AssistantConversation>(CONVERSATIONS)
         .find_one(doc! {
-            "_id":seen["conversation_id"].as_str().unwrap(),
-            "credential_api_key_id":seen["api_key_id"].as_str().unwrap(),
-            "active_turn.turn_id":seen["turn_id"].as_str().unwrap(),
-            "active_turn.channel_event_id":event.get_str("_id").unwrap(),
+            "_id":turn.channel_event_id.as_deref().unwrap(),
+            "channel_id":&original.nyxbot_channel_id,
+            "event_id":"discord:100:502",
+            "conversation_id":&observed.id,
+            "turn_id":&turn.turn_id,
         })
         .await
         .unwrap()
         .unwrap();
-    assert!(row.guest_turn && !row.guest_model_setup);
-    let turn =
-        engine::live_turn(&row, Utc::now()).expect("settlement holds this admitted turn live");
-    assert!(!turn.stop_requested);
-    let credential = crate::services::assistant_agent_credential_service::load_for_conversation(
-        &state.db,
-        &state.encryption_keys,
-        &row.user_id,
-        &row.id,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(credential.api_key_id, row.credential_api_key_id);
-    let api_key = credential.raw_key.as_str();
-    let request = || discovery_request(api_key, "tools/list", json!({}));
-    let response = router.clone().oneshot(request()).await.unwrap();
-    let before =
-        discovery_response(response, api_key, "paused live tools/list", StatusCode::OK).await;
-    assert_guest_discovery(&before);
-    let conversations = state.db.collection::<bson::Document>(CONVERSATIONS);
-    let partition = &row.channel.as_ref().unwrap().partition;
-    assert_ne!(partition, "other-thread");
     let filter = doc! {
-        "_id":&row.id,
-        "credential_api_key_id":&row.credential_api_key_id,
+        "_id":&observed.id,
+        "credential_api_key_id":&observed.credential_api_key_id,
         "active_turn.turn_id":&turn.turn_id,
+        "active_turn.channel_event_id":event.get_str("_id").unwrap(),
         "active_turn.stop_requested":false,
     };
-    // Both updates bind the original key and still-live turn. Only this
-    // sequential probe can observe the deliberately mismatched partition.
-    let mut original = filter.clone();
-    original.insert("channel.partition", partition);
+    let row = state
+        .db
+        .collection::<AssistantConversation>(CONVERSATIONS)
+        .find_one(filter.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.channel.as_ref(), Some(original));
+    let probe = PartitionProbe::new(
+        &state.db,
+        &row,
+        event.get_str("user_id").unwrap(),
+        "other-thread",
+    );
+    let request = || discovery_request(api_key, "tools/list", json!({}));
+    let (refusal, ordinary) = tokio::join!(
+        partition_test_hooks::scope(probe.clone(), router.clone().oneshot(request())),
+        router.clone().oneshot(request()),
+    );
+    let refusal = discovery_response(
+        refusal.unwrap(),
+        api_key,
+        "request-local partition tools/list",
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(refusal["error"], "forbidden");
+    assert_eq!(refusal["error_code"], 1002);
     assert_eq!(
-        conversations
-            .update_one(original, doc! {"$set":{"channel.partition":"other-thread"}})
-            .await
-            .unwrap()
-            .matched_count,
-        1
+        refusal["message"],
+        "Forbidden: Organization channel authority is no longer available"
     );
-    let refusal = router.clone().oneshot(request()).await.unwrap();
-    let refusal_status = refusal.status();
-    let mut changed = filter.clone();
-    changed.insert("channel.partition", "other-thread");
-    assert_eq!(
-        conversations
-            .update_one(changed, doc! {"$set":{"channel.partition":partition}})
-            .await
-            .unwrap()
-            .matched_count,
-        1
-    );
-    assert!(
-        matches!(
-            refusal_status,
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        ),
-        "mismatched live partition returned {refusal_status}"
-    );
+    assert!(refusal.get("result").is_none(), "{refusal}");
+    probe.assert_partition_refusal();
+    let ordinary = discovery_response(
+        ordinary.unwrap(),
+        api_key,
+        "concurrent ordinary tools/list",
+        StatusCode::OK,
+    )
+    .await;
+    assert_guest_discovery(&ordinary);
     let response = router.oneshot(request()).await.unwrap();
-    let after = discovery_response(response, api_key, "restored tools/list", StatusCode::OK).await;
+    let after =
+        discovery_response(response, api_key, "post-probe tools/list", StatusCode::OK).await;
     assert_guest_discovery(&after);
-    let restored = state
+    let persisted = state
         .db
         .collection::<AssistantConversation>(CONVERSATIONS)
         .find_one(filter)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(restored.channel, row.channel);
+    assert_eq!(persisted.channel, row.channel);
     assert_eq!(
-        engine::live_turn(&restored, Utc::now())
-            .expect("restored discovery still uses the same live turn")
+        engine::live_turn(&persisted, Utc::now())
+            .expect("post-probe discovery still uses the same live turn")
             .turn_id,
         turn.turn_id,
     );
@@ -321,7 +309,7 @@ async fn discovery_response(
     // Retain actionable refusal details without logging credentials or the
     // complete tool/result payload. Cover both JSON-RPC and HTTP error shapes.
     let diagnostic = json!({
-        "code":body.pointer("/error/code").or_else(|| body.get("code")),
+        "code":body.pointer("/error/code").or_else(|| body.get("error_code")).or_else(|| body.get("code")),
         "error":body.get("error").and_then(Value::as_str),
         "message":body.pointer("/error/message").or_else(|| body.get("message")),
     })
