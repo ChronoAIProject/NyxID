@@ -1356,6 +1356,44 @@ Participants and Lead agent for organization crews, an "Unavailable agents" clea
 and "Group actions" (a named section with Leave group and Delete as quiet buttons; Delete asks for
 confirmation).
 
+### Sign-in pages
+
+`/login` and `/register` (`components/layout/auth-layout.tsx`, `components/auth/signin.css`) use the
+assistant's look on one screen. The mockup is `designs/sign-in/login-new.html`.
+
+- **Frame.** One box up to 1480px wide, 20px corners and 8px inside padding, filling the window. The whole
+  box is the picture; the form sits in its own card on the left: 42% of the box (440 to 620px), 14px
+  corners, white by day and dark glass by night (`--signin-card`).
+- **Picture** (`signin-art.tsx`). The NyxID mark drawn on a canvas as a three-tone ordered dither (8x8
+  Bayer, 3px cells) in `--signin-ink-0..2`, set in a dithered field of slow-drifting glow and centred in
+  the open space beside the card. It develops once over 1.1s; a soft light circles inside the mark and
+  leans toward the mouse; a faint sheen crosses every 11s. It runs at about 24 frames a second, stops while
+  the tab is hidden, and has a round pause button in its top-right corner. Reduced motion (the system
+  setting or Settings → Display → Motion) draws one still frame and hides the pause button.
+- **Card.** The NyxID logo (`type-assistant-logo`) heads the card on the form's left edge; the day/night
+  switch sits in the top-right corner; "View source on GitHub" and the Terms line close it. The switch
+  changes the public theme only: `usePublicThemeElement` writes it to the scope as `data-theme`, and the
+  app's own theme preference never changes.
+- **One screen, never a scrollbar.** When the logo, form and footer need more height than the card, the
+  card's whole column is scaled down as one unit (`useFitColumn`), so nothing overlaps and nothing
+  scrolls. Below 860px tall the spacing tightens first (`--signin-gap` 16 → 12px, `--signin-head` 28 →
+  18px). Below 900px wide the picture becomes a 180px band above the card and the page scrolls normally.
+- **Contents.** Titles use `type-assistant-dialog-title` with a `type-assistant-intro` line under them.
+  Fields are `ASSISTANT_FIELD` with 15px labels (`data-label-size="assistant"`). The main action is a
+  full-width tint `AssistantButton`; second actions are quiet. Sign-in methods are rows of one list box
+  split by full-width hairlines. When the email form is on screen and two or more social providers are on,
+  Google, GitHub and Apple share one row of logo buttons (each keeps "Continue with …" as its name and
+  tooltip) and the NyxID app keeps its full row. Errors sit in a `stop-soft` box with an alert icon; the
+  expired-verification notice uses `ask-soft`. In the NyxID app panel the QR sits on a light ground in
+  both themes, beside its manual code once the card's column is at least 436px wide (a container query);
+  sign-up's two password fields pair up at the same width.
+- **Shared parts.** `LoginMethods`, `LoginProviderRow`, `WebDeviceLogin` and `MfaCodeFields` read their look
+  from `LoginAppearanceContext` (`signin-look.ts`); only `AuthLayout` provides `"signin"`. The approval pages
+  (`/login/device`, `/login/agent-key`, `/login/code`) and NyxBot onboarding keep the default look.
+- **Colours.** The assistant palettes are restated on the `.signin` scope, keyed to its `data-theme`,
+  because the app's copies follow `<html>`'s theme class. Change them together with
+  [Assistant themes](#assistant-themes).
+
 ---
 
 ## Dashboard Content Strategy
@@ -1393,6 +1431,7 @@ Get Started / Shortcuts = actionable setup steps inside the product. Quick Links
 ## Decisions Log
 | Date | Decision | Rationale |
 |------|----------|-----------|
+| 2026-11-28 | Sign-in and sign-up use the assistant's look in one split card with a dithered NyxID mark (see Sign-in pages) | Chloe chose it from the mockup over the public site's painting layout. The pages fit one screen with no scrollbar; a short window scales the form column instead. The approval pages keep their own look. |
 | 2026-11-27 | The assistant has its own scoped theme, fonts and full-size type (see Assistant themes and Assistant type) | Tokens and fonts are scoped to `html.assistant-display`, so Studio keeps its own look. The assistant renders at a 100% root so its type matches the mockup's px. Controls with fixed sizes carry `assistant-ui` and skip the shared icon-row padding. Parts of the mockup with no backing data stay out of the UI rather than showing invented data. |
 | 2026-11-27 | The assistant is designed for non-technical users (see Aesthetic Direction → Assistant workspace) | The audience is non-technical, so the assistant favours plain words, calm surfaces, one type and spacing scale, the system font for text and keyboard reach for every control. The designer picked each choice from side-by-side prototypes on the mockup at `designs/assistant-redesign/assistant-new.html`. |
 | 2026-11-27 | Restore the native voice composer's pastel aura | User requested the original mint-and-blush halo around the current compact native voice controls while retaining the voice lifecycle and control fixes. The [voice UI spec](docs/chat/11-voice.md#13-ui-mobile-and-accessibility) defines its behavior. |
