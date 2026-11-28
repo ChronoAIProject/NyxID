@@ -649,25 +649,39 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
         .with_state(state.clone());
     let observations: Calls = Default::default();
     let sink = observations.clone();
+    let expected_response_id = followed.then(|| {
+        dispatch_identity::native_response(
+            &row.id,
+            row.binding_id.as_deref().unwrap(),
+            "org-cold-first",
+        )
+    });
     let (callback_deadline_tx, callback_deadline_rx) =
         tokio::sync::watch::channel(None::<tokio::time::Instant>);
-    let callback_timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let callback_timeout_sink = callback_timed_out.clone();
+    let followed_trace = expected_response_id.as_ref().map(|id| {
+        enrolled_follow::FollowedTrace::new(
+            dispatch_identity::native_event(id),
+            callback_deadline_rx.clone(),
+        )
+    });
+    let model_trace = followed_trace.clone();
     let db = state.db.clone();
     let setup_state = state.clone();
     let (_, mcp_router) = crate::routes::build_router_with_state(state.clone());
     let mcp_router = mcp_router.with_state(state.clone());
     let upstream=Router::new().route("/v1/responses",post(move |headers:HeaderMap,Json(body):Json<Value>| {
         let callbacks=callbacks.clone();let sink=sink.clone();let db=db.clone();let mcp_router=mcp_router.clone();let setup_state=setup_state.clone();
-        let mut callback_deadline=callback_deadline_rx.clone();let callback_timeout_sink=callback_timeout_sink.clone();
+        let model_trace=model_trace.clone();
+        let setup_call=body["input"]==crate::services::assistant_guest_model_setup::INSTRUCTION;
+        let entry=model_trace.as_ref().map(|trace|trace.enter(setup_call));
         async move {
-            let setup_call=body["input"]==crate::services::assistant_guest_model_setup::INSTRUCTION;
-            let callback=Box::pin(async move {
+            let recorded_trace=model_trace.clone();
+            let callback=move |deadline:Option<tokio::time::Instant>| Box::pin(async move {
             let bearer=headers["authorization"].clone();
             let (_,key,_)=key_service::validate_api_key(&db,bearer.to_str().unwrap().strip_prefix("Bearer ").unwrap()).await.unwrap();
             let conversation=db.collection::<AssistantConversation>(CONVERSATIONS).find_one(doc!{"credential_api_key_id":&key.id}).await.unwrap().unwrap();
-            if followed {
-                assert_eq!(conversation.guest_model_setup,setup_call,"fixture setup classification follows the authenticated conversation");
+            if let Some(trace)=recorded_trace.as_ref() {
+                trace.authenticate(entry.unwrap(),&conversation);
             }
             if followed && conversation.guest_model_setup {
                 Box::pin(enrolled_follow::pending_authority(&setup_state,&conversation)).await;
@@ -679,29 +693,26 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
                 .header("authorization",bearer).header("content-type","application/json").header("accept","*/*")
                 .body(Body::from(json!({"model":"fixture-model","store":false,"input":body["input"],"stream":false}).to_string())).unwrap()).await.unwrap();
             let status=response.status();let bytes=axum::body::to_bytes(response.into_body(),1024*1024).await.unwrap();
-            sink.lock().await.push(json!({"actor":conversation.user_id,"setup":conversation.guest_model_setup,"guest":conversation.guest_turn,"status":status.as_u16(),"body":String::from_utf8_lossy(&bytes),
+            let observation=json!({"actor":conversation.user_id,"setup":conversation.guest_model_setup,"guest":conversation.guest_turn,"status":status.as_u16(),"body":String::from_utf8_lossy(&bytes),
                  "discovery":discovery,"conversation_id":conversation.id,"api_key_id":key.id,"turn_id":conversation.active_turn.as_ref().unwrap().turn_id,"contexts":turn_context_tests::contexts(&body),"input":body["input"],
-                "instructions":body["instructions"], "persisted_context":conversation.active_turn.as_ref().unwrap().channel_context}));
+                "instructions":body["instructions"], "persisted_context":conversation.active_turn.as_ref().unwrap().channel_context});
+            if let Some(trace)=recorded_trace.as_ref() {
+                if !trace.record(deadline.unwrap(),&sink,observation).await {
+                    return enrolled_follow::FollowedTrace::failure("fixture_late_model_observation");
+                }
+            } else {sink.lock().await.push(observation);}
             let session=format!("conv_{}",Uuid::new_v4().simple());
             let event=json!({"type":"response.completed","sequence_number":0,"response":{"id":format!("resp_{}_{}",&session[5..],Uuid::new_v4().simple()),
                 "conversation":{"id":session},"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Organization answer"}]}]}});
             axum::response::Sse::new(futures::stream::iter([Ok::<_,Infallible>(Event::default().data(event.to_string()))])).into_response()
             });
-            if followed && !setup_call {
-                // respond returns independently of model dispatch. Wait for
-                // its original post-ingress deadline, then bound the whole
-                // guest callback, including credential reads and observations.
-                let deadline=(*callback_deadline.wait_for(Option::is_some).await.expect("native response publishes its deadline")).unwrap();
-                match tokio::time::timeout_at(deadline,callback).await {
-                    Ok(response)=>response,
-                    Err(_)=>{
-                        callback_timeout_sink.store(true,std::sync::atomic::Ordering::SeqCst);
-                        (StatusCode::GATEWAY_TIMEOUT,Json(json!({"error":{"code":"fixture_guest_callback_timeout","message":"The guest callback exhausted the native response budget"}}))).into_response()
-                    }
-                }
+            if let Some(trace)=model_trace {
+                // Both callbacks share the funded deadline. Hidden setup
+                // still finishes after disconnect, with a bounded lifetime.
+                let run=trace.run(entry.unwrap(),move |deadline|callback(Some(deadline)));
+                if setup_call {tokio::spawn(run).await.unwrap()} else {run.await}
             } else {
-                // Hidden setup keeps its existing completion after disconnect.
-                tokio::spawn(callback).await.unwrap()
+                tokio::spawn(callback(None)).await.unwrap()
             }
         }
     }));
@@ -832,8 +843,24 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
     } else {
         org::UNAVAILABLE
     };
-    assert!(reply.contains(expected), "{reply}");
-    assert!(observations.lock().await.is_empty());
+    assert!(
+        reply.contains(expected),
+        "{reply}; model={}",
+        followed_trace
+            .as_ref()
+            .map(|trace| trace.diagnostic(&observations))
+            .unwrap_or(Value::Null)
+    );
+    if let Some(trace) = &followed_trace {
+        trace.assert_no_entries(&observations, &reply);
+        assert!(
+            observations.try_lock().is_ok_and(|calls| calls.is_empty()),
+            "{reply}; {}",
+            trace.diagnostic(&observations)
+        );
+    } else {
+        assert!(observations.lock().await.is_empty());
+    }
     assert!(provider.received_requests().await.unwrap().is_empty());
     for collection in [
         crate::models::org_channel::HOLDS,
@@ -847,6 +874,13 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
                 .await
                 .unwrap(),
             0
+        );
+    }
+    if let Some(trace) = &followed_trace {
+        assert!(
+            trace.begin_funding(),
+            "{reply}; {}",
+            trace.diagnostic(&observations)
         );
     }
     state.billing.ensure_wallet(&org_id).await.unwrap();
@@ -869,13 +903,13 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
     if addon {
         guest_runtime_tests::enable_guest_test_bot(&state, &row.channel_bot_id).await;
     }
-    let expected_response_id = followed.then(|| {
-        dispatch_identity::native_response(
-            &row.id,
-            row.binding_id.as_deref().unwrap(),
-            "org-cold-first",
-        )
-    });
+    if let Some(trace) = &followed_trace {
+        assert!(
+            trace.funded(),
+            "{reply}; {}",
+            trace.diagnostic(&observations)
+        );
+    }
     let body = message("502", "Hello, first visitor");
     let response = respond(&state, &key, &body, "org-cold-first").await;
     // The original native budget starts with SSE consumption. It covers the
@@ -905,134 +939,150 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
     let native_completed = expected_response_id
         .as_deref()
         .is_none_or(|expected| enrolled_follow::completed_native_response(&response, expected));
-    let diagnostic = if followed
-        && (!response.contains("Organization answer") || !native_header_valid || !native_completed)
-    {
-        enrolled_follow::diagnostic(&state, &row).await
-    } else {
-        Value::Null
-    };
+    let diagnostic = followed_trace
+        .as_ref()
+        .map(|trace| trace.diagnostic(&observations))
+        .unwrap_or(Value::Null);
     assert!(
         response.contains("Organization answer"),
-        "{response}; callback_timeout={}; response_id={actual_response_id:?}; expected={expected_response_id:?}; authority={diagnostic}; callbacks={:?}",
-        callback_timed_out.load(std::sync::atomic::Ordering::SeqCst),
-        observations.lock().await
+        "{response}; no_wallet={reply}; response_id={actual_response_id:?}; expected={expected_response_id:?}; model={diagnostic}"
     );
     assert!(
         native_header_valid && native_completed,
-        "native response must identify event 502 and complete without an error frame: {response}; callback_timeout={}; response_id={actual_response_id:?}; expected={expected_response_id:?}; authority={diagnostic}; callbacks={:?}",
-        callback_timed_out.load(std::sync::atomic::Ordering::SeqCst),
-        observations.lock().await
+        "native response must identify event 502 and complete without an error frame: {response}; no_wallet={reply}; response_id={actual_response_id:?}; expected={expected_response_id:?}; model={diagnostic}"
     );
-    let mut seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let seen = observations.lock().await.clone();
-            if seen.len() >= 2 {
-                break seen;
+    let checks = Box::pin(async {
+        let inventory = async {
+            loop {
+                let seen = observations.lock().await.clone();
+                if seen.len() >= 2 && followed_trace.as_ref().is_none_or(|trace| trace.finished()) {
+                    break seen;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("setup and guest model callbacks must finish");
-    seen.sort_by_key(|call| call["setup"].as_bool() != Some(true));
-    assert_eq!(
-        seen.len(),
-        2,
-        "one hidden setup and one guest model call: {seen:?}"
-    );
-    assert_eq!(seen[0]["setup"], true);
-    assert_eq!(seen[1]["guest"], true);
-    assert_eq!(
-        !seen[1]["persisted_context"]["channel_guest"].is_null(),
-        addon
-    );
-
-    assert_eq!(
-        seen[1]["instructions"]
-            .to_string()
-            .contains("send a direct message to this bot"),
-        addon,
-    );
-    assert!(seen[0]["contexts"].as_array().unwrap().is_empty());
-    let contexts = seen[1]["contexts"].as_array().unwrap();
-    assert_eq!(contexts.len(), 1);
-    assert_eq!(contexts[0]["identity"]["platform"], row.platform);
-    assert_eq!(
-        contexts[0]["identity"]["channel_bot_id"],
-        row.channel_bot_id
-    );
-    assert_eq!(contexts[0]["sender"]["classification"], "org_guest");
-    assert_eq!(
-        contexts[0]["conversation"]["kind"],
-        if followed { "group" } else { "private" }
-    );
-    assert_eq!(
-        seen[1]["persisted_context"]["channel_bot_id"],
-        row.channel_bot_id
-    );
-    let input = seen[1]["input"].as_str().unwrap();
-    assert!(input.contains("The linking administrator supplies transport only"));
-    assert!(input.contains("Guest model and tool use is charged to the organization"));
-    assert!(input.contains("including writes that meet the tool's stated conditions"));
-    assert!(
-        input.contains(
-            "Guest execution cannot use account tools, machines, saved logins or approvals"
-        )
-    );
-    assert!(!input.contains("NyxID verified this sender as the owner."));
-    for call in &seen {
-        assert_eq!(call["actor"], org_id);
-        assert_eq!(call["status"], 200, "{call:?}");
-    }
-    assert_eq!(
-        state
-            .db
-            .collection::<bson::Document>("assistant_acknowledgements")
-            .count_documents(doc! {"user_id":&org_id})
-            .await
-            .unwrap(),
-        0,
-        "delegated model setup must not ask a public guest for an approval"
-    );
-    let stored = state
-        .db
-        .collection::<crate::models::assistant_agent::AssistantAgent>("assistant_agents")
-        .find_one(doc! {"_id":&agent.id})
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(stored.owner_model_route.is_some());
-    let rows: Vec<crate::models::usage_meter::UsageMeterRow> = state
-        .db
-        .collection("usage_meter")
-        .find(doc! {"service_slug":"fixture-model"})
-        .await
-        .unwrap()
-        .try_collect()
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 2);
-    for usage in rows {
-        assert_eq!(usage.billing_owner_id, org_id);
-        assert!(usage.org_channel_guest.is_some());
+        };
+        let mut seen = if followed {
+            inventory.await
+        } else {
+            tokio::time::timeout(std::time::Duration::from_secs(10), inventory)
+                .await
+                .expect("setup and guest model callbacks must finish")
+        };
+        seen.sort_by_key(|call| call["setup"].as_bool() != Some(true));
         assert_eq!(
-            usage.credential_class,
-            crate::models::usage_meter::CredentialClass::NyxidManagedMaster
+            seen.len(),
+            2,
+            "one hidden setup and one guest model call: {seen:?}"
         );
-    }
-    assert_eq!(
-        state
+        assert_eq!(seen[0]["setup"], true);
+        assert_eq!(seen[1]["guest"], true);
+        assert_eq!(
+            !seen[1]["persisted_context"]["channel_guest"].is_null(),
+            addon
+        );
+
+        assert_eq!(
+            seen[1]["instructions"]
+                .to_string()
+                .contains("send a direct message to this bot"),
+            addon,
+        );
+        assert!(seen[0]["contexts"].as_array().unwrap().is_empty());
+        let contexts = seen[1]["contexts"].as_array().unwrap();
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0]["identity"]["platform"], row.platform);
+        assert_eq!(
+            contexts[0]["identity"]["channel_bot_id"],
+            row.channel_bot_id
+        );
+        assert_eq!(contexts[0]["sender"]["classification"], "org_guest");
+        assert_eq!(
+            contexts[0]["conversation"]["kind"],
+            if followed { "group" } else { "private" }
+        );
+        assert_eq!(
+            seen[1]["persisted_context"]["channel_bot_id"],
+            row.channel_bot_id
+        );
+        let input = seen[1]["input"].as_str().unwrap();
+        assert!(input.contains("The linking administrator supplies transport only"));
+        assert!(input.contains("Guest model and tool use is charged to the organization"));
+        assert!(input.contains("including writes that meet the tool's stated conditions"));
+        assert!(input.contains(
+            "Guest execution cannot use account tools, machines, saved logins or approvals"
+        ));
+        assert!(!input.contains("NyxID verified this sender as the owner."));
+        for call in &seen {
+            assert_eq!(call["actor"], org_id);
+            assert_eq!(call["status"], 200, "{call:?}");
+        }
+        assert_eq!(
+            state
+                .db
+                .collection::<bson::Document>("assistant_acknowledgements")
+                .count_documents(doc! {"user_id":&org_id})
+                .await
+                .unwrap(),
+            0,
+            "delegated model setup must not ask a public guest for an approval"
+        );
+        let stored = state
             .db
-            .collection::<bson::Document>("billing_wallet")
-            .count_documents(doc! {"owner_id":OWNER})
+            .collection::<crate::models::assistant_agent::AssistantAgent>("assistant_agents")
+            .find_one(doc! {"_id":&agent.id})
             .await
-            .unwrap(),
-        0,
-        "transport principal must not become a payer"
-    );
-    if followed {
-        Box::pin(enrolled_follow::assertions(&state, &row, &org_id, &seen[1])).await;
+            .unwrap()
+            .unwrap();
+        assert!(stored.owner_model_route.is_some());
+        let rows: Vec<crate::models::usage_meter::UsageMeterRow> = state
+            .db
+            .collection("usage_meter")
+            .find(doc! {"service_slug":"fixture-model"})
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for usage in rows {
+            assert_eq!(usage.billing_owner_id, org_id);
+            assert!(usage.org_channel_guest.is_some());
+            assert_eq!(
+                usage.credential_class,
+                crate::models::usage_meter::CredentialClass::NyxidManagedMaster
+            );
+        }
+        assert_eq!(
+            state
+                .db
+                .collection::<bson::Document>("billing_wallet")
+                .count_documents(doc! {"owner_id":OWNER})
+                .await
+                .unwrap(),
+            0,
+            "transport principal must not become a payer"
+        );
+        if followed {
+            Box::pin(enrolled_follow::assertions(&state, &row, &org_id, &seen[1])).await;
+        }
+        if let Some(trace) = &followed_trace {
+            trace.close_success(&observations);
+        }
+    });
+    if let Some(deadline) = deadline {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "funded observations exhausted the shared deadline: {response}; no_wallet={reply}; {}",
+            followed_trace.as_ref().unwrap().diagnostic(&observations)
+        );
+        let completed = tokio::time::timeout_at(deadline, checks).await;
+        assert!(
+            completed.is_ok() && tokio::time::Instant::now() < deadline,
+            "funded observations exhausted the shared deadline: {response}; no_wallet={reply}; {}",
+            followed_trace.as_ref().unwrap().diagnostic(&observations)
+        );
+    } else {
+        checks.await;
     }
     server.abort();
     state.db.drop().await.unwrap();

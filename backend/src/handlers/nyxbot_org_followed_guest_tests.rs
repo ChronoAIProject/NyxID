@@ -2,6 +2,10 @@
 use super::*;
 use tower::ServiceExt;
 
+#[path = "nyxbot_org_follow_fixture.rs"]
+mod timing;
+pub(super) use timing::FollowedTrace;
+
 #[tokio::test]
 async fn enrolled_discord_org_follow_binds_hosted_admission_discovery_and_sender() {
     Box::pin(cold_guest_model_setup(true, true, true)).await;
@@ -89,15 +93,6 @@ pub(super) async fn pending_authority(state: &AppState, setup: &AssistantConvers
             .unwrap(),
         0
     );
-}
-
-pub(super) async fn diagnostic(state: &AppState, channel: &NyxbotChannel) -> Value {
-    let event=state.db.collection::<bson::Document>(EVENTS).find_one(doc!{"channel_id":&channel.id,"event_id":"discord:100:502"})
-        .projection(doc!{"status":1,"turn_id":1,"conversation_id":1,"channel_guest_admission":1,"delivery.state":1}).await.unwrap();
-    let setup=state.db.collection::<bson::Document>(crate::services::assistant_service_execution::COLLECTION)
-        .find_one(doc!{"kind":crate::services::assistant_guest_model_setup::KIND,"agent_id":&channel.agent_id})
-        .projection(doc!{"status":1,"reason":1,"failure_step":1}).await.unwrap();
-    json!({"event":event,"setup":setup})
 }
 
 pub(super) async fn live_discovery(
