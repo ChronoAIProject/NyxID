@@ -448,6 +448,7 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "generated_artifact_content_series" => {
             Some(("account", "generated_artifact_content_series"))
         }
+        "image_publications" => Some(("assistant", "image_publications")),
         "invite_codes" => Some(("account_activity", "invite_codes")),
         "invocation_diagnostics" => Some(("account_activity", "invocation_diagnostics")),
         "lark_base_write_photos" => Some(("account", "lark_base_write_photos")),
@@ -949,6 +950,17 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "expires_at",
         ],
         "feature_flag_overrides" => &["created_at", "updated_at"],
+        "image_publications" => &[
+            "user_id",
+            "conversation_id",
+            "company",
+            "state",
+            "stage",
+            "post",
+            "verification",
+            "created_at",
+            "updated_at",
+        ],
         "invite_codes" => &[
             "usages.user_id",
             "usages.used_at",
@@ -1455,6 +1467,25 @@ async fn resolve_ids(
     Ok((ids, false))
 }
 
+async fn joined_parent_ids(
+    db: &mongodb::Database,
+    parent: &str,
+    owner: Document,
+) -> AppResult<(Vec<Bson>, bool)> {
+    let (mut ids, truncated) = resolve_ids(db, parent, owner).await?;
+    if parent == crate::models::mcp_session::MCP_SESSION_COLLECTION {
+        // A legacy parent can migrate between scope resolution and the child query.
+        let successors: Vec<_> = ids
+            .iter()
+            .filter_map(Bson::as_str)
+            .filter(|id| uuid::Uuid::try_parse(id).is_ok())
+            .map(|id| Bson::String(super::mcp_session_storage::hash(id)))
+            .collect();
+        ids.extend(successors);
+    }
+    Ok((ids, truncated))
+}
+
 /// Resolve private scope once per export, rather than joining each message.
 async fn message_scope(db: &mongodb::Database, person: &str) -> AppResult<(Document, bool)> {
     let mut private = private_conversation_filter("");
@@ -1936,7 +1967,7 @@ async fn build_until(
                 let resolved = if tokio::time::Instant::now() < deadline {
                     tokio::time::timeout_at(
                         deadline,
-                        resolve_ids(db, parent, doc! {*owner_field: account_id}),
+                        joined_parent_ids(db, parent, doc! {*owner_field: account_id}),
                     )
                     .await
                     .ok()

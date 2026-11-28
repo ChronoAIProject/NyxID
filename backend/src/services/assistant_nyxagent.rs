@@ -2749,7 +2749,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             automation_thread: false,
             voice_parent_conversation_id: None,
             guest_model_setup: false,
-            org_use_revision: 0,
+            member_use: Default::default(),
             shared_agent_thread: false,
             agent_owner_id: (agent.user_id != user_id).then(|| agent.user_id.clone()),
             id: id.clone(),
@@ -2958,7 +2958,7 @@ pub(crate) async fn begin_owner_turn_in_session(
         {
             return Err(AppError::Forbidden("Thread sender changed".into()));
         }
-        if let Some(guest) = channel_guest.filter(|_| origin.org_execution.is_none()) {
+        if let Some(guest) = channel_guest {
             Box::pin(super::channel_thread_follow_service::admit_hosted_turn(
                 db, user_id, origin, &id, guest, session,
             ))
@@ -2977,14 +2977,19 @@ pub(crate) async fn begin_owner_turn_in_session(
         }
         let mut filter = doc! {"_id":request,"group_id":&row.group_id,"actor_user_id":user_id,"pending_agent_ids":&row.agent_id};
         if let Some(id) = row.agent_id.as_ref() {
+            let revision = authority.member_use().eligibility_revision;
+            filter.insert(
+                "$expr",
+                doc! {"$eq":[{"$ifNull":["$eligibility_revision",0_i64]},revision]},
+            );
             let field = format!("org_use_revisions.{id}");
-            if authority.org_use_revision() == 0 {
+            if authority.member_use().org_use_revision == 0 {
                 filter.insert(
                     "$or",
                     bson::bson!([{&field:0},{"org_use_revisions":{"$exists":false}}]),
                 );
             } else {
-                filter.insert(field, authority.org_use_revision());
+                filter.insert(field, authority.member_use().org_use_revision);
             }
         }
         let claimed = db
@@ -3007,7 +3012,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             claim,
             &id,
             &turn_id,
-            authority.org_use_revision(),
+            authority.member_use(),
             session,
         )
         .await?;
@@ -3016,7 +3021,17 @@ pub(crate) async fn begin_owner_turn_in_session(
         if start.origin != TurnOrigin::User || start.guest {
             return Err(AppError::Forbidden("Invalid voice turn".into()));
         }
-        Some(super::assistant_voice::claim(db, &row, request_id, &start.text, session).await?)
+        Some(
+            super::assistant_voice::claim(
+                db,
+                &row,
+                authority.member_use().eligibility_revision,
+                request_id,
+                &start.text,
+                session,
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -3044,7 +3059,7 @@ pub(crate) async fn begin_owner_turn_in_session(
     let before = row.pending_events.len();
     if super::org_agent_service::ordinary_member_org(&row).is_some() {
         row.pending_events
-            .retain(|e| e.org_use_revision == authority.org_use_revision());
+            .retain(|e| e.member_use == authority.member_use());
     }
     if row.pending_events.iter().any(|e| {
         e.source_owner_id.is_some()
@@ -3361,8 +3376,8 @@ pub(crate) async fn begin_owner_turn_in_session(
     // generation at invocation boundaries so an old worker cannot authenticate
     // against a later turn's live authority. Continuations of the same family
     // retain their card/watch binding; ordinary untouched threads keep theirs.
-    let previous_use_revision = row.org_use_revision;
-    if authority.org_use_revision() != previous_use_revision {
+    let previous_use_revision = row.member_use;
+    if authority.member_use() != previous_use_revision {
         if !row.credential_api_key_id.is_empty() {
             super::api_key_mutation_service::update_one(
                 db,
@@ -3372,7 +3387,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             )
             .await?;
         }
-        row.org_use_revision = authority.org_use_revision();
+        row.member_use = authority.member_use();
     }
     // Channel guests rotate per source so a late callback cannot borrow
     // authority from a later message by the same guest in the same room.
@@ -3616,7 +3631,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             && super::assistant_delegated_images::text_report_target(&row, &lost_turn).is_some()
         {
             message.delegated_images.text_report_in_settlement = true;
-            if previous_use_revision == row.org_use_revision {
+            if previous_use_revision == row.member_use {
                 message.delegated_images.publication_refusal =
                     Box::pin(super::assistant_delegated_images::publish_in_session(
                         db, session, &row, &message, &lost_turn,
@@ -3690,7 +3705,12 @@ pub(crate) async fn begin_owner_turn_in_session(
             }
             Some(
                 Box::pin(retry_context_in_session(
-                    db, session, user_id, &id, retry_of,
+                    db,
+                    session,
+                    user_id,
+                    &id,
+                    retry_of,
+                    row.member_use.eligibility_revision,
                 ))
                 .await?,
             )
@@ -3875,6 +3895,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             .as_ref()
             .map(|retry| retry.digests.clone())
             .unwrap_or_default(),
+        retry_match: retry.as_ref().map(|retry| retry.matches.clone()),
         retry_of: start.retry_of.clone(),
         running_response: None,
         channel_event_id: start.channel_event_id.clone(),
@@ -4077,6 +4098,9 @@ pub(crate) async fn begin_owner_turn_in_session(
             .session(&mut *session)
             .await?;
         if let Some(card) = card.as_ref() {
+            if card.eligibility_revision != row.member_use.eligibility_revision {
+                return Err(AppError::Forbidden("Specialist use access changed".into()));
+            }
             row.active_turn.as_mut().expect("turn").execution_task = card.execution_task.clone();
             if let Some(work) = card.automation_work.as_ref() {
                 row.automation_v2 = true;
@@ -4425,6 +4449,7 @@ pub(crate) async fn begin_owner_turn_in_session(
         media_bound: None,
         turn_metadata: row.active_turn.as_ref().map(|turn| {
             crate::models::assistant_message::TurnMetadata {
+                eligibility_revision: row.member_use.eligibility_revision,
                 channel_text_completeness: turn
                     .channel_context
                     .iter()
@@ -4810,7 +4835,7 @@ pub async fn append_events_in_session(
         )
         .await?
     } else {
-        0
+        Default::default()
     };
     for event in events {
         if !super::assistant_invocation_service::fence_in_session(
@@ -4860,13 +4885,13 @@ pub async fn append_events_in_session(
                 .ok_or_else(|| AppError::Conflict("Assistant event queue is full".into()))?;
             row.pending_events.remove(index);
         }
-        if row.org_use_revision != target_revision
+        if row.member_use != target_revision
             && super::org_agent_service::ordinary_member_org(&row).is_some()
         {
             return Err(AppError::Forbidden("Specialist use access changed".into()));
         }
         let mut queued = event.clone();
-        queued.org_use_revision = target_revision;
+        queued.member_use = target_revision;
         row.pending_events.push(queued);
     }
     rows.update_one(
@@ -5627,6 +5652,7 @@ pub(crate) async fn finish_turn_inner(
                             .and_then(|code| TurnError::new(code).upstream_code);
                         if let Some(detail) = saved.error_detail.as_ref() {
                             error.metadata = Some(Box::new(crate::models::assistant_message::TurnMetadata {
+                                eligibility_revision: saved.turn_metadata.as_ref().map_or(0, |m| m.eligibility_revision),
                                 channel_text_completeness: Default::default(),
                                 continued_after_restart: saved.turn_metadata.as_ref().is_some_and(|metadata| metadata.continued_after_restart),
                                 voice_link_publication: None,
@@ -5676,7 +5702,7 @@ artifact_recovery_target: None,
                 let mut use_revoked = false;
                 if let Some(org) = super::org_agent_service::ordinary_member_org(&current) {
                     use_revoked = !Box::pin(super::org_agent_service::settlement_use_is_live(
-                        &db,session,&current.user_id,org,current.agent_id.as_deref().ok_or_else(not_found)?,current.org_use_revision
+                        &db,session,&current.user_id,org,current.agent_id.as_deref().ok_or_else(not_found)?,current.member_use
                     )).await?;
                 }
                 let error = if use_revoked {
@@ -7046,9 +7072,20 @@ pub async fn activity_started_with_digest(
     label: &str,
     digest: Option<&str>,
 ) -> AppResult<Option<String>> {
-    activity_started_with_identity(db, user_id, conversation_id, turn_id, label, digest, None).await
+    activity_started_with_identity(
+        db,
+        user_id,
+        conversation_id,
+        turn_id,
+        label,
+        digest,
+        None,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn activity_started_with_identity(
     db: &Database,
     user_id: &str,
@@ -7057,6 +7094,7 @@ pub async fn activity_started_with_identity(
     label: &str,
     digest: Option<&str>,
     retry_identity: Option<&str>,
+    business_identity: Option<&str>,
 ) -> AppResult<Option<String>> {
     let id = Uuid::new_v4().to_string();
     let label = if label
@@ -7073,6 +7111,7 @@ pub async fn activity_started_with_identity(
         "label": label,
         "digest": digest,
         "retry_identity": retry_identity,
+        "business_identity": business_identity,
         "status": "running",
         "started_at": bson::DateTime::now(),
         "ended_at": bson::Bson::Null,
@@ -7103,6 +7142,7 @@ const RETRY_NOTE_CHARS: usize = 6000;
 pub struct RetryContext {
     pub(crate) execution_task: Option<crate::models::execution_permission::TaskAdmission>,
     pub digests: Vec<String>,
+    pub matches: crate::models::assistant_conversation::RetryMatch,
     pub attachments: Vec<crate::models::assistant_conversation::TurnAttachment>,
     pub note: String,
     pub text: String,
@@ -7122,6 +7162,8 @@ struct RetryActivityEvidence {
     digest: Option<String>,
     #[serde(default)]
     retry_identity: Option<String>,
+    #[serde(default)]
+    business_identity: Option<String>,
     status: String,
 }
 
@@ -7162,6 +7204,7 @@ impl From<&AssistantMessage> for RetryEvidence {
                     label: a.label.clone(),
                     digest: a.digest.clone(),
                     retry_identity: a.retry_identity.clone(),
+                    business_identity: a.business_identity.clone(),
                     status: a.status.clone(),
                 })
                 .collect(),
@@ -7174,7 +7217,7 @@ fn retry_evidence_projection() -> bson::Document {
         "turn_id": 1, "seq": 1, "role": 1, "status": 1, "error_code": 1,
         "origin": 1, "retry_of": 1, "retry_claimed_by": 1,
         "activity_count": 1, "activities.label": 1,
-        "activities.digest": 1, "activities.retry_identity": 1, "activities.status": 1,
+        "activities.digest": 1, "activities.retry_identity": 1, "activities.business_identity": 1, "activities.status": 1,
     }
 }
 
@@ -7224,6 +7267,7 @@ fn retry_evidence(
         chain.push(ancestor);
     }
     let mut digests = Vec::new();
+    let mut matches = crate::models::assistant_conversation::RetryMatch::default();
     let mut completed_labels = Vec::new();
     let mut completed_keys = std::collections::HashSet::new();
     for turn in &chain {
@@ -7244,13 +7288,50 @@ fn retry_evidence(
                 .as_deref()
                 .filter(|digest| !digest.is_empty())
                 .ok_or("activity_evidence_incomplete")?;
+            let identity = activity.retry_identity.as_deref().filter(|d| !d.is_empty());
             if !digests.iter().any(|seen| seen == digest) {
                 digests.push(digest.to_owned());
             }
-            if let Some(identity) = activity.retry_identity.as_deref().filter(|d| !d.is_empty())
+            if let Some(identity) = identity
                 && !digests.iter().any(|seen| seen == identity)
             {
                 digests.push(identity.to_owned());
+            }
+            // The first v2 release used retry_identity itself. Read both
+            // layouts, but keep legacy hashes out of modern literal matching.
+            let business = activity
+                .business_identity
+                .as_deref()
+                .or_else(|| identity.filter(|value| value.starts_with("v2:")));
+            if let Some(business) = business.filter(|value| value.starts_with("v2:")) {
+                if !digests.iter().any(|seen| seen == business) {
+                    digests.push(business.to_owned());
+                }
+                matches.identities.push(business.to_owned());
+            } else {
+                matches.historical_digests.push(digest.to_owned());
+                if let Some(identity) = identity {
+                    matches.historical_digests.push(identity.to_owned());
+                }
+                // Legacy activities retain hashes, not the decoded request.
+                // Ignored extras and retired handles cannot be reconstructed.
+                if matches!(
+                    activity.label.as_str(),
+                    "tool" | "service_tool" | "nyx__call_tool"
+                ) {
+                    matches.provider_review_required = true;
+                } else if super::assistant_continuation::native_activity_names()
+                    .contains(&activity.label)
+                {
+                    // Historical hashes cannot reveal ignored decorations or
+                    // retired handles. Only the current call's closed read
+                    // classifier can establish a safe ambiguity exception.
+                    matches.historical_native_tools.push(activity.label.clone());
+                } else {
+                    matches
+                        .historical_provider_tools
+                        .push(activity.label.clone());
+                }
             }
             if completed_keys.insert(digest) {
                 completed_labels.push(activity.label.clone());
@@ -7282,6 +7363,7 @@ fn retry_evidence(
             task
         }),
         digests,
+        matches,
         attachments: input.attachments.clone(),
         note: excerpt(&note, RETRY_NOTE_CHARS),
         text: input.text.clone(),
@@ -7463,6 +7545,7 @@ pub async fn retry_context_in_session(
     user_id: &str,
     conversation_id: &str,
     retry_of: &str,
+    eligibility_revision: i64,
 ) -> AppResult<RetryContext> {
     let messages = db.collection::<AssistantMessage>(MESSAGES);
     let failed = db
@@ -7485,6 +7568,14 @@ pub async fn retry_context_in_session(
         })
         .session(&mut *session)
         .await?;
+    if input
+        .as_ref()
+        .and_then(|m| m.turn_metadata.as_ref())
+        .map_or(0, |m| m.eligibility_revision)
+        != eligibility_revision
+    {
+        return Err(AppError::Forbidden("Specialist use access changed".into()));
+    }
     if let Some(input) = input
         .as_mut()
         .filter(|input| input.via.as_deref() == Some("voice"))
@@ -7563,7 +7654,21 @@ pub async fn retry_duplicate(
     turn_id: &str,
     digest: &str,
 ) -> AppResult<bool> {
-    retry_duplicate_any(db, user_id, conversation_id, turn_id, &[digest]).await
+    retry_duplicate_any(db, user_id, conversation_id, turn_id, digest, None, || {
+        RetryDigestCandidates {
+            conclusive: vec![digest.to_owned()],
+            lossy: vec![],
+        }
+    })
+    .await
+}
+
+/// Runtime derivations, never persisted as proof of a completed effect.
+/// Lossy legacy hashes preserve refusal safety without inventing v2 evidence.
+#[derive(Default)]
+pub struct RetryDigestCandidates {
+    pub conclusive: Vec<String>,
+    pub lossy: Vec<String>,
 }
 
 pub async fn retry_duplicate_any(
@@ -7571,23 +7676,81 @@ pub async fn retry_duplicate_any(
     user_id: &str,
     conversation_id: &str,
     turn_id: &str,
-    digests: &[&str],
+    identity: &str,
+    review_tool: Option<&str>,
+    historical: impl FnOnce() -> RetryDigestCandidates,
 ) -> AppResult<bool> {
-    Ok(db
+    let row = db
         .collection::<bson::Document>(CONVERSATIONS)
         .find_one(doc! {
             "_id": conversation_id, "user_id": user_id,
             "active_turn.turn_id": turn_id,
-            "active_turn.retry_digests": {"$in": digests},
         })
-        .projection(doc! {"_id": 1})
-        .await?
-        .is_some())
+        .projection(doc! {"active_turn.retry_digests":1,"active_turn.retry_match":1})
+        .await?;
+    let Some(turn) = row
+        .as_ref()
+        .and_then(|row| row.get_document("active_turn").ok())
+    else {
+        return Ok(false);
+    };
+    let (identities, old, review) = match turn.get("retry_match") {
+        Some(bson::Bson::Document(value)) => {
+            let value: crate::models::assistant_conversation::RetryMatch =
+                bson::from_document(value.clone())
+                    .map_err(|_| AppError::Internal("Invalid retry evidence".into()))?;
+            let review = value.provider_review_required
+                || review_tool.is_some_and(|name| {
+                    value
+                        .historical_provider_tools
+                        .iter()
+                        .chain(&value.historical_native_tools)
+                        .any(|label| {
+                            name == label
+                                || (label.chars().count() == MAX_ACTIVITY_LABEL_CHARS
+                                    && name.starts_with(label))
+                        })
+                });
+            (value.identities, value.historical_digests, review)
+        }
+        None | Some(bson::Bson::Null) => {
+            let old = turn
+                .get_array("retry_digests")
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            let review = !old.is_empty();
+            (vec![], old, review)
+        }
+        _ => return Err(AppError::Internal("Invalid retry evidence".into())),
+    };
+    if identities.iter().any(|value| value == identity) {
+        return Ok(true);
+    }
+    let mut lossy_match = false;
+    if !old.is_empty() {
+        let candidates = historical();
+        if candidates
+            .conclusive
+            .iter()
+            .any(|value| old.contains(value))
+        {
+            return Ok(true);
+        }
+        lossy_match = candidates.lossy.iter().any(|value| old.contains(value));
+    }
+    if lossy_match || (review_tool.is_some() && review) {
+        return Err(AppError::Conflict("Historical completed effects cannot be distinguished from this request. Review completed actions before starting new work; no call was dispatched.".into()));
+    }
+    Ok(false)
 }
 
 /// Record a refused duplicate on the live turn. It is listed as completed:
 /// the action did complete, in the retried turn, and a later retry of this
 /// turn inherits the fence through it.
+#[allow(clippy::too_many_arguments)]
 pub async fn record_retry_duplicate(
     db: &Database,
     user_id: &str,
@@ -7595,6 +7758,8 @@ pub async fn record_retry_duplicate(
     turn_id: &str,
     label: &str,
     digest: &str,
+    retry_identity: Option<&str>,
+    business_identity: Option<&str>,
 ) -> AppResult<()> {
     let now = bson::DateTime::now();
     let label: String = label.chars().take(MAX_ACTIVITY_LABEL_CHARS).collect();
@@ -7602,6 +7767,8 @@ pub async fn record_retry_duplicate(
         "id": Uuid::new_v4().to_string(),
         "label": label,
         "digest": digest,
+        "retry_identity": retry_identity,
+        "business_identity": business_identity,
         "status": "completed",
         // Retain the completed digest for retry ancestry, but make clear this
         // turn did not execute the action again. Additive metadata for readers.
@@ -7809,6 +7976,7 @@ pub async fn rename(
 /// Payload inventories shared by ordinary conversation retirement and the
 /// bounded Meta guest eraser. Credentials remain until parent retirement.
 pub(crate) const CONVERSATION_CHILD_COLLECTIONS: &[&str] = &[
+    crate::models::image_publication::COLLECTION_NAME,
     crate::models::async_service_operation::COLLECTION_NAME,
     crate::models::generated_artifact::COLLECTION_NAME,
     crate::models::generated_artifact::DELIVERIES,

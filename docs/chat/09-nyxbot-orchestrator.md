@@ -2014,7 +2014,13 @@ originating admitted guest lane at admission, before the engine and before
 credential dispatch. Its own hidden conversation/key still own setup and
 settlement; source or policy revocation refuses further work. Setup uses the
 same admitted-turn validator as the guest: subscription stop/expiry alone does
-not revoke either already-admitted turn. A failed attempt
+not revoke either already-admitted turn. Enrolled followed turns preserve the
+ordinary child transcript ID while their hosted execution is bound separately
+to the exact source, actor and destination under the
+[channel guest contract](../CHANNEL_BOT_GUEST_ACCESS_SPEC.md#code-and-storage-boundaries).
+Model-setup queue recovery validates the pending hosted source before its turn
+is bound; admitted delivery validation applies after admission.
+A failed attempt
 without model dispatch retries on the next admitted message after the existing
 60-second backoff; dispatched model failures back off up to 3,600 seconds. Setup failures add a closed optional `failure_step`, projected
 as `failure_reason.guest_setup_step`; public failure codes are unchanged.
@@ -2155,7 +2161,12 @@ per-minute limit. Verified members retain existing access and billing rules.
 
 Binding metadata lives on `org_specialist`, sender verification in
 `org_channel_sender_links`; optional `org_execution` origins carry the exact
-actor/revision through queueing, thread follow, recovery and late delivery.
+actor and binding revision through queueing, thread follow, recovery and late
+delivery. For verified members the challenge, sender link and execution origin
+also capture the member's eligibility revision. Returning to Member or Admin
+requires a fresh confirmation and starts a new hidden group lane. Old queued
+messages, origin-bound deliveries and cards keep the revision captured before
+the change. A member can start new work in their private home with a new key.
 First-party human endpoints under `/assistant/nyxagent/channels/{id}` are
 `GET/PUT org-specialist`, `POST/DELETE member-link`,
 `GET member-link/{challenge}`, and `POST member-link/{challenge}/confirm`.

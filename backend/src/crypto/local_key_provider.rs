@@ -155,6 +155,23 @@ impl KeyProvider for LocalKeyProvider {
             .map_err(|e| AppError::Internal(format!("DEK unwrap failed: {e}")))
     }
 
+    async fn unwrap_for_observation(
+        &self,
+        wrapped: &WrappedKey,
+    ) -> Result<super::key_provider::Unwrapped, AppError> {
+        use super::record_field::authenticated::{LogicalKey, Slot};
+        let dek = self.unwrap_dek(wrapped).await?;
+        let slot = if wrapped.key_id == self.current_id {
+            Slot::Current
+        } else {
+            Slot::Previous
+        };
+        Ok(super::key_provider::Unwrapped {
+            dek,
+            key: Some((slot, LogicalKey::Local)),
+        })
+    }
+
     fn current_key_id(&self) -> u8 {
         self.current_id
     }
@@ -264,6 +281,7 @@ mod tests {
             crash_reporting: Default::default(),
             port: 3001,
             shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+            admin_setup_secret_hash: None,
             auth_device_eight_char_codes: false,
             resource_request_proof_enabled: false,
             base_url: "http://localhost:3001".to_string(),

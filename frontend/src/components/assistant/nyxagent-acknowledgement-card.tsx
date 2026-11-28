@@ -8,6 +8,7 @@ import { AuthoredSkillCard } from "./authored-skill-card";
 import { usePinnedDecisionCard } from "./decision-card-presentation";
 import { ownerConfirmationBypassed } from "@/lib/assistant/pending-decisions";
 import { DecisionCardActions } from "./decision-card-actions";
+import { ToolImage } from "./blocks/tool-image";
 import { DecisionReview } from "./decision-review";
 import { useEffect, useState } from "react";
 import { Check, RotateCcw, X } from "lucide-react";
@@ -121,6 +122,7 @@ export function NyxAgentAcknowledgementCard({
         <TimeLeft label={remainingLabel(translateUi, remainingMs)} urgent={remainingMs < URGENT_THRESHOLD_MS} />
       </div>
       <h3 className="mt-2.5 break-words type-assistant-request-title-compact text-foreground">{label}</h3>
+      {acknowledgement.confirmation?.image_publication ? <div className="mt-3"><PublicationPreview preview={acknowledgement.confirmation.image_publication} /></div> : null}
       {acknowledgement.confirmation ? (
         <p className="mt-1.5 break-words text-15 text-muted-foreground">
           <span
@@ -200,4 +202,13 @@ function ConnectOwnAction({ slug }: { readonly slug: string }) {
     {error ? <p role="alert" className="type-body text-stop">{translateUi(error)}</p> : null}
     <AssistantLinkModal href={href} onClose={() => setHref(null)} />
   </>;
+}
+
+function PublicationPreview({ preview }: { readonly preview: NonNullable<NonNullable<NyxAgentAcknowledgement["confirmation"]>["image_publication"]> }) {
+  const endpoint = `/assistant/nyxagent/conversations/${encodeURIComponent(preview.conversation_id)}/attachments/${encodeURIComponent(preview.attachment_id)}`;
+  return <div className="space-y-3">
+    <p className="break-words font-medium">{preview.company_url ? <a href={preview.company_url} target="_blank" rel="noopener noreferrer" className="underline">{preview.company}</a> : preview.company}</p>
+    <p className="whitespace-pre-wrap break-words">{preview.caption}</p>
+    <ToolImage key={preview.attachment_id} image={{ id: preview.attachment_id, endpoint, contentType: preview.content_type, label: preview.label, origin: "user_upload" }} />
+  </div>;
 }

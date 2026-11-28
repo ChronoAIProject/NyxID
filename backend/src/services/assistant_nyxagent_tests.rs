@@ -3,6 +3,7 @@ use crate::models::assistant_attachment::COLLECTION_NAME as ATTACHMENTS;
 use crate::models::user::{COLLECTION_NAME as USERS, UserType};
 use crate::services::assistant_agent_credential_service as credentials;
 use crate::services::assistant_engine_policy as engine_policy;
+use crate::services::catalog_credential_record_service as catalog_record;
 use crate::test_utils::{connect_transaction_test_database, test_app_state, test_user};
 
 fn request(id: Option<&str>, text: &str) -> TurnRequest {
@@ -1062,6 +1063,7 @@ fn recap_caps_each_activity_list_and_reserves_bounded_total_budget() {
                 memory_recovery: None,
                 decision: None,
                 retry_identity: None,
+                business_identity: None,
                 failure: None,
                 machine: None,
                 id: i.to_string(),
@@ -1146,6 +1148,7 @@ fn recap_v2_keeps_action_status_and_attachment_checkpoint() {
             memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             failure: None,
             machine: None,
             id: "a".into(),
@@ -1221,6 +1224,7 @@ fn guest_recap_omits_owner_tool_metadata() {
             memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             failure: None,
             machine: None,
             id: "owner-action".into(),
@@ -1296,6 +1300,7 @@ fn retry_recap_lists_completed_activity_ids_for_no_duplicate_replay() {
             memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             failure: None,
             machine: None,
             id: "activity-42".into(),
@@ -1599,7 +1604,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         automation_thread: false,
         voice_parent_conversation_id: None,
         guest_model_setup: false,
-        org_use_revision: 0,
+        member_use: Default::default(),
         shared_agent_thread: false,
         agent_owner_id: None,
         id: format!("nyxa-{}", Uuid::new_v4().simple()),
@@ -1657,6 +1662,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
             external_check_started: false,
             checking_notice_claimed: false,
             retry_digests: Vec::new(),
+            retry_match: None,
             retry_of: None,
             activity_count: None,
             running_response: None,
@@ -3373,7 +3379,9 @@ async fn catalog_contract_reports_decrypted_credential_presence() {
     row.forward_access_token = true;
     row.inject_delegation_token = false;
     // Legacy create paths encrypted an absent credential; that is "not configured".
-    row.credential_encrypted = state.encryption_keys.encrypt(b"").await.unwrap();
+    // Unmarked v2 bytes captured from this test on 437f0ec66.
+    const EMPTY_VECTOR: &str = "0202003c1387a89e36f712976ddaec0b7a17d2a729fb05817461841bd18ae14b1a3aba8c5c7cc6731a798769152409ecc268ad591093799dcb8a753c718a2cd4e276b277c707eca852569671b2dd3124bd7096efaf0b1baae07bb3a3";
+    row.credential_encrypted = hex::decode(EMPTY_VECTOR).unwrap();
     let services = db.collection::<crate::models::downstream_service::DownstreamService>(
         crate::models::downstream_service::COLLECTION_NAME,
     );
@@ -3381,12 +3389,20 @@ async fn catalog_contract_reports_decrypted_credential_presence() {
     let contract = catalog_contract(&db, &state.encryption_keys).await.unwrap();
     assert_eq!(contract.master_credential_configured, Some(false));
     assert!(contract.valid());
+    let encrypted = catalog_record::encrypt(
+        &state.encryption_keys,
+        &row.id,
+        catalog_record::owner(&row).unwrap(),
+        b"real-secret",
+    )
+    .await
+    .unwrap();
     services
         .update_one(
             doc! {"_id": &row.id},
-            doc! {"$set": {"credential_encrypted": bson::Binary {
+            doc! {"$set": {"secret_context_versions":catalog_record::version_update(&state.encryption_keys, true).unwrap(),"credential_encrypted": bson::Binary {
                 subtype: bson::spec::BinarySubtype::Generic,
-                bytes: state.encryption_keys.encrypt(b"real-secret").await.unwrap(),
+                bytes: encrypted,
             }}},
         )
         .await
@@ -3635,6 +3651,8 @@ async fn turn_activities_are_metadata_only_bounded_and_retained_on_the_reply() {
         &old_turn_id,
         "stale__call",
         "stale-digest",
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -3643,9 +3661,18 @@ async fn turn_activities_are_metadata_only_bounded_and_retained_on_the_reply() {
     assert_eq!(turn.activity_total, 1);
     assert_eq!(turn.activity_count, Some(1));
     assert_eq!(turn.activities.len(), 1);
-    record_retry_duplicate(&db, &owner, &row.id, &turn.turn_id, "$$ROOT", "$digest")
-        .await
-        .unwrap();
+    record_retry_duplicate(
+        &db,
+        &owner,
+        &row.id,
+        &turn.turn_id,
+        "$$ROOT",
+        "$digest",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let after_duplicate = get(&db, &owner, &row.id)
         .await
         .unwrap()

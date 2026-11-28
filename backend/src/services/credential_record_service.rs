@@ -429,7 +429,7 @@ fn optional_client_secret(collection: &str, field: &str) -> bool {
             && field == "user_oauth_client_secret_encrypted"
 }
 
-fn validate_field_value(
+pub(super) fn validate_field_value(
     collection: &str,
     row: &bson::Document,
     field: &str,
@@ -593,5 +593,7 @@ pub(crate) async fn migrate_snapshot(
     super::org_membership_authority::finish(tx, result).await
 }
 
+#[cfg(test)]
+pub(crate) mod fixtures;
 #[cfg(test)]
 mod tests;

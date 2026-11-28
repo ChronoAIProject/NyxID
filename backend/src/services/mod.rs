@@ -135,6 +135,8 @@ pub mod content_type;
 pub mod coordination_service;
 pub mod credential_push_service;
 pub(crate) mod credential_record_service;
+#[cfg(test)]
+mod credential_test_fixtures;
 pub mod credential_verification;
 pub mod delegation_service;
 pub mod destination_routing;
@@ -142,6 +144,11 @@ pub mod developer_webhook_service;
 pub mod device_code_service;
 pub mod dpop_jti_cache;
 pub mod durable_operation_grant_service;
+#[allow(
+    dead_code,
+    reason = "Census capture ships before the family observers and admin runner"
+)]
+pub mod encrypted_record_census;
 pub mod encrypted_record_migration;
 pub(crate) mod erasure_admission;
 pub mod event_dedup_cache;
@@ -162,6 +169,7 @@ pub mod incremental_consent_service;
 pub mod internal_auth;
 pub mod invite_code_service;
 pub(crate) mod job_health;
+pub(crate) mod key_lifecycle;
 pub mod key_service;
 pub mod lark_attachment_tool;
 pub mod lark_im_tool;
@@ -176,6 +184,7 @@ pub mod managed_execution_service;
 pub mod mcp_approval;
 pub mod mcp_service;
 mod mcp_session_admission;
+pub(crate) mod mcp_session_storage;
 pub mod mfa_service;
 pub mod mobile_social_service;
 pub mod node_credential_delivery;
@@ -578,6 +587,7 @@ pub(crate) mod platform_faq_service;
 pub mod assistant_invocation_service;
 pub(crate) mod platform_native_reply_service;
 
+pub mod image_publication;
 pub mod lark_base_writes;
 pub mod session_authority;
 
