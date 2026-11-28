@@ -30,11 +30,15 @@ interface PillBox {
 export const AssistantTabList = React.forwardRef<
   React.ComponentRef<typeof TabsPrimitive.List>,
   React.ComponentPropsWithoutRef<typeof TabsPrimitive.List>
->(({ className, children, ...props }, forwardedRef) => {
+>(({ className, children, onKeyDown, onPointerDown, ...props }, forwardedRef) => {
   const listRef = React.useRef<HTMLDivElement | null>(null);
+  const pillRef = React.useRef<HTMLSpanElement | null>(null);
   const [pill, setPill] = React.useState<PillBox | null>(null);
-  // The first placement must not animate, or the pill slides in from 0.
-  const [placed, setPlaced] = React.useState(false);
+  // Where the pill visibly was when the selection changed (mid-glide too), so
+  // a new glide continues from there instead of jumping.
+  const from = React.useRef<PillBox | null>(null);
+  // Keyboard tab changes never animate (DESIGN.md "Tabs").
+  const byKeyboard = React.useRef(false);
 
   const setRefs = React.useCallback(
     (node: HTMLDivElement | null) => {
@@ -53,6 +57,11 @@ export const AssistantTabList = React.forwardRef<
       if (!active) {
         setPill(null);
         return;
+      }
+      const shown = pillRef.current;
+      if (shown) {
+        const box = shown.getBoundingClientRect();
+        from.current = { left: box.left - list.getBoundingClientRect().left - list.clientLeft, width: box.width };
       }
       setPill((previous) =>
         previous && previous.left === active.offsetLeft && previous.width === active.offsetWidth
@@ -74,28 +83,46 @@ export const AssistantTabList = React.forwardRef<
     };
   }, []);
 
-  React.useEffect(() => {
-    if (pill && !placed) {
-      const frame = requestAnimationFrame(() => setPlaced(true));
-      return () => cancelAnimationFrame(frame);
-    }
-    return undefined;
-  }, [pill, placed]);
+  // The pill takes its new size at once and glides there with a transform
+  // (translate + scaleX from the left edge), so no layout animates. The first
+  // placement, keyboard changes and reduced motion don't animate.
+  React.useLayoutEffect(() => {
+    const element = pillRef.current;
+    const start = from.current;
+    from.current = null;
+    if (!element || !pill || !start || !start.width) return;
+    if (byKeyboard.current || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (Math.abs(start.left - pill.left) < 0.5 && Math.abs(start.width - pill.width) < 0.5) return;
+    element.getAnimations().forEach((animation) => animation.cancel());
+    element.animate(
+      [
+        { transform: `translateX(${start.left}px) scaleX(${start.width / pill.width})` },
+        { transform: `translateX(${pill.left}px) scaleX(1)` },
+      ],
+      { duration: 240, easing: "cubic-bezier(0.23, 1, 0.32, 1)" },
+    );
+  }, [pill]);
 
   return (
     <TabsPrimitive.List
       ref={setRefs}
       className={cn("assistant-ui relative inline-flex max-w-full gap-0.5 rounded-full border border-line p-1", className)}
+      onKeyDown={(event) => {
+        byKeyboard.current = true;
+        onKeyDown?.(event);
+      }}
+      onPointerDown={(event) => {
+        byKeyboard.current = false;
+        onPointerDown?.(event);
+      }}
       {...props}
     >
       {pill ? (
         <span
+          ref={pillRef}
           aria-hidden
           data-tab-pill=""
-          className={cn(
-            "pointer-events-none absolute top-1 bottom-1 left-0 rounded-full border border-tint-edge bg-tint shadow-tint dark:backdrop-blur-[12px] dark:backdrop-saturate-[1.4]",
-            placed && "transition-[transform,width] duration-[240ms] ease-out-strong motion-reduce:transition-none",
-          )}
+          className="pointer-events-none absolute top-1 bottom-1 left-0 origin-left rounded-full border border-tint-edge bg-tint shadow-tint dark:backdrop-blur-[12px] dark:backdrop-saturate-[1.4]"
           style={{ transform: `translateX(${pill.left}px)`, width: pill.width }}
         />
       ) : null}
@@ -112,9 +139,9 @@ export const AssistantTab = React.forwardRef<
   <TabsPrimitive.Trigger
     ref={ref}
     className={cn(
-      "assistant-ui relative z-[1] h-8 cursor-pointer rounded-full px-[18px] whitespace-nowrap type-secondary text-muted-foreground transition-[color,transform] duration-150 ease-out",
+      "assistant-ui relative z-[1] h-8 cursor-pointer rounded-full px-[18px] whitespace-nowrap type-secondary text-muted-foreground transition-[color,transform,translate,scale] duration-150 ease-out-strong",
       "hover:text-foreground active:scale-[0.97] active:duration-100",
-      // Selected: 500 and the tint colour; unselected stays 400 (DESIGN.md "Tabs").
+      // Selected: 500 and the tint colour; unselected stays 400 (DESIGN.md "Assistant type").
       "data-[state=active]:type-secondary-emphasis data-[state=active]:text-tint-foreground",
       "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep",
       "disabled:cursor-not-allowed disabled:opacity-35",

@@ -48,7 +48,7 @@ export function NotificationsBell() {
             aria-expanded={active}
             onClick={() => void open("notifications", {}, trigger.current)}
             className={cn(
-              "relative mr-0.5 flex shrink-0 items-center justify-center rounded-lg text-text-tertiary transition-[color,background-color,transform] duration-150 ease-out hover:bg-overlay hover:text-foreground active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-ring",
+              "relative mr-0.5 flex shrink-0 items-center justify-center rounded-lg text-text-tertiary transition-[color,background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay hover:text-foreground active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-ring",
               active && "bg-overlay-strong text-foreground",
             )}
           >

@@ -129,7 +129,7 @@ export function AssistantThreadList({
           {canChat ? (
             <button type="button" onClick={() => model.onNewThread(agent.id)}
               aria-label={translateUi("New chat with {{value1}}", { value1: name })}
-              className="assistant-thread-new assistant-ui -mr-[9px] flex h-7 items-center gap-1.5 rounded-lg px-[9px] type-secondary-emphasis transition-[background-color,transform] duration-150 active:scale-[0.97]">
+              className="assistant-thread-new assistant-ui -mr-[9px] flex h-7 items-center gap-1.5 rounded-lg px-[9px] type-secondary-emphasis transition-[background-color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.97]">
               <Plus aria-hidden="true" className="h-3.5 w-3.5" />{translateUi("New chat")}
             </button>
           ) : null}

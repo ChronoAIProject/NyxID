@@ -396,7 +396,7 @@ function MachineGrantPills({
 }
 
 const SEGMENT =
-  "assistant-ui h-[30px] cursor-pointer rounded-full px-3.5 transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep motion-reduce:active:scale-100";
+  "assistant-ui h-[30px] cursor-pointer rounded-full px-3.5 transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep motion-reduce:active:scale-100";
 
 /** "Who it works for": Just me or one of the person's organizations. */
 function AgentOwnerChoice({

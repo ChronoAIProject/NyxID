@@ -463,17 +463,20 @@ The shared switch (Studio, grouped forms in both shells):
 - **Thumb:** `h-4 w-4`
 - **Checked translate:** `translate-x-4`
 
-The **Tuned switch** (`components/assistant/ui/tuned-switch.tsx`) is used on assistant cards and windows:
-automation cards, the New agent window and the connection window. It is 42 × 24 px and green (`done`)
-when on. The thumb slides in 200 ms on `--ease-out-strong` (`cubic-bezier(.23,1,.32,1)`) and stretches
-toward its next side while pressed; the track darkens on hover; the focus ring follows the pill. Every
+The **Tuned switch** (`components/assistant/ui/tuned-switch.tsx`) is used on assistant cards, panels and
+windows: automation cards and the run-history panel, the New agent window, New crew's "Invite other people"
+and the manage-connection panel. It is 42 × 24 px and green (`done`) when on. The thumb slides in 200 ms on
+`--ease-out-strong` (`cubic-bezier(.23,1,.32,1)`) and stretches 20% toward its next side while pressed
+(`scale-x`, transform only); the track darkens on hover; the focus ring follows the pill. Every
 Tuned switch needs a name (`aria-label` or `aria-labelledby`).
 
 ### Tabs
 The **tab switcher** (`components/assistant/ui/tab-switcher.tsx`) is the one tab look on assistant pages:
 Machines / Saved logins, Connectors / Skills, Waiting / History and the machine details panel. It is an
-outlined `line` track with a violet `tint` pill that slides to the chosen option in 240 ms and does not
-animate on first placement. Radix supplies the tab roles, arrow keys and panel wiring. It sits 24 px above
+outlined `line` track with a violet `tint` pill that glides to the chosen option in 240 ms on
+`--ease-out-strong`. It moves with a transform (translate and `scale-x` from its left edge, never `width`)
+and starts from where it visibly is, so a second click mid-glide continues smoothly. It does not animate on
+first placement, on keyboard changes (arrow keys) or with reduced motion. Radix supplies the tab roles, arrow keys and panel wiring. It sits 24 px above
 what it switches. Agent details and settings panels use the
 [segmented control](#grouped-lists-assistant-forms). Everywhere else:
 - **List height:** `h-8`
@@ -1095,11 +1098,15 @@ The breadcrumb labels in `lib/studio-breadcrumbs.ts` and the command-palette ent
 - **Sidebar hover:** 120ms enter delay, 250ms leave delay (via refs, prevents flicker)
 
 ### Assistant motion
-- **Easing.** `--ease-out-strong` (`cubic-bezier(.23,1,.32,1)`) for slides and the switch thumb.
+- **Easing.** `--ease-out-strong` (`cubic-bezier(.23,1,.32,1)`) for slides, presses, the tab pill and the
+  switch thumb.
 - **Colour** changes fade in 150ms.
 - **Press.** Buttons, chips and pills shrink to 97%, rows to 98.5%, in 100ms, and spring back in 150ms.
+  Tailwind 4 writes `scale` and `translate` as their own CSS properties, so every transition list that
+  animates a press names `transform`, `translate` and `scale`.
 - **Side panels** slide 32px in from the right with a fade: 300ms in, 200ms out.
-- **The tab pill** slides in 240ms; the Tuned switch thumb in 200ms.
+- **The tab pill** glides in 240ms (see [Tabs](#tabs)); the Tuned switch thumb slides in 200ms. Both move
+  with transforms only.
 - **Menus and popovers** grow from the button that opened them (Radix transform origin).
 - **Assistant windows.** While the New agent, New crew or Group settings window is open, the page behind
   eases back to 98.6% in 200ms (`html[data-page-push]` via `usePagePushBack`, from 768px) and eases back
@@ -1107,7 +1114,7 @@ The breadcrumb labels in `lib/studio-breadcrumbs.ts` and the command-palette ent
 - **Still things.** Typing never animates, sidebar icons hold still, and the sky does not move.
 - **Reduced motion** (the system setting, or Settings → Display → Motion) makes every transition and
   animation instant, so slides, folds and the tab pill land in place. The system setting also turns the
-  page push off.
+  page push off. Side panels drop their slide under reduced motion and keep only the fade.
 
 ---
 
@@ -1322,7 +1329,8 @@ The "Calm form" (`nyxbot-agent-forms.tsx`), one short page:
 
 - The face beside Name; the face and the @handle follow the name as you type.
 - "What should it do?", "Apps it can use" as tap-on pills, "Who it works for" (Just me / My
-  organization), the account access Tuned switch, and "More options" folding the optional tone field.
+  organization), the account access Tuned switch, and "More options" folding the Handle, "How it
+  talks", and the machine and saved-login pickers.
 - The Create button names the agent ("Create Scout") and is disabled while the name is empty.
 - The window dims the page with a 38% tint and no blur, and [pushes the page back](#assistant-motion).
 - Focus moves to Name, Tab stays inside, Escape closes it and focus returns to what opened it. It keeps the

@@ -177,10 +177,16 @@ function useGlideWithHeader(compact: boolean, avatar: RefObject<HTMLElement | nu
     elements.forEach((el, i) => {
       const from = previous.boxes[i], to = boxes[i];
       if (!el || !from || !to || !to.size) return;
-      const scale = from.size / to.size;
-      if (Math.abs(scale - 1) < 0.01) return;
+      // Mid-glide, start from where it visibly is: the old box moved by the
+      // running animation's current transform.
+      const running = el.getAnimations().length > 0;
+      const now = running ? new DOMMatrixReadOnly(getComputedStyle(el).transform === "none" ? undefined : getComputedStyle(el).transform) : null;
+      el.getAnimations().forEach((animation) => animation.cancel());
+      const x = from.x + (now?.e ?? 0), y = from.y + (now?.f ?? 0), size = from.size * (now?.a ?? 1);
+      const scale = size / to.size;
+      if (Math.abs(scale - 1) < 0.01 && Math.abs(x - to.x) < 0.5 && Math.abs(y - to.y) < 0.5) return;
       el.animate(
-        [{ transform: `translate(${from.x - to.x}px, ${from.y - to.y}px) scale(${scale})` }, { transform: "none" }],
+        [{ transform: `translate(${x - to.x}px, ${y - to.y}px) scale(${scale})` }, { transform: "none" }],
         { duration: 240, easing: "cubic-bezier(0.23, 1, 0.32, 1)" },
       );
     });

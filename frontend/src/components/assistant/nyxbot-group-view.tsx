@@ -473,7 +473,7 @@ function MemberButton({
           onClick={onOpen}
           aria-label={translateUi("{{value1}}{{value2}} — agent details", { value1: agentTitle(member), value2: member.destroyed ? translateUi(" (destroyed)") : member.unavailable ? translateUi(" (unavailable)") : member.shared ? translateUi(" (shared agent)") : "" })}
           className={cn(
-            "assistant-ui relative rounded-full transition-[opacity,transform] duration-150 hover:opacity-80 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep",
+            "assistant-ui relative rounded-full transition-[opacity,transform,translate,scale] duration-150 ease-out-strong hover:opacity-80 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep",
             stacked && "ring-2 ring-background [&:not(:first-child)]:-ml-1.5 md:ring-slab",
             (member.destroyed || member.unavailable) && "opacity-50",
           )}
@@ -754,7 +754,7 @@ export function GroupRecipientChips({
                 aria-label={translateUi("Remove recipient {{value1}}", { value1: agentTitle(member) })}
                 title={translateUi("Remove recipient {{value1}}", { value1: agentTitle(member) })}
                 onClick={() => onRemove(id)}
-                className="assistant-ui inline-flex h-6 min-w-0 max-w-[12rem] items-center gap-1 rounded-full bg-lilac-soft pl-2 pr-1.5 type-badge text-violet-deep transition-[background-color,transform] duration-150 ease-out hover:bg-tint active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-violet-deep"
+                className="assistant-ui inline-flex h-6 min-w-0 max-w-[12rem] items-center gap-1 rounded-full bg-lilac-soft pl-2 pr-1.5 type-badge text-violet-deep transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-tint active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-violet-deep"
               >
                 <span className="truncate">
                   {agentTitle(member)}{member.shared ? translateUi(" · Shared agent{{value1}}", { value1: member.owner_name ? ` · ${member.owner_name}` : "" }) : ""}
@@ -791,12 +791,12 @@ export function GroupRecipientPicker({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        {/* The same 30 px square as the row's plus (DESIGN.md "Crew page"). */}
+        {/* The same 30 px square as the row's plus (the crew composer). */}
         <button
           type="button"
           aria-label={translateUi("Add recipient")}
           title={translateUi("Ask one agent")}
-          className="assistant-ui grid size-[30px] shrink-0 cursor-pointer place-items-center rounded-lg text-16 text-muted-foreground transition-[background-color,color,transform] duration-150 ease-out hover:bg-overlay hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-violet-deep"
+          className="assistant-ui grid size-[30px] shrink-0 cursor-pointer place-items-center rounded-lg text-16 text-muted-foreground transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-violet-deep"
         >
           <span aria-hidden="true">@</span>
         </button>

@@ -43,7 +43,7 @@ const sheetVariants = cva(
            window edges with rounded corners on the solid panel colour, and slides in a
            short way while fading. */
         panel:
-          "ease-out-strong top-3 right-3 bottom-3 w-[min(420px,calc(100vw-24px))] rounded-[20px] border border-line bg-panel text-foreground shadow-[0_30px_60px_-30px_rgba(23,23,26,0.5)] data-[state=open]:slide-in-from-right-8 data-[state=open]:fade-in-0 data-[state=closed]:slide-out-to-right-8 data-[state=closed]:fade-out-0 motion-reduce:animate-none",
+          "ease-out-strong top-3 right-3 bottom-3 w-[min(420px,calc(100vw-24px))] rounded-[20px] border border-line bg-panel text-foreground shadow-[0_30px_60px_-30px_rgba(23,23,26,0.5)] data-[state=open]:slide-in-from-right-8 data-[state=open]:fade-in-0 data-[state=closed]:slide-out-to-right-8 data-[state=closed]:fade-out-0 motion-reduce:[--tw-enter-translate-x:0]! motion-reduce:[--tw-exit-translate-x:0]!",
       },
     },
     defaultVariants: {

@@ -67,7 +67,7 @@ export function ChannelBadge({ platform }: { readonly platform: string }) {
 
 export function ThreadPanels({ children }: { readonly children: ReactNode }) {
   useUiTranslation();
-  // The header row carries its own 18 px top padding (DESIGN.md "Chat heading").
+  // The header row carries its own 18 px top padding.
   return (
     <div
       data-chat-thread-panels=""

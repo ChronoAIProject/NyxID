@@ -400,7 +400,7 @@ function CreateAgentCard({ onNewAgent }: { readonly onNewAgent: () => void }) {
         onClick={onNewAgent}
         className={cn(
           ASSISTANT_ROW_PRESS,
-          "assistant-ui flex min-h-[150px] w-full flex-col items-center justify-center gap-2 rounded-[14px] border-[1.5px] border-dashed border-line-strong type-row-title text-muted-foreground transition-[border-color,color,background-color,transform] duration-150 hover:border-violet hover:bg-overlay hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep",
+          "assistant-ui flex min-h-[150px] w-full flex-col items-center justify-center gap-2 rounded-[14px] border-[1.5px] border-dashed border-line-strong type-row-title text-muted-foreground transition-[border-color,color,background-color,transform,translate,scale] duration-150 ease-out-strong hover:border-violet hover:bg-overlay hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep",
         )}
       >
         <span aria-hidden="true" className="grid size-9 place-items-center rounded-full bg-tint text-tint-foreground">

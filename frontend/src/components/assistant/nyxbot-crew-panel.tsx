@@ -86,7 +86,7 @@ export function CrewPanel({
     peopleCount ? (peopleCount === 1 ? translateUi("1 person") : translateUi("{{count}} people", { count: peopleCount })) : null,
   ].filter(Boolean).join(" · ");
   const iconButton =
-    "assistant-ui flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-[background-color,color,transform] duration-150 hover:bg-overlay hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-violet-deep";
+    "assistant-ui flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-violet-deep";
   return (
     <div
       data-crew-panel=""
@@ -120,7 +120,7 @@ export function CrewPanel({
         <h2 id={headingId} className="type-secondary text-muted-foreground">{translateUi("In this crew")}</h2>
         {/* Agents join and leave in the crew's settings. */}
         <button type="button" onClick={onOpenSettings}
-          className="assistant-thread-new assistant-ui -mr-[9px] flex h-7 items-center gap-1.5 rounded-lg px-[9px] type-secondary-emphasis transition-[background-color,transform] duration-150 active:scale-[0.97]">
+          className="assistant-thread-new assistant-ui -mr-[9px] flex h-7 items-center gap-1.5 rounded-lg px-[9px] type-secondary-emphasis transition-[background-color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.97]">
           <Plus aria-hidden="true" className="h-3.5 w-3.5" />{translateUi("Add agent")}
         </button>
       </div>
@@ -138,7 +138,7 @@ export function CrewPanel({
                 aria-label={canChat
                   ? translateUi("Chat with {{value1}}", { value1: title })
                   : translateUi("{{value1}} — agent details", { value1: title })}
-                className="assistant-ui flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-[background-color,transform] duration-150 ease-out hover:bg-overlay active:scale-[0.985] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep"
+                className="assistant-ui flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay active:scale-[0.985] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep"
               >
                 <AgentAvatar agent={member} size="md" className={cn(!canChat && "opacity-50")} />
                 <span className="min-w-0 flex-1">

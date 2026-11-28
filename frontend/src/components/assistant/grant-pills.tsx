@@ -111,7 +111,7 @@ export function GrantPills({
                     onChange(on ? value.filter((id) => id !== row.id) : [...value, row.id])
                   }
                   className={cn(
-                    "assistant-ui inline-flex h-[38px] max-w-full cursor-pointer items-center gap-2 rounded-full border pr-3.5 transition-[background-color,border-color,color,transform] duration-150 ease-out active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-35 motion-reduce:active:scale-100",
+                    "assistant-ui inline-flex h-[38px] max-w-full cursor-pointer items-center gap-2 rounded-full border pr-3.5 transition-[background-color,border-color,color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-35 motion-reduce:active:scale-100",
                     icon ? "pl-2.5" : "pl-3.5",
                     on
                       ? "border-transparent bg-lilac-soft type-row-title text-violet-deep"

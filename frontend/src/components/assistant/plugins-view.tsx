@@ -160,7 +160,7 @@ function ConnectedPill({
         onClick={() => onManage(item.id)}
         className={cn(
           "assistant-ui inline-flex h-10 max-w-full min-w-0 cursor-pointer items-center gap-2 rounded-full border border-line bg-box pr-3.5 pl-1.5",
-          "transition-[background-color,transform] duration-150 ease-out hover:bg-overlay-strong active:scale-[0.97] active:duration-100 dark:backdrop-blur-[18px] dark:backdrop-saturate-[1.4]",
+          "transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay-strong active:scale-[0.97] active:duration-100 dark:backdrop-blur-[18px] dark:backdrop-saturate-[1.4]",
           FOCUS_RING,
         )}
       >
@@ -275,7 +275,7 @@ function AdvancedSetupRow() {
 /** A provider row in the model picker: name, a short line under it and a chevron. */
 const PROVIDER_ROW = cn(
   "assistant-ui flex w-full cursor-pointer items-center gap-3 rounded-xl border border-line px-3.5 py-3 text-left",
-  "transition-[background-color,transform] duration-150 ease-out hover:bg-overlay active:scale-[0.985] active:duration-100",
+  "transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay active:scale-[0.985] active:duration-100",
   "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-35",
 );
 
@@ -552,7 +552,7 @@ function SkillAgentPicker({
             onKeyDown={(event) => onKeyDown(event, index)}
             className={cn(
               "assistant-ui inline-flex h-10 max-w-[220px] shrink-0 cursor-pointer items-center gap-2 rounded-full border bg-box pr-3.5 pl-1.5 type-body text-foreground",
-              "transition-[background-color,border-color,box-shadow,transform] duration-150 ease-out active:scale-[0.97] active:duration-100 dark:backdrop-blur-[18px] dark:backdrop-saturate-[1.4]",
+              "transition-[background-color,border-color,box-shadow,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.97] active:duration-100 dark:backdrop-blur-[18px] dark:backdrop-saturate-[1.4]",
               checked
                 ? "border-violet-deep shadow-[0_0_0_1px_var(--color-violet-deep)]"
                 : "border-line hover:bg-overlay-strong",

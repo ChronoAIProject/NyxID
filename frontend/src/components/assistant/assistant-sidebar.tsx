@@ -123,7 +123,7 @@ function PinnedChatMarker() {
  * are 14 px text, and the open page tints lilac with a violet icon.
  */
 const NAV_ROW =
-  "assistant-ui flex w-full min-w-0 items-center gap-2.5 rounded-[10px] px-2.5 py-[7px] text-left transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep motion-reduce:active:scale-100";
+  "assistant-ui flex w-full min-w-0 items-center gap-2.5 rounded-[10px] px-2.5 py-[7px] text-left transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep motion-reduce:active:scale-100";
 const NAV_ROW_ON = "bg-lilac-soft type-row-title text-violet-deep";
 const NAV_ROW_OFF = "type-body text-muted-foreground hover:bg-overlay hover:text-foreground";
 // Mockup icons: 18 px; the open page's icon turns violet with a soft tinted fill.
@@ -277,7 +277,7 @@ function ConversationRow({
   return (
     <div
       className={cn(
-        "group relative flex items-center rounded-[10px] transition-[background-color,transform] duration-150 ease-out active:scale-[0.985]",
+        "group relative flex items-center rounded-[10px] transition-[background-color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.985]",
         active ? "bg-overlay-strong" : "hover:bg-overlay",
       )}
     >
@@ -745,7 +745,7 @@ function AgentRow({
             className={cn(
               // The whole row highlights (also while its options button is
               // hovered); only its content fades under that button.
-              "assistant-ui assistant-agent-row flex w-full items-center rounded-[10px] py-[7px] pl-2.5 pr-2.5 text-left transition-[background-color,color,transform] duration-150 ease-out group-hover:bg-overlay active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep",
+              "assistant-ui assistant-agent-row flex w-full items-center rounded-[10px] py-[7px] pl-2.5 pr-2.5 text-left transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong group-hover:bg-overlay active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep",
               highlighted
                 ? "bg-lilac-soft type-row-title text-violet-deep group-hover:bg-lilac-soft"
                 : "type-body text-muted-foreground group-hover:text-foreground",
@@ -1018,7 +1018,7 @@ function CreateAgentMenu({
               data-icon-button=""
               aria-label={translateUi("Create new agent")}
               title={translateUi("Create new agent")}
-              className="-my-1 ml-auto grid h-[22px] w-[22px] shrink-0 place-items-center rounded-[7px] text-faint normal-case tracking-normal transition-[background-color,color,transform] duration-150 hover:bg-overlay hover:text-foreground active:scale-[0.97] data-[state=open]:bg-overlay data-[state=open]:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
+              className="-my-1 ml-auto grid h-[22px] w-[22px] shrink-0 place-items-center rounded-[7px] text-faint normal-case tracking-normal transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay hover:text-foreground active:scale-[0.97] data-[state=open]:bg-overlay data-[state=open]:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
             >
               <Plus aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
             </button>
@@ -1247,7 +1247,7 @@ export function AssistantSidebar({
           <button
             type="button"
             onClick={() => agents.onNewThread(nyxbotAgent.id)}
-            className="assistant-ui mb-2.5 flex h-10 w-full items-center gap-2.5 rounded-[12px] border border-quiet-edge bg-quiet px-[9px] text-left type-row-title text-foreground shadow-quiet transition-[background-color,transform] duration-150 ease-out hover:bg-quiet-hover active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep dark:backdrop-blur-[12px] dark:backdrop-saturate-[1.4]"
+            className="assistant-ui mb-2.5 flex h-10 w-full items-center gap-2.5 rounded-[12px] border border-quiet-edge bg-quiet px-[9px] text-left type-row-title text-foreground shadow-quiet transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-quiet-hover active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep dark:backdrop-blur-[12px] dark:backdrop-saturate-[1.4]"
           >
             {translateUi("New chat")}
           </button>

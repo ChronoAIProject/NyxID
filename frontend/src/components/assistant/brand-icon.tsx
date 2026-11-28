@@ -2,8 +2,8 @@ import { ServiceIcon, type ServiceIconSize } from "@/components/service-icon";
 import { cn } from "@/lib/utils";
 
 /**
- * Full-colour brand marks for the assistant (DESIGN.md "Service icons in the
- * assistant"). The shared catalogue glyphs stay monochrome everywhere else;
+ * Full-colour brand marks for the assistant (DESIGN.md "Assistant workspace
+ * pages"). The shared catalogue glyphs stay monochrome everywhere else;
  * inside the assistant the best-known services show their own colours, as in
  * the mockup. Files live in `public/assistant/brands/`.
  *

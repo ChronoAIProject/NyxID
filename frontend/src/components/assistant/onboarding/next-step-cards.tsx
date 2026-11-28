@@ -26,8 +26,8 @@ export function NextStepCards({
   readonly disabled?: boolean;
   readonly className?: string;
   /**
-   * `cards` (first-run intro) gives each step its own box; `list` (Home,
-   * DESIGN.md "Assistant Home") puts every step in one list box.
+   * `cards` (first-run intro) gives each step its own box; `list` puts every
+   * step in one list box; `chips` is Home's row of chips (DESIGN.md "Assistant Home").
    */
   readonly variant?: "cards" | "list" | "chips";
 }) {
@@ -57,7 +57,7 @@ export function NextStepCards({
                   if (step.connect) setConnecting(connecting?.id === step.id ? undefined : step);
                   else onStart({ ...step, prompt: text(step.prompt) });
                 }}
-                className="assistant-ui flex h-11 max-w-[22rem] items-center gap-2.5 rounded-full border border-line bg-box px-4 text-left shadow-box transition-[background-color,transform] duration-150 ease-out hover:bg-overlay active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none dark:backdrop-blur-[18px]"
+                className="assistant-ui flex h-11 max-w-[22rem] items-center gap-2.5 rounded-full border border-line bg-box px-4 text-left shadow-box transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none dark:backdrop-blur-[18px]"
               >
                 <span aria-hidden="true" className="shrink-0 text-violet-deep">
                   <OnboardingIcon name={step.icon} className="size-4" />
@@ -83,7 +83,7 @@ export function NextStepCards({
                 if (step.connect) setConnecting(step);
                 else onStart({ ...step, prompt: text(step.prompt) });
               }}
-              className="assistant-ui group flex w-full items-start gap-3 px-4 py-3.5 text-left transition-[background-color,transform] duration-150 ease-out hover:bg-overlay active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none"
+              className="assistant-ui group flex w-full items-start gap-3 px-4 py-3.5 text-left transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none"
             >
               <span aria-hidden="true" className="mt-0.5 shrink-0 text-muted-foreground">
                 <OnboardingIcon name={step.icon} className="size-4" />

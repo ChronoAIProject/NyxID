@@ -13,7 +13,7 @@ import { cn } from "@/lib/utils";
  * applies on devices with a mouse (Tailwind's hover variant).
  */
 const assistantButtonVariants = cva(
-  "assistant-ui inline-flex shrink-0 cursor-pointer items-center justify-center whitespace-nowrap transition-[background-color,color,box-shadow,transform] duration-150 ease-out active:scale-[0.97] active:duration-100 disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
+  "assistant-ui inline-flex shrink-0 cursor-pointer items-center justify-center whitespace-nowrap transition-[background-color,color,box-shadow,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.97] active:duration-100 disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
   {
     variants: {
       variant: {

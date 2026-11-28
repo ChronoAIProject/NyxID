@@ -17,7 +17,7 @@ export const ASSISTANT_QUIET_BOX =
 
 /** Rows inside a box press to 98.5 % and draw their focus ring inside the row. */
 export const ASSISTANT_ROW_PRESS =
-  "transition-[background-color,transform] duration-150 ease-out active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep";
+  "transition-[background-color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep";
 
 /** The light scrim behind an assistant side panel (no blur), shared by every right-hand panel. */
 export const ASSISTANT_PANEL_SCRIM = "backdrop-blur-none bg-[rgba(23,23,26,0.16)]";

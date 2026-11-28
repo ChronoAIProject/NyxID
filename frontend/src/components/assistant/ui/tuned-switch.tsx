@@ -30,9 +30,11 @@ export const TunedSwitch = React.forwardRef<
     <SwitchPrimitive.Thumb
       className={cn(
         "pointer-events-none absolute top-0.5 left-0.5 block h-5 w-5 rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.25)]",
-        "transition-[transform,width] duration-200 ease-out-strong",
-        "data-[state=checked]:translate-x-[18px]",
-        "group-active:w-6 group-active:data-[state=checked]:translate-x-[14px]",
+        // Tailwind 4 writes translate/scale as their own properties, so those are what transition.
+        "origin-left transition-[translate,scale] duration-200 ease-out-strong",
+        "data-[state=checked]:origin-right data-[state=checked]:translate-x-[18px]",
+        // Pressing stretches the knob toward the side it will travel (scale, not width).
+        "group-active:scale-x-[1.2]",
         "motion-reduce:transition-none",
       )}
     />

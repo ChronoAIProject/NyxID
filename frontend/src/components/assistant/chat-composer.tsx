@@ -1458,7 +1458,7 @@ function DraftedChatComposer({
                         }
                         onClick={() => void submit()}
                         aria-label={sendLabel ?? translateUi("Send message")}
-                        className="assistant-ui ml-1 grid size-12 shrink-0 place-items-center rounded-full bg-[#17171A] text-white transition-[transform,background-color] duration-150 ease-out hover:bg-[#2A2A30] active:scale-[0.97] disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep dark:bg-[#EEEBF5] dark:text-[#17171A] dark:hover:bg-white"
+                        className="assistant-ui ml-1 grid size-12 shrink-0 place-items-center rounded-full bg-[#17171A] text-white transition-[transform,translate,scale,background-color] duration-150 ease-out-strong hover:bg-[#2A2A30] active:scale-[0.97] disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep dark:bg-[#EEEBF5] dark:text-[#17171A] dark:hover:bg-white"
                       >
                         <ArrowUp aria-hidden="true" className="size-5" />
                       </button>

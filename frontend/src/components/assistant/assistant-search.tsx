@@ -62,7 +62,7 @@ export function AssistantSearchButton({ onOpen }: { readonly onOpen: () => void 
             aria-label={translateUi("Search")}
             aria-keyshortcuts={SEARCH_SHORTCUT_ARIA}
             aria-haspopup="dialog"
-            className="flex shrink-0 items-center justify-center rounded-lg text-text-tertiary transition-[color,background-color,transform] duration-150 ease-out hover:bg-overlay hover:text-foreground active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-ring"
+            className="flex shrink-0 items-center justify-center rounded-lg text-text-tertiary transition-[color,background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay hover:text-foreground active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-ring"
           >
             <SearchGlyph className="h-4 w-4" />
           </button>

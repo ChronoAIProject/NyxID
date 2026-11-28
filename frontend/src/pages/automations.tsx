@@ -116,7 +116,7 @@ import {
 const message = (e: unknown) =>
   e instanceof Error ? e.message : "Could not save automation";
 
-/** Focus ring shared by every control on this page (DESIGN.md "Keyboard focus"). */
+/** Focus ring shared by every control on this page (DESIGN.md "Interaction Rules"). */
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep";
 
 /** A starting point offered in the empty state; the form opens filled in with it. */
@@ -412,7 +412,7 @@ function AutomationsContent() {
                       type="button"
                       aria-haspopup="dialog"
                       className={cn(
-                        "assistant-ui h-[34px] max-w-full cursor-pointer truncate rounded-full border border-line-strong bg-box px-3.5 type-body text-foreground transition-[background-color,transform] duration-150 ease-out hover:bg-overlay active:scale-[0.97] active:duration-100",
+                        "assistant-ui h-[34px] max-w-full cursor-pointer truncate rounded-full border border-line-strong bg-box px-3.5 type-body text-foreground transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay active:scale-[0.97] active:duration-100",
                         FOCUS,
                       )}
                       onClick={() => {
@@ -542,7 +542,7 @@ function AutomationCard({
       className={cn(
         ASSISTANT_BOX,
         // No lift in dark: the glass box stands on its own (as in the mockup).
-        "group/card relative flex w-full min-w-0 rounded-[18px] transition-[border-color,box-shadow,transform] duration-150 ease-out dark:shadow-none",
+        "group/card relative flex w-full min-w-0 rounded-[18px] transition-[border-color,box-shadow,transform,translate,scale] duration-150 ease-out-strong dark:shadow-none",
         "has-[[data-card-open]:active]:scale-[0.985] has-[[data-card-open]:active]:duration-100",
       )}
     >
@@ -635,13 +635,13 @@ function AutomationPanel({
       <OverlayLayer layer={layer}>
         <DialogPrimitive.Portal>
           <DialogPrimitive.Overlay
-            className="fixed inset-0 bg-[rgba(23,23,26,0.16)] duration-200 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 motion-reduce:animate-none"
+            className="fixed inset-0 bg-[rgba(23,23,26,0.16)] duration-200 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0"
             style={{ zIndex: layer - 1 }}
           />
           <DialogPrimitive.Content
             className={cn(
               "fixed top-3 right-3 bottom-3 flex w-[min(420px,calc(100vw-24px))] flex-col overflow-hidden rounded-[20px] border border-line bg-panel shadow-[0_30px_60px_-30px_rgba(23,23,26,0.5)] outline-none",
-              "ease-out-strong data-[state=open]:duration-300 data-[state=closed]:duration-200 data-[state=open]:animate-in data-[state=open]:slide-in-from-right-8 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right-8 data-[state=closed]:fade-out-0 motion-reduce:animate-none",
+              "ease-out-strong data-[state=open]:duration-300 data-[state=closed]:duration-200 data-[state=open]:animate-in data-[state=open]:slide-in-from-right-8 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right-8 data-[state=closed]:fade-out-0 motion-reduce:[--tw-enter-translate-x:0]! motion-reduce:[--tw-exit-translate-x:0]!",
             )}
             style={{ zIndex: layer }}
             onCloseAutoFocus={(event) => {

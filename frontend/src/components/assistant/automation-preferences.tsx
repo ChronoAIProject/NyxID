@@ -189,7 +189,7 @@ function SettingsBox({
         aria-expanded={open}
         aria-controls={open ? controls : undefined}
         onClick={onToggle}
-        className="assistant-ui shrink-0 cursor-pointer rounded-sm py-0 type-row-title whitespace-nowrap text-foreground underline-offset-3 transition-transform duration-100 ease-out hover:underline active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
+        className="assistant-ui shrink-0 cursor-pointer rounded-sm py-0 type-row-title whitespace-nowrap text-foreground underline-offset-3 transition-transform duration-100 ease-out-strong hover:underline active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
       >
         {translateUi("Change")}
       </button>

@@ -118,7 +118,7 @@ function StateWord({ tone, children }: { readonly tone: Tone; readonly children:
   );
 }
 
-/** A count beside a section heading: 13 px, regular, faint (DESIGN.md → Type). */
+/** A count beside a section heading: 13 px, regular, faint (DESIGN.md "Assistant type"). */
 function Count({ value }: { readonly value: number }) {
   return (
     <span className="type-meta tabular-nums text-faint">
@@ -511,7 +511,7 @@ function MachinePanelFrame({
         <DialogPrimitive.Portal>
           <DialogPrimitive.Overlay
             style={{ zIndex: layer - 1 }}
-            className="fixed inset-0 bg-[rgba(23,23,26,0.16)] duration-200 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 motion-reduce:animate-none"
+            className="fixed inset-0 bg-[rgba(23,23,26,0.16)] duration-200 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0"
           />
           <DialogPrimitive.Content
             style={{ zIndex: layer }}
@@ -527,7 +527,7 @@ function MachinePanelFrame({
             }}
             className={cn(
               "fixed top-3 right-3 bottom-3 flex w-[min(420px,calc(100vw-24px))] flex-col overflow-hidden rounded-[20px] border border-line bg-panel text-foreground shadow-[0_30px_60px_-30px_rgba(23,23,26,0.5)] outline-none",
-              "ease-out-strong data-[state=open]:duration-300 data-[state=closed]:duration-200 data-[state=open]:animate-in data-[state=open]:slide-in-from-right-8 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right-8 data-[state=closed]:fade-out-0 motion-reduce:animate-none",
+              "ease-out-strong data-[state=open]:duration-300 data-[state=closed]:duration-200 data-[state=open]:animate-in data-[state=open]:slide-in-from-right-8 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right-8 data-[state=closed]:fade-out-0 motion-reduce:[--tw-enter-translate-x:0]! motion-reduce:[--tw-exit-translate-x:0]!",
             )}
           >
             {accessibleName ? <span id={nameId} hidden>{accessibleName}</span> : null}
