@@ -847,14 +847,17 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
     if addon {
         guest_runtime_tests::enable_guest_test_bot(&state, &row.channel_bot_id).await;
     }
-    let worker = followed.then(|| {
+    let expected_response_id = followed.then(|| {
+        dispatch_identity::native_response(
+            &row.id,
+            row.binding_id.as_deref().unwrap(),
+            "org-cold-first",
+        )
+    });
+    let worker = expected_response_id.as_deref().map(|response_id| {
         crate::services::channel_guest_access::test_hooks::pause_native_worker(
             &state.db,
-            &dispatch_identity::native_response(
-                &row.id,
-                row.binding_id.as_deref().unwrap(),
-                "org-cold-first",
-            ),
+            response_id,
         )
     });
     let body = message("502", "Hello, first visitor");
@@ -877,7 +880,8 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
         // An early terminal response also wakes this wait. Release the gate
         // before draining it so native/provider failures keep their evidence.
         if response.status() == StatusCode::OK
-            && let Some(response_id) = response_id
+            && let Some(response_id) = response_id.as_deref()
+            && Some(response_id) == expected_response_id.as_deref()
         {
             match tokio::time::timeout_at(deadline.unwrap(), worker.wait_for_outcome()).await {
                 Ok(WorkerOutcome::BeforeSettlement {
@@ -923,8 +927,8 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
             }
         } else {
             partition_probe_failure = Some(format!(
-                "native funded acceptance returned {} without a usable response identity",
-                response.status()
+                "native funded acceptance returned {} with response identity {response_id:?}, expected {expected_response_id:?}",
+                response.status(),
             ));
         }
         drop(worker);
@@ -942,7 +946,9 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
     } else {
         body_text(response).await
     };
-    let native_completed = !followed || enrolled_follow::completed_native_response(&response);
+    let native_completed = expected_response_id
+        .as_deref()
+        .is_none_or(|expected| enrolled_follow::completed_native_response(&response, expected));
     let diagnostic = if followed
         && (!response.contains("Organization answer")
             || partition_probe_failure.is_some()

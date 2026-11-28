@@ -1448,7 +1448,7 @@ pub(crate) mod test_hooks {
             && worker
                 .native_response_id
                 .as_deref()
-                .is_none_or(|expected| expected == response_id)
+                .is_some_and(|expected| expected == response_id)
         {
             let _ = worker.outcome.send(WorkerOutcome::NativeTerminal {
                 response_id: response_id.into(),
@@ -1478,10 +1478,12 @@ pub(crate) mod test_hooks {
                 // test. Its closed receiver does not keep settlement paused.
                 // Execution and its stop watcher have ended; the turn stays
                 // live while the caller holds the settlement guard.
-                let _ = worker.outcome.send(WorkerOutcome::BeforeSettlement {
-                    conversation_id: row.id.clone(),
-                    turn_id: turn.turn_id.clone(),
-                });
+                if worker.native_response_id.is_some() {
+                    let _ = worker.outcome.send(WorkerOutcome::BeforeSettlement {
+                        conversation_id: row.id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                    });
+                }
                 let _ = worker.settlement_release.acquire().await;
             }
         }

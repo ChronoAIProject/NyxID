@@ -286,7 +286,7 @@ pub(super) async fn partition_fence(
     );
 }
 
-pub(super) fn completed_native_response(wire: &str) -> bool {
+pub(super) fn completed_native_response(wire: &str, expected_response_id: &str) -> bool {
     let frames: Result<Vec<Value>, _> = wire
         .lines()
         .filter_map(|line| line.strip_prefix("data:"))
@@ -295,6 +295,7 @@ pub(super) fn completed_native_response(wire: &str) -> bool {
     frames.is_ok_and(|frames| {
         frames.last().is_some_and(|frame| {
             frame["type"] == "response.completed"
+                && frame["response"]["id"].as_str() == Some(expected_response_id)
                 && frame["response"]["status"] == "completed"
                 && frame["response"]["error"].is_null()
         }) && frames.iter().all(|frame| {
