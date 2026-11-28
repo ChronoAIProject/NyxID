@@ -100,12 +100,7 @@ pub(super) async fn diagnostic(state: &AppState, channel: &NyxbotChannel) -> Val
     json!({"event":event,"setup":setup})
 }
 
-pub(super) async fn live_discovery(
-    router: Router,
-    db: &mongodb::Database,
-    row: &AssistantConversation,
-    bearer: axum::http::HeaderValue,
-) -> Value {
+pub(super) async fn live_discovery(router: Router, bearer: axum::http::HeaderValue) -> Value {
     // NyxAgent's NyxID toolbox forwards the model bearer key as x-api-key
     // for MCP (docs/chat/08-nyxagent-engine.md, Upstream contract trace).
     let api_key = bearer
@@ -113,17 +108,7 @@ pub(super) async fn live_discovery(
         .unwrap()
         .strip_prefix("Bearer ")
         .expect("the model callback uses bearer authentication");
-    let request = |method, params| {
-        axum::http::Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("x-api-key", api_key)
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
-            ))
-            .unwrap()
-    };
+    let request = |method, params| discovery_request(api_key, method, params);
     let response = router
         .clone()
         .oneshot(request("tools/list", json!({})))
@@ -131,6 +116,7 @@ pub(super) async fn live_discovery(
         .unwrap();
     let discovery =
         discovery_response(response, api_key, "initial tools/list", StatusCode::OK).await;
+    assert_guest_discovery(&discovery);
     // The model proxy uses bearer authentication separately. Its header cannot
     // acquire MCP authority through raw-key bearer/session fallback.
     let mut bearer_request = request("tools/list", json!({}));
@@ -171,47 +157,153 @@ pub(super) async fn live_discovery(
             .iter()
             .any(|t| t["name"] == "nyx__resource_get")
     );
-    let conversations = db.collection::<bson::Document>(CONVERSATIONS);
-    let filter = doc! {"_id":&row.id,"credential_api_key_id":&row.credential_api_key_id};
-    // The actual authenticated credential cannot move its hosted authority to
-    // another partition. Restore the exact fixture row before model egress.
-    assert_eq!(
-        conversations
-            .update_one(
-                filter.clone(),
-                doc! {"$set":{"channel.partition":"other-thread"}}
-            )
-            .await
-            .unwrap()
-            .matched_count,
-        1
-    );
-    let refusal = router
-        .clone()
-        .oneshot(request("tools/list", json!({})))
-        .await
-        .unwrap();
-    assert!(matches!(
-        refusal.status(),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-    ));
-    assert_eq!(
-        conversations
-            .update_one(
-                filter,
-                doc! {"$set":{"channel.partition":&row.channel.as_ref().unwrap().partition}}
-            )
-            .await
-            .unwrap()
-            .matched_count,
-        1
-    );
-    let response = router
-        .oneshot(request("tools/list", json!({})))
-        .await
-        .unwrap();
-    discovery_response(response, api_key, "restored tools/list", StatusCode::OK).await;
     discovery
+}
+
+fn discovery_request(api_key: &str, method: &str, params: Value) -> axum::http::Request<Body> {
+    axum::http::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("x-api-key", api_key)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
+        ))
+        .unwrap()
+}
+
+/// The caller holds settlement paused and has never polled the native SSE.
+pub(super) async fn partition_fence(
+    state: &AppState,
+    router: Router,
+    channel: &NyxbotChannel,
+    seen: &Value,
+) {
+    assert_eq!(seen["status"], 200);
+    let event = state
+        .db
+        .collection::<bson::Document>(EVENTS)
+        .find_one(doc! {"channel_id":&channel.id,"event_id":"discord:100:502"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        event.get_str("conversation_id").unwrap(),
+        seen["conversation_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        event.get_str("turn_id").unwrap(),
+        seen["turn_id"].as_str().unwrap()
+    );
+    let row = state
+        .db
+        .collection::<AssistantConversation>(CONVERSATIONS)
+        .find_one(doc! {
+            "_id":seen["conversation_id"].as_str().unwrap(),
+            "credential_api_key_id":seen["api_key_id"].as_str().unwrap(),
+            "active_turn.turn_id":seen["turn_id"].as_str().unwrap(),
+            "active_turn.channel_event_id":event.get_str("_id").unwrap(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.guest_turn && !row.guest_model_setup);
+    let turn =
+        engine::live_turn(&row, Utc::now()).expect("settlement holds this admitted turn live");
+    assert!(!turn.stop_requested);
+    let credential = crate::services::assistant_agent_credential_service::load_for_conversation(
+        &state.db,
+        &state.encryption_keys,
+        &row.user_id,
+        &row.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(credential.api_key_id, row.credential_api_key_id);
+    let api_key = credential.raw_key.as_str();
+    let request = || discovery_request(api_key, "tools/list", json!({}));
+    let response = router.clone().oneshot(request()).await.unwrap();
+    let before =
+        discovery_response(response, api_key, "paused live tools/list", StatusCode::OK).await;
+    assert_guest_discovery(&before);
+    let conversations = state.db.collection::<bson::Document>(CONVERSATIONS);
+    let partition = &row.channel.as_ref().unwrap().partition;
+    assert_ne!(partition, "other-thread");
+    let filter = doc! {
+        "_id":&row.id,
+        "credential_api_key_id":&row.credential_api_key_id,
+        "active_turn.turn_id":&turn.turn_id,
+        "active_turn.stop_requested":false,
+    };
+    // Both updates bind the original key and still-live turn. Only this
+    // sequential probe can observe the deliberately mismatched partition.
+    let mut original = filter.clone();
+    original.insert("channel.partition", partition);
+    assert_eq!(
+        conversations
+            .update_one(original, doc! {"$set":{"channel.partition":"other-thread"}})
+            .await
+            .unwrap()
+            .matched_count,
+        1
+    );
+    let refusal = router.clone().oneshot(request()).await.unwrap();
+    let refusal_status = refusal.status();
+    let mut changed = filter.clone();
+    changed.insert("channel.partition", "other-thread");
+    assert_eq!(
+        conversations
+            .update_one(changed, doc! {"$set":{"channel.partition":partition}})
+            .await
+            .unwrap()
+            .matched_count,
+        1
+    );
+    assert!(
+        matches!(
+            refusal_status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "mismatched live partition returned {refusal_status}"
+    );
+    let response = router.oneshot(request()).await.unwrap();
+    let after = discovery_response(response, api_key, "restored tools/list", StatusCode::OK).await;
+    assert_guest_discovery(&after);
+    let restored = state
+        .db
+        .collection::<AssistantConversation>(CONVERSATIONS)
+        .find_one(filter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.channel, row.channel);
+    assert_eq!(
+        engine::live_turn(&restored, Utc::now())
+            .expect("restored discovery still uses the same live turn")
+            .turn_id,
+        turn.turn_id,
+    );
+}
+
+pub(super) fn completed_native_response(wire: &str) -> bool {
+    let frames: Result<Vec<Value>, _> = wire
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|data| serde_json::from_str(data.trim()))
+        .collect();
+    frames.is_ok_and(|frames| {
+        frames.last().is_some_and(|frame| {
+            frame["type"] == "response.completed"
+                && frame["response"]["status"] == "completed"
+                && frame["response"]["error"].is_null()
+        }) && frames.iter().all(|frame| {
+            frame["type"] != "error"
+                && frame["type"] != "response.failed"
+                && frame["error"].is_null()
+                && frame["response"]["error"].is_null()
+        })
+    }) && !wire.lines().any(|line| line.trim() == "event: error")
 }
 
 async fn discovery_response(
@@ -241,14 +333,7 @@ async fn discovery_response(
     body
 }
 
-pub(super) async fn assertions(
-    state: &AppState,
-    channel: &NyxbotChannel,
-    org_id: &str,
-    seen: &Value,
-) {
-    use crate::services::{channel_guest_access as guest, channel_thread_follow_service as follow};
-    let discovery = &seen["discovery"];
+fn assert_guest_discovery(discovery: &Value) {
     assert!(discovery.get("error").is_none(), "{discovery}");
     let names: Vec<_> = discovery["result"]["tools"]
         .as_array()
@@ -264,6 +349,16 @@ pub(super) async fn assertions(
     ] {
         assert!(!names.contains(&forbidden), "{names:?}");
     }
+}
+
+pub(super) async fn assertions(
+    state: &AppState,
+    channel: &NyxbotChannel,
+    org_id: &str,
+    seen: &Value,
+) {
+    use crate::services::{channel_guest_access as guest, channel_thread_follow_service as follow};
+    assert_guest_discovery(&seen["discovery"]);
     let row = state
         .db
         .collection::<AssistantConversation>(CONVERSATIONS)

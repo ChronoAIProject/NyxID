@@ -1352,11 +1352,23 @@ pub(crate) mod test_hooks {
         collections::HashMap,
         sync::{Arc, LazyLock, Mutex},
     };
-    use tokio::sync::Semaphore;
+    use tokio::sync::{Semaphore, mpsc};
+
+    pub(crate) enum WorkerOutcome {
+        BeforeSettlement {
+            conversation_id: String,
+            turn_id: String,
+        },
+        NativeTerminal {
+            response_id: String,
+        },
+    }
 
     struct PausedWorker {
         provider_entered: Semaphore,
+        outcome: mpsc::UnboundedSender<WorkerOutcome>,
         settlement_release: Semaphore,
+        native_response_id: Option<String>,
     }
 
     static PAUSED_WORKERS: LazyLock<Mutex<HashMap<String, Arc<PausedWorker>>>> =
@@ -1365,12 +1377,27 @@ pub(crate) mod test_hooks {
     pub(crate) struct WorkerPause {
         db_name: String,
         worker: Arc<PausedWorker>,
+        outcome: mpsc::UnboundedReceiver<WorkerOutcome>,
     }
 
     pub(crate) fn pause_worker(db: &mongodb::Database) -> WorkerPause {
+        pause_worker_for_response(db, None)
+    }
+
+    pub(crate) fn pause_native_worker(db: &mongodb::Database, response_id: &str) -> WorkerPause {
+        pause_worker_for_response(db, Some(response_id.into()))
+    }
+
+    fn pause_worker_for_response(
+        db: &mongodb::Database,
+        native_response_id: Option<String>,
+    ) -> WorkerPause {
+        let (outcome_tx, outcome_rx) = mpsc::unbounded_channel();
         let worker = Arc::new(PausedWorker {
             provider_entered: Semaphore::new(0),
+            outcome: outcome_tx,
             settlement_release: Semaphore::new(0),
+            native_response_id,
         });
         PAUSED_WORKERS
             .lock()
@@ -1379,6 +1406,7 @@ pub(crate) mod test_hooks {
         WorkerPause {
             db_name: db.name().into(),
             worker,
+            outcome: outcome_rx,
         }
     }
 
@@ -1390,6 +1418,13 @@ pub(crate) mod test_hooks {
                 .await
                 .unwrap()
                 .forget();
+        }
+
+        pub(crate) async fn wait_for_outcome(&mut self) -> WorkerOutcome {
+            self.outcome
+                .recv()
+                .await
+                .expect("the paused worker retains the outcome sender")
         }
     }
 
@@ -1408,10 +1443,45 @@ pub(crate) mod test_hooks {
         }
     }
 
-    pub(crate) async fn wait_before_settlement(db: &mongodb::Database, conversation_id: &str) {
-        if super::is_hosted_conversation(conversation_id) {
+    pub(crate) fn native_terminal(db: &mongodb::Database, response_id: &str) {
+        if let Some(worker) = PAUSED_WORKERS.lock().unwrap().get(db.name())
+            && worker
+                .native_response_id
+                .as_deref()
+                .is_none_or(|expected| expected == response_id)
+        {
+            let _ = worker.outcome.send(WorkerOutcome::NativeTerminal {
+                response_id: response_id.into(),
+            });
+        }
+    }
+
+    pub(crate) async fn wait_before_settlement(
+        db: &mongodb::Database,
+        row: &crate::models::assistant_conversation::AssistantConversation,
+    ) {
+        if super::is_hosted_conversation(&row.id) {
+            let turn = row
+                .active_turn
+                .as_ref()
+                .expect("the worker owns a live turn");
             let worker = PAUSED_WORKERS.lock().unwrap().get(db.name()).cloned();
-            if let Some(worker) = worker {
+            if let Some(worker) = worker
+                && worker.native_response_id.as_ref().is_none_or(|response| {
+                    turn.channel_event_id.as_deref()
+                        == Some(
+                            super::super::nyxbot_dispatch_identity::native_event(response).as_str(),
+                        )
+                })
+            {
+                // The guard may already have been dropped to release a failed
+                // test. Its closed receiver does not keep settlement paused.
+                // Execution and its stop watcher have ended; the turn stays
+                // live while the caller holds the settlement guard.
+                let _ = worker.outcome.send(WorkerOutcome::BeforeSettlement {
+                    conversation_id: row.id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                });
                 let _ = worker.settlement_release.acquire().await;
             }
         }

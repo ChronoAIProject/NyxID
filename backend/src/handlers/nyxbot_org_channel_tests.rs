@@ -653,6 +653,7 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
     let setup_state = state.clone();
     let (_, mcp_router) = crate::routes::build_router_with_state(state.clone());
     let mcp_router = mcp_router.with_state(state.clone());
+    let partition_router = mcp_router.clone();
     let upstream=Router::new().route("/v1/responses",post(move |headers:HeaderMap,Json(body):Json<Value>| {
         let callbacks=callbacks.clone();let sink=sink.clone();let db=db.clone();let mcp_router=mcp_router.clone();let setup_state=setup_state.clone();
         async move {
@@ -666,14 +667,14 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
                 Box::pin(enrolled_follow::pending_authority(&setup_state,&conversation)).await;
             }
             let discovery = if followed && conversation.guest_turn {
-                enrolled_follow::live_discovery(mcp_router,&db,&conversation,bearer.clone()).await
+                enrolled_follow::live_discovery(mcp_router,bearer.clone()).await
             } else {Value::Null};
             let response=callbacks.oneshot(axum::http::Request::builder().method("POST").uri("/api/v1/proxy/s/fixture-model/responses")
                 .header("authorization",bearer).header("content-type","application/json").header("accept","*/*")
                 .body(Body::from(json!({"model":"fixture-model","store":false,"input":body["input"],"stream":false}).to_string())).unwrap()).await.unwrap();
             let status=response.status();let bytes=axum::body::to_bytes(response.into_body(),1024*1024).await.unwrap();
             sink.lock().await.push(json!({"actor":conversation.user_id,"setup":conversation.guest_model_setup,"guest":conversation.guest_turn,"status":status.as_u16(),"body":String::from_utf8_lossy(&bytes),
-                 "discovery":discovery,"conversation_id":conversation.id,"api_key_id":key.id,"contexts":turn_context_tests::contexts(&body),"input":body["input"],
+                 "discovery":discovery,"conversation_id":conversation.id,"api_key_id":key.id,"turn_id":conversation.active_turn.as_ref().unwrap().turn_id,"contexts":turn_context_tests::contexts(&body),"input":body["input"],
                 "instructions":body["instructions"], "persisted_context":conversation.active_turn.as_ref().unwrap().channel_context}));
             let session=format!("conv_{}",Uuid::new_v4().simple());
             let event=json!({"type":"response.completed","sequence_number":0,"response":{"id":format!("resp_{}_{}",&session[5..],Uuid::new_v4().simple()),
@@ -846,16 +847,124 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
     if addon {
         guest_runtime_tests::enable_guest_test_bot(&state, &row.channel_bot_id).await;
     }
+    let worker = followed.then(|| {
+        crate::services::channel_guest_access::test_hooks::pause_native_worker(
+            &state.db,
+            &dispatch_identity::native_response(
+                &row.id,
+                row.binding_id.as_deref().unwrap(),
+                "org-cold-first",
+            ),
+        )
+    });
     let body = message("502", "Hello, first visitor");
-    let response = body_text(respond(&state, &key, &body, "org-cold-first").await).await;
-    let diagnostic = if followed && !response.contains("Organization answer") {
+    let response = respond(&state, &key, &body, "org-cold-first").await;
+    // Start where the original fixture first polled SSE. Share the native
+    // 55-second budget across checkpoint wait and drain without resetting it.
+    let deadline =
+        followed.then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(55));
+    let mut partition_probe_failure = None;
+    if let Some(mut worker) = worker {
+        use crate::services::channel_guest_access::test_hooks::WorkerOutcome;
+        let response_id = response
+            .headers()
+            .get("x-cma-response-id")
+            .and_then(|id| id.to_str().ok())
+            .map(str::to_owned);
+        // Keep the native SSE body unpolled until the exact live turn's
+        // partition probe is restored. The settlement hook also guarantees
+        // execution and its stop watcher cannot observe the deliberate denial.
+        // An early terminal response also wakes this wait. Release the gate
+        // before draining it so native/provider failures keep their evidence.
+        if response.status() == StatusCode::OK
+            && let Some(response_id) = response_id
+        {
+            match tokio::time::timeout_at(deadline.unwrap(), worker.wait_for_outcome()).await {
+                Ok(WorkerOutcome::BeforeSettlement {
+                    conversation_id,
+                    turn_id,
+                }) => {
+                    let guest = observations
+                        .lock()
+                        .await
+                        .iter()
+                        .find(|call| {
+                            call["guest"] == true
+                                && call["status"] == 200
+                                && call["conversation_id"] == conversation_id
+                                && call["turn_id"] == turn_id
+                        })
+                        .cloned();
+                    if let Some(guest) = guest {
+                        Box::pin(enrolled_follow::partition_fence(
+                            &state,
+                            partition_router,
+                            &row,
+                            &guest,
+                        ))
+                        .await;
+                    } else {
+                        partition_probe_failure = Some(format!(
+                            "settlement receipt has no successful matching guest callback: conversation={conversation_id}, turn={turn_id}"
+                        ));
+                    }
+                }
+                Ok(WorkerOutcome::NativeTerminal {
+                    response_id: terminal,
+                }) => {
+                    partition_probe_failure = Some(format!(
+                        "native response became terminal before the guest settlement probe: expected={response_id}, terminal={terminal}"
+                    ));
+                }
+                Err(_) => {
+                    partition_probe_failure =
+                    Some("guest settlement/terminal outcome did not arrive within the native response budget".into());
+                }
+            }
+        } else {
+            partition_probe_failure = Some(format!(
+                "native funded acceptance returned {} without a usable response identity",
+                response.status()
+            ));
+        }
+        drop(worker);
+    }
+    let response = if let Some(deadline) = deadline {
+        match tokio::time::timeout_at(deadline, body_text(response)).await {
+            Ok(response) => response,
+            Err(_) => {
+                partition_probe_failure.get_or_insert_with(|| {
+                    "native response did not complete within its shared 55-second budget".into()
+                });
+                "native response drain exhausted its existing budget".into()
+            }
+        }
+    } else {
+        body_text(response).await
+    };
+    let native_completed = !followed || enrolled_follow::completed_native_response(&response);
+    let diagnostic = if followed
+        && (!response.contains("Organization answer")
+            || partition_probe_failure.is_some()
+            || !native_completed)
+    {
         enrolled_follow::diagnostic(&state, &row).await
     } else {
         Value::Null
     };
     assert!(
         response.contains("Organization answer"),
-        "{response}; authority={diagnostic}; callbacks={:?}",
+        "{response}; partition_probe={partition_probe_failure:?}; authority={diagnostic}; callbacks={:?}",
+        observations.lock().await
+    );
+    assert!(
+        partition_probe_failure.is_none(),
+        "{response}; partition_probe={partition_probe_failure:?}; authority={diagnostic}; callbacks={:?}",
+        observations.lock().await
+    );
+    assert!(
+        native_completed,
+        "native response must complete without an error frame: {response}; authority={diagnostic}; callbacks={:?}",
         observations.lock().await
     );
     let mut seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
