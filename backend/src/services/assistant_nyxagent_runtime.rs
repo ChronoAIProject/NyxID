@@ -156,6 +156,7 @@ impl contract::NyxAgentExecutionProducer for ExecutionProducer {
             )),
             permit,
             Events {
+                inflight: None,
                 checkpoint: None,
                 sender,
                 cursor: 0,
@@ -187,7 +188,14 @@ impl contract::NyxAgentExecutionProducer for ExecutionProducer {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct InflightWindow {
+    pub(crate) key: String,
+    pub(crate) response: Option<crate::models::assistant_conversation::RunningResponse>,
+}
+
 pub(crate) struct Events {
+    pub(crate) inflight: Option<InflightWindow>,
     pub(crate) checkpoint:
         Option<tokio::sync::watch::Sender<crate::models::assistant_conversation::StreamReply>>,
     pub(crate) sender: broadcast::Sender<Value>,
@@ -367,6 +375,14 @@ pub(crate) fn emit_text_suffix(
 }
 
 #[cfg(test)]
+pub(crate) async fn replace_window_for_test(
+    state: &AppState,
+    row: &AssistantConversation,
+) -> Result<String, TurnError> {
+    subscriber::replace_window_for_test(state, row).await
+}
+
+#[cfg(test)]
 pub(crate) async fn resolve_budget_for_test(
     state: &AppState,
     egress: &dyn contract::NyxAgentEgress,
@@ -407,7 +423,13 @@ pub(crate) async fn continue_turn(
     } else {
         engine::get(&state.db, &row.user_id, &row.id).await
     }
-    .map_err(|_| TurnError::internal("assistant_unavailable", "continuation"))?;
+    .map_err(|error| {
+        if super::execution_permission_dispatch::proposals::retained_turn(row) {
+            retained_guard_error(error, "continuation")
+        } else {
+            TurnError::internal("assistant_unavailable", "continuation")
+        }
+    })?;
     let active = current
         .active_turn
         .as_ref()
@@ -502,7 +524,7 @@ pub(crate) async fn continue_turn(
             },
         )
         .await
-        .map_err(|_| TurnError::permission_refusal("continuation"))?;
+        .map_err(|error| retained_guard_error(error, "continuation"))?;
     } else {
         let mut filter = engine::WorkerFence::capture(row)
             .map_err(|_| TurnError::internal("cancelled", "continuation"))?
@@ -1427,11 +1449,11 @@ async fn drive_owner_turn(
     }),
     };
     if row.active_turn.as_ref().is_some_and(|turn|turn.restart_admission.is_some())
-        && !result.error.as_ref().is_some_and(|error|error.disposition==engine::TurnFailureDisposition::PermissionRefusal)
+        && result.error.as_ref().is_none_or(|error|error.disposition==engine::TurnFailureDisposition::Ordinary)
         && (result.response_id.is_none() || executor_lost(&result)) {
-        let current = state.db.collection::<AssistantConversation>(crate::models::assistant_conversation::COLLECTION_NAME).find_one(engine::WorkerFence::capture(&row).ok()?.filter()).await.ok()?;
-        let current = current?;
-        let confirmation = cancel_background(&state,egress.as_ref(),&current,&credential,policy).await;
+        let confirmation = if let Some(target) = &events.inflight {
+            cancel_background(&state, egress.as_ref(), &row, &credential, policy, target).await
+        } else { None };
         if result.error.is_some() && !executor_lost(&result) && let Some(mut terminal) = confirmation.and_then(|confirmed| confirmed.terminal) {
             if let Some(prepared) = &instruction_context { terminal.text = prepared.redact(&terminal.text); }
             if terminal.error.is_none() || result.text.is_empty() { result = terminal; }
@@ -1440,7 +1462,7 @@ async fn drive_owner_turn(
     if result
         .error
         .as_ref()
-        .is_some_and(|error| error.code == "cancelled" && error.disposition != engine::TurnFailureDisposition::PermissionRefusal)
+        .is_some_and(|error| error.code == "cancelled" && error.disposition == engine::TurnFailureDisposition::Ordinary)
     {
         // Platform revocation already captured durable exact effects. App Stop
         // keeps its ordinary broader cancellation at its explicit endpoint.
@@ -1466,6 +1488,15 @@ async fn drive_owner_turn(
     }
     #[cfg(test)]
     super::channel_guest_access::test_hooks::wait_before_settlement(&state.db, &row.id).await;
+    #[cfg(test)]
+    if super::execution_permission_dispatch::proposals::retained_turn(&row) {
+        super::execution_permission_dispatch::proposals::resume_boundary(&state.db, &row, "before_retained_settlement").await;
+    }
+    let settlement_window = events.inflight.as_ref().map(|target| target.key.clone()).or_else(|| {
+        row.active_turn.as_ref().and_then(|turn| turn.restart_admission.as_ref())
+            .and_then(|source| source.window.as_ref()).map(|window| window.key.clone())
+    });
+    let retained_settlement = super::execution_permission_dispatch::proposals::retained_turn(&row);
     let settled = complete_turn(
         &state.db,
         &row,
@@ -1484,7 +1515,8 @@ async fn drive_owner_turn(
                 &message_id,
                 &result,
                 instruction_context.as_ref().map(|context| &context.binding).or(recovered_binding.as_ref()),
-                engine::SettlementCondition::Worker,
+                if retained_settlement { engine::SettlementCondition::WorkerWindow(settlement_window.clone()) }
+                    else { engine::SettlementCondition::Worker },
             )
         },
     )
@@ -1754,6 +1786,21 @@ pub(crate) fn proxy_turn_error(error: AppError) -> TurnError {
         super::assistant_model_observer::refusal_code(&error).unwrap_or("assistant_unavailable"),
         "connect",
     )
+}
+
+pub(super) fn retained_guard_error(error: AppError, stage: &'static str) -> TurnError {
+    if error.is_forbidden()
+        || matches!(
+            error,
+            AppError::NotFound(_) | AppError::Conflict(_) | AppError::AssistantTurnRequired
+        )
+    {
+        TurnError::permission_refusal(stage)
+    } else {
+        let mut error = proxy_turn_error(error).at_stage(stage);
+        error.disposition = engine::TurnFailureDisposition::PermissionOperational;
+        error
+    }
 }
 
 fn permission_turn_error(error: AppError, stage: &'static str) -> TurnError {
@@ -2660,10 +2707,21 @@ async fn execute_turn_inner(
     });
     let mut channel_retry_body: Option<Value> = None;
     let mut guest_input_ids = Vec::new();
+    let original_row = row;
+    let originally_retained =
+        super::execution_permission_dispatch::proposals::retained_turn(original_row);
     let mut foreground = None;
     let mut continuation_released = false;
     loop {
-        let row = foreground.as_ref().unwrap_or(row);
+        let row = foreground.as_ref().unwrap_or(original_row);
+        if originally_retained
+            && !super::execution_permission_dispatch::proposals::retained_identity_matches(
+                original_row,
+                row,
+            )
+        {
+            return Err(TurnError::permission_refusal("permission_release"));
+        }
         // History and upload preparation can outlive the initial admission
         // check. Recheck every bound source before model execution, including
         // continuations; stop/expiry alone preserve already admitted work.
@@ -2756,10 +2814,20 @@ async fn execute_turn_inner(
             .await
             .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
         }
-        if !crate::services::assistant_steering::set_running_response(&state.db, row, None)
-            .await
-            .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?
-        {
+        if !crate::services::assistant_steering::set_running_response_owned(
+            &state.db,
+            row,
+            None,
+            expected_window.as_deref(),
+        )
+        .await
+        .map_err(|error| {
+            if originally_retained {
+                retained_guard_error(error, "prepare")
+            } else {
+                TurnError::internal("assistant_unavailable", "prepare")
+            }
+        })? {
             return Err(TurnError::internal("cancelled", "stop"));
         }
         let base = request_key_base.unwrap_or(turn_id);
@@ -2987,12 +3055,20 @@ async fn execute_turn_inner(
         .await
         .map_err(|error| {
             if super::execution_permission_dispatch::proposals::retained_turn(row) {
-                permission_turn_error(error, "permission_release")
+                retained_guard_error(error, "permission_release")
             } else {
                 TurnError::internal("assistant_unavailable", "prepare")
             }
         })?;
-        expected_window = Some(request_key.clone());
+        expected_window = turn
+            .restart_admission
+            .as_ref()
+            .filter(|source| source.reattach.is_some())
+            .map(|_| request_key.clone());
+        events.inflight = turn.restart_admission.as_ref().map(|_| InflightWindow {
+            key: request_key.clone(),
+            response: None,
+        });
         let mut attempt = EngineAttempt {
             row,
             number,
@@ -3041,7 +3117,7 @@ async fn execute_turn_inner(
                     .map(|_| request_key.as_str()),
             )
             .await
-            .map_err(|_| TurnError::permission_refusal("permission_release"))?;
+            .map_err(|error| retained_guard_error(error, "permission_release"))?;
         }
         let dispatched = tokio::time::Instant::now();
         let dispatched_at = Utc::now();
@@ -3180,22 +3256,49 @@ async fn execute_turn_inner(
                             .map_err(|_| TurnError::new("outcome_unknown"))?,
                     );
                 }
-                let saved = state
-                    .db
-                    .collection::<AssistantConversation>(
-                        crate::models::assistant_conversation::COLLECTION_NAME,
+                #[cfg(test)]
+                if originally_retained {
+                    super::execution_permission_dispatch::proposals::resume_boundary(
+                        &state.db,
+                        original_row,
+                        "before_background_downgrade",
                     )
-                    .find_one_and_update(
-                        filter,
-                        doc! {"$unset":{"active_turn.restart_admission":""},
-                        "$set":fields},
+                    .await;
+                }
+                let saved = if originally_retained {
+                    Some(
+                        super::assistant_turn_restart::downgrade_window(
+                            &state.db,
+                            original_row,
+                            &request_key,
+                            status,
+                            code,
+                            &fields,
+                            credential,
+                        )
+                        .await
+                        .map_err(|error| retained_guard_error(error, "permission_release"))?,
                     )
-                    .return_document(mongodb::options::ReturnDocument::After)
-                    .write_concern(mongodb::options::WriteConcern::majority())
-                    .await
-                    .map_err(|_| TurnError::new("outcome_unknown"))?;
+                } else {
+                    state
+                        .db
+                        .collection::<AssistantConversation>(
+                            crate::models::assistant_conversation::COLLECTION_NAME,
+                        )
+                        .find_one_and_update(
+                            filter,
+                            doc! {"$unset":{"active_turn.restart_admission":""},
+                            "$set":fields},
+                        )
+                        .return_document(mongodb::options::ReturnDocument::After)
+                        .write_concern(mongodb::options::WriteConcern::majority())
+                        .await
+                        .map_err(|_| TurnError::new("outcome_unknown"))?
+                };
                 drop(attempt);
                 foreground = Some(saved.ok_or_else(|| TurnError::new("cancelled"))?);
+                expected_window = None;
+                events.inflight = None;
                 continue;
             }
             if super::assistant_start_retry::refused(status, code)
@@ -3421,9 +3524,30 @@ async fn execute_turn_inner(
         attempt.wait_ended = Some(Utc::now());
         attempt.log("accepted");
         acknowledgement.accepted();
-        crate::services::assistant_turn_observability::accepted(&state.db, row)
-            .await
-            .map_err(|_| TurnError::internal("assistant_unavailable", "recovery"))?;
+        #[cfg(test)]
+        if originally_retained {
+            super::execution_permission_dispatch::proposals::resume_boundary(
+                &state.db,
+                original_row,
+                "before_retained_acceptance",
+            )
+            .await;
+        }
+        crate::services::assistant_turn_observability::accepted(
+            &state.db,
+            row,
+            turn.restart_admission
+                .as_ref()
+                .map(|_| request_key.as_str()),
+        )
+        .await
+        .map_err(|error| {
+            if originally_retained {
+                retained_guard_error(error, "recovery")
+            } else {
+                TurnError::internal("assistant_unavailable", "recovery")
+            }
+        })?;
         events.emit("turn.status", json!({"conversation_id": row.id, "turn_id": turn_id, "status": "running", "waiting_for_capacity": false, "engine_accepted": true}));
         if let Some(started) = wait_started.take() {
             accrued_wait_ms = accrued_wait_ms.saturating_add(
@@ -3498,13 +3622,15 @@ async fn execute_turn_inner(
                 if let Some(mut created) = decoder.created.take() {
                     created.credential_api_key_id = credential.api_key_id.clone();
                     running_response_id = Some(created.response_id.clone());
-                    if !crate::services::assistant_steering::set_running_response(
+                    if let Some(target) = events.inflight.as_mut() { target.response = Some(created.clone()); }
+                    if !crate::services::assistant_steering::set_running_response_owned(
                         &state.db,
                         row,
                         Some(&created),
+                        turn.restart_admission.as_ref().map(|_| request_key.as_str()),
                     )
                     .await
-                    .map_err(|_| TurnError::internal("assistant_unavailable", "stream"))?
+                    .map_err(|error| if originally_retained { retained_guard_error(error, "stream") } else { TurnError::internal("assistant_unavailable", "stream") })?
                     {
                         return Err(TurnError::internal("cancelled", "stop"));
                     }
@@ -3569,9 +3695,23 @@ async fn execute_turn_inner(
         } else if background {
             super::assistant_turn_restart::confirm_window(&state.db, row, &request_key).await
         } else {
-            super::assistant_steering::set_running_response(&state.db, row, None).await
+            super::assistant_steering::set_running_response_owned(
+                &state.db,
+                row,
+                None,
+                turn.restart_admission
+                    .as_ref()
+                    .map(|_| request_key.as_str()),
+            )
+            .await
         };
-        if !cleared.map_err(|_| TurnError::internal("assistant_unavailable", "stream"))? {
+        if !cleared.map_err(|error| {
+            if originally_retained {
+                retained_guard_error(error, "stream")
+            } else {
+                TurnError::internal("assistant_unavailable", "stream")
+            }
+        })? {
             return Err(TurnError::new("cancelled"));
         }
         let mut result = decoder.terminal.ok_or_else(|| {

@@ -482,7 +482,19 @@ pub struct OutputPartLength {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackgroundRefusal {
+    pub window_key: String,
+    pub status: u16,
+    pub code: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActiveTurn {
+    /// Server-authored scope survives event drift and an authorized foreground downgrade.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub execution_permission_resume: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_refusal: Option<BackgroundRefusal>,
     /// Durable provisional unsent IDs, retained across a later batch expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_local_retirements: Option<Vec<String>>,

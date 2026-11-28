@@ -3477,6 +3477,7 @@ async fn collaboration_model_runtime_uses_requester_key_and_refuses_after_revoca
     let context = worker::owner_context(row).unwrap();
     let (sender, _) = tokio::sync::broadcast::channel(256);
     let mut events = worker::Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,

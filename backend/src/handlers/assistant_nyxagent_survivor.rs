@@ -189,6 +189,13 @@ pub(crate) async fn cancel(state: &AppState, row: &AssistantConversation) {
             row,
             &credential,
             Some(SERVER_TURN_POLICY),
+            &crate::services::assistant_nyxagent_runtime::InflightWindow {
+                key: admission.window.as_ref()?.key.clone(),
+                response: row
+                    .active_turn
+                    .as_ref()
+                    .and_then(|turn| turn.running_response.clone()),
+            },
         )
         .await;
         Some(())
@@ -439,12 +446,15 @@ pub(in crate::handlers) async fn take_one(
         .map_or(0, |reply| reply.cursor.max(0) as u64);
     let (sender, _) = broadcast::channel(256);
     let events = Events {
+        inflight: None,
         sender,
         cursor,
         reset_notified: false,
         checkpoint: None,
     };
-    state.shutdown.spawn(run_turn(
+    #[cfg(test)]
+    let completed_row = row.clone();
+    let runner = run_turn(
         state.clone(),
         auth,
         row,
@@ -453,7 +463,29 @@ pub(in crate::handlers) async fn take_one(
         Some(SERVER_TURN_POLICY),
         permit,
         events,
-    ));
+    );
+    #[cfg(test)]
+    let runner = {
+        let hook = crate::services::execution_permission_dispatch::proposals::RESUME_BOUNDARY
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| std::sync::Arc::new(|_, _, _| Box::pin(async {})));
+        let failure = crate::services::assistant_turn_restart::FAIL_RECOVERY_READ
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let completion_db = state.db.clone();
+        async move {
+            let completion_hook = hook.clone();
+            crate::services::execution_permission_dispatch::proposals::RESUME_BOUNDARY
+                .scope(
+                    hook,
+                    crate::services::assistant_turn_restart::FAIL_RECOVERY_READ
+                        .scope(failure, runner),
+                )
+                .await;
+            completion_hook(completion_db, completed_row, "after_survivor_runner").await;
+        }
+    };
+    state.shutdown.spawn(runner);
     Ok(true)
 }
 
@@ -498,7 +530,13 @@ async fn settle_review(
         &admission.reply_id,
         &outcome,
         None,
-        engine::SettlementCondition::Worker,
+        if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {
+            engine::SettlementCondition::WorkerWindow(
+                admission.window.as_ref().map(|window| window.key.clone()),
+            )
+        } else {
+            engine::SettlementCondition::Worker
+        },
     )
     .await?;
     crate::handlers::assistant_team::after_turn_boxed(state.clone(), row, text, error).await;

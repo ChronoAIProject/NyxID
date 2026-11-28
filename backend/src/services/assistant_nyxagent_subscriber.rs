@@ -83,8 +83,12 @@ impl Input {
     ) -> Result<Self, TurnError> {
         let turn = row.active_turn.as_ref().ok_or_else(unknown)?;
         if !super::super::assistant_stream_checkpoint::window_matches_snapshot(row, turn)
-            || !super::super::execution_permission_dispatch::proposals::window_identity(row, turn)
-                .is_ok_and(|expected| expected == window.retained_authority)
+            || !super::super::execution_permission_dispatch::proposals::window_identity(
+                row,
+                turn,
+                &window.key,
+            )
+            .is_ok_and(|expected| expected == window.retained_authority)
         {
             return Err(unknown());
         }
@@ -108,6 +112,14 @@ impl Input {
             return Err(TurnError::internal("output_too_large", "stream"));
         }
         Ok(format!("{}{safe}", self.prefix))
+    }
+}
+
+fn window_guard_error(row: &AssistantConversation, error: AppError) -> TurnError {
+    if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
+        retained_guard_error(error, "reattach")
+    } else {
+        unknown()
     }
 }
 
@@ -163,9 +175,11 @@ async fn confirm(
 ) -> Result<(), TurnError> {
     if super::super::assistant_turn_restart::confirm_window(&state.db, row, key)
         .await
-        .map_err(|_| unknown())?
+        .map_err(|error| window_guard_error(row, error))?
     {
         Ok(())
+    } else if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
+        Err(window_guard_error(row, AppError::AssistantTurnRequired))
     } else {
         Err(TurnError::new("cancelled"))
     }
@@ -189,15 +203,22 @@ pub(super) async fn resolve_budget_window(
             },
         )
         .map_err(|_| unknown())?;
-        let current = state
-            .db
-            .collection::<AssistantConversation>(
-                crate::models::assistant_conversation::COLLECTION_NAME,
-            )
-            .find_one(filter)
-            .await
-            .map_err(|_| unknown())?
-            .ok_or_else(unknown)?;
+        let retained = super::super::execution_permission_dispatch::proposals::retained_turn(row);
+        let current = if retained {
+            super::super::assistant_turn_restart::validate_replay(&state.db, row, Some(key))
+                .await
+                .map_err(|error| window_guard_error(row, error))?
+        } else {
+            state
+                .db
+                .collection::<AssistantConversation>(
+                    crate::models::assistant_conversation::COLLECTION_NAME,
+                )
+                .find_one(filter)
+                .await
+                .map_err(|_| unknown())?
+                .ok_or_else(unknown)?
+        };
         #[cfg(test)]
         super::super::execution_permission_dispatch::proposals::resume_boundary(
             &state.db,
@@ -209,7 +230,7 @@ pub(super) async fn resolve_budget_window(
         {
             super::super::assistant_turn_restart::validate_replay(&state.db, row, Some(key))
                 .await
-                .map_err(|_| unknown())?
+                .map_err(|error| window_guard_error(row, error))?
         } else {
             current
         };
@@ -290,6 +311,7 @@ pub(super) async fn save_refusal(
     let filter = engine::WorkerFence::matching(row, doc! {
         "active_turn.stop_requested":false,"active_turn.restart_admission.credential_ended":{"$ne":true},
         "active_turn.restart_admission.window.key":key,"active_turn.restart_admission.window.accepted":{"$ne":true},
+        "active_turn.restart_admission.window.terminal":{"$ne":true},
     }).map_err(|_| unknown())?;
     let encoded = mongodb::bson::to_bson(&refusal).map_err(|_| unknown())?;
     let mut fields = doc! {"active_turn.restart_admission.window.refusal":encoded,"active_turn.restart_admission.window.capacity_deadline":mongodb::bson::DateTime::from_chrono(capacity_deadline)};
@@ -324,7 +346,7 @@ pub(super) async fn save_refusal(
             },
         )
         .await
-        .map_err(|_| unknown())?
+        .map_err(|error| window_guard_error(row, error))?
     } else {
         state
             .db
@@ -337,7 +359,16 @@ pub(super) async fn save_refusal(
             .map_err(|_| unknown())?
     };
     if changed.matched_count != 1 {
-        return Err(unknown());
+        return Err(window_guard_error(row, AppError::AssistantTurnRequired));
+    }
+    #[cfg(test)]
+    if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
+        super::super::execution_permission_dispatch::proposals::resume_boundary(
+            &state.db,
+            row,
+            "after_saved_model_refusal",
+        )
+        .await;
     }
     Ok(refusal)
 }
@@ -362,12 +393,12 @@ pub(super) async fn reconnect(
                 .map_err(|_| unknown())?,
         )
         .await
-        .map_err(|_| unknown())?
-        .ok_or_else(unknown)?;
+        .map_err(|error| window_guard_error(row, error.into()))?
+        .ok_or_else(|| window_guard_error(row, AppError::AssistantTurnRequired))?;
     if !super::super::execution_permission_dispatch::proposals::retained_identity_matches(
         row, &saved,
     ) {
-        return Err(unknown());
+        return Err(window_guard_error(row, AppError::AssistantTurnRequired));
     }
     if let Some(watch) = &events.checkpoint {
         let latest = watch.borrow().clone();
@@ -420,7 +451,11 @@ pub(super) async fn seal(
         .map_err(|_| unknown())
 }
 
-fn restarted_window(key: &str, input: record::SealedInput) -> mongodb::bson::Document {
+fn restarted_window(
+    row: &AssistantConversation,
+    key: &str,
+    input: record::SealedInput,
+) -> Result<mongodb::bson::Document, TurnError> {
     let mut set = doc! {
         "active_turn.restart_admission.window.key": key,
         "active_turn.restart_admission.window.terminal": false,
@@ -431,13 +466,24 @@ fn restarted_window(key: &str, input: record::SealedInput) -> mongodb::bson::Doc
         "active_turn.reply.upstream": "",
         "active_turn.restart_admission.window.next_continuation": "",
     };
+    let turn = row.active_turn.as_ref().ok_or_else(unknown)?;
+    set.insert(
+        "active_turn.restart_admission.window.retained_authority",
+        mongodb::bson::to_bson(
+            &super::super::execution_permission_dispatch::proposals::window_identity(
+                row, turn, key,
+            )
+            .map_err(|error| window_guard_error(row, error))?,
+        )
+        .map_err(|_| unknown())?,
+    );
     set.insert(record::INPUT, input.ciphertext);
     if let Some(version) = input.version {
         set.insert(record::VERSION, i32::from(version));
     } else {
         unset.insert(record::VERSION, "");
     }
-    doc! {"$set":set,"$unset":unset}
+    Ok(doc! {"$set":set,"$unset":unset})
 }
 
 pub(super) fn checkpoint(
@@ -550,7 +596,14 @@ pub(crate) async fn cancel_background(
     row: &AssistantConversation,
     credential: &AssistantCredential,
     policy: Option<BillingRoutePolicy>,
+    target: &InflightWindow,
 ) -> Option<ConfirmedCancellation> {
+    let original = row;
+    let current =
+        super::super::assistant_turn_restart::validate_cancel(&state.db, original, &target.key)
+            .await
+            .ok()?;
+    let row = &current;
     let turn = row.active_turn.as_ref()?;
     if !turn.stop_requested
         && !super::super::assistant_stream_checkpoint::window_matches_snapshot(row, turn)
@@ -567,8 +620,8 @@ pub(crate) async fn cancel_background(
         return None;
     }
     let authority = owner_context(row).ok()?;
-    let id = turn
-        .running_response
+    let id = target
+        .response
         .as_ref()
         .filter(|binding| {
             binding.credential_api_key_id == credential.api_key_id
@@ -594,6 +647,16 @@ pub(crate) async fn cancel_background(
             } else {
                 ("POST", path.as_str())
             };
+            if super::super::assistant_turn_restart::validate_cancel(
+                &state.db,
+                original,
+                &target.key,
+            )
+            .await
+            .is_err()
+            {
+                return None;
+            }
             if let Ok(response) = request(
                 state,
                 egress,
@@ -667,8 +730,13 @@ pub(crate) async fn cancel_background(
     .await
     .ok()
     .flatten();
+    if outcome != "cancel_unconfirmed" {
+        super::super::assistant_turn_restart::validate_cancel(&state.db, original, &target.key)
+            .await
+            .ok()?;
+    }
     if !turn.stop_requested && outcome != "cancel_unconfirmed" {
-        let _ = confirm(state, row, &window.key).await;
+        confirm(state, original, &target.key).await.ok()?;
     }
     if turn.stop_requested && outcome != "cancel_unconfirmed" {
         let mut filter = doc! {
@@ -749,7 +817,7 @@ pub(super) async fn recover(
         let input = Input::open(state, &saved, &window).await?;
         *recovered_binding = Some(input.binding.clone());
         let mut image_unsupported = false;
-        let result = recover_window(
+        let recovered = recover_window(
             state,
             egress,
             authority,
@@ -766,6 +834,25 @@ pub(super) async fn recover(
             &mut image_unsupported,
         )
         .await;
+        let result = match recovered {
+            Ok(recovered) => {
+                let current = super::super::assistant_turn_restart::validate_replay(
+                    &state.db,
+                    &saved,
+                    Some(&recovered.key),
+                )
+                .await
+                .map_err(|error| window_guard_error(row, error))?;
+                window = current
+                    .active_turn
+                    .as_ref()
+                    .and_then(|turn| turn.restart_admission.as_ref())
+                    .and_then(|source| source.window.clone())
+                    .ok_or_else(unknown)?;
+                Ok(recovered.result)
+            }
+            Err(error) => Err(error),
+        };
         let Some(mut plan) = input.follow_up else {
             return result;
         };
@@ -944,7 +1031,11 @@ pub(super) async fn recover(
             Some(window.key.as_str()),
         )
         .await
-        .map_err(|_| unknown())?;
+        .map_err(|error| window_guard_error(row, error))?;
+        events.inflight = Some(InflightWindow {
+            key: key.clone(),
+            response: None,
+        });
         let filter = engine::WorkerFence::matching(
             &saved,
             doc! {
@@ -953,15 +1044,23 @@ pub(super) async fn recover(
             },
         )
         .map_err(|_| unknown())?;
-        saved = state
-            .db
-            .collection::<AssistantConversation>(
-                crate::models::assistant_conversation::COLLECTION_NAME,
-            )
-            .find_one(filter)
-            .await
-            .map_err(|_| unknown())?
-            .ok_or_else(unknown)?;
+        saved = if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
+            // Keep the originally admitted decisions across every successor
+            // request; a worker-only reload cannot replace that authority.
+            super::super::assistant_turn_restart::validate_replay(&state.db, row, Some(&key))
+                .await
+                .map_err(|error| window_guard_error(row, error))?
+        } else {
+            state
+                .db
+                .collection::<AssistantConversation>(
+                    crate::models::assistant_conversation::COLLECTION_NAME,
+                )
+                .find_one(filter)
+                .await
+                .map_err(|_| unknown())?
+                .ok_or_else(unknown)?
+        };
         window = saved
             .active_turn
             .as_ref()
@@ -970,6 +1069,65 @@ pub(super) async fn recover(
             .ok_or_else(unknown)?;
         post_first = true;
     }
+}
+
+#[cfg(test)]
+pub(super) async fn replace_window_for_test(
+    state: &AppState,
+    row: &AssistantConversation,
+) -> Result<String, TurnError> {
+    let current = state
+        .db
+        .collection::<AssistantConversation>(crate::models::assistant_conversation::COLLECTION_NAME)
+        .find_one(
+            engine::WorkerFence::capture(row)
+                .map_err(|_| unknown())?
+                .filter(),
+        )
+        .await
+        .map_err(|_| unknown())?
+        .ok_or_else(unknown)?;
+    let window = current
+        .active_turn
+        .as_ref()
+        .and_then(|turn| turn.restart_admission.as_ref())
+        .and_then(|source| source.window.as_ref())
+        .ok_or_else(unknown)?;
+    let input = Input::open(state, &current, window).await?;
+    let next = Uuid::new_v4().to_string();
+    let sealed = seal(
+        state,
+        &current,
+        &next,
+        &input.body,
+        &input.prefix,
+        &input.binding,
+        input.follow_up,
+    )
+    .await?;
+    let filter = engine::WorkerFence::matching(
+        row,
+        doc! {"active_turn.restart_admission.window.key": &window.key},
+    )
+    .map_err(|_| unknown())?;
+    let changed = super::super::assistant_turn_restart::update_window(
+        &state.db,
+        row,
+        &window.key,
+        &filter,
+        &restarted_window(&current, &next, sealed)?,
+    )
+    .await
+    .map_err(|error| window_guard_error(row, error))?;
+    if !changed {
+        return Err(TurnError::permission_refusal("reattach"));
+    }
+    Ok(next)
+}
+
+struct RecoveredWindow {
+    result: TurnResult,
+    key: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -988,7 +1146,7 @@ async fn recover_window(
     input: &Input,
     post_first: bool,
     image_unsupported: &mut bool,
-) -> Result<TurnResult, TurnError> {
+) -> Result<RecoveredWindow, TurnError> {
     let active = row.active_turn.as_ref().ok_or_else(unknown)?;
     let deployment = admission.reattach.as_ref().ok_or_else(unknown)?;
     if row.credential_api_key_id != admission.credential_id
@@ -997,6 +1155,10 @@ async fn recover_window(
         return Err(unknown());
     }
     let mut key = window.key.clone();
+    events.inflight = Some(InflightWindow {
+        key: key.clone(),
+        response: active.running_response.clone(),
+    });
     let mut accepted = window.accepted;
     let redact = |text: &str| input.redact(text, credential);
     let prior = super::super::assistant_stream_checkpoint::reply_for_snapshot(row, active);
@@ -1069,10 +1231,25 @@ async fn recover_window(
                 if channel_capacity_retry {
                     filter.extend(channel_guard());
                 }
-                let changed = state.db.collection::<mongodb::bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME)
-                    .update_one(filter, doc! {"$unset":{"active_turn.restart_admission.window.refusal":""},"$inc":{"active_turn.engine_attempts":1}})
-                    .write_concern(mongodb::options::WriteConcern::majority()).await.map_err(|_| unknown())?;
-                if changed.matched_count != 1 {
+                filter.insert(
+                    "active_turn.restart_admission.window.accepted",
+                    doc! {"$ne": true},
+                );
+                filter.insert(
+                    "active_turn.restart_admission.window.terminal",
+                    doc! {"$ne": true},
+                );
+                #[cfg(test)]
+                super::super::execution_permission_dispatch::proposals::resume_boundary(
+                    &state.db,
+                    row,
+                    "before_recovery_refusal_retry",
+                )
+                .await;
+                let changed = super::super::assistant_turn_restart::update_window(&state.db, row, &key, &filter,
+                    &doc! {"$unset":{"active_turn.restart_admission.window.refusal":""},"$inc":{"active_turn.engine_attempts":1}})
+                    .await.map_err(|error| window_guard_error(row, error))?;
+                if !changed {
                     return Err(unknown());
                 }
                 fresh_post = true;
@@ -1087,11 +1264,14 @@ async fn recover_window(
                     resolve_budget_window(state, egress, authority, row, credential, policy, &key)
                         .await?;
                 }
-                return Ok(TurnResult {
-                    text: partial.clone(),
-                    session_id,
-                    response_id: None,
-                    error: Some(error),
+                return Ok(RecoveredWindow {
+                    result: TurnResult {
+                        text: partial.clone(),
+                        session_id,
+                        response_id: None,
+                        error: Some(error),
+                    },
+                    key,
                 });
             } else {
                 return Err(error);
@@ -1128,7 +1308,7 @@ async fn recover_window(
             if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
                 super::super::assistant_turn_restart::validate_replay(&state.db, row, Some(&key))
                     .await
-                    .map_err(|_| unknown())?;
+                    .map_err(|error| window_guard_error(row, error))?;
             }
             let response = first_byte
                 .wait(
@@ -1213,9 +1393,16 @@ async fn recover_window(
                 .as_ref()
                 .is_some_and(|response| response.status().is_success())
             {
-                super::super::assistant_turn_observability::accepted(&state.db, row)
+                #[cfg(test)]
+                super::super::execution_permission_dispatch::proposals::resume_boundary(
+                    &state.db,
+                    row,
+                    "before_retained_acceptance",
+                )
+                .await;
+                super::super::assistant_turn_observability::accepted(&state.db, row, Some(&key))
                     .await
-                    .map_err(|_| unknown())?;
+                    .map_err(|error| window_guard_error(row, error))?;
                 accepted = true;
             }
             response
@@ -1223,6 +1410,11 @@ async fn recover_window(
             None
         };
         if reader.is_none() {
+            if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
+                super::super::assistant_turn_restart::validate_replay(&state.db, row, Some(&key))
+                    .await
+                    .map_err(|error| window_guard_error(row, error))?;
+            }
             let Ok(reply) = request(
                 state,
                 egress,
@@ -1299,19 +1491,39 @@ async fn recover_window(
                         doc! {"$gt":mongodb::bson::DateTime::now()},
                     );
                 }
-                let changed = state
-                    .db
-                    .collection::<mongodb::bson::Document>(
-                        crate::models::assistant_conversation::COLLECTION_NAME,
-                    )
-                    .update_one(filter, restarted_window(&next, saved))
-                    .write_concern(mongodb::options::WriteConcern::majority())
-                    .await
-                    .map_err(|_| unknown())?;
-                if changed.matched_count != 1 {
+                filter.insert(
+                    "active_turn.restart_admission.window.accepted",
+                    doc! {"$ne": true},
+                );
+                filter.insert(
+                    "active_turn.restart_admission.window.terminal",
+                    doc! {"$ne": true},
+                );
+                filter.insert("active_turn.running_response", mongodb::bson::Bson::Null);
+                #[cfg(test)]
+                super::super::execution_permission_dispatch::proposals::resume_boundary(
+                    &state.db,
+                    row,
+                    "before_recovery_window_rotation",
+                )
+                .await;
+                let changed = super::super::assistant_turn_restart::update_window(
+                    &state.db,
+                    row,
+                    &key,
+                    &filter,
+                    &restarted_window(row, &next, saved)?,
+                )
+                .await
+                .map_err(|error| window_guard_error(row, error))?;
+                if !changed {
                     return Err(unknown());
                 }
                 key = next;
+                events.inflight = Some(InflightWindow {
+                    key: key.clone(),
+                    response: None,
+                });
                 accepted = false;
                 expected = None;
                 sequence = None;
@@ -1352,20 +1564,24 @@ async fn recover_window(
                     if !executor_lost(&result) {
                         confirm(state, row, &key).await?;
                     }
-                    return Ok(result);
+                    return Ok(RecoveredWindow { result, key });
                 }
                 _ => return Err(unknown()),
             }
             if bound.as_ref() != Some(&binding.response_id) {
-                if !crate::services::assistant_steering::set_running_response(
+                if let Some(target) = events.inflight.as_mut() {
+                    target.response = Some(binding.clone());
+                }
+                if !crate::services::assistant_steering::set_running_response_owned(
                     &state.db,
                     row,
                     Some(&binding),
+                    Some(&key),
                 )
                 .await
-                .map_err(|_| unknown())?
+                .map_err(|error| window_guard_error(row, error))?
                 {
-                    return Err(TurnError::new("cancelled"));
+                    return Err(TurnError::permission_refusal("reattach"));
                 }
                 bound = Some(binding.response_id.clone());
             }
@@ -1376,6 +1592,11 @@ async fn recover_window(
                     .map(|seq| format!("?after={seq}"))
                     .unwrap_or_default()
             );
+            if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
+                super::super::assistant_turn_restart::validate_replay(&state.db, row, Some(&key))
+                    .await
+                    .map_err(|error| window_guard_error(row, error))?;
+            }
             reader = request(
                 state,
                 egress,
@@ -1440,7 +1661,7 @@ async fn recover_window(
                     if !executor_lost(&result) {
                         confirm(state, row, &key).await?;
                     }
-                    return Ok(result);
+                    return Ok(RecoveredWindow { result, key });
                 }
                 if let (Some(id), Some(seq)) = (&expected, decoder.sequence) {
                     sequence = Some(seq);
@@ -1470,7 +1691,7 @@ async fn recover_window(
                 if !executor_lost(&result) {
                     confirm(state, row, &key).await?;
                 }
-                return Ok(result);
+                return Ok(RecoveredWindow { result, key });
             }
             let next = gap["snapshot_sequence_number"]
                 .as_u64()

@@ -709,6 +709,7 @@ impl contract::PersonalTurnProducer for PersonalTurns {
                     ),
                     permit,
                     runtime::Events {
+                        inflight: None,
                         checkpoint: None,
                         sender,
                         cursor: 0,
@@ -840,7 +841,11 @@ async fn apply_exact_stop(
                 state.shutdown.clone().spawn(async move {
                     let work = async {
                         let key = super::assistant_agent_credential_service::load_for_conversation(&state.db, &state.encryption_keys, &target.user_id, &target.id).await.ok()??;
-                        runtime::cancel_background(&state, egress.as_ref(), &target, &key, Some(super::billing::route_inventory::BillingRoutePolicy::Metered(super::billing::route_inventory::BillingIngress::Proxy))).await;
+                        let active = target.active_turn.as_ref()?;
+                        let window = active.restart_admission.as_ref()?.window.as_ref()?;
+                        runtime::cancel_background(&state, egress.as_ref(), &target, &key,
+                            Some(super::billing::route_inventory::BillingRoutePolicy::Metered(super::billing::route_inventory::BillingIngress::Proxy)),
+                            &runtime::InflightWindow { key: window.key.clone(), response: active.running_response.clone() }).await;
                         Some(())
                     };
                     if !matches!(tokio::time::timeout(Duration::from_secs(4), work).await, Ok(Some(()))) {

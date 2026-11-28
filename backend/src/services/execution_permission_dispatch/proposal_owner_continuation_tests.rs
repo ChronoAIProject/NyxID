@@ -53,6 +53,7 @@ async fn call(router: Router, raw: &str, method: &str) -> (StatusCode, String) {
 }
 
 struct Model {
+    keys: Arc<Mutex<Vec<String>>>,
     calls: Arc<Mutex<Vec<Value>>>,
     reads: Arc<Mutex<Vec<Value>>>,
     server: tokio::task::JoinHandle<()>,
@@ -75,6 +76,9 @@ struct RetainedStreamControl {
     initial: bool,
     http_budget: Arc<std::sync::atomic::AtomicBool>,
     lookup_mode: Arc<Mutex<String>>,
+    script: Arc<Mutex<Vec<&'static str>>>,
+    lookup_keys: Arc<Mutex<Vec<String>>>,
+    cancel_keys: Arc<Mutex<Vec<String>>>,
     started: Arc<tokio::sync::Notify>,
     first: Arc<tokio::sync::Semaphore>,
     second: Arc<tokio::sync::Semaphore>,
@@ -91,6 +95,9 @@ impl RetainedStreamControl {
             initial,
             http_budget: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lookup_mode: Arc::new(Mutex::new("completed".into())),
+            script: Arc::new(Mutex::new(Vec::new())),
+            lookup_keys: Arc::new(Mutex::new(Vec::new())),
+            cancel_keys: Arc::new(Mutex::new(Vec::new())),
             started: Arc::new(tokio::sync::Notify::new()),
             first: Arc::new(tokio::sync::Semaphore::new(0)),
             second: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -105,8 +112,21 @@ impl RetainedStreamControl {
     fn terminal(&self, cancelled: bool) -> Value {
         let number = self.number.load(std::sync::atomic::Ordering::SeqCst);
         let mode = self.lookup_mode.lock().unwrap().clone();
+        let mode = if mode == "absence_then_budget" {
+            if self.lookups.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                "not_found"
+            } else {
+                "failed_budget"
+            }
+            .to_owned()
+        } else {
+            mode
+        };
         if !cancelled && mode == "not_found" {
             return json!({"status":"not_found","response":null,"response_id":null,"conversation_id":null,"last_sequence_number":null});
+        }
+        if !cancelled && mode == "unknown" {
+            return json!({"status":"unknown","response":null,"response_id":null,"conversation_id":null,"last_sequence_number":null});
         }
         if !cancelled && mode == "failed_budget" {
             let id = format!("resp_11111111111111111111111111111111_{number:032x}");
@@ -135,13 +155,15 @@ async fn controlled_model(
 ) -> Model {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let captured = calls.clone();
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let captured_keys = keys.clone();
     let reads = Arc::new(Mutex::new(Vec::new()));
     let captured_reads = reads.clone();
     let router = f.router();
     let raw = f.raw.clone();
     let reattach = stream.clone();
     let cancellation = stream.clone();
-    let cancel = move || {
+    let cancel = move |headers: axum::http::HeaderMap| {
         let control = cancellation.clone();
         async move {
             let Some(control) = control else {
@@ -150,11 +172,20 @@ async fn controlled_model(
             control
                 .cancels
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            control.cancel_keys.lock().unwrap().push(
+                headers
+                    .get("idempotency-key")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            );
             Json(control.terminal(true)).into_response()
         }
     };
-    let upstream = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+    let upstream = Router::new().route("/v1/responses", post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
         let calls = captured.clone();
+        let keys = captured_keys.clone();
         let router = router.clone();
         let raw = raw.clone();
         let reads = captured_reads.clone();
@@ -165,7 +196,19 @@ async fn controlled_model(
                 calls.push(body.clone());
                 calls.len()
             };
+            keys.lock().unwrap().push(headers.get("idempotency-key").unwrap().to_str().unwrap().to_owned());
             let input = body["input"].as_str().unwrap();
+            let script = stream.as_ref().map(|control| control.script.lock().unwrap().clone()).unwrap_or_default();
+            let scripted = !script.is_empty() && number >= 2;
+            if let Some(code) = number.checked_sub(2).and_then(|index| script.get(index)).copied() {
+                stream.as_ref().unwrap().number.store(number, std::sync::atomic::Ordering::SeqCst);
+                if code == "ambiguous_empty" { return ([("content-type", "text/event-stream")], "").into_response(); }
+                let status = if matches!(code, "background_disabled" | "idempotency_key_required") {
+                    assert_eq!(body["background"], true);
+                    StatusCode::BAD_REQUEST
+                } else { StatusCode::SERVICE_UNAVAILABLE };
+                return (status, [("retry-after", "0")], Json(json!({"error":{"code":code}}))).into_response();
+            }
             let budget = stream.as_ref().is_some_and(|control| control.http_budget.load(std::sync::atomic::Ordering::SeqCst));
             if budget && number == 2 {
                 assert_eq!(body["conversation"], "conv_11111111111111111111111111111111", "the actual prior model binding must be preserved before testing budget continuation");
@@ -182,10 +225,13 @@ async fn controlled_model(
                 assert!(!input.contains("receipt-secret"));
             }
             let independent = !retained && input.contains(DEFERRED_TASK);
-            if !(independent || budget && number > 2) {
+            if !(independent || budget && number > 2 || scripted) {
                 assert!(input.contains(TASK), "original human task must reach the normal model turn");
             }
-            let text = if budget && number > 2 {
+            let text = if scripted {
+                assert_eq!(body["conversation"], "conv_11111111111111111111111111111111");
+                "Retry continuation completed.".into()
+            } else if budget && number > 2 {
                 assert_eq!(body["conversation"], "conv_11111111111111111111111111111111");
                 assert!(input.contains(crate::services::assistant_continuation::INSTRUCTION));
                 "Budget continuation completed.".into()
@@ -232,7 +278,7 @@ async fn controlled_model(
                     }
                 }
             };
-            if let Some(control) = stream.filter(|control| !budget && (retained || control.initial)) {
+            if let Some(control) = stream.filter(|control| !budget && !scripted && (retained || control.initial)) {
                 let background = body["background"] == true;
                 control.number.store(number, std::sync::atomic::Ordering::SeqCst);
                 control.started.notify_one();
@@ -267,10 +313,11 @@ async fn controlled_model(
             ([("content-type", "text/event-stream")], format!("data: {frame}\n\n")).into_response()
         }
     }))
-    .route("/v1/responses/lookup", axum::routing::get(move || {
+    .route("/v1/responses/lookup", axum::routing::get(move |headers: axum::http::HeaderMap| {
         let control = reattach.clone(); async move {
             let Some(control) = control else { return StatusCode::NOT_FOUND.into_response(); };
             control.lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            control.lookup_keys.lock().unwrap().push(headers.get("idempotency-key").unwrap().to_str().unwrap().to_owned());
             control.lookup_started.notify_one();
             control.lookup_gate.acquire().await.unwrap().forget();
             Json(control.terminal(false)).into_response()
@@ -300,6 +347,7 @@ async fn controlled_model(
         .await
         .unwrap();
     Model {
+        keys,
         calls,
         reads,
         server,
@@ -388,6 +436,7 @@ async fn run_input(f: &Fixture, row: &AssistantConversation, input: &str) {
         Some(crate::handlers::assistant_nyxagent::SERVER_TURN_POLICY),
         permit,
         runtime::Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,
@@ -433,6 +482,7 @@ async fn execute_with_credential(
         &mut credential,
         Some(crate::handlers::assistant_nyxagent::SERVER_TURN_POLICY),
         &mut runtime::Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,

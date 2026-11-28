@@ -1864,8 +1864,18 @@ authority, its offer/claim records local recovery unavailability and discards
 reply/cursor and encrypted replay material. The normal runner or survivor settles
 an empty `outcome_unknown` receipt without model I/O; unrelated earlier and later
 orphans still reach settlement and `after_turn`. Retained budget retries also
-bind lookup, confirmation, continuation, replacement-window authoring and the
-actual next model send to the original decisions and exact saved window. See
+bind lookup, refusal retry, key rotation, confirmation, continuation,
+replacement-window authoring, late acceptance and the actual next model send
+to the original decisions and exact saved window. Valid absence recovery carries
+the freshly sealed successor key into its next continuation. Foreground retries
+retain an explicit no-window expectation; a proved background refusal can clear
+that expectation only in the transaction authorizing the downgrade. Saved window
+proofs bind the actual key; older unkeyed retained proofs take the empty local
+terminal path. In-flight cleanup cannot cancel or acknowledge a replacement
+request. Retained scope survives downgrade and event classification loss only to
+require stricter proof, never to grant model execution. A sorted orphan row that
+loses ownership between scan and offer is skipped without losing earlier or later
+completed rows' post-turn hooks; operational read failures remain errors. See
 [exact resume and recovery](../EXECUTION_PERMISSIONS.md#exact-resume-and-recovery).
 
 Turn survival keeps the no-replay guarantee. The survivor sends the request again

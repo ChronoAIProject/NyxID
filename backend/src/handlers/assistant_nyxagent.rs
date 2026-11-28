@@ -2776,6 +2776,7 @@ pub(crate) async fn start_turn_with_voice(
         policy,
         permit,
         Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,

@@ -3873,6 +3873,10 @@ pub(crate) async fn begin_owner_turn_in_session(
         )
     };
     row.active_turn = Some(ActiveTurn {
+        execution_permission_resume: events
+            .iter()
+            .any(|event| event.id.starts_with("execution-decision:")),
+        background_refusal: None,
         execution_local_retirements: None,
         execution_local_only: false,
         restart_offer: None,
@@ -5644,6 +5648,7 @@ pub async fn finish_turn_with_instructions(
 
 pub(crate) enum SettlementCondition {
     Worker,
+    WorkerWindow(Option<String>),
     Orphaned(DateTime<Utc>),
 }
 
@@ -5738,6 +5743,12 @@ artifact_recovery_target: None,
                 }
                 if let Some(expected) = row.active_turn.as_ref().and_then(|turn| turn.platform_origin.as_ref()) {
                     active_filter.insert("active_turn.platform_origin", bson::to_bson(expected).map_err(|_|AppError::AssistantTurnRequired)?);
+                }
+                if let SettlementCondition::WorkerWindow(key) = &condition {
+                    match key {
+                        Some(key) => { active_filter.insert("active_turn.restart_admission.window.key", key); }
+                        None => { active_filter.insert("active_turn.restart_admission.window", bson::Bson::Null); }
+                    }
                 }
                 if let SettlementCondition::Orphaned(before) = condition {
                     active_filter.insert(
@@ -6253,12 +6264,23 @@ pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<AssistantC
             .as_ref()
             .is_some_and(|turn| turn.restart_admission.is_some() && !turn.stop_requested)
         {
-            super::assistant_turn_restart::offer(
+            #[cfg(test)]
+            super::execution_permission_dispatch::proposals::resume_boundary(
+                db,
+                &row,
+                "before_orphan_offer",
+            )
+            .await;
+            match super::assistant_turn_restart::offer(
                 db,
                 &row,
                 super::assistant_turn_restart::Loss::Stale(stale_before),
             )
-            .await?;
+            .await
+            {
+                Ok(_) | Err(AppError::NotFound(_) | AppError::AssistantTurnRequired) => {}
+                Err(error) => return Err(error),
+            }
             continue;
         }
         let result = finish_turn_inner(
@@ -9019,6 +9041,7 @@ pub struct TurnError {
 pub(super) enum TurnFailureDisposition {
     Ordinary,
     PermissionRefusal,
+    PermissionOperational,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

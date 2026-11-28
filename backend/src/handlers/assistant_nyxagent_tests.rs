@@ -2117,6 +2117,7 @@ async fn panicking_turn_execution_settles_without_sweep_and_keeps_diagnostics_co
                     &result,
                     permit,
                     Events {
+                        inflight: None,
                         checkpoint: None,
                         sender,
                         cursor: 0,
@@ -2271,6 +2272,7 @@ async fn settlement_recovers_the_actual_saved_reply_after_an_ambiguous_finish() 
         &result,
         permit,
         Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,
@@ -2329,6 +2331,7 @@ async fn settlement_failure_is_bounded_emits_terminal_error_and_releases_permit(
             &result,
             permit,
             Events {
+                inflight: None,
                 checkpoint: None,
                 sender,
                 cursor: 0,
@@ -2372,6 +2375,7 @@ async fn lagged_browser_subscription_keeps_full_text_and_terminal_event() {
     let (sender, receiver) = broadcast::channel(256);
     let response = subscribe_events(receiver);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -3839,6 +3843,7 @@ async fn channel_thread_execution_rechecks_orphaned_binding_before_upstream() {
     let auth = test_auth_user(OWNER);
     let (sender, _receiver) = broadcast::channel(256);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -3963,6 +3968,7 @@ async fn resumed_image_input_keeps_marked_context_and_image_parts() {
 fn instruction_refresh_and_upstream_recovery_emit_only_one_reset_notice() {
     let (sender, mut receiver) = broadcast::channel(8);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -4210,6 +4216,7 @@ async fn attachment_expiring_after_admission_is_announced_in_input() {
             .unwrap();
     let (sender, _receiver) = broadcast::channel(256);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -5446,6 +5453,7 @@ async fn slow_preparation_does_not_consume_first_request_admission_window() {
             .unwrap();
     let (sender, _receiver) = broadcast::channel(256);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -5702,6 +5710,7 @@ async fn capacity_retry_after_never_extends_trigger_grace_deadline() {
                 .unwrap();
         let (sender, _receiver) = broadcast::channel(256);
         let mut events = Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,
@@ -5915,6 +5924,7 @@ async fn expired_or_nearly_expired_run_grace_preserves_dispatch_and_response_bou
                 .unwrap();
         let (sender, _receiver) = broadcast::channel(256);
         let mut events = Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,

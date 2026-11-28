@@ -20,6 +20,8 @@ mod resume;
 use record::{Arm, Field, Slot};
 pub(crate) mod v2;
 pub(crate) mod v3;
+#[cfg(test)]
+pub(crate) use batch::legacy_window_identity_for_test;
 pub(crate) use batch::{
     checkpoint_identity, fence_checkpoint, fence_settlement as fence_retained_settlement,
     filter_decisions, record_admission as record_owner_admission, retained_identity_matches,
@@ -1248,3 +1250,14 @@ pub(super) fn scope_headers(
 
 #[cfg(test)]
 pub(crate) use resume::resume_boundary;
+
+/// Verify the cached model credential without decrypting its redundant row.
+pub(crate) async fn fence_verified_actor(
+    db: &Database,
+    session: &mut ClientSession,
+    row: &AssistantConversation,
+    credential: &crate::services::assistant_agent_credential_service::AssistantCredential,
+) -> AppResult<()> {
+    let hash = local::credential_hash(row, credential)?;
+    local::fence_actor(db, session, row, &hash).await
+}

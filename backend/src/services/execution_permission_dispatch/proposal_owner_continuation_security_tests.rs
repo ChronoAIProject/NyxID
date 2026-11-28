@@ -336,6 +336,7 @@ async fn execute_using_egress(
         credential,
         Some(crate::handlers::assistant_nyxagent::SERVER_TURN_POLICY),
         &mut runtime::Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,

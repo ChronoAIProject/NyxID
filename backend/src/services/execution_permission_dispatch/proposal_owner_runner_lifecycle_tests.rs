@@ -1143,6 +1143,7 @@ async fn released_survivor() -> RetainedSurvivorFixture {
                 Some(crate::handlers::assistant_nyxagent::SERVER_TURN_POLICY),
                 permit,
                 runtime::Events {
+                    inflight: None,
                     sender,
                     cursor: 0,
                     reset_notified: false,
@@ -1186,7 +1187,7 @@ async fn released_survivor() -> RetainedSurvivorFixture {
     assert!(window.input.is_some());
     assert_eq!(
         window.retained_authority,
-        proposals::window_identity(&current, active).unwrap()
+        proposals::window_identity(&current, active, &window.key).unwrap()
     );
     assert!(window.retained_authority.is_some());
     assert_eq!(checkpoint.upstream.as_ref().unwrap().window_key, window.key);
@@ -1987,3 +1988,6 @@ async fn owner_permission_resume_budget_transition_binds_events_and_exact_window
         }
     }
 }
+
+#[path = "proposal_owner_recovery_window_tests.rs"]
+mod recovery_windows;

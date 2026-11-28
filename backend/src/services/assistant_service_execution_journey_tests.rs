@@ -274,6 +274,7 @@ async fn github_owner_inline_service_selection_unblocks_retried_mcp_search() {
         .unwrap();
     let (sender, _) = tokio::sync::broadcast::channel(8);
     let mut events = runtime::Events {
+        inflight: None,
         sender,
         checkpoint: None,
         cursor: 0,
@@ -751,6 +752,7 @@ pub(super) async fn execute(
             .unwrap();
     let (sender, _) = tokio::sync::broadcast::channel(32);
     let mut events = runtime::Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,

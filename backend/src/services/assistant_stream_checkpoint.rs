@@ -40,8 +40,12 @@ pub(crate) fn window_matches_snapshot(row: &AssistantConversation, turn: &Active
             .as_ref()
             .and_then(|admission| admission.window.as_ref())
             .is_none_or(|window| {
-                super::execution_permission_dispatch::proposals::window_identity(row, turn)
-                    .is_ok_and(|expected| expected == window.retained_authority)
+                super::execution_permission_dispatch::proposals::window_identity(
+                    row,
+                    turn,
+                    &window.key,
+                )
+                .is_ok_and(|expected| expected == window.retained_authority)
             })
 }
 

@@ -693,7 +693,10 @@ stream checkpoint; an unavailable ownership proof leaves the admitted turn
 recoverable and is not a settlement receipt.
 Retained stream checkpoints repeat the captured turn/event authority in their
 write transaction and carry a keyed identity proof. The encrypted replay window
-carries a separate proof of the same admitted authority. History, reconnect,
+carries a separate `retained-window-v2` proof of the same admitted authority and
+its actual request key. An older `retained-window-v1` proof does not bind that key
+and follows the unavailable-material disposition below; it is not re-signed as
+usable replay input. History, reconnect,
 activity projection and final checkpoint recovery validate the saved snapshot's
 worker, task/source/key/model and complete decision events before using text,
 cursor or upstream replay metadata. An incompatible checkpoint is withheld as
@@ -714,19 +717,44 @@ model lookup, cancellation or execution from that material. The direct terminal/
 claim-deadline path applies the same disposition without restoring earlier proof.
 Stale worker/event snapshots still cannot mutate or settle the current turn.
 Sorted orphan passes continue across such rows and return completed unrelated
-rows on either side for the normal `after_turn` hooks. Admission can offer an
+rows on either side for the normal `after_turn` hooks. A row that loses its exact
+ownership between scan and offer is a per-row miss; operational database failures
+remain errors. Admission can offer an
 expired affected turn without a permanent conflict; a new human admission can
 proceed after its safe terminal settlement.
 
 Retained budget recovery validates the original/current decision authority and
 saved window proof before lookup or accepting an already-terminal window. An
 authenticated failed-budget or not-found result does not bypass this validation.
-Refusal recording and terminal confirmation repeat the proof transactionally.
+Refusal recording, saved-refusal retry, authenticated absence/not-started key
+rotation, acceptance and terminal confirmation repeat the proof transactionally
+against the actual request key and expected window state. An absence rotation
+seals input and creates a fresh key-bound proof in that same transition; budget
+and image follow-ups carry the resolved successor key, never its predecessor.
 Continuation authorization carries the exact resolved window key and requires
 that same window's terminal state, or the originally expected absence of a
 window. Authoring a replacement window atomically binds the exact predecessor;
 another terminal window cannot substitute for it. Every actual retained model
-send revalidates admitted authority and its newly saved window. Ordinary
+send revalidates admitted authority and its newly saved window. An unenrolled
+foreground request requires window absence and does not invent a replay window
+for capacity, start or budget retries. A first background request can downgrade
+only after an exact pre-execution `background_disabled` or
+`idempotency_key_required` refusal, with the original decisions, live credential
+relationship/account and actual unaccepted, nonterminal first window validated
+atomically. The durable refusal records its key/status/code; the window expectation
+then becomes absence. The server-authored `execution_permission_resume` bit keeps
+this validation scope after downgrade or decision namespace loss. It only adds
+refusal/validation requirements and never grants execution or a fresh release.
+Every later iteration still uses the original admitted authority; a current
+marker-bearing row without named permission decisions settles safe uncertainty
+instead of entering ordinary execution.
+
+Cleanup keeps the key and observed response of the actual in-flight request.
+Cancellation and late acceptance verify that original admitted authority and
+exact key again; neither can adopt a replacement window or its response, even
+with unchanged worker and decisions. A proved ownership loss stays a permission
+refusal. An operational read/commit failure stays an operational error with its
+stage and no model send or cleanup cancellation inferred from it. Ordinary
 continuation and platform-origin update fences keep their existing paths.
 Ordinary stream checkpoint and restart behavior remains governed by the chat
 engine contract.

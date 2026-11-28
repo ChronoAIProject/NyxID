@@ -393,6 +393,7 @@ async fn scripted_windows_with_limit(
             Some(SERVER_TURN_POLICY),
             permit,
             Events {
+                inflight: None,
                 sender,
                 cursor: 0,
                 reset_notified: false,
@@ -932,6 +933,7 @@ async fn survivor_recovers_before_created_and_after_checkpoint_with_one_executio
                 Some(SERVER_TURN_POLICY),
                 permit,
                 Events {
+                    inflight: None,
                     sender,
                     cursor: 0,
                     checkpoint: None,

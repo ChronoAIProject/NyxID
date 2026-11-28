@@ -97,9 +97,26 @@ impl TurnAuthority {
 }
 
 pub(crate) fn retained_turn(row: &AssistantConversation) -> bool {
-    row.active_turn
-        .as_ref()
-        .is_some_and(|turn| retained_events(&turn.events))
+    row.active_turn.as_ref().is_some_and(retained_admission)
+}
+
+fn retained_admission(turn: &crate::models::assistant_conversation::ActiveTurn) -> bool {
+    turn.execution_permission_resume
+        || retained_events(&turn.events)
+        || turn.restart_admission.as_ref().is_some_and(|source| {
+            source
+                .event_ids
+                .iter()
+                .any(|id| id.starts_with("execution-decision:"))
+                || source
+                    .window
+                    .as_ref()
+                    .is_some_and(|window| window.retained_authority.is_some())
+        })
+        || turn
+            .reply
+            .as_ref()
+            .is_some_and(|reply| reply.retained_authority.is_some())
 }
 
 fn retained_events(events: &[AgentEvent]) -> bool {
@@ -129,7 +146,29 @@ pub(crate) fn checkpoint_identity(
 pub(crate) fn window_identity(
     row: &AssistantConversation,
     turn: &crate::models::assistant_conversation::ActiveTurn,
+    key: &str,
 ) -> AppResult<Option<String>> {
+    if !retained_admission(turn) {
+        return Ok(None);
+    }
+    let mut original = row.clone();
+    original.active_turn = Some(turn.clone());
+    fingerprint(&(
+        "retained-window-v2",
+        key,
+        TurnAuthority::capture(&original)?,
+    ))
+    .map(Some)
+}
+
+#[cfg(test)]
+pub(crate) fn legacy_window_identity_for_test(
+    row: &AssistantConversation,
+) -> AppResult<Option<String>> {
+    let turn = row
+        .active_turn
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?;
     saved_authority(row, turn, "retained-window-v1")
 }
 
@@ -138,7 +177,7 @@ fn saved_authority(
     turn: &crate::models::assistant_conversation::ActiveTurn,
     purpose: &str,
 ) -> AppResult<Option<String>> {
-    if !retained_events(&turn.events) {
+    if !retained_admission(turn) {
         return Ok(None);
     }
     let mut original = row.clone();

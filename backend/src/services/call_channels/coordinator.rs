@@ -530,6 +530,7 @@ pub(crate) async fn turn_with_history(
             ),
             permit,
             runtime::Events {
+                inflight: None,
                 checkpoint: None,
                 sender: events,
                 cursor: 0,
