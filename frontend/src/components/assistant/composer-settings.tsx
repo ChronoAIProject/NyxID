@@ -106,17 +106,19 @@ export function ComposerSettings({
           data-composer-settings-trigger=""
           disabled={disabled}
           aria-label={translateUi("{{menuLabel}}: {{triggerLabel}}{{value}}", { menuLabel: menuLabel, triggerLabel: triggerLabel, value: advancedControls && mode ? `, ${accessLabel}` : "" })}
-          className="flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-lg px-2 text-14 text-muted-foreground transition-colors hover:bg-overlay hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+          // On Home's tall composer the trigger is an outlined pill ("Auto model").
+          className="flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-lg px-2 text-14 text-muted-foreground transition-colors hover:bg-overlay hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 [[data-composer-inline]_&]:h-10 [[data-composer-inline]_&]:rounded-full [[data-composer-inline]_&]:border [[data-composer-inline]_&]:border-line-strong [[data-composer-inline]_&]:px-4 [[data-composer-inline]_&]:text-15"
         >
           <span className="flex min-w-0 items-center text-foreground">
             <span className="truncate">
               {advancedControls ? name : accessLabel}
+              {advancedControls ? <span className="hidden [[data-composer-inline]_&]:inline">{translateUi(" model")}</span> : null}
             </span>
             {!advancedControls && thinking && (
               <span className="shrink-0">{translateUi(", Thinking")}</span>
             )}
           </span>
-          <ChevronDown aria-hidden className="h-3 w-3 shrink-0" />
+          <ChevronDown aria-hidden className="h-3 w-3 shrink-0 [[data-composer-inline]_&]:hidden" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent

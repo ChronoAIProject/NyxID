@@ -95,7 +95,8 @@ export function AccessModeSwitcher({
             });
         }}
       >
-        <SelectTrigger aria-label={translateUi("Access mode")} className="h-7 w-auto gap-1 px-2 text-14">
+        {/* A quiet text pill, like the chat composer's "Auto" menu. */}
+        <SelectTrigger aria-label={translateUi("Access mode")} className="h-8 w-auto gap-1.5 border-0 px-2 text-14 hover:bg-overlay focus-visible:ring-2 focus-visible:ring-ring">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>

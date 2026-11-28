@@ -2,7 +2,9 @@ import type { AvatarConfig } from "@/lib/assistant/agent-avatar-model";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -120,6 +122,13 @@ function focusIsParked(textarea: HTMLElement): boolean {
   );
 }
 
+/**
+ * Home's tall composer (DESIGN.md "Assistant redesign" → Home): text on top,
+ * a row of controls under it and a round send button that is always shown.
+ * Chats leave this off and keep the compact one-line composer.
+ */
+export const TallComposerContext = createContext(false);
+
 export function ChatComposer({
   ownerUserId,
   draftKey,
@@ -180,7 +189,10 @@ interface ChatComposerProps {
   readonly footerControls?: ReactNode;
   readonly attachmentButton?: ReactNode;
   readonly attachments?: ReactNode;
+  /** Chosen recipients, shown as small chips in the row before the text. */
   readonly recipients?: ReactNode;
+  /** Picks recipients; sits with the row's controls, before the mic. */
+  readonly recipientPicker?: ReactNode;
   readonly hasAttachments?: boolean;
   readonly uploadBlocked?: boolean;
   readonly onFiles?: (files: File[]) => void;
@@ -239,6 +251,7 @@ function DraftedChatComposer({
   attachmentButton,
   attachments,
   recipients,
+  recipientPicker,
   hasAttachments = false,
   uploadBlocked = false,
   onFiles,
@@ -315,7 +328,8 @@ function DraftedChatComposer({
     setPreviewHeight(null);
     setResizing(false);
   }
-  const expanded = multiline;
+  const tall = useContext(TallComposerContext);
+  const expanded = multiline || tall;
   const hasDraftContent = Boolean(
     content.trim() || hasAttachments || attachmentMentions?.length,
   );
@@ -405,6 +419,7 @@ function DraftedChatComposer({
   const controlsRef = useRef<HTMLDivElement>(null);
   const settingsRef = useRef<HTMLDivElement>(null);
   const attachmentRef = useRef<HTMLDivElement>(null);
+  const recipientsRef = useRef<HTMLDivElement>(null);
   const textMeasureRef = useRef<HTMLSpanElement>(null);
   const composingRef = useRef(false);
   const pendingTransitionRef = useRef<PendingDraftTransition | null>(null);
@@ -470,10 +485,14 @@ function DraftedChatComposer({
     const attachmentWidth = composer.classList.contains("flex-col")
       ? (attachmentRef.current?.getBoundingClientRect().width ?? 0)
       : 0;
+    // Recipient chips share the compact row; their own line when expanded
+    // keeps the same width, so both layouts measure alike.
+    const recipientsWidth = recipientsRef.current?.getBoundingClientRect().width ?? 0;
     const availableInlineWidth =
       contentWidth - controls.getBoundingClientRect().width - gap -
       (settingsWidth ? settingsWidth + gap : 0) -
-      (attachmentWidth ? attachmentWidth + gap : 0);
+      (attachmentWidth ? attachmentWidth + gap : 0) -
+      (recipientsWidth ? recipientsWidth + gap : 0);
     const textWidth = textMeasure.getBoundingClientRect().width;
     const shouldUseMultiline =
       measuredDraft.includes("\n") ||
@@ -612,6 +631,7 @@ function DraftedChatComposer({
     observer.observe(controls);
     observer.observe(textMeasure);
     if (settingsRef.current) observer.observe(settingsRef.current);
+    if (recipientsRef.current) observer.observe(recipientsRef.current);
     return () => { observer.disconnect(); cancelAnimationFrame(frame); };
   }, [syncComposerLayout, syncEditorHeight]);
 
@@ -945,25 +965,21 @@ function DraftedChatComposer({
 
   return (
     <div
-      // Opaque: the transcript scrolls underneath the composer, so its band
-      // must hide it instead of showing text around and below the input.
+      // Clear: the transcript fades out underneath (see `data-composer-mask`
+      // in app.css) and the frosted composer floats over it.
       data-composer-band
       ref={bandRef}
-      className="relative flex shrink-0 flex-col justify-end bg-background"
+      className="relative flex shrink-0 flex-col justify-end"
       style={{
         width: "calc(100% - var(--assistant-content-inset, 0px))",
         maxHeight: "min(50dvh, 480px)",
       }}
     >
-      <div ref={surfaceRef} data-composer-surface className="relative shrink-0 bg-background px-4 sm:px-6">
+      <div ref={surfaceRef} data-composer-surface className="relative shrink-0 px-4 sm:px-6 md:px-10 [[data-composer-inline]_&]:px-0">
         <div
-          aria-hidden="true"
-          data-composer-fade
-          className="pointer-events-none absolute inset-x-0 bottom-full h-6 bg-gradient-to-t from-background to-transparent"
-        />
-        <div
-          className="mx-auto w-full max-w-[var(--chat-content-width,758px)] pt-2"
-          style={{ paddingBottom: "max(1rem, var(--sab))" }}
+          // On Home the composer sits inline under the greeting and takes
+          // its column's width with no extra padding.
+          className="mx-auto w-full max-w-[var(--chat-content-width,758px)] pt-2 pb-[max(1rem,var(--sab,0px))] [[data-composer-inline]_&]:max-w-none [[data-composer-inline]_&]:pt-0 [[data-composer-inline]_&]:pb-0"
         >
           {controls}
           {active && allowActiveInput ? (
@@ -1052,12 +1068,13 @@ function DraftedChatComposer({
             data-audio-input={voiceActivity?.input ?? dictation.activity.input}
             data-audio-output={voiceActivity?.output ?? 0}
             className={cn(
-              "composer-audio-surface relative rounded-xl border bg-card px-3 py-2 transition-colors focus-within:border-hairline-strong",
-              dragging ? "border-primary ring-1 ring-primary" : "border-hairline",
+              // Frosted glass with a lit top edge (DESIGN.md "Assistant redesign").
+              "composer-audio-surface relative rounded-[22px] border border-t-white/70 [[data-composer-inline]_&]:rounded-[24px] [[data-composer-inline]_&]:px-5 [[data-composer-inline]_&]:pt-4 [[data-composer-inline]_&]:pb-3 bg-[color-mix(in_srgb,var(--color-surface)_82%,transparent)] px-3 py-2 shadow-[0_1px_2px_rgba(23,23,26,0.06),0_24px_48px_-24px_rgba(23,23,26,0.45)] backdrop-blur-[24px] backdrop-saturate-[1.8] transition-colors focus-within:border-violet dark:border-t-white/14 dark:bg-[color-mix(in_srgb,#15131F_78%,transparent)] dark:shadow-[0_24px_48px_-24px_rgba(0,0,0,0.9)]",
+              dragging ? "border-primary ring-1 ring-primary" : "border-line",
             )}
           >
             {voiceControls}
-            {expanded && (
+            {expanded && !tall && (
               <div
                 role="separator"
                 aria-label={translateUi("Resize composer")}
@@ -1124,7 +1141,6 @@ function DraftedChatComposer({
             )}
             {attachments}
             {dictation.review}
-            {recipients}
             <div className="flex items-start gap-1.5">
               <div
                 ref={composerRef}
@@ -1144,6 +1160,15 @@ function DraftedChatComposer({
                     {attachmentButton}
                   </div>
                 )}
+                {recipients ? (
+                  <div
+                    ref={recipientsRef}
+                    data-composer-recipients
+                    className="flex min-w-0 max-w-[50%] shrink-0 self-center [.flex-col>&]:self-start [&:not(:has(button))]:hidden"
+                  >
+                    {recipients}
+                  </div>
+                ) : null}
                 {mentionOpen ? (
                   <ul
                     id={mentionListId}
@@ -1292,7 +1317,7 @@ function DraftedChatComposer({
                             ? (activePlaceholder ?? translateUi("Steer active task..."))
                             : (placeholder ?? translateUi("Message NyxID Assistant..."))
                     }
-                    className="assistant-scrollbar composer-scrollbar block min-h-8 w-full resize-none overflow-hidden overscroll-contain bg-transparent px-0 py-1 type-composer text-foreground outline-none transition-[height] duration-150 ease-out placeholder:text-text-tertiary disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
+                    className="assistant-scrollbar composer-scrollbar block min-h-8 w-full [[data-composer-inline]_&]:min-h-16 resize-none overflow-hidden overscroll-contain bg-transparent px-0 py-1 type-composer text-foreground outline-none placeholder:text-text-tertiary disabled:cursor-not-allowed disabled:opacity-50"
                   />
                   <div
                     aria-hidden
@@ -1353,20 +1378,22 @@ function DraftedChatComposer({
                       {attachmentButton}
                     </div>
                   )}
-                  {expanded && <div className="min-w-0 flex-1" />}
+                  {expanded && !tall && <div className="min-w-0 flex-1" />}
                   {footerControls && (
                     <div
                       data-composer-settings
                       ref={settingsRef}
-                      className="min-w-0 max-w-[6rem] sm:max-w-[10rem]"
+                      className={tall ? "min-w-0 max-w-[14rem]" : "min-w-0 max-w-[6rem] sm:max-w-[10rem]"}
                     >
                       {footerControls}
                     </div>
                   )}
+                  {tall && <div className="min-w-0 flex-1" />}
                   <div
                     ref={controlsRef}
                     className="flex shrink-0 items-center gap-1.5"
                   >
+                    {recipientPicker}
                     {dictation.button}
                     {showVoice && (
                       <Button
@@ -1418,6 +1445,23 @@ function DraftedChatComposer({
                       >
                         <Square className="fill-current" />
                       </Button>
+                    ) : tall && !(active && allowActiveInput) ? (
+                      // Always shown on Home, so the box reads as a place to ask.
+                      <button
+                        type="button"
+                        disabled={
+                          (!content.trim() && !hasAttachments) ||
+                          uploadBlocked ||
+                          sending ||
+                          disabled ||
+                          dictation.active
+                        }
+                        onClick={() => void submit()}
+                        aria-label={sendLabel ?? translateUi("Send message")}
+                        className="assistant-ui ml-1 grid size-12 shrink-0 place-items-center rounded-full bg-[#17171A] text-white transition-[transform,background-color] duration-150 ease-out hover:bg-[#2A2A30] active:scale-[0.97] disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep dark:bg-[#EEEBF5] dark:text-[#17171A] dark:hover:bg-white"
+                      >
+                        <ArrowUp aria-hidden="true" className="size-5" />
+                      </button>
                     ) : hasDraftContent ? (
                       <Button
                         type="button"

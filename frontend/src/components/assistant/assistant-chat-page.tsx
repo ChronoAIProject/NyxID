@@ -51,6 +51,7 @@ import { LazyVoicePanel as VoicePanel } from "./lazy-voice-panel";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { useNyxBotSettings } from "@/hooks/use-nyxbot-agents";
 import { NyxBotHome } from "./nyxbot-home";
+import { AgentAvatar } from "./nyxbot-agent-avatar";
 import { nyxBotOf, selectedAgentOf, useNyxBotAgents } from "@/hooks/use-nyxbot-agents";
 import { useNyxBotGroups } from "@/hooks/use-nyxbot-groups";
 import {
@@ -78,6 +79,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { AssistantShell } from "@/components/assistant/assistant-shell";
@@ -88,7 +90,8 @@ import { AssistantWireLogAction } from "@/components/assistant/assistant-wire-lo
 import { ChatActorControls } from "@/components/assistant/chat-actor-controls";
 import { NyxAgentComposer } from "@/components/assistant/nyxagent-composer";
 import { ChatComposer } from "@/components/assistant/chat-composer";
-import { ChatMessageBubble, ChatMessageEntry, ChatMessageList } from "@/components/assistant/chat-message";
+import { ChatMessageBubble, ChatMessageEntry, ChatMessageList, ReplyAvatarContext } from "@/components/assistant/chat-message";
+import { TallComposerContext } from "@/components/assistant/chat-composer";
 import { CardLanguageContext, useCardCatalog, useCardLanguageChoice } from "./card-language";
 import { conversationCardLanguage } from "@/lib/assistant/card-language";
 import { resolveLanguage } from "@/i18n/language";
@@ -418,7 +421,7 @@ export function AssistantChatPage() {
         </>
       }
     >
-      <div className="relative flex h-full min-h-0 flex-col bg-background">
+      <div className="relative flex h-full min-h-0 flex-col">
         {chat.detailState.status === "loading" &&
         !(chat.session?.messages.length ?? 0) ? (
           <div className="flex flex-1 items-center justify-center text-14 text-text-tertiary">{translateUi("Loading conversation...")}</div>
@@ -578,7 +581,7 @@ export function DirectAssistantChatPage() {
         />
       }
     >
-      <div className="relative flex h-full min-h-0 flex-col bg-background">
+      <div className="relative flex h-full min-h-0 flex-col">
         <DirectModeBanner />
         <AssistantLinkModalHost>
         <AevatarAssistantMessageList
@@ -729,7 +732,9 @@ function NyxAgentThreadPage() {
       }
     });
   }
-  const composerRef = useRef<HTMLDivElement>(null);
+  const [composerElement, setComposerElement] = useState<HTMLDivElement | null>(null);
+  // Home shows the composer under its greeting (a slot NyxBotHome renders); threads dock it at the bottom.
+  const [homeComposerSlot, setHomeComposerSlot] = useState<HTMLDivElement | null>(null);
   const [composerHeight, setComposerHeight] = useState(0);
   const [focusRequest, setFocusRequest] = useState(0);
   // Identity adoption must not undo navigation performed while the POST waited.
@@ -868,14 +873,14 @@ function NyxAgentThreadPage() {
     await chat.checkRecovery(selectedId, messageId);
   }, [chat, selectedId]);
   useLayoutEffect(() => {
-    const element = composerRef.current;
+    const element = composerElement;
     if (!element || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
       setComposerHeight(entries[0]?.contentRect.height ?? 0);
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [composerElement]);
 
   // `?agent=` alone (the sidebar's agent rows): open that agent's latest
   // thread. The home never redirects.
@@ -1304,7 +1309,7 @@ function NyxAgentThreadPage() {
           void navigate({ href: `${target.pathname}${target.search}` });
         },
       }}>
-      <div className="relative flex h-full min-h-0 flex-col bg-background">
+      <div className="relative flex h-full min-h-0 flex-col">
         {threadPanels}
         <AgentDetailsSheet
           agentId={openDetailsAgentId}
@@ -1372,7 +1377,8 @@ function NyxAgentThreadPage() {
             groups={(groups.data ?? []).map((group) =>
               groupWithDisplayNames(group, agents.data?.agents),
             )}
-            bottomInset={composerHeight}
+            bottomInset={homeComposerSlot ? 0 : composerHeight}
+            composerSlot={setHomeComposerSlot}
             onChat={(agent) => navigateTo({ agent: agent.id })}
             onOpenConversation={(id) => go(id)}
             onOpenGroup={(id) => navigateTo({ g: id })}
@@ -1395,6 +1401,7 @@ function NyxAgentThreadPage() {
               hideSuggestions.reset();
               showSuggestions.mutate();
             }}
+            onNavigate={(to) => void navigate({ to })}
           />
         ) : chat.isLoading && !chat.session.messages.length ? (
           <div className="flex flex-1 items-center justify-center text-14 text-text-tertiary">{translateUi("Loading conversation...")}</div>
@@ -1408,6 +1415,7 @@ function NyxAgentThreadPage() {
                 turnActive={chat.isStreaming}
               />
             ) : null}
+            <ReplyAvatarContext value={headerAgent ? <AgentAvatar agent={headerAgent} size="md" /> : null}>
             <NyxAgentThreadMessageList
               session={voiceSession}
               renderMessage={(message) => {
@@ -1523,6 +1531,7 @@ function NyxAgentThreadPage() {
                     "set up a channel bot, or check approvals."
               }
             />
+            </ReplyAvatarContext>
           </AssistantLinkModalHost>
           </CardLanguageContext.Provider>
         )}
@@ -1536,7 +1545,10 @@ function NyxAgentThreadPage() {
               onClose={() => setVoiceSettingsOpen(false)} />
           </DialogContent>
         </Dialog>}
-        <div ref={composerRef} data-composer-dock="" data-tour="composer" className="absolute inset-x-0 bottom-0 z-10 flex max-h-[75%] flex-col">
+        {(() => {
+          const inlineHome = Boolean(showHome && homeComposerSlot);
+          const dock = (
+        <div ref={setComposerElement} data-composer-dock="" data-composer-inline={inlineHome ? "" : undefined} data-tour="composer" className={inlineHome ? "relative z-10 flex flex-col" : "absolute inset-x-0 bottom-0 z-10 flex max-h-[75%] flex-col"}>
           {/* Failures sit with the composer, where the next attempt starts. */}
           <AssistantErrorNotice
             docked
@@ -1553,6 +1565,7 @@ function NyxAgentThreadPage() {
             />
           </AssistantLinkModalHost>
           </CardLanguageContext.Provider>
+          <TallComposerContext value={inlineHome}>
           <NyxAgentComposer
             agentId={headerAgent?.id}
             onVoiceSettings={voiceEnabled && !destroyed && !channelPlatform ? () => setVoiceSettingsOpen(true) : undefined}
@@ -1631,7 +1644,7 @@ function NyxAgentThreadPage() {
             }
             focusRequest={focusRequest}
             agentOverride={agentOverride}
-            placeholder={translateUi("Message {{value1}}", { value1: agentName })}
+            placeholder={inlineHome ? translateUi("Ask NyxBot to get something done") : translateUi("Message {{value1}}", { value1: agentName })}
             onSend={sendMessage}
             onStop={async () => {
               setRequestError(undefined);
@@ -1649,7 +1662,11 @@ function NyxAgentThreadPage() {
               }
             }}
           />
+          </TallComposerContext>
         </div>
+          );
+          return inlineHome && homeComposerSlot ? createPortal(dock, homeComposerSlot) : dock;
+        })()}
       </div>
       </NyxBotHandoffContext>
       </ReviewCardNavigation>

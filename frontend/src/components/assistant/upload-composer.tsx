@@ -573,8 +573,10 @@ export function UploadComposer({ scope, onSend, onVoice, onVoiceSettings, onVoic
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button ref={attach} type="button" variant="ghost" size="icon"
-                  className="shrink-0 text-muted-foreground" aria-label={translateUi("Add context")} disabled={locked}>
-                  <Plus aria-hidden className="size-4" />
+                  className="shrink-0 text-muted-foreground [[data-composer-inline]_&]:size-10 [[data-composer-inline]_&]:rounded-full" aria-label={translateUi("Add context")} disabled={locked}>
+                  {/* Home's tall composer shows a paperclip; chats keep the plus. */}
+                  <Plus aria-hidden className="size-4 [[data-composer-inline]_&]:hidden" />
+                  <Paperclip aria-hidden className="hidden size-5 [[data-composer-inline]_&]:block" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent side="top" align="start" collisionPadding={12} aria-label={translateUi("Add context")}>
@@ -596,7 +598,8 @@ export function UploadComposer({ scope, onSend, onVoice, onVoiceSettings, onVoic
                   disabled={locked || files.length >= 10}
                   onClick={() => input.current?.click()}
                 >
-                  <Paperclip className="h-4 w-4" />
+                  {/* The chat row's plus, as in the redesign's composer. */}
+                  <Plus aria-hidden className="size-4" />
                 </Button>
               </TooltipTrigger>
               <TooltipContent className="max-w-64">{translateUi("PNG, JPEG, GIF, WebP, PDF, DOCX, text, Markdown, CSV and JSON. Up to 20 MB each, 10 files per message.")}</TooltipContent>

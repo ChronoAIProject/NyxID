@@ -80,7 +80,7 @@ export function splitChannelThreads(threads: readonly Conversation[]): {
 }
 
 export const AGENT_STATUS_LABEL = {
-  get running() { return translateUi("Running"); },
+  get running() { return translateUi("Working"); },
   get idle() { return translateUi("Idle"); },
   get destroyed() { return translateUi("Destroyed"); },
 } as const;
