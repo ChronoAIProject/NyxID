@@ -1326,6 +1326,15 @@ The "Calm form" (`nyxbot-agent-forms.tsx`), one short page:
 - Focus moves to Name, Tab stays inside, Escape closes it and focus returns to what opened it. It keeps the
   grouped dialog's unsaved-draft guard.
 
+### New crew window
+
+New crew (`nyxbot-group-forms.tsx`) uses the same window: `ASSISTANT_WINDOW` (540px, 18px corners, the
+dim-to-focus scrim) and `usePagePushBack`, the 24px title with one short line under it, and 15px labels.
+Fields, top to bottom: Name, Ownership (a full-width select), the "Invite other people" switch box when
+collaboration is available, "Agents (n of 8)" as a checklist with the routing note under it, and
+Participants for organization crews. The shared save bar keeps its change review and takes the window's
+colour. Crew settings keep their grouped-form layout.
+
 ---
 
 ## Dashboard Content Strategy

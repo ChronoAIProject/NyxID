@@ -9,7 +9,6 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Switch } from "@/components/ui/switch";
 import {
   Dialog,
   DialogBody,
@@ -24,6 +23,7 @@ import {
   FormControl,
   FormField,
   FormItem,
+  FormLabel,
   FormMessage,
   useAppForm,
 } from "@/components/ui/form";
@@ -43,6 +43,11 @@ import {
   GroupedDialogContent,
 } from "@/components/ui/grouped-dialog";
 import { GroupedDialogActions } from "@/components/ui/grouped-form";
+import * as DialogPrimitive from "@radix-ui/react-dialog";
+import { ASSISTANT_WINDOW, usePagePushBack } from "./nyxbot-agent-forms";
+import { ASSISTANT_FIELD } from "./grant-pills";
+import { SelectTrigger as FieldSelectTrigger } from "@/components/ui/select";
+import { TunedSwitch } from "./ui/tuned-switch";
 import { ChangeReview } from "@/components/ui/change-review";
 import {
   Select,
@@ -139,8 +144,11 @@ function AgentPicker({
   value,
   onChange,
   footer,
+  window: inWindow = false,
 }: {
   readonly footer?: React.ReactNode;
+  /** In an assistant window the title is a 15 px label above the list (New crew). */
+  readonly window?: boolean;
   readonly rows: readonly PickerRow[];
   readonly value: readonly string[];
   readonly onChange: (ids: string[]) => void;
@@ -148,9 +156,10 @@ function AgentPicker({
   useUiTranslation();
   const full = value.length >= ASSISTANT_GROUP_MAX_MEMBERS;
   const [search, setSearch] = useState("");
-  return (
+  const title = translateUi("Agents ({{value1}} of {{value2}})", { value1: value.length, value2: ASSISTANT_GROUP_MAX_MEMBERS });
+  const list = (
     <GroupedList
-      title={translateUi("Agents ({{value1}} of {{value2}})", { value1: value.length, value2: ASSISTANT_GROUP_MAX_MEMBERS })}
+      title={inWindow ? undefined : title}
       footer={footer}
     >
       {rows.length > 8 && (
@@ -214,18 +223,48 @@ function AgentPicker({
       </ul>
     </GroupedList>
   );
+  if (!inWindow) return list;
+  return (
+    <div>
+      <span className="mb-2 block type-assistant-row-title text-foreground">{title}</span>
+      {list}
+    </div>
+  );
 }
 
 function GroupOwnerPicker({
   value,
   onChange,
+  window: inWindow = false,
 }: {
   readonly value?: string;
   readonly onChange: (id: string | undefined) => void;
+  /** In an assistant window: a 15 px label above the select (New crew). */
+  readonly window?: boolean;
 }) {
   useUiTranslation();
   const orgs = useOrgs();
   const enabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
+  const note = !enabled && (orgs.data?.length ?? 0) > 0 ? translateUi("Organization groups are not enabled yet.") : undefined;
+  if (inWindow) return (
+    <div>
+      <Label htmlFor="group-owner" data-label-size="assistant" className="mb-2 block text-foreground">{translateUi("Ownership")}</Label>
+      <Select value={value ?? "personal"} onValueChange={(id) => onChange(id === "personal" ? undefined : id)}>
+        <FieldSelectTrigger
+          id="group-owner"
+          className="h-11 rounded-[12px] border-line-strong bg-field px-3 py-0 text-foreground focus-visible:border-violet focus-visible:shadow-[0_0_0_3px_color-mix(in_srgb,var(--color-violet)_22%,transparent)]"
+        >
+          <SelectValue />
+        </FieldSelectTrigger>
+        <SelectContent>
+          <SelectItem value="personal">{translateUi("Personal")}</SelectItem>
+          {(orgs.data ?? []).filter((org) => ["admin", "member"].includes(org.your_role)).map((org) =>
+            <SelectItem key={org.id} value={org.id} disabled={!enabled}>{org.display_name ?? org.slug}</SelectItem>)}
+        </SelectContent>
+      </Select>
+      {note ? <p className="mt-2 type-secondary text-faint">{note}</p> : null}
+    </div>
+  );
   return (
     <GroupedList
       footer={
@@ -389,6 +428,7 @@ export function NewGroupDialog({
   const org = form.watch("org");
   const collaboration = form.watch("collaboration");
   const people = form.watch("participant_user_ids") ?? [];
+  usePagePushBack();
   // Agents may still be loading when the dialog opens; preselect NyxBot once known.
   useEffect(() => {
     if (org || collaboration || !nyxbotId || form.getValues("member_agent_ids").length) return;
@@ -413,57 +453,99 @@ export function NewGroupDialog({
         if (!open && !create.isPending) onClose();
       }}
     >
-      <GroupedDialogContent scrollMode="body" className="md:max-w-md">
-        <DialogHeader className="shrink-0 pr-6">
-          <DialogTitle>{translateUi("New crew")}</DialogTitle>
-          <DialogDescription>{translateUi("Chat with up to ")}{ASSISTANT_GROUP_MAX_MEMBERS}{translateUi(" of your agents at once. ")}{translateUi(GROUP_ROUTING_COPY)}
-          </DialogDescription>
-        </DialogHeader>
+      <GroupedDialogContent
+        scrollMode="body"
+        // The shared save bar paints the page colour; here it takes the window's.
+        className={cn(ASSISTANT_WINDOW, "[&_[data-grouped-save-bar]]:border-line [&_[data-grouped-save-bar]]:bg-[#F5F6F8] dark:[&_[data-grouped-save-bar]]:bg-panel md:[&_[data-grouped-save-bar]]:px-5")}
+      >
+        {/* The New agent window's frame and field language (DESIGN.md "New crew window"). */}
+        <div className="shrink-0 pr-10 pb-1.5 md:px-5 md:pt-5 md:pr-14">
+          <DialogPrimitive.Title className="type-assistant-dialog-title text-foreground">
+            {translateUi("New crew")}
+          </DialogPrimitive.Title>
+          <DialogPrimitive.Description className="mt-1.5 type-body text-muted-foreground">
+            {translateUi("Chat with up to ")}{ASSISTANT_GROUP_MAX_MEMBERS}{translateUi(" of your agents at once. ")}
+          </DialogPrimitive.Description>
+        </div>
         <Form {...form}>
           <form noValidate onSubmit={form.handleSubmit(submit)}>
-            <DialogBody className="space-y-6 pb-4">
-              <GroupOwnerPicker value={org} onChange={(id) => {
+            <DialogBody className="space-y-5 pt-4 pb-[18px] md:px-5">
+              <FormField
+                control={form.control}
+                name="name"
+                render={({ field }) => (
+                  <FormItem className="space-y-0">
+                    <FormLabel data-label-size="assistant" className="mb-2 block text-foreground">{translateUi("Name")}</FormLabel>
+                    <FormControl>
+                      <input
+                        className={ASSISTANT_FIELD}
+                        placeholder={translateUi("Launch crew")}
+                        autoComplete="off"
+                        maxLength={ASSISTANT_GROUP_NAME_MAX}
+                        {...field}
+                      />
+                    </FormControl>
+                    <FormMessage className="mt-1.5" />
+                  </FormItem>
+                )}
+              />
+              <GroupOwnerPicker window value={org} onChange={(id) => {
                 form.setValue("org", id);
                 form.setValue("collaboration", undefined);
                 form.setValue("member_agent_ids", id ? [] : nyxbotId ? [nyxbotId] : []);
                 form.setValue("participant_user_ids", id && userId ? [userId] : undefined);
               }} />
               {!org && collaborationAvailable.data ? (
-                <GroupedList
-                  title={translateUi("People")}
-                  footer={
-                    collaboration
-                      ? translateUi("Up to 16 people can join by invitation after creation. Everyone can read the full retained group history. Personal NyxBot cannot join.")
-                      : undefined
-                  }
-                >
-                  <GroupedRow asChild interactive>
-                    <Label>
-                      <Switch className="order-last shrink-0" checked={Boolean(collaboration)} onCheckedChange={(checked) => {
-                        form.setValue("collaboration", checked === true);
-                        form.setValue("member_agent_ids", []);
-                      }} />
-                      <span className="min-w-0 flex-1">{translateUi("Invite other people")}</span>
-                    </Label>
-                  </GroupedRow>
-                </GroupedList>
+                <div className="flex items-center gap-3.5 rounded-[14px] bg-overlay px-3.5 py-3">
+                  <div className="min-w-0 flex-1">
+                    <p id="new-crew-people" className="type-assistant-row-title text-foreground">{translateUi("Invite other people")}</p>
+                    {collaboration ? (
+                      <p id="new-crew-people-help" className="type-secondary text-muted-foreground">
+                        {translateUi("Up to 16 people can join by invitation after creation. Everyone can read the full retained group history. Personal NyxBot cannot join.")}
+                      </p>
+                    ) : null}
+                  </div>
+                  <TunedSwitch
+                    aria-labelledby="new-crew-people"
+                    aria-describedby={collaboration ? "new-crew-people-help" : undefined}
+                    checked={Boolean(collaboration)}
+                    onCheckedChange={(checked) => {
+                      form.setValue("collaboration", checked === true);
+                      form.setValue("member_agent_ids", []);
+                    }}
+                  />
+                </div>
               ) : null}
-              <GroupFields form={form} rows={pickerRows(agents.filter((agent) => org
-                ? agent.owner_kind === "org" && agent.owner_id === org
-                : !collaboration || agent.kind === "specialist"))} />
+              <FormField
+                control={form.control}
+                name="member_agent_ids"
+                render={({ field }) => (
+                  <FormItem className="space-y-0">
+                    <AgentPicker
+                      window
+                      rows={pickerRows(agents.filter((agent) => org
+                        ? agent.owner_kind === "org" && agent.owner_id === org
+                        : !collaboration || agent.kind === "specialist"))}
+                      value={field.value}
+                      onChange={field.onChange}
+                      footer={
+                        <>
+                          <span className="block">{translateUi(GROUP_ROUTING_COPY)}</span>
+                          <FormMessage className="text-13" />
+                        </>
+                      }
+                    />
+                  </FormItem>
+                )}
+              />
               {org ? (
                 <GroupParticipantPicker org={org} value={people} onChange={(ids) => form.setValue("participant_user_ids", ids)} />
               ) : null}
               {error ? (
-                <GroupedList
-                  footer={
-                    <p role="alert" className="text-destructive">
-                      {translateUi(error)}
-                    </p>
-                  }
-                >
-                  <GroupedRow title={translateUi("Crew could not be created")} />
-                </GroupedList>
+                <div role="alert" className="rounded-xl bg-stop-soft px-3.5 py-3 text-stop">
+                  <p className="type-secondary-strong">{translateUi("Crew could not be created")}</p>
+                  <p className="type-secondary">{translateUi(error)}</p>
+                </div>
               ) : null}
             </DialogBody>
             <GroupedDialogActions

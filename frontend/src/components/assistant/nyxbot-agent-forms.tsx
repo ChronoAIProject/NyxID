@@ -485,12 +485,24 @@ const NEW_AGENT_SCRIM =
   "[[data-state]:has(+&)]:bg-[rgba(14,14,16,0.38)] [[data-state]:has(+&)]:backdrop-blur-none";
 
 /**
+ * The frame every assistant window shares (New agent, New crew): 540 px,
+ * 18 px corners, the light page grey by day and the panel colour by night,
+ * the dim-to-focus scrim and a small close button.
+ */
+export const ASSISTANT_WINDOW = cn(
+          NEW_AGENT_SCRIM,
+          "bg-[#F5F6F8] dark:bg-panel md:max-w-[540px] md:rounded-[18px] md:border-line md:p-0 md:shadow-[0_40px_80px_-30px_rgba(0,0,0,0.5)]",
+          "[&>div]:gap-0",
+          "[&>[data-icon-button]]:right-4 [&>[data-icon-button]]:size-7 [&>[data-icon-button]]:min-h-0 [&>[data-icon-button]]:min-w-0 [&>[data-icon-button]]:rounded-lg [&>[data-icon-button]]:text-muted-foreground [&>[data-icon-button]]:opacity-100 [&>[data-icon-button]]:transition-colors [&>[data-icon-button]]:focus-visible:outline-2 [&>[data-icon-button]]:focus-visible:outline-violet-deep [&>[data-icon-button]:hover]:bg-overlay [&>[data-icon-button]:hover]:text-foreground md:[&>[data-icon-button]]:top-5! md:[&>[data-icon-button]]:right-5",
+);
+
+/**
  * While the window is open the page behind eases back to 98.6 % (app.css,
  * `html[data-page-push]`). An attribute on <html> costs nothing per change,
  * where a `body:has()` rule would make the browser re-check the whole page on
  * every update. On close it eases back, then the attribute goes.
  */
-function usePagePushBack() {
+export function usePagePushBack() {
   useEffect(() => {
     const root = document.documentElement;
     root.dataset.pagePush = "open";
@@ -606,12 +618,7 @@ export function NewAgentDialog({
           event.preventDefault();
           restorePanelFocus(opener);
         }}
-        className={cn(
-          NEW_AGENT_SCRIM,
-          "bg-[#F5F6F8] dark:bg-panel md:max-w-[540px] md:rounded-[18px] md:border-line md:p-0 md:shadow-[0_40px_80px_-30px_rgba(0,0,0,0.5)]",
-          "[&>div]:gap-0",
-          "[&>[data-icon-button]]:right-4 [&>[data-icon-button]]:size-7 [&>[data-icon-button]]:min-h-0 [&>[data-icon-button]]:min-w-0 [&>[data-icon-button]]:rounded-lg [&>[data-icon-button]]:text-muted-foreground [&>[data-icon-button]]:opacity-100 [&>[data-icon-button]]:transition-colors [&>[data-icon-button]]:focus-visible:outline-2 [&>[data-icon-button]]:focus-visible:outline-violet-deep [&>[data-icon-button]:hover]:bg-overlay [&>[data-icon-button]:hover]:text-foreground md:[&>[data-icon-button]]:top-5! md:[&>[data-icon-button]]:right-5",
-        )}
+        className={ASSISTANT_WINDOW}
       >
         <div className="shrink-0 pr-10 pb-1.5 md:px-5 md:pt-5 md:pr-14">
           <DialogPrimitive.Title className="type-assistant-dialog-title text-foreground">
