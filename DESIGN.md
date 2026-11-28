@@ -1258,7 +1258,8 @@ Automations, Machines, Plugins and Approvals share one shape inside the
   when it was last used. A row opens its details in a side panel with the actions in its footer.
 - **Plugins, Connectors tab.** Connected apps are pills with a status dot; AI models always show; "Find
   an app" has its own "Search apps" box over the app catalogue, shown as a card grid. An app's details
-  open in a side panel. On Plugins, well-known services (OpenAI, Claude, GitHub, Gmail, Google Calendar,
+  open in a side panel. On Plugins, in the app pickers (New agent, agent details) and on Approvals,
+  well-known services (OpenAI, Claude, GitHub, Gmail, Google Calendar,
   Drive and Sheets, Slack, Discord, Notion, Stripe, n8n, Telegram, Twilio, WhatsApp, X, ElevenLabs) show
   their full-colour brand mark (`BrandIcon`, files in `public/assistant/brands/`); black-only marks turn
   white at night. Every other service keeps the shared monochrome catalogue icon.

@@ -3,7 +3,7 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { useId, useState, type ReactNode } from "react";
 import { Check } from "lucide-react";
 import { AssistantButton } from "@/components/assistant/ui/button";
-import { ServiceIcon } from "@/components/service-icon";
+import { BrandIcon } from "./brand-icon";
 import { cn } from "@/lib/utils";
 
 export interface GrantPill {
@@ -119,7 +119,7 @@ export function GrantPills({
                   )}
                 >
                   {icon ? (
-                    <ServiceIcon slug={row.iconSlug} iconUrl={row.iconUrl} size="xs" />
+                    <BrandIcon slug={row.iconSlug} iconUrl={row.iconUrl} size="xs" />
                   ) : null}
                   <span className="min-w-0 truncate">{row.label}</span>
                   {row.unavailable ? (

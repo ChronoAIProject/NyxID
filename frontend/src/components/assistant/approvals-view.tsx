@@ -7,7 +7,7 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { Bot, RefreshCw, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { ApprovalCard } from "@/components/assistant/blocks/approval-card";
-import { ServiceIcon } from "@/components/service-icon";
+import { BrandIcon } from "./brand-icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StickyTitle } from "@/components/ui/compact-title";
 import { cn } from "@/lib/utils";
@@ -156,7 +156,7 @@ function HistorySection({
                 const at = timestamp(entry.decidedAt ?? entry.requestedAt);
                 return (
                   <li key={entry.requestId} className="flex items-center gap-3 px-4 py-3">
-                    <ServiceIcon slug={`api-${entry.block.service_slug}`} size="sm" />
+                    <BrandIcon slug={`api-${entry.block.service_slug}`} size="sm" />
                     <div className="min-w-0 flex-1">
                       <p className="line-clamp-2 break-words text-15 text-foreground" title={entry.block.body}>
                         {entry.block.body}

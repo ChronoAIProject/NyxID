@@ -34,9 +34,13 @@ const BRANDS: Readonly<Record<string, { readonly file: string; readonly mono?: t
   "tools-elevenlabs": { file: "elevenlabs", mono: true },
 };
 
-/** Catalogue slugs come with or without their `api-` / `llm-` prefix ("openai"), as in `SERVICE_ICONS`. */
+/**
+ * Catalogue slugs come with or without their `api-` / `llm-` prefix ("openai"), as in
+ * `SERVICE_ICONS`; Approvals adds `api-` to whatever the request names ("api-llm-openai").
+ */
 function brandFor(slug: string) {
-  return BRANDS[slug] ?? BRANDS[`api-${slug}`] ?? BRANDS[`llm-${slug}`];
+  const bare = slug.replace(/^(?:api|llm|tools)-/, "");
+  return BRANDS[slug] ?? BRANDS[`api-${bare}`] ?? BRANDS[`llm-${bare}`] ?? BRANDS[bare];
 }
 
 /** Same scale as `ServiceIcon`, so a brand mark and a catalogue glyph swap in place. */
