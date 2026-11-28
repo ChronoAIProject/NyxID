@@ -766,7 +766,7 @@ async fn owner_permission_resume_live_rollout_off_retirement_requires_verified_a
                     "channel read must refuse before local retirement"
                 );
                 assert_eq!(
-                    (error.code, error.stage),
+                    (error.code, error.stage.as_str()),
                     ("cancelled", "permission_resume")
                 );
                 assert!(worker_documents(&f.state.db, &approved).await == before);

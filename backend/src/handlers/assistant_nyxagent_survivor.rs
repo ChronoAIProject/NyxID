@@ -540,15 +540,15 @@ async fn settle_review(
     )
     .await?;
     let text = if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {
-        let Some(saved) = engine::claim_owner_completion(
+        let Some(saved) = engine::read_owner_completion(
             &state.db,
             &row,
             &admission.reply_id,
             admission.window.as_ref().map(|window| window.key.as_str()),
-            &uuid::Uuid::new_v4().to_string(),
         )
         .await?
         else {
+            crate::handlers::assistant_team::recover_completion_handoffs(state).await?;
             return Ok(());
         };
         saved.text

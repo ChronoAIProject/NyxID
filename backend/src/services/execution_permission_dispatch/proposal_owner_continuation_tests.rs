@@ -76,6 +76,11 @@ struct RetainedStreamControl {
     initial: bool,
     http_budget: Arc<std::sync::atomic::AtomicBool>,
     disconnect_after_first: Arc<std::sync::atomic::AtomicBool>,
+    budget_after_text: Arc<std::sync::atomic::AtomicBool>,
+    rewrite_second: Arc<std::sync::atomic::AtomicBool>,
+    event_keys: Arc<Mutex<Vec<(String, String)>>>,
+    recovered_finish: Arc<tokio::sync::Semaphore>,
+    lookup_text: Arc<Mutex<Option<String>>>,
     tool_images_enabled: Arc<std::sync::atomic::AtomicBool>,
     pending_image: Arc<Mutex<Option<String>>>,
     lookup_mode: Arc<Mutex<String>>,
@@ -99,6 +104,11 @@ impl RetainedStreamControl {
             initial,
             http_budget: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             disconnect_after_first: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            budget_after_text: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rewrite_second: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            event_keys: Arc::new(Mutex::new(Vec::new())),
+            recovered_finish: Arc::new(tokio::sync::Semaphore::new(0)),
+            lookup_text: Arc::new(Mutex::new(None)),
             tool_images_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_image: Arc::new(Mutex::new(None)),
             lookup_mode: Arc::new(Mutex::new("completed".into())),
@@ -136,6 +146,11 @@ impl RetainedStreamControl {
         if !cancelled && mode == "unknown" {
             return json!({"status":"unknown","response":null,"response_id":null,"conversation_id":null,"last_sequence_number":null});
         }
+        if !cancelled && mode == "in_progress" {
+            let id = format!("resp_11111111111111111111111111111111_{number:032x}");
+            return json!({"status":"running","conversation_id":"conv_11111111111111111111111111111111","response_id":id,"last_sequence_number":1,
+                "response":{"id":id,"conversation":{"id":"conv_11111111111111111111111111111111"},"status":"in_progress","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Retained first fragment. ","annotations":[]}]}]}});
+        }
         if !cancelled && mode == "failed_budget" {
             let id = format!("resp_11111111111111111111111111111111_{number:032x}");
             return json!({"status":"failed","conversation_id":"conv_11111111111111111111111111111111","response_id":id,"last_sequence_number":0,
@@ -157,7 +172,7 @@ impl RetainedStreamControl {
         json!({"status":status,"conversation_id":"conv_11111111111111111111111111111111","response_id":id,
             "response":{"id":id,"conversation":{"id":"conv_11111111111111111111111111111111"},"status":status,
                 "output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text",
-                    "text":if cancelled {"Retained first fragment. "} else {"Retained first fragment. Retained second fragment."},"annotations":[]}]}]}})
+                    "text":if cancelled {"Retained first fragment. ".to_owned()} else {self.lookup_text.lock().unwrap().clone().unwrap_or_else(||"Retained first fragment. Retained second fragment.".into())},"annotations":[]}]}]}})
     }
 }
 
@@ -208,6 +223,7 @@ async fn controlled_model(
             Json(control.terminal(true)).into_response()
         }
     };
+    let event_control = reattach.clone();
     let upstream = Router::new().route("/v1/responses", post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
         let calls = captured.clone();
         let keys = captured_keys.clone();
@@ -344,14 +360,20 @@ async fn controlled_model(
                     control.second.acquire().await.unwrap().forget();
                     if control.disconnect_after_first.load(std::sync::atomic::Ordering::SeqCst) { return; }
                     yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().data(
-                        json!({"type":"response.output_text.delta","sequence_number":if background {2}else{1},"delta":"Retained second fragment."}).to_string()));
+                        if control.rewrite_second.load(std::sync::atomic::Ordering::SeqCst) {
+                            json!({"type":"response.output_text.done","sequence_number":if background {2}else{1},"text":"Rewritten retained answer."}).to_string()
+                        } else {json!({"type":"response.output_text.delta","sequence_number":if background {2}else{1},"delta":"Retained second fragment."}).to_string()}));
                     control.finish.acquire().await.unwrap().forget();
+                    if control.budget_after_text.load(std::sync::atomic::Ordering::SeqCst) {
+                        yield Ok::<_,std::convert::Infallible>(axum::response::sse::Event::default().data(json!({"type":"response.failed","sequence_number":if background {3}else{2},"response":{"id":format!("resp_11111111111111111111111111111111_{number:032x}"),"conversation":{"id":"conv_11111111111111111111111111111111"},"status":"failed","error":{"code":"tool_budget_exhausted"},"output":[]}}).to_string()));
+                        return;
+                    }
                     yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().data(
                         json!({"type":"response.completed","sequence_number":if background {3}else{2},"response":{
                             "id":format!("resp_11111111111111111111111111111111_{number:032x}"),
                             "conversation":{"id":"conv_11111111111111111111111111111111"},"status":"completed",
                             "output":[{"type":"message","role":"assistant","phase":"final_answer","status":"completed",
-                                "content":[{"type":"output_text","text":"Retained first fragment. Retained second fragment.","annotations":[]}]}]
+                                "content":[{"type":"output_text","text":if control.rewrite_second.load(std::sync::atomic::Ordering::SeqCst) {"Rewritten retained answer."}else {"Retained first fragment. Retained second fragment."},"annotations":[]}]}]
                         }}).to_string()));
                 };
                 return axum::response::Sse::new(stream).into_response();
@@ -380,6 +402,23 @@ async fn controlled_model(
             control.lookup_started.notify_one();
             control.lookup_gate.acquire().await.unwrap().forget();
             Json(control.terminal(false)).into_response()
+        }
+    }))
+    .route("/v1/responses/{id}/events",axum::routing::get(move |axum::extract::Path(id):axum::extract::Path<String>,headers:axum::http::HeaderMap| {
+        let control=event_control.clone();async move {
+            let control=control.unwrap();
+            let key=headers.get("idempotency-key").unwrap().to_str().unwrap().to_owned();
+            control.event_keys.lock().unwrap().push((id.clone(),key));
+            let expected=format!("resp_11111111111111111111111111111111_{:032x}",control.number.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(id,expected);
+            let delta=json!({"type":"response.output_text.delta","sequence_number":2,"delta":"Retained second fragment."});
+            let completed=json!({"type":"response.completed","sequence_number":3,"response":{"id":id,"conversation":{"id":"conv_11111111111111111111111111111111"},"status":"completed","output":[{"type":"message","role":"assistant","phase":"final_answer","status":"completed","content":[{"type":"output_text","text":"Retained first fragment. Retained second fragment.","annotations":[]}]}]}});
+            let stream=async_stream::stream! {
+                yield Ok::<_,std::convert::Infallible>(axum::response::sse::Event::default().data(delta.to_string()));
+                control.recovered_finish.acquire().await.unwrap().forget();
+                yield Ok::<_,std::convert::Infallible>(axum::response::sse::Event::default().data(completed.to_string()));
+            };
+            axum::response::Sse::new(stream).into_response()
         }
     }))
     .route("/v1/responses/cancel", post(cancel.clone()))

@@ -207,6 +207,68 @@ impl Events {
         self.emit_with_checkpoint(event, data, None);
     }
 
+    async fn publish_text(
+        &mut self,
+        state: &AppState,
+        row: &AssistantConversation,
+        event: &str,
+        data: Value,
+        upstream: Option<crate::models::assistant_conversation::SubscriberCheckpoint>,
+        response_id: Option<&str>,
+    ) -> Result<(), TurnError> {
+        if super::execution_permission_dispatch::proposals::retained_turn(row) {
+            let target = self.inflight.clone();
+            let key = target.as_ref().map(|target| target.key.as_str());
+            let known = response_id.or_else(|| {
+                target
+                    .as_ref()
+                    .and_then(|target| target.response.as_ref())
+                    .map(|response| response.response_id.as_str())
+            });
+            if target
+                .as_ref()
+                .and_then(|target| target.response.as_ref())
+                .is_some_and(|response| response_id.is_some_and(|id| id != response.response_id))
+            {
+                return Err(TurnError::permission_refusal("stream_publication"));
+            }
+            #[cfg(test)]
+            super::execution_permission_dispatch::proposals::resume_boundary(
+                &state.db,
+                row,
+                "before_live_text_publication",
+            )
+            .await;
+            let current = tokio::time::timeout(
+                Duration::from_secs(3),
+                super::assistant_turn_restart::validate_replay(&state.db, row, key),
+            )
+            .await
+            .map_err(|_| {
+                retained_guard_error(
+                    AppError::Internal("Retained publication validation timed out".into()),
+                    "stream_publication",
+                )
+            })?
+            .map_err(|error| retained_guard_error(error, "stream_publication"))?;
+            let active = current
+                .active_turn
+                .as_ref()
+                .ok_or_else(|| TurnError::permission_refusal("stream_publication"))?;
+            if active.running_response.as_ref().is_some_and(|response| {
+                response.credential_api_key_id != row.credential_api_key_id
+                    || known.is_none_or(|id| id != response.response_id)
+            }) || upstream.as_ref().is_some_and(|cursor| {
+                Some(cursor.window_key.as_str()) != key
+                    || known.is_some_and(|id| id != cursor.response_id)
+            }) {
+                return Err(TurnError::permission_refusal("stream_publication"));
+            }
+        }
+        self.emit_with_checkpoint(event, data, upstream);
+        Ok(())
+    }
+
     fn emit_with_checkpoint(
         &mut self,
         event: &str,
@@ -219,7 +281,9 @@ impl Events {
         let window_key = self.inflight.as_ref().map(|target| target.key.clone());
         if let Some(checkpoint) = &self.checkpoint {
             checkpoint.send_modify(|reply| {
-                if reply.retained_authority.is_some() && reply.window_key != window_key {
+                if (reply.retained_authority.is_some() || window_key.is_some())
+                    && reply.window_key != window_key
+                {
                     reply.upstream = None;
                     reply.window_key.clone_from(&window_key);
                 }
@@ -241,6 +305,16 @@ impl Events {
             json!({"code": "context_reset", "message": engine::CONTEXT_NOTICE}),
         );
     }
+}
+
+// Scoped only around an owner subscriber lookup. Catalog/auth/DB work precedes
+// this signal; the transport deadline starts at the actual HTTP send barrier.
+tokio::task_local! { pub(crate) static LOOKUP_DISPATCH: tokio::sync::watch::Sender<bool>; }
+#[cfg(test)]
+tokio::task_local! { pub(crate) static LOOKUP_OWNER: AssistantConversation; }
+
+pub(crate) fn upstream_dispatched() {
+    let _ = LOOKUP_DISPATCH.try_with(|signal| signal.send_replace(true));
 }
 
 /// A terminal stream event alone does not prove that a reply was saved.
@@ -359,6 +433,13 @@ where
             Ok(Err(_)) => {}
             Err(_) => break SettledExecution::Unconfirmed,
         }
+        #[cfg(test)]
+        if engine::OWNER_SETTLEMENT_DEADLINE_EXPIRED
+            .try_with(|expired| expired.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            break SettledExecution::Unconfirmed;
+        }
         if tokio::time::Instant::now() >= deadline {
             break SettledExecution::Unconfirmed;
         }
@@ -366,6 +447,15 @@ where
         let backoff = Duration::from_millis(100 * (1 << attempt.min(8)));
         tokio::time::sleep_until((tokio::time::Instant::now() + backoff).min(deadline)).await;
     };
+    if retained && matches!(settled, SettledExecution::Unconfirmed) {
+        events.emit(
+            "turn.notice",
+            json!({"turn_id":turn_id,"code":"settlement_unconfirmed",
+            "message":"The reply could not be confirmed. Check this conversation's history."}),
+        );
+        drop(permit);
+        return settled;
+    }
     let error = match &settled {
         SettledExecution::Saved { error, .. } => error.clone(),
         SettledExecution::Unconfirmed => {
@@ -406,18 +496,31 @@ where
 
 // Terminal output can rewrite streamed text. Only append a proven suffix;
 // block.completed remains authoritative when the provider changes its prefix.
-pub(crate) fn emit_text_suffix(
+async fn emit_text_suffix(
+    state: &AppState,
+    row: &AssistantConversation,
     events: &mut Events,
     block_id: &str,
     emitted: &mut String,
     text: &str,
-) {
+    response_id: Option<&str>,
+) -> Result<(), TurnError> {
     if let Some(suffix) = text.strip_prefix(emitted.as_str())
         && !suffix.is_empty()
     {
-        events.emit("block.delta", json!({"block_id":block_id,"text":suffix}));
+        events
+            .publish_text(
+                state,
+                row,
+                "block.delta",
+                json!({"block_id":block_id,"text":suffix}),
+                None,
+                response_id,
+            )
+            .await?;
         emitted.push_str(suffix);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1399,9 +1502,12 @@ async fn drive_owner_turn(
             if let Some(active) = row.active_turn.as_ref().filter(|turn| turn.restart_offer.is_some())
                 && let Some(admission) = active.restart_admission.as_deref()
                 && let Some(window) = &admission.window {
+                let callback_generation = super::assistant_service_execution::model_attempt_for_recovery(&state.db,&row,&window.key).await
+                    .map_err(|error|retained_guard_error(error,"model_callback"))?;
                 let outcome = Box::pin(subscriber::recover(&state, egress.as_ref(), &authority, &row, &credential, policy,
                     admission, window, &mut events, &block_id, &mut partial, &mut recovered_binding)).await;
-                if let Some(fallback) = model_card_fallback(&state, &admission.reply_id, &row, &outcome, &mut partial).await? {
+                if let Some(generation) = callback_generation
+                    && let Some(fallback) = model_card_fallback(&state, &generation, &row, &outcome, &mut partial, events.inflight.as_ref().map(|target| target.key.as_str())).await? {
                     return Ok(fallback);
                 }
                 return outcome;
@@ -2024,7 +2130,16 @@ pub(crate) async fn execute_owner_turn(
     {
         return outcome;
     }
-    if let Some(fallback) = model_card_fallback(state, &attempt, row, &outcome, partial).await? {
+    if let Some(fallback) = model_card_fallback(
+        state,
+        &attempt,
+        row,
+        &outcome,
+        partial,
+        events.inflight.as_ref().map(|target| target.key.as_str()),
+    )
+    .await?
+    {
         return Ok(fallback);
     }
     // A current callback refusal can precede any reply. Cancellation in either
@@ -2073,15 +2188,31 @@ async fn model_card_fallback(
     row: &AssistantConversation,
     outcome: &Result<TurnResult, TurnError>,
     partial: &mut String,
+    window_key: Option<&str>,
 ) -> Result<Option<TurnResult>, TurnError> {
     if outcome_failure(outcome)
         .is_some_and(|error| error.disposition != engine::TurnFailureDisposition::Ordinary)
     {
         return Ok(None);
     }
-    let refusal = super::assistant_service_execution::finish_model_attempt(&state.db, attempt, row)
-        .await
-        .map_err(|_| TurnError::internal("assistant_unavailable", "recovery"))?;
+    #[cfg(test)]
+    super::execution_permission_dispatch::proposals::resume_boundary(
+        &state.db,
+        row,
+        "before_model_callback_finish",
+    )
+    .await;
+    let refusal = super::assistant_service_execution::finish_model_attempt(
+        &state.db, attempt, row, window_key,
+    )
+    .await
+    .map_err(|error| {
+        if super::execution_permission_dispatch::proposals::retained_turn(row) {
+            retained_guard_error(error, "model_callback")
+        } else {
+            TurnError::internal("assistant_unavailable", "recovery")
+        }
+    })?;
     let failure = match outcome {
         Err(error) => Some(error),
         Ok(result) => result.error.as_ref(),
@@ -3744,15 +3875,15 @@ async fn execute_turn_inner(
                         )
                     });
                     if let Some(suffix) = visible.strip_prefix(&emitted) {
-                        events.emit_with_checkpoint(
-                            "block.delta", json!({"block_id":block_id,"text":suffix}), upstream,
-                        );
+                        events.publish_text(state, row,
+                            "block.delta", json!({"block_id":block_id,"text":suffix}), upstream, running_response_id.as_deref(),
+                        ).await?;
                     } else {
-                        events.emit_with_checkpoint(
+                        events.publish_text(state, row,
                             "block.completed",
                             json!({"block_id":block_id,"block":{"type":"text","block_id":block_id,"text":visible}}),
-                            upstream,
-                        );
+                            upstream, running_response_id.as_deref(),
+                        ).await?;
                     }
                     emitted = visible.to_owned();
                 }
@@ -3778,6 +3909,17 @@ async fn execute_turn_inner(
             if error.response_id.is_none() {
                 error.response_id = running_response_id.map(String::into_boxed_str);
             }
+            return Err(error);
+        }
+        if originally_retained
+            && decoder.terminal.as_ref().is_some_and(|result| {
+                running_response_id
+                    .as_deref()
+                    .is_some_and(|id| result.response_id.as_deref() != Some(id))
+            })
+        {
+            let mut error = TurnError::internal("outcome_unknown", "response_identity");
+            error.disposition = engine::TurnFailureDisposition::PermissionRefusal;
             return Err(error);
         }
         let cleared = if background && decoder.terminal.as_ref().is_some_and(executor_lost) {
@@ -3909,9 +4051,27 @@ async fn execute_turn_inner(
                     tool_images.rounds,
                 )
                 .await?;
-                emit_text_suffix(events, block_id, &mut emitted, partial);
+                emit_text_suffix(
+                    state,
+                    row,
+                    events,
+                    block_id,
+                    &mut emitted,
+                    partial,
+                    result.response_id.as_deref(),
+                )
+                .await?;
                 if !result.text.is_empty() {
-                    events.emit("block.delta", json!({"block_id":block_id,"text":"\n\n"}));
+                    events
+                        .publish_text(
+                            state,
+                            row,
+                            "block.delta",
+                            json!({"block_id":block_id,"text":"\n\n"}),
+                            None,
+                            result.response_id.as_deref(),
+                        )
+                        .await?;
                     emitted.push_str("\n\n");
                 }
                 completed = if result.text.is_empty() {
@@ -3941,9 +4101,27 @@ async fn execute_turn_inner(
             .await
             {
                 Ok(true) => {
-                    emit_text_suffix(events, block_id, &mut emitted, partial);
+                    emit_text_suffix(
+                        state,
+                        row,
+                        events,
+                        block_id,
+                        &mut emitted,
+                        partial,
+                        result.response_id.as_deref(),
+                    )
+                    .await?;
                     if !partial.is_empty() {
-                        events.emit("block.delta", json!({"block_id":block_id,"text":"\n\n"}));
+                        events
+                            .publish_text(
+                                state,
+                                row,
+                                "block.delta",
+                                json!({"block_id":block_id,"text":"\n\n"}),
+                                None,
+                                result.response_id.as_deref(),
+                            )
+                            .await?;
                         emitted.push_str("\n\n");
                     }
                     completed = if partial.is_empty() {

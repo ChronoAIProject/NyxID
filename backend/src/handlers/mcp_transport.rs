@@ -12490,6 +12490,8 @@ mod skill_authoring_discovery_tests {
         auth.is_api_key = true;
         auth.api_key_id = Some("chat-key".into());
         auth.chat = Some(ChatAuthority {
+            model_callback_window: None,
+            model_callback_authority: None,
             key_version: 0,
             voice_parent_conversation_id: None,
             channel_guest: None,

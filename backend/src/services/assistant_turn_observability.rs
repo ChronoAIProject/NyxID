@@ -142,10 +142,10 @@ pub async fn attempt(
         enrolled = true;
     }
     let retained = super::execution_permission_dispatch::proposals::retained_turn(row);
-    let saved = if retained {
+    let saved = if retained || enrolled {
         if let Some(key) = expected_window {
             filter.insert("active_turn.restart_admission.window.key", key);
-        } else {
+        } else if retained {
             filter.insert("active_turn.restart_admission.window", bson::Bson::Null);
         }
         let context = (
@@ -156,19 +156,23 @@ pub async fn attempt(
             expected_window,
             enrolled,
             request_key,
+            retained,
         );
         super::transaction_service::run_db_only(
             db,
             &context,
-            |session, (db, row, filter, update, expected_window, enrolled, request_key)| {
+            |session, (db, row, filter, update, expected_window, enrolled, request_key, retained)| {
                 Box::pin(async move {
-                    let current = super::assistant_turn_restart::fence_recovery_in_session(
+                    let current = if *retained { super::assistant_turn_restart::fence_recovery_in_session(
                         db,
                         session,
                         row,
                         *expected_window,
                     )
-                    .await?;
+                    .await? } else {
+                        db.collection::<AssistantConversation>(COLLECTION_NAME).find_one((*filter).clone())
+                            .session(&mut *session).await?.ok_or(crate::errors::AppError::AssistantTurnRequired)?
+                    };
                     let mut update = (*update).clone();
                     if *enrolled
                         && current
@@ -181,6 +185,11 @@ pub async fn attempt(
                             .map_err(|_| crate::errors::AppError::AssistantTurnRequired)?
                             .insert("active_turn.reply.window_key", *request_key);
                         update.insert("$unset", doc! {"active_turn.reply.upstream": ""});
+                    }
+                    if *enrolled && let Some(source) = row.active_turn.as_ref().and_then(|turn|turn.restart_admission.as_ref()) {
+                        db.collection::<bson::Document>(super::assistant_service_execution::COLLECTION)
+                            .update_one(doc! {"_id":&source.reply_id,"kind":"model_attempt","active":true},doc! {"$set":{"window_key":*request_key}})
+                            .session(&mut *session).await?;
                     }
                     db.collection::<bson::Document>(COLLECTION_NAME)
                         .find_one_and_update((*filter).clone(), update)
@@ -445,7 +454,7 @@ pub fn settled(
         turn_worker_instance = turn.worker_instance.as_ref().map(|worker| worker.id.as_str()),
         turn_worker_hostname = turn.worker_instance.as_ref().and_then(|worker| worker.hostname.as_deref()),
         heartbeat_age_ms = heartbeat_age(turn, error, now),
-        code = error.map_or("completed", |e| e.code), stage = error.map(|e| e.stage),
+        code = error.map_or("completed", |e| e.code), stage = error.map(|e| e.stage.as_str()),
         upstream_code = error.and_then(|e| e.upstream_code.as_deref()), http_status = error.and_then(|e| e.http_status),
         failure_source = failure.map(|reason| reason.source.as_str()),
         failure_stage = failure.map(|reason| reason.stage.as_str()),

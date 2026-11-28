@@ -136,7 +136,7 @@
                   },
                   "draft_id": {
                     "type": "string",
-                    "format": "uuid"
+                    "description": "Draft UUID returned by preview in this conversation."
                   },
                   "company": {
                     "type": "string",
@@ -144,17 +144,14 @@
                   },
                   "caption": {
                     "type": "string",
-                    "description": "Full literal visible caption; NyxID escapes LinkedIn little-text syntax.",
-                    "maxLength": 3000
+                    "description": "Full literal visible caption, up to 3000 characters. NyxID escapes LinkedIn little-text syntax."
                   },
                   "attachment_id": {
                     "type": "string",
-                    "format": "uuid",
-                    "description": "Original PNG or JPEG in this conversation."
+                    "description": "UUID of the original PNG or JPEG attachment in this conversation."
                   },
                   "request_id": {
                     "type": "string",
-                    "format": "uuid",
                     "description": "Required for preview: choose one UUID per deliberate draft revision; reuse it for retries, pending processing or lost responses. Edits use a new request_id and the prior draft_id. Never create a new revision to retry an unknown publication."
                   }
                 }

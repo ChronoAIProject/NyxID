@@ -241,23 +241,36 @@ pub(crate) async fn update_window(
     filter: &bson::Document,
     update: &bson::Document,
 ) -> AppResult<bool> {
-    if !super::execution_permission_dispatch::proposals::retained_turn(row) {
-        return Ok(db
-            .collection::<bson::Document>(COLLECTION_NAME)
-            .update_one(filter.clone(), update.clone())
-            .write_concern(WriteConcern::majority())
-            .await?
-            .matched_count
-            == 1);
-    }
     let context = (db, row, key, filter, update);
     super::transaction_service::run_db_only(
         db,
         &context,
         |session, (db, row, key, filter, update)| {
             Box::pin(async move {
-                let current = fence_recovery_in_session(db, session, row, Some(key)).await?;
+                let retained = super::execution_permission_dispatch::proposals::retained_turn(row);
+                let current = if retained {
+                    fence_recovery_in_session(db, session, row, Some(key)).await?
+                } else {
+                    let Some(current) = db
+                        .collection::<AssistantConversation>(COLLECTION_NAME)
+                        .find_one((*filter).clone())
+                        .session(&mut *session)
+                        .await?
+                    else {
+                        return Ok(false);
+                    };
+                    current
+                };
                 let mut update = (*update).clone();
+                let next = update
+                    .get_document("$set")
+                    .ok()
+                    .and_then(|fields| {
+                        fields
+                            .get_str("active_turn.restart_admission.window.key")
+                            .ok()
+                    })
+                    .map(str::to_owned);
                 if current
                     .active_turn
                     .as_ref()
@@ -272,12 +285,26 @@ pub(crate) async fn update_window(
                 let changed = db
                     .collection::<bson::Document>(COLLECTION_NAME)
                     .update_one((*filter).clone(), update)
-                    .session(session)
+                    .session(&mut *session)
                     .await?
                     .matched_count
                     == 1;
                 if !changed {
-                    return Err(crate::errors::AppError::AssistantTurnRequired);
+                    return if retained {
+                        Err(crate::errors::AppError::AssistantTurnRequired)
+                    } else {
+                        Ok(false)
+                    };
+                }
+                if let Some(next) = next {
+                    super::assistant_service_execution::bind_model_window_in_session(
+                        db,
+                        session,
+                        &current,
+                        key,
+                        Some(&next),
+                    )
+                    .await?;
                 }
                 Ok(true)
             })
@@ -341,7 +368,8 @@ pub(crate) async fn downgrade_window(
                         "window_key": *key, "status": i32::from(*status), "code": *code,
                     },
                 );
-                db.collection::<AssistantConversation>(COLLECTION_NAME)
+                let saved = db
+                    .collection::<AssistantConversation>(COLLECTION_NAME)
                     .find_one_and_update(
                         filter,
                         doc! {
@@ -349,9 +377,14 @@ pub(crate) async fn downgrade_window(
                         },
                     )
                     .return_document(mongodb::options::ReturnDocument::After)
-                    .session(session)
+                    .session(&mut *session)
                     .await?
-                    .ok_or(crate::errors::AppError::AssistantTurnRequired)
+                    .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+                super::assistant_service_execution::bind_model_window_in_session(
+                    db, session, row, key, None,
+                )
+                .await?;
+                Ok(saved)
             })
         },
     )
@@ -1019,7 +1052,7 @@ pub(crate) async fn claim_capacity(
         {
             db.collection::<bson::Document>(super::assistant_service_execution::COLLECTION)
                 .update_one(doc! {"_id":&source.reply_id,"user_id":&offered.user_id,"conversation_id":&offered.id,"turn_id":&turn.turn_id,"kind":"model_attempt"},
-                    doc! {"$set":{"active":true,"claim_id":&attempt.claim_id,"expires_at":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::minutes(35))}})
+                    doc! {"$set":{"active":true,"claim_id":&attempt.claim_id,"authority":super::execution_permission_dispatch::proposals::checkpoint_identity(claimed.as_ref().ok_or(crate::errors::AppError::AssistantTurnRequired)?,active)?,"window_key":source.window.as_ref().map(|window|&window.key),"expires_at":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::minutes(35))}})
                 .session(&mut *session).await?;
         }
         audit(

@@ -2100,7 +2100,7 @@ async fn panicking_turn_execution_settles_without_sweep_and_keeps_diagnostics_co
                 })
                 .await
                 .unwrap_err();
-                assert_eq!((error.code, error.stage), ("internal_error", "panic"));
+                assert_eq!((error.code, error.stage.as_str()), ("internal_error", "panic"));
                 assert!(error.upstream_code.is_none());
                 let result = TurnResult {
                     text: String::new(),
@@ -6631,7 +6631,10 @@ async fn a_queued_turn_gives_up_at_its_deadline_without_resetting_context() {
     )
     .await
     .unwrap_err();
-    assert_eq!((error.code, error.stage), ("queue_timeout", "queue"));
+    assert_eq!(
+        (error.code, error.stage.as_str()),
+        ("queue_timeout", "queue")
+    );
     assert!(error.preserves_session());
     // Settlement keeps the turn, but its queue place is already free.
     assert!(!permit.is_queued());

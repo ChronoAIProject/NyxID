@@ -459,6 +459,9 @@ impl crate::services::assistant_nyxagent_runtime::OwnerTurnSettledHook for Owner
 }
 
 #[cfg(test)]
+tokio::task_local! { pub(crate) static OWNER_AFTER_TURN_FACTS: tokio::sync::mpsc::UnboundedSender<(String,String,Option<(String,String)>)>; }
+
+#[cfg(test)]
 tokio::task_local! { pub(crate) static OWNER_AFTER_TURN: tokio::sync::mpsc::UnboundedSender<(String, String, String)>; }
 
 pub(crate) fn after_turn_boxed(
@@ -468,15 +471,71 @@ pub(crate) fn after_turn_boxed(
     error: Option<TurnError>,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
-        after_turn(&state, &row, &text, error.as_ref()).await;
-        #[cfg(test)]
-        if let (Ok(witness), Some(turn)) = (
-            OWNER_AFTER_TURN.try_with(Clone::clone),
-            row.active_turn.as_ref(),
-        ) {
-            let _ = witness.send((row.id.clone(), turn.turn_id.clone(), text));
+        if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {
+            if let Some(turn) = &row.active_turn {
+                run_pending_completion(&state, &row.user_id, &row.id, &turn.turn_id).await;
+            }
+            return;
         }
+        after_turn(&state, &row, &text, error.as_ref()).await;
     })
+}
+
+// The durable receipt supplies canonical output and only the routing view
+// captured by settlement. Retrying the hook uses existing per-source/turn
+// delivery identities; it never reopens provider or model execution.
+async fn run_pending_completion(state: &AppState, owner: &str, conversation: &str, turn: &str) {
+    use crate::services::assistant_completion_handoff as handoff;
+    let pending = match handoff::claim(&state.db, owner, conversation, turn).await {
+        Ok(Some(pending)) => pending,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(error_code = error.error_code(), "Post-turn claim deferred");
+            return;
+        }
+    };
+    #[cfg(test)]
+    crate::services::execution_permission_dispatch::proposals::resume_boundary(
+        &state.db,
+        &pending.row,
+        "after_completion_handoff_claim",
+    )
+    .await;
+    if !matches!(handoff::renew(&state.db, &pending).await, Ok(true)) {
+        return;
+    }
+    let error = handoff::canonical_error(&pending.message);
+    let work = after_turn(state, &pending.row, &pending.message.text, error.as_ref());
+    tokio::pin!(work);
+    let mut renewal = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(20),
+        Duration::from_secs(20),
+    );
+    loop {
+        tokio::select! {
+            biased;
+            _=renewal.tick()=> {
+                if !matches!(handoff::renew(&state.db,&pending).await,Ok(true)) {return;}
+            }
+            ()=&mut work=>break,
+        }
+    }
+    if let Err(error) = handoff::done(&state.db, &pending).await {
+        tracing::warn!(
+            error_code = error.error_code(),
+            "Post-turn receipt acknowledgement deferred"
+        );
+    }
+}
+
+pub(crate) async fn recover_completion_handoffs(state: &AppState) -> AppResult<()> {
+    for (owner, conversation, turn) in
+        crate::services::assistant_completion_handoff::pending(&state.db).await?
+    {
+        run_pending_completion(state, &owner, &conversation, &turn).await;
+        crate::services::job_health::checkpoint(true);
+    }
+    Ok(())
 }
 
 /// Runs after a turn's reply is durable: report NyxBot-assigned specialist
@@ -488,6 +547,24 @@ pub(crate) async fn after_turn(
     text: &str,
     error: Option<&TurnError>,
 ) {
+    #[cfg(test)]
+    if let (Ok(witness), Some(turn)) = (
+        OWNER_AFTER_TURN.try_with(Clone::clone),
+        row.active_turn.as_ref(),
+    ) {
+        let _ = witness.send((row.id.clone(), turn.turn_id.clone(), text.to_owned()));
+    }
+    #[cfg(test)]
+    if let (Ok(witness), Some(turn)) = (
+        OWNER_AFTER_TURN_FACTS.try_with(Clone::clone),
+        row.active_turn.as_ref(),
+    ) {
+        let _ = witness.send((
+            row.id.clone(),
+            turn.turn_id.clone(),
+            error.map(|error| (error.code.to_owned(), error.stage.clone())),
+        ));
+    }
     if row.guest_model_setup {
         return;
     }
@@ -4521,37 +4598,45 @@ pub(crate) async fn sweep_orphans_for_test(state: &AppState) -> AppResult<()> {
 }
 
 async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
-    for settled in crate::services::assistant_nyxagent::sweep_orphaned_turn_rows(&state.db).await? {
-        let row = settled.row;
-        #[cfg(test)]
-        let swept_id = row.id.clone();
-        let stopped = row
-            .active_turn
-            .as_ref()
-            .is_some_and(|turn| turn.stop_requested);
-        if stopped {
-            super::assistant_nyxagent::survivor::cancel(state, &row).await;
-        }
-        after_turn_boxed(
-            state.clone(),
-            row,
-            settled.text,
-            settled.error.or_else(|| {
-                Some(if stopped {
-                    TurnError::internal("cancelled", "stop")
-                } else {
-                    TurnError::internal("turn_lost", "sweep")
-                })
-            }),
-        )
-        .await;
-        #[cfg(test)]
-        if let Ok(witness) = ORPHAN_AFTER_TURN.try_with(Clone::clone) {
-            let _ = witness.send(swept_id);
-        }
-        crate::services::job_health::checkpoint(true);
-    }
-    Ok(())
+    recover_completion_handoffs(state).await?;
+    let result = crate::services::assistant_nyxagent::sweep_orphaned_turn_rows_with(
+        &state.db,
+        |settled| async move {
+            let row = settled.row;
+            #[cfg(test)]
+            let swept_id = row.id.clone();
+            let stopped = row
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.stop_requested);
+            if stopped {
+                super::assistant_nyxagent::survivor::cancel(state, &row).await;
+            }
+            after_turn_boxed(
+                state.clone(),
+                row,
+                settled.text,
+                settled.error.or_else(|| {
+                    Some(if stopped {
+                        TurnError::internal("cancelled", "stop")
+                    } else {
+                        TurnError::internal("turn_lost", "sweep")
+                    })
+                }),
+            )
+            .await;
+            #[cfg(test)]
+            if let Ok(witness) = ORPHAN_AFTER_TURN.try_with(Clone::clone) {
+                let _ = witness.send(swept_id);
+            }
+            crate::services::job_health::checkpoint(true);
+        },
+    )
+    .await;
+    // Each earlier row has already reached its hook. Committed retained work
+    // remains independently recoverable even if a later cursor/DB read fails.
+    recover_completion_handoffs(state).await?;
+    result.map(|_| ())
 }
 
 /// Background task: resolve watches (bots created from setup links, finished

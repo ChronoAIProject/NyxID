@@ -711,6 +711,17 @@ derive it from its existing upstream cursor. A prefix without either proof is
 unavailable when a replay window exists. Authorized window authoring/rotation
 transfers a validated prefix to the new key and clears the predecessor's upstream
 cursor in the same transaction. It does not authorize late predecessor output.
+Retained live publication applies the same original/current authority and actual
+request/window/known-response checks before every text delta, complete block and
+recovered snapshot. Checkpoint refusal is not a substitute for this publication
+check. No fragment from a replaced request is broadcast to the connected owner.
+An unconfirmed retained settlement emits only a safe `settlement_unconfirmed`
+notice: it withholds local terminal text, completion/success frames and live
+post-turn handoff. A later recovery can publish the exact durable saved result.
+Ordinary enrolled window transitions preserve the authorized accumulated prefix
+while transferring its producer key and clearing the predecessor's upstream
+cursor atomically. Recovery looks up only the current request and consumes only
+that request's own cursor, even before its first output.
 An authenticated restart offer and successor claim each verify the original
 authority and transfer the checkpoint and window proofs atomically with their
 epoch/worker/claim change. A changed same-ID event cannot acquire that transfer,
@@ -776,8 +787,12 @@ an accepted output cursor. It fences the actual accepted state and either its
 matching running response or response absence before rotation. `not_found`
 retains the stricter unaccepted/no-running-response requirements. Database proof
 and confirmation each have their own bounded deadline; their timeout retains
-operational disposition. The three-second upstream lookup deadline remains
-upstream uncertainty and may use authorized cancellation of the captured request.
+operational disposition. The three-second upstream lookup deadline starts at the real HTTP dispatch
+barrier, after local catalog, authorization and route preparation. Pre-dispatch
+catalog/DB failures and their separate preparation deadline remain operational;
+they do not establish an upstream lookup or authorize cleanup cancellation.
+Dispatched transport uncertainty may use authorized cancellation of the captured
+request.
 Neither an outstanding model card nor a foreground/persisted optional-image base
 answer consumes a typed authority/operational failure. Those failures cannot
 clear the session as an image fallback or complete an earlier answer. Ordinary
@@ -787,13 +802,42 @@ Retained terminal receipts carry a completion fingerprint of the original
 admitted authority and exact window or expected absence. The idempotent saved
 reply path validates this fingerprint before accepting a deterministic reply ID
 or shared attempt ID. A predecessor cannot accept a replacement's completed
-message as its own. Terminal publication and `after_turn` use the durable reply
-text and a single claim on that exact receipt; normal runner, direct survivor
-review and orphan settlement share the claim. An ambiguous commit retry of the
-same operation can observe and claim its own saved result, while an already
-claimed receipt cannot launch another handoff. Existing durable channel-delivery
-recovery remains responsible for its saved message/plan. Historical completion
-rows without this ownership proof do not authorize retained terminal replay.
+message as its own. Terminal publication uses the exact durable reply text and its publication
+claim. Settlement also commits versioned pending post-turn work on that same
+owner-owned message. Its explicit routing view contains only hook scope: it
+omits encrypted replay input, session bindings, stream text/cursors and private
+event contents. Event records retain only their source identifiers. Existing
+owner/conversation erasure removes the message and its pending view together;
+normal DTOs and account export keep their existing projections.
+Normal runner, direct survivor, orphan settlement and shutdown share this work.
+A partial index on `retained_completion.handoff.available_at, _id`, restricted
+to pending version-1 handoffs, supports the due scan. The scan filters free or
+expired claims before its 100-row limit. A claim lasts 60 seconds; the worker
+revalidates it immediately before invoking the hook, renews it every 20 seconds
+while awaiting work, and qualifies acknowledgement by the exact still-live
+claim. Ownership loss drops the awaited hook. Ambiguous claim or completion
+acknowledgements resolve against that same logical message and physical claim;
+a committed completion does not invoke the hook again. Each sorted orphan row
+runs its post-turn handoff before advancing, so later operational failures cannot
+discard earlier completed rows. Shutdown reads canonical saved text/error instead
+of supplying an empty answer for retained work.
+A process loss between hook effects and their completion acknowledgement can
+repeat the hook after lease recovery. Its existing per-turn/source delivery,
+invocation and report identities remain the deduplication boundary; this work
+never reopens a model or provider send. A completion row without the versioned
+routing view does not manufacture pending work. Historical completion rows
+without the ownership fingerprint do not authorize retained terminal replay.
+Saved-result retries preserve the durable failure code and exact recorded stage,
+including stages outside a fixed allowlist. A permission operational failure keeps
+its cause/stage even when the model callback recorded a separate policy refusal;
+that policy fact is retained independently as message metadata.
+Model callback markers carry a physical generation plus the admitted authority
+and actual request key. Finalization requires the captured generation and
+original/current window proof in the same transaction that deactivates it.
+Callbacks use the authenticated snapshot's authority and key; a predecessor
+cannot clear a replacement's refusal card. Authorized authoring, key rotation,
+downgrade and survivor claim transfer marker scope with their own transaction.
+A current normal or survivor finalizer consumes its own pending refusal once.
 Capacity acceptance audits only the actual positive wait transition. Repeated
 acknowledgement and immediate later continuations do not re-audit accumulated
 historical wait time.

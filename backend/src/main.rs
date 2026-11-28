@@ -2310,6 +2310,7 @@ async fn finish_shutdown(
             // The transaction already persisted terminal state. Existing hooks
             // publish channel/group/trigger delivery, under the same bound.
             let deliveries = async {
+                let _ = handlers::assistant_team::recover_completion_handoffs(state).await;
                 use futures::StreamExt;
                 futures::stream::iter(rows)
                     .for_each_concurrent(16, |(row, error)| {

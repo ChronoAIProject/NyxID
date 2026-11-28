@@ -1878,8 +1878,16 @@ worker/attempt cannot inherit its output or final handoff. Authorized rotation
 transfers the saved prefix explicitly. Retained database proof deadlines and
 typed failures stay operational through image/card fallback, while genuine
 same-window transport recovery and acknowledged never-dispatched recovery keep
-their supported paths. Terminal publication uses the exact durable completion
-and its single handoff claim. Retained scope survives downgrade and event classification loss only to
+their supported paths. Live text publication validates every retained frame against its producing
+request and current admitted authority. Unconfirmed retained settlement withholds
+terminal content and success frames. Terminal publication uses the exact durable
+completion; pending post-turn routing work on that message lets normal, survivor,
+shutdown and per-row orphan recovery share canonical text/error and leased hook
+ownership independently of transport delivery. The routing view contains no
+private replay input or event text. Ordinary enrolled key transitions preserve
+authorized prefix text while clearing the predecessor's cursor. Model callback
+finalization also binds its captured generation and actual request key. See the
+exact recovery contract below for claim, crash and idempotent hook semantics. Retained scope survives downgrade and event classification loss only to
 require stricter proof, never to grant model execution. A sorted orphan row that
 loses ownership between scan and offer is skipped without losing earlier or later
 completed rows' post-turn hooks; operational read failures remain errors. See

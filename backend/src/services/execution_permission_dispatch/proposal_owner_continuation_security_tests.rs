@@ -387,7 +387,7 @@ async fn owner_permission_resume_released_input_never_replaces_credential() {
             if retained {
                 let error = outcome.unwrap_err();
                 assert_eq!(
-                    (error.code, error.stage),
+                    (error.code, error.stage.as_str()),
                     ("cancelled", "permission_release")
                 );
                 assert_eq!(credential.api_key_id, row.credential_api_key_id);
@@ -520,7 +520,7 @@ async fn owner_permission_resume_release_fences_live_credential_relationship() {
         } else {
             let error = outcome.unwrap_err();
             assert_eq!(
-                (error.code, error.stage),
+                (error.code, error.stage.as_str()),
                 ("cancelled", "permission_release")
             );
             assert!(marker.released_turn_id.is_none());

@@ -1450,7 +1450,7 @@ async fn owner_permission_resume_stale_worker_preserves_proposal_and_grant_for_c
             };
             let error = result.unwrap_err();
             assert_eq!(
-                (error.code, error.stage),
+                (error.code, error.stage.as_str()),
                 ("cancelled", "permission_resume"),
                 "{phase}/{change}"
             );
@@ -2021,7 +2021,7 @@ async fn owner_permission_resume_admitted_deadline_returns_not_sent_and_retires_
                 .unwrap();
             let error = execute(&f, &resumed).await.unwrap_err();
             assert_eq!(
-                (error.code, error.stage),
+                (error.code, error.stage.as_str()),
                 ("cancelled", "permission_resume"),
                 "{terminal}/{change}"
             );
@@ -2093,7 +2093,7 @@ async fn owner_permission_resume_admitted_deadline_returns_not_sent_and_retires_
         if terminal == "channel_deadline" {
             let error = execute(&f, &resumed).await.unwrap_err();
             assert_eq!(
-                (error.code, error.stage),
+                (error.code, error.stage.as_str()),
                 ("cancelled", "permission_resume")
             );
             let due = crate::services::execution_permission_channel::deliveries::due(&f.state.db)
@@ -2320,7 +2320,7 @@ async fn owner_permission_resume_release_requires_prepared_worker_and_decision_e
         // rightful worker's normal entry and the genuine retained event.
         let error = execute(&f, &resumed).await.unwrap_err();
         assert_eq!(
-            (error.code, error.stage),
+            (error.code, error.stage.as_str()),
             ("cancelled", "permission_resume")
         );
         // Only the actual current worker can settle. A changed ordinary event
@@ -3333,7 +3333,7 @@ async fn expired_channel_observer_cases(
                             .await
                             .unwrap_err();
                     assert_eq!(
-                        (error.code, error.stage),
+                        (error.code, error.stage.as_str()),
                         ("assistant_unavailable", "permission_resume")
                     );
                     assert!(worker_documents(&f.state.db, &approved_b).await == b_before);
@@ -3418,7 +3418,7 @@ async fn expired_channel_observer_cases(
                                 .await
                                 .unwrap_err();
                         assert_eq!(
-                            (error.code, error.stage),
+                            (error.code, error.stage.as_str()),
                             ("cancelled", "permission_resume"),
                             "{outcome}/{drift}"
                         );

@@ -38,6 +38,7 @@ pub use pools::pinned_pool_member;
 mod bootstrap;
 mod card_binding;
 pub use bootstrap::{begin_model_attempt, finish_model_attempt};
+pub(crate) use bootstrap::{bind_model_window_in_session, model_attempt_for_recovery};
 #[cfg(test)]
 pub(crate) async fn observe_model_refusal_for_test(
     db: &Database,

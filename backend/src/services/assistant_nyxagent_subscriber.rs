@@ -213,6 +213,61 @@ async fn confirm(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn lookup_envelope(
+    state: &AppState,
+    egress: &dyn contract::NyxAgentEgress,
+    authority: &contract::NyxAgentExecutionContext,
+    _row: &AssistantConversation,
+    credential: &AssistantCredential,
+    key: &str,
+    destination: Option<contract::NyxAgentDestination>,
+    policy: Option<BillingRoutePolicy>,
+) -> Result<Value, TurnError> {
+    let (dispatched, mut dispatch) = tokio::sync::watch::channel(false);
+    let lookup = super::LOOKUP_DISPATCH.scope(dispatched, async {
+        let response = request(
+            state,
+            egress,
+            authority,
+            credential,
+            "GET",
+            "v1/responses/lookup",
+            None,
+            Some(key),
+            destination,
+            policy,
+        )
+        .await?;
+        if !response.status().is_success() {
+            return Err(AppError::Internal(
+                "Subscriber lookup was not successful".into(),
+            ));
+        }
+        envelope(response)
+            .await
+            .map_err(|_| AppError::Internal("Subscriber lookup was unreadable".into()))
+    });
+    #[cfg(test)]
+    let lookup = super::LOOKUP_OWNER.scope(_row.clone(), lookup);
+    tokio::pin!(lookup);
+    // Do not conflate local authorization/catalog IO with a dispatched lookup.
+    // In particular a local timeout cannot authorize cleanup cancellation.
+    let value = tokio::select! {
+        result = &mut lookup => result.map_err(|error| {
+            if *dispatch.borrow() { unknown() } else { retained_guard_error(error,"lookup_preparation") }
+        })?,
+        phase = tokio::time::timeout(Duration::from_secs(3), dispatch.changed()) => {
+            if !matches!(phase, Ok(Ok(()))) || !*dispatch.borrow() {
+                return Err(retained_guard_error(AppError::Internal("Subscriber preparation timed out".into()),"lookup_preparation"));
+            }
+            tokio::time::timeout(Duration::from_secs(3), &mut lookup).await
+                .map_err(|_| unknown())?.map_err(|_| unknown())?
+        }
+    };
+    Ok(value)
+}
+
 pub(super) async fn resolve_budget_window(
     state: &AppState,
     egress: &dyn contract::NyxAgentEgress,
@@ -267,30 +322,19 @@ pub(super) async fn resolve_budget_window(
     if window.terminal {
         return Ok(());
     }
-    let value = tokio::time::timeout(Duration::from_secs(3), async {
-        let response = request(
-            state,
-            egress,
-            authority,
-            credential,
-            "GET",
-            "v1/responses/lookup",
-            None,
-            Some(key),
-            Some(contract::NyxAgentDestination(
-                deployment.destination_hash.clone(),
-            )),
-            policy,
-        )
-        .await
-        .map_err(|_| unknown())?;
-        if !response.status().is_success() {
-            return Err(unknown());
-        }
-        envelope(response).await
-    })
-    .await
-    .map_err(|_| unknown())??;
+    let value = lookup_envelope(
+        state,
+        egress,
+        authority,
+        row,
+        credential,
+        key,
+        Some(contract::NyxAgentDestination(
+            deployment.destination_hash.clone(),
+        )),
+        policy,
+    )
+    .await?;
     let absent = value["status"] == "not_found"
         && before_admission(&value, window, &current, active, admission.version);
     let failed_budget = value["status"] == "failed"
@@ -404,10 +448,12 @@ fn require_request(row: &AssistantConversation, target: &InflightWindow) -> Resu
         .restart_admission
         .as_ref()
         .and_then(|source| source.window.as_ref());
+    let retained = super::super::execution_permission_dispatch::proposals::retained_turn(row);
     let cursor = active
         .reply
         .as_ref()
-        .and_then(|reply| reply.upstream.as_ref());
+        .and_then(|reply| reply.upstream.as_ref())
+        .filter(|cursor| retained || cursor.window_key == target.key);
     if window.is_none_or(|window| window.key != target.key)
         || cursor.is_some_and(|cursor| cursor.window_key != target.key)
         || target.response.as_ref().is_some_and(|response| {
@@ -572,7 +618,9 @@ pub(super) fn checkpoint(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn publish_snapshot(
+async fn publish_snapshot(
+    state: &AppState,
+    row: &AssistantConversation,
     events: &mut Events,
     block: &str,
     partial: &mut String,
@@ -600,11 +648,16 @@ fn publish_snapshot(
     if (!force && full == *partial) || (!held.is_empty() && full.starts_with(partial.as_str())) {
         return Ok(());
     }
-    events.emit_with_checkpoint(
-        "block.completed",
-        json!({"block_id":block,"block":{"type":"text","block_id":block,"text":full}}),
-        Some(checkpoint(key, id, sequence, visible, output, &raw)),
-    );
+    events
+        .publish_text(
+            state,
+            row,
+            "block.completed",
+            json!({"block_id":block,"block":{"type":"text","block_id":block,"text":full}}),
+            Some(checkpoint(key, id, sequence, visible, output, &raw)),
+            Some(id),
+        )
+        .await?;
     *partial = full;
     Ok(())
 }
@@ -1536,27 +1589,23 @@ async fn recover_window(
                     .await
                     .map_err(|error| window_guard_error(row, error))?;
             }
-            let Ok(reply) = request(
+            let value = match lookup_envelope(
                 state,
                 egress,
                 authority,
+                row,
                 credential,
-                "GET",
-                "v1/responses/lookup",
-                None,
-                Some(&key),
+                &key,
                 destination(),
                 policy,
             )
             .await
-            else {
-                continue;
-            };
-            if !reply.status().is_success() {
-                continue;
-            }
-            let Ok(value) = envelope(reply).await else {
-                continue;
+            {
+                Ok(value) => value,
+                Err(error) if error.disposition != engine::TurnFailureDisposition::Ordinary => {
+                    return Err(error);
+                }
+                Err(_) => continue,
             };
             let status = value["status"].as_str().unwrap_or("");
             let binding = identity(&value, credential);
@@ -1804,9 +1853,10 @@ async fn recover_window(
                     output.clone_from(&decoder.output);
                     if seq >= publish_from {
                         publish_snapshot(
-                            events, block, partial, input, credential, &output, &key, id, seq,
-                            false,
-                        )?;
+                            state, row, events, block, partial, input, credential, &output, &key,
+                            id, seq, false,
+                        )
+                        .await?;
                     }
                 }
                 if let Some(error) = decoder.reader_error.take() {
@@ -1839,8 +1889,10 @@ async fn recover_window(
             sequence = Some(next);
             if next >= publish_from {
                 publish_snapshot(
-                    events, block, partial, input, credential, &output, &key, id, next, true,
-                )?;
+                    state, row, events, block, partial, input, credential, &output, &key, id, next,
+                    true,
+                )
+                .await?;
             }
         }
     }

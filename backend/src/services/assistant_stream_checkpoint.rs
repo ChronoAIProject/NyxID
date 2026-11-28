@@ -180,7 +180,7 @@ fn start_inner(
                     {"active_turn.reply.cursor": {"$exists": false}},
                     {"active_turn.reply.cursor": {"$lt": reply.cursor}}
                 ]});
-                if retained.is_some() {
+                if retained.is_some() || reply.window_key.is_some() {
                     let producing_key = reply.window_key.as_deref().or_else(|| reply.upstream.as_ref().map(|cursor| cursor.window_key.as_str()));
                     if let Some(key) = producing_key {
                         filter.insert("active_turn.restart_admission.window.key", key);

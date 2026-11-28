@@ -606,7 +606,7 @@ async fn run_turn(f: &Fixture, s: &CallSession, event: &str, text: &str) -> Stri
         settlement
             .error
             .as_ref()
-            .map(|error| (error.code, error.stage)),
+            .map(|error| (error.code, error.stage.as_str())),
         f.requests.lock().await.len(),
         f.callback_codes.lock().await
     );
@@ -4213,10 +4213,11 @@ async fn guest_model_adapter(profile: Profile, platform: bool, owner_first: bool
     assert!(
         result.error.is_none(),
         "{profile:?}/platform={platform}/owner_first={owner_first}: {:?}; {text}",
-        result
-            .error
-            .as_ref()
-            .map(|error| (error.code, error.stage, error.metadata.as_ref()))
+        result.error.as_ref().map(|error| (
+            error.code,
+            error.stage.as_str(),
+            error.metadata.as_ref()
+        ))
     );
     assert_eq!(text, "The office opens at nine.");
     assert_eq!(

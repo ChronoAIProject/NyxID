@@ -1743,6 +1743,11 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             .create_index(IndexModel::builder().keys(fields).build())
             .await?;
     }
+    db.collection::<bson::Document>(MESSAGES).create_index(
+        IndexModel::builder().keys(doc! {"retained_completion.handoff.available_at":1,"_id":1})
+            .options(IndexOptions::builder().name("assistant_completion_handoff_pending".to_owned())
+                .partial_filter_expression(doc! {"retained_completion.handoff.version":1,"retained_completion.handoff.done":false}).build()).build()
+    ).await?;
     // One NyxBot per owner.
     db.collection::<bson::Document>(MESSAGES)
         .create_index(
@@ -5160,6 +5165,13 @@ pub(crate) async fn request_stop_row_target(
             .await?;
         }
     }
+    #[cfg(test)]
+    super::execution_permission_dispatch::proposals::resume_boundary(
+        db,
+        &row,
+        "after_stop_flag_commit",
+    )
+    .await;
     if turn.restart_admission.is_some() {
         force_stop(db, user_id, id, &turn.turn_id).await?;
         return Ok(Some(row));
@@ -5653,6 +5665,9 @@ pub(crate) enum SettlementCondition {
 }
 
 #[cfg(test)]
+tokio::task_local! { pub(crate) static FAIL_OWNER_COMPLETION_CLAIM_ACK: std::sync::Arc<std::sync::atomic::AtomicBool>; pub(crate) static OWNER_SETTLEMENT_DEADLINE_EXPIRED: std::sync::Arc<std::sync::atomic::AtomicBool>; }
+
+#[cfg(test)]
 tokio::task_local! { pub(crate) static FAIL_AFTER_OWNER_SETTLEMENT: std::sync::Arc<std::sync::atomic::AtomicBool>; }
 
 pub(crate) async fn finish_turn_inner(
@@ -5730,11 +5745,7 @@ pub(crate) async fn finish_turn_inner(
                             .and_then(|code| TurnError::new(code).upstream_code);
                         if let Some(detail) = saved.error_detail.as_ref() {
                             if completion_proof.is_some() {
-                                error.stage = ["connect", "prepare", "stream", "upstream_response", "capacity", "continuation",
-                                    "permission_resume", "permission_release", "image_prepare", "retained_recovery", "reattach",
-                                    "stop", "shutdown", "turn_deadline", "first_byte", "idle", "no_progress",
-                                    "credential_revocation", "specialist_access", "model_authority", "settlement", "sweep", "claim_deadline", "recovery"]
-                                    .into_iter().find(|stage| *stage == detail.stage).unwrap_or("settlement");
+                                error.stage = detail.stage.clone();
                                 error.http_status = detail.http_status;
                                 error.upstream_request_id = detail.upstream_request_id.clone().map(String::into_boxed_str);
                                 error.response_id = detail.response_id.clone().map(String::into_boxed_str);
@@ -6034,7 +6045,7 @@ artifact_recovery_target: None,
                     turn_metadata: Some(turn_metadata.clone()),
                     error_detail: error.as_ref().map(|error| crate::models::assistant_message::AssistantErrorDetail {
                         attempts: turn_metadata.attempts, capacity_wait_ms: turn_metadata.capacity_wait_ms,
-                        stage: error.stage.into(),
+                        stage: error.stage.clone(),
                         http_status: error.http_status,
                         upstream_request_id: error.upstream_request_id.as_ref().map(|v| v.to_string()),
                         response_id: error.response_id.as_ref().map(|v| v.to_string()).or_else(|| result.response_id.clone()),
@@ -6103,7 +6114,13 @@ artifact_recovery_target: None,
                 if attempt.is_some() || !additional.is_empty() || !meta_grants.is_empty() || completion_proof.is_some() {
                     let mut saved = post_turn_reply_document(&message, additional)?;
                     if let Some(proof) = &completion_proof {
-                        saved.insert("retained_completion", doc! {"proof": proof});
+                        let mut handoff_row=row.clone();
+                        handoff_row.active_turn=settled_turn.clone();
+                        saved.insert("retained_completion", doc! {"proof": proof, "handoff": {"version":1,"done":false,"available_at":bson::DateTime::from_chrono(now),"context":super::assistant_completion_handoff::context(&handoff_row)?}});
+                        if result.error.as_ref().is_some_and(|error| error.disposition == TurnFailureDisposition::PermissionOperational)
+                            && let Some(fact) = settled_turn.as_ref().and_then(|turn| turn.model_refusal.as_ref()).filter(|fact|super::assistant_model_observer::is_policy_failure(&fact.code)) {
+                            saved.insert("model_policy_refusal", bson::to_bson(fact).map_err(|_|AppError::Internal("Model policy fact unavailable".into()))?);
+                        }
                     }
                     if !meta_grants.is_empty() {
                         saved.insert(
@@ -6181,6 +6198,43 @@ pub(crate) fn unconfirmed_window(
     })
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static FAIL_OWNER_COMPLETION_READ: std::sync::Arc<std::sync::atomic::AtomicBool>; }
+
+/// Recovery consumers read the exact saved receipt. Hook ownership is the
+/// recoverable pending record, not a second randomized publication claim.
+pub(crate) async fn read_owner_completion(
+    db: &Database,
+    row: &AssistantConversation,
+    message_id: &str,
+    key: Option<&str>,
+) -> AppResult<Option<AssistantMessage>> {
+    let proof = super::execution_permission_dispatch::proposals::completion_identity(row, key)?
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let turn = row
+        .active_turn
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let saved = db
+        .collection::<AssistantMessage>(MESSAGES)
+        .find_one(doc! {
+            "_id":message_id,"user_id":&row.user_id,"conversation_id":&row.id,
+            "turn_id":&turn.turn_id,"retained_completion.proof":proof,
+        })
+        .await?;
+    #[cfg(test)]
+    if saved.is_some()
+        && FAIL_OWNER_COMPLETION_READ
+            .try_with(|flag| flag.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+    {
+        return Err(AppError::Internal(
+            "Injected post-commit completion read failure".into(),
+        ));
+    }
+    Ok(saved)
+}
+
 /// Only the exact completing request can claim normal terminal publication.
 /// Reusing the same claim after an ambiguous DB result is idempotent.
 pub(crate) async fn claim_owner_completion(
@@ -6197,14 +6251,27 @@ pub(crate) async fn claim_owner_completion(
         .active_turn
         .as_ref()
         .ok_or(AppError::AssistantTurnRequired)?;
-    db.collection::<AssistantMessage>(MESSAGES).find_one_and_update(doc! {
+    let saved=db.collection::<AssistantMessage>(MESSAGES).find_one_and_update(doc! {
         "_id": message_id, "user_id": &row.user_id, "conversation_id": &row.id,
         "turn_id": &turn.turn_id, "retained_completion.proof": proof,
         "$or": [{"retained_completion.handoff_claim": null}, {"retained_completion.handoff_claim": claim}],
     }, doc! {"$set": {"retained_completion.handoff_claim": claim}})
         .return_document(mongodb::options::ReturnDocument::After)
         .write_concern(mongodb::options::WriteConcern::majority())
-        .await.map_err(Into::into)
+        .await?;
+    #[cfg(test)]
+    if saved.is_some()
+        && FAIL_OWNER_COMPLETION_CLAIM_ACK
+            .try_with(|flag| flag.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+    {
+        let _ = OWNER_SETTLEMENT_DEADLINE_EXPIRED
+            .try_with(|flag| flag.store(true, std::sync::atomic::Ordering::SeqCst));
+        return Err(AppError::Internal(
+            "Injected committed completion claim acknowledgement loss".into(),
+        ));
+    }
+    Ok(saved)
 }
 
 /// Force a stopped turn through the same fenced settlement used by its worker.
@@ -6309,8 +6376,19 @@ pub struct OrphanTurnSettlement {
 }
 
 /// Reclaim stale turns and return the snapshots that won the fenced settlement.
-/// Retained results claim their exact durable completion before the handoff.
+/// Retained results read their exact durable completion before the shared pending handoff.
 pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<OrphanTurnSettlement>> {
+    sweep_orphaned_turn_rows_with(db, |_| async {}).await
+}
+
+pub(crate) async fn sweep_orphaned_turn_rows_with<F, Fut>(
+    db: &Database,
+    mut completed: F,
+) -> AppResult<Vec<OrphanTurnSettlement>>
+where
+    F: FnMut(OrphanTurnSettlement) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let now = Utc::now();
     let stale_before = now - chrono::Duration::seconds(ACTIVE_TURN_HEARTBEAT_STALE_SECS);
     let mut cursor = db
@@ -6387,14 +6465,7 @@ pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<OrphanTurn
                         .and_then(|turn| turn.restart_admission.as_ref())
                         .and_then(|source| source.window.as_ref())
                         .map(|window| window.key.as_str());
-                    let Some(saved) = claim_owner_completion(
-                        db,
-                        &row,
-                        &message_id,
-                        key,
-                        &Uuid::new_v4().to_string(),
-                    )
-                    .await?
+                    let Some(saved) = read_owner_completion(db, &row, &message_id, key).await?
                     else {
                         continue;
                     };
@@ -6408,6 +6479,12 @@ pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<OrphanTurn
                 } else {
                     None
                 };
+                completed(OrphanTurnSettlement {
+                    row: row.clone(),
+                    text: text.clone(),
+                    error: error.clone(),
+                })
+                .await;
                 settled.push(OrphanTurnSettlement { row, text, error });
             }
             Err(AppError::NotFound(_)) => {}
@@ -9142,7 +9219,7 @@ pub struct TurnError {
     pub message: String,
     #[serde(flatten)]
     pub metadata: Option<Box<crate::models::assistant_message::TurnMetadata>>,
-    pub stage: &'static str,
+    pub stage: String,
     pub http_status: Option<u16>,
     pub upstream_request_id: Option<Box<str>>,
     pub response_id: Option<Box<str>>,
@@ -9199,7 +9276,7 @@ impl TurnError {
         let mut error = Self::new(code);
         error.origin = TurnErrorOrigin::NyxId;
         error.upstream_code = None;
-        error.stage = stage;
+        error.stage = stage.into();
         error
     }
     pub(crate) fn permission_refusal(stage: &'static str) -> Self {
@@ -9208,7 +9285,7 @@ impl TurnError {
         error
     }
     pub fn at_stage(mut self, stage: &'static str) -> Self {
-        self.stage = stage;
+        self.stage = stage.into();
         self
     }
     pub fn preserves_session(&self) -> bool {
@@ -9377,7 +9454,7 @@ impl TurnError {
             upstream_code,
             origin: TurnErrorOrigin::NyxAgent,
             disposition: TurnFailureDisposition::Ordinary,
-            stage: "stream",
+            stage: "stream".into(),
             http_status: None,
             upstream_request_id: None,
             response_id: None,

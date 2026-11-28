@@ -375,6 +375,9 @@ pub async fn settle_remaining(
             }
         }
     }
+    // The message transaction owns canonical retained output and pending hooks,
+    // including receipts committed by another shutdown/sweep contender.
+    crate::handlers::assistant_team::recover_completion_handoffs(state).await?;
     Ok(settled)
 }
 

@@ -2266,6 +2266,17 @@ async fn proxy_raw(
     destination: Option<crate::services::platform_manager_contract::NyxAgentDestination>,
     policy: Option<BillingRoutePolicy>,
 ) -> AppResult<Response> {
+    #[cfg(test)]
+    if method == "GET" && path == "v1/responses/lookup" {
+        if let Ok(row) = runtime::LOOKUP_OWNER.try_with(Clone::clone) {
+            crate::services::execution_permission_dispatch::proposals::resume_boundary(
+                &state.db,
+                &row,
+                "before_http_lookup_catalog",
+            )
+            .await;
+        }
+    }
     let service =
         assistant_service::resolve_admin_service_by_slug(&state.db, engine::SERVICE_SLUG).await?;
     if !engine::row_contract(Some(&service), None).valid() {
@@ -2836,6 +2847,11 @@ pub(super) async fn restart_metadata(
         Vec::new()
     };
     engine::RestartMetadata { deployment, models }
+}
+
+#[cfg(test)]
+pub(crate) fn subscribe_events_for_test(receiver: broadcast::Receiver<Value>) -> Response {
+    subscribe_events(receiver)
 }
 
 fn subscribe_events(mut receiver: broadcast::Receiver<Value>) -> Response {

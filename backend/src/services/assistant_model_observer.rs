@@ -742,6 +742,9 @@ pub fn billing_failure_code(code: &str) -> Option<&'static str> {
 }
 
 pub fn attribute(error: &TurnError, turn: &ActiveTurn, now: DateTime<Utc>) -> TurnError {
+    if error.disposition != engine::TurnFailureDisposition::Ordinary {
+        return error.clone();
+    }
     if error.code != "cancelled"
         && let Some(blocked) = approval_error(turn)
     {
@@ -753,10 +756,10 @@ pub fn attribute(error: &TurnError, turn: &ActiveTurn, now: DateTime<Utc>) -> Tu
     }
     let generic = (error.code == "assistant_unavailable"
         && error.upstream_code.is_some()
-        && matches!(error.stage, "stream" | "upstream_response"))
+        && matches!(error.stage.as_str(), "stream" | "upstream_response"))
         || (error.code == "invalid_stream" && error.stage == "stream");
-    let billing_wrapper =
-        error.code == "nyxid_error" && matches!(error.stage, "stream" | "upstream_response");
+    let billing_wrapper = error.code == "nyxid_error"
+        && matches!(error.stage.as_str(), "stream" | "upstream_response");
     if !(generic || billing_wrapper) || turn.model_attribution_uncertain {
         return error.clone();
     }
@@ -853,7 +856,7 @@ pub fn failure_reason(
     if error.origin == engine::TurnErrorOrigin::NyxId && error.upstream_code.is_none() {
         return Some(Box::new(TurnFailureReason::new(
             "nyxid",
-            error.stage,
+            error.stage.as_str(),
             error.code,
             error.http_status,
         )));
@@ -871,7 +874,7 @@ pub fn failure_reason(
         })
         .cloned()
         .map(Box::new);
-    if matches!(error.stage, "stream" | "upstream_response")
+    if matches!(error.stage.as_str(), "stream" | "upstream_response")
         && matches!(
             error.upstream_code.as_deref(),
             Some("turn_failed" | "nyxid_error")
@@ -900,7 +903,7 @@ pub fn failure_reason(
         model_route,
         ..TurnFailureReason::new(
             "nyxagent",
-            error.stage,
+            error.stage.as_str(),
             error
                 .upstream_code
                 .as_deref()
