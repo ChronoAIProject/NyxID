@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from cache_budget import family
 from ci_gate_reuse import strict_load_workflow
 from incremental_cache import ROOTS as INCREMENTAL_ROOTS
 from workflow_test_helpers import USES_WITH_TAG, load_workflow_with_action_tags
@@ -96,6 +97,7 @@ class CacheWarmTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.ci = load_workflow_with_action_tags(".github/workflows/ci.yml")
+        cls.raw_aes = load_workflow_with_action_tags(".github/workflows/raw-aes.yml")
         cls.backend = load_workflow_with_action_tags(".github/workflows/backend-tests.yml")
         cls.warm = load_workflow_with_action_tags(".github/workflows/ci-cache-warm.yml")
         cls.action = load_workflow_with_action_tags(".github/actions/ci-rust-cache/action.yml")
@@ -127,17 +129,20 @@ class CacheWarmTests(unittest.TestCase):
         self.assertEqual(set(keys), {
             "backend-build", "coverage-backend-build", "rust-clippy", "rust-clippy-dev",
             "features-aws-kms-rust-features", "features-gcp-kms-rust-features",
-            "features-aws-and-gcp-kms-rust-features", "cli-cli-test",
+            "features-aws-and-gcp-kms-rust-features", "raw-aes-kms", "cli-cli-test",
             "coverage-cli-coverage-cli", "permissions-test",
             "backend-image-inputs-backend-image-inputs",
         })
         readers = cache_lanes(self.ci, self.action)
+        readers += cache_lanes(self.raw_aes, self.action)
         readers += cache_lanes(self.backend, self.action, False)
         readers += cache_lanes(self.backend, self.action, True)
         by_key = {lane[0]: lane for lane in writers}
         for key, signature, _, _, _, job_id in readers:
             with self.subTest(lane=key, job=job_id):
                 self.assertEqual(signature, by_key[key][1])
+                prefix = "v1-rust-incremental" if signature[2] == "true" else "v0-rust"
+                self.assertEqual(family(f"{prefix}-{key}-Linux-x64-12345678-abcdef01"), "rust-lane")
         self.assertEqual(set(key for key, *_ in readers), set(keys))
 
     def test_incremental_key_and_paths_have_one_contract(self):
@@ -208,7 +213,7 @@ class CacheWarmTests(unittest.TestCase):
                        if inputs.get('incremental') == 'true'}
         self.assertEqual(graph_lanes, {
             'rust-clippy', 'rust-clippy-dev', 'features-aws-kms-rust-features', 'features-gcp-kms-rust-features',
-            'features-aws-and-gcp-kms-rust-features', 'cli-cli-test',
+            'features-aws-and-gcp-kms-rust-features', 'raw-aes-kms', 'cli-cli-test',
             'coverage-cli-coverage-cli', 'permissions-test',
         })
         self.assertEqual(self.backend['env']['CARGO_INCREMENTAL'], 0)
@@ -276,14 +281,15 @@ class CacheWarmTests(unittest.TestCase):
             if not reservations:
                 continue
             release, = releases
-            compiles = [i for i, s in enumerate(steps) if "cargo " in s.get("run", "")]
+            compiles = [i for i, s in enumerate(steps) if "cargo " in s.get("run", "")
+                        or "scripts/raw-aes/check.py kms" in s.get("run", "")]
             self.assertLess(reservations[0], min(compiles))
             self.assertLess(max(compiles), release)
             saves = [i for i, s in enumerate(steps) if s.get("uses") == SAVE_ACTION]
             self.assertTrue(all(release < i for i in saves))
 
     def test_restore_precedes_swap_and_new_graphs_have_bounded_producers(self):
-        for workflow in (self.warm, self.ci, self.backend):
+        for workflow in (self.warm, self.ci, self.backend, self.raw_aes):
             for job in workflow['jobs'].values():
                 steps = job.get('steps', [])
                 caches = [i for i, s in enumerate(steps) if s.get('uses') == CACHE_ACTION]
@@ -391,6 +397,43 @@ class CacheWarmTests(unittest.TestCase):
             "cancel-in-progress": "${{ github.event_name != 'push' || github.ref != 'refs/heads/dev' }}",
         })
 
+    def test_kms_warmer_and_full_inventory_use_the_same_cache_and_compiler_flags(self):
+        reader = self.raw_aes["jobs"]["inventory"]
+        writer = self.warm["jobs"]["raw-aes-kms"]
+        self.assertTrue(writer["continue-on-error"])
+        self.assertEqual(writer["timeout-minutes"], 65)
+        for workflow, job, command, jobs in (
+            (self.warm, writer, "python3 .github/scripts/ci_resources.py raw-aes-kms python3 scripts/raw-aes/check.py kms", 2),
+            (self.raw_aes, reader, "python3 scripts/raw-aes/check.py all", 1),
+        ):
+            with self.subTest(workflow=workflow["name"]):
+                cache, = [s for s in job["steps"] if s.get("uses") == CACHE_ACTION]
+                check, = [s for s in job["steps"] if s.get("run") == command]
+                self.assertEqual(cache["with"]["shared-key"], "raw-aes-kms")
+                self.assertLess(job["steps"].index(cache), job["steps"].index(check))
+                self.assertNotIn("if", check)
+                self.assertNotIn("timeout-minutes", check)
+                self.assertFalse(check.get("continue-on-error"))
+                env = {**workflow.get("env", {}), **job["env"], **check.get("env", {})}
+                self.assertEqual(env["CARGO_BUILD_JOBS"], jobs)
+                self.assertEqual(env["RUSTFLAGS"], "-Dwarnings")
+                self.assertEqual(env["CARGO_PROFILE_DEV_DEBUG"], "line-tables-only")
+                self.assertEqual(env["CARGO_PROFILE_TEST_DEBUG"], "line-tables-only")
+                self.assertEqual(env["CARGO_TERM_COLOR"], "always")
+                self.assertEqual(env["RUST_MIN_STACK"], 8388608)
+
+    def test_full_inventory_runs_on_schedule_or_dispatch_outside_ci(self):
+        self.assertEqual(set(self.raw_aes["on"]), {"schedule", "workflow_dispatch"})
+        reader = self.raw_aes["jobs"]["inventory"]
+        self.assertEqual(reader["timeout-minutes"], 240)
+        checkout, = [s for s in reader["steps"] if s.get("uses", "").startswith("actions/checkout@")]
+        self.assertEqual(checkout["with"]["ref"], "dev")
+        self.assertNotIn("raw-aes-kms", self.ci["jobs"])
+        gate = self.ci["jobs"]["ci-pass"]
+        self.assertNotIn("raw-aes-kms", gate["needs"])
+        results, = [s["env"]["RESULTS"] for s in gate["steps"] if "RESULTS" in s.get("env", {})]
+        self.assertNotIn("needs.raw-aes-kms.result", results)
+
     def test_feature_variants_keep_flags_and_lane_names(self):
         expected = {"aws-kms": "aws-kms", "gcp-kms": "gcp-kms", "aws-and-gcp-kms": "aws-kms,gcp-kms"}
         for workflow in (self.ci, self.warm):
@@ -434,7 +477,7 @@ class CacheWarmTests(unittest.TestCase):
                 if "cargo llvm-cov clean" in run:
                     self.assertNotIn("ci_resources.py", run)
                     continue
-                if compile.search(run):
+                if compile.search(run) or "scripts/raw-aes/check.py kms" in run:
                     saw_compile = True
                     self.assertIn("python3 .github/scripts/ci_resources.py ", run, job_id)
             self.assertTrue(saw_compile, job_id)
