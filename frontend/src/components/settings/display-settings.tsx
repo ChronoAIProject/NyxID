@@ -36,6 +36,7 @@ import {
 import { cn } from "@/lib/utils";
 import {
   SIDEBAR_WIDTH,
+  ASSISTANT_SIDEBAR_DEFAULT,
   DISPLAY_SCALE_DEFAULT,
   DISPLAY_SCALE_MAX,
   DISPLAY_SCALE_MIN,
@@ -232,7 +233,7 @@ function SidebarWidthControl({
       onChange={(value) => setSidebarWidth(sidebar, value)}
       {...SIDEBAR_WIDTH}
       step={4}
-      defaultValue={SIDEBAR_WIDTH.default}
+      defaultValue={sidebar === "assistant" ? ASSISTANT_SIDEBAR_DEFAULT : SIDEBAR_WIDTH.default}
       formatValue={(value) => `${value}px`}
       commitOnRelease={false}
     />

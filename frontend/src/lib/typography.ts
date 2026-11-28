@@ -14,6 +14,7 @@ export const TEXT_STYLES = {
   groupLabel: "type-group-label",
   countBadge: "type-count-badge",
   fieldLabel: "type-field-label",
+  fieldLabelCompact: "type-field-label-compact",
   avatarInitials: "type-avatar-initials",
   avatarInitialsLarge: "type-avatar-initials-large",
   avatarInitialsHeader: "type-avatar-initials-header",
