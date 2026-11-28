@@ -12,23 +12,16 @@ import {
 import { useNodes } from "@/hooks/use-nodes";
 import { useSavedLogins } from "@/hooks/use-saved-logins";
 
-export function MachineGrantPicker({
-  kind,
-  value,
-  onChange,
-  disabled,
-  org,
-  footer,
-}: {
-  readonly org?: string;
-  readonly footer?: React.ReactNode;
-  readonly kind: "machines" | "logins";
-  readonly value: readonly string[];
-  readonly onChange: (ids: string[]) => void;
-  readonly disabled?: boolean;
-}) {
-  useUiTranslation();
-  const [search, setSearch] = useState("");
+/**
+ * The machines or saved logins a specialist may be granted. Ids already
+ * granted but no longer offered stay listed, marked unavailable, so they can
+ * be removed.
+ */
+export function useMachineGrantRows(
+  kind: "machines" | "logins",
+  value: readonly string[],
+  org?: string,
+) {
   const nodes = useNodes();
   const logins = useSavedLogins("all");
   const rows =
@@ -51,8 +44,31 @@ export function MachineGrantPicker({
   const unknown = value
     .filter((id) => !rows.some((row) => row.id === id))
     .map((id) => ({ id, label: `${id} (unavailable)` }));
-  const error = kind === "machines" ? nodes.error : logins.error;
-  const allRows = [...rows, ...unknown];
+  return {
+    rows: [...rows, ...unknown],
+    error: kind === "machines" ? nodes.error : logins.error,
+    pending: kind === "machines" ? nodes.isPending : logins.isPending,
+  };
+}
+
+export function MachineGrantPicker({
+  kind,
+  value,
+  onChange,
+  disabled,
+  org,
+  footer,
+}: {
+  readonly org?: string;
+  readonly footer?: React.ReactNode;
+  readonly kind: "machines" | "logins";
+  readonly value: readonly string[];
+  readonly onChange: (ids: string[]) => void;
+  readonly disabled?: boolean;
+}) {
+  useUiTranslation();
+  const [search, setSearch] = useState("");
+  const { rows: allRows, error } = useMachineGrantRows(kind, value, org);
   useDrawerSearchEntries(allRows.map((row) => ({
     id: `${kind}-${row.id}`, title: row.label,
     breadcrumb: `Access › ${kind === "machines" ? "Machines" : "Saved logins"}`,
