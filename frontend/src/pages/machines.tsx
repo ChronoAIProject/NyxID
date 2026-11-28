@@ -61,7 +61,7 @@ import { Badge } from "@/components/ui/badge";
 import type { NodeInfo } from "@/types/nodes";
 
 /*
- * Machines (DESIGN.md "Assistant redesign" → Components → Machines): each
+ * Machines (DESIGN.md "Assistant workspace pages"): each
  * machine is a card that says its state in plain words, offers one main
  * action, and lists what agents can do on it. Abilities are read-only here:
  * they are chosen when the machine is set up.

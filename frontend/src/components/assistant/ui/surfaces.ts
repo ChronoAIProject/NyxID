@@ -1,5 +1,5 @@
 /*
- * Shared assistant surfaces (DESIGN.md "Assistant redesign" → Themes → Boxes).
+ * Shared assistant surfaces (DESIGN.md "Assistant buttons and boxes").
  * Class strings rather than components, so lists, links and buttons can all
  * take the same surface without an extra wrapper element.
  */

@@ -91,7 +91,7 @@ import { useAuthStore } from "@/stores/auth-store";
 
 export const GROUP_COMPOSER_PLACEHOLDER =
   "Message the group — @mention an agent";
-/** The crew composer's hint, as in the redesign: "Message Shop crew. Type @ to ask one agent". */
+/** The crew composer's hint (DESIGN.md "Crew page"): "Message Shop crew. Type @ to ask one agent". */
 export function groupComposerPlaceholder(name: string | undefined): string {
   return name
     ? translateUi("Message {{name}}. Type @ to ask one agent", { name })
@@ -235,7 +235,7 @@ export function GroupMessageRow({
       aria-label={translateUi("Message from {{value1}}", { value1: title })}
       className="grid grid-cols-[30px_minmax(0,1fr)] items-start gap-2.5"
     >
-      {/* The reply face (DESIGN.md "Assistant redesign" → Crew page): several
+      {/* The reply face (DESIGN.md "Crew page"): several
           agents answer here, so each reply starts with who wrote it. */}
       <button
         type="button"
@@ -505,7 +505,7 @@ function memberNames(members: readonly AssistantGroupMember[]): string {
 
 /**
  * The crew chat's heading, "Title first" like a one-agent chat (DESIGN.md
- * "Assistant redesign"): the crew's name as the heading, and one quiet line
+ * "Crew page"): the crew's name as the heading, and one quiet line
  * under it with the members' faces and names. A crew has one conversation and
  * no thread title, so the crew's name is the title and the line names the
  * agents instead of repeating it. The faces open each agent's details.
@@ -791,7 +791,7 @@ export function GroupRecipientPicker({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        {/* The same 30 px square as the row's plus (DESIGN.md "Assistant redesign"). */}
+        {/* The same 30 px square as the row's plus (DESIGN.md "Crew page"). */}
         <button
           type="button"
           aria-label={translateUi("Add recipient")}

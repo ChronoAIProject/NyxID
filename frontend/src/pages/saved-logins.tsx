@@ -50,7 +50,7 @@ import {
 } from "@/schemas/saved-logins";
 
 /*
- * Saved logins (DESIGN.md "Assistant redesign" → Components → Saved logins):
+ * Saved logins (DESIGN.md "Assistant workspace pages"):
  * one list, the "Keychain". Opening a row shows its details in a side panel
  * whose actions sit in a footer; closing the panel returns focus to the row.
  * Replace and Delete hand over to their own dialogs, which return focus to

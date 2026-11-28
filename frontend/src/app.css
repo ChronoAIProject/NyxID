@@ -144,8 +144,8 @@
   --chart-4: #B388FF;
   --chart-5: #6200EA;
 
-  /* ── Assistant (DESIGN.md "Assistant redesign") ──
-     Named colours the redesigned assistant uses beyond the semantic set.
+  /* ── Assistant (DESIGN.md "Assistant themes") ──
+     Named colours the assistant uses beyond the semantic set.
      Defaults are the day theme; `html.assistant-display.theme-dark` below
      swaps in night. Only assistant components use these names. */
   --color-violet: #9775FA;
@@ -183,7 +183,7 @@
   --color-landing-border-subtle: rgba(90, 42, 241, 0.15);
 }
 
-/* Assistant shadows (DESIGN.md "Assistant redesign" → Themes). They live
+/* Assistant shadows (DESIGN.md "Assistant themes"). They live
    outside @theme on purpose: Tailwind copies a theme shadow's value into its
    class when it builds the CSS, so the night values set under
    `html.assistant-display.theme-dark` would never apply. These utilities read
@@ -199,7 +199,7 @@
 @utility shadow-tint { box-shadow: var(--shadow-tint); }
 @utility shadow-quiet { box-shadow: var(--shadow-quiet); }
 
-/* New agent window (DESIGN.md "Assistant redesign" → New agent window): the
+/* New agent window (DESIGN.md "New agent window"): the
    page behind eases back to 98.6 % while it is open. #root has no height of
    its own, so the 40 % origin is measured on the viewport. */
 @media (min-width: 48rem) and (prefers-reduced-motion: no-preference) {
@@ -340,7 +340,7 @@ html.theme-dark {
 }
 
 /* ───────────────────────────────────────────────────────────────────────
-   Assistant redesign themes (DESIGN.md "Assistant redesign"). `useApplyTheme
+   Assistant themes (DESIGN.md "Assistant themes"). `useApplyTheme
    ("assistant")` adds `assistant-display` to <html>, so these remaps reach
    only the assistant and its portals; Studio keeps the blocks above.
    Day is "Cool clean", night is "Glow". (0,2,1) ties the user's custom
@@ -479,7 +479,7 @@ html:is(.theme-light, .theme-dark) :where(button:not([role="switch"]):not([role=
 
 /* Compact spacing must still leave room for enlarged labels and usable
    pointer targets. The tab strip must contain the same padding as its tabs.
-   `.assistant-ui` controls (the assistant redesign) set fixed heights that
+   `.assistant-ui` controls (the assistant's own controls) set fixed heights that
    already clear the 24 px floor above, so they keep them. */
 html:is(.theme-light, .theme-dark) :where(button:not([role="switch"]):not([role="checkbox"]):not(.assistant-ui), [role="button"]:not(.assistant-ui), [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="tablist"]:not(.assistant-ui), input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
   height: auto;
@@ -1639,7 +1639,7 @@ html.assistant-display [data-chat-index-target] {
   mask-composite: add;
 }
 
-/* Under the floating composer (DESIGN.md "Assistant redesign"): instead of an
+/* Under the floating composer (DESIGN.md "Composer"): instead of an
    opaque band, the transcript fades out behind the frosted composer.
    `--composer-fade` is the composer dock's height. Layers: the scrollbar strip
    stays drawn (add), the edge fades and the composer fade both apply

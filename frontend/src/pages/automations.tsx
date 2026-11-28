@@ -510,7 +510,7 @@ function AutomationsContent() {
 }
 
 /**
- * An automation card (DESIGN.md "Assistant redesign" → Components). The card
+ * An automation card (DESIGN.md "Assistant workspace pages"). The card
  * itself opens the history panel; the switch sits on top of it, outside the
  * button, so each stays its own control. A paused card fades with its switch.
  */

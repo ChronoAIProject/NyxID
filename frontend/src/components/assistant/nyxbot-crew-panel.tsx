@@ -59,7 +59,7 @@ function memberLine(member: AssistantGroupMember, agents: readonly AssistantAgen
 }
 
 /**
- * The crew's side panel (DESIGN.md "Assistant redesign" → Crew page): the
+ * The crew's side panel (DESIGN.md "Crew page"): the
  * crew's name and faces, then its members with the lead marked. A member opens
  * its own chat; one that cannot chat opens its details instead. A crew has a
  * single conversation, so there is no list of crew threads.

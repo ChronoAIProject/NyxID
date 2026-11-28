@@ -19,7 +19,7 @@ export interface GrantPill {
 /** Pills shown before "More"; chosen pills always stay visible. */
 const COLLAPSED = 8;
 
-/** Shared text field look for the assistant's calm forms (DESIGN.md "Assistant redesign"). */
+/** Shared text field look for the assistant's calm forms (DESIGN.md "New agent window"). */
 export const ASSISTANT_FIELD =
   "block w-full rounded-[12px] border border-line-strong bg-field px-3 py-2.5 text-15 text-foreground outline-none transition-[border-color,box-shadow] duration-150 placeholder:text-faint focus:border-violet focus:shadow-[0_0_0_3px_color-mix(in_srgb,var(--color-violet)_22%,transparent)] aria-invalid:border-stop disabled:opacity-60";
 

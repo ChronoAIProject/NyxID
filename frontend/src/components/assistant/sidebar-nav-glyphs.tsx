@@ -2,8 +2,7 @@ import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 /*
- * The assistant sidebar's icons, drawn as in the mockup (DESIGN.md "Assistant
- * redesign" → Components → Sidebar icons). They hold still. Workspace icons
+ * The assistant sidebar's icons (DESIGN.md "Assistant sidebar"). They hold still. Workspace icons
  * use a 1.6 px line; the shape marked `fill` takes a soft violet tint when the
  * row's page is open (set `--nav-glyph-fill` on the icon, see NAV_ICON).
  * Header icons use a 1.75 px line.

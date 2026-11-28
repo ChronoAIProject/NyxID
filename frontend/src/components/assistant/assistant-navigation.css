@@ -1,4 +1,4 @@
-/* The assistant's background (DESIGN.md "Assistant redesign" → Themes): one
+/* The assistant's background (DESIGN.md "Assistant themes"): one
    fixed layer behind the sidebar and the slab so the night glow runs on
    without a seam. Day leaves every glow transparent, showing the plain page.
    The swirl holds still: no full-window motion. */
@@ -34,8 +34,7 @@
   display: none;
   min-height: 0;
   flex-shrink: 0;
-  /* 300 px at every width it shows, as in the mockup (DESIGN.md "Assistant
-     redesign" → Spacing and layout). */
+  /* 300 px at every width it shows (DESIGN.md "Assistant shell"). */
   width: 300px;
   margin-top: 10px;
   margin-bottom: 8px;

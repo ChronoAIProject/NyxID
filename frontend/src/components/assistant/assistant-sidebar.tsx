@@ -118,7 +118,7 @@ function PinnedChatMarker() {
 }
 
 /*
- * Sidebar rows (DESIGN.md "Assistant redesign"): every row's content starts
+ * Sidebar rows (DESIGN.md "Assistant sidebar"): every row's content starts
  * 20 px from the sidebar edge (10 px column padding + 10 px row padding), rows
  * are 14 px text, and the open page tints lilac with a violet icon.
  */

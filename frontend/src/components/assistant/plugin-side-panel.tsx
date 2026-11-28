@@ -12,7 +12,7 @@ export const PLUGIN_ICON_TILE =
   "flex size-10 shrink-0 items-center justify-center rounded-[11px] border border-line bg-box type-body-strong text-muted-foreground";
 
 /**
- * A plugin side panel (DESIGN.md "Assistant redesign"): a floating sheet on
+ * A plugin side panel (DESIGN.md "Side panels"): a floating sheet on
  * the right with the app's icon and name, a scrolling body and an optional
  * footer behind a hairline. It is a Radix dialog, so it traps focus, closes
  * on Escape or a click on the scrim, and hands focus back to the control

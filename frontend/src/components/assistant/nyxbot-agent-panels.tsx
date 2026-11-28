@@ -67,7 +67,7 @@ export function ChannelBadge({ platform }: { readonly platform: string }) {
 
 export function ThreadPanels({ children }: { readonly children: ReactNode }) {
   useUiTranslation();
-  // The header row carries its own 18 px top padding (DESIGN.md "Assistant redesign").
+  // The header row carries its own 18 px top padding (DESIGN.md "Chat heading").
   return (
     <div
       data-chat-thread-panels=""
@@ -226,7 +226,7 @@ export function ThreadHeader({
             </HeaderItem>
           </>
         ) : (
-          // "Title first" (DESIGN.md "Assistant redesign"): the thread title is
+          // "Title first" (DESIGN.md "Chat heading"): the thread title is
           // the page heading, with one quiet line under it naming the agent.
           // The agent's name appears once.
           <HeaderItem className="min-w-0 flex-1 basis-64">

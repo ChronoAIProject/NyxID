@@ -543,9 +543,10 @@ these controls keep their fixed sizes. Every one stays at or above the 24px targ
 
 NyxBot forms use iOS inset grouped lists from
 `components/ui/grouped-list.tsx`: agent details, NyxBot and account settings,
-crew settings, machine settings and the automation editor. Assistant page cards
-use the [assistant boxes](#assistant-buttons-and-boxes) instead. Stack sibling groups with `space-y-6` on the
-`bg-background` canvas. Each group has an optional sentence-case heading in the
+machine settings and the automation editor. The New agent, New crew and Group settings windows use
+open labelled fields instead (see [New agent window](#new-agent-window) and [New crew window](#new-crew-window)),
+and assistant page cards use the [assistant boxes](#assistant-buttons-and-boxes). Stack sibling groups with
+`space-y-6` on the surface that holds them: the panel colour in assistant side panels, `bg-background` elsewhere. Each group has an optional sentence-case heading in the
 group-label role (`text-12 font-medium text-text-tertiary`) above, one
 `rounded-xl bg-card border border-border/50` surface, and an optional footer in
 the helper role (`text-13 font-normal text-text-tertiary`) below. The subtle
@@ -1100,8 +1101,9 @@ The breadcrumb labels in `lib/studio-breadcrumbs.ts` and the command-palette ent
 - **Side panels** slide 32px in from the right with a fade: 300ms in, 200ms out.
 - **The tab pill** slides in 240ms; the Tuned switch thumb in 200ms.
 - **Menus and popovers** grow from the button that opened them (Radix transform origin).
-- **New agent window.** The page behind eases back to 98.6% in 200ms (`html[data-page-push]`, from
-  768px) and eases back on close.
+- **Assistant windows.** While the New agent, New crew or Group settings window is open, the page behind
+  eases back to 98.6% in 200ms (`html[data-page-push]` via `usePagePushBack`, from 768px) and eases back
+  on close.
 - **Still things.** Typing never animates, sidebar icons hold still, and the sky does not move.
 - **Reduced motion** (the system setting, or Settings → Display → Motion) makes every transition and
   animation instant, so slides, folds and the tab pill land in place. The system setting also turns the

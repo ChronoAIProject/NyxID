@@ -29,7 +29,7 @@ const UP_NEXT_ROWS = 3;
 const PENDING_CLASS = "aria-disabled:cursor-not-allowed aria-disabled:opacity-35";
 
 /**
- * A Home section (DESIGN.md "Assistant redesign" → Home): a Host Grotesk
+ * A Home section (DESIGN.md "Assistant Home"): a Host Grotesk
  * heading with an optional faint count, and a text action pulled out by its
  * own padding so its text meets the box edge below.
  */
@@ -430,7 +430,7 @@ function CrewCard({
         className={cn(ASSISTANT_BOX, ASSISTANT_ROW_PRESS, "assistant-ui flex w-full items-center gap-3 px-4 py-3.5 text-left hover:shadow-lift")}
       >
         <AgentAvatarStack agents={group.members} size="lg" max={3} ring="ring-box" />
-        {/* Dev's card content in the redesign's frame: who is in the crew and
+        {/* The crew card (DESIGN.md "Assistant Home"): who is in the crew and
             when it last talked, with a working count when an agent is busy. */}
         <span className="min-w-0 flex-1">
           <span className="flex min-w-0 items-center gap-2">

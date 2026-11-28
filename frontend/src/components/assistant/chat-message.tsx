@@ -728,7 +728,7 @@ function ConversationMessageFooter({
 }
 
 /**
- * The face shown beside each reply (DESIGN.md "Assistant redesign": a 24 px
+ * The face shown beside each reply (DESIGN.md "Chat heading": a 24 px
  * avatar in a 30 px column). Chat pages that talk to one agent provide it;
  * without a provider replies take the full width as before.
  */

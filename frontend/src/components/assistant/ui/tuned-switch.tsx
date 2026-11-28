@@ -3,7 +3,7 @@ import * as SwitchPrimitive from "@radix-ui/react-switch";
 import { cn } from "@/lib/utils";
 
 /*
- * The "Tuned switch" (DESIGN.md "Assistant redesign" → Components → Switches).
+ * The "Tuned switch" (DESIGN.md "Switches").
  * 42 × 24, green when on. The thumb slides in 200 ms on a strong ease-out,
  * stretches toward its next side while pressed, the track darkens on hover,
  * and the focus ring follows the pill. Reduced motion removes the slide.

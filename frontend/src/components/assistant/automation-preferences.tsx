@@ -80,7 +80,7 @@ export function AutomationPreferences({
   variant = "list",
 }: {
   readonly title?: string;
-  /** `strip`: the Automations page's two settings boxes (DESIGN.md "Assistant redesign"). */
+  /** `strip`: the Automations page's two settings boxes (DESIGN.md "Assistant workspace pages"). */
   readonly variant?: "list" | "strip";
 }) {
   useUiTranslation();

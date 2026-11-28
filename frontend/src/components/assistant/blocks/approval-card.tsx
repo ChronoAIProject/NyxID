@@ -62,7 +62,7 @@ function approvalBody(block: ApprovalCardContentBlock, translateUi: typeof trans
   }
 }
 
-/** "What kind" in plain words (DESIGN.md "Assistant redesign" → Approval cards). */
+/** "What kind" in plain words (DESIGN.md "Approval cards"). */
 const KIND_LABEL: Record<ApprovalKind, string> = {
   look: "Only looks",
   change: "Makes a change",

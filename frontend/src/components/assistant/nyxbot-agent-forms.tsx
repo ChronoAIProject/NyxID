@@ -517,8 +517,7 @@ export function usePagePushBack(active = true) {
 }
 
 /**
- * Create a specialist ("Calm form", DESIGN.md "Assistant redesign" → New
- * agent window). The visible Name is the display name; the @handle the API
+ * Create a specialist ("Calm form", DESIGN.md "New agent window"). The visible Name is the display name; the @handle the API
  * needs follows it until edited under More options.
  */
 export function NewAgentDialog({

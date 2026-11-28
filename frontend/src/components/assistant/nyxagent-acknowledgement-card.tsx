@@ -106,8 +106,8 @@ export function NyxAgentAcknowledgementCard({
   }
 
   const remainingMs = Date.parse(acknowledgement.expires_at) - now;
-  // The same look as an approval card (DESIGN.md "Assistant redesign" →
-  // Approval cards): main action first, then Deny, then the reassurance.
+  // The same look as an approval card (DESIGN.md "Approval cards"): main
+  // action first, then Deny, then the reassurance.
   const actions = <div className="flex flex-wrap items-center gap-2">
     <AssistantButton size="sm" disabled={deciding} onClick={() => void decide("allow")}>
       <Check aria-hidden />{translateUi("Allow")}</AssistantButton>

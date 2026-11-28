@@ -27,7 +27,7 @@ export function NextStepCards({
   readonly className?: string;
   /**
    * `cards` (first-run intro) gives each step its own box; `list` (Home,
-   * DESIGN.md "Assistant redesign") puts every step in one list box.
+   * DESIGN.md "Assistant Home") puts every step in one list box.
    */
   readonly variant?: "cards" | "list" | "chips";
 }) {

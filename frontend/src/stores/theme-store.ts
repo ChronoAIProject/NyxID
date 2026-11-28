@@ -58,7 +58,7 @@ export type SidebarMode = "expanded" | "collapsed" | "hover";
 export type SidebarId = "dashboard" | "assistant";
 
 export const SIDEBAR_WIDTH = { min: 180, max: 360, default: 200 } as const;
-/** The assistant sidebar opens at 240 px (DESIGN.md "Assistant redesign"). */
+/** The assistant sidebar opens at 240 px (DESIGN.md "Assistant sidebar"). */
 export const ASSISTANT_SIDEBAR_DEFAULT = 240;
 export const CHAT_CONTENT_WIDTH = { min: 520, max: 1600, default: 758 } as const;
 export const COMPOSER_MAX_HEIGHT = { min: 64, max: 1600, default: 92 } as const;

@@ -598,7 +598,7 @@ export function UploadComposer({ scope, onSend, onVoice, onVoiceSettings, onVoic
                   disabled={locked || files.length >= 10}
                   onClick={() => input.current?.click()}
                 >
-                  {/* The chat row's plus, as in the redesign's composer. */}
+                  {/* The chat row's plus (DESIGN.md "Composer"). */}
                   <Plus aria-hidden className="size-4" />
                 </Button>
               </TooltipTrigger>

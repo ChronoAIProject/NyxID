@@ -5,7 +5,7 @@ import { Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 /*
- * Assistant buttons (DESIGN.md "Assistant redesign" → Themes → Buttons).
+ * Assistant buttons (DESIGN.md "Assistant buttons and boxes").
  * - tint: the main action. Soft violet by day, dim violet glass by night.
  * - quiet: second actions. Soft grey by day, faint glass by night.
  * - text: a text button that sits at the end of a heading row.

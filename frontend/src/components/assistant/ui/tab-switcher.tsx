@@ -3,7 +3,7 @@ import * as TabsPrimitive from "@radix-ui/react-tabs";
 import { cn } from "@/lib/utils";
 
 /*
- * Tab switcher (DESIGN.md "Assistant redesign" → Components → Tab switchers):
+ * Tab switcher (DESIGN.md "Tabs"):
  * an outlined track with a violet pill that slides to the chosen option.
  * One look on every assistant page. Radix supplies the tab roles, arrow-key
  * movement and the panel wiring; this file supplies the track and the pill.
@@ -114,7 +114,7 @@ export const AssistantTab = React.forwardRef<
     className={cn(
       "assistant-ui relative z-[1] h-8 cursor-pointer rounded-full px-[18px] whitespace-nowrap type-secondary text-muted-foreground transition-[color,transform] duration-150 ease-out",
       "hover:text-foreground active:scale-[0.97] active:duration-100",
-      // Selected: 500 and the tint colour; unselected stays 400 (DESIGN.md "Assistant redesign").
+      // Selected: 500 and the tint colour; unselected stays 400 (DESIGN.md "Tabs").
       "data-[state=active]:type-secondary-emphasis data-[state=active]:text-tint-foreground",
       "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep",
       "disabled:cursor-not-allowed disabled:opacity-35",
