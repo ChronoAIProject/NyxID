@@ -1333,7 +1333,10 @@ dim-to-focus scrim) and `usePagePushBack`, the 24px title with one short line un
 Fields, top to bottom: Name, Ownership (a full-width select), the "Invite other people" switch box when
 collaboration is available, "Agents (n of 8)" as a checklist with the routing note under it, and
 Participants for organization crews. The shared save bar keeps its change review and takes the window's
-colour. Crew settings keep their grouped-form layout.
+colour. Group settings (a crew's settings icon) use the same window and push-back: Name, the agent
+checklist with the routing and removal notes under it, Lead agent and Participants for organization
+crews, and "Group actions" (a named section with Leave group and Delete as quiet buttons, Delete still
+asking for confirmation).
 
 ---
 

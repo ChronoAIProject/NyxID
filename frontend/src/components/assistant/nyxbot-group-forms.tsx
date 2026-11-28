@@ -34,11 +34,6 @@ import {
   GroupedSelectTrigger as SelectTrigger,
 } from "@/components/ui/grouped-list";
 import {
-  GroupedField,
-  GroupedLabel,
-  GroupedMessage,
-} from "@/components/ui/grouped-fields";
-import {
   GroupedDialog,
   GroupedDialogContent,
 } from "@/components/ui/grouped-dialog";
@@ -47,6 +42,7 @@ import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { ASSISTANT_WINDOW, usePagePushBack } from "./nyxbot-agent-forms";
 import { ASSISTANT_FIELD } from "./grant-pills";
 import { SelectTrigger as FieldSelectTrigger } from "@/components/ui/select";
+import { AssistantButton } from "./ui/button";
 import { TunedSwitch } from "./ui/tuned-switch";
 import { ChangeReview } from "@/components/ui/change-review";
 import {
@@ -81,6 +77,12 @@ import {
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
 }
+
+/**
+ * New crew and Group settings share the New agent window. The shared save bar
+ * paints the page colour; in these windows it takes the window's.
+ */
+const CREW_WINDOW = cn(ASSISTANT_WINDOW, "[&_[data-grouped-save-bar]]:border-line [&_[data-grouped-save-bar]]:bg-[#F5F6F8] dark:[&_[data-grouped-save-bar]]:bg-panel md:[&_[data-grouped-save-bar]]:px-5");
 
 export const GROUP_ROUTING_COPY =
   "Messages go to the recipients shown in the composer: the agents you " +
@@ -365,33 +367,34 @@ function GroupFields({
         control={form.control}
         name="name"
         render={({ field }) => (
-          <GroupedList title={translateUi("Profile")}>
-            <GroupedField>
-              <GroupedLabel>{translateUi("Name")}</GroupedLabel>
-              <FormControl>
-                <Input
-                  placeholder={translateUi("Launch crew")}
-                  autoComplete="off"
-                  maxLength={ASSISTANT_GROUP_NAME_MAX}
-                  {...field}
-                />
-              </FormControl>
-              <GroupedMessage />
-            </GroupedField>
-          </GroupedList>
+          <FormItem className="space-y-0">
+            <FormLabel data-label-size="assistant" className="mb-2 block text-foreground">{translateUi("Name")}</FormLabel>
+            <FormControl>
+              <input
+                className={ASSISTANT_FIELD}
+                placeholder={translateUi("Launch crew")}
+                autoComplete="off"
+                maxLength={ASSISTANT_GROUP_NAME_MAX}
+                {...field}
+              />
+            </FormControl>
+            <FormMessage className="mt-1.5" />
+          </FormItem>
         )}
       />
       <FormField
         control={form.control}
         name="member_agent_ids"
         render={({ field }) => (
-          <FormItem>
+          <FormItem className="space-y-0">
             <AgentPicker
+              window
               rows={rows}
               value={field.value}
               onChange={field.onChange}
               footer={
                 <>
+                  <span className="block">{translateUi(GROUP_ROUTING_COPY)}</span>
                   {memberFooter}
                   <FormMessage className="text-13" />
                 </>
@@ -455,8 +458,7 @@ export function NewGroupDialog({
     >
       <GroupedDialogContent
         scrollMode="body"
-        // The shared save bar paints the page colour; here it takes the window's.
-        className={cn(ASSISTANT_WINDOW, "[&_[data-grouped-save-bar]]:border-line [&_[data-grouped-save-bar]]:bg-[#F5F6F8] dark:[&_[data-grouped-save-bar]]:bg-panel md:[&_[data-grouped-save-bar]]:px-5")}
+        className={CREW_WINDOW}
       >
         {/* The New agent window's frame and field language (DESIGN.md "New crew window"). */}
         <div className="shrink-0 pr-10 pb-1.5 md:px-5 md:pt-5 md:pr-14">
@@ -608,6 +610,7 @@ export function GroupSettingsDialog({
   });
   const members = form.watch("member_agent_ids");
   const busy = update.isPending || remove.isPending;
+  usePagePushBack(open);
   const changes = () => describeChanges({ ...form.formState.defaultValues, member_agent_ids: group.members.map((member) => member.id) }, form.getValues(), [
     { key: "name", label: "Name" },
     { key: "member_agent_ids", label: "Agents", list: (value) => changeList(value).map((id) => { const agent = agents.find((agent) => agent.id === id); return agent ? agentTitle(agent) : group.members.find((member) => member.id === id)?.name || "Unavailable agent"; }) },
@@ -663,18 +666,22 @@ export function GroupSettingsDialog({
           if (!busy) onOpenChange(next);
         }}
       >
-        <GroupedDialogContent scrollMode="body" className="md:max-w-md">
-          <DialogHeader className="shrink-0 pr-6">
-            <DialogTitle>{translateUi("Group settings")}</DialogTitle>
-            <DialogDescription>{translateUi(GROUP_ROUTING_COPY)}</DialogDescription>
-          </DialogHeader>
+        <GroupedDialogContent scrollMode="body" className={CREW_WINDOW}>
+          <div className="shrink-0 pr-10 pb-1.5 md:px-5 md:pt-5 md:pr-14">
+            <DialogPrimitive.Title className="type-assistant-dialog-title text-foreground">
+              {translateUi("Group settings")}
+            </DialogPrimitive.Title>
+            <DialogPrimitive.Description className="mt-1.5 type-body text-muted-foreground">
+              {translateUi("Rename it, change its agents, or delete it.")}
+            </DialogPrimitive.Description>
+          </div>
           <Form {...form}>
             <form
               aria-label={translateUi("Group settings")}
               noValidate
               onSubmit={form.handleSubmit(save)}
             >
-              <DialogBody className="space-y-6 pb-4">
+              <DialogBody className="space-y-5 pt-4 pb-[18px] md:px-5">
                 {org ? (
                   <GroupedList
                     title={translateUi("Ownership")}
@@ -687,7 +694,7 @@ export function GroupSettingsDialog({
                     <GroupedRow title={group.owner?.name} />
                   </GroupedList>
                 ) : null}
-                <fieldset disabled={!canManage} className="min-w-0 space-y-6">
+                <fieldset disabled={!canManage} className="min-w-0 space-y-5">
                   <GroupFields
                     form={form}
                     rows={pickerRows(agents.filter((agent) => org ? agent.owner_id === org : true), group)}
@@ -698,18 +705,13 @@ export function GroupSettingsDialog({
                   {org ? (
                     <>
                       <GroupParticipantPicker org={org} value={form.watch("participant_user_ids") ?? []} onChange={(ids) => form.setValue("participant_user_ids", ids)} />
-                      <GroupedList title={translateUi("Routing")}>
-                        <GroupedRow>
-                          <Label
-                            htmlFor="group-lead"
-                            className="flex-1"
-                          >{translateUi("Lead agent")}</Label>
-                          <Select value={form.watch("lead_agent_id")} onValueChange={(id) => form.setValue("lead_agent_id", id)}>
-                            <SelectTrigger id="group-lead"><SelectValue /></SelectTrigger>
-                            <SelectContent>{agents.filter((agent) => members.includes(agent.id)).map((agent) => <SelectItem key={agent.id} value={agent.id}>{agentTitle(agent)}</SelectItem>)}</SelectContent>
-                          </Select>
-                        </GroupedRow>
-                      </GroupedList>
+                      <div>
+                        <Label htmlFor="group-lead" data-label-size="assistant" className="mb-2 block text-foreground">{translateUi("Lead agent")}</Label>
+                        <Select value={form.watch("lead_agent_id")} onValueChange={(id) => form.setValue("lead_agent_id", id)}>
+                          <FieldSelectTrigger id="group-lead" className="h-11 rounded-[12px] border-line-strong bg-field px-3 py-0 text-foreground focus-visible:border-violet focus-visible:shadow-[0_0_0_3px_color-mix(in_srgb,var(--color-violet)_22%,transparent)]"><SelectValue /></FieldSelectTrigger>
+                          <SelectContent>{agents.filter((agent) => members.includes(agent.id)).map((agent) => <SelectItem key={agent.id} value={agent.id}>{agentTitle(agent)}</SelectItem>)}</SelectContent>
+                        </Select>
+                      </div>
                     </>
                   ) : null}
                 </fieldset>
@@ -731,53 +733,38 @@ export function GroupSettingsDialog({
                     </GroupedRow>}</ChangeReview>
                   </GroupedList>
                 )}
-                <GroupedList
-                  title={translateUi("Group actions")}
-                  footer={
-                    <>
-                      {org && (
-                        <p>{translateUi("The creator or a participating Admin must remain. Leaving as the last participant deletes the group. Wait for your running turns to finish before leaving or being removed.")}</p>
-                      )}
-                      {canManage && (
-                        <p>{translateUi("Delete removes the group and its messages. Your agents and their own threads stay.")}</p>
-                      )}
-                    </>
-                  }
-                >
-                  {org && (
-                    <GroupedRow asChild interactive>
-                      <button
+                <section aria-labelledby="group-actions-label">
+                  <h3 id="group-actions-label" className="mb-2 type-assistant-row-title text-foreground">{translateUi("Group actions")}</h3>
+                  <div className="flex flex-wrap gap-2">
+                    {org && (
+                      <AssistantButton type="button" variant="deny" disabled={busy} onClick={() => void leaveGroup()}>
+                        {translateUi("Leave group")}
+                      </AssistantButton>
+                    )}
+                    {canManage && (
+                      <AssistantButton
                         type="button"
-                        className="text-destructive"
-                        disabled={busy}
-                        onClick={() => void leaveGroup()}
-                      >{translateUi("Leave group")}</button>
-                    </GroupedRow>
-                  )}
-                  {canManage && (
-                    <GroupedRow asChild interactive>
-                      <button
-                        type="button"
-                        className="text-destructive"
+                        variant="deny"
                         disabled={busy}
                         onClick={() => {
                           setError(undefined);
                           setConfirmDelete(true);
                         }}
-                      >{translateUi("Delete")}</button>
-                    </GroupedRow>
+                      >{translateUi("Delete")}</AssistantButton>
+                    )}
+                  </div>
+                  {org && (
+                    <p className="mt-2 type-secondary text-faint">{translateUi("The creator or a participating Admin must remain. Leaving as the last participant deletes the group. Wait for your running turns to finish before leaving or being removed.")}</p>
                   )}
-                </GroupedList>
+                  {canManage && (
+                    <p className="mt-2 type-secondary text-faint">{translateUi("Delete removes the group and its messages. Your agents and their own threads stay.")}</p>
+                  )}
+                </section>
                 {error ? (
-                  <GroupedList
-                    footer={
-                      <p role="alert" className="text-destructive">
-                        {translateUi(error)}
-                      </p>
-                    }
-                  >
-                    <GroupedRow title={translateUi("Group could not be saved")} />
-                  </GroupedList>
+                  <div role="alert" className="rounded-xl bg-stop-soft px-3.5 py-3 text-stop">
+                    <p className="type-secondary-strong">{translateUi("Group could not be saved")}</p>
+                    <p className="type-secondary">{translateUi(error)}</p>
+                  </div>
                 ) : null}
               </DialogBody>
               <GroupedDialogActions

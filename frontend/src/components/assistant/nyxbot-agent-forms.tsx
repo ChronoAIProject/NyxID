@@ -502,8 +502,9 @@ export const ASSISTANT_WINDOW = cn(
  * where a `body:has()` rule would make the browser re-check the whole page on
  * every update. On close it eases back, then the attribute goes.
  */
-export function usePagePushBack() {
+export function usePagePushBack(active = true) {
   useEffect(() => {
+    if (!active) return;
     const root = document.documentElement;
     root.dataset.pagePush = "open";
     return () => {
@@ -512,7 +513,7 @@ export function usePagePushBack() {
         if (root.dataset.pagePush === "closed") delete root.dataset.pagePush;
       }, 250);
     };
-  }, []);
+  }, [active]);
 }
 
 /**
