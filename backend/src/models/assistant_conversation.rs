@@ -449,6 +449,9 @@ pub struct EngineWorkerInstance {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StreamReply {
+    /// Actual producing request; absence is the retained foreground expectation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_key: Option<String>,
     /// Exact retained permission identity; absent on ordinary/historical streams.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_authority: Option<String>,

@@ -148,21 +148,42 @@ pub async fn attempt(
         } else {
             filter.insert("active_turn.restart_admission.window", bson::Bson::Null);
         }
-        let context = (db, row, &filter, &update, expected_window);
+        let context = (
+            db,
+            row,
+            &filter,
+            &update,
+            expected_window,
+            enrolled,
+            request_key,
+        );
         super::transaction_service::run_db_only(
             db,
             &context,
-            |session, (db, row, filter, update, expected_window)| {
+            |session, (db, row, filter, update, expected_window, enrolled, request_key)| {
                 Box::pin(async move {
-                    super::assistant_turn_restart::fence_recovery_in_session(
+                    let current = super::assistant_turn_restart::fence_recovery_in_session(
                         db,
                         session,
                         row,
                         *expected_window,
                     )
                     .await?;
+                    let mut update = (*update).clone();
+                    if *enrolled
+                        && current
+                            .active_turn
+                            .as_ref()
+                            .is_some_and(|turn| turn.reply.is_some())
+                    {
+                        update
+                            .get_document_mut("$set")
+                            .map_err(|_| crate::errors::AppError::AssistantTurnRequired)?
+                            .insert("active_turn.reply.window_key", *request_key);
+                        update.insert("$unset", doc! {"active_turn.reply.upstream": ""});
+                    }
                     db.collection::<bson::Document>(COLLECTION_NAME)
-                        .find_one_and_update((*filter).clone(), (*update).clone())
+                        .find_one_and_update((*filter).clone(), update)
                         .return_document(mongodb::options::ReturnDocument::After)
                         .projection(doc! {"active_turn.engine_attempts": 1})
                         .session(session)
@@ -232,9 +253,13 @@ pub fn accepted<'a>(
                 &context,
                 |session, (db, row, key, accepted)| {
                     Box::pin(async move {
-                        super::assistant_turn_restart::fence_recovery_in_session(
+                        let current = super::assistant_turn_restart::fence_recovery_in_session(
                             db, session, row, *key,
                         ).await?;
+                        let completed_wait = current.active_turn.as_ref()
+                            .filter(|turn| turn.waiting_for_capacity)
+                            .and_then(|turn| turn.capacity_wait_started_at)
+                            .is_some_and(|started| accepted_at.timestamp_millis() > started.timestamp_millis());
                         let mut filter = WorkerFence::matching(
                             row, doc! {"active_turn.stop_requested": false},
                         )?;
@@ -263,7 +288,7 @@ pub fn accepted<'a>(
                         let turn = saved.active_turn.as_ref()
                             .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
                         let data = metadata(turn, Utc::now());
-                        if data.capacity_wait_ms.is_some_and(|ms| ms > 0) {
+                        if completed_wait && data.capacity_wait_ms.is_some_and(|ms| ms > 0) {
                             audit_service::log_actor_event_in_transaction(
                                 db, session, &actor(&row.user_id), "assistant_turn_capacity_wait",
                                 json!({
@@ -520,6 +545,55 @@ pub fn capacity_message(wait_ms: Option<u64>) -> String {
 }
 
 /// One write on the first semantic model output, never on every SSE chunk.
+pub(crate) async fn first_output_owned(
+    db: &Database,
+    row: &AssistantConversation,
+    window_key: Option<&str>,
+) -> AppResult<()> {
+    if !super::execution_permission_dispatch::proposals::retained_turn(row) {
+        return first_output(db, row).await;
+    }
+    let turn = row
+        .active_turn
+        .as_ref()
+        .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+    let elapsed = (Utc::now() - turn.started_at).num_milliseconds().max(0);
+    let context = (db, row, window_key, elapsed);
+    let changed = super::transaction_service::run_db_only(
+        db,
+        &context,
+        |session, (db, row, key, elapsed)| {
+            Box::pin(async move {
+                super::assistant_turn_restart::fence_recovery_in_session(db, session, row, *key)
+                    .await?;
+                Ok(db
+                    .collection::<bson::Document>(COLLECTION_NAME)
+                    .update_one(
+                        WorkerFence::matching(
+                            row,
+                            doc! {"active_turn.timing.first_output_ms": null},
+                        )?,
+                        doc! {"$set": {"active_turn.timing.first_output_ms": *elapsed}},
+                    )
+                    .session(session)
+                    .await?
+                    .modified_count
+                    == 1)
+            })
+        },
+    )
+    .await?;
+    if changed {
+        crate::turn_trace::milestone(
+            &turn.turn_id,
+            crate::turn_trace::Stage::FirstOutput,
+            Some(elapsed as u64),
+            None,
+        );
+    }
+    Ok(())
+}
+
 pub async fn first_output(db: &Database, row: &AssistantConversation) -> AppResult<()> {
     let turn = row.active_turn.as_ref().expect("claimed turn");
     let elapsed = (Utc::now() - turn.started_at).num_milliseconds().max(0);

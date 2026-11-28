@@ -539,6 +539,22 @@ async fn settle_review(
         },
     )
     .await?;
+    let text = if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {
+        let Some(saved) = engine::claim_owner_completion(
+            &state.db,
+            &row,
+            &admission.reply_id,
+            admission.window.as_ref().map(|window| window.key.as_str()),
+            &uuid::Uuid::new_v4().to_string(),
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        saved.text
+    } else {
+        text
+    };
     crate::handlers::assistant_team::after_turn_boxed(state.clone(), row, text, error).await;
     Ok(())
 }

@@ -39,6 +39,14 @@ mod bootstrap;
 mod card_binding;
 pub use bootstrap::{begin_model_attempt, finish_model_attempt};
 #[cfg(test)]
+pub(crate) async fn observe_model_refusal_for_test(
+    db: &Database,
+    chat: &acks::ChatAuthority,
+    card: &crate::models::assistant_acknowledgement::AssistantAcknowledgement,
+) -> AppResult<()> {
+    bootstrap::observe_model_callback(db, chat, Some(&acks::refusal(card))).await
+}
+#[cfg(test)]
 pub(crate) use card_binding::publish as publish_card_binding;
 mod authority;
 pub use authority::{connection_binding, org_card_binding};

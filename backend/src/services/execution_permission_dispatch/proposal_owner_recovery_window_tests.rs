@@ -2,6 +2,9 @@
 use super::*;
 use crate::services::{assistant_engine_worker as workers, assistant_turn_restart as restart};
 
+#[path = "proposal_owner_stream_request_tests.rs"]
+mod accepted_streams;
+
 struct WindowFixture {
     f: Fixture,
     row: AssistantConversation,

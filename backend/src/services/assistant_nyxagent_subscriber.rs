@@ -168,14 +168,42 @@ fn before_admission(
         .all(|field| value.get(*field).is_some_and(Value::is_null))
 }
 
+async fn validate_request(
+    state: &AppState,
+    row: &AssistantConversation,
+    key: &str,
+) -> Result<AssistantConversation, TurnError> {
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        super::super::assistant_turn_restart::validate_replay(&state.db, row, Some(key)),
+    )
+    .await
+    .map_err(|_| {
+        window_guard_error(
+            row,
+            AppError::Internal("Retained authority validation timed out".into()),
+        )
+    })?
+    .map_err(|error| window_guard_error(row, error))
+}
+
 async fn confirm(
     state: &AppState,
     row: &AssistantConversation,
     key: &str,
 ) -> Result<(), TurnError> {
-    if super::super::assistant_turn_restart::confirm_window(&state.db, row, key)
-        .await
-        .map_err(|error| window_guard_error(row, error))?
+    if tokio::time::timeout(
+        Duration::from_secs(3),
+        super::super::assistant_turn_restart::confirm_window(&state.db, row, key),
+    )
+    .await
+    .map_err(|_| {
+        window_guard_error(
+            row,
+            AppError::Internal("Retained confirmation timed out".into()),
+        )
+    })?
+    .map_err(|error| window_guard_error(row, error))?
     {
         Ok(())
     } else if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
@@ -194,21 +222,19 @@ pub(super) async fn resolve_budget_window(
     policy: Option<BillingRoutePolicy>,
     key: &str,
 ) -> Result<(), TurnError> {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        let filter = engine::WorkerFence::matching(
-            row,
-            doc! {
-                "active_turn.stop_requested":false, "active_turn.restart_admission.window.key":key,
-                "active_turn.restart_admission.credential_ended":{"$ne":true},
-            },
-        )
-        .map_err(|_| unknown())?;
-        let retained = super::super::execution_permission_dispatch::proposals::retained_turn(row);
-        let current = if retained {
-            super::super::assistant_turn_restart::validate_replay(&state.db, row, Some(key))
-                .await
-                .map_err(|error| window_guard_error(row, error))?
-        } else {
+    let filter = engine::WorkerFence::matching(
+        row,
+        doc! {
+            "active_turn.stop_requested":false, "active_turn.restart_admission.window.key":key,
+            "active_turn.restart_admission.credential_ended":{"$ne":true},
+        },
+    )
+    .map_err(|_| unknown())?;
+    let retained = super::super::execution_permission_dispatch::proposals::retained_turn(row);
+    let current = if retained {
+        validate_request(state, row, key).await?
+    } else {
+        tokio::time::timeout(Duration::from_secs(3), async {
             state
                 .db
                 .collection::<AssistantConversation>(
@@ -216,31 +242,32 @@ pub(super) async fn resolve_budget_window(
                 )
                 .find_one(filter)
                 .await
-                .map_err(|_| unknown())?
-                .ok_or_else(unknown)?
-        };
-        #[cfg(test)]
-        super::super::execution_permission_dispatch::proposals::resume_boundary(
-            &state.db,
-            row,
-            "before_budget_lookup",
-        )
-        .await;
-        let current = if super::super::execution_permission_dispatch::proposals::retained_turn(row)
-        {
-            super::super::assistant_turn_restart::validate_replay(&state.db, row, Some(key))
-                .await
-                .map_err(|error| window_guard_error(row, error))?
-        } else {
-            current
-        };
-        let active = current.active_turn.as_ref().ok_or_else(unknown)?;
-        let admission = active.restart_admission.as_ref().ok_or_else(unknown)?;
-        let window = admission.window.as_ref().ok_or_else(unknown)?;
-        let deployment = admission.reattach.as_ref().ok_or_else(unknown)?;
-        if window.terminal {
-            return Ok(());
-        }
+        })
+        .await
+        .map_err(|_| unknown())?
+        .map_err(|_| unknown())?
+        .ok_or_else(unknown)?
+    };
+    #[cfg(test)]
+    super::super::execution_permission_dispatch::proposals::resume_boundary(
+        &state.db,
+        row,
+        "before_budget_lookup",
+    )
+    .await;
+    let current = if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
+        validate_request(state, row, key).await?
+    } else {
+        current
+    };
+    let active = current.active_turn.as_ref().ok_or_else(unknown)?;
+    let admission = active.restart_admission.as_ref().ok_or_else(unknown)?;
+    let window = admission.window.as_ref().ok_or_else(unknown)?;
+    let deployment = admission.reattach.as_ref().ok_or_else(unknown)?;
+    if window.terminal {
+        return Ok(());
+    }
+    let value = tokio::time::timeout(Duration::from_secs(3), async {
         let response = request(
             state,
             egress,
@@ -260,31 +287,29 @@ pub(super) async fn resolve_budget_window(
         if !response.status().is_success() {
             return Err(unknown());
         }
-        let value = envelope(response).await?;
-        let absent = value["status"] == "not_found"
-            && before_admission(&value, window, &current, active, admission.version);
-        let failed_budget = value["status"] == "failed"
-            && identity(&value, credential)
-                .and_then(|binding| terminal_snapshot(&value, &binding).ok())
-                .and_then(|result| result.error)
-                .is_some_and(|error| {
-                    matches!(error.code, "tool_budget_exhausted" | "turn_timeout")
-                });
-        if !absent && !failed_budget {
-            return Err(unknown());
-        }
-        #[cfg(test)]
-        super::super::execution_permission_dispatch::proposals::resume_boundary(
-            &state.db,
-            row,
-            "before_budget_confirmation",
-        )
-        .await;
-        // Confirm against the original authority, never the refreshed snapshot.
-        confirm(state, row, key).await
+        envelope(response).await
     })
     .await
-    .map_err(|_| unknown())?
+    .map_err(|_| unknown())??;
+    let absent = value["status"] == "not_found"
+        && before_admission(&value, window, &current, active, admission.version);
+    let failed_budget = value["status"] == "failed"
+        && identity(&value, credential)
+            .and_then(|binding| terminal_snapshot(&value, &binding).ok())
+            .and_then(|result| result.error)
+            .is_some_and(|error| matches!(error.code, "tool_budget_exhausted" | "turn_timeout"));
+    if !absent && !failed_budget {
+        return Err(unknown());
+    }
+    #[cfg(test)]
+    super::super::execution_permission_dispatch::proposals::resume_boundary(
+        &state.db,
+        row,
+        "before_budget_confirmation",
+    )
+    .await;
+    // Confirm against the original authority, never the refreshed snapshot.
+    confirm(state, row, key).await
 }
 
 pub(super) async fn save_refusal(
@@ -373,6 +398,31 @@ pub(super) async fn save_refusal(
     Ok(refusal)
 }
 
+fn require_request(row: &AssistantConversation, target: &InflightWindow) -> Result<(), TurnError> {
+    let active = row.active_turn.as_ref().ok_or_else(unknown)?;
+    let window = active
+        .restart_admission
+        .as_ref()
+        .and_then(|source| source.window.as_ref());
+    let cursor = active
+        .reply
+        .as_ref()
+        .and_then(|reply| reply.upstream.as_ref());
+    if window.is_none_or(|window| window.key != target.key)
+        || cursor.is_some_and(|cursor| cursor.window_key != target.key)
+        || target.response.as_ref().is_some_and(|response| {
+            active
+                .running_response
+                .as_ref()
+                .is_some_and(|current| current != response)
+                || cursor.is_some_and(|cursor| cursor.response_id != response.response_id)
+        })
+    {
+        return Err(window_guard_error(row, AppError::AssistantTurnRequired));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn reconnect(
     state: &AppState,
@@ -385,21 +435,39 @@ pub(super) async fn reconnect(
     block: &str,
     partial: &mut String,
 ) -> Result<TurnResult, TurnError> {
-    let mut saved = state
-        .db
-        .collection::<AssistantConversation>(crate::models::assistant_conversation::COLLECTION_NAME)
-        .find_one(
-            engine::WorkerFence::matching(row, doc! {"active_turn.stop_requested":false})
+    let target = events
+        .inflight
+        .as_ref()
+        .ok_or_else(|| window_guard_error(row, AppError::AssistantTurnRequired))?
+        .clone();
+    let mut saved = if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
+        super::super::assistant_turn_restart::validate_replay(&state.db, row, Some(&target.key))
+            .await
+            .map_err(|error| window_guard_error(row, error))?
+    } else {
+        state
+            .db
+            .collection::<AssistantConversation>(
+                crate::models::assistant_conversation::COLLECTION_NAME,
+            )
+            .find_one(
+                engine::WorkerFence::matching(
+                    row,
+                    doc! {"active_turn.stop_requested":false,
+                    "active_turn.restart_admission.window.key": &target.key},
+                )
                 .map_err(|_| unknown())?,
-        )
-        .await
-        .map_err(|error| window_guard_error(row, error.into()))?
-        .ok_or_else(|| window_guard_error(row, AppError::AssistantTurnRequired))?;
+            )
+            .await
+            .map_err(|error| window_guard_error(row, error.into()))?
+            .ok_or_else(|| window_guard_error(row, AppError::AssistantTurnRequired))?
+    };
     if !super::super::execution_permission_dispatch::proposals::retained_identity_matches(
         row, &saved,
     ) {
         return Err(window_guard_error(row, AppError::AssistantTurnRequired));
     }
+    require_request(&saved, &target)?;
     if let Some(watch) = &events.checkpoint {
         let latest = watch.borrow().clone();
         let replace = saved.active_turn.as_ref().is_some_and(|turn| {
@@ -802,6 +870,15 @@ pub(super) async fn recover(
     recovered_binding: &mut Option<InstructionBinding>,
 ) -> Result<TurnResult, TurnError> {
     let active = row.active_turn.as_ref().ok_or_else(unknown)?;
+    let target = events.inflight.clone().unwrap_or_else(|| InflightWindow {
+        key: window.key.clone(),
+        response: active.running_response.clone(),
+    });
+    if target.key != window.key {
+        return Err(window_guard_error(row, AppError::AssistantTurnRequired));
+    }
+    require_request(row, &target)?;
+    events.inflight = Some(target);
     if !super::super::assistant_stream_checkpoint::window_matches_snapshot(row, active)
         || active.reply.is_some()
             && super::super::assistant_stream_checkpoint::reply_for_snapshot(row, active).is_none()
@@ -853,6 +930,11 @@ pub(super) async fn recover(
             }
             Err(error) => Err(error),
         };
+        if outcome_failure(&result)
+            .is_some_and(|error| error.disposition != engine::TurnFailureDisposition::Ordinary)
+        {
+            return result;
+        }
         let Some(mut plan) = input.follow_up else {
             return result;
         };
@@ -955,12 +1037,26 @@ pub(super) async fn recover(
             )
         } else {
             plan.images.sent(state, &saved).await;
-            if !plan
+            let prepared = match plan
                 .images
-                .prepare(state, egress, authority, &saved, credential, policy)
+                .prepare(
+                    state,
+                    egress,
+                    authority,
+                    &saved,
+                    credential,
+                    policy,
+                    Some(window.key.as_str()),
+                )
                 .await
-                .unwrap_or(false)
             {
+                Ok(prepared) => prepared,
+                Err(error) if error.disposition != engine::TurnFailureDisposition::Ordinary => {
+                    return Err(error);
+                }
+                Err(_) => false,
+            };
+            if !prepared {
                 return Ok(result);
             }
             images::renew(state, &saved, session_id, events, plan.images.rounds).await?;
@@ -1125,6 +1221,23 @@ pub(super) async fn replace_window_for_test(
     Ok(next)
 }
 
+#[cfg(test)]
+pub(super) async fn image_base_for_test(
+    state: &AppState,
+    row: &AssistantConversation,
+) -> Result<Option<String>, TurnError> {
+    let window = row
+        .active_turn
+        .as_ref()
+        .and_then(|turn| turn.restart_admission.as_ref())
+        .and_then(|source| source.window.as_ref())
+        .ok_or_else(unknown)?;
+    Ok(Input::open(state, row, window)
+        .await?
+        .follow_up
+        .and_then(|plan| plan.base_text))
+}
+
 struct RecoveredWindow {
     result: TurnResult,
     key: String,
@@ -1155,10 +1268,13 @@ async fn recover_window(
         return Err(unknown());
     }
     let mut key = window.key.clone();
-    events.inflight = Some(InflightWindow {
-        key: key.clone(),
-        response: active.running_response.clone(),
-    });
+    let target = events
+        .inflight
+        .as_ref()
+        .filter(|target| target.key == key)
+        .ok_or_else(|| window_guard_error(row, AppError::AssistantTurnRequired))?
+        .clone();
+    require_request(row, &target)?;
     let mut accepted = window.accepted;
     let redact = |text: &str| input.redact(text, credential);
     let prior = super::super::assistant_stream_checkpoint::reply_for_snapshot(row, active);
@@ -1176,12 +1292,17 @@ async fn recover_window(
         .filter(|_| restored.is_some())
         .map(|cursor| cursor.sequence);
     let mut output = restored.unwrap_or_default();
-    let mut expected = cursor.map(|cursor| cursor.response_id.clone()).or_else(|| {
-        active
-            .running_response
-            .as_ref()
-            .map(|running| running.response_id.clone())
-    });
+    let mut expected = target
+        .response
+        .as_ref()
+        .map(|response| response.response_id.clone())
+        .or_else(|| cursor.map(|cursor| cursor.response_id.clone()))
+        .or_else(|| {
+            active
+                .running_response
+                .as_ref()
+                .map(|running| running.response_id.clone())
+        });
     let deadline = tokio::time::Instant::now() + turn_remaining(row);
     let destination = || {
         Some(contract::NyxAgentDestination(
@@ -1491,15 +1612,30 @@ async fn recover_window(
                         doc! {"$gt":mongodb::bson::DateTime::now()},
                     );
                 }
-                filter.insert(
-                    "active_turn.restart_admission.window.accepted",
-                    doc! {"$ne": true},
-                );
+                if absent {
+                    filter.insert(
+                        "active_turn.restart_admission.window.accepted",
+                        doc! {"$ne": true},
+                    );
+                    filter.insert("active_turn.running_response", mongodb::bson::Bson::Null);
+                } else {
+                    // Authenticated not_started/dispatch=none can prove an
+                    // acknowledged response never dispatched. Bind that exact
+                    // response and the absence of any accepted output cursor.
+                    let binding = binding.as_ref().ok_or_else(unknown)?;
+                    filter.insert("active_turn.restart_admission.window.accepted", accepted);
+                    filter.insert("active_turn.reply.upstream", mongodb::bson::Bson::Null);
+                    filter.insert("$and", vec![doc! {"$or": [
+                        {"active_turn.running_response": mongodb::bson::Bson::Null},
+                        {"active_turn.running_response.response_id": &binding.response_id,
+                        "active_turn.running_response.session_id": &binding.session_id,
+                        "active_turn.running_response.credential_api_key_id": &binding.credential_api_key_id},
+                    ]}]);
+                }
                 filter.insert(
                     "active_turn.restart_admission.window.terminal",
                     doc! {"$ne": true},
                 );
-                filter.insert("active_turn.running_response", mongodb::bson::Bson::Null);
                 #[cfg(test)]
                 super::super::execution_permission_dispatch::proposals::resume_boundary(
                     &state.db,

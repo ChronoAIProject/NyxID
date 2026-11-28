@@ -27,6 +27,27 @@ pub(crate) fn matches_snapshot(
     reply: &StreamReply,
 ) -> bool {
     window_matches_snapshot(row, turn)
+        && (!super::execution_permission_dispatch::proposals::retained_turn(row) || {
+            let key = turn
+                .restart_admission
+                .as_ref()
+                .and_then(|source| source.window.as_ref())
+                .map(|window| window.key.as_str());
+            let producing_key = reply.window_key.as_deref().or_else(|| {
+                reply
+                    .upstream
+                    .as_ref()
+                    .map(|cursor| cursor.window_key.as_str())
+            });
+            producing_key == key
+                && reply.upstream.as_ref().is_none_or(|cursor| {
+                    Some(cursor.window_key.as_str()) == key
+                        && turn.running_response.as_ref().is_none_or(|response| {
+                            response.response_id == cursor.response_id
+                                && response.credential_api_key_id == row.credential_api_key_id
+                        })
+                })
+        })
         && super::execution_permission_dispatch::proposals::checkpoint_identity(row, turn)
             .is_ok_and(|expected| expected == reply.retained_authority)
 }
@@ -119,6 +140,12 @@ fn start_inner(
     #[cfg(test)]
     let writes = CHECKPOINT_WRITES.try_with(Clone::clone).ok();
     let (sender, mut receiver) = watch::channel(StreamReply {
+        window_key: retained
+            .as_ref()
+            .and_then(|row| row.active_turn.as_ref())
+            .and_then(|turn| turn.restart_admission.as_ref())
+            .and_then(|source| source.window.as_ref())
+            .map(|window| window.key.clone()),
         retained_authority: identity,
         upstream: None,
         message_id,
@@ -138,6 +165,12 @@ fn start_inner(
                 if reply.cursor <= saved_cursor {
                     continue;
                 }
+                if retained.is_some() && reply.upstream.as_ref().is_some_and(|cursor| {
+                    reply.window_key.as_deref().is_some_and(|key| key != cursor.window_key)
+                }) {
+                    saved_cursor = reply.cursor;
+                    continue;
+                }
                 let Ok(value) = bson::to_bson(&reply) else {
                     continue;
                 };
@@ -147,6 +180,20 @@ fn start_inner(
                     {"active_turn.reply.cursor": {"$exists": false}},
                     {"active_turn.reply.cursor": {"$lt": reply.cursor}}
                 ]});
+                if retained.is_some() {
+                    let producing_key = reply.window_key.as_deref().or_else(|| reply.upstream.as_ref().map(|cursor| cursor.window_key.as_str()));
+                    if let Some(key) = producing_key {
+                        filter.insert("active_turn.restart_admission.window.key", key);
+                    } else {
+                        filter.insert("active_turn.restart_admission.window", bson::Bson::Null);
+                    }
+                    if let Some(cursor) = &reply.upstream {
+                        filter.insert("$and", vec![doc! {"$or": [
+                            {"active_turn.running_response": null},
+                            {"active_turn.running_response.response_id": &cursor.response_id},
+                        ]}]);
+                    }
+                }
                 let write = async {
                     if let Some(row) = &retained {
                         let context = (&db, row, &filter, &value);
@@ -182,7 +229,7 @@ fn start_inner(
                 }
                 match result {
                     Ok(Ok(result)) if result.matched_count == 0 => {
-                        if reply.upstream.is_some() && saved_cursor == 0 {
+                        if retained.is_some() || reply.upstream.is_some() && saved_cursor == 0 {
                             saved_cursor = reply.cursor;
                         } else {
                             break;
@@ -207,6 +254,7 @@ mod tests {
     #[test]
     fn checkpoints_recover_unicode_and_authoritative_text_without_duplicate_deltas() {
         let mut reply = StreamReply {
+            window_key: None,
             retained_authority: None,
             upstream: None,
             message_id: "message".into(),

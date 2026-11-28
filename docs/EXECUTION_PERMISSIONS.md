@@ -703,6 +703,14 @@ cursor or upstream replay metadata. An incompatible checkpoint is withheld as
 a whole, including its cursor; absence of usable text does not prove a request
 never started. A stale or historical markerless retained checkpoint/window
 cannot authorize transcript fallback, decryption or a fresh model request.
+Retained checkpoint writes and projections also bind their producing request
+key and known response to the actual current window. A late delta from request A
+cannot write text or cursor into request B under the same worker/decisions.
+`reply.window_key` records this ownership; a compatible older checkpoint can
+derive it from its existing upstream cursor. A prefix without either proof is
+unavailable when a replay window exists. Authorized window authoring/rotation
+transfers a validated prefix to the new key and clears the predecessor's upstream
+cursor in the same transaction. It does not authorize late predecessor output.
 An authenticated restart offer and successor claim each verify the original
 authority and transfer the checkpoint and window proofs atomically with their
 epoch/worker/claim change. A changed same-ID event cannot acquire that transfer,
@@ -756,6 +764,39 @@ with unchanged worker and decisions. A proved ownership loss stays a permission
 refusal. An operational read/commit failure stays an operational error with its
 stage and no model send or cleanup cancellation inferred from it. Ordinary
 continuation and platform-origin update fences keep their existing paths.
+Normal stream reconnect validates that captured request before loading replay
+input, looking up a response, mutating state or settling. A typed binding refusal
+or operational failure propagates directly; it is not a transport interruption.
+Recoverable transport interruption reattaches only to the same key and known
+response. First-output bookkeeping uses that same authority/window fence.
+
+Authenticated `not_started` with `tool_dispatch: none` can authorize recovery of
+an acknowledged response only for the exact saved request/response and without
+an accepted output cursor. It fences the actual accepted state and either its
+matching running response or response absence before rotation. `not_found`
+retains the stricter unaccepted/no-running-response requirements. Database proof
+and confirmation each have their own bounded deadline; their timeout retains
+operational disposition. The three-second upstream lookup deadline remains
+upstream uncertainty and may use authorized cancellation of the captured request.
+Neither an outstanding model card nor a foreground/persisted optional-image base
+answer consumes a typed authority/operational failure. Those failures cannot
+clear the session as an image fallback or complete an earlier answer. Ordinary
+optional-image failures retain their existing fallback behavior.
+
+Retained terminal receipts carry a completion fingerprint of the original
+admitted authority and exact window or expected absence. The idempotent saved
+reply path validates this fingerprint before accepting a deterministic reply ID
+or shared attempt ID. A predecessor cannot accept a replacement's completed
+message as its own. Terminal publication and `after_turn` use the durable reply
+text and a single claim on that exact receipt; normal runner, direct survivor
+review and orphan settlement share the claim. An ambiguous commit retry of the
+same operation can observe and claim its own saved result, while an already
+claimed receipt cannot launch another handoff. Existing durable channel-delivery
+recovery remains responsible for its saved message/plan. Historical completion
+rows without this ownership proof do not authorize retained terminal replay.
+Capacity acceptance audits only the actual positive wait transition. Repeated
+acknowledgement and immediate later continuations do not re-audit accumulated
+historical wait time.
 Ordinary stream checkpoint and restart behavior remains governed by the chat
 engine contract.
 

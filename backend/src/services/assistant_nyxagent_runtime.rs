@@ -216,8 +216,13 @@ impl Events {
         self.cursor += 1;
         data["event"] = json!(event);
         data["cursor"] = json!(self.cursor);
+        let window_key = self.inflight.as_ref().map(|target| target.key.clone());
         if let Some(checkpoint) = &self.checkpoint {
             checkpoint.send_modify(|reply| {
+                if reply.retained_authority.is_some() && reply.window_key != window_key {
+                    reply.upstream = None;
+                    reply.window_key.clone_from(&window_key);
+                }
                 super::assistant_stream_checkpoint::observe(reply, &data);
                 if upstream.is_some() {
                     reply.upstream = upstream;
@@ -242,6 +247,7 @@ impl Events {
 pub(crate) enum SettledExecution {
     Saved {
         message_id: String,
+        text: String,
         error: Option<TurnError>,
     },
     Deleted,
@@ -270,13 +276,52 @@ where
 {
     let deadline = tokio::time::Instant::now() + settle_for;
     let mut attempt = 0u32;
+    let retained = super::execution_permission_dispatch::proposals::retained_turn(row);
+    let claim = Uuid::new_v4().to_string();
+    let completion_window = events
+        .inflight
+        .as_ref()
+        .map(|target| target.key.as_str())
+        .or_else(|| {
+            row.active_turn
+                .as_ref()
+                .and_then(|turn| turn.restart_admission.as_ref())
+                .and_then(|source| source.window.as_ref())
+                .map(|window| window.key.as_str())
+        });
     let settled = loop {
         match tokio::time::timeout_at(deadline, persist()).await {
             Ok(Ok(error)) => {
-                break SettledExecution::Saved {
-                    message_id: message_id.to_owned(),
-                    error,
-                };
+                if retained {
+                    match tokio::time::timeout_at(
+                        deadline,
+                        engine::claim_owner_completion(
+                            db,
+                            row,
+                            message_id,
+                            completion_window,
+                            &claim,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(saved))) => {
+                            break SettledExecution::Saved {
+                                message_id: saved.id,
+                                text: saved.text,
+                                error,
+                            };
+                        }
+                        Ok(Ok(None)) => return SettledExecution::Relinquished,
+                        _ => {}
+                    }
+                } else {
+                    break SettledExecution::Saved {
+                        message_id: message_id.to_owned(),
+                        text: result.text.clone(),
+                        error,
+                    };
+                }
             }
             // A forced stop or orphan reclaim may already have saved this turn.
             // Database errors remain retryable, never evidence of deletion.
@@ -302,6 +347,7 @@ where
                     Ok(Ok(Some(message))) => {
                         break SettledExecution::Saved {
                             message_id: message.id,
+                            text: message.text,
                             error: message.error_code.as_deref().map(TurnError::new),
                         };
                     }
@@ -334,7 +380,7 @@ where
         "block.completed",
         json!({
             "block_id": block_id,
-            "block": {"type": "text", "block_id": block_id, "text": result.text},
+            "block": {"type": "text", "block_id": block_id, "text": match &settled { SettledExecution::Saved {text, ..} => text, _ => &result.text }},
         }),
     );
     events.emit("message.completed", json!({"message_id": message_id}));
@@ -380,6 +426,14 @@ pub(crate) async fn replace_window_for_test(
     row: &AssistantConversation,
 ) -> Result<String, TurnError> {
     subscriber::replace_window_for_test(state, row).await
+}
+
+#[cfg(test)]
+pub(crate) async fn image_base_for_test(
+    state: &AppState,
+    row: &AssistantConversation,
+) -> Result<Option<String>, TurnError> {
+    subscriber::image_base_for_test(state, row).await
 }
 
 #[cfg(test)]
@@ -1527,10 +1581,10 @@ async fn drive_owner_turn(
     let _ = heartbeat_stop.send(());
     let _ = heartbeat_task.await;
     match settled {
-        SettledExecution::Saved { message_id, error } => Some(OwnerTurnSettlement {
+        SettledExecution::Saved { message_id, error, text } => Some(OwnerTurnSettlement {
             message_id,
             error,
-            text: result.text,
+            text,
         }),
         SettledExecution::Deleted | SettledExecution::Relinquished | SettledExecution::Unconfirmed => None,
     }
@@ -1965,6 +2019,11 @@ pub(crate) async fn execute_owner_turn(
         continuation.as_ref(),
     ))
     .await;
+    if outcome_failure(&outcome)
+        .is_some_and(|error| error.disposition != engine::TurnFailureDisposition::Ordinary)
+    {
+        return outcome;
+    }
     if let Some(fallback) = model_card_fallback(state, &attempt, row, &outcome, partial).await? {
         return Ok(fallback);
     }
@@ -1996,7 +2055,16 @@ pub(crate) async fn execute_owner_turn(
 }
 
 fn allows_fallback(error: &TurnError) -> bool {
-    error.code != "cancelled" && error.upstream_code.as_deref() != Some("executor_lost")
+    error.disposition == engine::TurnFailureDisposition::Ordinary
+        && error.code != "cancelled"
+        && error.upstream_code.as_deref() != Some("executor_lost")
+}
+
+fn outcome_failure(outcome: &Result<TurnResult, TurnError>) -> Option<&TurnError> {
+    match outcome {
+        Err(error) => Some(error),
+        Ok(result) => result.error.as_ref(),
+    }
 }
 
 async fn model_card_fallback(
@@ -2006,6 +2074,11 @@ async fn model_card_fallback(
     outcome: &Result<TurnResult, TurnError>,
     partial: &mut String,
 ) -> Result<Option<TurnResult>, TurnError> {
+    if outcome_failure(outcome)
+        .is_some_and(|error| error.disposition != engine::TurnFailureDisposition::Ordinary)
+    {
+        return Ok(None);
+    }
     let refusal = super::assistant_service_execution::finish_model_attempt(&state.db, attempt, row)
         .await
         .map_err(|_| TurnError::internal("assistant_unavailable", "recovery"))?;
@@ -3617,12 +3690,24 @@ async fn execute_turn_inner(
                 decoded?;
                 if !first_output_recorded && !raw.is_empty() {
                     first_output_recorded = true;
-                    let _ = super::assistant_turn_observability::first_output(&state.db, row).await;
+                    if originally_retained {
+                        super::assistant_turn_observability::first_output_owned(&state.db, row,
+                            turn.restart_admission.as_ref().map(|_| request_key.as_str())).await
+                            .map_err(|error| retained_guard_error(error, "stream"))?;
+                    } else {
+                        let _ = super::assistant_turn_observability::first_output(&state.db, row).await;
+                    }
                 }
                 if let Some(mut created) = decoder.created.take() {
                     created.credential_api_key_id = credential.api_key_id.clone();
                     running_response_id = Some(created.response_id.clone());
                     if let Some(target) = events.inflight.as_mut() { target.response = Some(created.clone()); }
+                    #[cfg(test)]
+                    if originally_retained {
+                        super::execution_permission_dispatch::proposals::resume_boundary(
+                            &state.db, original_row, "before_retained_response_binding",
+                        ).await;
+                    }
                     if !crate::services::assistant_steering::set_running_response_owned(
                         &state.db,
                         row,
@@ -3679,6 +3764,11 @@ async fn execute_turn_inner(
         }
         .await;
         if background && (streamed.is_err() || decoder.terminal.is_none()) {
+            if let Err(error) = streamed
+                && error.disposition != engine::TurnFailureDisposition::Ordinary
+            {
+                return Err(error);
+            }
             return subscriber::reconnect(
                 state, egress, authority, row, credential, policy, events, block_id, partial,
             )
@@ -3784,11 +3874,24 @@ async fn execute_turn_inner(
             tool_images.sent(state, row).await;
             let prepared = if binding.is_some() {
                 match tool_images
-                    .prepare(state, egress, authority, row, credential, policy)
+                    .prepare(
+                        state,
+                        egress,
+                        authority,
+                        row,
+                        credential,
+                        policy,
+                        expected_window.as_deref(),
+                    )
                     .await
                 {
                     Ok(prepared) => prepared,
-                    Err(error) if error.code == "cancelled" => return Err(error),
+                    Err(error)
+                        if error.code == "cancelled"
+                            || error.disposition != engine::TurnFailureDisposition::Ordinary =>
+                    {
+                        return Err(error);
+                    }
                     Err(_) => {
                         tracing::warn!("Optional tool image preparation could not complete");
                         false

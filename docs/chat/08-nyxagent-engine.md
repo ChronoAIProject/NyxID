@@ -1872,7 +1872,14 @@ retain an explicit no-window expectation; a proved background refusal can clear
 that expectation only in the transaction authorizing the downgrade. Saved window
 proofs bind the actual key; older unkeyed retained proofs take the empty local
 terminal path. In-flight cleanup cannot cancel or acknowledge a replacement
-request. Retained scope survives downgrade and event classification loss only to
+request. Normal reconnect, checkpoint storage/history and terminal retry also
+bind the producing request and known response; a replacement under the same
+worker/attempt cannot inherit its output or final handoff. Authorized rotation
+transfers the saved prefix explicitly. Retained database proof deadlines and
+typed failures stay operational through image/card fallback, while genuine
+same-window transport recovery and acknowledged never-dispatched recovery keep
+their supported paths. Terminal publication uses the exact durable completion
+and its single handoff claim. Retained scope survives downgrade and event classification loss only to
 require stricter proof, never to grant model execution. A sorted orphan row that
 loses ownership between scan and offer is skipped without losing earlier or later
 completed rows' post-turn hooks; operational read failures remain errors. See

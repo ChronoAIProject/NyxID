@@ -5652,6 +5652,9 @@ pub(crate) enum SettlementCondition {
     Orphaned(DateTime<Utc>),
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static FAIL_AFTER_OWNER_SETTLEMENT: std::sync::Arc<std::sync::atomic::AtomicBool>; }
+
 pub(crate) async fn finish_turn_inner(
     db: &Database,
     row: &AssistantConversation,
@@ -5662,6 +5665,17 @@ pub(crate) async fn finish_turn_inner(
     condition: SettlementCondition,
 ) -> AppResult<Option<TurnError>> {
     let instruction_binding = instruction_binding.cloned();
+    let completion_key = match &condition {
+        SettlementCondition::WorkerWindow(key) => key.as_deref(),
+        _ => row
+            .active_turn
+            .as_ref()
+            .and_then(|turn| turn.restart_admission.as_ref())
+            .and_then(|source| source.window.as_ref())
+            .map(|window| window.key.as_str()),
+    };
+    let completion_proof =
+        super::execution_permission_dispatch::proposals::completion_identity(row, completion_key)?;
     let turn_id = row
         .active_turn
         .as_ref()
@@ -5695,6 +5709,9 @@ pub(crate) async fn finish_turn_inner(
                     saved_filter.insert("settled_by_attempt.epoch", attempt.epoch);
                     saved_filter.insert("settled_by_attempt.claim_id", &attempt.claim_id);
                 }
+                if let Some(proof) = &completion_proof {
+                    saved_filter.insert("retained_completion.proof", proof);
+                }
                 if let Some(saved) = db
                     .collection::<AssistantMessage>(MESSAGES)
                     .find_one(saved_filter)
@@ -5712,6 +5729,16 @@ pub(crate) async fn finish_turn_inner(
                         error.upstream_code = saved.upstream_error_code.as_deref()
                             .and_then(|code| TurnError::new(code).upstream_code);
                         if let Some(detail) = saved.error_detail.as_ref() {
+                            if completion_proof.is_some() {
+                                error.stage = ["connect", "prepare", "stream", "upstream_response", "capacity", "continuation",
+                                    "permission_resume", "permission_release", "image_prepare", "retained_recovery", "reattach",
+                                    "stop", "shutdown", "turn_deadline", "first_byte", "idle", "no_progress",
+                                    "credential_revocation", "specialist_access", "model_authority", "settlement", "sweep", "claim_deadline", "recovery"]
+                                    .into_iter().find(|stage| *stage == detail.stage).unwrap_or("settlement");
+                                error.http_status = detail.http_status;
+                                error.upstream_request_id = detail.upstream_request_id.clone().map(String::into_boxed_str);
+                                error.response_id = detail.response_id.clone().map(String::into_boxed_str);
+                            }
                             error.metadata = Some(Box::new(crate::models::assistant_message::TurnMetadata {
                                 eligibility_revision: saved.turn_metadata.as_ref().map_or(0, |m| m.eligibility_revision),
                                 channel_text_completeness: Default::default(),
@@ -6073,8 +6100,11 @@ artifact_recovery_target: None,
                 let additional = settled_turn.as_ref()
                     .filter(|_| saved_destinations.is_none())
                     .map_or(&[][..], |turn| turn.also_deliver.as_slice());
-                if attempt.is_some() || !additional.is_empty() || !meta_grants.is_empty() {
+                if attempt.is_some() || !additional.is_empty() || !meta_grants.is_empty() || completion_proof.is_some() {
                     let mut saved = post_turn_reply_document(&message, additional)?;
+                    if let Some(proof) = &completion_proof {
+                        saved.insert("retained_completion", doc! {"proof": proof});
+                    }
                     if !meta_grants.is_empty() {
                         saved.insert(
                             "meta_grants",
@@ -6119,6 +6149,16 @@ artifact_recovery_target: None,
         }
         super::assistant_turn_observability::settled(&log_row, turn, error.as_ref(), Utc::now());
     }
+    #[cfg(test)]
+    if settled.is_some()
+        && FAIL_AFTER_OWNER_SETTLEMENT
+            .try_with(|failure| failure.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+    {
+        return Err(AppError::Internal(
+            "Injected ambiguous owner settlement acknowledgement".into(),
+        ));
+    }
     Ok(error)
 }
 
@@ -6139,6 +6179,32 @@ pub(crate) fn unconfirmed_window(
                 .map(|deployment| deployment.destination_hash.clone()),
         }
     })
+}
+
+/// Only the exact completing request can claim normal terminal publication.
+/// Reusing the same claim after an ambiguous DB result is idempotent.
+pub(crate) async fn claim_owner_completion(
+    db: &Database,
+    row: &AssistantConversation,
+    message_id: &str,
+    window_key: Option<&str>,
+    claim: &str,
+) -> AppResult<Option<AssistantMessage>> {
+    let proof =
+        super::execution_permission_dispatch::proposals::completion_identity(row, window_key)?
+            .ok_or(AppError::AssistantTurnRequired)?;
+    let turn = row
+        .active_turn
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    db.collection::<AssistantMessage>(MESSAGES).find_one_and_update(doc! {
+        "_id": message_id, "user_id": &row.user_id, "conversation_id": &row.id,
+        "turn_id": &turn.turn_id, "retained_completion.proof": proof,
+        "$or": [{"retained_completion.handoff_claim": null}, {"retained_completion.handoff_claim": claim}],
+    }, doc! {"$set": {"retained_completion.handoff_claim": claim}})
+        .return_document(mongodb::options::ReturnDocument::After)
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .await.map_err(Into::into)
 }
 
 /// Force a stopped turn through the same fenced settlement used by its worker.
@@ -6235,10 +6301,16 @@ pub async fn sweep_orphaned_turns(db: &Database) -> AppResult<u64> {
     Ok(sweep_orphaned_turn_rows(db).await?.len() as u64)
 }
 
-/// Reclaim stale turns and return the snapshots that won the fenced
-/// settlement. Callers with the application state can run the normal
-/// post-settlement delivery hooks for those rows.
-pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<AssistantConversation>> {
+/// A completed orphan and the durable result eligible for one normal handoff.
+pub struct OrphanTurnSettlement {
+    pub row: AssistantConversation,
+    pub text: String,
+    pub error: Option<TurnError>,
+}
+
+/// Reclaim stale turns and return the snapshots that won the fenced settlement.
+/// Retained results claim their exact durable completion before the handoff.
+pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<OrphanTurnSettlement>> {
     let now = Utc::now();
     let stale_before = now - chrono::Duration::seconds(ACTIVE_TURN_HEARTBEAT_STALE_SECS);
     let mut cursor = db
@@ -6283,11 +6355,19 @@ pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<AssistantC
             }
             continue;
         }
+        let message_id = row
+            .active_turn
+            .as_ref()
+            .and_then(|turn| turn.restart_admission.as_ref())
+            .map_or_else(
+                || Uuid::new_v4().to_string(),
+                |source| source.reply_id.clone(),
+            );
         let result = finish_turn_inner(
             db,
             &row,
             &row.credential_api_key_id,
-            &Uuid::new_v4().to_string(),
+            &message_id,
             &TurnResult {
                 text: String::new(),
                 session_id: None,
@@ -6299,7 +6379,37 @@ pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<AssistantC
         )
         .await;
         match result {
-            Ok(_) => settled.push(row.clone()),
+            Ok(error) => {
+                let text = if super::execution_permission_dispatch::proposals::retained_turn(&row) {
+                    let key = row
+                        .active_turn
+                        .as_ref()
+                        .and_then(|turn| turn.restart_admission.as_ref())
+                        .and_then(|source| source.window.as_ref())
+                        .map(|window| window.key.as_str());
+                    let Some(saved) = claim_owner_completion(
+                        db,
+                        &row,
+                        &message_id,
+                        key,
+                        &Uuid::new_v4().to_string(),
+                    )
+                    .await?
+                    else {
+                        continue;
+                    };
+                    saved.text
+                } else {
+                    String::new()
+                };
+                let error = if super::execution_permission_dispatch::proposals::retained_turn(&row)
+                {
+                    error
+                } else {
+                    None
+                };
+                settled.push(OrphanTurnSettlement { row, text, error });
+            }
             Err(AppError::NotFound(_)) => {}
             Err(error) => return Err(error),
         }

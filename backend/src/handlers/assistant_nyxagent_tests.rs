@@ -2283,7 +2283,7 @@ async fn settlement_recovers_the_actual_saved_reply_after_an_ambiguous_finish() 
     )
     .await;
     assert!(
-        matches!(settled, SettledExecution::Saved { message_id, error: None } if message_id == saved_id)
+        matches!(settled, SettledExecution::Saved { message_id, error: None, .. } if message_id == saved_id)
     );
     server.abort();
     state.db.drop().await.unwrap();
@@ -4575,7 +4575,8 @@ async fn optional_image_preparation_read_failure_does_not_start_a_round() {
                 &crate::services::assistant_nyxagent_runtime::owner_context(&row).unwrap(),
                 &row,
                 &credential,
-                None
+                None,
+                None,
             )
             .await
             .unwrap()

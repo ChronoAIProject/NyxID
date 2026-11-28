@@ -185,6 +185,13 @@ pub(crate) async fn fence_recovery_in_session(
 ) -> AppResult<AssistantConversation> {
     super::execution_permission_dispatch::proposals::fence_checkpoint(db, session, original)
         .await?;
+    #[cfg(test)]
+    super::execution_permission_dispatch::proposals::resume_boundary(
+        db,
+        original,
+        "inside_recovery_read",
+    )
+    .await;
     let mut filter = WorkerFence::matching(original, doc! {"active_turn.stop_requested": false})?;
     if let Some(key) = window_key {
         filter.insert("active_turn.restart_admission.window.key", key);
@@ -249,10 +256,22 @@ pub(crate) async fn update_window(
         &context,
         |session, (db, row, key, filter, update)| {
             Box::pin(async move {
-                fence_recovery_in_session(db, session, row, Some(key)).await?;
+                let current = fence_recovery_in_session(db, session, row, Some(key)).await?;
+                let mut update = (*update).clone();
+                if current
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.reply.is_some())
+                    && let Ok(fields) = update.get_document_mut("$set")
+                    && let Ok(next) = fields
+                        .get_str("active_turn.restart_admission.window.key")
+                        .map(str::to_owned)
+                {
+                    fields.insert("active_turn.reply.window_key", next);
+                }
                 let changed = db
                     .collection::<bson::Document>(COLLECTION_NAME)
-                    .update_one((*filter).clone(), (*update).clone())
+                    .update_one((*filter).clone(), update)
                     .session(session)
                     .await?
                     .matched_count

@@ -75,8 +75,12 @@ async fn model(f: &Fixture, readback: bool) -> Model {
 struct RetainedStreamControl {
     initial: bool,
     http_budget: Arc<std::sync::atomic::AtomicBool>,
+    disconnect_after_first: Arc<std::sync::atomic::AtomicBool>,
+    tool_images_enabled: Arc<std::sync::atomic::AtomicBool>,
+    pending_image: Arc<Mutex<Option<String>>>,
     lookup_mode: Arc<Mutex<String>>,
     script: Arc<Mutex<Vec<&'static str>>>,
+    script_start: Arc<std::sync::atomic::AtomicUsize>,
     lookup_keys: Arc<Mutex<Vec<String>>>,
     cancel_keys: Arc<Mutex<Vec<String>>>,
     started: Arc<tokio::sync::Notify>,
@@ -94,8 +98,12 @@ impl RetainedStreamControl {
         Self {
             initial,
             http_budget: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            disconnect_after_first: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            tool_images_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending_image: Arc::new(Mutex::new(None)),
             lookup_mode: Arc::new(Mutex::new("completed".into())),
             script: Arc::new(Mutex::new(Vec::new())),
+            script_start: Arc::new(std::sync::atomic::AtomicUsize::new(2)),
             lookup_keys: Arc::new(Mutex::new(Vec::new())),
             cancel_keys: Arc::new(Mutex::new(Vec::new())),
             started: Arc::new(tokio::sync::Notify::new()),
@@ -133,6 +141,16 @@ impl RetainedStreamControl {
             return json!({"status":"failed","conversation_id":"conv_11111111111111111111111111111111","response_id":id,"last_sequence_number":0,
                 "response":{"id":id,"conversation":{"id":"conv_11111111111111111111111111111111"},"status":"failed","error":{"code":"tool_budget_exhausted"},"output":[]}});
         }
+        if !cancelled && matches!(mode.as_str(), "not_started" | "mismatched_not_started") {
+            let number = if mode == "mismatched_not_started" {
+                number + 100
+            } else {
+                number
+            };
+            let id = format!("resp_11111111111111111111111111111111_{number:032x}");
+            return json!({"status":"failed","conversation_id":"conv_11111111111111111111111111111111","response_id":id,"last_sequence_number":0,
+                "response":{"id":id,"conversation":{"id":"conv_11111111111111111111111111111111"},"status":"failed","error":{"code":"not_started","tool_dispatch":"none"},"output":[]}});
+        }
 
         let id = format!("resp_11111111111111111111111111111111_{number:032x}");
         let status = if cancelled { "cancelled" } else { "completed" };
@@ -163,6 +181,13 @@ async fn controlled_model(
     let raw = f.raw.clone();
     let reattach = stream.clone();
     let cancellation = stream.clone();
+    let capability = stream.clone();
+    let image_context = (
+        f.state.db.clone(),
+        f.state.encryption_keys.clone(),
+        f.owner.clone(),
+        f.key.clone(),
+    );
     let cancel = move |headers: axum::http::HeaderMap| {
         let control = cancellation.clone();
         async move {
@@ -190,6 +215,7 @@ async fn controlled_model(
         let raw = raw.clone();
         let reads = captured_reads.clone();
         let stream = stream.clone();
+        let image_context = image_context.clone();
         async move {
             let number = {
                 let mut calls = calls.lock().unwrap();
@@ -197,12 +223,36 @@ async fn controlled_model(
                 calls.len()
             };
             keys.lock().unwrap().push(headers.get("idempotency-key").unwrap().to_str().unwrap().to_owned());
-            let input = body["input"].as_str().unwrap();
+            let input_text = body["input"].as_str().or_else(|| body["input"][0]["content"][0]["text"].as_str()).unwrap().to_owned();
+            let input = input_text.as_str();
             let script = stream.as_ref().map(|control| control.script.lock().unwrap().clone()).unwrap_or_default();
-            let scripted = !script.is_empty() && number >= 2;
-            if let Some(code) = number.checked_sub(2).and_then(|index| script.get(index)).copied() {
+            let script_start = stream.as_ref().map_or(2, |control| control.script_start.load(std::sync::atomic::Ordering::SeqCst));
+            let scripted = !script.is_empty() && number >= script_start;
+            if let Some(code) = number.checked_sub(script_start).and_then(|index| script.get(index)).copied() {
                 stream.as_ref().unwrap().number.store(number, std::sync::atomic::Ordering::SeqCst);
+                if code == "base_with_image" {
+                    let (db, keys, owner, key) = &image_context;
+                    let row = db.collection::<AssistantConversation>("assistant_conversations").find_one(doc! {"user_id": owner, "credential_api_key_id": key, "active_turn": {"$ne": null}}).await.unwrap().unwrap();
+                    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aGZkAAAAASUVORK5CYII=").unwrap();
+                    let attached = engine::attach_routed_image(db, keys, owner, &row.id, "Optional tool image", "image/png", &bytes, false).await.unwrap().unwrap();
+                    *stream.as_ref().unwrap().pending_image.lock().unwrap() = Some(attached.attachment.id);
+                    let frame = json!({"type":"response.completed","sequence_number":0,"response":{"id":format!("resp_11111111111111111111111111111111_{number:032x}"),"conversation":{"id":"conv_11111111111111111111111111111111"},"status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Base answer before optional image.","annotations":[]}]}]}});
+                    return ([("content-type", "text/event-stream")], format!("data: {frame}\n\n")).into_response();
+                }
+                if code == "invalid_stream" {
+                    return ([("content-type", "text/event-stream")], "data: invalid-json\n\n").into_response();
+                }
                 if code == "ambiguous_empty" { return ([("content-type", "text/event-stream")], "").into_response(); }
+                if code == "accepted_created" {
+                    let frame = json!({"type":"response.created","sequence_number":0,"response":{"id":format!("resp_11111111111111111111111111111111_{number:032x}"),"conversation":{"id":"conv_11111111111111111111111111111111"},"status":"in_progress"}});
+                    return ([("content-type", "text/event-stream")], format!("data: {frame}\n\n")).into_response();
+                }
+                if code == "accepted_budget" {
+                    let id = format!("resp_11111111111111111111111111111111_{number:032x}");
+                    let created = json!({"type":"response.created","sequence_number":0,"response":{"id":id,"conversation":{"id":"conv_11111111111111111111111111111111"},"status":"in_progress"}});
+                    let failed = json!({"type":"response.failed","sequence_number":1,"response":{"id":id,"conversation":{"id":"conv_11111111111111111111111111111111"},"status":"failed","error":{"code":"tool_budget_exhausted"},"output":[]}});
+                    return ([("content-type", "text/event-stream")], format!("data: {created}\n\ndata: {failed}\n\n")).into_response();
+                }
                 let status = if matches!(code, "background_disabled" | "idempotency_key_required") {
                     assert_eq!(body["background"], true);
                     StatusCode::BAD_REQUEST
@@ -229,7 +279,8 @@ async fn controlled_model(
                 assert!(input.contains(TASK), "original human task must reach the normal model turn");
             }
             let text = if scripted {
-                assert_eq!(body["conversation"], "conv_11111111111111111111111111111111");
+                if script_start == 1 { assert!(body["conversation"].is_null()); }
+                else { assert_eq!(body["conversation"], "conv_11111111111111111111111111111111"); }
                 "Retry continuation completed.".into()
             } else if budget && number > 2 {
                 assert_eq!(body["conversation"], "conv_11111111111111111111111111111111");
@@ -291,6 +342,7 @@ async fn controlled_model(
                     yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().data(
                         json!({"type":"response.output_text.delta","sequence_number":if background {1}else{0},"delta":"Retained first fragment. "}).to_string()));
                     control.second.acquire().await.unwrap().forget();
+                    if control.disconnect_after_first.load(std::sync::atomic::Ordering::SeqCst) { return; }
                     yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().data(
                         json!({"type":"response.output_text.delta","sequence_number":if background {2}else{1},"delta":"Retained second fragment."}).to_string()));
                     control.finish.acquire().await.unwrap().forget();
@@ -311,6 +363,13 @@ async fn controlled_model(
                     "content":[{"type":"output_text","text":text,"annotations":[]}]}]
             }});
             ([("content-type", "text/event-stream")], format!("data: {frame}\n\n")).into_response()
+        }
+    }))
+    .route("/v1/capabilities", axum::routing::get(move || {
+        let capability = capability.clone(); async move {
+            if capability.as_ref().is_some_and(|control| control.tool_images_enabled.load(std::sync::atomic::Ordering::SeqCst)) {
+                Json(json!({"protocol":"nyxagent-input-image-v1","input_image":{"version":1,"sources":["nyxid_attachment_url"],"max_images":8,"max_image_bytes":5_000_000,"max_total_bytes":20_000_000,"content_types":["image/png"]}})).into_response()
+            } else { StatusCode::NOT_FOUND.into_response() }
         }
     }))
     .route("/v1/responses/lookup", axum::routing::get(move |headers: axum::http::HeaderMap| {

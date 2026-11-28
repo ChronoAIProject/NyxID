@@ -458,13 +458,25 @@ impl crate::services::assistant_nyxagent_runtime::OwnerTurnSettledHook for Owner
     }
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static OWNER_AFTER_TURN: tokio::sync::mpsc::UnboundedSender<(String, String, String)>; }
+
 pub(crate) fn after_turn_boxed(
     state: AppState,
     row: AssistantConversation,
     text: String,
     error: Option<TurnError>,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-    Box::pin(async move { after_turn(&state, &row, &text, error.as_ref()).await })
+    Box::pin(async move {
+        after_turn(&state, &row, &text, error.as_ref()).await;
+        #[cfg(test)]
+        if let (Ok(witness), Some(turn)) = (
+            OWNER_AFTER_TURN.try_with(Clone::clone),
+            row.active_turn.as_ref(),
+        ) {
+            let _ = witness.send((row.id.clone(), turn.turn_id.clone(), text));
+        }
+    })
 }
 
 /// Runs after a turn's reply is durable: report NyxBot-assigned specialist
@@ -4509,7 +4521,8 @@ pub(crate) async fn sweep_orphans_for_test(state: &AppState) -> AppResult<()> {
 }
 
 async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
-    for row in crate::services::assistant_nyxagent::sweep_orphaned_turn_rows(&state.db).await? {
+    for settled in crate::services::assistant_nyxagent::sweep_orphaned_turn_rows(&state.db).await? {
+        let row = settled.row;
         #[cfg(test)]
         let swept_id = row.id.clone();
         let stopped = row
@@ -4522,11 +4535,13 @@ async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
         after_turn_boxed(
             state.clone(),
             row,
-            String::new(),
-            Some(if stopped {
-                TurnError::internal("cancelled", "stop")
-            } else {
-                TurnError::internal("turn_lost", "sweep")
+            settled.text,
+            settled.error.or_else(|| {
+                Some(if stopped {
+                    TurnError::internal("cancelled", "stop")
+                } else {
+                    TurnError::internal("turn_lost", "sweep")
+                })
             }),
         )
         .await;

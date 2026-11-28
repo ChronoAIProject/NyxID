@@ -161,6 +161,21 @@ pub(crate) fn window_identity(
     .map(Some)
 }
 
+pub(crate) fn completion_identity(
+    row: &AssistantConversation,
+    window_key: Option<&str>,
+) -> AppResult<Option<String>> {
+    if !retained_turn(row) {
+        return Ok(None);
+    }
+    fingerprint(&(
+        "retained-completion-v1",
+        window_key,
+        TurnAuthority::capture(row)?,
+    ))
+    .map(Some)
+}
+
 #[cfg(test)]
 pub(crate) fn legacy_window_identity_for_test(
     row: &AssistantConversation,
