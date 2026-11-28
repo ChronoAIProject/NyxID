@@ -15,7 +15,7 @@ pub struct AssistantCmaCreation {
     pub path: String,
     pub idempotency_key: String,
     /// Immutable CMA-side covered key, distinct from the caller key.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covered_key: Option<String>,
     pub request_hash: String,
     pub sandbox_ref_id: String,
@@ -72,7 +72,7 @@ mod tests {
             method: "POST".into(),
             path: "/api/v1/agents".into(),
             idempotency_key: "private-key".into(),
-            covered_key: None,
+            covered_key: Some("private-covered-key".into()),
             request_hash: "hash".into(),
             sandbox_ref_id: "slot".into(),
             sandbox_generation: 1,
@@ -103,6 +103,7 @@ mod tests {
             assert!(document.get_datetime(key).is_ok());
         }
         assert!(!format!("{row:?}").contains("private-key"));
+        assert!(!format!("{row:?}").contains("private-covered-key"));
         assert!(!format!("{row:?}").contains("ciphertext"));
     }
 }

@@ -117,6 +117,33 @@ it("explicitly recovers an unknown creation using only its local identity and ge
   );
 });
 
+it("requires explicit confirmation before cancelling an unknown creation and retains its reserved allocation", async () => {
+  render(
+    <CmaSandboxCard
+      sandbox={{
+        ...row,
+        cma_sandbox_id: null,
+        admission_state: "unknown",
+        observation_state: "unknown",
+      }}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Cancel creation" }));
+  const dialog = screen.getByRole("dialog");
+  expect(within(dialog).getByText(/CMA must confirm its terminal outcome/)).toBeVisible();
+  expect(mocks.command).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel creation" }));
+  await waitFor(() =>
+    expect(mocks.command).toHaveBeenCalledWith({
+      id: row.id,
+      generation: row.generation,
+      command: "cancel_creation",
+    }),
+  );
+  expect(screen.getByText(/allocation remains reserved/i)).toBeVisible();
+  expect(mocks.retire).not.toHaveBeenCalled();
+});
+
 it("offers retirement retry after a failed dialog is closed and the page reopens", async () => {
   mocks.retire.mockRejectedValueOnce(new Error("Connection lost"));
   const page = render(<CmaSandboxCard sandbox={row} />);
