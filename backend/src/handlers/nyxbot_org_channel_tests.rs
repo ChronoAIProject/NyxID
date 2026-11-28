@@ -669,53 +669,112 @@ async fn cold_guest_model_setup(native: bool, addon: bool, followed: bool) {
     let setup_state = state.clone();
     let (_, mcp_router) = crate::routes::build_router_with_state(state.clone());
     let mcp_router = mcp_router.with_state(state.clone());
-    let upstream=Router::new().route("/v1/responses",post(move |headers:HeaderMap,Json(body):Json<Value>| {
-        let callbacks=callbacks.clone();let sink=sink.clone();let db=db.clone();let mcp_router=mcp_router.clone();let setup_state=setup_state.clone();
-        let model_trace=model_trace.clone();
-        let setup_call=body["input"]==crate::services::assistant_guest_model_setup::INSTRUCTION;
-        let entry=model_trace.as_ref().map(|trace|trace.enter(setup_call));
-        async move {
-            let recorded_trace=model_trace.clone();
-            let callback=move |deadline:Option<tokio::time::Instant>| Box::pin(async move {
-            let bearer=headers["authorization"].clone();
-            let (_,key,_)=key_service::validate_api_key(&db,bearer.to_str().unwrap().strip_prefix("Bearer ").unwrap()).await.unwrap();
-            let conversation=db.collection::<AssistantConversation>(CONVERSATIONS).find_one(doc!{"credential_api_key_id":&key.id}).await.unwrap().unwrap();
-            if let Some(trace)=recorded_trace.as_ref() {
-                trace.authenticate(entry.unwrap(),&conversation);
-            }
-            if followed && conversation.guest_model_setup {
-                Box::pin(enrolled_follow::pending_authority(&setup_state,&conversation)).await;
-            }
-            let discovery = if followed && conversation.guest_turn {
-                enrolled_follow::live_discovery(mcp_router,&setup_state,&conversation,bearer.clone()).await
-            } else {Value::Null};
-            let response=callbacks.oneshot(axum::http::Request::builder().method("POST").uri("/api/v1/proxy/s/fixture-model/responses")
+    let model_endpoint = post(
+        move |headers: HeaderMap,
+              arrival: Option<axum::Extension<enrolled_follow::ModelArrival>>,
+              Json(body): Json<Value>| {
+            let callbacks = callbacks.clone();
+            let sink = sink.clone();
+            let db = db.clone();
+            let mcp_router = mcp_router.clone();
+            let setup_state = setup_state.clone();
+            let model_trace = model_trace.clone();
+            let setup_call =
+                body["input"] == crate::services::assistant_guest_model_setup::INSTRUCTION;
+            let entry = model_trace.as_ref().map(|trace| {
+                trace.classify(
+                    &arrival
+                        .as_ref()
+                        .expect("raw model arrival precedes JSON extraction")
+                        .0,
+                    setup_call,
+                )
+            });
+            async move {
+                let recorded_trace = model_trace.clone();
+                let callback = move |deadline: Option<tokio::time::Instant>| {
+                    Box::pin(async move {
+                        let bearer = headers["authorization"].clone();
+                        let (_, key, _) = key_service::validate_api_key(
+                            &db,
+                            bearer.to_str().unwrap().strip_prefix("Bearer ").unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                        let conversation = db
+                            .collection::<AssistantConversation>(CONVERSATIONS)
+                            .find_one(doc! {"credential_api_key_id":&key.id})
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        if let Some(trace) = recorded_trace.as_ref() {
+                            trace.authenticate(entry.unwrap(), &conversation);
+                        }
+                        if followed && conversation.guest_model_setup {
+                            Box::pin(enrolled_follow::pending_authority(
+                                &setup_state,
+                                &conversation,
+                            ))
+                            .await;
+                        }
+                        let discovery = if followed && conversation.guest_turn {
+                            enrolled_follow::live_discovery(
+                                mcp_router,
+                                &setup_state,
+                                &conversation,
+                                bearer.clone(),
+                            )
+                            .await
+                        } else {
+                            Value::Null
+                        };
+                        let response=callbacks.oneshot(axum::http::Request::builder().method("POST").uri("/api/v1/proxy/s/fixture-model/responses")
                 .header("authorization",bearer).header("content-type","application/json").header("accept","*/*")
                 .body(Body::from(json!({"model":"fixture-model","store":false,"input":body["input"],"stream":false}).to_string())).unwrap()).await.unwrap();
-            let status=response.status();let bytes=axum::body::to_bytes(response.into_body(),1024*1024).await.unwrap();
-            let observation=json!({"actor":conversation.user_id,"setup":conversation.guest_model_setup,"guest":conversation.guest_turn,"status":status.as_u16(),"body":String::from_utf8_lossy(&bytes),
+                        let status = response.status();
+                        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                            .await
+                            .unwrap();
+                        let observation = json!({"actor":conversation.user_id,"setup":conversation.guest_model_setup,"guest":conversation.guest_turn,"status":status.as_u16(),"body":String::from_utf8_lossy(&bytes),
                  "discovery":discovery,"conversation_id":conversation.id,"api_key_id":key.id,"turn_id":conversation.active_turn.as_ref().unwrap().turn_id,"contexts":turn_context_tests::contexts(&body),"input":body["input"],
                 "instructions":body["instructions"], "persisted_context":conversation.active_turn.as_ref().unwrap().channel_context});
-            if let Some(trace)=recorded_trace.as_ref() {
-                if !trace.record(deadline.unwrap(),&sink,observation).await {
-                    return enrolled_follow::FollowedTrace::failure("fixture_late_model_observation");
-                }
-            } else {sink.lock().await.push(observation);}
-            let session=format!("conv_{}",Uuid::new_v4().simple());
-            let event=json!({"type":"response.completed","sequence_number":0,"response":{"id":format!("resp_{}_{}",&session[5..],Uuid::new_v4().simple()),
+                        if let Some(trace) = recorded_trace.as_ref() {
+                            if !trace.record(deadline.unwrap(), &sink, observation).await {
+                                return enrolled_follow::FollowedTrace::failure(
+                                    "fixture_late_model_observation",
+                                );
+                            }
+                        } else {
+                            sink.lock().await.push(observation);
+                        }
+                        let session = format!("conv_{}", Uuid::new_v4().simple());
+                        let event = json!({"type":"response.completed","sequence_number":0,"response":{"id":format!("resp_{}_{}",&session[5..],Uuid::new_v4().simple()),
                 "conversation":{"id":session},"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Organization answer"}]}]}});
-            axum::response::Sse::new(futures::stream::iter([Ok::<_,Infallible>(Event::default().data(event.to_string()))])).into_response()
-            });
-            if let Some(trace)=model_trace {
-                // Both callbacks share the funded deadline. Hidden setup
-                // still finishes after disconnect, with a bounded lifetime.
-                let run=trace.run(entry.unwrap(),move |deadline|callback(Some(deadline)));
-                if setup_call {tokio::spawn(run).await.unwrap()} else {run.await}
-            } else {
-                tokio::spawn(callback(None)).await.unwrap()
+                        axum::response::Sse::new(futures::stream::iter([Ok::<_, Infallible>(
+                            Event::default().data(event.to_string()),
+                        )]))
+                        .into_response()
+                    })
+                };
+                if let Some(trace) = model_trace {
+                    // Both callbacks share the funded deadline. Hidden setup
+                    // still finishes after disconnect, with a bounded lifetime.
+                    let run = trace.run(entry.unwrap(), move |deadline| callback(Some(deadline)));
+                    if setup_call {
+                        tokio::spawn(run).await.unwrap()
+                    } else {
+                        run.await
+                    }
+                } else {
+                    tokio::spawn(callback(None)).await.unwrap()
+                }
             }
-        }
-    }));
+        },
+    );
+    let upstream = Router::new().route_service(
+        "/v1/responses",
+        enrolled_follow::ArrivalService::new(model_endpoint, followed_trace.clone()),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {

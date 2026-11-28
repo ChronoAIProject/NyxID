@@ -1,13 +1,58 @@
 //! Timing and endpoint receipts for the followed funded fixture only.
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use tokio::{sync::watch, time::Instant};
+use tower::{Service, ServiceExt};
 
 const UNFUNDED: usize = 0;
 const FUNDING: usize = 1;
 const FUNDED: usize = 2;
 const CLOSED: usize = 3;
 const ENTRY: usize = 4;
+
+#[derive(Clone)]
+pub(crate) struct ModelArrival {
+    phase: usize,
+    owner: Arc<FollowedTrace>,
+    classified: Arc<AtomicUsize>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ArrivalService<S> {
+    inner: S,
+    trace: Option<Arc<FollowedTrace>>,
+}
+
+impl<S> ArrivalService<S> {
+    pub(crate) fn new(inner: S, trace: Option<Arc<FollowedTrace>>) -> Self {
+        Self { inner, trace }
+    }
+}
+
+impl<S> Service<axum::http::Request<Body>> for ArrivalService<S>
+where
+    S: Service<axum::http::Request<Body>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: axum::http::Request<Body>) -> Self::Future {
+        // This runs at route-service receipt, even if the returned future is
+        // dropped without polling. JSON extraction remains the inner service's.
+        if request.method() == axum::http::Method::POST
+            && let Some(trace) = &self.trace
+        {
+            request.extensions_mut().insert(trace.arrive());
+        }
+        self.inner.call(request)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ModelEntry {
@@ -52,22 +97,47 @@ impl FollowedTrace {
         })
     }
 
-    /// Called synchronously by the endpoint, before constructing its future.
-    pub(crate) fn enter(&self, setup: bool) -> ModelEntry {
+    /// Called synchronously before the route service forwards the raw body.
+    pub(crate) fn arrive(self: &Arc<Self>) -> ModelArrival {
         let phase = self.phase_entries.fetch_add(ENTRY, Ordering::SeqCst) % ENTRY;
-        if setup {
-            &self.setup_entries
-        } else {
-            &self.guest_entries
-        }
-        .fetch_add(1, Ordering::SeqCst);
         if self.deadline.borrow().is_none() {
             self.pre_deadline.fetch_add(1, Ordering::SeqCst);
         }
         if phase != FUNDED {
             self.bad_phase.fetch_add(1, Ordering::SeqCst);
         }
-        ModelEntry { phase, setup }
+        ModelArrival {
+            phase,
+            owner: self.clone(),
+            classified: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Classify the same raw receipt only after ordinary JSON extraction.
+    pub(crate) fn classify(&self, arrival: &ModelArrival, setup: bool) -> ModelEntry {
+        assert!(std::ptr::eq(self, arrival.owner.as_ref()));
+        assert!(
+            arrival
+                .classified
+                .compare_exchange(
+                    0,
+                    if setup { 1 } else { 2 },
+                    Ordering::SeqCst,
+                    Ordering::SeqCst
+                )
+                .is_ok(),
+            "one JSON classification per raw model arrival"
+        );
+        if setup {
+            &self.setup_entries
+        } else {
+            &self.guest_entries
+        }
+        .fetch_add(1, Ordering::SeqCst);
+        ModelEntry {
+            phase: arrival.phase,
+            setup,
+        }
     }
 
     pub(crate) fn begin_funding(&self) -> bool {
@@ -227,4 +297,90 @@ impl FollowedTrace {
             self.diagnostic(calls)
         );
     }
+}
+
+#[tokio::test]
+async fn raw_model_arrival_survives_incomplete_body_cancellation() {
+    use std::sync::atomic::AtomicBool;
+    for poll_body in [false, true] {
+        let (_deadline_tx, deadline_rx) = watch::channel(None);
+        let trace = FollowedTrace::new("original-event".into(), deadline_rx);
+        let calls: Calls = Default::default();
+        let body_polled = Arc::new(AtomicBool::new(false));
+        let polled = body_polled.clone();
+        let body = Body::from_stream(futures::stream::poll_fn(move |_| {
+            polled.store(true, Ordering::SeqCst);
+            Poll::Pending::<Option<Result<axum::body::Bytes, std::convert::Infallible>>>
+        }));
+        let handler_called = Arc::new(AtomicBool::new(false));
+        let called = handler_called.clone();
+        let endpoint: axum::routing::MethodRouter = post(move |_: Json<Value>| async move {
+            called.store(true, Ordering::SeqCst);
+            StatusCode::OK
+        });
+        let mut service = ArrivalService::new(endpoint, Some(trace.clone()));
+        service.ready().await.unwrap();
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        let mut returned = Box::pin(service.call(request));
+        // Service::call records the arrival before its future or body is polled.
+        assert_eq!(trace.diagnostic(&calls)["entries"], 1);
+        assert!(!body_polled.load(Ordering::SeqCst));
+        if poll_body {
+            assert!(futures::poll!(returned.as_mut()).is_pending());
+            assert!(body_polled.load(Ordering::SeqCst));
+        }
+        drop(returned);
+        let receipt = trace.diagnostic(&calls);
+        assert_eq!(receipt["entries"], 1);
+        assert_eq!(receipt["setup_entries"], 0);
+        assert_eq!(receipt["guest_entries"], 0);
+        assert_eq!(receipt["bad_phase"], 1);
+        assert!(!handler_called.load(Ordering::SeqCst));
+        assert!(!trace.begin_funding(), "raw arrival survives cancellation");
+    }
+}
+
+#[tokio::test]
+async fn raw_model_arrival_precedes_ordinary_json_rejection() {
+    use std::sync::atomic::AtomicBool;
+    let (_deadline_tx, deadline_rx) = watch::channel(None);
+    let trace = FollowedTrace::new("original-event".into(), deadline_rx);
+    let calls: Calls = Default::default();
+    let handler_called = Arc::new(AtomicBool::new(false));
+    let called = handler_called.clone();
+    let endpoint: axum::routing::MethodRouter = post(move |_: Json<Value>| async move {
+        called.store(true, Ordering::SeqCst);
+        StatusCode::OK
+    });
+    let router = Router::new().route_service(
+        "/v1/responses",
+        ArrivalService::new(endpoint, Some(trace.clone())),
+    );
+    let response = router
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from("{"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let receipt = trace.diagnostic(&calls);
+    assert_eq!(receipt["entries"], 1);
+    assert_eq!(receipt["setup_entries"], 0);
+    assert_eq!(receipt["guest_entries"], 0);
+    assert_eq!(receipt["bad_phase"], 1);
+    assert!(!handler_called.load(Ordering::SeqCst));
+    assert!(
+        !trace.begin_funding(),
+        "JSON rejection retains the raw arrival"
+    );
 }

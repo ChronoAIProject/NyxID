@@ -4,7 +4,7 @@ use tower::ServiceExt;
 
 #[path = "nyxbot_org_follow_fixture.rs"]
 mod timing;
-pub(super) use timing::FollowedTrace;
+pub(super) use timing::{ArrivalService, FollowedTrace, ModelArrival};
 
 #[tokio::test]
 async fn enrolled_discord_org_follow_binds_hosted_admission_discovery_and_sender() {
