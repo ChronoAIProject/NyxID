@@ -3,26 +3,22 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { ExecutionPermissionCard } from "@/components/assistant/blocks/execution-permission-card";
-import { useEffect, useState } from "react";
-import { RefreshCw, ShieldCheck } from "lucide-react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { Bot, RefreshCw, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { ApprovalCard } from "@/components/assistant/blocks/approval-card";
-import { ApprovalAction, ApprovalIdentity } from "@/components/shared/approval-history-fields";
 import { ServiceIcon } from "@/components/service-icon";
 import { Skeleton } from "@/components/ui/skeleton";
-import { GroupedList, GroupedRow } from "@/components/ui/grouped-list";
-import {
-  SegmentedControl,
-  SegmentedControlList,
-  SegmentedControlTrigger,
-  SegmentedControlContent,
-} from "@/components/ui/segmented-control";
-import { WorkspacePageHeader } from "./workspace-page-header";
+import { StickyTitle } from "@/components/ui/compact-title";
+import { cn } from "@/lib/utils";
+import { AssistantButton } from "./ui/button";
+import { AssistantTab, AssistantTabList, AssistantTabPanel, AssistantTabs } from "./ui/tab-switcher";
+import { ASSISTANT_LIST, ASSISTANT_PAGE_WIDTH, ASSISTANT_QUIET_BOX, ASSISTANT_ROW_PRESS } from "./ui/surfaces";
 import { useDecideApproval } from "@/hooks/use-approvals";
 import { useAssistantApprovals } from "@/hooks/use-assistant-workspace";
 import { ApiError } from "@/lib/api-client";
 import type { AssistantApprovalEntry } from "@/lib/assistant/approvals";
-import type { ApprovalDecisionChannel } from "@/types/assistant";
+import type { ApprovalDecision, ApprovalDecisionChannel } from "@/types/assistant";
 
 function channelLabel(channel: ApprovalDecisionChannel | null): string {
   return channel === "web"
@@ -68,18 +64,52 @@ function dayLabel(value: string | null | undefined) {
   });
 }
 
+/** Under this much time left, the countdown turns from amber to red. */
+const URGENT_MS = 5 * 60_000;
+
+/** "14 min left", "2 h left", "3 days left", or "Time's up" for the inbox list. */
+function timeLeft(expiresAt: string, now: number): string {
+  const ms = Date.parse(expiresAt) - now;
+  if (Number.isNaN(ms)) return "";
+  if (ms <= 0) return translateUi("Time's up");
+  const minutes = Math.ceil(ms / 60_000);
+  if (minutes < 60) return translateUi("{{count}} min left", { count: minutes });
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return translateUi("{{count}} h left", { count: hours });
+  return translateUi("{{count}} days left", { count: Math.round(hours / 24) });
+}
+
+/** Up to two initials from a requester label such as "claude-code-agent" → "CC". */
+function initials(label: string): string {
+  const words = label.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const letters = (words.length > 1 ? [words[0]!, words[1]!] : [words[0] ?? ""]).map((word) => [...word][0] ?? "");
+  return letters.join("").toUpperCase() || "?";
+}
+
+/** The requester's own label; null when the server sent none. */
+function requesterOf(entry: AssistantApprovalEntry): string | null {
+  return entry.requesterLabel?.trim() || null;
+}
+
+const OUTCOME: Record<ApprovalDecision, { label: string; className: string }> = {
+  approved: { label: "Approved", className: "bg-done-soft text-done" },
+  denied: { label: "Denied", className: "bg-stop-soft text-stop" },
+  expired: { label: "Expired", className: "bg-overlay-strong text-muted-foreground" },
+  cancelled: { label: "Cancelled", className: "bg-overlay-strong text-muted-foreground" },
+};
+
 function EmptyState({ history = false }: { readonly history?: boolean }) {
   useUiTranslation();
   return (
-    <div className="flex flex-col items-center py-12 text-center">
-      <ShieldCheck aria-hidden className="mb-3 size-6 text-text-tertiary" />
-      <p className="type-card-title">
+    <div className="rounded-[18px] border border-dashed border-line-strong px-7 py-9 text-center">
+      {history ? null : <ShieldCheck aria-hidden className="mx-auto mb-2 size-7 text-done" />}
+      <p className="type-subheading text-foreground">
         {history ? translateUi("No decisions yet") : translateUi("Nothing waiting on you")}
       </p>
-      <p className="mt-1 text-13 text-text-tertiary">
+      <p className="mt-1 text-15 text-muted-foreground">
         {history
-          ? translateUi("Decided approvals will show up here.")
-          : translateUi("Approval requests appear when an action needs your sign-off.")}
+          ? translateUi("Everything you approve or deny will be listed here.")
+          : translateUi("When an agent wants to do something that needs your OK, it shows up here.")}
       </p>
     </div>
   );
@@ -91,6 +121,7 @@ function HistorySection({
   readonly entries: readonly AssistantApprovalEntry[];
 }) {
   useUiTranslation();
+  const idPrefix = useId();
   if (!entries.length) return <EmptyState history />;
   const proposals = entries.filter((entry) => entry.block.execution_proposal);
   const legacy = entries.filter((entry) => !entry.block.execution_proposal);
@@ -100,7 +131,7 @@ function HistorySection({
     days.set(day, [...(days.get(day) ?? []), entry]);
   }
   return (
-    <div className="space-y-6">
+    <div className="space-y-[18px]">
       {proposals.length ? (
         <div className="space-y-3">
           {proposals.map((entry) => (
@@ -108,70 +139,146 @@ function HistorySection({
               key={entry.requestId}
               requestId={entry.requestId}
               proposal={entry.block.execution_proposal!}
+              variant="page"
             />
           ))}
         </div>
       ) : null}
-      {[...days].map(([day, rows]) => (
-        <GroupedList key={day} title={day}>
-          {rows.map((entry) => {
-            const decision = entry.block.decision;
-            const at = timestamp(entry.decidedAt ?? entry.requestedAt);
-            return (
-              <GroupedRow
-                key={entry.requestId}
-                leading={
-                  <ServiceIcon
-                    slug={`api-${entry.block.service_slug}`}
-                    size="sm"
-                  />
-                }
-                title={<>
-                  <ApprovalIdentity className="block">{entry.serviceName}</ApprovalIdentity>
-                  <ApprovalAction
-                    className="mt-1 line-clamp-2 break-words"
-                    title={entry.block.body}
-                  >
-                    {entry.block.body}
-                  </ApprovalAction>
-                  <p className="mt-1 type-secondary text-text-tertiary">
-                    <span
-                      className={
-                        decision === "approved"
-                          ? "workspace-status-success"
-                          : decision === "denied"
-                            ? "workspace-status-destructive"
-                            : undefined
-                      }
-                    >
-                      {decision
-                        ? decision.charAt(0).toUpperCase() + decision.slice(1)
-                        : translateUi("Pending")}
+      {[...days].map(([day, rows], index) => {
+        const headingId = `${idPrefix}-day-${index}`;
+        return (
+          <section key={day} aria-labelledby={headingId}>
+            <h3 id={headingId} className="mb-2 type-secondary-emphasis text-faint">{day}</h3>
+            <ul className={ASSISTANT_LIST}>
+              {rows.map((entry) => {
+                const decision = entry.block.decision;
+                const outcome = decision ? OUTCOME[decision] : null;
+                const at = timestamp(entry.decidedAt ?? entry.requestedAt);
+                return (
+                  <li key={entry.requestId} className="flex items-center gap-3 px-4 py-3">
+                    <ServiceIcon slug={`api-${entry.block.service_slug}`} size="sm" />
+                    <div className="min-w-0 flex-1">
+                      <p className="line-clamp-2 break-words text-15 text-foreground" title={entry.block.body}>
+                        {entry.block.body}
+                      </p>
+                      <p className="break-words type-secondary text-faint">
+                        {[
+                          requesterOf(entry) ?? entry.block.agent_key_prefix,
+                          entry.serviceName,
+                          channelLabel(entry.block.decision_channel),
+                          at === null
+                            ? ""
+                            : new Date(at).toLocaleTimeString(getFormattingLocale(), {
+                                hour: "numeric",
+                                minute: "2-digit",
+                              }),
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                        {decision === "expired" && entry.block.approval_mode === "per_request" && (
+                          <span> · {translateUi("Nothing was sent.")}</span>
+                        )}
+                      </p>
+                    </div>
+                    <span className={cn("shrink-0 whitespace-nowrap rounded-full px-2.5 py-[3px] type-secondary-emphasis", outcome?.className ?? "bg-overlay-strong text-muted-foreground")}>
+                      {outcome ? translateUi(outcome.label) : translateUi("Pending")}
                     </span>
-                    {decision === "expired" && entry.block.approval_mode === "per_request" && (
-                      <span> · {translateUi("Nothing was sent.")}</span>
-                    )}
-                    {[
-                      channelLabel(entry.block.decision_channel),
-                      at === null
-                        ? ""
-                        : new Date(at).toLocaleTimeString(getFormattingLocale(), {
-                            hour: "numeric",
-                            minute: "2-digit",
-                          }),
-                      entry.block.agent_key_prefix,
-                    ]
-                      .filter(Boolean)
-                      .map((part, i) => (
-                        <span key={i}> · {part}</span>
-                      ))}
-                  </p>
-                </>}
-              />
-            );
-          })}
-        </GroupedList>
-      ))}
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
+ * Everything waiting, most urgent first. A listbox: arrow keys move the
+ * choice, and the chosen request opens in the card beside it.
+ */
+function WaitingList({
+  entries,
+  selectedId,
+  onSelect,
+}: {
+  readonly entries: readonly AssistantApprovalEntry[];
+  readonly selectedId: string;
+  readonly onSelect: (requestId: string) => void;
+}) {
+  useUiTranslation();
+  const [now, setNow] = useState(() => Date.now());
+  const listRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const keys: Record<string, (index: number) => number> = {
+      ArrowDown: (index) => Math.min(entries.length - 1, index + 1),
+      ArrowUp: (index) => Math.max(0, index - 1),
+      Home: () => 0,
+      End: () => entries.length - 1,
+    };
+    const move = keys[event.key];
+    if (!move) return;
+    event.preventDefault();
+    const index = entries.findIndex((entry) => entry.requestId === selectedId);
+    const next = entries[move(Math.max(0, index))];
+    if (!next) return;
+    onSelect(next.requestId);
+    listRef.current
+      ?.querySelector<HTMLElement>(`[data-request-id="${CSS.escape(next.requestId)}"]`)
+      ?.focus();
+  }
+
+  return (
+    <div
+      ref={listRef}
+      role="listbox"
+      aria-label={translateUi("Waiting for you")}
+      onKeyDown={onKeyDown}
+      className={cn(ASSISTANT_LIST, "rounded-2xl min-[1180px]:sticky min-[1180px]:top-5 min-[1180px]:max-h-[calc(100vh-140px)] min-[1180px]:overflow-y-auto")}
+    >
+      {entries.map((entry) => {
+        const selected = entry.requestId === selectedId;
+        const left = timeLeft(entry.block.expires_at, now);
+        const urgent = Date.parse(entry.block.expires_at) - now < URGENT_MS;
+        const requester = requesterOf(entry);
+        return (
+          <button
+            key={entry.requestId}
+            type="button"
+            role="option"
+            aria-selected={selected}
+            tabIndex={selected ? 0 : -1}
+            data-request-id={entry.requestId}
+            onClick={() => onSelect(entry.requestId)}
+            className={cn(
+              "assistant-ui flex w-full cursor-pointer items-start gap-2.5 px-4 py-3 text-left hover:bg-overlay",
+              ASSISTANT_ROW_PRESS,
+              selected && "bg-overlay-strong shadow-[inset_3px_0_0_var(--color-violet-deep)] hover:bg-overlay-strong",
+            )}
+          >
+            <span aria-hidden="true" className="grid size-[26px] shrink-0 place-items-center rounded-full bg-lilac-soft type-avatar-initials text-violet-deep">
+              {requester ? initials(requester) : <Bot className="size-3.5" />}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="line-clamp-2 break-words type-body text-foreground" title={entry.block.body}>
+                {entry.block.body}
+              </span>
+              {left ? (
+                <span className={cn("mt-[3px] flex items-center gap-1.5 whitespace-nowrap tabular-nums type-secondary-emphasis", urgent ? "text-stop" : "text-ask")}>
+                  <span aria-hidden="true" className={cn("size-[7px] shrink-0 rounded-full", urgent ? "bg-stop" : "bg-ask-dot")} />
+                  {left}
+                </span>
+              ) : null}
+            </span>
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -180,6 +287,8 @@ export function ApprovalsView() {
   useUiTranslation();
   const approvals = useAssistantApprovals();
   const [tab, setTab] = useState("pending");
+  const [chosenId, setChosenId] = useState<string | null>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!approvals.isError) return;
     toast.error(translateErrorMessage("Could not load approvals"), {
@@ -199,6 +308,15 @@ export function ApprovalsView() {
       "descending",
     ),
   );
+  // A decided or expired choice leaves the list; the most urgent one takes its place.
+  const chosen = pending.find((entry) => entry.requestId === chosenId) ?? pending[0];
+
+  function choose(requestId: string) {
+    setChosenId(requestId);
+    // Below 1180 px the card sits above the list; bring it into view.
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    cardRef.current?.scrollIntoView?.({ block: "nearest", behavior: reduced ? "auto" : "smooth" });
+  }
 
   async function handleDecide(
     entry: AssistantApprovalEntry,
@@ -217,29 +335,33 @@ export function ApprovalsView() {
   }
 
   return (
-    <div className="shell-page-stack">
-      <WorkspacePageHeader
-        column
-        title={translateUi("Approvals")}
-        description={translateUi("Review actions waiting for your permission. Decisions here, in Telegram or on mobile stay in sync.")}
-      />
-      <SegmentedControl
-        value={tab}
-        onValueChange={setTab}
-        className="max-w-2xl space-y-6"
-      >
-        <SegmentedControlList aria-label={translateUi("Approval status")} className="max-w-80">
-          <SegmentedControlTrigger value="pending">{translateUi("Pending (")}{pending.length})
-          </SegmentedControlTrigger>
-          <SegmentedControlTrigger value="history">{translateUi("History")}</SegmentedControlTrigger>
-        </SegmentedControlList>
+    <div className={cn("w-full sm:pt-2.5", ASSISTANT_PAGE_WIDTH)}>
+      <StickyTitle title={translateUi("Approvals")}>
+        <header className="mb-8">
+          <div className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
+            {translateUi("Workspace · Approvals")}
+          </div>
+          <h1 className="type-assistant-headline text-foreground">
+            {translateUi("Nothing happens")} <em>{translateUi("until you say so")}</em>.
+          </h1>
+          <p className="mt-3 max-w-[58ch] type-assistant-intro text-muted-foreground">
+            {translateUi("Review actions waiting for your permission. Decisions here, in Telegram or on mobile stay in sync.")}
+          </p>
+        </header>
+      </StickyTitle>
+      <AssistantTabs value={tab} onValueChange={setTab}>
+        <AssistantTabList aria-label={translateUi("Approval status")} className="mb-6">
+          <AssistantTab value="pending">
+            {translateUi("Waiting")} <span className="tabular-nums">({pending.length.toLocaleString(getFormattingLocale())})</span>
+          </AssistantTab>
+          <AssistantTab value="history">{translateUi("History")}</AssistantTab>
+        </AssistantTabList>
         {approvals.isError ? (
-          <GroupedList footer={translateUi("Approvals may be out of date until the backend responds.")}>
-            <GroupedRow asChild interactive>
-              <button onClick={approvals.refetch}>
-                <RefreshCw aria-hidden />{translateUi("Retry")}</button>
-            </GroupedRow>
-          </GroupedList>
+          <div className={cn(ASSISTANT_QUIET_BOX, "mb-6 flex flex-wrap items-center gap-3")}>
+            <span className="min-w-0 flex-1">{translateUi("Approvals may be out of date until the backend responds.")}</span>
+            <AssistantButton variant="quiet" onClick={approvals.refetch}>
+              <RefreshCw aria-hidden />{translateUi("Retry")}</AssistantButton>
+          </div>
         ) : null}
         {approvals.isLoading ? (
           <div
@@ -248,45 +370,41 @@ export function ApprovalsView() {
             className="space-y-3"
           >
             {Array.from({ length: 3 }, (_, i) => (
-              <Skeleton key={i} className="h-24 w-full" />
+              <Skeleton key={i} className="h-24 w-full rounded-[18px]" />
             ))}
           </div>
         ) : (
           <>
-            <SegmentedControlContent
-              value="pending"
-              className="space-y-6"
-            >
-              {pending.length ? (
-                pending.map((entry) => (
-                  <article
-                    key={entry.requestId}
-                    aria-label={translateUi("{{value1}} request", { value1: entry.serviceName })}
-                    className="assistant-workspace-approval space-y-2"
-                  >
-                    <h3 className="flex items-center gap-2 px-4 type-row-title">
-                      <ServiceIcon
-                        slug={`api-${entry.block.service_slug}`}
-                        size="xs"
+            <AssistantTabPanel value="pending">
+              {chosen ? (
+                <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-5 min-[1180px]:grid-cols-[340px_minmax(0,1fr)]">
+                  <WaitingList entries={pending} selectedId={chosen.requestId} onSelect={choose} />
+                  <div ref={cardRef} className="-order-1 min-w-0 scroll-mt-5 min-[1180px]:order-none">
+                    <article
+                      key={chosen.requestId}
+                      aria-label={translateUi("{{value1}} request", { value1: chosen.serviceName })}
+                    >
+                      <ApprovalCard
+                        variant="page"
+                        block={chosen.block}
+                        serviceName={chosen.serviceName}
+                        requester={chosen.requesterLabel}
+                        kind={chosen.kind}
+                        onDecide={(approved) => handleDecide(chosen, approved)}
                       />
-                      {entry.serviceName}
-                    </h3>
-                    <ApprovalCard
-                      block={entry.block}
-                      onDecide={(approved) => handleDecide(entry, approved)}
-                    />
-                  </article>
-                ))
+                    </article>
+                  </div>
+                </div>
               ) : (
                 <EmptyState />
               )}
-            </SegmentedControlContent>
-            <SegmentedControlContent value="history">
+            </AssistantTabPanel>
+            <AssistantTabPanel value="history">
               <HistorySection entries={decided} />
-            </SegmentedControlContent>
+            </AssistantTabPanel>
           </>
         )}
-      </SegmentedControl>
+      </AssistantTabs>
     </div>
   );
 }

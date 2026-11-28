@@ -3,12 +3,13 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { Label } from "@/components/ui/label";
 import { describeChanges, labelValue } from "@/lib/grouped-form-changes";
-import { TEXT_STYLES } from "@/lib/typography";
 import { formatCapacityWait } from "@/lib/assistant/capacity-wait";
 import { storedError } from "@/lib/assistant/nyxagent-transport";
 import { Link, useSearch } from "@tanstack/react-router";
 import { parseAutomationSearch } from "@/lib/automation-search";
 import { browserTimezone, formatAutomationTime } from "@/lib/automation-time";
+import { friendlyTime } from "@/lib/friendly-time";
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import { TimezoneSelect } from "@/components/shared/timezone-select";
 import { AutomationDateTime } from "@/components/shared/automation-date-time";
 import {
@@ -19,9 +20,29 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AutomationPreferences } from "@/components/assistant/automation-preferences";
-import { useEffect, useState } from "react";
+import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
+import { AssistantButton } from "@/components/assistant/ui/button";
+import { TunedSwitch } from "@/components/assistant/ui/tuned-switch";
+import { ASSISTANT_BOX, ASSISTANT_PAGE_WIDTH } from "@/components/assistant/ui/surfaces";
+import { OverlayLayer } from "@/components/ui/overlay-layer";
+import { DialogFocusReturnContext } from "@/components/ui/dialog-focus-return";
+import { useOverlayLayer } from "@/lib/overlay-layer";
+import { cn } from "@/lib/utils";
+import { useEffect, useId, useRef, useState, type ComponentType, type ReactNode } from "react";
+import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { MoreVertical } from "lucide-react";
+import {
+  Bell,
+  Clock,
+  MessageSquare,
+  Monitor,
+  Play,
+  Plus,
+  Send,
+  Smartphone,
+  Webhook,
+  X,
+} from "lucide-react";
 import { toast } from "sonner";
 import {
   useCreateTrigger,
@@ -51,10 +72,10 @@ import {
   formSchedule,
   type AutomationForm,
   type ScheduleSpec,
+  type TriggerRun,
 } from "@/schemas/automations";
-import type { TriggerResponse } from "@/schemas/triggers";
-import { WorkspacePageHeader } from "@/components/assistant/workspace-page-header";
-import { AddCtaButton } from "@/components/shared/add-cta-button";
+import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
+import type { TriggerResponse, TriggerStatus } from "@/schemas/triggers";
 import { ErrorBanner } from "@/components/shared/error-banner";
 import {
   OneTimeSecretDialog,
@@ -71,12 +92,6 @@ import {
   DialogTitle,
   DialogFooter,
 } from "@/components/ui/dialog";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import {
   GroupedList,
   GroupedRow,
@@ -101,12 +116,156 @@ import {
 const message = (e: unknown) =>
   e instanceof Error ? e.message : "Could not save automation";
 
+/** Focus ring shared by every control on this page (DESIGN.md "Keyboard focus"). */
+const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep";
+
+/** A starting point offered in the empty state; the form opens filled in with it. */
+interface AutomationIdea {
+  readonly chip: string;
+  readonly label: string;
+  readonly instruction: string;
+  readonly source: "schedule" | "webhook";
+  /** Cron for a schedule idea, in the owner's time zone. */
+  readonly expression?: string;
+}
+
+const AUTOMATION_IDEAS: readonly AutomationIdea[] = [
+  {
+    chip: "Send me a morning brief every weekday",
+    label: "Morning brief",
+    instruction: "Send me a short morning brief: today's meetings, the unread email that needs me and anything due today.",
+    source: "schedule",
+    expression: "0 8 * * 1-5",
+  },
+  {
+    chip: "Sum up my sales every Friday",
+    label: "Weekly sales summary",
+    instruction: "Add up this week's sales and send me a short summary with the total and anything unusual.",
+    source: "schedule",
+    expression: "30 17 * * 5",
+  },
+  {
+    chip: "Reply to new Google reviews",
+    label: "Reply to new Google reviews",
+    instruction: "When a new Google review comes in, draft a friendly reply and ask me before posting it.",
+    source: "webhook",
+  },
+];
+
 export function AutomationsPage() {
   useUiTranslation();
   return (
     <GroupedPage>
       <AutomationsContent />
     </GroupedPage>
+  );
+}
+
+/** One line under a card or panel title: where the next run stands, then the last result. */
+function nextRunText(row: TriggerResponse, status: TriggerStatus, zone: string) {
+  return row.source === "webhook"
+    ? translateUi("Runs on webhook events")
+    : status !== "active"
+      ? translateUi("Schedule paused")
+      : row.next_run_at
+        ? translateUi("Next: {{value1}}", { value1: formatAutomationTime(row.next_run_at, zone) })
+        : translateUi("No run scheduled");
+}
+
+function lastRunText(row: TriggerResponse) {
+  return row.last_run?.outcome
+    ? translateUi("Last run: {{value1}}", { value1: translateUi(row.last_run.outcome.replaceAll("_", " ")) })
+    : translateUi("Not run yet");
+}
+
+const EVERY_TEXT = {
+  minutes: ["Every minute", "Every {{value1}} minutes"],
+  hours: ["Every hour", "Every {{value1}} hours"],
+  days: ["Every day", "Every {{value1}} days"],
+} as const;
+
+/**
+ * The schedule in plain words for the card chip. Common calendar schedules
+ * ("0 8 * * 1-5") read as words; anything else shows its expression.
+ */
+function scheduleText(row: TriggerResponse) {
+  const schedule = row.schedule;
+  if (row.source === "webhook" || !schedule) return translateUi("When a webhook event arrives");
+  // The date of a one-time run shows as "Next:" while it is on; a paused card never shows it as upcoming.
+  if (schedule.kind === "at") return translateUi("Once");
+  if (schedule.kind === "every") {
+    const [one, many] = EVERY_TEXT[schedule.unit];
+    return schedule.amount === 1 ? translateUi(one) : translateUi(many, { value1: schedule.amount });
+  }
+  const match = /^(\d{1,2}) (\d{1,2}) \* \* (\*|1-5|[0-7])$/.exec(schedule.expression.trim());
+  const minute = Number(match?.[1]), hour = Number(match?.[2]);
+  if (!match || minute > 59 || hour > 23) return translateUi("Calendar: {{value1}}", { value1: schedule.expression });
+  const locale = getFormattingLocale();
+  const time = new Intl.DateTimeFormat(locale, { timeStyle: "short", timeZone: "UTC" }).format(Date.UTC(2000, 0, 1, hour, minute));
+  if (match[3] === "*") return translateUi("Every day, {{value1}}", { value1: time });
+  if (match[3] === "1-5") return translateUi("Weekdays, {{value1}}", { value1: time });
+  // 2 January 2000 was a Sunday, so day n of the cron week is 2 + n.
+  const day = new Intl.DateTimeFormat(locale, { weekday: "long", timeZone: "UTC" }).format(Date.UTC(2000, 0, 2 + (Number(match[3]) % 7)));
+  return translateUi("Every {{value1}}, {{value2}}", { value1: day, value2: time });
+}
+
+type Icon = ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
+
+/** Where the result arrives, for the second chip and the avatar fallback. */
+function destination(row: TriggerResponse): { readonly icon: Icon; readonly text: string } {
+  const delivery = row.delivery;
+  if (delivery.type === "assistant") {
+    return delivery.deliver_to.type === "chat"
+      ? { icon: Send, text: translateUi("Channel chat") }
+      : delivery.deliver_to.type === "notification"
+        ? { icon: Smartphone, text: translateUi("Mobile push") }
+        : { icon: MessageSquare, text: translateUi("Web thread") };
+  }
+  return delivery.type === "agent"
+    ? { icon: Monitor, text: translateUi("Device agent") }
+    : delivery.type === "notification"
+      ? { icon: Bell, text: translateUi("Notification") }
+      : { icon: Webhook, text: translateUi("Webhook") };
+}
+
+/** The agent's face, or the delivery icon on a quiet circle for automations without an agent. */
+function AutomationFace({ row, agent }: { readonly row: TriggerResponse; readonly agent?: AssistantAgent }) {
+  if (agent) return <AgentAvatar agent={agent} size="xl" className="size-10" />;
+  const { icon: DeliveryIcon } = destination(row);
+  return (
+    <span aria-hidden className="grid size-10 shrink-0 place-items-center rounded-full bg-quiet text-muted-foreground">
+      <DeliveryIcon className="size-[18px]" aria-hidden />
+    </span>
+  );
+}
+
+function Chips({ row }: { readonly row: TriggerResponse }) {
+  const { icon: DeliveryIcon, text } = destination(row);
+  const chip = "inline-flex min-h-[30px] min-w-0 items-center gap-1.5 rounded-full bg-quiet px-3 py-[5px] type-body text-foreground break-words [&_svg]:size-[15px] [&_svg]:shrink-0";
+  return (
+    <span className="flex flex-wrap gap-2">
+      <span className={chip}><Clock aria-hidden />{scheduleText(row)}</span>
+      <span className={chip}><DeliveryIcon aria-hidden />{text}</span>
+    </span>
+  );
+}
+
+/** Warnings the owner may need to act on: a failed delivery and why the automation paused. */
+function Warnings({ row }: { readonly row: TriggerResponse }) {
+  useUiTranslation();
+  return (
+    <>
+      {row.last_run?.notification_delivery?.message && (
+        <span className="block type-body text-ask">
+          {row.last_run.execution_outcome === "completed" ? translateUi("Task completed. ") : ""}{row.last_run.notification_delivery.message}
+        </span>
+      )}
+      {row.pause_reason && (
+        <span className="block type-body text-ask">
+          {automationPauseReason(row.pause_reason)}
+        </span>
+      )}
+    </>
   );
 }
 
@@ -118,189 +277,224 @@ function AutomationsContent() {
   const zone = settings.data?.timezone ?? browserTimezone();
   const triggers = useTriggers();
   const agents = useNyxBotAgents();
-  const remove = useDeleteTrigger();
   const update = useUpdateTrigger();
-  const run = useRunAutomation();
-  const [editing, setEditing] = useState<TriggerResponse | "new" | null>(() =>
+  const [editing, setEditing] = useState<"new" | null>(() =>
     search.setup ? "new" : null,
   );
+  // An idea chip from the empty state that the create form starts from.
+  const [idea, setIdea] = useState<AutomationIdea>();
   const [history, setHistory] = useState<TriggerResponse | null>(null);
-  const [deleting, setDeleting] = useState<TriggerResponse | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  // Switch changes show at once and settle when the list confirms them.
+  const [pendingStatus, setPendingStatus] = useState<Readonly<Record<string, TriggerStatus>>>({});
   const [secrets, setSecrets] = useState<readonly OneTimeSecretValue[]>([]);
+  const opener = useRef<HTMLElement | null>(null);
+  const createButton = useRef<HTMLButtonElement>(null);
+  const all = triggers.data?.triggers;
   const filterAgent = search.agent;
-  const rows = (triggers.data?.triggers ?? []).filter(
+  const rows = (all ?? []).filter(
     (row) =>
       !filterAgent ||
       (row.delivery.type === "assistant" &&
         row.delivery.agent_id === filterAgent),
   );
+  // A refreshed list settles the switches it now agrees with (or no longer lists).
+  const [seenTriggers, setSeenTriggers] = useState(all);
+  if (seenTriggers !== all) {
+    setSeenTriggers(all);
+    const settled = Object.keys(pendingStatus).filter((id) => {
+      const row = all?.find((item) => item.id === id);
+      return !row || row.status === pendingStatus[id];
+    });
+    if (settled.length) {
+      const next = { ...pendingStatus };
+      for (const id of settled) delete next[id];
+      setPendingStatus(next);
+    }
+  }
+  // The panel slides out before it unmounts and stops reading run history.
+  useEffect(() => {
+    if (historyOpen || !history) return;
+    const timer = setTimeout(() => setHistory(null), 320);
+    return () => clearTimeout(timer);
+  }, [historyOpen, history]);
+  const agentOf = (row: TriggerResponse) => {
+    const delivery = row.delivery;
+    return delivery.type === "assistant"
+      ? agents.data?.agents.find((a) => a.id === delivery.agent_id)
+      : undefined;
+  };
   const target = (row: TriggerResponse) => {
     const delivery = row.delivery;
     return delivery.type === "assistant"
-      ? (agents.data?.agents.find((a) => a.id === delivery.agent_id)?.name ??
-          translateUi("Agent"))
+      ? (agentOf(row)?.name ?? translateUi("Agent"))
       : delivery.type === "agent"
         ? translateUi("Device agent")
         : delivery.type === "notification"
           ? translateUi("Notification")
           : translateUi("Webhook");
   };
-  function actions(row: TriggerResponse) {
-    const agentId = row.delivery.type === "assistant" ? row.delivery.agent_id : undefined;
-    const restricted = agents.data?.agents.some((a) => a.id === agentId && a.can_use === false);
-    return (
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon"
-            aria-label={translateUi("Actions for {{value1}}", { value1: row.label })}
-          >
-            <MoreVertical className="h-4 w-4" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuItem onClick={() => setEditing(row)}>{translateUi("Edit")}</DropdownMenuItem>
-          <DropdownMenuItem
-            disabled={restricted && row.status !== "active"}
-            onClick={() => {
-              void update
-                .mutateAsync({
-                  id: row.id,
-                  data: {
-                    status: row.status === "active" ? "disabled" : "active",
-                  },
-                })
-                .catch((e: unknown) => toast.error(translateErrorMessage(message(e))));
-            }}
-          >
-            {row.status === "active" ? translateUi("Pause") : translateUi("Resume")}
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            disabled={row.status !== "active" || run.isPending || restricted}
-            onClick={() => {
-              void run
-                .mutateAsync(row.id)
-                .then(() => toast.success(translateUi("Run queued")))
-                .catch((e: unknown) => toast.error(translateErrorMessage(message(e))));
-            }}
-          >{translateUi("Run now")}</DropdownMenuItem>
-          <DropdownMenuItem onClick={() => setHistory(row)}>{translateUi("Run history")}</DropdownMenuItem>
-          <DropdownMenuItem
-            className="text-destructive"
-            onClick={() => setDeleting(row)}
-          >{translateUi("Delete")}</DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
-    );
+  const restricted = (row: TriggerResponse) => agentOf(row)?.can_use === false;
+  const statusOf = (row: TriggerResponse) => pendingStatus[row.id] ?? row.status;
+  const settle = (id: string) =>
+    setPendingStatus((old) => {
+      if (!(id in old)) return old;
+      const next = { ...old };
+      delete next[id];
+      return next;
+    });
+  function setActive(row: TriggerResponse, active: boolean) {
+    const status: TriggerStatus = active ? "active" : "disabled";
+    setPendingStatus((old) => ({ ...old, [row.id]: status }));
+    void update
+      .mutateAsync({ id: row.id, data: { status } })
+      .then((result) => {
+        if (result.trigger.status !== status) settle(row.id);
+      })
+      .catch((e: unknown) => {
+        settle(row.id);
+        toast.error(translateErrorMessage(message(e)));
+      });
   }
+  const panelRow = history ? (all?.find((row) => row.id === history.id) ?? history) : null;
   return (
-    <div className="shell-page-stack">
-      <WorkspacePageHeader
-        column
-        title={translateUi("Automations")}
-        description={translateUi("Scheduled work, reminders and webhook events for your agents.")}
-        actions={
-          <AddCtaButton
-            label={translateUi("Create automation")}
-            onClick={() => setEditing("new")}
-          />
-        }
-      />
-      <AutomationPreferences title={translateUi("Settings")} />
-      {triggers.error && (
-        <ErrorBanner
-          message={triggers.error.message}
-          onRetry={() => void triggers.refetch()}
-        />
-      )}
-      {triggers.isPending ? (
-        <Skeleton className="h-36 w-full" aria-label={translateUi("Loading automations")} />
-      ) : rows.length === 0 ? (
-        <GroupedList
-          className="max-w-2xl"
-          footer={
-            <Link className="underline" to="/triggers">{translateUi("Webhook secrets and delivery replay")}</Link>
-          }
-        >
-          <GroupedRow
-            title={translateUi("No automations yet")}
-            description={translateUi("Ask NyxBot to schedule a task or create one here.")}
-          />
-        </GroupedList>
-      ) : (
-        <GroupedList
-          title={translateUi("Your automations")}
-          className="max-w-2xl"
-          footer={
-            <Link className="underline" to="/triggers">{translateUi("Webhook secrets and delivery replay")}</Link>
-          }
-        >
-          {rows.map((row) => (
-            <GroupedRow key={row.id}>
-              <button
-                type="button"
-                aria-label={row.label}
-                className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                onClick={() => setHistory(row)}
-              >
-                <span data-trigger-title="" className={`block break-words ${TEXT_STYLES.rowTitle}`}>
-                  {row.label}
-                </span>
-                <span className="mt-0.5 block type-secondary text-text-tertiary">
-                  {target(row)} ·{" "}
-                  {row.source === "schedule" ? translateUi("Schedule") : translateUi("Webhook")} ·{" "}
-                  <span
-                    className={
-                      row.status === "active" ? "text-success" : undefined
-                    }
-                  >
-                    {row.status === "active" ? translateUi("Active") : translateUi("Paused")}
-                  </span>
-                </span>
-                <span className="mt-1 block type-secondary text-text-tertiary">
-                  {row.source === "webhook"
-                    ? translateUi("Runs on webhook events")
-                    : row.status !== "active"
-                      ? translateUi("Schedule paused")
-                      : row.next_run_at
-                        ? translateUi("Next: {{value1}}", { value1: formatAutomationTime(row.next_run_at, zone) })
-                        : translateUi("No run scheduled")} · {row.last_run?.outcome
-                    ? translateUi("Last run: {{value1}}", { value1: translateUi(row.last_run.outcome.replaceAll("_", " ")) })
-                    : translateUi("Not run yet")}
-                </span>
-                {row.last_run?.notification_delivery?.message && (
-                  <span className="mt-1 block type-secondary text-warning">
-                    {row.last_run.execution_outcome === "completed" ? translateUi("Task completed. ") : ""}{row.last_run.notification_delivery.message}
-                  </span>
-                )}
-                {row.pause_reason && (
-                  <span className="mt-1 block type-secondary text-warning">
-                    {automationPauseReason(row.pause_reason)}
-                  </span>
-                )}
-              </button>
-              {actions(row)}
-            </GroupedRow>
-          ))}
-        </GroupedList>
-      )}
+    <div className={cn("pt-2.5", ASSISTANT_PAGE_WIDTH)}>
+      <header className="mb-8 flex flex-wrap items-end gap-4">
+        <div className="min-w-0 flex-1">
+          <p className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
+            {translateUi("Workspace · Automations")}
+          </p>
+          <h1 className="type-assistant-headline text-foreground">
+            {translateUi("Work that runs")} <em>{translateUi("on its own")}</em>.
+          </h1>
+          <p className="mt-3 max-w-[58ch] type-assistant-intro text-muted-foreground">
+            {translateUi("Things your agents do for you on their own, on a schedule or when something happens.")}
+          </p>
+        </div>
+        <AssistantButton ref={createButton} onClick={() => setEditing("new")}>
+          <Plus aria-hidden />
+          {translateUi("Create automation")}
+        </AssistantButton>
+      </header>
+      <div className="mb-8">
+        <AutomationPreferences variant="strip" />
+      </div>
+      <section aria-labelledby="automations-heading">
+        <div className="mb-2.5 flex min-h-8 items-center gap-2">
+          <h2 id="automations-heading" className="type-assistant-section text-foreground">
+            {translateUi("Your automations")}
+          </h2>
+          {all ? (
+            <span className="type-meta tabular-nums text-faint">{rows.length.toLocaleString(getFormattingLocale())}</span>
+          ) : null}
+        </div>
+        {triggers.error && (
+          <div className="mb-3">
+            <ErrorBanner
+              message={triggers.error.message}
+              onRetry={() => void triggers.refetch()}
+            />
+          </div>
+        )}
+        {triggers.isPending ? (
+          <Skeleton className="h-36 w-full rounded-[18px]" aria-label={translateUi("Loading automations")} />
+        ) : rows.length === 0 ? (
+          <div className="rounded-[18px] border border-dashed border-line-strong px-7 py-9 text-center">
+            <p className="type-subheading text-foreground">{translateUi("No automations yet")}</p>
+            <p className="mx-auto mt-1.5 mb-4 max-w-[46ch] text-15 text-muted-foreground">
+              {translateUi("Ask NyxBot to schedule a task or create one here.")}
+            </p>
+            {!filterAgent && (
+              <ul aria-label={translateUi("Ideas to start from")} className="flex flex-wrap justify-center gap-2">
+                {AUTOMATION_IDEAS.map((item) => (
+                  <li key={item.chip} className="min-w-0">
+                    <button
+                      type="button"
+                      aria-haspopup="dialog"
+                      className={cn(
+                        "assistant-ui h-[34px] max-w-full cursor-pointer truncate rounded-full border border-line-strong bg-box px-3.5 type-body text-foreground transition-[background-color,transform] duration-150 ease-out hover:bg-overlay active:scale-[0.97] active:duration-100",
+                        FOCUS,
+                      )}
+                      onClick={() => {
+                        setIdea(item);
+                        setEditing("new");
+                      }}
+                    >
+                      {translateUi(item.chip)}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : (
+          <ul className="grid grid-cols-[minmax(0,1fr)] gap-3 min-[1180px]:grid-cols-2">
+            {rows.map((row) => (
+              <li key={row.id} className="flex min-w-0">
+                <AutomationCard
+                  row={row}
+                  status={statusOf(row)}
+                  agent={agentOf(row)}
+                  target={target(row)}
+                  zone={zone}
+                  toggleDisabled={restricted(row) && statusOf(row) !== "active"}
+                  onToggle={(active) => setActive(row, active)}
+                  onOpen={(element) => {
+                    opener.current = element;
+                    setHistory(row);
+                    setHistoryOpen(true);
+                  }}
+                />
+              </li>
+            ))}
+          </ul>
+        )}
+        <Link
+          className={cn("mt-[22px] inline-block rounded-sm type-body text-muted-foreground underline decoration-line-strong underline-offset-3", FOCUS)}
+          to="/triggers"
+        >{translateUi("Webhook secrets and delivery replay")}</Link>
+      </section>
       {setup.error && <ErrorBanner message={setup.error.message} />}
       {search.setup && setup.isPending && (
         <Skeleton className="h-24 w-full" aria-label={translateUi("Loading setup")} />
       )}
-      {editing && (!search.setup || setup.data) && (
-        <AutomationEditor
-          row={editing === "new" ? undefined : editing}
-          prefill={setup.data}
-          watchId={search.setup}
-          agentId={search.agent}
-          onClose={() => setEditing(null)}
+      <DialogFocusReturnContext value>
+        {editing && (!search.setup || setup.data) && (
+          <AutomationEditor
+            prefill={setup.data}
+            idea={search.setup ? undefined : idea}
+            watchId={search.setup}
+            agentId={search.agent}
+            onClose={() => {
+              setEditing(null);
+              setIdea(undefined);
+            }}
+            onSecrets={setSecrets}
+          />
+        )}
+      </DialogFocusReturnContext>
+      {panelRow && (
+        <AutomationPanel
+          key={panelRow.id}
+          open={historyOpen}
+          row={panelRow}
+          status={statusOf(panelRow)}
+          agent={agentOf(panelRow)}
+          target={target(panelRow)}
+          zone={zone}
+          restricted={restricted(panelRow)}
+          onToggle={(active) => setActive(panelRow, active)}
           onSecrets={setSecrets}
+          onClose={() => setHistoryOpen(false)}
+          onDeleted={() => {
+            opener.current = null;
+            setHistoryOpen(false);
+          }}
+          returnFocus={() => {
+            const element = opener.current?.isConnected ? opener.current : createButton.current;
+            element?.focus({ preventScroll: true });
+          }}
         />
-      )}
-      {history && (
-        <AutomationHistory key={history.id} row={history} onClose={() => setHistory(null)} />
       )}
       <OneTimeSecretDialog
         open={secrets.length > 0}
@@ -311,40 +505,253 @@ function AutomationsContent() {
         title={translateUi("Automation secrets")}
         description={translateUi("Save these secrets now. They are shown only once.")}
       />
-      <Dialog
-        open={Boolean(deleting)}
-        onOpenChange={(open) => {
-          if (!open) setDeleting(null);
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{translateUi("Delete ")}{deleting?.label}?</DialogTitle>
-            <DialogDescription>{translateUi("Future runs stop. Existing run threads remain available.")}</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setDeleting(null)}>{translateUi("Cancel")}</Button>
-            <Button
-              variant="destructive"
-              disabled={remove.isPending}
-              onClick={() => {
-                if (deleting)
-                  void remove
-                    .mutateAsync(deleting.id)
-                    .then(() => setDeleting(null))
-                    .catch((e: unknown) => toast.error(translateErrorMessage(message(e))));
-              }}
-            >{translateUi("Delete")}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
+  );
+}
+
+/**
+ * An automation card (DESIGN.md "Assistant redesign" → Components). The card
+ * itself opens the history panel; the switch sits on top of it, outside the
+ * button, so each stays its own control. A paused card fades with its switch.
+ */
+function AutomationCard({
+  row,
+  status,
+  agent,
+  target,
+  zone,
+  toggleDisabled,
+  onToggle,
+  onOpen,
+}: {
+  readonly row: TriggerResponse;
+  readonly status: TriggerStatus;
+  readonly agent?: AssistantAgent;
+  readonly target: string;
+  readonly zone: string;
+  readonly toggleDisabled: boolean;
+  readonly onToggle: (active: boolean) => void;
+  readonly onOpen: (element: HTMLElement) => void;
+}) {
+  useUiTranslation();
+  const id = useId();
+  const off = status !== "active";
+  const fade = cn("transition-opacity duration-200 ease-out", off && "opacity-55");
+  return (
+    <article
+      className={cn(
+        ASSISTANT_BOX,
+        // No lift in dark: the glass box stands on its own (as in the mockup).
+        "group/card relative flex w-full min-w-0 rounded-[18px] transition-[border-color,box-shadow,transform] duration-150 ease-out dark:shadow-none",
+        "has-[[data-card-open]:active]:scale-[0.985] has-[[data-card-open]:active]:duration-100",
+      )}
+    >
+      <button
+        type="button"
+        data-card-open=""
+        aria-labelledby={`${id}-title`}
+        aria-describedby={`${id}-next`}
+        aria-haspopup="dialog"
+        className={cn("assistant-ui flex w-full min-w-0 cursor-pointer flex-col gap-3.5 rounded-[18px] p-4 text-left", FOCUS)}
+        onClick={(event) => onOpen(event.currentTarget)}
+      >
+        <span className="flex items-start gap-3 pr-[54px]">
+          <span className={fade}><AutomationFace row={row} agent={agent} /></span>
+          <span className={cn("min-w-0 flex-1", fade)}>
+            <span id={`${id}-title`} data-trigger-title="" className="line-clamp-2 type-subheading tracking-[-0.01em] break-words text-foreground">
+              {row.label}
+            </span>
+            <span className="block truncate type-body text-faint">{target}</span>
+          </span>
+        </span>
+        <span className={fade}><Chips row={row} /></span>
+        <Warnings row={row} />
+        <span className="mt-auto flex w-full min-w-0 items-center gap-2.5">
+          <span id={`${id}-next`} className="min-w-0 flex-1 truncate type-body tabular-nums text-faint">
+            {nextRunText(row, status, zone)} · {lastRunText(row)}
+          </span>
+          <span aria-hidden className="shrink-0 type-row-title text-foreground underline-offset-3 group-hover/card:underline">
+            {translateUi("See history")}
+          </span>
+        </span>
+      </button>
+      <TunedSwitch
+        className="absolute top-4 right-4"
+        aria-label={row.label}
+        checked={status === "active"}
+        disabled={toggleDisabled}
+        onCheckedChange={onToggle}
+      />
+    </article>
+  );
+}
+
+/**
+ * The run history side panel (DESIGN.md "Side panels"): slides in from the
+ * right over a light scrim, keeps its actions in a footer with a divider, and
+ * returns focus to the card that opened it.
+ */
+function AutomationPanel({
+  open,
+  row,
+  status,
+  agent,
+  target,
+  zone,
+  restricted,
+  onToggle,
+  onSecrets,
+  onClose,
+  onDeleted,
+  returnFocus,
+}: {
+  readonly open: boolean;
+  readonly row: TriggerResponse;
+  readonly status: TriggerStatus;
+  readonly agent?: AssistantAgent;
+  readonly target: string;
+  readonly zone: string;
+  readonly restricted: boolean;
+  readonly onToggle: (active: boolean) => void;
+  readonly onSecrets: (values: readonly OneTimeSecretValue[]) => void;
+  readonly onClose: () => void;
+  readonly onDeleted: () => void;
+  readonly returnFocus: () => void;
+}) {
+  useUiTranslation();
+  const layer = useOverlayLayer();
+  const run = useRunAutomation();
+  const remove = useDeleteTrigger();
+  const [editing, setEditing] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const instruction = row.delivery.type === "assistant" ? row.delivery.instruction : "";
+  return (
+    <DialogPrimitive.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+    >
+      <OverlayLayer layer={layer}>
+        <DialogPrimitive.Portal>
+          <DialogPrimitive.Overlay
+            className="fixed inset-0 bg-[rgba(23,23,26,0.16)] duration-200 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 motion-reduce:animate-none"
+            style={{ zIndex: layer - 1 }}
+          />
+          <DialogPrimitive.Content
+            className={cn(
+              "fixed top-3 right-3 bottom-3 flex w-[min(420px,calc(100vw-24px))] flex-col overflow-hidden rounded-[20px] border border-line bg-panel shadow-[0_30px_60px_-30px_rgba(23,23,26,0.5)] outline-none",
+              "ease-out-strong data-[state=open]:duration-300 data-[state=closed]:duration-200 data-[state=open]:animate-in data-[state=open]:slide-in-from-right-8 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right-8 data-[state=closed]:fade-out-0 motion-reduce:animate-none",
+            )}
+            style={{ zIndex: layer }}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              returnFocus();
+            }}
+          >
+            <div className="flex items-start gap-3 px-[18px] pt-[18px]">
+              <AutomationFace row={row} agent={agent} />
+              <div className="min-w-0 flex-1">
+                <DialogPrimitive.Title className="line-clamp-4 type-subheading tracking-[-0.01em] break-words text-foreground">
+                  {row.label}
+                </DialogPrimitive.Title>
+                <p className="truncate type-body text-faint">{target}</p>
+              </div>
+              <DialogPrimitive.Close asChild>
+                <AssistantButton variant="text" size="icon" className="rounded-[10px] text-faint" aria-label={translateUi("Close")}>
+                  <X aria-hidden />
+                </AssistantButton>
+              </DialogPrimitive.Close>
+            </div>
+            <div className="assistant-scrollbar min-h-0 flex-1 overflow-y-auto px-[18px] pt-3.5 pb-[18px]">
+              {instruction ? <p className="text-15 break-words text-muted-foreground">{instruction}</p> : null}
+              <div className={cn(instruction && "mt-3")}><Chips row={row} /></div>
+              <div className="mt-3.5 flex items-center justify-between gap-3 rounded-xl bg-overlay px-3.5 py-3">
+                <span className="min-w-0 type-row-title text-foreground">
+                  {status === "active"
+                    ? translateUi("On. {{value1}}", { value1: nextRunText(row, status, zone) })
+                    : translateUi("Paused")}
+                </span>
+                <TunedSwitch
+                  aria-label={row.label}
+                  checked={status === "active"}
+                  disabled={restricted && status !== "active"}
+                  onCheckedChange={onToggle}
+                />
+              </div>
+              <div className="mt-3 space-y-1 empty:hidden"><Warnings row={row} /></div>
+              <h3 className="mt-[18px] type-secondary-emphasis text-faint">{translateUi("Recent")}</h3>
+              <DialogPrimitive.Description className="type-secondary text-faint">
+                {translateUi("Up to 1,000 recent runs are retained for 90 days.")}
+              </DialogPrimitive.Description>
+              <AutomationRuns row={row} zone={zone} />
+            </div>
+            <div className="flex flex-wrap items-center gap-2 border-t border-line px-[18px] py-3.5">
+              <AssistantButton
+                size="sm"
+                disabled={status !== "active" || run.isPending || restricted}
+                onClick={() => {
+                  void run
+                    .mutateAsync(row.id)
+                    .then(() => toast.success(translateUi("Run queued")))
+                    .catch((e: unknown) => toast.error(translateErrorMessage(message(e))));
+                }}
+              >
+                <Play aria-hidden />
+                {translateUi("Run now")}
+              </AssistantButton>
+              <AssistantButton variant="quiet" onClick={() => setEditing(true)}>
+                {translateUi("Change")}
+              </AssistantButton>
+              <AssistantButton variant="deny" className="ml-auto" onClick={() => setDeleting(true)}>
+                {translateUi("Delete")}
+              </AssistantButton>
+            </div>
+            {/* Dialogs opened from the panel return focus to the button that opened them. */}
+            <DialogFocusReturnContext value>
+              {editing && (
+                <AutomationEditor
+                  row={row}
+                  onClose={() => setEditing(false)}
+                  onSecrets={onSecrets}
+                />
+              )}
+            <Dialog open={deleting} onOpenChange={setDeleting}>
+              <DialogContent>
+                <DialogHeader>
+                  <DialogTitle>{translateUi("Delete ")}{row.label}?</DialogTitle>
+                  <DialogDescription>{translateUi("Future runs stop. Existing run threads remain available.")}</DialogDescription>
+                </DialogHeader>
+                <DialogFooter>
+                  <Button variant="outline" onClick={() => setDeleting(false)}>{translateUi("Cancel")}</Button>
+                  <Button
+                    variant="destructive"
+                    disabled={remove.isPending}
+                    onClick={() => {
+                      void remove
+                        .mutateAsync(row.id)
+                        .then(() => {
+                          setDeleting(false);
+                          onDeleted();
+                        })
+                        .catch((e: unknown) => toast.error(translateErrorMessage(message(e))));
+                    }}
+                  >{translateUi("Delete")}</Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+            </DialogFocusReturnContext>
+          </DialogPrimitive.Content>
+        </DialogPrimitive.Portal>
+      </OverlayLayer>
+    </DialogPrimitive.Root>
   );
 }
 
 export function AutomationEditor({
   row,
   prefill,
+  idea,
   watchId,
   agentId,
   onClose,
@@ -352,6 +759,8 @@ export function AutomationEditor({
 }: {
   readonly row?: TriggerResponse;
   readonly prefill?: AutomationSetup;
+  /** An empty-state idea the new automation starts from (name, task, schedule). */
+  readonly idea?: AutomationIdea;
   readonly watchId?: string;
   readonly agentId?: string;
   readonly onClose: () => void;
@@ -365,7 +774,7 @@ export function AutomationEditor({
   const update = useUpdateTrigger();
   const [error, setError] = useState<string>();
   const [advanced, setAdvanced] = useState(false);
-  const [prefillDirty, setPrefillDirty] = useState(Boolean(!row && prefill));
+  const [prefillDirty, setPrefillDirty] = useState(Boolean(!row && (prefill || idea)));
   const [defaults] = useState(() => {
     const value = automationDefaults(
       settings.data?.timezone ?? browserTimezone(),
@@ -380,6 +789,11 @@ export function AutomationEditor({
         value.instruction = prefill.instruction;
         value.confirmation_policy = prefill.confirmation_policy;
         value.thread_policy = prefill.thread_policy ?? "default";
+      } else if (idea) {
+        value.label = translateUi(idea.label);
+        value.instruction = translateUi(idea.instruction);
+        value.source = idea.source;
+        if (idea.expression) value.expression = idea.expression;
       }
     }
     return value;
@@ -928,16 +1342,34 @@ export function AutomationEditor({
   );
 }
 
-function AutomationHistory({
+const RUN_DOT: Readonly<Record<TriggerRun["outcome"], string>> = {
+  completed: "bg-done",
+  pending: "bg-ask-dot",
+  started: "bg-ask-dot",
+  waiting: "bg-ask-dot",
+  skipped: "bg-faint",
+  failed: "bg-stop",
+};
+
+/** A labelled fact under a run ("Task execution: completed"). */
+function RunFact({ label, children }: { readonly label: string; readonly children: ReactNode }) {
+  return (
+    <div className="flex flex-wrap gap-x-1.5">
+      <dt className="text-faint">{label}</dt>
+      <dd className="min-w-0 text-foreground">{children}</dd>
+    </div>
+  );
+}
+
+/** Run history inside the side panel: the newest runs, their details and older-run paging. */
+function AutomationRuns({
   row,
-  onClose,
+  zone,
 }: {
   readonly row: TriggerResponse;
-  readonly onClose: () => void;
+  readonly zone: string;
 }) {
   useUiTranslation();
-  const settings = useNyxBotSettings();
-  const zone = settings.data?.timezone ?? browserTimezone();
   const history = useAutomationRuns(row.id);
   const cancelRun = useCancelAutomationRun();
   const [cancelling, setCancelling] = useState<string | null>(null);
@@ -956,61 +1388,55 @@ function AutomationHistory({
   }
   const historyById = new Map(runs.map((run) => [run.id, run]));
   return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-    >
-      <DialogContent className="bg-background sm:max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>{row.label}{translateUi(": run history")}</DialogTitle>
-          <DialogDescription>{translateUi("Up to 1,000 recent runs are retained for 90 days.")}</DialogDescription>
-        </DialogHeader>
-        <Dialog open={cancelling !== null} onOpenChange={(open) => { if (!open) setCancelling(null); }}>
-          <DialogContent>
-            <DialogHeader>
-              <DialogTitle>{translateUi("Cancel this automation run?")}</DialogTitle>
-              <DialogDescription>{translateUi("Stop this run and its delegated work. Completed actions remain completed.")}</DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button variant="outline" onClick={() => setCancelling(null)}>{translateUi("Keep run")}</Button>
-              <Button variant="destructive" disabled={cancelRun.isPending} onClick={() => {
-                if (cancelling) cancelRun.mutate({ triggerId: row.id, runId: cancelling });
-                setCancelling(null);
-              }}>{translateUi("Confirm cancellation")}</Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
-        {accessDenied ? (
-          <ErrorBanner message={error.message} />
-        ) : error && !hasHistory ? (
-          <ErrorBanner message={error.message} onRetry={() => void history.refetch()} />
-        ) : history.isRefetchError && history.fetchStatus === "idle" ? (
-          <ErrorBanner
-            message={translateUi("Could not refresh run history.")}
-            onRetry={() => void history.refetch({ cancelRefetch: false })}
-          />
-        ) : null}
-        {hasHistory && cancelRun.error && <ErrorBanner message={cancelRun.error.message} />}
-        {!hasHistory && !error && (
-          <Skeleton className="h-24 w-full" aria-label={translateUi("Loading runs")} />
-        )}
-        {hasHistory && runs.length === 0 && (
-          <GroupedList>
-            <GroupedRow title={translateUi("No runs yet.")} />
-          </GroupedList>
-        )}
-        {runs.length > 0 && (
-          <div className="space-y-6">
-            {runs.map((run) => (
-              <GroupedList
-                key={run.id}
+    <div className="mt-1 space-y-3">
+      <Dialog open={cancelling !== null} onOpenChange={(open) => { if (!open) setCancelling(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{translateUi("Cancel this automation run?")}</DialogTitle>
+            <DialogDescription>{translateUi("Stop this run and its delegated work. Completed actions remain completed.")}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setCancelling(null)}>{translateUi("Keep run")}</Button>
+            <Button variant="destructive" disabled={cancelRun.isPending} onClick={() => {
+              if (cancelling) cancelRun.mutate({ triggerId: row.id, runId: cancelling });
+              setCancelling(null);
+            }}>{translateUi("Confirm cancellation")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {accessDenied ? (
+        <ErrorBanner message={error.message} />
+      ) : error && !hasHistory ? (
+        <ErrorBanner message={error.message} onRetry={() => void history.refetch()} />
+      ) : history.isRefetchError && history.fetchStatus === "idle" ? (
+        <ErrorBanner
+          message={translateUi("Could not refresh run history.")}
+          onRetry={() => void history.refetch({ cancelRefetch: false })}
+        />
+      ) : null}
+      {hasHistory && cancelRun.error && <ErrorBanner message={cancelRun.error.message} />}
+      {!hasHistory && !error && (
+        <Skeleton className="h-24 w-full" aria-label={translateUi("Loading runs")} />
+      )}
+      {hasHistory && runs.length === 0 && (
+        <p className="py-2.5 type-body text-faint">{translateUi("No runs yet.")}</p>
+      )}
+      {runs.length > 0 && (
+        <ol className="list-none">
+          {runs.map((run) => (
+            <li key={run.id} className="border-t border-line first:border-t-0">
+              <section
                 id={`automation-run-${run.id}`}
                 tabIndex={-1}
-                title={run.outcome.replaceAll("_", " ")}
-                footer={
-                  <>
+                aria-labelledby={`automation-run-${run.id}-title`}
+                className="flex gap-3 rounded-md py-[11px] outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep"
+              >
+                <span aria-hidden className={cn("mt-[7px] size-2 shrink-0 rounded-full", RUN_DOT[run.outcome])} />
+                <div className="min-w-0 flex-1 type-body">
+                  <h4 id={`automation-run-${run.id}-title`} className="type-body text-foreground first-letter:uppercase">
+                    {run.outcome.replaceAll("_", " ")}
+                  </h4>
+                  <div className="break-words text-faint">
                     {run.started_at && (
                       <p>{translateUi("Started")}{" "}
                         {formatAutomationTime(run.started_at, zone, true)}
@@ -1064,68 +1490,78 @@ function AutomationHistory({
                     {run.duration_ms !== null && (
                       <p>{(run.duration_ms / 1000).toFixed(1)}{translateUi(" seconds")}</p>
                     )}
-                  </>
-                }
-              >
-                <GroupedRow
-                  title={run.scheduled_at ? translateUi("Scheduled") : translateUi("On demand")}
-                  accessory={run.scheduled_at ? formatAutomationTime(run.scheduled_at, zone, true) : "Started by an event or request"}
-                />
-                {run.execution_outcome && <GroupedRow title={translateUi("Task execution")} accessory={run.execution_outcome} />}
-                {run.notification_delivery && <GroupedRow title={translateUi("Mobile push delivery")} accessory={run.notification_delivery.state === "accepted" ? "Accepted by push provider" : run.notification_delivery.state} />}
-                {run.outcome === "waiting" && run.coordinator_deadline && (
-                  <GroupedRow
-                    title={translateUi("Completion deadline")}
-                    accessory={formatAutomationTime(run.coordinator_deadline, zone, true)}
-                  />
-                )}
-                {run.can_cancel && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={cancelRun.isPending}
-                    onClick={() => setCancelling(run.id)}
-                  >{translateUi("Cancel run")}</Button>
-                )}
-                {run.thread_id && (
-                  <GroupedRow asChild interactive>
-                    <Link
-                      className="text-primary-text underline"
-                      to="/assistant"
-                      search={{ c: run.thread_id }}
-                    >{translateUi("Open thread")}</Link>
-                  </GroupedRow>
-                )}
-              </GroupedList>
-            ))}
-          </div>
-        )}
-        {hasOlderRuns && (
-          <GroupedList footer={retryOlderRuns && (
-            <p role="alert" className="text-destructive">{translateUi("Could not load older runs.")}</p>
-          )}>
-            <GroupedRow asChild interactive>
-              <button
-                type="button"
-                disabled={history.isFetching}
-                onClick={async () => {
-                  const result = await history.fetchNextPage({ cancelRefetch: false });
-                  if (result.isFetchNextPageError) {
-                    setOlderRunsFailed(true);
-                  } else if (result.data && result.data.pages.length > pages.length) {
-                    setOlderRunsFailed(false);
-                  }
-                }}
-              >{history.isFetchingNextPage
-                ? translateUi("Loading older runs…")
-                : retryOlderRuns
-                  ? translateUi("Retry loading older runs")
-                  : translateUi("Load older runs")}</button>
-            </GroupedRow>
-          </GroupedList>
-        )}
-      </DialogContent>
-    </Dialog>
+                  </div>
+                  {(run.execution_outcome || run.notification_delivery || (run.outcome === "waiting" && run.coordinator_deadline)) && (
+                    <dl className="mt-1.5 space-y-0.5">
+                      {run.execution_outcome && <RunFact label={translateUi("Task execution")}>{run.execution_outcome}</RunFact>}
+                      {run.notification_delivery && (
+                        <RunFact label={translateUi("Mobile push delivery")}>
+                          {run.notification_delivery.state === "accepted" ? translateUi("Accepted by push provider") : run.notification_delivery.state}
+                        </RunFact>
+                      )}
+                      {run.outcome === "waiting" && run.coordinator_deadline && (
+                        <RunFact label={translateUi("Completion deadline")}>
+                          {formatAutomationTime(run.coordinator_deadline, zone, true)}
+                        </RunFact>
+                      )}
+                    </dl>
+                  )}
+                  {(run.can_cancel || run.thread_id) && (
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      {run.can_cancel && (
+                        <AssistantButton
+                          variant="quiet"
+                          disabled={cancelRun.isPending}
+                          onClick={() => setCancelling(run.id)}
+                        >{translateUi("Cancel run")}</AssistantButton>
+                      )}
+                      {run.thread_id && (
+                        <Link
+                          className={cn("rounded-sm type-row-title text-foreground underline decoration-line-strong underline-offset-3 hover:decoration-current", FOCUS)}
+                          to="/assistant"
+                          search={{ c: run.thread_id }}
+                        >{translateUi("Open thread")}</Link>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <span className="shrink-0 type-secondary tabular-nums whitespace-nowrap text-faint">
+                  {run.scheduled_at ? (
+                    <time dateTime={run.scheduled_at} title={formatAutomationTime(run.scheduled_at, zone)}>
+                      {friendlyTime(run.scheduled_at, zone) ?? formatAutomationTime(run.scheduled_at, zone)}
+                    </time>
+                  ) : translateUi("On demand")}
+                </span>
+              </section>
+            </li>
+          ))}
+        </ol>
+      )}
+      {hasOlderRuns && (
+        <div>
+          <AssistantButton
+            variant="text"
+            className="-ml-[9px] text-foreground"
+            disabled={history.isFetching}
+            onClick={async () => {
+              const result = await history.fetchNextPage({ cancelRefetch: false });
+              if (result.isFetchNextPageError) {
+                setOlderRunsFailed(true);
+              } else if (result.data && result.data.pages.length > pages.length) {
+                setOlderRunsFailed(false);
+              }
+            }}
+          >{history.isFetchingNextPage
+            ? translateUi("Loading older runs…")
+            : retryOlderRuns
+              ? translateUi("Retry loading older runs")
+              : translateUi("Load older runs")}</AssistantButton>
+          {retryOlderRuns && (
+            <p role="alert" className="mt-1 type-body text-stop">{translateUi("Could not load older runs.")}</p>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 

@@ -19,7 +19,16 @@ import {
   useRemoteMachineAdmission,
 } from "@/hooks/use-remote-machine-admission";
 import { RemoteMachineServiceUsage } from "@/components/machines/remote-machine-service-usage";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { friendlyTime, fullTime } from "@/lib/friendly-time";
+import { AssistantButton } from "@/components/assistant/ui/button";
+import {
+  AssistantTab,
+  AssistantTabList,
+  AssistantTabPanel,
+  AssistantTabs,
+} from "@/components/assistant/ui/tab-switcher";
 import { RemoteMachineQuota } from "./remote-machine-preflight";
 import { RemoteMachinePlatformReadiness } from "./remote-machine-platform-readiness";
 import { Link } from "@tanstack/react-router";
@@ -58,7 +67,7 @@ import {
   getRemoteMachineIntent,
   readRemoteMachineIntent,
 } from "@/lib/remote-machine-intent";
-import { copyToClipboard } from "@/lib/utils";
+import { cn, copyToClipboard } from "@/lib/utils";
 import {
   buildClaudeCodeConfig,
   buildCodexConfig,
@@ -87,7 +96,6 @@ import {
   useAppForm,
 } from "@/components/ui/form";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { RemoteMachineAgentAccess } from "./remote-machine-agent-access";
 import { RemoteMachineJobs } from "./remote-machine-jobs";
 import { RemoteMachineBilling } from "./remote-machine-billing";
@@ -111,9 +119,32 @@ const capabilityLabels = {
 function readable(value: string) {
   return value.replaceAll("_", " ");
 }
-function time(value: string | null | undefined) {
-  return value ? new Date(value).toLocaleString(getFormattingLocale()) : translateUi("Not reported");
+/** A time in plain words ("Today, 8:00 AM"), with the full date on hover. */
+function time(value: string | null | undefined): ReactNode {
+  const friendly = value ? friendlyTime(value) : null;
+  return friendly ? (
+    <time dateTime={value ?? undefined} title={fullTime(value ?? "")}>{friendly}</time>
+  ) : (
+    translateUi("Not reported")
+  );
 }
+/** The same plain-words time as text, for detail rows. */
+function timeText(value: string | null | undefined): string {
+  return (value ? friendlyTime(value) : null) ?? translateUi("Not reported");
+}
+/** The machine's state in the same plain words as its card. */
+const STATE_WORD: Record<RemoteMachine["resource_state"], string> = {
+  ready: "Running",
+  provisioning: "Setting up",
+  resuming: "Starting",
+  stopping: "Pausing",
+  paused: "Paused",
+  degraded: "Slow to respond",
+  reconciling: "Checking",
+  failed: "Couldn't start",
+  deleting: "Deleting",
+  deleted: "Deleted",
+};
 function statusVariant(
   value: string,
 ): "success" | "warning" | "destructive" | "secondary" {
@@ -150,6 +181,14 @@ type RemoteMachineDetailProps = {
   readonly operationId?: string;
   readonly confirmationId?: string;
   readonly accessPanel?: React.ReactNode;
+  /**
+   * Inside a side panel: the panel footer that the lifecycle actions render
+   * into. The panel header already names the machine, so the page header and
+   * the "Back to machines" button are left out.
+   */
+  readonly actionsTarget?: HTMLElement | null;
+  /** Inside a side panel whose header could not name the machine (a deleted one). */
+  readonly showName?: boolean;
 };
 
 export function RemoteMachineDetail(props: RemoteMachineDetailProps) {
@@ -169,8 +208,11 @@ function RemoteMachineDetailView({
   operationId: linkedOperationId,
   confirmationId,
   accessPanel,
+  actionsTarget,
+  showName = false,
 }: RemoteMachineDetailProps) {
   useUiTranslation();
+  const inPanel = actionsTarget !== undefined;
   const draftGuard = useGroupedDraftGuard();
   const userId = useAuthStore((state) => state.user?.id);
   const remoteAdmission = useRemoteMachineAdmission();
@@ -290,7 +332,7 @@ function RemoteMachineDetailView({
       <div
         role="status"
         aria-label={translateUi("Loading remote machine")}
-        className="space-y-4 p-5"
+        className={cn("space-y-4", !inPanel && "p-5")}
       >
         <Skeleton className="h-12 w-48" />
         <Skeleton className="h-48 w-full" />
@@ -298,13 +340,13 @@ function RemoteMachineDetailView({
     );
   if (!machine)
     return (
-      <div className="p-5">
+      <div className={cn(!inPanel && "p-5")}>
         <ErrorBanner
           message={query.error?.message ?? translateUi("Remote machine not found.")}
           onRetry={() => void query.refetch()}
         />
         {onClose && (
-          <Button variant="ghost" onClick={onClose}>{translateUi("Back to machines")}</Button>
+          <AssistantButton variant="quiet" className="mt-3" onClick={onClose}>{translateUi("Back to machines")}</AssistantButton>
         )}
       </div>
     );
@@ -374,42 +416,62 @@ function RemoteMachineDetailView({
             ? "Connection loss does not prove processes stopped or that charging ended. Resource and accounting observations remain separate."
             : "An accepted request is awaiting a confirmed resource result.";
 
+  const actions = (
+    <>
+      {canPause && (
+        <AssistantButton size="sm" onClick={() => setReviewAction("pause")}>
+          <Pause aria-hidden />{translateUi("Pause machine")}</AssistantButton>
+      )}
+      {canResume && (
+        <AssistantButton
+          size="sm"
+          onClick={() =>
+            freeSlot ? setReviewAction("resume") : setPaidResumeOpen(true)
+          }
+          disabled={!remoteAdmission}
+        >
+          <Play aria-hidden />
+          {freeSlot ? translateUi("Resume machine") : translateUi("Review quote to resume")}
+        </AssistantButton>
+      )}
+      <AssistantButton
+        variant="quiet"
+        size="icon"
+        className={cn(inPanel && "ml-auto")}
+        aria-label={translateUi("Refresh machine")}
+        onClick={() => void refreshProgress()}
+        disabled={query.isFetching}
+      >
+        <RefreshCw aria-hidden />
+      </AssistantButton>
+    </>
+  );
+  const spec = translateUi("{{value1}} processors, {{value2}} GB memory, {{value3}} GB storage", { value1: machine.profile.cpu_millis / 1000, value2: machine.profile.memory_mib / 1024, value3: machine.profile.workspace_gib });
+
   return (
-    <div className="min-h-0 min-w-0 space-y-6 p-4 sm:p-5 [&_h2]:break-words [&>div:first-child>div:last-child]:max-w-full max-sm:[&_div.flex.text-14]:flex-col max-sm:[&_div.flex.text-14]:items-start max-sm:[&_div.flex.text-14]:gap-1 max-sm:[&_div.flex.text-14>div]:max-w-full max-sm:[&_.text-right]:text-left">
-      <PageHeader
-        title={machine.name ?? node?.name ?? translateUi("Remote Nyx Machine")}
-        description={translateUi("{{value1}} vCPU · {{value2}} GiB RAM · {{value3}} GiB workspace", { value1: machine.profile.cpu_millis / 1000, value2: machine.profile.memory_mib / 1024, value3: machine.profile.workspace_gib })}
-        actions={
-          <div className="flex flex-wrap gap-2">
-            {canPause && (
-              <Button onClick={() => setReviewAction("pause")}>
-                <Pause className="size-3" />{translateUi("Pause machine")}</Button>
-            )}
-            {canResume && (
-              <Button
-                onClick={() =>
-                  freeSlot ? setReviewAction("resume") : setPaidResumeOpen(true)
-                }
-                disabled={!remoteAdmission}
-              >
-                <Play className="size-3" />
-                {freeSlot ? translateUi("Resume machine") : translateUi("Review quote to resume")}
-              </Button>
-            )}
-            <Button
-              size="icon"
-              aria-label={translateUi("Refresh machine")}
-              onClick={() => void refreshProgress()}
-              disabled={query.isFetching}
-            >
-              <RefreshCw className="size-3" />
-            </Button>
-          </div>
-        }
-      />
-      <div className="flex flex-wrap items-center gap-2">
+    <div className={cn(
+      "@container min-h-0 min-w-0 space-y-6 [&_h2]:break-words [&>div:first-child>div:last-child]:max-w-full max-sm:[&_div.flex.text-14]:flex-col max-sm:[&_div.flex.text-14]:items-start max-sm:[&_div.flex.text-14]:gap-1 max-sm:[&_div.flex.text-14>div]:max-w-full max-sm:[&_.text-right]:text-left",
+      inPanel ? "space-y-5" : "p-4 sm:p-5",
+    )}>
+      {inPanel ? (
+        <>
+          {showName && (
+            <h3 className="type-card-title break-words text-foreground">
+              {machine.name ?? node?.name ?? translateUi("Remote Nyx Machine")}
+            </h3>
+          )}
+          {actionsTarget ? createPortal(actions, actionsTarget) : null}
+        </>
+      ) : (
+        <PageHeader
+          title={machine.name ?? node?.name ?? translateUi("Remote Nyx Machine")}
+          description={spec}
+          actions={<div className="flex flex-wrap gap-2">{actions}</div>}
+        />
+      )}
+      <div className="flex flex-wrap items-center gap-2 [&_div.inline-flex]:h-6 [&_div.inline-flex]:rounded-full [&_div.inline-flex]:px-2.5 [&_div.inline-flex]:py-0 [&_div.inline-flex]:text-13 [&_div.bg-muted]:border-line [&_div.bg-muted]:bg-overlay-strong">
         <Badge variant={statusVariant(machine.resource_state)}>
-          {readable(machine.resource_state)}
+          {translateUi(STATE_WORD[machine.resource_state])}
         </Badge>
         <div
           role="group"
@@ -427,8 +489,8 @@ function RemoteMachineDetailView({
           )}
         </div>
         <Badge variant="secondary">{translateUi("Shared environment")}</Badge>
-        {onClose && (
-          <Button variant="ghost" onClick={onClose}>{translateUi("Back to machines")}</Button>
+        {onClose && !inPanel && (
+          <AssistantButton variant="text" onClick={onClose}>{translateUi("Back to machines")}</AssistantButton>
         )}
       </div>
       {(title ||
@@ -438,7 +500,7 @@ function RemoteMachineDetailView({
         acceptancePending) && (
         <section
           aria-label={translateUi("Current attention")}
-          className="space-y-4 rounded-xl border border-border bg-card p-4"
+          className="space-y-4 rounded-xl border border-line p-4"
         >
           {title && (
             <div className="space-y-1">
@@ -488,29 +550,31 @@ function RemoteMachineDetailView({
           void query.refetch();
         }}
       />
-      <Tabs
+      <AssistantTabs
         value={tab}
         onValueChange={async (value) => {
           if (!draftGuard || (await draftGuard.confirmDiscard())) setTab(value);
         }}
         className="min-w-0"
       >
-        <TabsList
-          className="w-full justify-start"
+        {/* Seven sections outgrow a 420 px panel: the track scrolls sideways
+            on its own (the focused tab scrolls into view), never the page. */}
+        <AssistantTabList
+          className="flex w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           aria-label={translateUi("Machine detail sections")}
         >
-          <TabsTrigger value="overview">{translateUi("Overview")}</TabsTrigger>
-          <TabsTrigger value="access">{translateUi("Access")}</TabsTrigger>
-          <TabsTrigger value="jobs">{translateUi("Jobs")}</TabsTrigger>
-          <TabsTrigger value="confirmations">{translateUi("Confirmations")}</TabsTrigger>
-          <TabsTrigger value="billing">{translateUi("Billing")}</TabsTrigger>
-          <TabsTrigger value="timeline">{translateUi("Events")}</TabsTrigger>
-          <TabsTrigger value="policy">{translateUi("Settings and rules")}</TabsTrigger>
-        </TabsList>
-        <TabsContent value="overview" className="mt-6 space-y-6">
+          <AssistantTab className="shrink-0 px-3.5" value="overview">{translateUi("Overview")}</AssistantTab>
+          <AssistantTab className="shrink-0 px-3.5" value="access">{translateUi("Access")}</AssistantTab>
+          <AssistantTab className="shrink-0 px-3.5" value="jobs">{translateUi("Jobs")}</AssistantTab>
+          <AssistantTab className="shrink-0 px-3.5" value="confirmations">{translateUi("Confirmations")}</AssistantTab>
+          <AssistantTab className="shrink-0 px-3.5" value="billing">{translateUi("Billing")}</AssistantTab>
+          <AssistantTab className="shrink-0 px-3.5" value="timeline">{translateUi("Events")}</AssistantTab>
+          <AssistantTab className="shrink-0 px-3.5" value="policy">{translateUi("Settings and rules")}</AssistantTab>
+        </AssistantTabList>
+        <AssistantTabPanel value="overview" className="mt-5 space-y-6">
           <section
             aria-label={translateUi("Independent machine status")}
-            className="grid min-w-0 gap-4 sm:grid-cols-3"
+            className="grid min-w-0 gap-4 @xl:grid-cols-3"
           >
             <div className="min-w-0 space-y-1">
               <p className="text-13 text-muted-foreground">{translateUi("Execution")}</p>
@@ -527,25 +591,25 @@ function RemoteMachineDetailView({
               <p className="text-13 text-muted-foreground">
                 {accounting.detail}
               </p>
-              <Button variant="link" onClick={() => setTab("billing")}>{translateUi("Review billing")}</Button>
+              <AssistantButton variant="text" className="-ml-[9px] text-foreground" onClick={() => setTab("billing")}>{translateUi("Review billing")}</AssistantButton>
             </div>
             <div className="min-w-0 space-y-1">
-              <p className="text-13 text-muted-foreground">{translateUi("Node connection")}</p>
+              <p className="text-13 text-muted-foreground">{translateUi("Connection")}</p>
               <p className="type-card-title">
                 {node
                   ? node.is_connected
-                    ? translateUi("WSS connected")
-                    : translateUi("WSS disconnected")
-                  : translateUi("WSS status unknown")}
+                    ? translateUi("Connected")
+                    : translateUi("Not connected")
+                  : translateUi("Status unknown")}
               </p>
-              <p className="text-13 text-muted-foreground">{translateUi("Last heartbeat: ")}{time(machine.last_heartbeat_at)}
+              <p className="text-13 text-muted-foreground">{translateUi("Last seen: ")}{time(machine.last_heartbeat_at)}
               </p>
             </div>
           </section>
           <DetailSection title={translateUi("Workspace and temporary storage")}>
             <DetailRow
               label={translateUi("Workspace allocation")}
-              value={`${machine.profile.workspace_gib} GiB`}
+              value={translateUi("{{value1}} GB", { value1: machine.profile.workspace_gib })}
             />
             <DetailRow
               label={translateUi("Temporary capacity policy")}
@@ -576,25 +640,25 @@ function RemoteMachineDetailView({
               </p>
               <p>{translateUi("Agent permissions are configured separately. External OAuth and Agent Key tools remain limited to authorized Commands and Files. All granted clients share the OS user and workspace; file roots do not isolate shell commands.")}</p>
               <div className="flex flex-wrap gap-2">
-                <Button onClick={() => setTab("access")}>{translateUi("Review agent access")}</Button>
+                <AssistantButton variant="quiet" onClick={() => setTab("access")}>{translateUi("Review agent access")}</AssistantButton>
                 {desktopNode &&
                   (desktopUnavailable ? (
-                    <Button disabled>{translateUi("Watch / Take over desktop")}</Button>
+                    <AssistantButton variant="quiet" disabled>{translateUi("Watch / Take over desktop")}</AssistantButton>
                   ) : (
-                    <Button asChild>
+                    <AssistantButton variant="quiet" asChild>
                       <Link
                         to="/assistant/machines/$nodeId/desktop"
                         params={{ nodeId: desktopNode.id }}
                       >{translateUi("Watch / Take over desktop")}</Link>
-                    </Button>
+                    </AssistantButton>
                   ))}
                 {machine.specialist_id && (
-                  <Button asChild>
+                  <AssistantButton variant="quiet" asChild>
                     <Link
                       to="/assistant/automations"
                       search={{ agent: machine.specialist_id }}
                     >{translateUi("Open specialist settings")}</Link>
-                  </Button>
+                  </AssistantButton>
                 )}
               </div>
               {desktopUnavailable ? (
@@ -605,36 +669,36 @@ function RemoteMachineDetailView({
             </div>
           </DetailSection>
           <RemoteMachineTechnicalDetails machine={machine} />
-        </TabsContent>
-        <TabsContent value="access" className="mt-6 space-y-6">
+        </AssistantTabPanel>
+        <AssistantTabPanel value="access" className="mt-6 space-y-6">
           {accessPanel ?? (
             <RemoteMachineAgentAccess machineId={machineId} node={node} />
           )}
           <MachineGrantList machineId={machineId} />
-        </TabsContent>
-        <TabsContent value="jobs" className="mt-6">
+        </AssistantTabPanel>
+        <AssistantTabPanel value="jobs" className="mt-6">
           <RemoteMachineJobs machineId={machineId} />
-        </TabsContent>
-        <TabsContent value="confirmations" className="mt-6">
+        </AssistantTabPanel>
+        <AssistantTabPanel value="confirmations" className="mt-6">
           <RemoteMachineConfirmations
             machineId={machineId}
             confirmationId={confirmationId}
           />
-        </TabsContent>
-        <TabsContent value="billing" className="mt-6 space-y-6">
+        </AssistantTabPanel>
+        <AssistantTabPanel value="billing" className="mt-6 space-y-6">
           <RemoteMachineBilling
             machineId={machineId}
             billingState={machine.billing_state}
           />
           <RemoteMachineServiceUsage machineId={machineId} />
-        </TabsContent>
-        <TabsContent value="timeline" className="mt-6">
+        </AssistantTabPanel>
+        <AssistantTabPanel value="timeline" className="mt-6">
           <RemoteMachineTimeline
             machineId={machineId}
             onOperation={setSelectedOperationId}
           />
-        </TabsContent>
-        <TabsContent value="policy" className="mt-6 space-y-8">
+        </AssistantTabPanel>
+        <AssistantTabPanel value="policy" className="mt-6 space-y-8">
           <RemoteMachinePolicyPanel machine={machine} policy={policy} />
           <RemoteMachineClientSetup />
           {!closed && (
@@ -649,8 +713,8 @@ function RemoteMachineDetailView({
               </GroupedRow>
             </GroupedList>
           )}
-        </TabsContent>
-      </Tabs>
+        </AssistantTabPanel>
+      </AssistantTabs>
       {selectedOperationId && (
         <Dialog
           open
@@ -745,7 +809,7 @@ function RemoteMachineTechnicalDetails({
         value={String(machine.credential_epoch)}
       />
       <DetailRow label={translateUi("Resource revision")} value={String(machine.revision)} />
-      <DetailRow label={translateUi("Updated")} value={time(machine.updated_at)} />
+      <DetailRow label={translateUi("Updated")} value={timeText(machine.updated_at)} />
       {machine.runtime_run_id && (
         <DetailRow
           label={translateUi("Runtime billing run")}
@@ -757,7 +821,7 @@ function RemoteMachineTechnicalDetails({
       {machine.funded_until && (
         <DetailRow
           label={translateUi("Current funded deadline")}
-          value={time(machine.funded_until)}
+          value={timeText(machine.funded_until)}
         />
       )}
       <DetailRow
@@ -1171,7 +1235,7 @@ function RemoteMachineTimeline({
             <DetailRow label={translateUi("Event type")} value={selectedEvent.kind} />
             <DetailRow
               label={translateUi("Event time")}
-              value={time(selectedEvent.created_at)}
+              value={fullTime(selectedEvent.created_at) || translateUi("Not reported")}
             />
             <DetailRow
               label={translateUi("Responsibility")}

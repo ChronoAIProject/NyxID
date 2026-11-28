@@ -2,7 +2,8 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { Label } from "@/components/ui/label";
 import { describeChanges } from "@/lib/grouped-form-changes";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, Clock, Gauge } from "lucide-react";
+import { ASSISTANT_BOX } from "@/components/assistant/ui/surfaces";
 import {
   GroupedList,
   GroupedRow,
@@ -74,48 +75,124 @@ export function AgentAutomations({ agentId }: { readonly agentId: string }) {
   );
 }
 
-export function AutomationPreferences({ title = "Automations" }: { readonly title?: string }) {
+export function AutomationPreferences({
+  title = "Automations",
+  variant = "list",
+}: {
+  readonly title?: string;
+  /** `strip`: the Automations page's two settings boxes (DESIGN.md "Assistant redesign"). */
+  readonly variant?: "list" | "strip";
+}) {
   useUiTranslation();
   const settings = useNyxBotSettings();
   const update = useUpdateNyxBotSettings();
   const [open, setOpen] = useState(false);
   const guard = useGroupedDraftGuard();
+  const formId = useId();
+  const toggle = async () => {
+    if (
+      !open ||
+      !guard ||
+      (await guard.confirmDiscard("automation-preferences"))
+    )
+      setOpen(!open);
+  };
+  const hourly = settings.data?.trigger_runs_per_hour ?? DEFAULT_TRIGGER_RUNS_PER_HOUR;
+  const daily = settings.data?.trigger_runs_per_day ?? DEFAULT_TRIGGER_RUNS_PER_DAY;
+  const form = open && settings.data && (
+    <GroupedDraftOwnerContext value="automation-preferences">
+      <AutomationPreferencesForm
+        timezone={settings.data.timezone ?? browserTimezone()}
+        minimum={
+          settings.data.schedule_minimum_minutes ??
+          DEFAULT_SCHEDULE_MINIMUM_MINUTES
+        }
+        hourly={hourly}
+        daily={daily}
+        save={async (v) => {
+          await update.mutateAsync(v);
+          setOpen(false);
+        }}
+      />
+    </GroupedDraftOwnerContext>
+  );
+  if (variant === "strip") {
+    const zone = settings.data?.timezone ?? browserTimezone();
+    return (
+      <div className="space-y-6">
+        <div className="grid grid-cols-[minmax(0,1fr)] gap-3 min-[1180px]:grid-cols-2">
+          <SettingsBox
+            icon={Clock}
+            title={translateUi("Time zone")}
+            text={translateUi("Times are in {{value1}}", { value1: zone.replaceAll("_", " ") })}
+            action={translateUi("Change time zone")}
+            open={open}
+            controls={formId}
+            onToggle={() => void toggle()}
+          />
+          <SettingsBox
+            icon={Gauge}
+            title={translateUi("Run limits")}
+            text={translateUi("Up to {{value1}} runs an hour and {{value2}} a day", { value1: hourly, value2: daily })}
+            action={translateUi("Change run limits")}
+            open={open}
+            controls={formId}
+            onToggle={() => void toggle()}
+          />
+        </div>
+        {form && <div id={formId} className="text-14">{form}</div>}
+      </div>
+    );
+  }
   return (
     <div className="max-w-2xl space-y-6 text-14">
       <GroupedList title={title}>
         <GroupedDisclosure
           aria-expanded={open}
-          onClick={async () => {
-            if (
-              !open ||
-              !guard ||
-              (await guard.confirmDiscard("automation-preferences"))
-            )
-              setOpen(!open);
-          }}
-        >{translateUi("Timezone and automation budgets")}</GroupedDisclosure>
+          onClick={() => void toggle()}
+        >{translateUi("Time zone and automation budgets")}</GroupedDisclosure>
       </GroupedList>
-      {open && settings.data && (
-        <GroupedDraftOwnerContext value="automation-preferences">
-          <AutomationPreferencesForm
-            timezone={settings.data.timezone ?? browserTimezone()}
-            minimum={
-              settings.data.schedule_minimum_minutes ??
-              DEFAULT_SCHEDULE_MINIMUM_MINUTES
-            }
-            hourly={
-              settings.data.trigger_runs_per_hour ?? DEFAULT_TRIGGER_RUNS_PER_HOUR
-            }
-            daily={
-              settings.data.trigger_runs_per_day ?? DEFAULT_TRIGGER_RUNS_PER_DAY
-            }
-            save={async (v) => {
-              await update.mutateAsync(v);
-              setOpen(false);
-            }}
-          />
-        </GroupedDraftOwnerContext>
-      )}
+      {form}
+    </div>
+  );
+}
+
+/** One settings box: an icon, a title, its current value and a Change button that opens the form. */
+function SettingsBox({
+  icon: Icon,
+  title,
+  text,
+  action,
+  open,
+  controls,
+  onToggle,
+}: {
+  readonly icon: typeof Clock;
+  readonly title: string;
+  readonly text: string;
+  readonly action: string;
+  readonly open: boolean;
+  readonly controls: string;
+  readonly onToggle: () => void;
+}) {
+  useUiTranslation();
+  return (
+    <div className={`flex min-w-0 items-start gap-3 px-4 py-3.5 ${ASSISTANT_BOX}`}>
+      <Icon aria-hidden className="mt-0.5 size-[18px] shrink-0 text-faint" />
+      <div className="min-w-0 flex-1">
+        <p className="type-row-title text-foreground">{title}</p>
+        <p className="type-body break-words text-muted-foreground">{text}</p>
+      </div>
+      <button
+        type="button"
+        aria-label={action}
+        aria-expanded={open}
+        aria-controls={open ? controls : undefined}
+        onClick={onToggle}
+        className="assistant-ui shrink-0 cursor-pointer rounded-sm py-0 type-row-title whitespace-nowrap text-foreground underline-offset-3 transition-transform duration-100 ease-out hover:underline active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
+      >
+        {translateUi("Change")}
+      </button>
     </div>
   );
 }
@@ -161,7 +238,7 @@ function AutomationPreferencesForm({
   return (
     <form className="space-y-6" onSubmit={submit}>
       <GroupedList
-        title={translateUi("Timezone and automation budgets")}
+        title={translateUi("Time zone and automation budgets")}
         footer={
           error && (
             <p role="alert" className="text-destructive">
@@ -223,7 +300,7 @@ function AutomationPreferencesForm({
         </GroupedFooter>
       </GroupedList>
       <GroupedFormActions
-          changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "timezone", label: "Timezone" }, { key: "schedule_minimum_minutes", label: "Minimum interval (minutes)" }, { key: "trigger_runs_per_hour", label: "Runs per hour" }, { key: "trigger_runs_per_day", label: "Runs per day" }])}
+          changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "timezone", label: "Time zone" }, { key: "schedule_minimum_minutes", label: "Minimum interval (minutes)" }, { key: "trigger_runs_per_hour", label: "Runs per hour" }, { key: "trigger_runs_per_day", label: "Runs per day" }])}
         label={translateUi("automation preferences")}
         dirty={form.formState.isDirty}
         pending={form.formState.isSubmitting}
