@@ -1,27 +1,61 @@
+/* The assistant's background (DESIGN.md "Assistant redesign" → Themes): one
+   fixed layer behind the sidebar and the slab so the night glow runs on
+   without a seam. Day leaves every glow transparent, showing the plain page.
+   The swirl holds still: no full-window motion. */
+.assistant-sky {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse 42% 28% at 44% -2%, var(--sky-light, transparent), transparent 72%),
+    radial-gradient(44% 50% at 76% 30%, var(--sky-violet, transparent), transparent 70%),
+    radial-gradient(38% 34% at 18% 104%, var(--sky-lilac, transparent), transparent 70%),
+    linear-gradient(to bottom, transparent 55%, var(--sky-floor, transparent) 100%),
+    var(--color-background);
+}
+
+.assistant-sky::after {
+  content: "";
+  position: absolute;
+  left: 76%;
+  top: 30%;
+  width: 86vmax;
+  height: 86vmax;
+  margin: -43vmax 0 0 -43vmax;
+  border-radius: 50%;
+  background: conic-gradient(from 0deg, transparent 0 20%, var(--sky-swirl-a, transparent) 26%, transparent 34% 58%, var(--sky-swirl-b, transparent) 66%, transparent 76%);
+  filter: blur(56px);
+  transform: rotate(-18deg);
+}
+
 .assistant-threads-column {
   display: none;
   min-height: 0;
   flex-shrink: 0;
-  width: clamp(240px, 21vw, 304px);
-  margin-top: calc(var(--spacing) * 3);
-  margin-bottom: calc(var(--spacing) * 2);
-  border-right: 1px solid color-mix(in oklab, var(--color-border) 38%, transparent);
-  border-radius: 1rem 0 0 1rem;
+  /* 300 px at every width it shows, as in the mockup (DESIGN.md "Assistant
+     redesign" → Spacing and layout). */
+  width: 300px;
+  margin-top: 10px;
+  margin-bottom: 8px;
+  border: 1px solid var(--color-line);
+  border-radius: 18px 0 0 18px;
   overflow: hidden;
-  background: var(--color-background);
+  background: var(--color-slab);
 }
 
-@media (min-width: 1024px) {
+@media (min-width: 960px) {
   .assistant-threads-column:not(:empty) { display: block; }
   .assistant-threads-column:not(:empty) + div > main { border-top-left-radius: 0; border-bottom-left-radius: 0; }
 }
 
 .assistant-agent-row {
-  min-height: calc(var(--spacing) * 10);
+  min-height: 35px;
 }
 
 .assistant-thread-panel {
-  background: var(--color-background);
+  background: transparent;
 }
 
 .assistant-thread-new {
@@ -37,4 +71,15 @@
 .assistant-thread-new:focus-visible {
   outline: 2px solid var(--color-ring);
   outline-offset: 2px;
+}
+
+/* Sidebar header icons (bell, search, hide sidebar): 28px squares with 8px
+   corners, as in the mockup. Beats the app-wide icon-button padding rule. */
+html:is(.theme-light, .theme-dark) [data-header-actions] [data-icon-button] {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 6px;
+  border-radius: 8px;
 }

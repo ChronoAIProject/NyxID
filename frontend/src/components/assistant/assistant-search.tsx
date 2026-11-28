@@ -27,7 +27,7 @@ import {
   WalletCards,
 } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SEARCH_SHORTCUT_ARIA, SEARCH_SHORTCUT_KEYS } from "@/hooks/use-assistant-search-shortcut";
 import { useAssistantDrawerDismiss } from "@/components/assistant/assistant-drawer-context";
 import { useAccountPanel } from "@/hooks/use-account-panel";
@@ -38,6 +38,8 @@ import { assistantJson } from "@/lib/assistant/assistant-http";
 import type { AccountPanel, AccountPanelParams } from "@/lib/assistant/account-panel-search";
 import { agentTitle } from "@/lib/assistant/nyxbot-labels";
 import { parseAssistantSearch } from "@/lib/assistant/search";
+import { SearchGlyph } from "./sidebar-nav-glyphs";
+import { HeaderTooltipGroup } from "./header-tooltips";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { nyxAgentIndexSchema } from "@/schemas/assistant-nyxagent";
 import { useAuthStore } from "@/stores/auth-store";
@@ -51,8 +53,8 @@ const RECENT_LIMIT = 50;
 export function AssistantSearchButton({ onOpen }: { readonly onOpen: () => void }) {
   useUiTranslation();
   return (
-    <TooltipProvider delayDuration={200}>
-      <Tooltip>
+    <HeaderTooltipGroup>
+    <Tooltip>
         <TooltipTrigger asChild>
           <button data-icon-button=""
             type="button"
@@ -60,9 +62,9 @@ export function AssistantSearchButton({ onOpen }: { readonly onOpen: () => void 
             aria-label={translateUi("Search")}
             aria-keyshortcuts={SEARCH_SHORTCUT_ARIA}
             aria-haspopup="dialog"
-            className="flex shrink-0 items-center justify-center rounded-lg text-text-tertiary transition-colors hover:bg-overlay hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+            className="flex shrink-0 items-center justify-center rounded-lg text-text-tertiary transition-[color,background-color,transform] duration-150 ease-out hover:bg-overlay hover:text-foreground active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-ring"
           >
-            <Search aria-hidden="true" className="h-4 w-4" />
+            <SearchGlyph className="h-4 w-4" />
           </button>
         </TooltipTrigger>
         <TooltipContent side="bottom" sideOffset={6} className="flex items-center gap-2 py-1 pr-1.5">{translateUi("Search")}<span aria-hidden="true" className="flex gap-0.5">
@@ -73,8 +75,8 @@ export function AssistantSearchButton({ onOpen }: { readonly onOpen: () => void 
             ))}
           </span>
         </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
+    </Tooltip>
+    </HeaderTooltipGroup>
   );
 }
 
