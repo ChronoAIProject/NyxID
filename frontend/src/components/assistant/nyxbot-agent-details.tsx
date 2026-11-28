@@ -325,8 +325,8 @@ function AgentDetailsSheetContent({
             <SheetTitle className="sr-only">{translateUi("Agent details")}</SheetTitle>
             <div className={`agent-header-row relative flex min-h-8 items-center ${compact ? "gap-3" : "gap-4"}`}>
               {agent ? <>
-                <span className={`agent-header-avatar flex shrink-0 items-center justify-center ${compact ? "size-8" : "size-28"}`}>
-                  {avatarPreview?.agentId === agent.id ? <AvatarRenderer config={avatarPreview.config} kind={agent.kind} theme={avatarTheme} mood={avatarPreview.mood} eventKey={avatarPreview.eventKey} pixels={compact ? 32 : 112} animated={!compact} label={translateUi("Avatar preview")} className="block size-full"/> : <AgentAvatar agent={agent} size={compact ? "lg" : "showcase"} animated={!compact} mood={activityMood(agent)} />}
+                <span className={`agent-header-avatar flex shrink-0 items-center justify-center ${compact ? "size-8" : "size-14"}`}>
+                  {avatarPreview?.agentId === agent.id ? <AvatarRenderer config={avatarPreview.config} kind={agent.kind} theme={avatarTheme} mood={avatarPreview.mood} eventKey={avatarPreview.eventKey} pixels={compact ? 32 : 56} animated={!compact} label={translateUi("Avatar preview")} className="block size-full"/> : <AgentAvatar agent={agent} size={compact ? "lg" : "2xl"} animated={!compact} mood={activityMood(agent)} />}
                 </span>
                 <p title={agentTitle(agent)} className={`agent-header-name min-w-0 truncate type-card-title ${searchOpen ? "max-w-[30%] shrink" : "flex-1"}`}>{agentTitle(agent)}</p>
               </> : <span className="min-w-0 flex-1 type-card-title">{translateUi("Agent details")}</span>}
