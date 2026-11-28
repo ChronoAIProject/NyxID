@@ -2810,6 +2810,7 @@ async fn restart_offer_keeps_one_logical_turn_and_fences_competing_survivors_and
         window_deadline,
         None,
         None,
+        None,
     )
     .await
     .unwrap();

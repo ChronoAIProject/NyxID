@@ -4500,8 +4500,18 @@ fn spawn_orphan_turn_sweep(state: AppState) {
     });
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static ORPHAN_AFTER_TURN: tokio::sync::mpsc::UnboundedSender<String>; }
+
+#[cfg(test)]
+pub(crate) async fn sweep_orphans_for_test(state: &AppState) -> AppResult<()> {
+    sweep_orphan_turns(state).await
+}
+
 async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
     for row in crate::services::assistant_nyxagent::sweep_orphaned_turn_rows(&state.db).await? {
+        #[cfg(test)]
+        let swept_id = row.id.clone();
         let stopped = row
             .active_turn
             .as_ref()
@@ -4520,6 +4530,10 @@ async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
             }),
         )
         .await;
+        #[cfg(test)]
+        if let Ok(witness) = ORPHAN_AFTER_TURN.try_with(Clone::clone) {
+            let _ = witness.send(swept_id);
+        }
         crate::services::job_health::checkpoint(true);
     }
     Ok(())

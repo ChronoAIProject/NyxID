@@ -87,6 +87,7 @@ pub async fn attempt(
     capacity_deadline: DateTime<Utc>,
     input: Option<super::assistant_nyxagent_runtime::window_record::SealedInput>,
     channel_retry_session: Option<&Option<String>>,
+    expected_window: Option<&str>,
 ) -> AppResult<u32> {
     let mut update = doc! {"$inc": {"active_turn.engine_attempts": 1}};
     let mut filter =
@@ -138,17 +139,52 @@ pub async fn attempt(
             .map_err(|_| crate::errors::AppError::Internal("Cannot encode assistant request window".into()))?});
         enrolled = true;
     }
-    let collection = db.collection::<bson::Document>(COLLECTION_NAME);
-    let mut command = collection
-        .find_one_and_update(filter, update)
-        .return_document(mongodb::options::ReturnDocument::After)
-        .projection(doc! {"active_turn.engine_attempts": 1});
-    if enrolled {
-        command = command.write_concern(mongodb::options::WriteConcern::majority());
-    }
-    let saved = command
+    let retained = super::execution_permission_dispatch::proposals::retained_turn(row);
+    let saved = if retained {
+        if let Some(key) = expected_window {
+            filter.insert("active_turn.restart_admission.window.key", key);
+        } else {
+            filter.insert("active_turn.restart_admission.window", bson::Bson::Null);
+        }
+        let context = (db, row, &filter, &update, expected_window);
+        super::transaction_service::run_db_only(
+            db,
+            &context,
+            |session, (db, row, filter, update, expected_window)| {
+                Box::pin(async move {
+                    super::assistant_turn_restart::fence_recovery_in_session(
+                        db,
+                        session,
+                        row,
+                        *expected_window,
+                    )
+                    .await?;
+                    db.collection::<bson::Document>(COLLECTION_NAME)
+                        .find_one_and_update((*filter).clone(), (*update).clone())
+                        .return_document(mongodb::options::ReturnDocument::After)
+                        .projection(doc! {"active_turn.engine_attempts": 1})
+                        .session(session)
+                        .await?
+                        .ok_or_else(|| {
+                            crate::errors::AppError::Conflict("Assistant turn ended".into())
+                        })
+                })
+            },
+        )
         .await?
-        .ok_or_else(|| crate::errors::AppError::Conflict("Assistant turn ended".into()))?;
+    } else {
+        let collection = db.collection::<bson::Document>(COLLECTION_NAME);
+        let mut command = collection
+            .find_one_and_update(filter, update)
+            .return_document(mongodb::options::ReturnDocument::After)
+            .projection(doc! {"active_turn.engine_attempts": 1});
+        if enrolled {
+            command = command.write_concern(mongodb::options::WriteConcern::majority());
+        }
+        command
+            .await?
+            .ok_or_else(|| crate::errors::AppError::Conflict("Assistant turn ended".into()))?
+    };
     Ok(saved
         .get_document("active_turn")
         .ok()

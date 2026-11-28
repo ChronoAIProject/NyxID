@@ -175,6 +175,53 @@ pub(crate) fn awaiting_reply(row: &AssistantConversation, turn_id: &str) -> bool
     })
 }
 
+/// Validate the original admitted authority and the current saved replay
+/// material in the same transaction as any following retained transition.
+pub(crate) async fn fence_recovery_in_session(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+    original: &AssistantConversation,
+    window_key: Option<&str>,
+) -> AppResult<AssistantConversation> {
+    super::execution_permission_dispatch::proposals::fence_checkpoint(db, session, original)
+        .await?;
+    let mut filter = WorkerFence::matching(original, doc! {"active_turn.stop_requested": false})?;
+    if let Some(key) = window_key {
+        filter.insert("active_turn.restart_admission.window.key", key);
+        filter.insert(
+            "active_turn.restart_admission.credential_ended",
+            doc! {"$ne": true},
+        );
+    }
+    let current = db
+        .collection::<AssistantConversation>(COLLECTION_NAME)
+        .find_one(filter)
+        .session(&mut *session)
+        .await?
+        .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+    if !super::execution_permission_dispatch::proposals::retained_identity_matches(
+        original, &current,
+    ) || retained_recovery_error(&current).is_some()
+    {
+        return Err(crate::errors::AppError::Conflict(
+            "Retained replay authority is unavailable".into(),
+        ));
+    }
+    Ok(current)
+}
+
+pub(crate) async fn validate_replay(
+    db: &Database,
+    original: &AssistantConversation,
+    window_key: Option<&str>,
+) -> AppResult<AssistantConversation> {
+    let context = (db, original, window_key);
+    super::transaction_service::run_db_only(db, &context, |session, (db, original, key)| {
+        Box::pin(fence_recovery_in_session(db, session, original, *key))
+    })
+    .await
+}
+
 pub(crate) async fn confirm_window(
     db: &Database,
     row: &AssistantConversation,
@@ -187,6 +234,32 @@ pub(crate) async fn confirm_window(
             "active_turn.restart_admission.window.key": window_key,
         },
     )?;
+    if super::execution_permission_dispatch::proposals::retained_turn(row) {
+        let context = (db, row, window_key, &filter);
+        return super::transaction_service::run_db_only(
+            db,
+            &context,
+            |session, (db, row, key, filter)| {
+                Box::pin(async move {
+                    fence_recovery_in_session(db, session, row, Some(key)).await?;
+                    Ok(db
+                        .collection::<AssistantConversation>(COLLECTION_NAME)
+                        .update_one(
+                            (*filter).clone(),
+                            doc! {"$set": {
+                                "active_turn.restart_admission.window.terminal": true,
+                                "active_turn.running_response": bson::Bson::Null,
+                            }},
+                        )
+                        .session(session)
+                        .await?
+                        .matched_count
+                        == 1)
+                })
+            },
+        )
+        .await;
+    }
     Ok(db
         .collection::<AssistantConversation>(COLLECTION_NAME)
         .update_one(
@@ -450,6 +523,28 @@ pub(crate) async fn claim(
 struct RetainedMaterial {
     reply: Option<crate::models::assistant_conversation::StreamReply>,
     window: bool,
+    unavailable: bool,
+}
+
+/// Incompatible material is uncertainty, not an ownership failure or evidence
+/// that a model request never started. Current authority can settle it locally.
+pub(crate) fn retained_recovery_error(
+    row: &AssistantConversation,
+) -> Option<super::assistant_nyxagent::TurnError> {
+    if !super::execution_permission_dispatch::proposals::retained_turn(row) {
+        return None;
+    }
+    let turn = row.active_turn.as_ref()?;
+    let unavailable = !super::assistant_stream_checkpoint::window_matches_snapshot(row, turn)
+        || turn.reply.as_ref().is_some_and(|reply| {
+            !super::assistant_stream_checkpoint::matches_snapshot(row, turn, reply)
+        });
+    unavailable.then(|| {
+        let mut error =
+            super::assistant_nyxagent::TurnError::internal("outcome_unknown", "retained_recovery");
+        error.disposition = super::assistant_nyxagent::TurnFailureDisposition::PermissionRefusal;
+        error
+    })
 }
 
 /// Saved material belongs to the complete original authority, not just IDs.
@@ -481,14 +576,12 @@ async fn retained_material(
         .active_turn
         .as_ref()
         .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
-    if !super::assistant_stream_checkpoint::window_matches_snapshot(&current, turn)
-        || turn.reply.as_ref().is_some_and(|reply| {
-            !super::assistant_stream_checkpoint::matches_snapshot(&current, turn, reply)
-        })
-    {
-        return Err(crate::errors::AppError::Conflict(
-            "Retained replay authority is unavailable".into(),
-        ));
+    if retained_recovery_error(&current).is_some() {
+        return Ok(Some(RetainedMaterial {
+            reply: None,
+            window: false,
+            unavailable: true,
+        }));
     }
     Ok(Some(RetainedMaterial {
         reply: turn.reply.clone(),
@@ -496,6 +589,7 @@ async fn retained_material(
             .restart_admission
             .as_ref()
             .is_some_and(|admission| admission.window.is_some()),
+        unavailable: false,
     }))
 }
 
@@ -505,6 +599,35 @@ async fn rebind_retained_material(
     row: &mut AssistantConversation,
     material: RetainedMaterial,
 ) -> AppResult<()> {
+    if material.unavailable {
+        let changed = db.collection::<bson::Document>(COLLECTION_NAME)
+            .update_one(
+                WorkerFence::capture(row)?.filter(),
+                doc! {"$set": {"active_turn.restart_admission.retained_recovery_unavailable": true}, "$unset": {
+                    "active_turn.reply": "",
+                    "active_turn.restart_admission.window.input": "",
+                    "active_turn.restart_admission.window.input_context_version": "",
+                }},
+            ).session(&mut *session).await?;
+        if changed.matched_count != 1 {
+            return Err(crate::errors::AppError::AssistantTurnRequired);
+        }
+        let turn = row
+            .active_turn
+            .as_mut()
+            .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+        turn.reply = None;
+        let source = turn
+            .restart_admission
+            .as_mut()
+            .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
+        source.retained_recovery_unavailable = true;
+        if let Some(window) = source.window.as_mut() {
+            window.input = None;
+            window.input_context_version = None;
+        }
+        return Ok(());
+    }
     let active = row
         .active_turn
         .as_ref()

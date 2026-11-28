@@ -34,11 +34,15 @@ pub(crate) fn matches_snapshot(
 pub(crate) fn window_matches_snapshot(row: &AssistantConversation, turn: &ActiveTurn) -> bool {
     turn.restart_admission
         .as_ref()
-        .and_then(|admission| admission.window.as_ref())
-        .is_none_or(|window| {
-            super::execution_permission_dispatch::proposals::window_identity(row, turn)
-                .is_ok_and(|expected| expected == window.retained_authority)
-        })
+        .is_none_or(|admission| !admission.retained_recovery_unavailable)
+        && turn
+            .restart_admission
+            .as_ref()
+            .and_then(|admission| admission.window.as_ref())
+            .is_none_or(|window| {
+                super::execution_permission_dispatch::proposals::window_identity(row, turn)
+                    .is_ok_and(|expected| expected == window.retained_authority)
+            })
 }
 
 pub(crate) fn reply_for_snapshot<'a>(

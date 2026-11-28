@@ -708,7 +708,7 @@ tokio::task_local! {
     pub(crate) static RESUME_BOUNDARY: ResumeBoundaryHook;
 }
 #[cfg(test)]
-pub(super) async fn resume_boundary(
+pub(crate) async fn resume_boundary(
     db: &Database,
     row: &AssistantConversation,
     boundary: &'static str,

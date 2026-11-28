@@ -234,6 +234,8 @@ pub(in crate::handlers) async fn take_one(
             "credential_invalid",
             "credential_revocation",
         ))
+    } else if let Some(reason) = assistant_turn_restart::retained_recovery_error(offered) {
+        Some(reason)
     } else {
         crate::services::assistant_nyxagent_runtime::expired_handoff(offered).map(|deadline| {
             if admission
@@ -251,34 +253,7 @@ pub(in crate::handlers) async fn take_one(
         let Some(row) = assistant_turn_restart::claim(&state.db, offered, worker).await? else {
             return Ok(false);
         };
-        let text = row
-            .active_turn
-            .as_ref()
-            .and_then(|turn| {
-                crate::services::assistant_stream_checkpoint::reply_for_snapshot(&row, turn)
-            })
-            .map(|reply| reply.text.clone())
-            .unwrap_or_default();
-        if !admission.credential_ended {
-            cancel(state, &row).await;
-        }
-        let outcome = engine::TurnResult {
-            text: text.clone(),
-            session_id: None,
-            response_id: None,
-            error: Some(reason),
-        };
-        let error = engine::finish_turn_inner(
-            &state.db,
-            &row,
-            &admission.credential_id,
-            &admission.reply_id,
-            &outcome,
-            None,
-            engine::SettlementCondition::Worker,
-        )
-        .await?;
-        crate::handlers::assistant_team::after_turn_boxed(state.clone(), row, text, error).await;
+        settle_review(state, row, reason).await?;
         return Ok(true);
     }
     if admission.actor_id != offered.user_id
@@ -442,6 +417,10 @@ pub(in crate::handlers) async fn take_one(
             };
             (row, permit)
         };
+    if let Some(reason) = assistant_turn_restart::retained_recovery_error(&row) {
+        settle_review(state, row, reason).await?;
+        return Ok(true);
+    }
     credentials::validate_claimed(&state.db, &row, &credential).await?;
     let mut row = row;
     if let Some(crate::models::assistant_conversation::ChatRestartSource::Wake {
@@ -476,6 +455,54 @@ pub(in crate::handlers) async fn take_one(
         events,
     ));
     Ok(true)
+}
+
+async fn settle_review(
+    state: &AppState,
+    row: AssistantConversation,
+    reason: engine::TurnError,
+) -> AppResult<()> {
+    let admission = row
+        .active_turn
+        .as_ref()
+        .and_then(|turn| turn.restart_admission.as_deref())
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let reason = if admission.credential_ended {
+        reason
+    } else {
+        assistant_turn_restart::retained_recovery_error(&row).unwrap_or(reason)
+    };
+    let text = row
+        .active_turn
+        .as_ref()
+        .and_then(|turn| {
+            crate::services::assistant_stream_checkpoint::reply_for_snapshot(&row, turn)
+        })
+        .map(|reply| reply.text.clone())
+        .unwrap_or_default();
+    if !admission.credential_ended
+        && assistant_turn_restart::retained_recovery_error(&row).is_none()
+    {
+        cancel(state, &row).await;
+    }
+    let outcome = engine::TurnResult {
+        text: text.clone(),
+        session_id: None,
+        response_id: None,
+        error: Some(reason),
+    };
+    let error = engine::finish_turn_inner(
+        &state.db,
+        &row,
+        &admission.credential_id,
+        &admission.reply_id,
+        &outcome,
+        None,
+        engine::SettlementCondition::Worker,
+    )
+    .await?;
+    crate::handlers::assistant_team::after_turn_boxed(state.clone(), row, text, error).await;
+    Ok(())
 }
 
 pub(crate) fn spawn(state: AppState) {

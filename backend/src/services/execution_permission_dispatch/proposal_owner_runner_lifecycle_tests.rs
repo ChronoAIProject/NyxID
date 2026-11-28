@@ -475,27 +475,11 @@ async fn owner_permission_resume_stream_checkpoint_binds_admitted_events_and_rec
                     .any(|message| message.role == "assistant" && message.turn_id == turn.turn_id)
             );
             let current = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
-            // Force genuine current-worker lease settlement through the normal
-            // watcher. It must not promote the old legitimate checkpoint now
-            // bound to different events, nor any later rejected streamed text.
-            let hook: proposals::ResumeBoundaryHook = Arc::new(move |db, row, boundary| {
-                Box::pin(async move {
-                    if boundary != "after_preliminary_check" {
-                        return;
-                    }
-                    db.collection::<Document>("assistant_conversations").update_one(
-                    engine::WorkerFence::capture(&row).unwrap().filter(),
-                    doc! {"$set": {"active_turn.lease_expires_at": bson::DateTime::from_chrono(Utc::now() - chrono::Duration::seconds(1))}},
-                ).await.unwrap();
-                    std::future::pending::<()>().await;
-                })
-            });
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                proposals::RESUME_BOUNDARY.scope(hook, run(&f, &current)),
-            )
-            .await
-            .unwrap();
+            // The old driver relinquished changed events. A genuine current
+            // entry settles incompatible material once without promoting it.
+            tokio::time::timeout(std::time::Duration::from_secs(10), run(&f, &current))
+                .await
+                .unwrap();
         }
         let messages = engine::messages(&f.state.db, &f.owner, &row.id, 30, None)
             .await
@@ -506,7 +490,11 @@ async fn owner_permission_resume_stream_checkpoint_binds_admitted_events_and_rec
             .collect();
         assert_eq!(replies.len(), 1);
         if drift {
-            assert_eq!(replies[0].error_code.as_deref(), Some("turn_lost"));
+            assert_eq!(replies[0].error_code.as_deref(), Some("outcome_unknown"));
+            assert_eq!(
+                replies[0].error_detail.as_ref().unwrap().stage,
+                "retained_recovery"
+            );
             assert!(replies[0].text.is_empty());
         } else {
             assert_eq!(replies[0].status, "completed");
@@ -567,11 +555,15 @@ pub(super) async fn live_mixed_unsent(
         format!("{expected_b}\n\n{a_notice}")
     };
     let b_id = b.id.clone();
+    let conversation_id = admitted.id.clone();
     let hook: proposals::ResumeBoundaryHook = Arc::new(move |db, row, boundary| {
         let b_id = b_id.clone();
+        let conversation_id = conversation_id.clone();
         Box::pin(async move {
             if boundary == "between_members" && !a_first {
-                let current = engine::get(&db, &row.user_id, &admitted.id).await.unwrap();
+                let current = engine::get(&db, &row.user_id, &conversation_id)
+                    .await
+                    .unwrap();
                 let active = current.active_turn.unwrap();
                 assert_eq!(active.execution_local_retirements, Some(vec![b_id]));
                 assert!(
@@ -670,7 +662,14 @@ async fn owner_permission_resume_enrolled_bind_expiry_preserves_batch_receipt() 
 #[tokio::test]
 async fn owner_permission_resume_live_rollout_off_retirement_requires_verified_actor() {
     for channel in [false, true] {
-        for drift in ["valid", "relationship", "raw_key", "key", "account"] {
+        for drift in [
+            "valid",
+            "relationship",
+            "raw_key",
+            "key",
+            "account",
+            "enrollment_error",
+        ] {
             let (f, row) = if channel {
                 let (f, row, _) =
                     channel_turn_transport("owner_live_disabled_actor", "direct").await;
@@ -719,37 +718,32 @@ async fn owner_permission_resume_live_rollout_off_retirement_requires_verified_a
                 .await
                 .unwrap()
                 .unwrap();
-            match drift {
-                "relationship" => {
-                    f.state
-                        .db
-                        .collection::<Document>("assistant_agent_credentials")
-                        .delete_one(doc! {"_id": relationship.get("_id").unwrap()})
-                        .await
-                        .unwrap();
-                }
-                "raw_key" => {
-                    credential.raw_key = zeroize::Zeroizing::new("fixture-invalid-key".into())
-                }
-                "key" => {
-                    f.state
-                        .db
-                        .collection::<Document>("api_keys")
-                        .update_one(doc! {"_id": &f.key}, doc! {"$set": {"is_active": false}})
-                        .await
-                        .unwrap();
-                }
-                "account" => {
-                    f.state
-                        .db
-                        .collection::<Document>("users")
-                        .update_one(doc! {"_id": &f.owner}, doc! {"$set": {"is_active": false}})
-                        .await
-                        .unwrap();
-                }
-                _ => {}
-            }
-            if drift != "valid" {
+            let override_selector = doc! {"flag_key": crate::services::execution_permission_enrollment::FLAG,
+            "target_kind": "user", "target_key": &f.owner, "org_user_id": null};
+            let rollout = f
+                .state
+                .db
+                .collection::<Document>("feature_flag_overrides")
+                .find_one(override_selector.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let egress = crate::handlers::assistant_nyxagent::http_egress(
+                f.state.clone(),
+                test_utils::test_auth_user(&f.owner),
+            );
+            if channel && matches!(drift, "key" | "account") {
+                let (collection, selector) = if drift == "key" {
+                    ("api_keys", doc! {"_id": &f.key})
+                } else {
+                    ("users", doc! {"_id": &f.owner})
+                };
+                f.state
+                    .db
+                    .collection::<Document>(collection)
+                    .update_one(selector.clone(), doc! {"$set": {"is_active": false}})
+                    .await
+                    .unwrap();
                 let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let observed = reached.clone();
                 let hook: proposals::ResumeBoundaryHook = Arc::new(move |_, _, boundary| {
@@ -760,10 +754,109 @@ async fn owner_permission_resume_live_rollout_off_retirement_requires_verified_a
                         }
                     })
                 });
-                let egress = crate::handlers::assistant_nyxagent::http_egress(
-                    f.state.clone(),
-                    test_utils::test_auth_user(&f.owner),
+                let error = proposals::RESUME_BOUNDARY
+                    .scope(
+                        hook,
+                        execute_using_egress(&f, &admitted, &mut credential, egress.as_ref()),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    !reached.load(std::sync::atomic::Ordering::SeqCst),
+                    "channel read must refuse before local retirement"
                 );
+                assert_eq!(
+                    (error.code, error.stage),
+                    ("cancelled", "permission_resume")
+                );
+                assert!(worker_documents(&f.state.db, &approved).await == before);
+                assert!(f.server.received_requests().await.unwrap().is_empty());
+                assert_eq!(model.calls.lock().unwrap().len(), 1);
+                let original = if drift == "key" {
+                    key.clone()
+                } else {
+                    account.clone()
+                };
+                f.state
+                    .db
+                    .collection::<Document>(collection)
+                    .replace_one(selector, original)
+                    .await
+                    .unwrap();
+            }
+            if drift != "valid" {
+                if drift == "raw_key" {
+                    credential.raw_key = zeroize::Zeroizing::new("fixture-invalid-key".into());
+                }
+                let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let observed = reached.clone();
+                let relationship_id = relationship.get("_id").unwrap().clone();
+                let override_query = override_selector.clone();
+                let hook: proposals::ResumeBoundaryHook = Arc::new(move |db, row, boundary| {
+                    let observed = observed.clone();
+                    let relationship_id = relationship_id.clone();
+                    let override_query = override_query.clone();
+                    Box::pin(async move {
+                        if boundary != "before_unsent_retirement" {
+                            return;
+                        }
+                        assert!(
+                            !crate::services::execution_permission_enrollment::live_enabled(
+                                &db,
+                                &row.user_id,
+                                None
+                            )
+                            .await
+                            .unwrap()
+                        );
+                        observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        match drift {
+                            "relationship" => {
+                                db.collection::<Document>("assistant_agent_credentials")
+                                    .delete_one(doc! {"_id": relationship_id})
+                                    .await
+                                    .unwrap();
+                            }
+                            "key" => {
+                                db.collection::<Document>("api_keys")
+                                    .update_one(
+                                        doc! {"_id": &row.credential_api_key_id},
+                                        doc! {"$set": {"is_active": false}},
+                                    )
+                                    .await
+                                    .unwrap();
+                            }
+                            "account" => {
+                                db.collection::<Document>("users")
+                                    .update_one(
+                                        doc! {"_id": &row.user_id},
+                                        doc! {"$set": {"is_active": false}},
+                                    )
+                                    .await
+                                    .unwrap();
+                            }
+                            "enrollment_error" => {
+                                db.collection::<Document>("feature_flag_overrides")
+                                    .update_one(
+                                        override_query,
+                                        doc! {"$set": {"enabled": "invalid-fixture-value"}},
+                                    )
+                                    .await
+                                    .unwrap();
+                                assert!(
+                                    crate::services::execution_permission_enrollment::live_enabled(
+                                        &db,
+                                        &row.user_id,
+                                        None
+                                    )
+                                    .await
+                                    .is_err()
+                                );
+                            }
+                            _ => {}
+                        }
+                    })
+                });
                 let error = proposals::RESUME_BOUNDARY
                     .scope(
                         hook,
@@ -772,9 +865,14 @@ async fn owner_permission_resume_live_rollout_off_retirement_requires_verified_a
                     .await
                     .unwrap_err();
                 assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
+                assert_eq!(error.stage, "permission_resume");
                 assert_eq!(
-                    (error.code, error.stage),
-                    ("cancelled", "permission_resume")
+                    error.code,
+                    if drift == "enrollment_error" {
+                        "assistant_unavailable"
+                    } else {
+                        "cancelled"
+                    }
                 );
                 assert!(worker_documents(&f.state.db, &approved).await == before);
                 assert!(f.server.received_requests().await.unwrap().is_empty());
@@ -798,6 +896,21 @@ async fn owner_permission_resume_live_rollout_off_retirement_requires_verified_a
                     .replace_one(doc! {"_id": &f.owner}, account)
                     .await
                     .unwrap();
+                f.state
+                    .db
+                    .collection::<Document>("feature_flag_overrides")
+                    .replace_one(override_selector, rollout)
+                    .await
+                    .unwrap();
+                assert!(
+                    !crate::services::execution_permission_enrollment::live_enabled(
+                        &f.state.db,
+                        &f.owner,
+                        None
+                    )
+                    .await
+                    .unwrap()
+                );
             }
             // The intact current worker settles through the real outer runner;
             // disabled rollout alone does not discard an authorized local receipt.
@@ -900,143 +1013,230 @@ async fn owner_history_ordinary_checkpoint_preserves_text_and_cursor() {
     f.cleanup().await;
 }
 
-#[tokio::test]
-async fn owner_permission_resume_survivor_transfers_only_proven_checkpoint_and_window() {
-    use crate::handlers::assistant_nyxagent::survivor;
+struct RetainedSurvivorFixture {
+    f: Fixture,
+    row: AssistantConversation,
+    relay: ReplyRelay,
+    model: Model,
+    control: RetainedStreamControl,
+    current: AssistantConversation,
+    approved: ApprovalRequest,
+    predecessor: &'static crate::models::assistant_conversation::EngineWorkerInstance,
+}
+
+async fn enroll_retained_event(
+    f: &Fixture,
+    row: &AssistantConversation,
+) -> (
+    AssistantConversation,
+    &'static crate::models::assistant_conversation::EngineWorkerInstance,
+) {
     use crate::models::assistant_conversation::{
         ChatRestartSource, EngineWorkerInstance, ReattachDeployment,
     };
+    use crate::services::assistant_engine_worker as workers;
+    let predecessor = Box::leak(Box::new(EngineWorkerInstance {
+        id: Uuid::new_v4().to_string(),
+        hostname: None,
+    }));
+    let mut admitted = workers::TEST_WORKER
+        .scope(predecessor, event_turn(f, row))
+        .await;
+    crate::services::security_readiness_service::observe_test_handoff_readiness(&f.state.db, true)
+        .await;
+    assert!(crate::services::security_readiness_service::chat_restart_enrollment_ready());
+    let turn_id = admitted.active_turn.as_ref().unwrap().turn_id.clone();
+    let initiating = engine::messages(&f.state.db, &f.owner, &row.id, 30, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|message| message.turn_id == turn_id && message.role == "event")
+        .unwrap();
+    let service = f
+        .state
+        .db
+        .collection::<crate::models::downstream_service::DownstreamService>("downstream_services")
+        .find_one(doc! {"slug": engine::SERVICE_SLUG})
+        .await
+        .unwrap()
+        .unwrap();
+    let start = engine::TurnStart {
+        origin: TurnOrigin::Event,
+        ..engine::TurnStart::from(&engine::TurnRequest {
+            conversation_id: Some(row.id.clone()),
+            text: String::new(),
+            acknowledgement_id: None,
+            retry_of: None,
+            attachment_ids: vec![],
+            agent_id: None,
+            model: None,
+            access_mode: None,
+        })
+    };
+    engine::enroll_restart(&mut admitted, &start, &initiating.id, ReattachDeployment {
+        destination_hash: crate::services::platform_manager_contract::NyxAgentDestination::for_service(&service.id, &service.base_url).0,
+        limits: serde_json::from_value(json!({"protocol":"nyxagent-reattach-v1","credential_watch":{"interval_seconds":30,"model_request_max_age_seconds":15},"max_events":64,"recent_events":32,"max_event_bytes":65536,"retention_seconds":3600,"max_subscribers_per_response":8,"max_subscribers_per_owner":32})).unwrap(),
+    }, false);
+    let source = admitted
+        .active_turn
+        .as_ref()
+        .unwrap()
+        .restart_admission
+        .as_ref()
+        .unwrap();
+    assert_eq!(source.version, 4);
+    assert!(matches!(
+        source.chat_source.as_deref(),
+        Some(ChatRestartSource::Wake { .. })
+    ));
+    f.state
+        .db
+        .collection::<AssistantConversation>("assistant_conversations")
+        .replace_one(doc! {"_id": &row.id}, &admitted)
+        .await
+        .unwrap();
+    (admitted, predecessor)
+}
+
+async fn released_survivor() -> RetainedSurvivorFixture {
+    use crate::services::assistant_engine_worker as workers;
+    let (f, row, _) = channel_turn_transport("owner_retained_survivor_proof", "direct").await;
+    set_task(&f, &row).await;
+    let (relay, _) = reply_transport(&f, &row).await;
+    let _ = sheet(&f, 200).await;
+    let control = RetainedStreamControl::new(false);
+    let model = controlled_model(&f, false, false, Some(control.clone())).await;
+    run(&f, &row).await;
+    let request = pending(&f, None).await;
+    let approved = proposals::decide(
+        &f.state,
+        &f.owner,
+        &request.id,
+        &decision(&request, "operation"),
+    )
+    .await
+    .unwrap();
+    let (admitted, predecessor) = enroll_retained_event(&f, &row).await;
+    let turn_id = admitted.active_turn.as_ref().unwrap().turn_id.clone();
+    let state = f.state.clone();
+    let running = admitted.clone();
+    let credential = load_credential(&f, &admitted).await;
+    let permit = f
+        .state
+        .direct_chat_limiter
+        .try_acquire(&f.owner)
+        .await
+        .unwrap();
+    let auth = test_utils::test_auth_user(&f.owner);
+    let (writes, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, _) = tokio::sync::broadcast::channel(256);
+    let driver = tokio::spawn(workers::TEST_WORKER.scope(
+        predecessor,
+        crate::services::assistant_stream_checkpoint::CHECKPOINT_WRITES.scope(
+            writes,
+            crate::handlers::assistant_nyxagent::run_turn(
+                state,
+                auth,
+                running,
+                TASK.into(),
+                credential,
+                Some(crate::handlers::assistant_nyxagent::SERVER_TURN_POLICY),
+                permit,
+                runtime::Events {
+                    sender,
+                    cursor: 0,
+                    reset_notified: false,
+                    checkpoint: None,
+                },
+            ),
+        ),
+    ));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        control.started.notified(),
+    )
+    .await
+    .unwrap();
+    control.first.add_permits(1);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), attempts.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let current = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
+    let checkpoint = current
+        .active_turn
+        .as_ref()
+        .unwrap()
+        .reply
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert_eq!(checkpoint.text, "Retained first fragment. ");
+    assert!(checkpoint.upstream.is_some());
+    let active = current.active_turn.as_ref().unwrap();
+    let window = active
+        .restart_admission
+        .as_ref()
+        .unwrap()
+        .window
+        .as_ref()
+        .unwrap();
+    assert!(window.input.is_some());
+    assert_eq!(
+        window.retained_authority,
+        proposals::window_identity(&current, active).unwrap()
+    );
+    assert!(window.retained_authority.is_some());
+    assert_eq!(checkpoint.upstream.as_ref().unwrap().window_key, window.key);
+    assert_eq!(
+        owner_history(&f, &row.id).await["conversation"]["active_turn"]["reply"]["text"],
+        checkpoint.text
+    );
+    let success = stored(&f, &approved.id).await;
+    let p = proposals::proposal(&success).unwrap();
+    assert_eq!(p.state, "completed");
+    assert_eq!(
+        p.owner_continuation
+            .as_ref()
+            .unwrap()
+            .released_turn_id
+            .as_deref(),
+        Some(turn_id.as_str())
+    );
+    assert!(p.delivered_turn_id.is_none());
+    driver.abort();
+    assert!(driver.await.unwrap_err().is_cancelled());
+    RetainedSurvivorFixture {
+        f,
+        row,
+        relay,
+        model,
+        control,
+        current,
+        approved,
+        predecessor,
+    }
+}
+
+#[tokio::test]
+async fn owner_permission_resume_survivor_transfers_only_proven_checkpoint_and_window() {
+    use crate::handlers::assistant_nyxagent::survivor;
     use crate::services::{assistant_engine_worker as workers, assistant_turn_restart as restart};
 
     for drift in [false, true] {
-        let (f, row, _) = channel_turn_transport("owner_retained_survivor_proof", "direct").await;
-        set_task(&f, &row).await;
-        let (relay, _) = reply_transport(&f, &row).await;
-        let _ = sheet(&f, 200).await;
-        let control = RetainedStreamControl::new(false);
-        let model = controlled_model(&f, false, false, Some(control.clone())).await;
-        run(&f, &row).await;
-        let request = pending(&f, None).await;
-        let approved = proposals::decide(
-            &f.state,
-            &f.owner,
-            &request.id,
-            &decision(&request, "operation"),
-        )
-        .await
-        .unwrap();
-        let predecessor = Box::leak(Box::new(EngineWorkerInstance {
-            id: Uuid::new_v4().to_string(),
-            hostname: None,
-        }));
-        let mut admitted = workers::TEST_WORKER
-            .scope(predecessor, event_turn(&f, &row))
-            .await;
-        crate::services::security_readiness_service::observe_test_handoff_readiness(
-            &f.state.db,
-            true,
-        )
-        .await;
-        assert!(crate::services::security_readiness_service::chat_restart_enrollment_ready());
-        let turn_id = admitted.active_turn.as_ref().unwrap().turn_id.clone();
-        let initiating = engine::messages(&f.state.db, &f.owner, &row.id, 30, None)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|message| message.turn_id == turn_id && message.role == "event")
-            .unwrap();
-        let service = f
-            .state
-            .db
-            .collection::<crate::models::downstream_service::DownstreamService>(
-                "downstream_services",
-            )
-            .find_one(doc! {"slug": engine::SERVICE_SLUG})
-            .await
-            .unwrap()
-            .unwrap();
-        let start = engine::TurnStart {
-            origin: TurnOrigin::Event,
-            ..engine::TurnStart::from(&engine::TurnRequest {
-                conversation_id: Some(row.id.clone()),
-                text: String::new(),
-                acknowledgement_id: None,
-                retry_of: None,
-                attachment_ids: vec![],
-                agent_id: None,
-                model: None,
-                access_mode: None,
-            })
-        };
-        engine::enroll_restart(&mut admitted, &start, &initiating.id, ReattachDeployment {
-            destination_hash: crate::services::platform_manager_contract::NyxAgentDestination::for_service(&service.id, &service.base_url).0,
-            limits: serde_json::from_value(json!({"protocol":"nyxagent-reattach-v1","credential_watch":{"interval_seconds":30,"model_request_max_age_seconds":15},"max_events":64,"recent_events":32,"max_event_bytes":65536,"retention_seconds":3600,"max_subscribers_per_response":8,"max_subscribers_per_owner":32})).unwrap(),
-        }, false);
-        let source = admitted
-            .active_turn
-            .as_ref()
-            .unwrap()
-            .restart_admission
-            .as_ref()
-            .unwrap();
-        assert_eq!(source.version, 4);
-        assert!(matches!(
-            source.chat_source.as_deref(),
-            Some(ChatRestartSource::Wake { .. })
-        ));
-        f.state
-            .db
-            .collection::<AssistantConversation>("assistant_conversations")
-            .replace_one(doc! {"_id": &row.id}, &admitted)
-            .await
-            .unwrap();
-        let state = f.state.clone();
-        let running = admitted.clone();
-        let credential = load_credential(&f, &admitted).await;
-        let permit = f
-            .state
-            .direct_chat_limiter
-            .try_acquire(&f.owner)
-            .await
-            .unwrap();
-        let auth = test_utils::test_auth_user(&f.owner);
-        let (writes, mut attempts) = tokio::sync::mpsc::unbounded_channel();
-        let (sender, _) = tokio::sync::broadcast::channel(256);
-        let driver = tokio::spawn(workers::TEST_WORKER.scope(
+        let RetainedSurvivorFixture {
+            f,
+            row,
+            relay,
+            model,
+            control,
+            current,
+            approved,
             predecessor,
-            crate::services::assistant_stream_checkpoint::CHECKPOINT_WRITES.scope(
-                writes,
-                crate::handlers::assistant_nyxagent::run_turn(
-                    state,
-                    auth,
-                    running,
-                    TASK.into(),
-                    credential,
-                    Some(crate::handlers::assistant_nyxagent::SERVER_TURN_POLICY),
-                    permit,
-                    runtime::Events {
-                        sender,
-                        cursor: 0,
-                        reset_notified: false,
-                        checkpoint: None,
-                    },
-                ),
-            ),
-        ));
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            control.started.notified(),
-        )
-        .await
-        .unwrap();
-        control.first.add_permits(1);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), attempts.recv())
-                .await
-                .unwrap()
-                .unwrap()
-        );
-        let current = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
+        } = released_survivor().await;
+        let turn_id = current.active_turn.as_ref().unwrap().turn_id.clone();
         let checkpoint = current
             .active_turn
             .as_ref()
@@ -1045,46 +1245,13 @@ async fn owner_permission_resume_survivor_transfers_only_proven_checkpoint_and_w
             .as_ref()
             .unwrap()
             .clone();
-        assert_eq!(checkpoint.text, "Retained first fragment. ");
-        assert!(checkpoint.upstream.is_some());
-        let active = current.active_turn.as_ref().unwrap();
-        let window = active
-            .restart_admission
-            .as_ref()
-            .unwrap()
-            .window
-            .as_ref()
-            .unwrap();
-        assert!(window.input.is_some());
-        assert_eq!(
-            window.retained_authority,
-            proposals::window_identity(&current, active).unwrap()
-        );
-        assert!(window.retained_authority.is_some());
-        assert_eq!(checkpoint.upstream.as_ref().unwrap().window_key, window.key);
-        assert_eq!(
-            owner_history(&f, &row.id).await["conversation"]["active_turn"]["reply"]["text"],
-            checkpoint.text
-        );
         let success = stored(&f, &approved.id).await;
         let p = proposals::proposal(&success).unwrap();
-        assert_eq!(p.state, "completed");
-        assert_eq!(
-            p.owner_continuation
-                .as_ref()
-                .unwrap()
-                .released_turn_id
-                .as_deref(),
-            Some(turn_id.as_str())
-        );
-        assert!(p.delivered_turn_id.is_none());
         assert!(
             restart::yield_on_shutdown(&f.state.db, &current, &predecessor.id)
                 .await
                 .unwrap()
         );
-        driver.abort();
-        let _ = driver.await;
         let offered = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
         let offered_turn = offered.active_turn.as_ref().unwrap();
         assert!(
@@ -1111,7 +1278,6 @@ async fn owner_permission_resume_survivor_transfers_only_proven_checkpoint_and_w
         assert_ne!(successor.id, predecessor.id);
         if drift {
             let before = worker_documents(&f.state.db, &approved).await;
-            let proof = offered_turn.events[0].text.clone();
             f.state.db.collection::<Document>("assistant_conversations").update_one(
                 engine::WorkerFence::capture(&offered).unwrap().filter(),
                 doc! {"$set": {"active_turn.events.0.text": "Changed same-ID decision after the real release"}},
@@ -1122,11 +1288,7 @@ async fn owner_permission_resume_survivor_transfers_only_proven_checkpoint_and_w
                     .is_err()
             );
             let changed = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
-            assert!(
-                survivor::take_one_for_test(&f.state, &changed, successor)
-                    .await
-                    .is_err()
-            );
+            assert!(restart::retained_recovery_error(&changed).is_some());
             let history = owner_history(&f, &row.id).await;
             assert!(
                 history["conversation"]["active_turn"]
@@ -1134,63 +1296,25 @@ async fn owner_permission_resume_survivor_transfers_only_proven_checkpoint_and_w
                     .is_none()
             );
             assert!(!history.to_string().contains("Retained first fragment."));
-            // Even without a checkpoint, the encrypted replay window retains
-            // the original authority. Same IDs are insufficient to replay it.
-            f.state
-                .db
-                .collection::<Document>("assistant_conversations")
-                .update_one(
-                    engine::WorkerFence::capture(&changed).unwrap().filter(),
-                    doc! {"$unset": {"active_turn.reply": ""}},
-                )
-                .await
-                .unwrap();
+            // The actual current successor settles uncertainty without restoring
+            // any earlier proof. Removing text cannot make the old window safe.
+            f.state.db.collection::<Document>("assistant_conversations").update_one(
+                engine::WorkerFence::capture(&changed).unwrap().filter(),
+                doc! {"$unset": {"active_turn.reply": ""}, "$set": {
+                    "active_turn.queue_deadline": bson::DateTime::from_chrono(Utc::now() - chrono::Duration::seconds(1)),
+                }},
+            ).await.unwrap();
             let no_reply = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
+            assert!(restart::retained_recovery_error(&no_reply).is_some());
+            assert!(runtime::expired_handoff(&no_reply).is_some());
             assert!(
                 survivor::take_one_for_test(&f.state, &no_reply, successor)
                     .await
-                    .is_err()
-            );
-            let after = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
-            assert_eq!(
-                after.active_turn.as_ref().unwrap().execution_attempt,
-                offered_turn.execution_attempt
-            );
-            assert_eq!(
-                after.active_turn.as_ref().unwrap().worker_instance,
-                offered_turn.worker_instance
-            );
-            assert!(
-                after
-                    .active_turn
-                    .as_ref()
                     .unwrap()
-                    .restart_offer
-                    .as_ref()
-                    .unwrap()
-                    .claimed_by
-                    .is_none()
             );
             assert!(worker_documents(&f.state.db, &approved).await == before);
             assert_eq!(control.lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
             assert_eq!(control.cancels.load(std::sync::atomic::Ordering::SeqCst), 0);
-            // Restore the exact genuine proof and exercise the real terminal
-            // claim-deadline branch, including its cancel/finish/after_turn.
-            f.state.db.collection::<Document>("assistant_conversations").update_one(
-                engine::WorkerFence::capture(&after).unwrap().filter(), doc! {"$set": {
-                    "active_turn.events.0.text": proof,
-                    "active_turn.reply": bson::to_bson(transferred).unwrap(),
-                    "active_turn.queue_deadline": bson::DateTime::from_chrono(Utc::now() - chrono::Duration::seconds(1)),
-                }},
-            ).await.unwrap();
-            let expired = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
-            assert_eq!(runtime::expired_handoff(&expired).unwrap().stage, "queue");
-            assert!(
-                survivor::take_one_for_test(&f.state, &expired, successor)
-                    .await
-                    .unwrap()
-            );
-            assert_eq!(control.cancels.load(std::sync::atomic::Ordering::SeqCst), 1);
         } else {
             assert!(
                 survivor::take_one_for_test(&f.state, &offered, successor)
@@ -1260,7 +1384,7 @@ async fn owner_permission_resume_survivor_transfers_only_proven_checkpoint_and_w
         assert_eq!(finals.len(), 1);
         let final_reply = finals[0];
         let expected = if drift {
-            "Retained first fragment. "
+            ""
         } else {
             "Retained first fragment. Retained second fragment."
         };
@@ -1270,7 +1394,7 @@ async fn owner_permission_resume_survivor_transfers_only_proven_checkpoint_and_w
             assert_eq!(final_reply.error_code.as_deref(), Some("outcome_unknown"));
             assert_eq!(
                 final_reply.error_detail.as_ref().unwrap().stage,
-                "claim_deadline"
+                "retained_recovery"
             );
         } else {
             assert_eq!(final_reply.status, "completed");
@@ -1311,5 +1435,555 @@ async fn owner_permission_resume_survivor_transfers_only_proven_checkpoint_and_w
         assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
         drop(model);
         f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn owner_permission_resume_unavailable_material_settles_and_does_not_block_orphans() {
+    use crate::handlers::assistant_nyxagent::survivor;
+    use crate::services::{assistant_engine_worker as workers, assistant_turn_restart as restart};
+    for schedule in ["normal", "admission", "sweep", "terminal"] {
+        let RetainedSurvivorFixture {
+            f,
+            row,
+            relay,
+            model,
+            control,
+            current,
+            approved,
+            predecessor,
+        } = released_survivor().await;
+        let turn_id = current.active_turn.as_ref().unwrap().turn_id.clone();
+        let original_receipt = worker_documents(&f.state.db, &approved).await;
+        let reply_id = current
+            .active_turn
+            .as_ref()
+            .unwrap()
+            .restart_admission
+            .as_ref()
+            .unwrap()
+            .reply_id
+            .clone();
+        let mut update = if matches!(schedule, "normal" | "admission") {
+            doc! {"$set": {"active_turn.reply.retained_authority": "incompatible-fixture-proof"}}
+        } else {
+            // Actual readable historical layout: no proof on either stored
+            // artifact, no future refusal marker, and encrypted input present.
+            doc! {"$unset": {"active_turn.reply.retained_authority": "", "active_turn.restart_admission.window.retained_authority": "",
+            "active_turn.restart_admission.retained_recovery_unavailable": ""}}
+        };
+        let stale =
+            Utc::now() - chrono::Duration::seconds(engine::ACTIVE_TURN_HEARTBEAT_STALE_SECS + 20);
+        if !update.contains_key("$set") {
+            update.insert("$set", doc! {});
+        }
+        update.get_document_mut("$set").unwrap().insert(
+            "active_turn.heartbeat_at",
+            bson::DateTime::from_chrono(stale),
+        );
+        if schedule == "admission" {
+            update.get_document_mut("$set").unwrap().insert(
+                "active_turn.lease_expires_at",
+                bson::DateTime::from_chrono(Utc::now() - chrono::Duration::seconds(1)),
+            );
+        }
+        f.state
+            .db
+            .collection::<Document>("assistant_conversations")
+            .update_one(
+                engine::WorkerFence::capture(&current).unwrap().filter(),
+                update,
+            )
+            .await
+            .unwrap();
+        let incompatible = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
+        assert!(restart::retained_recovery_error(&incompatible).is_some());
+        let history = owner_history(&f, &row.id).await;
+        assert!(
+            history["conversation"]["active_turn"]
+                .get("reply")
+                .is_none()
+        );
+        assert!(!history.to_string().contains("Retained first fragment."));
+        if matches!(schedule, "sweep" | "terminal") {
+            let raw = f
+                .state
+                .db
+                .collection::<Document>("assistant_conversations")
+                .find_one(doc! {"_id": &row.id})
+                .await
+                .unwrap()
+                .unwrap();
+            let active = raw.get_document("active_turn").unwrap();
+            assert!(
+                !active
+                    .get_document("reply")
+                    .unwrap()
+                    .contains_key("retained_authority")
+            );
+            let source = active.get_document("restart_admission").unwrap();
+            assert!(!source.contains_key("retained_recovery_unavailable"));
+            let window = source.get_document("window").unwrap();
+            assert!(!window.contains_key("retained_authority"));
+            assert!(window.contains_key("input"));
+        }
+        let earlier = engine::begin_turn(
+            &f.state.db,
+            &f.owner,
+            &engine::TurnRequest {
+                conversation_id: None,
+                text: "Earlier independent orphan".into(),
+                acknowledgement_id: None,
+                retry_of: None,
+                attachment_ids: vec![],
+                agent_id: None,
+                model: None,
+                access_mode: None,
+            },
+            &f.state.encryption_keys,
+        )
+        .await
+        .unwrap();
+        f.state.db.collection::<Document>("assistant_conversations").update_one(
+            engine::WorkerFence::capture(&earlier).unwrap().filter(), doc! {"$set": {
+                "active_turn.heartbeat_at": bson::DateTime::from_chrono(stale - chrono::Duration::seconds(1)),
+            }}).await.unwrap();
+        let unrelated = engine::begin_turn(
+            &f.state.db,
+            &f.owner,
+            &engine::TurnRequest {
+                conversation_id: None,
+                text: DEFERRED_TASK.into(),
+                acknowledgement_id: None,
+                retry_of: None,
+                attachment_ids: vec![],
+                agent_id: None,
+                model: None,
+                access_mode: None,
+            },
+            &f.state.encryption_keys,
+        )
+        .await
+        .unwrap();
+        let unrelated_turn = unrelated.active_turn.as_ref().unwrap().turn_id.clone();
+        f.state.db.collection::<Document>("assistant_conversations").update_one(
+            engine::WorkerFence::capture(&unrelated).unwrap().filter(), doc! {"$set": {
+                "active_turn.heartbeat_at": bson::DateTime::from_chrono(stale + chrono::Duration::seconds(1)),
+            }}).await.unwrap();
+        if schedule == "normal" {
+            workers::TEST_WORKER
+                .scope(predecessor, run(&f, &incompatible))
+                .await;
+        } else if schedule == "admission" {
+            let request = engine::TurnRequest {
+                conversation_id: Some(row.id.clone()),
+                text: "A new human question waits for safe recovery".into(),
+                acknowledgement_id: None,
+                retry_of: None,
+                attachment_ids: vec![],
+                agent_id: None,
+                model: None,
+                access_mode: None,
+            };
+            let result = engine::claim_turn(
+                &f.state.db,
+                &f.owner,
+                &request,
+                &f.state.encryption_keys,
+                None,
+                None,
+            )
+            .await;
+            assert!(matches!(result, Err(AppError::AssistantTurnActive)));
+        } else if schedule == "terminal" {
+            assert!(
+                restart::yield_on_shutdown(&f.state.db, &incompatible, &predecessor.id)
+                    .await
+                    .unwrap()
+            );
+            f.state.db.collection::<Document>("assistant_conversations").update_one(doc! {"_id": &row.id}, doc! {"$set": {
+                "active_turn.queue_deadline": bson::DateTime::from_chrono(Utc::now() - chrono::Duration::seconds(1)),
+            }}).await.unwrap();
+        }
+        // Use the actual team sweep caller: the oldest incompatible row cannot
+        // abort the sorted pass or lose the unrelated completed-row handoff.
+        let (witness, mut after_turns) = tokio::sync::mpsc::unbounded_channel();
+        crate::handlers::assistant_team::ORPHAN_AFTER_TURN
+            .scope(
+                witness,
+                crate::handlers::assistant_team::sweep_orphans_for_test(&f.state),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_turns.try_recv().unwrap(), earlier.id);
+        assert_eq!(after_turns.try_recv().unwrap(), unrelated.id);
+        assert!(after_turns.try_recv().is_err());
+        assert!(
+            engine::get(&f.state.db, &f.owner, &earlier.id)
+                .await
+                .unwrap()
+                .active_turn
+                .is_none()
+        );
+        let later = engine::get(&f.state.db, &f.owner, &unrelated.id)
+            .await
+            .unwrap();
+        assert!(later.active_turn.is_none());
+        let later_messages = engine::messages(&f.state.db, &f.owner, &unrelated.id, 10, None)
+            .await
+            .unwrap();
+        let later_replies: Vec<_> = later_messages
+            .iter()
+            .filter(|m| m.role == "assistant" && m.turn_id == unrelated_turn)
+            .collect();
+        assert_eq!(later_replies.len(), 1);
+        assert_eq!(later_replies[0].error_code.as_deref(), Some("turn_lost"));
+        assert_eq!(
+            later_replies[0].error_detail.as_ref().unwrap().stage,
+            "sweep"
+        );
+        if schedule != "normal" {
+            let offered = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
+            let active = offered.active_turn.as_ref().unwrap();
+            let source = active.restart_admission.as_ref().unwrap();
+            assert!(source.retained_recovery_unavailable);
+            assert!(active.reply.is_none());
+            assert!(source.window.as_ref().unwrap().input.is_none());
+            assert!(
+                source
+                    .window
+                    .as_ref()
+                    .unwrap()
+                    .input_context_version
+                    .is_none()
+            );
+            if schedule == "terminal" {
+                assert!(runtime::expired_handoff(&offered).is_some());
+            }
+            assert!(
+                survivor::take_one_for_test(&f.state, &offered, workers::instance())
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !survivor::take_one_for_test(&f.state, &offered, workers::instance())
+                    .await
+                    .unwrap()
+            );
+        }
+        let after = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
+        assert!(after.active_turn.is_none());
+        let messages = engine::messages(&f.state.db, &f.owner, &row.id, 30, None)
+            .await
+            .unwrap();
+        let finals: Vec<_> = messages
+            .iter()
+            .filter(|m| m.role == "assistant" && m.turn_id == turn_id)
+            .collect();
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].id, reply_id);
+        assert_eq!(finals[0].status, "failed");
+        assert_eq!(finals[0].error_code.as_deref(), Some("outcome_unknown"));
+        assert_eq!(
+            finals[0].error_detail.as_ref().unwrap().stage,
+            "retained_recovery"
+        );
+        assert!(finals[0].text.is_empty());
+        assert!(worker_documents(&f.state.db, &approved).await == original_receipt);
+        assert!(
+            engine::sweep_orphaned_turn_rows(&f.state.db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(model.calls.lock().unwrap().len(), 2);
+        assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(control.lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(control.cancels.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(relay.receipts.lock().unwrap().iter().all(|receipt| {
+            !receipt
+                .body
+                .to_string()
+                .contains("Retained first fragment.")
+        }));
+        // A genuinely new admission can proceed after safe terminal settlement.
+        let fresh = engine::begin_turn(
+            &f.state.db,
+            &f.owner,
+            &engine::TurnRequest {
+                conversation_id: Some(row.id.clone()),
+                text: "New unrelated human request".into(),
+                acknowledgement_id: None,
+                retry_of: None,
+                attachment_ids: vec![],
+                agent_id: None,
+                model: None,
+                access_mode: None,
+            },
+            &f.state.encryption_keys,
+        )
+        .await
+        .unwrap();
+        assert_ne!(fresh.active_turn.as_ref().unwrap().turn_id, turn_id);
+        assert!(fresh.active_turn.as_ref().unwrap().reply.is_none());
+        drop(model);
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn owner_permission_resume_budget_transition_binds_events_and_exact_window() {
+    use crate::services::assistant_engine_worker as workers;
+    for kind in ["failed_budget", "not_found", "terminal"] {
+        for fault in [
+            "valid",
+            "lookup",
+            "confirmation",
+            "continuation",
+            "send",
+            "window",
+            "authoring",
+        ] {
+            if kind == "terminal" && fault == "confirmation" {
+                continue;
+            }
+            let (f, row, _) =
+                channel_turn_transport("owner_retained_budget_authority", "direct").await;
+            set_task(&f, &row).await;
+            let (relay, _) = reply_transport(&f, &row).await;
+            let _ = sheet(&f, 200).await;
+            let control = RetainedStreamControl::new(false);
+            control
+                .http_budget
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            *control.lookup_mode.lock().unwrap() = if kind == "not_found" {
+                "not_found"
+            } else {
+                "failed_budget"
+            }
+            .into();
+            control.lookup_gate.add_permits(2);
+            let model = controlled_model(&f, false, false, Some(control.clone())).await;
+            run(&f, &row).await;
+            let pending = pending(&f, None).await;
+            let approved = proposals::decide(
+                &f.state,
+                &f.owner,
+                &pending.id,
+                &decision(&pending, "operation"),
+            )
+            .await
+            .unwrap();
+            let (admitted, predecessor) = enroll_retained_event(&f, &row).await;
+            let turn_id = admitted.active_turn.as_ref().unwrap().turn_id.clone();
+            let state = f.state.clone();
+            let fault_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let observed_fault = fault_seen.clone();
+            let terminal_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let observed_terminal = terminal_seen.clone();
+            let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed_sends = sends.clone();
+            let authorings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed_authorings = authorings.clone();
+            let hook: proposals::ResumeBoundaryHook = Arc::new(move |db, row, boundary| {
+                let state = state.clone();
+                let fault_seen = observed_fault.clone();
+                let terminal_seen = observed_terminal.clone();
+                let sends = observed_sends.clone();
+                let authorings = observed_authorings.clone();
+                Box::pin(async move {
+                    if boundary == "before_budget_lookup"
+                        && kind == "terminal"
+                        && !terminal_seen.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let current = engine::get(&db, &row.user_id, &row.id).await.unwrap();
+                        let key = current
+                            .active_turn
+                            .as_ref()
+                            .unwrap()
+                            .restart_admission
+                            .as_ref()
+                            .unwrap()
+                            .window
+                            .as_ref()
+                            .unwrap()
+                            .key
+                            .clone();
+                        let credential = credentials::load_for_conversation(
+                            &db,
+                            &state.encryption_keys,
+                            &row.user_id,
+                            &row.id,
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        let egress = crate::handlers::assistant_nyxagent::http_egress(
+                            state.clone(),
+                            test_utils::test_auth_user(&row.user_id),
+                        );
+                        let noop: proposals::ResumeBoundaryHook =
+                            Arc::new(|_, _, _| Box::pin(async {}));
+                        proposals::RESUME_BOUNDARY
+                            .scope(
+                                noop,
+                                runtime::resolve_budget_for_test(
+                                    &state,
+                                    egress.as_ref(),
+                                    &row,
+                                    &credential,
+                                    &key,
+                                ),
+                            )
+                            .await
+                            .unwrap();
+                        let current = engine::get(&db, &row.user_id, &row.id).await.unwrap();
+                        assert!(
+                            current
+                                .active_turn
+                                .as_ref()
+                                .unwrap()
+                                .restart_admission
+                                .as_ref()
+                                .unwrap()
+                                .window
+                                .as_ref()
+                                .unwrap()
+                                .terminal
+                        );
+                    }
+                    let at_fault = match (fault, boundary) {
+                        ("lookup", "before_budget_lookup")
+                        | ("confirmation", "before_budget_confirmation")
+                        | ("continuation" | "window", "before_budget_continuation") => true,
+                        ("authoring", "before_retained_window") => {
+                            authorings.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+                        }
+                        ("send", "before_retained_model_send") => {
+                            sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+                        }
+                        _ => false,
+                    };
+                    if !at_fault || fault_seen.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    let update = if matches!(fault, "window" | "authoring") {
+                        doc! {"$set": {"active_turn.restart_admission.window.key": "different-terminal-window", "active_turn.restart_admission.window.terminal": true}}
+                    } else {
+                        doc! {"$set": {"active_turn.events.0.text": "Changed exact decision at the budget transition"}}
+                    };
+                    assert_eq!(
+                        db.collection::<Document>("assistant_conversations")
+                            .update_one(
+                                engine::WorkerFence::capture(&row).unwrap().filter(),
+                                update
+                            )
+                            .await
+                            .unwrap()
+                            .matched_count,
+                        1
+                    );
+                })
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                workers::TEST_WORKER.scope(
+                    predecessor,
+                    proposals::RESUME_BOUNDARY.scope(hook, run(&f, &admitted)),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                fault_seen.load(std::sync::atomic::Ordering::SeqCst),
+                fault != "valid"
+            );
+            assert_eq!(
+                terminal_seen.load(std::sync::atomic::Ordering::SeqCst),
+                kind == "terminal"
+            );
+            let current = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
+            if current.active_turn.is_some() {
+                // The old driver cannot settle changed events. The actual
+                // current owner settles uncertainty without restoring proof.
+                workers::TEST_WORKER
+                    .scope(predecessor, run(&f, &current))
+                    .await;
+            }
+            let messages = engine::messages(&f.state.db, &f.owner, &row.id, 30, None)
+                .await
+                .unwrap();
+            let finals: Vec<_> = messages
+                .iter()
+                .filter(|m| m.role == "assistant" && m.turn_id == turn_id)
+                .collect();
+            assert_eq!(finals.len(), 1);
+            if fault == "valid" {
+                assert_eq!(finals[0].status, "completed");
+                assert_eq!(finals[0].text, "Budget continuation completed.");
+                assert_eq!(model.calls.lock().unwrap().len(), 3);
+                confirmed_reply(
+                    &f,
+                    &turn_id,
+                    &finals[0].id,
+                    &relay,
+                    "Budget continuation completed.",
+                )
+                .await;
+            } else {
+                assert_eq!(finals[0].status, "failed");
+                assert!(finals[0].text.is_empty());
+                assert_eq!(model.calls.lock().unwrap().len(), 2);
+                assert!(
+                    !relay
+                        .receipts
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|receipt| receipt.body["text"] == "Budget continuation completed.")
+                );
+            }
+            let expected_lookups = if kind == "terminal" {
+                1
+            } else {
+                usize::from(fault != "lookup")
+            };
+            assert_eq!(
+                control.lookups.load(std::sync::atomic::Ordering::SeqCst),
+                expected_lookups
+            );
+            assert_eq!(control.cancels.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+            let success = stored(&f, &approved.id).await;
+            let p = proposals::proposal(&success).unwrap();
+            assert_eq!(p.state, "completed");
+            assert_eq!(success.activity_outcome.as_deref(), Some("completed"));
+            assert_eq!(
+                p.owner_continuation
+                    .as_ref()
+                    .unwrap()
+                    .released_turn_id
+                    .as_deref(),
+                Some(turn_id.as_str())
+            );
+            assert_eq!(
+                p.delivered_turn_id.as_deref(),
+                if fault == "valid" {
+                    Some(turn_id.as_str())
+                } else {
+                    None
+                }
+            );
+            assert!(
+                engine::get(&f.state.db, &f.owner, &row.id)
+                    .await
+                    .unwrap()
+                    .active_turn
+                    .is_none()
+            );
+            assert_eq!(model.calls.lock().unwrap()[1]["background"], true);
+            drop(model);
+            f.cleanup().await;
+        }
     }
 }

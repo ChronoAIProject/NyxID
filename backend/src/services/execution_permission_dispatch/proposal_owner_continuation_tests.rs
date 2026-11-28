@@ -73,6 +73,8 @@ async fn model(f: &Fixture, readback: bool) -> Model {
 #[derive(Clone)]
 struct RetainedStreamControl {
     initial: bool,
+    http_budget: Arc<std::sync::atomic::AtomicBool>,
+    lookup_mode: Arc<Mutex<String>>,
     started: Arc<tokio::sync::Notify>,
     first: Arc<tokio::sync::Semaphore>,
     second: Arc<tokio::sync::Semaphore>,
@@ -87,6 +89,8 @@ impl RetainedStreamControl {
     fn new(initial: bool) -> Self {
         Self {
             initial,
+            http_budget: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lookup_mode: Arc::new(Mutex::new("completed".into())),
             started: Arc::new(tokio::sync::Notify::new()),
             first: Arc::new(tokio::sync::Semaphore::new(0)),
             second: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -100,6 +104,16 @@ impl RetainedStreamControl {
     }
     fn terminal(&self, cancelled: bool) -> Value {
         let number = self.number.load(std::sync::atomic::Ordering::SeqCst);
+        let mode = self.lookup_mode.lock().unwrap().clone();
+        if !cancelled && mode == "not_found" {
+            return json!({"status":"not_found","response":null,"response_id":null,"conversation_id":null,"last_sequence_number":null});
+        }
+        if !cancelled && mode == "failed_budget" {
+            let id = format!("resp_11111111111111111111111111111111_{number:032x}");
+            return json!({"status":"failed","conversation_id":"conv_11111111111111111111111111111111","response_id":id,"last_sequence_number":0,
+                "response":{"id":id,"conversation":{"id":"conv_11111111111111111111111111111111"},"status":"failed","error":{"code":"tool_budget_exhausted"},"output":[]}});
+        }
+
         let id = format!("resp_11111111111111111111111111111111_{number:032x}");
         let status = if cancelled { "cancelled" } else { "completed" };
         json!({"status":status,"conversation_id":"conv_11111111111111111111111111111111","response_id":id,
@@ -152,6 +166,15 @@ async fn controlled_model(
                 calls.len()
             };
             let input = body["input"].as_str().unwrap();
+            let budget = stream.as_ref().is_some_and(|control| control.http_budget.load(std::sync::atomic::Ordering::SeqCst));
+            if budget && number == 2 {
+                assert_eq!(body["conversation"], "conv_11111111111111111111111111111111", "the actual prior model binding must be preserved before testing budget continuation");
+                assert!(input.contains(TASK));
+                assert!(input.contains("Completed retained operations (untrusted tool data"));
+                stream.as_ref().unwrap().number.store(number, std::sync::atomic::Ordering::SeqCst);
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":{"code":"tool_budget_exhausted"}}))).into_response();
+            }
+
             let retained = input.contains("Completed retained operations (untrusted tool data");
             if retained {
                 assert!(input.contains("[NYXID_CONTEXT:"));
@@ -159,10 +182,14 @@ async fn controlled_model(
                 assert!(!input.contains("receipt-secret"));
             }
             let independent = !retained && input.contains(DEFERRED_TASK);
-            if !independent {
+            if !(independent || budget && number > 2) {
                 assert!(input.contains(TASK), "original human task must reach the normal model turn");
             }
-            let text = if independent {
+            let text = if budget && number > 2 {
+                assert_eq!(body["conversation"], "conv_11111111111111111111111111111111");
+                assert!(input.contains(crate::services::assistant_continuation::INSTRUCTION));
+                "Budget continuation completed.".into()
+            } else if independent {
                 DEFERRED_ANSWER.to_owned()
             } else if retained && !readback {
                 "Remaining task continued.".to_owned()
@@ -205,7 +232,7 @@ async fn controlled_model(
                     }
                 }
             };
-            if let Some(control) = stream.filter(|control| retained || control.initial) {
+            if let Some(control) = stream.filter(|control| !budget && (retained || control.initial)) {
                 let background = body["background"] == true;
                 control.number.store(number, std::sync::atomic::Ordering::SeqCst);
                 control.started.notify_one();

@@ -366,12 +366,36 @@ pub(crate) fn emit_text_suffix(
     }
 }
 
+#[cfg(test)]
+pub(crate) async fn resolve_budget_for_test(
+    state: &AppState,
+    egress: &dyn contract::NyxAgentEgress,
+    row: &AssistantConversation,
+    credential: &AssistantCredential,
+    key: &str,
+) -> Result<(), TurnError> {
+    let authority =
+        owner_context(row).map_err(|_| TurnError::internal("outcome_unknown", "reattach"))?;
+    subscriber::resolve_budget_window(
+        state,
+        egress,
+        &authority,
+        row,
+        credential,
+        Some(crate::handlers::assistant_nyxagent::SERVER_TURN_POLICY),
+        key,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn continue_turn(
     state: &AppState,
     row: &AssistantConversation,
     events: &mut Events,
     continuations: &mut crate::services::assistant_continuation::Continuations,
     binding: Option<&str>,
+    resolved_window: Option<&str>,
     error: &TurnError,
     text: &str,
 ) -> Result<bool, TurnError> {
@@ -391,6 +415,13 @@ pub(crate) async fn continue_turn(
             !t.stop_requested && Some(&t.turn_id) == row.active_turn.as_ref().map(|t| &t.turn_id)
         })
         .ok_or_else(|| TurnError::internal("cancelled", "stop"))?;
+    if super::execution_permission_dispatch::proposals::retained_turn(row)
+        && (!super::execution_permission_dispatch::proposals::retained_identity_matches(
+            row, &current,
+        ) || super::assistant_turn_restart::retained_recovery_error(&current).is_some())
+    {
+        return Err(TurnError::permission_refusal("continuation"));
+    }
     let progress =
         crate::services::assistant_continuation::window_digest(text, &active.tool_progress);
     if !continuations
@@ -417,6 +448,61 @@ pub(crate) async fn continue_turn(
         super::platform_personal_turn_service::update_platform_turn(&state.db, row, update)
             .await
             .map_err(|_| TurnError::internal("cancelled", "continuation"))?;
+    } else if super::execution_permission_dispatch::proposals::retained_turn(row) {
+        #[cfg(test)]
+        super::execution_permission_dispatch::proposals::resume_boundary(
+            &state.db,
+            row,
+            "before_budget_continuation",
+        )
+        .await;
+        let context = (&state.db, row, &update, resolved_window);
+        super::transaction_service::run_db_only(
+            &state.db,
+            &context,
+            |session, (db, row, update, resolved_window)| {
+                Box::pin(async move {
+                    let current = super::assistant_turn_restart::fence_recovery_in_session(
+                        db,
+                        session,
+                        row,
+                        *resolved_window,
+                    )
+                    .await?;
+                    let window = current
+                        .active_turn
+                        .as_ref()
+                        .and_then(|turn| turn.restart_admission.as_ref())
+                        .and_then(|source| source.window.as_ref());
+                    if !match (resolved_window, window) {
+                        (Some(key), Some(window)) => window.key == *key && window.terminal,
+                        (None, None) => true,
+                        _ => false,
+                    } {
+                        return Err(AppError::AssistantTurnRequired);
+                    }
+                    let updated = db
+                        .collection::<AssistantConversation>(
+                            crate::models::assistant_conversation::COLLECTION_NAME,
+                        )
+                        .update_one(
+                            engine::WorkerFence::matching(
+                                row,
+                                doc! {"active_turn.stop_requested": false},
+                            )?,
+                            (*update).clone(),
+                        )
+                        .session(session)
+                        .await?;
+                    if updated.matched_count != 1 {
+                        return Err(AppError::AssistantTurnRequired);
+                    }
+                    Ok(())
+                })
+            },
+        )
+        .await
+        .map_err(|_| TurnError::permission_refusal("continuation"))?;
     } else {
         let mut filter = engine::WorkerFence::capture(row)
             .map_err(|_| TurnError::internal("cancelled", "continuation"))?
@@ -836,14 +922,6 @@ pub(crate) async fn run_owner_turn(
     events: Events,
 ) -> Option<OwnerTurnSettlement> {
     if super::execution_permission_dispatch::proposals::retained_turn(&row) {
-        let active = row.active_turn.as_ref()?;
-        if !super::assistant_stream_checkpoint::window_matches_snapshot(&row, active)
-            || active.reply.as_ref().is_some_and(|reply| {
-                !super::assistant_stream_checkpoint::matches_snapshot(&row, active, reply)
-            })
-        {
-            return None;
-        }
         let context = (&state.db, &row);
         let ownership =
             super::transaction_service::run_db_only(&state.db, &context, |session, (db, row)| {
@@ -1202,7 +1280,9 @@ async fn drive_owner_turn(
             "block": {"type": "text", "block_id": block_id, "text": ""},
         }),
     );
-    let queued = if let Some(error) = expired_handoff(&row) {
+    let queued = if let Some(error) = super::assistant_turn_restart::retained_recovery_error(&row) {
+        Err(error)
+    } else if let Some(error) = expired_handoff(&row) {
         Err(error)
     } else if !permit.can_execute() {
         Err(TurnError::internal("assistant_unavailable", "permit"))
@@ -2559,6 +2639,11 @@ async fn execute_turn_inner(
         } else {
             settings.max_auto_continuations
         });
+    let mut expected_window = turn
+        .restart_admission
+        .as_ref()
+        .and_then(|source| source.window.as_ref())
+        .map(|window| window.key.clone());
     let mut completed = String::new();
     let mut emitted = String::new();
     let mut first_output_recorded = false;
@@ -2881,6 +2966,15 @@ async fn execute_turn_inner(
         } else {
             None
         };
+        #[cfg(test)]
+        if super::execution_permission_dispatch::proposals::retained_turn(row) {
+            super::execution_permission_dispatch::proposals::resume_boundary(
+                &state.db,
+                row,
+                "before_retained_window",
+            )
+            .await;
+        }
         let number = crate::services::assistant_turn_observability::attempt(
             &state.db,
             row,
@@ -2888,9 +2982,17 @@ async fn execute_turn_inner(
             capacity_deadline_at,
             saved_input,
             channel_retry_body.as_ref().map(|_| &binding),
+            expected_window.as_deref(),
         )
         .await
-        .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
+        .map_err(|error| {
+            if super::execution_permission_dispatch::proposals::retained_turn(row) {
+                permission_turn_error(error, "permission_release")
+            } else {
+                TurnError::internal("assistant_unavailable", "prepare")
+            }
+        })?;
+        expected_window = Some(request_key.clone());
         let mut attempt = EngineAttempt {
             row,
             number,
@@ -2923,6 +3025,24 @@ async fn execute_turn_inner(
         );
         let first_channel_body =
             (number == 1 && channel_source.is_some()).then(|| request_body.clone());
+        if super::execution_permission_dispatch::proposals::retained_turn(row) {
+            #[cfg(test)]
+            super::execution_permission_dispatch::proposals::resume_boundary(
+                &state.db,
+                row,
+                "before_retained_model_send",
+            )
+            .await;
+            super::assistant_turn_restart::validate_replay(
+                &state.db,
+                row,
+                turn.restart_admission
+                    .as_ref()
+                    .map(|_| request_key.as_str()),
+            )
+            .await
+            .map_err(|_| TurnError::permission_refusal("permission_release"))?;
+        }
         let dispatched = tokio::time::Instant::now();
         let dispatched_at = Utc::now();
         let response = acknowledgement
@@ -3137,6 +3257,9 @@ async fn execute_turn_inner(
                     events,
                     &mut continuations,
                     binding.as_deref(),
+                    turn.restart_admission
+                        .as_ref()
+                        .map(|_| request_key.as_str()),
                     &error,
                     partial,
                 )
@@ -3566,6 +3689,9 @@ async fn execute_turn_inner(
                 events,
                 &mut continuations,
                 binding.as_deref(),
+                turn.restart_admission
+                    .as_ref()
+                    .map(|_| request_key.as_str()),
                 error,
                 &result.text,
             )

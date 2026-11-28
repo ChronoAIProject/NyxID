@@ -703,9 +703,33 @@ cannot authorize transcript fallback, decryption or a fresh model request.
 An authenticated restart offer and successor claim each verify the original
 authority and transfer the checkpoint and window proofs atomically with their
 epoch/worker/claim change. A changed same-ID event cannot acquire that transfer,
-even when no checkpoint text exists. The survivor's direct terminal/deadline
-settlement uses only the validated claimed snapshot. Ordinary stream checkpoint
-and restart behavior remains governed by the chat engine contract.
+even when no checkpoint text exists. When the current admitted authority is
+intact but its saved material is incompatible or historically unmarked, offer
+and claim persist `restart_admission.retained_recovery_unavailable`, discard
+the reply/cursor and encrypted replay input/context marker, and retain only
+non-replay window metadata. This is a local terminal disposition, never a new
+release or proof transfer. The current normal runner or claimed survivor settles
+once with empty text and `outcome_unknown` at `retained_recovery`; it performs no
+model lookup, cancellation or execution from that material. The direct terminal/
+claim-deadline path applies the same disposition without restoring earlier proof.
+Stale worker/event snapshots still cannot mutate or settle the current turn.
+Sorted orphan passes continue across such rows and return completed unrelated
+rows on either side for the normal `after_turn` hooks. Admission can offer an
+expired affected turn without a permanent conflict; a new human admission can
+proceed after its safe terminal settlement.
+
+Retained budget recovery validates the original/current decision authority and
+saved window proof before lookup or accepting an already-terminal window. An
+authenticated failed-budget or not-found result does not bypass this validation.
+Refusal recording and terminal confirmation repeat the proof transactionally.
+Continuation authorization carries the exact resolved window key and requires
+that same window's terminal state, or the originally expected absence of a
+window. Authoring a replacement window atomically binds the exact predecessor;
+another terminal window cannot substitute for it. Every actual retained model
+send revalidates admitted authority and its newly saved window. Ordinary
+continuation and platform-origin update fences keep their existing paths.
+Ordinary stream checkpoint and restart behavior remains governed by the chat
+engine contract.
 
 Marker authoring, joining and release require the optional fleet capability
 `permissions:execution-owner-continuation-v3`. It requires observed support from

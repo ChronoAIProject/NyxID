@@ -692,6 +692,9 @@ pub struct ExecutionAttempt {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestartAdmission {
+    /// A fenced local terminal disposition; retained material cannot be replayed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_recovery_unavailable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continued_after_restart: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

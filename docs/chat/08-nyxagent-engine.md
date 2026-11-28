@@ -1859,7 +1859,13 @@ transferring the saved checkpoint and encrypted replay-window authority to the
 new epoch/claim. The survivor restores text, upstream cursor and replay input
 only from that validated transfer, including its direct terminal/deadline
 settlement path. An incompatible or historical unproved retained window remains
-unavailable for replay, even if it has no saved text. See
+unavailable for replay, even if it has no saved text. With exact current admitted
+authority, its offer/claim records local recovery unavailability and discards
+reply/cursor and encrypted replay material. The normal runner or survivor settles
+an empty `outcome_unknown` receipt without model I/O; unrelated earlier and later
+orphans still reach settlement and `after_turn`. Retained budget retries also
+bind lookup, confirmation, continuation, replacement-window authoring and the
+actual next model send to the original decisions and exact saved window. See
 [exact resume and recovery](../EXECUTION_PERMISSIONS.md#exact-resume-and-recovery).
 
 Turn survival keeps the no-replay guarantee. The survivor sends the request again

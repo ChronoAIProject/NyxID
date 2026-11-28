@@ -5468,6 +5468,7 @@ pub(super) fn install_restart(
         return;
     };
     turn.restart_admission = Some(Box::new(RestartAdmission {
+        retained_recovery_unavailable: false,
         continued_after_restart: false,
         generation: super::security_readiness_service::local_generation().map(str::to_owned),
         version: if chat_source.is_some() {

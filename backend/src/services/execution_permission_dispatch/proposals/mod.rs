@@ -1245,3 +1245,6 @@ pub(super) fn scope_headers(
         .cloned()
         .collect()
 }
+
+#[cfg(test)]
+pub(crate) use resume::resume_boundary;

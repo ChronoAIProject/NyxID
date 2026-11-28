@@ -287,6 +287,7 @@ async fn github_owner_inline_service_selection_unblocks_retried_mcp_search() {
             &mut events,
             &mut continuations,
             Some("conv_1234567890abcdef1234567890abcdef"),
+            None,
             &engine::TurnError::new("tool_budget_exhausted"),
             "Searching repositories"
         )

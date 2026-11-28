@@ -63,6 +63,7 @@ async fn install(state: &AppState, row: &AssistantConversation, key: &str) -> Do
         Utc::now() + chrono::Duration::minutes(5),
         Some(encrypted),
         None,
+        None,
     )
     .await
     .unwrap();

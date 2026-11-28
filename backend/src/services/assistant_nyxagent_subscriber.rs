@@ -82,8 +82,9 @@ impl Input {
         window: &ReattachWindow,
     ) -> Result<Self, TurnError> {
         let turn = row.active_turn.as_ref().ok_or_else(unknown)?;
-        if !super::super::execution_permission_dispatch::proposals::window_identity(row, turn)
-            .is_ok_and(|expected| expected == window.retained_authority)
+        if !super::super::assistant_stream_checkpoint::window_matches_snapshot(row, turn)
+            || !super::super::execution_permission_dispatch::proposals::window_identity(row, turn)
+                .is_ok_and(|expected| expected == window.retained_authority)
         {
             return Err(unknown());
         }
@@ -197,6 +198,21 @@ pub(super) async fn resolve_budget_window(
             .await
             .map_err(|_| unknown())?
             .ok_or_else(unknown)?;
+        #[cfg(test)]
+        super::super::execution_permission_dispatch::proposals::resume_boundary(
+            &state.db,
+            row,
+            "before_budget_lookup",
+        )
+        .await;
+        let current = if super::super::execution_permission_dispatch::proposals::retained_turn(row)
+        {
+            super::super::assistant_turn_restart::validate_replay(&state.db, row, Some(key))
+                .await
+                .map_err(|_| unknown())?
+        } else {
+            current
+        };
         let active = current.active_turn.as_ref().ok_or_else(unknown)?;
         let admission = active.restart_admission.as_ref().ok_or_else(unknown)?;
         let window = admission.window.as_ref().ok_or_else(unknown)?;
@@ -236,7 +252,15 @@ pub(super) async fn resolve_budget_window(
         if !absent && !failed_budget {
             return Err(unknown());
         }
-        confirm(state, &current, key).await
+        #[cfg(test)]
+        super::super::execution_permission_dispatch::proposals::resume_boundary(
+            &state.db,
+            row,
+            "before_budget_confirmation",
+        )
+        .await;
+        // Confirm against the original authority, never the refreshed snapshot.
+        confirm(state, row, key).await
     })
     .await
     .map_err(|_| unknown())?
@@ -275,15 +299,43 @@ pub(super) async fn save_refusal(
             true,
         );
     }
-    let changed = state
-        .db
-        .collection::<mongodb::bson::Document>(
-            crate::models::assistant_conversation::COLLECTION_NAME,
+    let changed = if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
+        let context = (&state.db, row, key, &filter, &fields);
+        super::super::transaction_service::run_db_only(
+            &state.db,
+            &context,
+            |session, (db, row, key, filter, fields)| {
+                Box::pin(async move {
+                    super::super::assistant_turn_restart::fence_recovery_in_session(
+                        db,
+                        session,
+                        row,
+                        Some(key),
+                    )
+                    .await?;
+                    Ok(db
+                        .collection::<mongodb::bson::Document>(
+                            crate::models::assistant_conversation::COLLECTION_NAME,
+                        )
+                        .update_one((*filter).clone(), doc! {"$set": (*fields).clone()})
+                        .session(session)
+                        .await?)
+                })
+            },
         )
-        .update_one(filter, doc! {"$set":fields})
-        .write_concern(mongodb::options::WriteConcern::majority())
         .await
-        .map_err(|_| unknown())?;
+        .map_err(|_| unknown())?
+    } else {
+        state
+            .db
+            .collection::<mongodb::bson::Document>(
+                crate::models::assistant_conversation::COLLECTION_NAME,
+            )
+            .update_one(filter, doc! {"$set":fields})
+            .write_concern(mongodb::options::WriteConcern::majority())
+            .await
+            .map_err(|_| unknown())?
+    };
     if changed.matched_count != 1 {
         return Err(unknown());
     }
@@ -796,6 +848,7 @@ pub(super) async fn recover(
                     events,
                     &mut plan.continuations,
                     Some(session_id),
+                    Some(window.key.as_str()),
                     error,
                     suffix,
                 )
@@ -888,6 +941,7 @@ pub(super) async fn recover(
             deadline,
             Some(sealed),
             None,
+            Some(window.key.as_str()),
         )
         .await
         .map_err(|_| unknown())?;
@@ -1071,6 +1125,11 @@ async fn recover_window(
                 bounds.first_byte,
                 bounds.no_progress,
             );
+            if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
+                super::super::assistant_turn_restart::validate_replay(&state.db, row, Some(&key))
+                    .await
+                    .map_err(|_| unknown())?;
+            }
             let response = first_byte
                 .wait(
                     &state.db,
