@@ -358,11 +358,13 @@ Mobile Activity cards lead with the service name in `text-15 font-semibold`; the
 - **Roles.** `typography.css` holds the `type-assistant-*` roles: `headline`, `greeting`, `section`,
   `chat-title`, `dialog-title`, `logo` (17 / 700), `row-title` (15 / 500), `eyebrow`, `count`, `intro`,
   `request-title` and `request-title-compact`.
-- **Form labels** in the New agent window and the agent details drawer share one style: 14 px, the
-  field-label weight, in the main text colour (`text-foreground`). That covers field labels, picker
-  labels ("Apps it can use"), "Who it works for" and switch titles ("Let it read my account"). Help
-  text under a field stays 13 px in the faint colour; section headings such as "Ownership" keep
-  their own style.
+- **Form labels** in the New agent window and the agent details drawer share one style: 15 px, the
+  field-label weight, in the main text colour (`text-foreground`), through `data-label-size="assistant"`
+  (`type-field-label-assistant`) on a shared Label or `type-assistant-row-title` elsewhere. That covers
+  field labels, picker labels ("Apps it can use"), "Who it works for" and switch titles ("Let it read
+  my account"). Help text under a field stays 13 px in the faint colour; section headings such as
+  "Ownership" keep their own style. The drawer header names the agent in the 20 px chat-title style,
+  dropping to 15 px when the header shrinks on scroll.
 
 ## Components
 

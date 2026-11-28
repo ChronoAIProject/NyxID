@@ -412,7 +412,7 @@ function AgentOwnerChoice({
   if (!writable.length) return null;
   return (
     <div>
-      <span id={labelId} className="mb-2 block type-row-title text-foreground">
+      <span id={labelId} className="mb-2 block type-assistant-row-title text-foreground">
         {translateUi("Who it works for")}
       </span>
       <div
@@ -446,7 +446,7 @@ function AgentOwnerChoice({
       </div>
       {value && writable.length > 1 ? (
         <div className="mt-3">
-          <Label htmlFor="agent-owner" className="mb-2 block text-foreground">
+          <Label htmlFor="agent-owner" data-label-size="assistant" className="mb-2 block text-foreground">
             {translateUi("Organization")}
           </Label>
           <Select value={value} onValueChange={onChange}>
@@ -640,7 +640,7 @@ export function NewAgentDialog({
                   name="display_name"
                   render={({ field }) => (
                     <FormItem className="min-w-0 flex-1 space-y-0">
-                      <FormLabel className="mb-2 block text-foreground">{translateUi("Name")}</FormLabel>
+                      <FormLabel data-label-size="assistant" className="mb-2 block text-foreground">{translateUi("Name")}</FormLabel>
                       <FormControl>
                         <input
                           className={ASSISTANT_FIELD}
@@ -670,7 +670,7 @@ export function NewAgentDialog({
                 name="description"
                 render={({ field }) => (
                   <FormItem className="space-y-0">
-                    <FormLabel className="mb-2 block text-foreground">{translateUi("What should it do?")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className="mb-2 block text-foreground">{translateUi("What should it do?")}</FormLabel>
                     <FormControl>
                       <textarea
                         className={cn(ASSISTANT_FIELD, "min-h-[72px] resize-y")}
@@ -702,7 +702,7 @@ export function NewAgentDialog({
                 <AgentOwnerChoice value={org} onChange={setOwner} />
               ) : (
                 <div>
-                  <span className="mb-2 block type-row-title text-foreground">{translateUi("Who it works for")}</span>
+                  <span className="mb-2 block type-assistant-row-title text-foreground">{translateUi("Who it works for")}</span>
                   <p className="type-secondary text-muted-foreground">
                     {translateUi("Just me.")} {translateUi("Organization agents are not enabled yet.")}
                   </p>
@@ -715,7 +715,7 @@ export function NewAgentDialog({
                   render={({ field }) => (
                     <div className="flex items-center gap-3.5 rounded-[14px] bg-overlay px-3.5 py-3">
                       <div className="min-w-0 flex-1">
-                        <p id={ids.access} className="type-row-title text-foreground">
+                        <p id={ids.access} className="type-assistant-row-title text-foreground">
                           {translateUi("Let it read my account")}
                         </p>
                         <p id={ids.accessHelp} className="type-secondary text-muted-foreground">
@@ -756,7 +756,7 @@ export function NewAgentDialog({
                     name="name"
                     render={({ field }) => (
                       <FormItem className="space-y-0">
-                        <FormLabel className="mb-2 block text-foreground">{translateUi("Handle")}</FormLabel>
+                        <FormLabel data-label-size="assistant" className="mb-2 block text-foreground">{translateUi("Handle")}</FormLabel>
                         <FormControl>
                           <input
                             className={ASSISTANT_FIELD}
@@ -782,7 +782,7 @@ export function NewAgentDialog({
                     name="persona"
                     render={({ field }) => (
                       <FormItem className="space-y-0">
-                        <FormLabel className="mb-2 block text-foreground">{translateUi("How it talks (optional)")}</FormLabel>
+                        <FormLabel data-label-size="assistant" className="mb-2 block text-foreground">{translateUi("How it talks (optional)")}</FormLabel>
                         <FormControl>
                           <textarea
                             className={cn(ASSISTANT_FIELD, "min-h-[72px] resize-y")}

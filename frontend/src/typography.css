@@ -113,10 +113,11 @@
   @variant unthemed { line-height: inherit; }
 }
 
-/* A smaller field caption for compact forms (the assistant's New agent window).
-   Applied through `data-label-size="compact"` on a shared Label. */
-@utility type-field-label-compact {
-  font-size: var(--text-13);
+/* The assistant's form labels (New agent window, agent details drawer): one
+   step larger than the shared field label. Applied through
+   `data-label-size="assistant"` on a shared Label. */
+@utility type-field-label-assistant {
+  font-size: var(--text-15);
   font-weight: 500;
   line-height: var(--line-body);
   @variant unthemed { line-height: inherit; }

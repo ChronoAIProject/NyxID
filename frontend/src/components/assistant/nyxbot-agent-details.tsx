@@ -328,7 +328,7 @@ function AgentDetailsSheetContent({
                 <span className={`agent-header-avatar flex shrink-0 items-center justify-center ${compact ? "size-8" : "size-14"}`}>
                   {avatarPreview?.agentId === agent.id ? <AvatarRenderer config={avatarPreview.config} kind={agent.kind} theme={avatarTheme} mood={avatarPreview.mood} eventKey={avatarPreview.eventKey} pixels={compact ? 32 : 56} animated={!compact} label={translateUi("Avatar preview")} className="block size-full"/> : <AgentAvatar agent={agent} size={compact ? "lg" : "2xl"} animated={!compact} mood={activityMood(agent)} />}
                 </span>
-                <p title={agentTitle(agent)} className={`agent-header-name min-w-0 truncate type-card-title ${searchOpen ? "max-w-[30%] shrink" : "flex-1"}`}>{agentTitle(agent)}</p>
+                <p title={agentTitle(agent)} className={`agent-header-name min-w-0 truncate ${compact ? "type-card-title" : "type-assistant-chat-title"} ${searchOpen ? "max-w-[30%] shrink" : "flex-1"}`}>{agentTitle(agent)}</p>
               </> : <span className="min-w-0 flex-1 type-card-title">{translateUi("Agent details")}</span>}
               <div ref={setSearchHost} className={searchOpen ? "min-w-0 flex-1" : "shrink-0"} />
               <SheetClose asChild>
@@ -772,7 +772,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                 render={({ field }) => (
                   <GroupedRow search={{ id: "profile-name", title: "Name", breadcrumb: "Overview › Profile", keywords: String(field.value ?? "") }} asChild className="grouped-field">
                     <FormItem>
-                      <FormLabel className="!text-foreground">{translateUi("Name")}</FormLabel>
+                      <FormLabel data-label-size="assistant" className="!text-foreground">{translateUi("Name")}</FormLabel>
                       <FormControl>
                         <GroupedInput
                           maxLength={32}
@@ -798,7 +798,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
               render={({ field }) => (
                 <GroupedRow search={{ id: "profile-display_name", title: "Display name", breadcrumb: "Overview › Profile", keywords: String(field.value ?? "") }} asChild className="grouped-field">
                   <FormItem>
-                    <FormLabel className="!text-foreground">{translateUi("Display name")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className="!text-foreground">{translateUi("Display name")}</FormLabel>
                     <FormControl>
                       <GroupedInput
                         maxLength={ASSISTANT_AGENT_DISPLAY_NAME_MAX}
@@ -823,7 +823,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                 render={({ field }) => (
                   <GroupedRow search={{ id: "profile-model", title: "Model", breadcrumb: "Overview › Profile", keywords: `${field.value ?? ""} ${models.data?.filter((model) => model.id === field.value).map(modelDisplayName).join(" ") ?? ""}` }} asChild className="grouped-field">
                     <FormItem>
-                      <FormLabel className="!text-foreground">{translateUi("Model")}</FormLabel>
+                      <FormLabel data-label-size="assistant" className="!text-foreground">{translateUi("Model")}</FormLabel>
                       <ModelSelect
                         grouped
                         label={translateUi("Agent model")}
@@ -850,7 +850,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                   className="!flex-row !flex-wrap !items-center !gap-3"
                 >
                   <FormItem>
-                    <FormLabel className="mr-auto text-foreground">{translateUi("Access mode")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className="mr-auto text-foreground">{translateUi("Access mode")}</FormLabel>
                     <Select
                       value={field.value ?? INHERIT}
                       disabled={readOnly}
@@ -900,7 +900,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                 <GroupedRow search={{ id: "profile-channel_checking_notice", title: "Channel progress reply", breadcrumb: "Overview › Profile", keywords: field.value ? "On" : "Off" }} asChild className="grouped-field">
                   <FormItem>
                     <div className="flex items-center justify-between gap-3">
-                      <FormLabel className="text-foreground">{translateUi("Channel progress reply")}</FormLabel>
+                      <FormLabel data-label-size="assistant" className="text-foreground">{translateUi("Channel progress reply")}</FormLabel>
                       <FormControl>
                         <Switch
                           checked={field.value ?? false}
@@ -920,7 +920,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
               render={({ field }) => (
                 <GroupedRow search={{ id: "profile-description", title: nyxbot ? "Notes" : "Role", breadcrumb: "Overview › Profile", keywords: `Description ${field.value ?? ""}` }} asChild className="grouped-field">
                   <FormItem>
-                    <FormLabel className="!text-foreground">{nyxbot ? translateUi("Notes") : translateUi("Role")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className="!text-foreground">{nyxbot ? translateUi("Notes") : translateUi("Role")}</FormLabel>
                     <FormControl>
                       <GroupedTextarea
                         className="min-h-20"
@@ -947,7 +947,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
               render={({ field }) => (
                 <GroupedRow search={{ id: "profile-persona", title: "Persona", breadcrumb: "Overview › Profile", keywords: String(field.value ?? "") }} asChild className="grouped-field">
                   <FormItem>
-                    <FormLabel className="!text-foreground">{translateUi("Persona")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className="!text-foreground">{translateUi("Persona")}</FormLabel>
                     <FormControl>
                       <GroupedTextarea
                         className="min-h-20"
@@ -971,7 +971,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
               render={({ field }) => (
                 <GroupedRow search={{ id: "profile-voice-instructions", title: "Voice instructions", breadcrumb: "Overview › Profile", keywords: String(field.value ?? "") }} asChild className="grouped-field">
                   <FormItem>
-                    <FormLabel className="!text-foreground">{translateUi("Voice instructions")}</FormLabel>
+                    <FormLabel data-label-size="assistant" className="!text-foreground">{translateUi("Voice instructions")}</FormLabel>
                     <FormControl>
                       <GroupedTextarea
                         className="min-h-20"
@@ -1164,7 +1164,7 @@ function GrantsForm({
                   >
                     <GroupedRow search={{ id: "account-read", title: "Read my account", breadcrumb: "Access › Account", keywords: field.value ? "On" : "Off" }}>
                       <div className="mr-auto">
-                        <FormLabel className="text-foreground">{translateUi("Read my account")}</FormLabel>
+                        <FormLabel data-label-size="assistant" className="text-foreground">{translateUi("Read my account")}</FormLabel>
                       </div>
                       <FormControl>
                         <Switch

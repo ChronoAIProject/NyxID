@@ -1747,6 +1747,6 @@ html:is(.theme-light, .theme-dark) [data-icon-button] {
 html:is(.theme-light, .theme-dark) [data-field-label] {
   @apply type-field-label;
 }
-html:is(.theme-light, .theme-dark) [data-field-label][data-label-size="compact"] {
-  @apply type-field-label-compact;
+html:is(.theme-light, .theme-dark) [data-field-label][data-label-size="assistant"] {
+  @apply type-field-label-assistant;
 }
