@@ -337,13 +337,14 @@ Mobile Activity cards lead with the service name in `text-15 font-semibold`; the
 - **Fonts.** Text uses the device's font (`system-ui`: SF Pro on Apple devices, Segoe UI on Windows).
   Page headlines, section headings, the chat title, dialog titles, approval request titles and the logo
   use Host Grotesk (`--font-display`). The small page eyebrow ("Workspace · Machines") uses JetBrains
-  Mono, uppercase with 0.06em tracking. Code font appears nowhere else in the assistant chrome.
-- **Scale.** 12, 13, 14, 15, 16, 20, 24 px, plus the page headline (34 to 46 px, `clamp` on 3.4vw) and the
+  Mono, uppercase with 0.06em tracking. Otherwise the code font marks only slugs, @handles and commands.
+- **Scale.** 12, 13, 14, 15, 16, 17, 20, 24 px (17 px is the logo wordmark), plus the page headline (34 to 46 px, `clamp` on 3.4vw) and the
   Home greeting (38 to 54 px, `clamp` on 4vw). Nothing is smaller than 12 px except the miniature
   calendar tile header.
   - 24 px: dialog titles, approval request titles on the Approvals page. 20 px: section headings, the
     chat title and approval request titles in chat.
-  - 16 px: card and panel titles, chat messages, page intros. 15 px: list row titles. 14 px: second
+  - 16 px: automation and machine card titles, panel titles, chat messages, page intros. 15 px: list row
+    titles, form labels and plugin card titles. 14 px: second
     lines, body text and sidebar rows. 13 px: labels, counts, buttons. 12 px: small labels.
 - **Weights.** 400, 500 and 600. The logo wordmark is 700; the violet headline accent (`<em>` inside a
   headline or greeting) is 800 at 125% width in `violet-deep`. Bold text in messages is 600. Unselected
@@ -351,8 +352,8 @@ Mobile Activity cards lead with the service name in `text-15 font-semibold`; the
 - **Line height.** Headlines and dialog titles use `--line-headline` (1); section headings and the chat
   title use `--line-display` (1.2); approval request titles use the metric line box (1.25).
 - **Numbers.** Times, counts and amounts use tabular figures so digits line up.
-- **Counts beside headings** use one style everywhere: 13 px, regular, faint. Counts in sidebar pills and
-  on tabs use `type-assistant-count` (12 / 600, tabular).
+- **Counts beside headings** use one style everywhere: 13 px, regular, faint. Counts in sidebar pills use
+  `type-assistant-count` (12 / 600, tabular); a count inside a tab label takes the tab's own style.
 - **Page intros** (the line under each page headline) use one style everywhere: 16 px, regular, body
   colour, 0.01em tracking.
 - **Roles.** `typography.css` holds the `type-assistant-*` roles: `headline`, `greeting`, `section`,
@@ -526,7 +527,8 @@ what it switches. Agent details and settings panels use the
 class: the shared rules in `app.css` that set `height: auto`, icon-row padding and wrapping skip it, so
 these controls keep their fixed sizes. Every one stays at or above the 24px target.
 
-- **`AssistantButton`** (`ui/button.tsx`), all pill-shaped:
+- **`AssistantButton`** (`ui/button.tsx`); `tint`, `quiet` and `deny` are pill-shaped, `text` and `icon`
+  have 8px corners:
   - `tint`: the main action, 34px tall (`sm` 30px). Colours in [Assistant themes](#assistant-themes).
   - `quiet`: second actions, 30px.
   - `deny`: a quiet button that turns `stop` on hover.
@@ -546,8 +548,9 @@ these controls keep their fixed sizes. Every one stays at or above the 24px targ
 
 NyxBot forms use iOS inset grouped lists from
 `components/ui/grouped-list.tsx`: agent details, NyxBot and account settings,
-machine settings and the automation editor. The New agent, New crew and Group settings windows use
-open labelled fields instead (see [New agent window](#new-agent-window) and [New crew window](#new-crew-window)),
+machine settings and the automation editor. The New agent window uses open labelled fields; New crew and
+Group settings use open fields plus grouped checklists for agents and participants (see
+[New agent window](#new-agent-window) and [New crew window](#new-crew-window)),
 and assistant page cards use the [assistant boxes](#assistant-buttons-and-boxes). Stack sibling groups with
 `space-y-6` on the surface that holds them: the panel colour in assistant side panels, `bg-background` elsewhere. Each group has an optional sentence-case heading in the
 group-label role (`text-12 font-medium text-text-tertiary`) above, one
@@ -637,8 +640,8 @@ navigation and associated tab panels. Segments size to their labels and wrap
 onto another line when the shared Display scale needs more space. Keep inactive form panels mounted and
 hidden so switching tabs or returning from a detail view preserves drafts.
 Drawer deep links focus the selected panel heading; detail Back restores focus
-to its disclosure. Keep the drawer full width on mobile and `sm:max-w-lg` on
-desktop. All spacing, text and icons follow the shared Display scale.
+to its disclosure. The drawer's size and frame follow [Side panels](#side-panels). All spacing, text and
+icons follow the shared Display scale.
 
 ### Conversation index
 
@@ -892,8 +895,9 @@ The Close button stays fixed in place. Reduced motion switches instantly.
 
 Automation history, a saved login, app details, the machine panels (View details, Activity,
 Settings, How to reconnect), a chat's Working context and the agent details drawer open as side panels.
-They are Radix dialogs; app details and the machine panels use `PluginSidePanel` (`plugin-side-panel.tsx`),
-Automations and Saved logins build the same frame inline, and Working context and agent details use the
+They are Radix dialogs; app details use `PluginSidePanel` (`plugin-side-panel.tsx`), the machine panels build
+the same frame in `machines.tsx` and keep the unsaved-draft guard, Automations and Saved logins build it inline,
+and Working context and agent details use the
 shared Sheet's `side="panel"` option with `ASSISTANT_PANEL_SCRIM` as the backdrop. Agent details is
 480px wide because it holds the most.
 
@@ -994,7 +998,7 @@ Triggered by the search button or `/` key. Searches all sidebar destinations plu
 - **Scrollbars.** Where scrollbars take space (Windows), the composer, chat header and resize grips are
   padded by the measured scrollbar width so they still line up with the content.
 - **Below 768px** the sidebar opens as a full-width drawer from a top row with the menu button,
-  notifications and search. A designed phone layout is still open.
+  notifications and search.
 
 ### Assistant sidebar
 - **Surface.** Translucent `bg-sidebar` (the page colour at 74% by day, `rgba(11,10,18,.55)` at night) with a
@@ -1047,9 +1051,10 @@ A small number of routes intentionally render outside `DashboardLayout` and own 
 - **Dropdown items, select items, badges:** `rounded-md` (6px)
 - **Tooltips:** `rounded-[6px]`
 - **`ButtonIcon` inset:** `rounded-[4px]`
-- **Assistant:** buttons, chips, pills and the tab track are fully rounded; sidebar rows 10px; boxes 14px;
-  plugin cards 16px; the content slab and threads column 18px; side panels 20px; the composer 22px
-  (24px on Home).
+- **Assistant:** `tint`, `quiet` and `deny` buttons, chips, pills and the tab track are fully rounded;
+  `text` and `icon` buttons 8px; sidebar rows 10px; the New chat button 12px; boxes 14px; plugin cards
+  16px; the content slab, threads column and windows 18px; approval cards 18px in a chat and 22px on the
+  Approvals page; side panels 20px; the composer 22px (24px on Home).
 
 ## Navigation Structure
 Sidebar organized into 3 groups (4 with admin) separated by labeled section headers:
@@ -1271,7 +1276,7 @@ Automations, Machines, Plugins and Approvals share one shape inside the
   when it was last used. A row opens its details in a side panel with the actions in its footer.
 - **Plugins, Connectors tab.** Connected apps are pills with a status dot; AI models always show; "Find
   an app" has its own "Search apps" box over the app catalogue, shown as a card grid. An app's details
-  open in a side panel. On Plugins, in the app pickers (New agent, agent details) and on Approvals,
+  open in a side panel. On Plugins, in the New agent app picker and in the Approvals list,
   well-known services (OpenAI, Claude, GitHub, Gmail, Google Calendar,
   Drive and Sheets, Slack, Discord, Notion, Stripe, n8n, Telegram, Twilio, WhatsApp, X, ElevenLabs) show
   their full-colour brand mark (`BrandIcon`, files in `public/assistant/brands/`); black-only marks turn
@@ -1305,7 +1310,7 @@ retains the page header. Reduced motion disables the short fade/slide.
   "Suggestions are hidden." with Show suggestions.
 - **Your agents.** NyxBot's card spans both columns as a dark card (`#1D2026` with light text by day,
   `#15131F` with a hairline by night) and says how many requests are waiting. Every agent card shows a
-  40px face, the @handle under the name, and the status at the bottom left on the Chat button's line.
+  40px face, a specialist's @handle under the name (NyxBot's card says "Your personal agent"), and the status at the bottom left on the Chat button's line.
   Cards group by owner. A dashed "Create new agent" card ends the personal group and opens the New agent
   window.
 - **Side column**, in order: Crews (with New crew), Up next, What NyxBot remembers.
@@ -1343,10 +1348,11 @@ dim-to-focus scrim) and `usePagePushBack`, the 24px title with one short line un
 Fields, top to bottom: Name, Ownership (a full-width select), the "Invite other people" switch box when
 collaboration is available, "Agents (n of 8)" as a checklist with the routing note under it, and
 Participants for organization crews. The shared save bar keeps its change review and takes the window's
-colour. Group settings (a crew's settings icon) use the same window and push-back: Name, the agent
-checklist with the routing and removal notes under it, Lead agent and Participants for organization
-crews, and "Group actions" (a named section with Leave group and Delete as quiet buttons, Delete still
-asking for confirmation).
+colour. Group settings (a crew's settings icon) use the same window and push-back: Ownership for
+organization crews, Name, the agent checklist with the routing and removal notes under it, then
+Participants and Lead agent for organization crews, an "Unavailable agents" cleanup when a member is gone,
+and "Group actions" (a named section with Leave group and Delete as quiet buttons; Delete asks for
+confirmation).
 
 ---
 
