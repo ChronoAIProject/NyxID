@@ -884,10 +884,12 @@ The Close button stays fixed in place. Reduced motion switches instantly.
 
 ### Side panels
 
-Automation history, a saved login, app details and the machine panels (View details, Activity,
-Settings, How to reconnect) open as side panels. They are Radix dialogs; app details and the machine
-panels use `PluginSidePanel` (`plugin-side-panel.tsx`), and Automations and Saved logins build the same
-frame inline.
+Automation history, a saved login, app details, the machine panels (View details, Activity,
+Settings, How to reconnect), a chat's Working context and the agent details drawer open as side panels.
+They are Radix dialogs; app details and the machine panels use `PluginSidePanel` (`plugin-side-panel.tsx`),
+Automations and Saved logins build the same frame inline, and Working context and agent details use the
+shared Sheet's `side="panel"` option with `ASSISTANT_PANEL_SCRIM` as the backdrop. Agent details is
+480px wide because it holds the most.
 
 - They float in from the right, 12px from the window edges, `min(420px, 100vw - 24px)` wide,
   `rounded-[20px]`, on the solid `panel` colour over a light scrim.

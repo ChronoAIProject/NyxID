@@ -93,6 +93,7 @@ import {
   ServiceGrantPicker,
 } from "@/components/assistant/nyxbot-agent-forms";
 import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
+import { ASSISTANT_PANEL_SCRIM } from "./ui/surfaces";
 import { AvatarRenderer } from "./avatar/avatar-renderer";
 import { AvatarPreviewContext, type AvatarPreview } from "./avatar/avatar-preview-context";
 import { useDocumentTheme } from "@/lib/assistant/use-avatar-environment";
@@ -293,6 +294,8 @@ function AgentDetailsSheetContent({
       <GroupedDraftNavigation active={open} />
       <SheetContent
         ref={setDetailContainer}
+        side="panel"
+        overlayClassName={ASSISTANT_PANEL_SCRIM}
         showCloseButton={false}
         style={viewportBounds}
         onEscapeKeyDown={(event) => {
@@ -306,7 +309,7 @@ function AgentDetailsSheetContent({
             searchHost?.querySelector<HTMLButtonElement>('button[data-search-toggle]')?.focus();
           }
         }}
-        className="agent-details-sheet flex w-full flex-col gap-0 overflow-clip bg-background p-0 sm:max-w-lg"
+        className="agent-details-sheet flex w-[min(480px,calc(100vw-24px))] flex-col gap-0 overflow-clip p-0"
         onOpenAutoFocus={() => {
           returnFocus.current =
             document.activeElement instanceof HTMLElement
@@ -320,7 +323,7 @@ function AgentDetailsSheetContent({
           }
         }}
       >
-        <CompactChrome data-agent-header="" data-search-open={searchOpen} className="relative z-30 px-4 pb-3 pt-3">
+        <CompactChrome data-agent-header="" data-search-open={searchOpen} className="relative z-30 bg-panel px-4 pb-3 pt-3">
           <SheetHeader className="space-y-0 text-left">
             <SheetTitle className="sr-only">{translateUi("Agent details")}</SheetTitle>
             <div className={`agent-header-row relative flex min-h-8 items-center ${compact ? "gap-3" : "gap-4"}`}>
@@ -493,7 +496,7 @@ function AgentDetailsContent({
     >
       <AgentDrawerSearch host={searchHost} open={searchOpen} setOpen={setSearchOpen} title={agentTitle(agent)} query={query} setQuery={setQuery} selected={selected} selectTab={setActive} container={detailContainer} />
       <div ref={setPageContainer} className={`relative order-1 flex min-h-0 flex-col gap-2 ${searching ? "shrink-0" : "flex-1"}`}>
-      <CompactChrome className="px-4">
+      <CompactChrome className="bg-panel px-4">
         <SegmentedControlList aria-label={translateUi("Agent details sections")} className="gap-0.5 p-0.5">
           {tabs.map(([value, label]) => (
             <SegmentedControlTrigger key={value} value={value} className="min-h-6 px-1.5 py-1 text-14 [[data-compact=true]_&]:py-0.5">

@@ -11,6 +11,7 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { AssistantButton } from "./ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { ASSISTANT_PANEL_SCRIM } from "./ui/surfaces";
 import { useAssistantContext, useResetAssistantContext } from "@/hooks/use-assistant-context";
 import { contextResetCopy } from "@/lib/assistant/nyxagent-transport";
 
@@ -76,7 +77,7 @@ export function WorkingContextPanel({
           </AssistantButton>
         )}
       </SheetTrigger>
-      <SheetContent>
+      <SheetContent side="panel" overlayClassName={ASSISTANT_PANEL_SCRIM}>
         <SheetHeader>
           <SheetTitle>{translateUi("Working context")}</SheetTitle>
         </SheetHeader>
