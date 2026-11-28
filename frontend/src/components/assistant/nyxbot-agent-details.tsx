@@ -33,7 +33,7 @@ import { MachineCapabilities } from "./machine-capabilities";
 import { AgentOperationScopes } from "./agent-operation-scopes";
 import { MachineGrantPicker } from "./machine-grant-picker";
 import { AgentAutomations } from "./automation-preferences";
-import { useEffect, useRef, useState, type ComponentProps } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type RefObject } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useQueryClient } from "@tanstack/react-query";
 import { Trash2, X } from "lucide-react";
@@ -154,6 +154,39 @@ function errorMessage(error: unknown, fallback: string): string {
  * Who can widen a specialist's access, and why the agent itself cannot. Org
  * agents are maintained by the organization: only its maintainers approve.
  */
+/**
+ * When the header shrinks on scroll (or grows back), the agent's picture and
+ * name glide to their new size instead of jumping: each starts from where it
+ * was, scaled to its old size, and settles in 240 ms (transform only).
+ * Positions are read relative to the header row, so the header's own slide
+ * (CompactChrome) never skews them.
+ */
+function useGlideWithHeader(compact: boolean, avatar: RefObject<HTMLElement | null>, name: RefObject<HTMLElement | null>) {
+  const last = useRef<{ compact: boolean; boxes: ({ x: number; y: number; size: number } | null)[] } | null>(null);
+  useLayoutEffect(() => {
+    const elements = [avatar.current, name.current];
+    const boxes = elements.map((el, i) => el ? {
+      x: el.offsetLeft,
+      y: el.offsetTop + el.offsetHeight / 2,
+      // The picture scales by its box, the name by its type size.
+      size: i === 0 ? el.offsetHeight : parseFloat(getComputedStyle(el).fontSize),
+    } : null);
+    const previous = last.current;
+    last.current = { compact, boxes };
+    if (!previous || previous.compact === compact || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    elements.forEach((el, i) => {
+      const from = previous.boxes[i], to = boxes[i];
+      if (!el || !from || !to || !to.size) return;
+      const scale = from.size / to.size;
+      if (Math.abs(scale - 1) < 0.01) return;
+      el.animate(
+        [{ transform: `translate(${from.x - to.x}px, ${from.y - to.y}px) scale(${scale})` }, { transform: "none" }],
+        { duration: 240, easing: "cubic-bezier(0.23, 1, 0.32, 1)" },
+      );
+    });
+  });
+}
+
 export function accessAuthorityCopy(
   agent: AssistantAgent,
   requestMode: "denied" | "routed_to_nyxbot" | undefined,
@@ -265,6 +298,9 @@ function AgentDetailsSheetContent({
   const [avatarPreview, setAvatarPreview] = useState<AvatarPreview | null>(null);
   const avatarTheme = useDocumentTheme();
   const compact = useCompactTitle();
+  const headerAvatar = useRef<HTMLSpanElement>(null);
+  const headerName = useRef<HTMLParagraphElement>(null);
+  useGlideWithHeader(compact, headerAvatar, headerName);
   const session = `${agentId}:${open}`;
   const [previousSession, setPreviousSession] = useState(session);
   if (previousSession !== session) {
@@ -328,10 +364,10 @@ function AgentDetailsSheetContent({
             <SheetTitle className="sr-only">{translateUi("Agent details")}</SheetTitle>
             <div className={`agent-header-row relative flex min-h-8 items-center ${compact ? "gap-3" : "gap-4"}`}>
               {agent ? <>
-                <span className={`agent-header-avatar flex shrink-0 items-center justify-center ${compact ? "size-8" : "size-14"}`}>
+                <span ref={headerAvatar} className={`agent-header-avatar flex shrink-0 items-center justify-center ${compact ? "size-8" : "size-14"}`}>
                   {avatarPreview?.agentId === agent.id ? <AvatarRenderer config={avatarPreview.config} kind={agent.kind} theme={avatarTheme} mood={avatarPreview.mood} eventKey={avatarPreview.eventKey} pixels={compact ? 32 : 56} animated={!compact} label={translateUi("Avatar preview")} className="block size-full"/> : <AgentAvatar agent={agent} size={compact ? "lg" : "2xl"} animated={!compact} mood={activityMood(agent)} />}
                 </span>
-                <p title={agentTitle(agent)} className={`agent-header-name min-w-0 truncate ${compact ? "type-card-title" : "type-assistant-chat-title"} ${searchOpen ? "max-w-[30%] shrink" : "flex-1"}`}>{agentTitle(agent)}</p>
+                <p ref={headerName} title={agentTitle(agent)} className={`agent-header-name min-w-0 truncate ${compact ? "type-card-title" : "type-assistant-chat-title"} ${searchOpen ? "max-w-[30%] shrink" : "flex-1"}`}>{agentTitle(agent)}</p>
               </> : <span className="min-w-0 flex-1 type-card-title">{translateUi("Agent details")}</span>}
               <div ref={setSearchHost} className={searchOpen ? "min-w-0 flex-1" : "shrink-0"} />
               <SheetClose asChild>
@@ -496,7 +532,7 @@ function AgentDetailsContent({
     >
       <AgentDrawerSearch host={searchHost} open={searchOpen} setOpen={setSearchOpen} title={agentTitle(agent)} query={query} setQuery={setQuery} selected={selected} selectTab={setActive} container={detailContainer} />
       <div ref={setPageContainer} className={`relative order-1 flex min-h-0 flex-col gap-2 ${searching ? "shrink-0" : "flex-1"}`}>
-      <CompactChrome className="bg-panel px-4">
+      <CompactChrome className="bg-panel px-4 transition-shadow duration-200 data-[compact=true]:shadow-[0_1px_0_var(--color-line)]">
         <SegmentedControlList aria-label={translateUi("Agent details sections")} className="gap-0.5 p-0.5">
           {tabs.map(([value, label]) => (
             <SegmentedControlTrigger key={value} value={value} className="min-h-6 px-1.5 py-1 text-14 [[data-compact=true]_&]:py-0.5">

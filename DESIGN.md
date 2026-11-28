@@ -795,7 +795,9 @@ original NyxID logo is an optional NyxBot head. Specialists retain the original
   Motion, hidden and background states retain a complete static frame.
 - **Editor and export**: three steps, Face, Style and Motion, edit one draft.
   The details avatar starts at 56px and collapses to 32px on scroll, with
-  the name and status retained and no divider above the tabs. It shows
+  the name and status retained and no divider above the tabs. The picture and
+  name glide between sizes (transform only, 240 ms, strong ease-out), and a
+  hairline shows under the tabs while the content is scrolled. It shows
   that draft; chat and roster retain the saved appearance until confirmed.
   One top Save/Discard row handles avatar changes. Preview actions never save
   process state. Unknown versions require explicit adoption/reset. Human

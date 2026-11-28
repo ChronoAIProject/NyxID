@@ -28,7 +28,7 @@ export function CompactChrome({ children, className, ...props }: ComponentProps<
     const top = node.getBoundingClientRect().top;
     const old = previous.current;
     if (old && old.compact !== compact && old.top !== top && !matchMedia("(prefers-reduced-motion: reduce)").matches)
-      node.animate?.([{ transform: `translateY(${old.top - top}px)` }, { transform: "translateY(0)" }], { duration: 240, easing: "ease-out" });
+      node.animate?.([{ transform: `translateY(${old.top - top}px)` }, { transform: "translateY(0)" }], { duration: 240, easing: "cubic-bezier(0.23, 1, 0.32, 1)" });
     previous.current = { compact, top };
   });
   useLayoutEffect(() => {
