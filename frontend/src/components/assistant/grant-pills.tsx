@@ -73,7 +73,7 @@ export function GrantPills({
   const unavailable = rows.filter((row) => row.unavailable);
   return (
     <div>
-      <span id={labelId} className="mb-2 block type-row-title text-faint">
+      <span id={labelId} className="mb-2 block type-row-title text-foreground">
         {label}
       </span>
       {pending ? (
