@@ -1,72 +1,140 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { Link, Outlet } from "@tanstack/react-router";
+import { Moon, Sun } from "lucide-react";
 import { GitHubButton } from "@/components/shared/github-button";
-
+import { NyxidIcon } from "@/components/brand/nyxid-icon";
+import { SigninArt } from "@/components/auth/signin-art";
+import { LoginAppearanceContext } from "@/components/auth/signin-look";
 import { useLogoHref } from "@/hooks/use-logo-href";
 import { useApplyTheme } from "@/hooks/use-theme";
-import { PublicBrand, PublicThemeToggle } from "@/features/public-site/public-chrome";
-import { usePublicThemeElement } from "@/features/public-site/public-theme";
-import "@/features/website-a/public-reading.css";
+import { usePublicTheme, usePublicThemeElement } from "@/features/public-site/public-theme";
+import "@/components/auth/signin.css";
 
 /**
- * Sign-in and sign-up wear the public site's material: the form on the paper and
- * the landing page's closing painting beside it. The app's text size and density
- * still apply; colours follow the public day/night choice, which never changes
- * the app's own theme preference.
+ * Sign-in and sign-up (DESIGN.md "Sign-in pages"): one screen holding a split card. The whole frame is the
+ * dithered NyxID mark; the form sits in its own card on the left. Colours are the assistant's, following the
+ * public day/night choice, which never changes the app's own theme preference.
  */
 export function AuthLayout() {
   const { i18n } = useUiTranslation();
-  useApplyTheme();
+  useApplyTheme("assistant");
   const scope = useRef<HTMLDivElement>(null);
-  usePublicThemeElement(scope);
+  const theme = usePublicThemeElement(scope);
   const logoHref = useLogoHref();
   const language = i18n.resolvedLanguage?.startsWith("zh") ? "zh" : "en";
+  const open = useRef<HTMLDivElement>(null);
+  const { card, column, middle, form } = useFitColumn();
 
   return (
-    <div ref={scope} className="nyx-public public-reading public-auth flex h-dvh overflow-hidden">
-      {/* Left — form column */}
-      <div
-        className="public-auth-form relative flex w-full shrink-0 flex-col lg:w-[calc(40%-20px)]"
-        style={{
-          paddingTop: "max(0px, var(--sat))",
-          paddingBottom: "max(0px, var(--sab))",
-          paddingLeft: "max(0px, var(--sal))",
-        }}
-      >
-        {/* Logo and day/night switch — top */}
-        <div className="public-auth-top shrink-0 px-4 pt-8 sm:px-10">
-          <Link to={logoHref} className="public-auth-home">
-            <PublicBrand />
-          </Link>
-          <PublicThemeToggle language={language} />
-        </div>
-
-        {/* Form area — vertically centered */}
-        <div className="flex flex-1 items-center justify-center overflow-y-auto px-4 py-10 sm:px-10">
-          <div className="w-full max-w-[400px]">
-            <Outlet />
-          </div>
-        </div>
-
-        {/* Footer — sticky bottom */}
-        <div className="mt-auto shrink-0 px-4 pb-8 sm:px-10">
-          <div className="mb-4 flex justify-center">
-            <GitHubButton
-              label={translateUi("View source on GitHub")}
-              size={16}
-              className="type-secondary-emphasis text-muted-foreground hover:text-foreground"
-            />
-          </div>
-          <p className="text-center text-13 text-muted-foreground">{translateUi("By continuing, you agree to NyxID's")}{" "}
-            <a href="/terms" className="text-muted-foreground underline underline-offset-2 hover:text-foreground">{translateUi("Terms of Service")}</a>{" "}{translateUi("and")}<br />
-            <a href="/privacy" className="text-muted-foreground underline underline-offset-2 hover:text-foreground">{translateUi("Privacy Policy")}</a>{translateUi(".")}</p>
+    <div ref={scope} className="signin bg-background text-foreground">
+      <div className="signin-frame">
+        <div className="signin-split">
+          <SigninArt openRef={open} theme={theme === "dark" ? "dark" : "light"} />
+          <section ref={card} className="signin-card">
+            <div ref={column} className="signin-column">
+              <div className="mx-auto w-full max-w-[460px] pt-1">
+                <Link
+                  to={logoHref}
+                  className="inline-flex min-h-11 items-center gap-1.5 rounded-lg type-assistant-logo text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
+                >
+                  <NyxidIcon className="h-[22px] w-[22px]" alt="" />
+                  <span>NyxID</span>
+                </Link>
+              </div>
+              <SigninThemeToggle language={language} />
+              <div ref={middle} className="signin-mid">
+                <div ref={form} className="signin-form">
+                  <LoginAppearanceContext.Provider value="signin">
+                    <Outlet />
+                  </LoginAppearanceContext.Provider>
+                </div>
+              </div>
+              <footer className="flex flex-col items-center gap-1.5 pt-2.5 text-center">
+                <GitHubButton
+                  label={translateUi("View source on GitHub")}
+                  size={16}
+                  className="type-secondary-emphasis text-muted-foreground hover:text-foreground"
+                />
+                <p className="type-secondary text-faint">{translateUi("By continuing, you agree to NyxID's")}{" "}
+                  <a href="/terms" className="underline underline-offset-2 hover:text-foreground">{translateUi("Terms of Service")}</a>{" "}{translateUi("and")}{" "}
+                  <a href="/privacy" className="underline underline-offset-2 hover:text-foreground">{translateUi("Privacy Policy")}</a>{translateUi(".")}</p>
+              </footer>
+            </div>
+          </section>
+          <div ref={open} className="signin-open" />
         </div>
       </div>
-
-      {/* Right — the halftone Nyx from the landing page's close, one still per mode (hidden on mobile) */}
-      <div className="public-auth-art relative hidden lg:block lg:w-[calc(60%+20px)]" />
     </div>
   );
+}
+
+/** The public day/night switch: changes the sign-in pages' colours, never the app's own theme. */
+function SigninThemeToggle({ language }: { readonly language: "en" | "zh" }) {
+  const { theme, toggleTheme } = usePublicTheme();
+  const label = language === "zh"
+    ? (theme === "dark" ? "切换日间模式" : "切换夜间模式")
+    : (theme === "dark" ? "Switch to day mode" : "Switch to night mode");
+  return (
+    <button
+      type="button"
+      onClick={toggleTheme}
+      aria-label={label}
+      className="assistant-ui absolute top-4 right-4 z-[1] grid size-8 place-items-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-overlay hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
+    >
+      {theme === "dark" ? <Sun className="size-4" aria-hidden="true" /> : <Moon className="size-4" aria-hidden="true" />}
+    </button>
+  );
+}
+
+/**
+ * Keep the card's column inside the card: when the logo, form and footer need more height than the card has,
+ * scale the column down as one unit (so nothing overlaps and nothing scrolls). Phones stack instead.
+ */
+function useFitColumn() {
+  const card = useRef<HTMLElement>(null);
+  const column = useRef<HTMLDivElement>(null);
+  const middle = useRef<HTMLDivElement>(null);
+  const form = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const cardEl = card.current;
+    const columnEl = column.current;
+    const middleEl = middle.current;
+    const formEl = form.current;
+    if (!cardEl || !columnEl || !middleEl || !formEl) return;
+    let frame = 0;
+    const fit = () => {
+      columnEl.style.transform = "";
+      columnEl.style.width = "";
+      columnEl.style.height = "";
+      if (typeof window.matchMedia === "function" && window.matchMedia("(max-width: 899px)").matches) return;
+      const padding = getComputedStyle(middleEl);
+      const others = columnEl.clientHeight - middleEl.offsetHeight;
+      const need = others + formEl.offsetHeight + parseFloat(padding.paddingTop) + parseFloat(padding.paddingBottom);
+      const available = cardEl.clientHeight;
+      if (available > 0 && need > available + 1) {
+        const scale = Math.max(0.5, available / need);
+        columnEl.style.width = `${cardEl.clientWidth / scale}px`;
+        columnEl.style.height = `${available / scale}px`;
+        columnEl.style.transform = `scale(${scale})`;
+      }
+    };
+    const soon = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(fit);
+    };
+    fit();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(soon);
+    observer?.observe(cardEl);
+    observer?.observe(formEl);
+    window.addEventListener("resize", soon);
+    void document.fonts?.ready.then(soon);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer?.disconnect();
+      window.removeEventListener("resize", soon);
+    };
+  }, []);
+  return { card, column, middle, form };
 }
