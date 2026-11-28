@@ -1299,10 +1299,12 @@ using `voice:{session_id}:responses`. Terminal Responses events checkpoint only
 provider-reported token classes, deduplicated by response ID. Closing drains
 terminal usage, sums known reports and freezes the checkpoint through the
 existing usage meter and claim-fenced settlement path. Duration retains its
-separate windows. Missing tail usage remains platform exposure. The catalog
-sets `delegation_model` independently of the voice model and exposes token
-metrics; backfill upgrades only untouched defaults, preserving administrator
-choices. Administrators can edit the Responses model in the catalog UI.
+separate windows. Missing tail usage remains platform exposure. OpenAI Live uses `gpt-6.2-sol` as its default
+Responses delegation model. Startup fills a missing `delegation_model` on
+older OpenAI Live catalogs and preserves stored models and explicit nulls.
+Administrators can change the Responses model independently of the voice
+model in the catalog UI. Clearing it leaves dictation available and makes
+conversation unavailable until a model is set.
 
 Grok reserves tokens through the existing billing service before each response
 or scripted utterance, using a deterministic session/response-sequence identity.

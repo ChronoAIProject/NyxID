@@ -502,7 +502,7 @@ pub fn schema(name: &str) -> Value {
                 "members": {"type": "string", "enum": ["everyone", "owner", "default"],
                     "description": "Groups and channels: whether members other than the \
                     user may talk to the agent, as guests; default lets them once the user \
-                    has talked to the bot there. Report returned guest_readiness and its fix when not_ready; saving everyone starts automatic model setup; setting_up means model setup is pending; ready means the model route is ready, not that business information or customer testing is complete"},
+                    has talked to the bot there. Report returned guest_readiness and its fix when not_ready; pending means setup starts automatically on the first visitor message; saving everyone starts setup immediately; setting_up means setup is running; ready means the model route is ready, not that business information or customer testing is complete"},
                 "allow_posts": {"type": "boolean",
                     "description": "Let the chat's agent post there without being asked"},
                 "agent": {"type": "string", "minLength": 1, "maxLength": 64,
@@ -522,7 +522,7 @@ pub fn schema(name: &str) -> Value {
                 "private_chats": {"type": "string", "enum": ["owner", "everyone"],
                     "description": "Who may talk to the agent in private chats with the bot: \
                     only the user (owner), or anyone (everyone, each as a guest in their own \
-                    thread). Report returned guest_readiness and its fix when not_ready; saving everyone starts automatic model setup; setting_up means model setup is pending; ready means the model route is ready, not that business information or customer testing is complete"},
+                    thread). Report returned guest_readiness and its fix when not_ready; pending means setup starts automatically on the first visitor message; saving everyone starts setup immediately; setting_up means setup is running; ready means the model route is ready, not that business information or customer testing is complete"},
                 "private_chat_posts": {"type":"boolean","description":"Allow new private customer chats to start with posting enabled. Default false. Groups, channels and topics still need per-chat opt-in. Turning off changes only future chats unless apply_to_existing is true."},
                 "apply_to_existing": {"type":"boolean","default":false,"description":"Also set existing private chats of this channel to private_chat_posts (required with this option). At most 1000 changed chats; over the cap nothing changes. Per-chat off remains effective until explicitly applied again."}}),
             vec!["channel_agent_id"],

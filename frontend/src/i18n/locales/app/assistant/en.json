@@ -805,6 +805,7 @@
   "Set a node UUID to route through a credential node, or leave empty to clear routing.": "Set a node UUID to route through a credential node, or leave empty to clear routing.",
   "Set the provider application’s inbound webhook and terminal/status callback to this URL (POST). Keep provider recording disabled unless separately authorized.": "Set the provider application’s inbound webhook and terminal/status callback to this URL (POST). Keep provider recording disabled unless separately authorized.",
   "Setting up for visitors…": "Setting up for visitors…",
+  "Setup starts automatically when the first visitor sends a message.": "Setup starts automatically when the first visitor sends a message.",
   "Shared Sandbox desktop": "Shared Sandbox desktop",
   "Shared legacy": "Shared legacy",
   "Shared legacy access": "Shared legacy access",

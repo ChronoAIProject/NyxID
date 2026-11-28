@@ -805,6 +805,7 @@
   "Set a node UUID to route through a credential node, or leave empty to clear routing.": "設定節點 UUID 以透過憑證節點進行路由，或留空以清除路由。",
   "Set the provider application’s inbound webhook and terminal/status callback to this URL (POST). Keep provider recording disabled unless separately authorized.": "將供應商應用程式的傳入 Webhook 和終止/狀態回呼設定為此 URL（POST）。除非另行取得授權，否則請保持供應商錄音為關閉狀態。",
   "Setting up for visitors…": "正在為訪客進行設定…",
+  "Setup starts automatically when the first visitor sends a message.": "首位訪客傳送訊息時，系統會自動開始設定。",
   "Shared Sandbox desktop": "共用沙箱桌面",
   "Shared legacy": "舊版共用",
   "Shared legacy access": "舊版共用存取",

@@ -50,7 +50,6 @@ pub(crate) mod readiness_notice;
 pub use readiness::{
     GuestReadiness, GuestReadinessSettings, guest_readiness, guest_readiness_settings,
 };
-mod guest_model_defaults;
 mod http;
 mod receipts;
 mod request_identity;
