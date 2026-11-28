@@ -528,11 +528,15 @@ export const ASSISTANT_AGENT_PERSONA_MAX = 2000;
 export const ASSISTANT_AGENT_VOICE_INSTRUCTIONS_MAX = 2000;
 
 export const guestReadinessSchema = z.object({
-  status: z.enum(["ready", "setting_up", "not_ready"]),
+  status: z.enum(["ready", "pending", "setting_up", "not_ready"]),
   reason: z.string().nullish(),
   fix: z.string().nullish(),
 });
 export type GuestReadiness = z.infer<typeof guestReadinessSchema>;
+export function isGuestSetupPending(readiness: { status: string; reason?: string | null }) {
+  return readiness.status === "pending" ||
+    (readiness.status === "not_ready" && readiness.reason === "profile_unknown");
+}
 export const agentConfigurationSchema = z.object({
   instructions_present: z.boolean(),
   persona_present: z.boolean(),

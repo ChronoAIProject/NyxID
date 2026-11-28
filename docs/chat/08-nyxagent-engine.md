@@ -481,7 +481,7 @@ the existing attribution window prevent a late or parallel callback from
 explaining the wrong failure.
 
 The human-only, engine-gated `GET /assistant/nyxagent/agents/{id}/guest-readiness`
-computes `status` (`ready` / `setting_up` / `not_ready`), `reason`, and `fix` for an owned agent.
+computes `status` (`pending` / `setting_up` / `ready` / `not_ready`), `reason`, and `fix` for an owned agent.
 Optional `conversation_id` must belong to that same owner and agent. The default
 read also projects conversation IDs whose profile or recorded route differs;
 this list is capped at 512 with an explicit truncation flag (then visible chats
@@ -576,42 +576,22 @@ group member threads do likewise; their authorized participants are not external
 channel guests. An organization bot linked to a person's specialist still
 creates channel guest turns under that person's live authority.
 
-With no recorded route, the server-recorded conversation profile may bootstrap
-only through
-[NyxID's server-owned model routes](../../backend/specs/assistant/model-routes.json).
-New threads inherit the agent's configured profile; existing threads keep their
-configured profile, even when the agent default changes. Neither the request's
-model nor its service selector chooses this mapping. These mirror NyxAgent's checked-in default `config/policy*.json` at
-`0f990f21aa5ac8411f1bec0b6ea55d4ec9c2e894`: chat and research use
-`chrono-llm-public` (`gpt-5.6-sol` / `gpt-6-astra`), and channel uses
-`llm-deepseek` (`deepseek-flash`), all at `responses` (the catalog base URL owns any version prefix). Deployments that customize
-NyxAgent's policy must align this NyxID configuration too. Whenever NyxAgent's
-profile → model/service/path mapping changes, update `model-routes.json` with it.
-Until the map catches up, guests require an owner-recorded route for the new
-mapping; bootstrap refuses mismatches without learning from the callback or
-choosing another service. The automatic system owner setup records the new exact
-route through ordinary owner admission, then retries the original guest once.
-It never learns an owner route from a guest callback. NyxAgent's model
-listing does not publish the proxy path and is not used as routing authority.
+A visitor needs an owner-established route for the thread's configured profile.
+With no route or setup record, the read-only readiness check returns `pending`
+with no reason or fix. The first visitor starts automatic owner setup before
+the visitor’s model request. Only a failed setup queues an owner notice. If a callback reveals route
+drift, setup can refresh the route and retry the visitor once within the
+original deadline. The visitor's model, service selector and headers cannot
+establish a route. NyxAgent's model listing supplies no proxy path.
 
-Bootstrap resolves that configured slug through the normal personal/legacy/org
-precedence, without refreshing/decrypting provider credentials or selecting a
-pool. The selected connection must be the same catalog platform/master route,
-with no BYOK, node, per-agent credential override, owner connection headers or
-request-selected destination. Catalog-only calls cannot bypass a normal saved
-connection. No owner consent or durable route is created by a guest callback.
-An explicit platform connection may retain its old BYOK key ID; that unused key
-is excluded from the connection authority digest, including after deletion or
-rotation. Readiness preserves legacy catalog-master auth fields exactly as
-execution does; only explicit platform-key configuration derives effective
-provider auth. No personal connection row is required for a public catalog master.
-An owner-admitted no-auth model route is revalidated against the ordinary no-auth
-execution rules; this does not broaden the static default's master-route policy.
-The catalog's `inference.wire_protocol` does not override NyxAgent's generation
-endpoint: a `llm-deepseek` catalog marked `openai_completions` can still match the
-server-owned `responses` route when that is the actual authenticated callback.
-A BYOK or customized connection legitimately needs its exact admitted owner
-route, now established automatically.
+Guest admission checks the exact catalog service, connection, generation
+operation and live execution authority recorded for the profile. A BYOK
+connection must still have the admitted credential identity. Catalog master
+and no-auth routes follow their ordinary execution rules. Readiness checks
+the same legacy master auth fields and explicit platform bindings without
+decrypting credentials. An explicit platform binding excludes its unused
+BYOK key from the authority digest, so rotating that unused key leaves the
+platform route valid.
 
 Every path still requires a closed stateless generation endpoint, non-empty
 exact model, no method override/pool, and the current turn's server-written
@@ -2302,14 +2282,14 @@ Utility inference is an admin-controlled pair on the singleton `platform_setting
 row: optional `utility_inference: {service_slug, model}` and default-false
 `utility_inference_admin_modified`. The pair is atomic, rather than splitting a
 platform choice from per-service model metadata. Startup seeds
-`chrono-llm-public` / `gpt-6-luna` only when the pair is absent/null and the admin
-marker is false; admin overrides and explicit clears are never resurrected.
+`chrono-llm-public` / `gpt-6.2-sol` only when the pair is absent/null and the admin
+marker is false; stored pairs are preserved, and an admin clear keeps its null value across restarts.
 This follows `inference_admin_modified` semantics without changing catalog wire
 protocol defaults. Old documents/replicas remain compatible. Absent or explicitly
 cleared configuration retains legacy service selection.
 
 Platform admins can `GET` / `PUT /api/v1/admin/settings/utility-inference`. PUT
-accepts the complete `{"service_slug":"chrono-llm-public","model":"gpt-6-luna"}`
+accepts the complete `{"service_slug":"chrono-llm-public","model":"gpt-6.2-sol"}`
 pair, or JSON `null` to clear. Writes validate an existing active HTTP inference
 catalog service with model-list support and platform credentials (never
 `llm-nyx`), and a nonempty model ID of at most 256 bytes without whitespace or

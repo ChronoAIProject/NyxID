@@ -92,29 +92,24 @@ async fn guest_1995_never_learns_a_route_from_a_guest() {
 }
 
 #[tokio::test]
-async fn guest_1995_fresh_catalog_master_route_bootstraps_without_owner() {
-    Box::pin(guest_pipeline(false, &["bootstrap_master"])).await;
+async fn guest_model_fresh_catalog_master_requires_owner_setup() {
+    Box::pin(guest_pipeline(false, &["first_guest_master"])).await;
 }
 
 #[tokio::test]
-async fn guest_1995_existing_thread_platform_profile_bootstraps_without_owner() {
-    Box::pin(guest_pipeline(false, &["bootstrap_legacy"])).await;
-}
-
-#[tokio::test]
-async fn guest_1995_fresh_platform_connection_bootstraps_without_owner() {
-    Box::pin(guest_pipeline(false, &["bootstrap_platform"])).await;
+async fn guest_model_existing_thread_uses_its_profile_for_owner_setup() {
+    Box::pin(guest_pipeline(false, &["first_guest_legacy"])).await;
 }
 
 #[tokio::test]
 async fn guest_setup_2092_fresh_byok_route_initializes_without_owner_message() {
-    Box::pin(guest_pipeline(false, &["bootstrap_byok"])).await;
+    Box::pin(guest_pipeline(false, &["first_guest_byok"])).await;
 }
 
 #[tokio::test]
 async fn readiness_2092_real_codex_first_guest_all_profiles() {
     for profile in ["chat", "research", "channel"] {
-        Box::pin(guest_pipeline(false, &["bootstrap_platform", profile])).await;
+        Box::pin(guest_pipeline(false, &["first_guest_platform", profile])).await;
     }
 }
 
@@ -135,9 +130,9 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
     } else {
         Box::pin(direct_fixture("guest_1995_pipeline")).await
     };
-    let bootstrap = scenarios
+    let first_guest = scenarios
         .iter()
-        .any(|scenario| scenario.starts_with("bootstrap_"));
+        .any(|scenario| scenario.starts_with("first_guest_"));
     let profile = if scenarios.contains(&"research") {
         "research"
     } else if scenarios.contains(&"channel") {
@@ -147,12 +142,12 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
     };
     let model_slug = if profile == "channel" {
         "llm-deepseek"
-    } else if bootstrap {
+    } else if first_guest {
         "chrono-llm-public"
     } else {
         "guest-model"
     };
-    let model_path = if bootstrap {
+    let model_path = if first_guest {
         "responses"
     } else {
         "v1/responses"
@@ -160,7 +155,7 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
     let model_name = match profile {
         "research" => "gpt-6-astra",
         "channel" => "deepseek-flash",
-        _ if bootstrap => "gpt-5.6-sol",
+        _ if first_guest => "gpt-5.6-sol",
         _ => "test",
     };
     if profile != "chat" {
@@ -176,9 +171,22 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
                 .unwrap();
         }
     }
-    if scenarios.contains(&"bootstrap_legacy") {
+    if first_guest {
+        // Channel linking binds the visitor thread before its first delivery.
+        f.state
+            .db
+            .collection::<bson::Document>("assistant_conversations")
+            .update_one(
+                doc! {"_id": &f.row.id},
+                doc! {"$set": {"channel": {"nyxbot_channel_id": Uuid::new_v4().to_string(),
+                "partition": "visitor", "platform": "telegram"}}},
+            )
+            .await
+            .unwrap();
+    }
+    if scenarios.contains(&"first_guest_legacy") {
         // Existing threads keep their configured profile when the agent's
-        // default changes. Bootstrap must follow that server-recorded turn.
+        // default changes. Owner setup must follow the thread profile.
         f.state
             .db
             .collection::<bson::Document>("assistant_agents")
@@ -273,7 +281,7 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
             let status = response.status().as_u16();
             let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
             observations.push(json!({"stage":"model","status":status,"body":serde_json::from_slice::<Value>(&bytes).unwrap()}));
-            if !setup && scenario.starts_with("bootstrap_") {
+            if !setup && scenario.starts_with("first_guest_") {
                 for (slug, path, model, store, override_method) in [
                     ("unrelated-owner-model", model_path, model_name, false, false),
                     (model_slug, model_path, "unrelated-model", false, false),
@@ -288,7 +296,7 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
                     let response = callbacks.clone().oneshot(request.body(Body::from(json!({
                         "model":model,"store":store,"input":"unrelated generation","stream":false
                     }).to_string())).unwrap()).await.unwrap();
-                    assert_eq!(response.status(), StatusCode::FORBIDDEN, "bootstrap probe {slug}/{path}, model={model}");
+                    assert_eq!(response.status(), StatusCode::FORBIDDEN, "guest route probe {slug}/{path}, model={model}");
                 }
             }
             if !setup && scenario == "probes" {
@@ -334,10 +342,10 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
     let server = register_upstream(&f.state, agent).await;
     let provider = wiremock::MockServer::start().await;
     let mut provider_mock = wiremock::Mock::given(wiremock::matchers::method("POST"));
-    if bootstrap {
+    if first_guest {
         provider_mock = provider_mock.and(wiremock::matchers::header(
             "authorization",
-            if scenarios.contains(&"bootstrap_byok") {
+            if scenarios.contains(&"first_guest_byok") {
                 "Bearer test-only-byok"
             } else {
                 "Bearer test-only-master"
@@ -362,11 +370,11 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
         serde_json::from_value(json!({"wire_protocol":"openai_responses","model_list":true}))
             .unwrap(),
     );
-    if bootstrap {
+    if first_guest {
         model.auth_method = "bearer".into();
         model.service_category = "internal".into();
         set_catalog_credential(&f.state.encryption_keys, &mut model, b"test-only-master").await;
-        if scenarios.contains(&"bootstrap_platform") {
+        if scenarios.contains(&"first_guest_platform") {
             model.platform_key =
                 Some(serde_json::from_value(json!({"enabled":true,"audience":"public"})).unwrap());
         }
@@ -387,11 +395,11 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
         )
         .await
         .unwrap();
-    if scenarios.contains(&"bootstrap_platform") {
+    if scenarios.contains(&"first_guest_platform") {
         f.state.db.collection::<bson::Document>("user_services").update_one(doc!{"_id":&connection},
             doc!{"$set":{"credential_binding":"platform","auth_method":"bearer","source":"auto_provision"}}).await.unwrap();
     }
-    if bootstrap {
+    if first_guest {
         use crate::services::user_api_key_service::{CreateApiKeyParams, create_api_key};
         let key = create_api_key(
             &f.state.db,
@@ -433,7 +441,7 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
         let other = connected(&f.state.db, &f.owner, &unrelated.slug, &provider.uri()).await;
         f.state.db.collection::<bson::Document>("user_services").update_one(doc!{"_id":other},
             doc!{"$set":{"catalog_service_id":unrelated.id,"credential_binding":"user","auth_method":"bearer","api_key_id":&key.id}}).await.unwrap();
-        if scenarios.contains(&"bootstrap_byok") {
+        if scenarios.contains(&"first_guest_byok") {
             f.state.db.collection::<bson::Document>("user_services").update_one(doc!{"_id":&connection},
                 doc!{"$set":{"credential_binding":"user","auth_method":"bearer","api_key_id":&key.id}}).await.unwrap();
         }
@@ -517,6 +525,7 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
         .filter(|s| !matches!(**s, "chat" | "research" | "channel"))
     {
         let provider_calls_before = provider.received_requests().await.unwrap().len();
+        let guest_requests_before = observed.lock().await.len();
         let setups_before = setup_calls.load(std::sync::atomic::Ordering::SeqCst);
         let guest = !scenario.starts_with("owner");
         *current_scenario.lock().await = scenario.to_owned();
@@ -537,7 +546,7 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
             "x-codex-installation-id":"test-installation","x-codex-turn-metadata":"{}",
             "x-codex-window-id":Uuid::new_v4().to_string(),
         });
-        if bootstrap
+        if first_guest
             && scenarios
                 .iter()
                 .any(|s| matches!(*s, "chat" | "research" | "channel"))
@@ -612,8 +621,8 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
             "catalog"
                 | "catalog_unbound"
                 | "owner_catalog"
-                | "bootstrap_master"
-                | "bootstrap_legacy"
+                | "first_guest_master"
+                | "first_guest_legacy"
         ) {
             f.state
                 .db
@@ -750,11 +759,47 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
         } else {
             assert!(reply.activities.is_empty());
         }
-        let initialized = setup_calls.load(std::sync::atomic::Ordering::SeqCst) > setups_before;
+        if first_guest {
+            assert_eq!(
+                setup_calls.load(std::sync::atomic::Ordering::SeqCst),
+                setups_before + 1,
+                "the first visitor requires one independently admitted owner setup"
+            );
+        }
+        if scenario == "owner" {
+            let ready = crate::services::assistant_service_execution::guest_readiness(
+                &f.state.db,
+                &f.state.encryption_keys,
+                &f.owner,
+                Some(&f.chat.agent_id),
+                Some(&row.id),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ready.status, "ready");
+        }
+        let attempts = seen.len() - guest_requests_before;
+        assert!((1..=2).contains(&attempts));
+        if attempts == 2 {
+            assert!(guest && setup_calls.load(std::sync::atomic::Ordering::SeqCst) > setups_before);
+            assert_eq!(seen[guest_requests_before]["calls"][2]["status"], 403);
+        }
+        if first_guest {
+            assert_eq!(attempts, 1, "setup precedes the first visitor dispatch");
+            assert_eq!(
+                f.state
+                    .db
+                    .collection::<bson::Document>("assistant_service_execution")
+                    .count_documents(doc! {"kind": "guest_model_setup_notice", "user_id": &f.owner})
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
         assert_eq!(
             reply.turn_metadata.as_ref().unwrap().attempts,
-            Some(if guest && initialized { 2 } else { 1 }),
-            "{scenario}: only an independently admitted owner setup permits a route retry"
+            Some(u32::try_from(attempts).unwrap()),
+            "{scenario}: count the actual visitor or owner dispatches"
         );
         assert_eq!(
             seen.last().unwrap()["request"]["model"],
