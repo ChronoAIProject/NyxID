@@ -364,7 +364,7 @@ function MachineSetupContent() {
             </GroupedList>
             <GroupedList
               title={translateUi("Specialist access")}
-              footer={translateUi("Agent permissions are configured separately in agent settings. New assignments start with no allowed capabilities.")}
+              footer={translateUi("After the machine connects, open its Settings in Machines to review the specialist’s workspace and allowed tools.")}
             >
               <FormField
                 control={form.control}
@@ -663,9 +663,11 @@ function SetupProgress({ setup }: { readonly setup: MachineSetup }) {
       }
     >
       <GroupedRow title={states[setup.status] ?? translateUi("Waiting for setup…")} />
-      {setup.status === "selection_required" && (
+      {(setup.machine || setup.status === "selection_required") && (
         <GroupedRow asChild interactive>
-          <Link to="/assistant/machines">{translateUi("Review machine separation")}</Link>
+          <Link to="/assistant/machines" search={{ machine: setup.id }}>
+            {setup.status === "selection_required" ? translateUi("Review machine separation") : translateUi("Open machine settings")}
+          </Link>
         </GroupedRow>
       )}
       {setup.machine && (
@@ -676,13 +678,15 @@ function SetupProgress({ setup }: { readonly setup: MachineSetup }) {
             .join(", ")}
         />
       )}
-      <GroupedRow asChild interactive>
-        {setup.conversation_id ? (
+      {setup.conversation_id ? (
+        <GroupedRow asChild interactive>
           <Link to="/assistant" search={{ c: setup.conversation_id }}>{translateUi("Back to NyxBot")}</Link>
-        ) : (
-          <Link to="/nodes">{translateUi("View nodes")}</Link>
-        )}
-      </GroupedRow>
+        </GroupedRow>
+      ) : !setup.machine && setup.status !== "selection_required" && (
+        <GroupedRow asChild interactive>
+          <Link to="/assistant/machines">{translateUi("Machines")}</Link>
+        </GroupedRow>
+      )}
     </GroupedList>
   );
 }

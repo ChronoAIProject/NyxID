@@ -33,6 +33,12 @@ export const machineSelectionSchema = z.object({
 export const machineContextSelectionSchema = machineSelectionSchema.extend({
   mode: z.enum(["separated", "automatic", "require_separated", "shared_legacy"]),
 });
+export const machineContextReceiptSchema = z.object({
+  conversation_id: z.string().min(1),
+  acknowledgement_id: z.string().uuid(),
+});
+export type MachineContextReceipt = z.infer<typeof machineContextReceiptSchema>;
+
 export const machineContextSchema = z.object({
   context_id: z.string().min(1),
   agent_id: z.string().min(1),

@@ -43,6 +43,12 @@ vi.mock("@/hooks/use-nyxbot-agents", () => ({
     },
   }),
 }));
+vi.mock("@/hooks/use-feature-flag", () => ({ useFeature: () => false }));
+vi.mock("@/hooks/use-machine-access", () => ({
+  useMachineAccess: () => ({ data: [{ node_id: "node", name: "Personal VM", revision: 7, can_edit: true, protocol_v2: true, mode: "selection_required", capabilities: {}, ceiling: {} }] }),
+  useSetMachineAccess: () => ({}),
+  useRequestMachineContext: () => ({}),
+}));
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
@@ -160,11 +166,12 @@ it("changes one machine grant while preserving the specialist services and other
   expect(grant.mock.calls[0]?.[0]).not.toHaveProperty("guest_access");
 });
 
-it("makes missing selection recoverable from the machine settings link", () => {
+it("opens the selected agent’s workspace controls inside machine settings", () => {
   render(<MachineSettings node={node} canManage />);
-  expect(screen.getByRole("link", { name: "Review Coder separation" })).toHaveAttribute("href", "/assistant?agent=specialist&details=grants");
-  expect(screen.getByText(/New assignments need a recorded choice and confirmed support/)).toBeInTheDocument();
-  expect(screen.getByText(/may read node tokens, signing secrets and stored credentials/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Review Coder separation" }));
+  expect(screen.getByRole("button", { name: "Back to machine settings" })).toBeVisible();
+  expect(screen.getByRole("switch", { name: /I explicitly choose shared legacy/ })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Request shared legacy owner approval" })).toBeDisabled();
 });
 
 it("keeps a failed grant dirty after settings save, and retries only that grant", async () => {

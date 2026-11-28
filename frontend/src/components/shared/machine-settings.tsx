@@ -17,9 +17,15 @@ import {
   MachineIsolationDetails,
   MachineSeparationSupport,
 } from "@/components/shared/machine-isolation";
+import { GroupedDetail } from "@/components/ui/grouped-detail";
+import { MachineCapabilityForm } from "@/components/assistant/machine-capabilities";
+import { useMachineAccess } from "@/hooks/use-machine-access";
+import { useFeature } from "@/hooks/use-feature-flag";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useAppForm } from "@/components/ui/form";
+import { ErrorBanner } from "@/components/shared/error-banner";
 import { MachineUpdate } from "@/components/shared/machine-update";
 import type { MachineUpdateStatus } from "@/schemas/machines";
 import {
@@ -69,6 +75,7 @@ export function MachineSettings({
     allow = form.watch("allow");
   const [acknowledged, setAcknowledged] = useState(false);
   const [draftGrants, setDraftGrants] = useState<Record<string, boolean>>({});
+  const [reviewAgent, setReviewAgent] = useState<string>();
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string>();
   const [saving, setSaving] = useState(false);
@@ -77,6 +84,10 @@ export function MachineSettings({
     agents.data?.agents.filter(
       (agent) => agent.kind !== "nyxbot" && agent.status !== "destroyed",
     ) ?? [];
+  const assignedAgents = agents.data?.agents.filter(
+    (agent) => agent.status !== "destroyed" && (agent.kind === "nyxbot" || agent.machines?.includes(node.id)),
+  );
+  const reviewer = assignedAgents?.find((agent) => agent.id === reviewAgent);
   const grantChanges = specialists.filter(
     (agent) =>
       draftGrants[agent.id] !== undefined &&
@@ -309,27 +320,23 @@ export function MachineSettings({
                 title={translateUi("Agent separation choices")}
                 footer={
                   <>
-                    <p>{translateUi("New assignments need a recorded choice and confirmed support. Existing Shared legacy assignments retain their configured access. Open an agent’s access settings to select supported separation or explicitly approve shared legacy access through its owner card.")}</p>
+                    <p>{translateUi("Select an agent to review its workspace, browser and allowed tools on this machine.")}</p>
                     <p className="text-warning">{SHARED_LEGACY_WARNING}</p>
                   </>
                 }
               >
-                {(agents.data?.agents ?? [])
-                  .filter(
-                    agent => agent.status !== "destroyed" && (agent.kind === "nyxbot" || agent.machines?.includes(node.id)),
-                  )
-                  .map((agent) => (
+                {assignedAgents?.map((agent) => (
                     <GroupedRow key={agent.id} asChild interactive>
-                      <Link
-                        to="/assistant"
-                        search={{ agent: agent.id, details: "grants" }}
+                      <button
+                        type="button"
+                        onClick={() => setReviewAgent(agent.id)}
                       >
                         <span className="min-w-0 flex-1">{translateUi("Review ")}{agent.display_name ?? agent.name}{translateUi(" separation")}</span>
                         <ChevronRight
                           aria-hidden
                           className="size-[1.125em] shrink-0 text-text-tertiary"
                         />
-                      </Link>
+                      </button>
                     </GroupedRow>
                   ))}
               </GroupedList>
@@ -436,6 +443,21 @@ export function MachineSettings({
           />
         )}
       </form>
+      {canManage && reviewer && (
+        <GroupedDetail
+          open
+          title={reviewer.display_name ?? reviewer.name}
+          backLabel={translateUi("Back to machine settings")}
+          onBack={() => setReviewAgent(undefined)}
+        >
+          <AssignedMachinePermissions
+            key={reviewer.id}
+            nodeId={node.id}
+            agentId={reviewer.id}
+            readOnly={reviewer.can_maintain === false}
+          />
+        </GroupedDetail>
+      )}
       {creating && (
         <NewAgentDialog
           onClose={() => setCreating(false)}
@@ -443,5 +465,30 @@ export function MachineSettings({
         />
       )}
     </>
+  );
+}
+
+function AssignedMachinePermissions({ nodeId, agentId, readOnly }: {
+  readonly nodeId: string;
+  readonly agentId: string;
+  readonly readOnly: boolean;
+}) {
+  const query = useMachineAccess(agentId);
+  const capabilities = useFeature(FEATURE_FLAG.MACHINE_CAPABILITIES);
+  const contexts = useFeature(FEATURE_FLAG.MACHINE_CONTEXTS);
+  const machine = query.data?.find((row) => row.node_id === nodeId);
+  if (query.isPending) return <p role="status">{translateUi("Loading machine access…")}</p>;
+  if (query.error || !machine) {
+    return <ErrorBanner message={translateUi("Could not load the current capability revision.")} onRetry={() => void query.refetch()} />;
+  }
+  return (
+    <MachineCapabilityForm
+      key={machine.revision}
+      machine={machine}
+      agentId={agentId}
+      disabled={readOnly}
+      capabilityEditing={capabilities}
+      contextEnabled={contexts}
+    />
   );
 }

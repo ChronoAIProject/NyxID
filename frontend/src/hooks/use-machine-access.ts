@@ -4,6 +4,7 @@ import { assistantJson } from "@/lib/assistant/assistant-http";
 import {
   machineAccessSchema,
   machineContextSchema,
+  machineContextReceiptSchema,
   type MachineContextSelection,
   type MachineSelection,
 } from "@/schemas/machine-access";
@@ -40,12 +41,12 @@ export function useSetMachineAccess(id: string) {
 export function useRequestMachineContext(agentId: string) {
   const client = useQueryClient();
   return useAgentOwnerMutation({
-    mutationFn: ({ node, selection }: { node: string; selection: MachineContextSelection }, guard) =>
-      assistantJson(`${path(agentId)}/${encodeURIComponent(node)}/context-request`, {
+    mutationFn: async ({ node, selection }: { node: string; selection: MachineContextSelection }, guard) =>
+      machineContextReceiptSchema.parse(await assistantJson(`${path(agentId)}/${encodeURIComponent(node)}/context-request`, {
         method: "POST",
         body: { selection },
         authorityGuard: guard,
-      }),
+      })),
     onSettled: owner => client.invalidateQueries({ queryKey: nyxBotQueryKeys.agents(owner) }),
   });
 }

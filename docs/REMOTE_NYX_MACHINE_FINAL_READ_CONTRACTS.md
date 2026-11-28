@@ -1,5 +1,7 @@
 # Remote Machine source recovery and owner read contracts
 
+For the steps owners follow in the web app to create a hosted machine, configure agent access and verify a browser task, see the [Machines owner guide](MACHINE_NODES.md#owner-guide-for-the-machines-workspace).
+
 ## Backend Kubernetes credentials (2026-10-15 scoped goal and acceptance)
 
 Add explicitly selected Google metadata access-token authentication for trusted

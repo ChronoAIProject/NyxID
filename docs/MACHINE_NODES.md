@@ -4,6 +4,44 @@ This document describes the machine-node contract, setup and operation.
 [Validation and measurements](#validation-and-measurements) maps acceptance
 criteria to automated coverage and gives repeatable performance commands.
 
+## Owner guide for the Machines workspace
+
+Open **Machines** in the web workspace sidebar. A machine can be online while an agent still needs permission to use it. Setup establishes the machine and its capabilities. Access settings select which agent may use those capabilities and how it shares the workspace.
+
+### Choose where the machine runs
+
+| In Machines | Where it runs | What the owner does |
+| --- | --- | --- |
+| **Remote machines → Create remote machine → NyxID hosted** | A personal machine provisioned by NyxID | Choose a name and capabilities, review the workspace and billing terms, then create. The hosted choice appears for accounts with hosted creation enabled. |
+| **Self-hosted machines → Add a machine → This computer** | The computer on which you install the node | Select the owner, enabled tools and separation preference. Run the generated setup command on that computer. |
+| **Add a machine → Remote VM** | A VM you administer | Run the generated command inside that VM. The node connects back to NyxID. |
+| **Add a machine → Docker** | A container on your own host | Run the generated Docker setup on the intended host. Review the mounted workspace and the tools you enable. |
+
+For hosted machines the current profile has 2 vCPU, 2 GiB RAM and a 20 GiB persistent workspace. One free slot is available per personal account. Additional machines require a paid quote with a synchronized runtime price. Wait for **Ready** and a connected node before testing. Pause retains the workspace. Delete requires an explicit data-loss acknowledgement and retains the slot until cleanup completes. Recreating the same name gives the replacement a new machine ID and an empty workspace.
+
+For a self-hosted machine, select **Browser** if the agent will visit websites. Choose **Automatic** or **Require separated workspaces and browsers** to require confirmed host support. **Explicit shared legacy access** requires acknowledging the shared OS user and workspace. Select **Create my setup command** and run the single-use command on the intended host within 15 minutes. When the node connects, use **Open machine settings** or **Review machine separation** in setup progress to open that machine.
+
+### Give an agent access
+
+1. For a hosted machine, open **Details → Access**. For your own computer, VM or container, open **Settings** on its machine card. The self-hosted settings also contain the confirmation policy, updater controls when supported, and saved-login typing controls. The hosted detail shows its current confirmation policy.
+2. Choose NyxBot or a specialist for this machine. NyxBot has owner membership. For a specialist, save the membership first. On a self-hosted machine, use **Specialist access** for membership and **Agent separation choices** to open an assigned agent. When capability editing is enabled, a newly assigned specialist starts with its tools off.
+3. Review **Workspace** for that agent. **Needs owner selection** blocks execution. Where supported, request **Separate workspace and browser for this agent**. On a host that cannot provide separation, review the shared legacy warning before explicitly requesting shared access. In shared mode, agents can share files and authenticated tabs, and shell commands run with the OS user's permissions. On Linux, separated mode requires Landlock ABI 6 or later and the other prerequisites shown in the capability report.
+4. Review the owner approval card inside Machines and select **Allow** or **Deny**. **Allow** applies the reviewed workspace choice. If the inline card cannot be loaded, **Review owner approval** opens the same card in NyxBot. If the card expires, return to the same machine and request a new one.
+5. Review the resulting **Allowed capabilities**. For a website visit, look for **Secure browser**. When capability editing is available, enable the tools the task needs and save the changes. The node's enabled tools set the upper bound. Workspace choice and owner approval are available even when capability editing is off.
+
+### Verify a browser task
+
+In the selected agent's owner chat, give the machine name and a page-specific request. For example, “Use the secure browser on my machine `my-remote-machine-test` to open https://pickcupcraze.com/joke-of-the-day/ and report the first five jokes displayed. If the page shows fewer, tell me how many you found.” Verify the machine identity and browser result in the turn.
+
+| What you see | What to check |
+| --- | --- |
+| A hosted machine is **Reconciling** | Open its current operation and events in Details to see which provisioning step is pending. |
+| A self-hosted machine is **Disconnected** | Check the node daemon on the host where you ran setup. Use `nyxid node machine status` to inspect its local state. |
+| The node is online and the agent reports **Needs owner selection** | Open that agent's workspace choice in Machines. Review host support, request the intended mode and decide the approval card. |
+| The workspace is approved and the browser tool is unavailable | Check that the machine has Browser enabled and the selected agent has Secure browser access. |
+
+The **Saved logins** tab in Machines manages website credentials. Agent Details may also expose a particular agent's machine membership, capabilities and login grants. Provisioning, owner settings and lifecycle operations belong in Machines.
+
 ## What the user asked for
 
 > extend the credential node that we have, such that user can install it easily

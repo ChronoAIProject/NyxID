@@ -355,7 +355,7 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
         </GroupedList>
         <GroupedList
           title={translateUi("Specialist access")}
-          footer={translateUi("Enabling a capability does not grant access to a client. Specialist assignment and permissions are separate; review any pending permissions in agent settings after creation. External OAuth and Agent Key tools remain limited to authorized Commands and Files.")}
+          footer={translateUi("After creation, open Access on this machine to choose an agent, review its workspace and grant tools. External OAuth and Agent Key clients can use granted Commands and Files.")}
         >
           <FormField
             control={form.control}

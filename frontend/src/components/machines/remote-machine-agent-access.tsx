@@ -46,7 +46,9 @@ const membershipSchema = z.object({ assigned: z.boolean() });
 export function RemoteMachineAgentAccess({
   node,
   machineId,
+  preferredAgentId,
 }: {
+  readonly preferredAgentId?: string;
   readonly node?: NodeInfo;
   readonly machineId: string;
 }) {
@@ -62,7 +64,10 @@ export function RemoteMachineAgentAccess({
         agent.owner_kind !== "org" &&
         (!agent.owner_id || agent.owner_id === userId),
     ) ?? [];
-  const selected = options.find((agent) => agent.id === agentId);
+  const selected = agentId
+    ? options.find((agent) => agent.id === agentId)
+    : options.find((agent) => agent.id === preferredAgentId) ??
+      options.find((agent) => agent.kind === "nyxbot");
   return (
     <GroupedDraftOwnerContext value="machine-access">
       <div className="space-y-6 px-4 py-3">
@@ -253,6 +258,7 @@ function AgentAssignment({
                 <Label>
                   <Switch
                     className="order-last shrink-0"
+                    disabled={agent.can_maintain === false}
                     checked={form.watch("assigned")}
                     onCheckedChange={(value) =>
                       form.setValue("assigned", value === true)
@@ -288,6 +294,7 @@ function AgentAssignment({
             key={`${agent.id}:${assignment.revision}`}
             agentId={agent.id}
             machine={assignment}
+            readOnly={agent.can_maintain === false}
             onSaveError={() => {
               setCapabilitySaveFailed(true);
             }}
@@ -309,16 +316,19 @@ function AgentAssignment({
 function HostedCapabilities({
   agentId,
   machine,
+  readOnly,
   onSaveError,
   onSaveSuccess,
 }: {
   readonly agentId: string;
   readonly machine: MachineAccess;
+  readonly readOnly: boolean;
   readonly onSaveError?: () => void;
   readonly onSaveSuccess?: () => void;
 }) {
   useUiTranslation();
   const enabled = useFeature(FEATURE_FLAG.MACHINE_CAPABILITIES);
+  const contextsEnabled = useFeature(FEATURE_FLAG.MACHINE_CONTEXTS);
   return (
     <section aria-label={translateUi("Hosted agent capabilities")} className="space-y-3">
       <GroupedList
@@ -340,7 +350,9 @@ function HostedCapabilities({
       <MachineCapabilityForm
         machine={machine}
         agentId={agentId}
-        disabled={!enabled}
+        capabilityEditing={enabled}
+        disabled={readOnly}
+        contextEnabled={contextsEnabled}
         onSaveError={onSaveError}
         onSaveSuccess={onSaveSuccess}
       />

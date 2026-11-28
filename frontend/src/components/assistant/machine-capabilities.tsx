@@ -11,7 +11,8 @@ import {
 } from "@/components/ui/grouped-list";
 import { SHARED_LEGACY_WARNING } from "@/schemas/machines";
 import { MachineSeparationSupport } from "@/components/shared/machine-isolation";
-import type { MachineContextSelection } from "@/schemas/machine-access";
+import { MachineContextReview } from "@/components/machines/machine-context-review";
+import type { MachineContextReceipt, MachineContextSelection } from "@/schemas/machine-access";
 import { useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useAppForm } from "@/components/ui/form";
@@ -167,7 +168,7 @@ export function MachineCapabilityForm({
   const mutation = useSetMachineAccess(agentId);
   const contextMutation = useRequestMachineContext(agentId);
   const [error, setError] = useState<string>();
-  const [contextRequested, setContextRequested] = useState(false);
+  const [review, setReview] = useState<MachineContextReceipt>();
   const [legacyAccepted, setLegacyAccepted] = useState(false);
   const needsSelection = machine.selection_required === true || machine.mode === "selection_required";
   const separationAvailable = machine.separated?.available === true && !machine.separated.reason;
@@ -178,7 +179,7 @@ export function MachineCapabilityForm({
   const requestContext = async (mode: MachineContextSelection["mode"] = "separated") => {
     setError(undefined);
     try {
-      await contextMutation.mutateAsync({
+      const receipt = await contextMutation.mutateAsync({
         node: machine.node_id,
         selection: {
           mode,
@@ -187,7 +188,7 @@ export function MachineCapabilityForm({
           saved_login_ids: machine.saved_login_ids ?? [],
         },
       });
-      setContextRequested(true);
+      setReview(receipt);
     } catch {
       setError("Could not request this machine selection. Reload if access changed; automatic and required need current confirmed support.");
     }
@@ -204,11 +205,7 @@ export function MachineCapabilityForm({
     !machine.can_edit ||
     !machine.protocol_v2;
   return (
-    <form
-      className="space-y-6"
-      aria-label={translateUi("{{value1}} capabilities", { value1: machine.name })}
-      onSubmit={save}
-    >
+    <div className="space-y-6">
       <GroupedList
         title={translateUi("Workspace and browser")}
         footer={
@@ -242,9 +239,6 @@ export function MachineCapabilityForm({
             {machine.can_edit && machine.mode !== "shared_legacy" ? (
               <p className="text-warning">{SHARED_LEGACY_WARNING}</p>
             ) : null}
-            {contextRequested || contextMutation.isSuccess ? (
-              <p role="status">{translateUi("Owner approval requested in the NyxBot Assistant thread.")}</p>
-            ) : null}
             <MachineSeparationSupport
               support={machine.separated}
               setupNote={machine.separated_setup_note}
@@ -276,11 +270,6 @@ export function MachineCapabilityForm({
             ) : null}
             {!machine.protocol_v2 ? (
               <p role="status">{translateUi("Update this machine before changing capabilities. Its existing access continues.")}</p>
-            ) : null}
-            {error ? (
-              <p role="alert" className="text-destructive">
-                {translateUi(error)}
-              </p>
             ) : null}
           </>
         }
@@ -332,52 +321,69 @@ export function MachineCapabilityForm({
           </GroupedRow>
         ) : null}
       </GroupedList>
-      <GroupedList
-        title={translateUi("Allowed capabilities")}
-        footer={translateUi("Shell commands can read and write anything their OS user can access, even with file tools off. Saving changes cancels this agent’s current work on this machine.")}
+      {review && !disabled && machine.can_edit && (
+        <MachineContextReview key={review.acknowledgement_id} receipt={review} />
+      )}
+      <form
+        className="space-y-6"
+        aria-label={translateUi("{{value1}} capabilities", { value1: machine.name })}
+        onSubmit={save}
       >
-        <fieldset disabled={blocked || mutation.isPending} className="min-w-0">
-          <Label asChild><legend className="sr-only">{translateUi("Allowed capabilities")}</legend></Label>
-          {(Object.keys(labels) as Array<keyof typeof labels>).map((key) => (
-            <GroupedRow key={key} asChild interactive>
-              <Label>
-                <span className="min-w-0 flex-1">
-                  {labels[key]}
-                  <FieldHelp className="block text-text-tertiary">
-                    {descriptions[key]}{!machine.ceiling[key] ? translateUi(" · Off on node") : ""}
-                  </FieldHelp>
-                </span>
-                <Checkbox
-                  aria-label={labels[key]}
-                  checked={caps[key]}
-                  disabled={
-                    !machine.ceiling[key] ||
-                    ((key === "computer" || key === "developer_browser") &&
-                      !caps.browser)
-                  }
-                  onCheckedChange={(value) => {
-                    form.setValue(`capabilities.${key}`, value === true);
-                    if (key === "browser" && value !== true) { form.setValue("capabilities.computer", false); form.setValue("capabilities.developer_browser", false); }
-                  }}
-                />
-              </Label>
-            </GroupedRow>
-          ))}
-        </fieldset>
-      </GroupedList>
-      <GroupedFormActions
-          changes={() => [...recordChanges(form.formState.defaultValues?.capabilities, form.getValues("capabilities"), (key) => labels[key as keyof typeof labels] ?? key), ...describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "saved_login_ids", label: "Saved logins", list: changeList }])]}
-        label={translateUi("machine access")}
-        dirty={form.formState.isDirty}
-        pending={mutation.isPending}
-        disabled={blocked}
-        saveLabel={translateUi("Save capabilities")}
-        save={save}
-        discard={() => {
-          form.reset();
-          setError(undefined);
-        }}
-      />
-    </form>
+        <GroupedList
+          title={translateUi("Allowed capabilities")}
+          footer={
+            <>
+              <p>{translateUi("Shell commands can read and write anything their OS user can access, even with file tools off. Saving changes cancels this agent’s current work on this machine.")}</p>
+              {error && <p role="alert" className="text-destructive">{translateUi(error)}</p>}
+            </>
+          }
+        >
+          <fieldset disabled={blocked || mutation.isPending} className="min-w-0">
+            <Label asChild><legend className="sr-only">{translateUi("Allowed capabilities")}</legend></Label>
+            {(Object.keys(labels) as Array<keyof typeof labels>).map((key) => (
+              <GroupedRow key={key} asChild interactive>
+                <Label>
+                  <span className="min-w-0 flex-1">
+                    {labels[key]}
+                    <FieldHelp className="block text-text-tertiary">
+                      {descriptions[key]}{!machine.ceiling[key] ? translateUi(" · Off on node") : ""}
+                    </FieldHelp>
+                  </span>
+                  <Checkbox
+                    aria-label={labels[key]}
+                    checked={caps[key]}
+                    disabled={
+                      !machine.ceiling[key] ||
+                      ((key === "computer" || key === "developer_browser") &&
+                        !caps.browser)
+                    }
+                    onCheckedChange={(value) => {
+                      form.setValue(`capabilities.${key}`, value === true);
+                      if (key === "browser" && value !== true) { form.setValue("capabilities.computer", false); form.setValue("capabilities.developer_browser", false); }
+                    }}
+                  />
+                </Label>
+              </GroupedRow>
+            ))}
+          </fieldset>
+        </GroupedList>
+        <GroupedFormActions
+          changes={() => [
+            ...recordChanges(form.formState.defaultValues?.capabilities, form.getValues("capabilities"), (key) => labels[key as keyof typeof labels] ?? key),
+            ...describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "saved_login_ids", label: "Saved logins", list: changeList }]),
+          ]}
+          label={translateUi("machine access")}
+          dirty={form.formState.isDirty}
+          pending={mutation.isPending}
+          disabled={blocked}
+          saveLabel={translateUi("Save capabilities")}
+          save={save}
+          discard={() => {
+            form.reset();
+            setError(undefined);
+          }}
+        />
+      </form>
+    </div>
   );
 }

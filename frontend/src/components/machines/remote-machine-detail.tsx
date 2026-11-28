@@ -588,14 +588,6 @@ function RemoteMachineDetailView({
                       >{translateUi("Watch / Take over desktop")}</Link>
                     </Button>
                   ))}
-                {machine.specialist_id && (
-                  <Button asChild>
-                    <Link
-                      to="/assistant/automations"
-                      search={{ agent: machine.specialist_id }}
-                    >{translateUi("Open specialist settings")}</Link>
-                  </Button>
-                )}
               </div>
               {desktopUnavailable ? (
                 <p role="status">{desktopUnavailable}</p>
@@ -608,7 +600,7 @@ function RemoteMachineDetailView({
         </TabsContent>
         <TabsContent value="access" className="mt-6 space-y-6">
           {accessPanel ?? (
-            <RemoteMachineAgentAccess machineId={machineId} node={node} />
+            <RemoteMachineAgentAccess machineId={machineId} node={node} preferredAgentId={machine.specialist_id ?? undefined} />
           )}
           <MachineGrantList machineId={machineId} />
         </TabsContent>

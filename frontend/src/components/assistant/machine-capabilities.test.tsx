@@ -6,9 +6,12 @@ import type { MachineAccess } from "@/schemas/machine-access";
 const { save, contextSave, feature, query } = vi.hoisted(() => ({ save: vi.fn(), contextSave: vi.fn(), feature: vi.fn(), query: vi.fn() }));
 vi.mock("@/hooks/use-feature-flag", () => ({ useFeature: feature }));
 vi.mock("@/hooks/use-machine-access", () => ({ useMachineAccess: query, useSetMachineAccess: () => ({ mutateAsync: save, isPending: false }), useRequestMachineContext: () => ({ mutateAsync: contextSave, isPending: false, isSuccess: false }) }));
+vi.mock("@/components/machines/machine-context-review", () => ({
+  MachineContextReview: ({ receipt }: { receipt: { acknowledgement_id: string } }) => <p>Review {receipt.acknowledgement_id}</p>,
+}));
 const off = { shell: false, files: false, browser: false, computer: false, developer_browser: false };
 const machine: MachineAccess = { node_id: "node", name: "Work Mac", revision: 3, protocol_v2: true, can_edit: true, capabilities: off, ceiling: { shell: true, files: true, browser: true, computer: true, developer_browser: true }, legacy: false, saved_login_ids: null, separated: { available: true, landlock_abi: 6, reason: null } };
-beforeEach(() => { vi.clearAllMocks(); feature.mockReturnValue(true); query.mockReturnValue({ data: [machine] }); save.mockResolvedValue([]); contextSave.mockResolvedValue({ status: "pending" }); });
+beforeEach(() => { vi.clearAllMocks(); feature.mockReturnValue(true); query.mockReturnValue({ data: [machine] }); save.mockResolvedValue([]); contextSave.mockResolvedValue({ acknowledgement_id: "owner-card", conversation_id: "owner-thread" }); });
 describe("machine capability editor", () => {
   it("keeps configured headless shared work usable and separates setup diagnostics", () => {
     render(<MachineCapabilityForm machine={{ ...machine, mode: "shared_legacy", legacy: true,
@@ -161,7 +164,7 @@ describe("machine capability editor", () => {
       node: "node",
       selection: { mode: "separated", expected_revision: 3, capabilities: off, saved_login_ids: [] },
     }));
-    expect(screen.getByText("Owner approval requested in the NyxBot Assistant thread.")).toBeInTheDocument();
+    expect(screen.getByText("Review owner-card")).toBeInTheDocument();
   });
 });
 
@@ -183,18 +186,20 @@ it("keeps missing evidence actionable with flags off and requires affirmative le
   expect(screen.getByText(/may read node tokens, signing secrets and stored credentials/)).toBeInTheDocument();
 });
 
-it("keeps owner selection available with capability editing off and disables it for a read-only view", () => {
+it("keeps owner selection available with capability editing off and removes the pending review in a read-only view", async () => {
   const pending = { ...machine, mode: "selection_required" as const, selection_required: true };
   const view = render(<MachineCapabilityForm machine={pending} agentId="agent" capabilityEditing={false} />);
   const consent = screen.getByRole("switch", { name: /I explicitly choose shared legacy/ });
   expect(consent).toBeEnabled();
   fireEvent.click(consent);
-  expect(screen.getByRole("button", { name: "Request shared legacy owner approval" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Request shared legacy owner approval" }));
+  expect(await screen.findByText("Review owner-card")).toBeInTheDocument();
   expect(
     screen.queryByRole("button", { name: "Save capabilities" }),
   ).not.toBeInTheDocument();
   view.rerender(<MachineCapabilityForm machine={pending} agentId="agent" capabilityEditing={false} disabled />);
   expect(consent).toBeDisabled();
+  expect(screen.queryByText("Review owner-card")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Request shared legacy owner approval" })).toBeDisabled();
 });
 

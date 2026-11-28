@@ -95,7 +95,7 @@ the node has no recorded choice, while rechecking live ACLs. Later node enableme
 organization promotion, and capability expansion cannot extend this snapshot.
 Existing assignment restrictions and removal tombstones win.
 
-Machine settings links each eligible agent to its separation controls. Missing
+Machine settings opens each eligible agent’s separation controls inside the Machines workspace. Hosted machines expose the same choices in their Access tab. Missing
 selection appears in the API, settings, setup progress, and NyxBot tool/watch
 results, with an owner action and no execution retry loop. The human action card
 contains the full legacy warning before approving a new legacy assignment or a

@@ -172,7 +172,7 @@ function MachinesContent() {
     !nodes.isPending
       ? selectedId
       : undefined);
-  function openRemote(machineId: string, operationId?: string) {
+  function openMachine(machineId: string, operationId?: string) {
     setSelectedId(machineId);
     void navigate({
       to: "/assistant/machines",
@@ -184,27 +184,6 @@ function MachinesContent() {
       <WorkspacePageHeader
         title={translateUi("Machines")}
         description={translateUi("Remote and self-hosted computers for authorized agents and clients.")}
-        actions={
-          <div className="flex flex-wrap gap-2">
-            {remoteAdmission && (
-              <AddCtaButton
-                label={translateUi("Create remote machine")}
-                onClick={() =>
-                  void navigate({
-                    to: "/assistant/machines/new",
-                    search: { where: "hosted" },
-                  })
-                }
-              />
-            )}
-            <AddCtaButton
-              label={translateUi("Add a machine")}
-              onClick={() =>
-                void navigate({ to: "/assistant/machines/new" })
-              }
-            />
-          </div>
-        }
       />
       <Tabs
         value={search.tab ?? "machines"}
@@ -221,8 +200,14 @@ function MachinesContent() {
         </TabsList>
         <TabsContent value="machines" className="mt-6 space-y-6">
           <section aria-label={translateUi("Remote machines")} className="space-y-3">
-            <h3 className="type-card-title">{translateUi("Remote machines")}</h3>
-            <p className="text-14 text-muted-foreground">{translateUi("Personal hosted machines with a fixed workspace and selected capabilities. Resource state, runtime billing and execution authorization are independent.")}</p>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="type-card-title">{translateUi("Remote machines")}</h3>
+              {remoteAdmission && (
+                <AddCtaButton label={translateUi("Create remote machine")}
+                  onClick={() => void navigate({ to: "/assistant/machines/new", search: { where: "hosted" } })} />
+              )}
+            </div>
+            <p className="text-14 text-muted-foreground">{translateUi("NyxID hosts these machines. Open a machine to manage its runtime, workspace and access.")}</p>
             {!remote.isPending &&
               !remote.error &&
               !remote.discoveryComplete && (
@@ -238,13 +223,17 @@ function MachinesContent() {
             ) : hostedMachines.length ? (
               <RemoteMachineList
                 machines={hostedMachines}
-                onOpen={openRemote}
+                onOpen={openMachine}
               />
             ) : (
-              <p className="rounded-lg border border-dashed border-border p-6 text-14 text-muted-foreground">{translateUi("No remote machines. Check your free slot and the configured profile before creating one.")}</p>
+              <p className="rounded-lg border border-dashed border-border p-6 text-14 text-muted-foreground">{translateUi("No hosted machines yet.")}</p>
             )}
           </section>
-          <h3 className="type-card-title">{translateUi("Self-hosted machines")}</h3>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h3 className="type-card-title">{translateUi("Self-hosted machines")}</h3>
+            <AddCtaButton label={translateUi("Add a machine")}
+              onClick={() => void navigate({ to: "/assistant/machines/new" })} />
+          </div>
           {nodes.isPending || orgs.isPending ? (
             <p role="status">{translateUi("Loading machines…")}</p>
           ) : null}
@@ -258,7 +247,7 @@ function MachinesContent() {
           !nodes.error &&
           !orgs.error &&
           !machines.length ? (
-            <p className="rounded-xl border border-border/50 p-6 text-14 text-muted-foreground">{translateUi("Add a machine to let NyxBot run commands, work with files and use a desktop.")}</p>
+            <p className="rounded-xl border border-border/50 p-6 text-14 text-muted-foreground">{translateUi("Connect your own computer, remote VM or Docker container.")}</p>
           ) : null}
           <div className="grid gap-4 xl:grid-cols-2">
             {machines.map((node) => (
@@ -266,7 +255,7 @@ function MachinesContent() {
                 key={node.id}
                 node={node}
                 update={updates.data?.find((row) => row.node_id === node.id)}
-                onSettings={() => setSelectedId(node.id)}
+                onSettings={() => openMachine(node.id)}
                 onActivity={() => setActivityId(node.id)}
               />
             ))}
@@ -334,7 +323,10 @@ function MachinesContent() {
       <Sheet
         open={Boolean(selected)}
         onOpenChange={(open) => {
-          if (!open) setSelectedId(undefined);
+          if (!open) {
+            setSelectedId(undefined);
+            void navigate({ to: "/assistant/machines", search: {} });
+          }
         }}
       >
         <SheetContent className="flex w-full min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-lg">

@@ -625,9 +625,6 @@ it.each([
       expect(capabilities.getByText(label)).toBeInTheDocument();
     expect(screen.getByText(message)).toBeInTheDocument();
     expect(
-      screen.getByRole("link", { name: "Open specialist settings" }),
-    ).toHaveAttribute("href", "/assistant/automations");
-    expect(
       screen.getByRole("button", { name: "Review agent access" }),
     ).toBeInTheDocument();
     expect(

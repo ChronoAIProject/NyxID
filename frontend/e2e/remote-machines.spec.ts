@@ -437,8 +437,8 @@ for (const width of [1440, 390]) {
       animations: "disabled",
     });
     await create
-      .getByRole("checkbox", { name: /I accept the shared environment/ })
-      .check();
+      .getByRole("switch", { name: /I accept the shared environment/ })
+      .click();
     await page.screenshot({
       path: testInfo.outputPath("machine-create-reviewed.png"),
       fullPage: true,
@@ -772,10 +772,10 @@ for (const width of [1440, 390]) {
     await expect(approve).toBeDisabled();
     expect(decisions).toHaveLength(0);
     await review
-      .getByRole("checkbox", {
+      .getByRole("switch", {
         name: "I reviewed this identity and safe request summary.",
       })
-      .check();
+      .click();
     await expect(approve).toBeEnabled();
     await page.screenshot({
       path: testInfo.outputPath("machine-confirmation-bound-review.png"),
