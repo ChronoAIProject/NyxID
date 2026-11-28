@@ -42,7 +42,7 @@ LANES = {
     "permissions-test", "rust-clippy", "rust-clippy-dev", "backend-build", "coverage-backend-build",
     "backend-image-inputs-backend-image-inputs", "cli-cli-test",
     "features-aws-kms-rust-features", "features-gcp-kms-rust-features",
-    "features-aws-and-gcp-kms-rust-features", "coverage-cli-coverage-cli",
+    "features-aws-and-gcp-kms-rust-features", "raw-aes-kms", "coverage-cli-coverage-cli",
 }
 RETIRED = {
     "wizard-freshness-wizard-bundle-freshness": "cli-cli-test",
