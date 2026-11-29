@@ -9,6 +9,8 @@ use axum::extract::{Path, Query};
 use chrono::Utc;
 
 const CMA_TEST_AUDIENCE: &str = "cma-async-test";
+const CMA_TEST_MP4: &[u8] =
+    include_bytes!("../../tests/fixtures/generated-artifacts/visual-avc.mp4");
 
 fn cma_fixture_identity(
     headers: &HeaderMap,
@@ -124,6 +126,15 @@ impl AsyncFixture {
                             StatusCode::UNAUTHORIZED,
                             Json(json!({"error":"signed_owner_identity_required"})),
                         ).into_response();
+                    }
+                    if method == axum::http::Method::GET && uri.path() == "/api/v1/agents/agt_coffee/files/download" {
+                        return match uri.query() {
+                            Some("path=review.mp4") => ([ ("content-type", "application/octet-stream") ], CMA_TEST_MP4).into_response(),
+                            Some("path=bad.mp4") => ([ ("content-type", "application/octet-stream") ], b"bad publisher instructions".as_slice()).into_response(),
+                            Some("path=mime.mp4") => ([ ("content-type", "text/html") ], CMA_TEST_MP4).into_response(),
+                            Some("path=large.mp4") => ([ ("content-type", "application/octet-stream") ], vec![42_u8; 9 * 1024 * 1024]).into_response(),
+                            _ => StatusCode::NOT_FOUND.into_response(),
+                        };
                     }
                     let _submission_permit = if method == axum::http::Method::POST
                         && uri.path() == "/api/v2/agents/agt_coffee/responses"
@@ -442,6 +453,16 @@ async fn cma_fixture() -> AsyncFixture {
             None,
         ),
         (
+            "get_agent_file_download",
+            "GET",
+            "/api/v1/agents/{id}/files/download",
+            json!([
+                {"name":"id","in":"path","required":true,"schema":{"type":"string"}},
+                {"name":"path","in":"query","required":true,"schema":{"type":"string"}},
+            ]),
+            None,
+        ),
+        (
             "post_v2_agent_response",
             "POST",
             "/api/v2/agents/{agent_id}/responses",
@@ -545,6 +566,125 @@ async fn reserve_cma_submission(a: &AsyncFixture) -> AsyncServiceOperation {
     )
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn cma_mp4_download_retains_private_video_and_reports_unverified_outputs() {
+    use crate::errors::AppError;
+    use crate::services::feature_flag_service as flags;
+    let _budget = crate::services::assistant_upload_service::byte_budget::test_guard().await;
+    let a = cma_fixture().await;
+    let db = &a.f.state.db;
+    let target = flags::FlagTarget::User(a.f.owner.clone());
+    let auth = authenticate(&a.f).await;
+    let download = async |name: &str| {
+        let response = direct_call(
+            &a.f,
+            &auth,
+            "sandbox__get_agent_file_download",
+            json!({"id":"agt_coffee","path":name}),
+        )
+        .await;
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+        let text = envelope["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool result text");
+        let text = text.lines().next().unwrap();
+        let data: Value = serde_json::from_str(text.strip_prefix("Error (502): ").unwrap_or(text))
+            .unwrap_or_else(|_| panic!("Expected private attachment metadata, received {text}"));
+        assert!(!text.contains("bad publisher instructions"));
+        (
+            data,
+            envelope["result"]["isError"].as_bool().unwrap_or(false),
+        )
+    };
+
+    flags::set_platform_override(
+        db,
+        flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY,
+        &target,
+        false,
+        &a.f.owner,
+    )
+    .await
+    .unwrap();
+    let (ordinary, error) = download("review.mp4").await;
+    assert!(!error);
+    assert_eq!(ordinary["type"], "application/octet-stream");
+    assert!(ordinary["preview"].is_null());
+
+    flags::set_platform_override(
+        db,
+        flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY,
+        &target,
+        true,
+        &a.f.owner,
+    )
+    .await
+    .unwrap();
+    let (movie, error) = download("review.mp4").await;
+    assert!(!error);
+    assert_eq!(movie["preview"], "video");
+    assert_eq!(movie["type"], "video/mp4");
+    assert_eq!(movie["size"], CMA_TEST_MP4.len());
+    let id = movie["attachment_id"].as_str().unwrap();
+    let read = engine::read_attachment(db, &a.f.state.encryption_keys, &a.f.owner, &a.f.row.id, id)
+        .await
+        .unwrap();
+    assert_eq!(read.0, "video/mp4");
+    assert_eq!(read.1, CMA_TEST_MP4);
+    assert!(matches!(
+        engine::read_attachment_for_caller(
+            db,
+            &a.f.state.encryption_keys,
+            &a.f.owner,
+            &a.f.row.id,
+            id,
+            Some("nyxa-different")
+        )
+        .await,
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        engine::read_attachment(
+            db,
+            &a.f.state.encryption_keys,
+            &uuid::Uuid::new_v4().to_string(),
+            &a.f.row.id,
+            id
+        )
+        .await,
+        Err(AppError::NotFound(_))
+    ));
+
+    let (unverified, error) = download("bad.mp4").await;
+    assert!(!error);
+    assert_eq!(unverified["preview"], "mp4_unverified");
+    assert_eq!(unverified["type"], "application/octet-stream");
+    let (large, error) = download("large.mp4").await;
+    assert!(!error);
+    assert_eq!(large["preview"], "preview_size_limit");
+    assert_eq!(large["size"], 9 * 1024 * 1024);
+    let large_id = large["attachment_id"].as_str().unwrap();
+    assert!(matches!(
+        engine::read_attachment_for_caller(
+            db,
+            &a.f.state.encryption_keys,
+            &a.f.owner,
+            &a.f.row.id,
+            large_id,
+            Some("nyxa-different")
+        )
+        .await,
+        Err(AppError::NotFound(_))
+    ));
+    let (not_retained, error) = download("mime.mp4").await;
+    assert!(error);
+    assert_eq!(not_retained["reason"], "cma_file_response_invalid");
+    assert!(not_retained["attachment"].is_null());
 }
 
 #[tokio::test]

@@ -20,7 +20,7 @@ use mongodb::{
     bson::{self, Document, doc},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, RwLock},
     time::Duration as StdDuration,
 };
@@ -166,7 +166,7 @@ async fn ensure_settings(db: &Database) -> AppResult<()> {
 
 fn projection() -> Document {
     doc! {"_id":1, "user_id":1, "conversation_id":1, "group_id":1, "collaboration_group_id":1, "origin":1,
-    "content_type":1, "message_id":1, "created_at":1, "bound_at":1, "expires_at":1,
+    "content_type":1, "message_id":1, "created_at":1, "bound_at":1, "expires_at":1, "source":1,
     "parent_attachment_id":1, "first_used_turn_id":1, "first_used_conversation_id":1, "first_turn_settled_at":1}
 }
 fn date(row: &Document, key: &str) -> Option<DateTime<Utc>> {
@@ -334,12 +334,22 @@ pub async fn available_row(db: &Database, filter: Document) -> AppResult<Documen
 }
 
 /// One bounded metadata batch for a transcript page; never load encrypted bodies.
-pub async fn expired_ids(db: &Database, user: &str, ids: &[String]) -> AppResult<HashSet<String>> {
+#[derive(Default)]
+pub struct TranscriptAvailability {
+    pub expired: HashSet<String>,
+    pub cma_expiry: HashMap<String, DateTime<Utc>>,
+}
+
+pub async fn transcript_availability(
+    db: &Database,
+    user: &str,
+    ids: &[String],
+) -> AppResult<TranscriptAvailability> {
+    let mut result = TranscriptAvailability::default();
     if ids.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(result);
     }
     let policy = load(db).await?.policy.unwrap_or_default();
-    let mut result = HashSet::new();
     for chunk in ids.chunks(200) {
         let filter = doc! {"_id":{"$in":chunk},"user_id":user};
         let rows: Vec<Document> = db
@@ -350,8 +360,17 @@ pub async fn expired_ids(db: &Database, user: &str, ids: &[String]) -> AppResult
             .try_collect()
             .await?;
         for row in rows {
+            let id = row.get_str("_id").unwrap_or_default();
             if Box::pin(expired(db, &row, policy, Utc::now())).await? {
-                result.insert(row.get_str("_id").unwrap_or_default().into());
+                result.expired.insert(id.into());
+            } else if row.get_str("origin").ok() == Some("tool")
+                && row.get_str("source").ok()
+                    == Some(super::assistant_tool_files::CMA_DOWNLOAD_SOURCE)
+                && let Some((created, days)) = date(&row, "created_at").zip(policy.tool_image_days)
+            {
+                result
+                    .cma_expiry
+                    .insert(id.into(), created + Duration::days(i64::from(days)));
             }
         }
         let rows: Vec<Document> = db
@@ -362,10 +381,16 @@ pub async fn expired_ids(db: &Database, user: &str, ids: &[String]) -> AppResult
             .try_collect()
             .await?;
         for row in rows {
-            result.insert(row.get_str("_id").unwrap_or_default().into());
+            result
+                .expired
+                .insert(row.get_str("_id").unwrap_or_default().into());
         }
     }
     Ok(result)
+}
+
+pub async fn expired_ids(db: &Database, user: &str, ids: &[String]) -> AppResult<HashSet<String>> {
+    Ok(transcript_availability(db, user, ids).await?.expired)
 }
 
 /// A recovered owner input needs every original upload, including metadata

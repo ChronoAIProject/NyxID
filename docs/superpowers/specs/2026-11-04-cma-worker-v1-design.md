@@ -206,6 +206,10 @@ The three native tools are `nyxid__list_cma_resources`, `nyxid__cma_save_attachm
 
 Observed external callbacks retain their existing `cma_operation` validation.
 
+Web chat video delivery uses the discovered CMA `GET /api/v1/agents/{id}/files/download`
+operation. The producer authenticates the selected Agent and returns its file bytes.
+NyxID validates and retains MP4 responses using [the private attachment contract](../../chat/10-uploads.md#cma-video-files).
+
 ## Frontend and Desktop transport
 
 The frontend routes are `/assistant/sandboxes`, `/assistant/sandboxes/$sandboxId`, and `/assistant/cma-agents/$agentId`. Agent links may include an exact `response` and `tab=desktop`. The page presents the assistant's conversation; a supplied response is a precise navigation target, not a reason to substitute the latest task. Sandboxes appear in the feature-gated sidebar/search alongside the existing Machines navigation.

@@ -29,7 +29,7 @@ use mongodb::{
 };
 use uuid::Uuid;
 pub mod acquisition;
-mod mp4;
+pub(crate) mod mp4;
 pub mod sandbox;
 pub(crate) mod storage;
 

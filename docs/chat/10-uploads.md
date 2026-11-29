@@ -158,6 +158,22 @@ conversation and message fences. Tool files use `tool_image_days` retention,
 including its conversation-lifetime default, and the existing conversation,
 group and owner purge paths remove roots and all their chunks.
 
+### CMA video files
+
+In a live, private Web owner turn, the resolved CMA catalog's `GET /api/v1/agents/{id}/files/download`
+with a single `.mp4` path returns an encrypted attachment in the requesting chat.
+The ordinary operation authorization and CMA owner authentication apply. Retention
+also requires the live `assistant:cma-sandboxes` feature and CMA grant. The successful
+CMA response must be HTTP 200 with `application/octet-stream`, at most 20 MiB.
+NyxID validates files up to 8 MiB with the bounded Sandbox video parser. Supported
+AVC profiles play in the Web video card. Larger files and files without a confirmed
+preview remain downloadable as opaque files. File bytes stay out of model results,
+and the tool identifies the preview or delivery outcome. Retry the same download operation to
+retrieve the original output. The attachment follows tool-file retention and
+owner/conversation access. Conversation keys may read CMA attachments only in
+their bound conversation. Chat history supplies the current retention deadline
+when the tool-file policy sets one.
+
 ## Publishing image attachments to LinkedIn company pages
 
 NyxBot uses the managed connector in the same conversation for image preview,

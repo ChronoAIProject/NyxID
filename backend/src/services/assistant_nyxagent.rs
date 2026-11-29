@@ -7036,10 +7036,15 @@ pub async fn read_attachment_for_caller(
         },
     ))
     .await?;
-    if metadata.get_str("origin").ok() == Some("generated_artifact") {
-        if bound_conversation.is_some_and(|bound| bound != conversation_id) {
-            return Err(not_found());
-        }
+    let origin = metadata.get_str("origin").unwrap_or_default();
+    let private_file = origin == "generated_artifact"
+        || (origin == "tool"
+            && metadata.get_str("source").ok()
+                == Some(super::assistant_tool_files::CMA_DOWNLOAD_SOURCE));
+    if private_file && bound_conversation.is_some_and(|bound| bound != conversation_id) {
+        return Err(not_found());
+    }
+    if origin == "generated_artifact" {
         return super::generated_artifacts::read(db, keys, user_id, conversation_id, attachment_id)
             .await
             .map(AttachmentRead::Generated);

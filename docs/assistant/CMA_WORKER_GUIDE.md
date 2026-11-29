@@ -17,12 +17,12 @@ run a video encoder and return the result privately to the requester.
 On CMA, copy the images with `nyxid__cma_save_attachment` and give the selected
 worker the returned absolute paths, image order, captions, shot durations and
 requested orientation. Have it check its encoder and caption font, render the
-MP4, then decode the exported file and inspect a frame from each shot for the
-image and matching caption. Check dimensions and duration against the request.
-Use an available private delivery operation for that producer and verify the
-requester can open the resulting file. If a step fails, name the step and the
-missing tool or access. If only delivery fails, preserve the original file and
-task reference for recovery. A request for a review copy ends at private delivery.
+MP4, then decode it and inspect each shot's image, caption, dimensions and duration.
+For a private Web review copy, use H.264 (`avc1`) and keep the MP4 within 8 MiB.
+Use the discovered `GET /api/v1/agents/{id}/files/download` with the same Agent and
+the output's `/home/`-relative `path`. An attachment ID confirms private delivery.
+Report the failed step and missing tool or access. For delivery failure, keep the
+Agent, Response and file path so you can retry the download without rendering again.
 
 A pre-existing personal Sandbox can still be used through the CMA proxy when
 CMA's authenticated detail read proves that you own it and that its creation

@@ -19,6 +19,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 const COLLECTION: &str = crate::models::assistant_attachment::COLLECTION_NAME;
+pub(crate) const CMA_DOWNLOAD_SOURCE: &str = "cma";
 // Leave one MiB for BSON metadata and envelope overhead below MongoDB's limit.
 pub(crate) const INLINE_LIMIT: usize = 15 * 1024 * 1024;
 pub(crate) const CHUNK: usize = 4 * 1024 * 1024;
@@ -34,6 +35,85 @@ pub(crate) fn candidate(status: u16, mime: &str) -> bool {
         && content_type::is_binary_content_type(mime)
         && !content_type::is_text_content_type(mime)
         && super::mcp_service::tool_image_type(Some(mime)).is_none()
+}
+
+// This exact route returns file bytes for an Agent already authenticated by CMA.
+// The caller supplies the resolved catalog slug and effective request, not the
+// model-visible service or operation name.
+pub(crate) fn cma_mp4_name(
+    slug: Option<&str>,
+    method: &reqwest::Method,
+    path: &str,
+    query: Option<&str>,
+) -> Option<String> {
+    if slug != Some("cma") || method != reqwest::Method::GET {
+        return None;
+    }
+    let agent = path
+        .strip_prefix("/api/v1/agents/")?
+        .strip_suffix("/files/download")?;
+    super::assistant_cma_gateway::validate_remote_id(agent).ok()?;
+    let mut query = url::form_urlencoded::parse(query?.as_bytes());
+    let (key, path) = query.next()?;
+    if key != "path" || query.next().is_some() {
+        return None;
+    }
+    let basename = path.rsplit('/').next()?;
+    let (_, extension) = basename.rsplit_once('.')?;
+    extension
+        .eq_ignore_ascii_case("mp4")
+        .then(|| uploads::safe_name(basename))
+}
+
+pub(crate) async fn retain_cma_mp4(
+    db: &Database,
+    keys: &EncryptionKeys,
+    chat: &ChatAuthority,
+    name: &str,
+    bytes: zeroize::Zeroizing<Vec<u8>>,
+    reservation: uploads::byte_budget::ByteReservation,
+) -> (u16, String) {
+    use super::generated_artifacts::{acquisition::CPU, mp4, sandbox::FILE_BYTES};
+
+    let (bytes, _reservation, readiness) = if bytes.len() > FILE_BYTES {
+        (bytes, reservation, "preview_size_limit")
+    } else if let Ok(cpu) = CPU.clone().try_acquire_owned() {
+        let validation = tokio::task::spawn_blocking(move || {
+            let _cpu = cpu;
+            let readiness = match mp4::validate(&bytes) {
+                Ok(true) => "video",
+                Ok(false) => "preview_codec_unsupported",
+                Err(_) => "mp4_unverified",
+            };
+            (bytes, reservation, readiness)
+        })
+        .await;
+        let Ok(validation) = validation else {
+            return (503, omitted("cma_mp4_validation_failed"));
+        };
+        validation
+    } else {
+        (bytes, reservation, "preview_busy")
+    };
+
+    if !matches!(
+        super::assistant_cma_tools::chat_eligible(db, chat).await,
+        Ok(true)
+    ) {
+        return (403, omitted("cma_delivery_authority_unavailable"));
+    }
+    let mime = if readiness == "video" {
+        "video/mp4"
+    } else {
+        "application/octet-stream"
+    };
+    match retain_file(db, keys, chat, name, mime, &bytes, Some(readiness)).await {
+        Ok((attached, text)) => (if attached { 200 } else { 409 }, text),
+        Err(error) => {
+            tracing::warn!(code = error.error_code(), "CMA file retention unavailable");
+            (503, omitted("attachment_storage_or_authority_unavailable"))
+        }
+    }
 }
 
 pub(crate) fn omitted(reason: &str) -> String {
@@ -204,14 +284,28 @@ pub(crate) async fn retain(
     mime: &str,
     bytes: &[u8],
 ) -> AppResult<String> {
+    retain_file(db, keys, chat, name, mime, bytes, None)
+        .await
+        .map(|(_, text)| text)
+}
+
+async fn retain_file(
+    db: &Database,
+    keys: &EncryptionKeys,
+    chat: &ChatAuthority,
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+    cma_readiness: Option<&str>,
+) -> AppResult<(bool, String)> {
     if eligible(Some(chat)).is_none() {
-        return Ok(omitted("live_owner_turn_required"));
+        return Ok((false, omitted("live_owner_turn_required")));
     }
     if bytes.len() > MAX_BYTES {
-        return Ok(omitted("file_exceeds_20_mib"));
+        return Ok((false, omitted("file_exceeds_20_mib")));
     }
     if bytes.is_empty() {
-        return Ok(omitted("empty_file"));
+        return Ok((false, omitted("empty_file")));
     }
     super::assistant_resource_service::require_live(db, chat).await?;
     let mut filter = super::assistant_resource_service::live_filter(chat)?;
@@ -224,13 +318,20 @@ pub(crate) async fn retain(
         .await?
         .is_none()
     {
-        return Ok(omitted("turn_attachment_limit_or_turn_ended"));
+        return Ok((false, omitted("turn_attachment_limit_or_turn_ended")));
     }
+    let name = uploads::safe_name(name);
+    let preview_kind = cma_readiness.filter(|readiness| *readiness == "video");
     let meta = TurnAttachment {
-        artifact: Default::default(),
+        artifact: crate::models::generated_artifact::Metadata {
+            filename: preview_kind.map(|_| name.clone()),
+            preview_kind: preview_kind.map(str::to_owned),
+            source: cma_readiness.map(|_| CMA_DOWNLOAD_SOURCE.to_owned()),
+            ..Default::default()
+        },
         id: Uuid::new_v4().to_string(),
         origin: "tool".into(),
-        label: uploads::safe_name(name),
+        label: name,
         // Old image readers select image/* without validating file metadata.
         // Non-text image types outside the legacy raster path are opaque files.
         content_type: if mime.is_empty()
@@ -249,7 +350,7 @@ pub(crate) async fn retain(
         image_inspection: Some(false),
     };
     let mut row = AssistantAttachment {
-        artifact: Default::default(),
+        artifact: meta.artifact.clone(),
         id: meta.id.clone(),
         origin: "tool".into(),
         user_id: chat.user_id.clone(),
@@ -320,16 +421,25 @@ pub(crate) async fn retain(
         Ok(true) => super::transaction_service::commit(&mut session).await?,
         Ok(false) => {
             session.abort_transaction().await?;
-            return Ok(omitted("turn_attachment_limit_or_turn_ended"));
+            return Ok((false, omitted("turn_attachment_limit_or_turn_ended")));
         }
         Err(error) => {
             let _ = session.abort_transaction().await;
             return Err(error);
         }
     }
-    Ok(format!(
-        "{}\nUse attachment_id with a file upload operation or nyx__attachment_read; never send file bytes or base64.",
-        json!({"attachment_id":meta.id,"name":meta.label,"type":meta.content_type,"size":meta.size})
+    let handle = json!({"attachment_id":meta.id,"name":meta.label,"type":meta.content_type,"size":meta.size});
+    if let Some(readiness) = cma_readiness {
+        let mut handle = handle;
+        handle["status"] = json!("attached");
+        handle["preview"] = json!(readiness);
+        return Ok((true, handle.to_string()));
+    }
+    Ok((
+        true,
+        format!(
+            "{handle}\nUse attachment_id with a file upload operation or nyx__attachment_read; never send file bytes or base64."
+        ),
     ))
 }
 
@@ -412,6 +522,36 @@ fn unavailable() -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cma_mp4_selection_requires_the_resolved_catalog_and_exact_download_route() {
+        let method = reqwest::Method::GET;
+        let path = "/api/v1/agents/agt_one/files/download";
+        let query = Some("path=reviews%2Ffile.MP4");
+        assert_eq!(
+            cma_mp4_name(Some("cma"), &method, path, query).as_deref(),
+            Some("file.MP4")
+        );
+        assert_eq!(cma_mp4_name(Some("custom"), &method, path, query), None);
+        assert_eq!(
+            cma_mp4_name(Some("cma"), &reqwest::Method::POST, path, query),
+            None
+        );
+        assert_eq!(
+            cma_mp4_name(
+                Some("cma"),
+                &method,
+                "/api/v1/agents/agt_one/files/content",
+                query
+            ),
+            None
+        );
+        assert_eq!(
+            cma_mp4_name(Some("cma"), &method, path, Some("path=a.mp4&path=b.mp4")),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn retention_claim_checks_server_time_after_preflight() {
         use crate::test_utils::connect_transaction_test_database;

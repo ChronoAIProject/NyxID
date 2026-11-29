@@ -124,6 +124,11 @@ function images(
         previewKind: attachment.preview_kind ?? undefined,
         size: attachment.size,
         expiresAt: attachment.expires_at ?? undefined,
+      } : attachment.origin === "tool" && attachment.preview_kind === "video" ? {
+        filename: attachment.filename ?? undefined,
+        previewKind: attachment.preview_kind,
+        size: attachment.size,
+        expiresAt: attachment.expires_at ?? undefined,
       } : {}),
       origin: attachment.origin || undefined,
       ...(attachment.image_input ? { imageInput: attachment.image_input } : {}),

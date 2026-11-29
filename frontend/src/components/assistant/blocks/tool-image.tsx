@@ -15,7 +15,11 @@ import type { ChatImage } from "@/lib/assistant/chat-types";
  */
 export function ToolImage({ image }: { readonly image: ChatImage }) {
   useUiTranslation();
-  if (image.origin === "generated_artifact" || (image.origin && !["tool", "user_upload"].includes(image.origin))) return <GeneratedAttachment attachment={image} />;
+  if (
+    image.origin === "generated_artifact" ||
+    (image.origin === "tool" && image.previewKind === "video") ||
+    (image.origin && !["tool", "user_upload"].includes(image.origin))
+  ) return <GeneratedAttachment attachment={image} />;
   if (image.expired) return <ExpiredAttachment />;
   return ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(image.contentType)
     ? <RasterAttachment image={image} />

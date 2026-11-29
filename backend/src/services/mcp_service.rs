@@ -8032,6 +8032,19 @@ async fn execute_tool_resolved_inner(
             .and_then(|value| value.to_str().ok()).unwrap_or_default().to_owned();
         let disposition = response.headers().get(reqwest::header::CONTENT_DISPOSITION)
             .and_then(|value| value.to_str().ok()).map(str::to_owned);
+        let cma_mp4 = super::assistant_tool_files::eligible(assistant_chat.as_ref())
+            .filter(|chat| exec_ctx.attachment_owner_key && super::generated_artifacts::eligible(chat))
+            .filter(|_| !is_generic_proxy_endpoint && response_body_limit.is_none())
+            .and_then(|chat| {
+                let name = super::assistant_tool_files::cma_mp4_name(
+                    target.catalog_slug.as_deref(), &method, &path, query.as_deref(),
+                )?;
+                Some((chat, name))
+            });
+        let cma_mp4 = match cma_mp4 {
+            Some((chat, name)) if matches!(super::assistant_cma_tools::chat_eligible(db, chat).await, Ok(true)) => Some(name),
+            _ => None,
+        };
         let file_chat = super::assistant_tool_files::eligible(assistant_chat.as_ref())
             .filter(|_| exec_ctx.attachment_owner_key && super::assistant_tool_files::candidate(status,&response_mime));
         let mut file_reservation = if file_chat.is_some()
@@ -8051,7 +8064,19 @@ async fn execute_tool_resolved_inner(
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.split(';').next().is_some_and(|mime|
                 mime.trim().eq_ignore_ascii_case("text/event-stream")));
-        let read = if let Some(agent) = cma_receipt_agent.filter(|_| (200..300).contains(&status) && is_sse) {
+        let cma_download_failed = cma_mp4.as_ref().and_then(|_| {
+            if !(200..300).contains(&status) { Some((status, "cma_file_download_failed")) }
+            else if status != 200 || super::content_type::normalize_content_type(&response_mime) != "application/octet-stream" {
+                Some((502, "cma_file_response_invalid"))
+            } else if response.content_length().is_some_and(|size| size > super::attachment_extraction::MAX_BYTES as u64) {
+                Some((413, "file_exceeds_20_mib"))
+            } else if file_reservation.is_none() { Some((503, "attachment_busy")) }
+            else { None }
+        });
+        let read = if let Some((receipt_status, reason)) = cma_download_failed {
+            let usage = mcp_artifact_usage(&[], 0, request_len, &target.service, &path, status);
+            Ok((ToolResponse::execution_receipt(receipt_status, super::assistant_tool_files::omitted(reason)), Some(usage)))
+        } else if let Some(agent) = cma_receipt_agent.filter(|_| (200..300).contains(&status) && is_sse) {
             match super::cma_operation::submission::read_receipt(
                 response.bytes_stream(), &agent, exec_ctx.response_body_limit.unwrap_or(64 * 1024),
             ).await {
@@ -8074,6 +8099,10 @@ async fn execute_tool_resolved_inner(
             let result: Result<_, reqwest::Error> = async {
                 while let Some(chunk) = response.chunk().await? {
                     received = received.saturating_add(chunk.len());
+                    if cma_mp4.is_some() && received > super::attachment_extraction::MAX_BYTES {
+                        file_reservation = None;
+                        break;
+                    }
                     let take = response_body_limit.map_or(chunk.len(), |limit| {
                         chunk.len().min(limit.saturating_add(1).saturating_sub(bytes.len()))
                     });
@@ -8085,6 +8114,15 @@ async fn execute_tool_resolved_inner(
                         file_reservation = None;
                         break;
                     }
+                }
+                if let Some(name) = cma_mp4 {
+                    let (receipt_status, text) = if let Some(reservation) = file_reservation.take() {
+                        super::assistant_tool_files::retain_cma_mp4(db, encryption_keys, chat, &name, bytes, reservation).await
+                    } else {
+                        (413, super::assistant_tool_files::omitted("file_exceeds_20_mib"))
+                    };
+                    let usage = mcp_artifact_usage(&[], received, request_len, &target.service, &path, status);
+                    return Ok((ToolResponse::execution_receipt(receipt_status, text), Some(usage)));
                 }
                 if file_reservation.is_some() {
                     let legacy_text = if std::str::from_utf8(&bytes).is_ok()

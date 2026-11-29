@@ -8,7 +8,7 @@ import { acquireGeneratedAttachment } from "@/lib/assistant/generated-attachment
 import { Button } from "@/components/ui/button";
 import type { ChatImage } from "@/lib/assistant/chat-types";
 
-/** Durable Sandbox files share one authenticated fetch for preview and download. */
+/** Private generated files share one authenticated fetch for preview and download. */
 export function GeneratedAttachment({
   attachment,
 }: {
@@ -65,12 +65,13 @@ export function GeneratedAttachment({
   }, [attachment.expiresAt]);
   const name = attachment.filename ?? "Generated file";
   const preview =
-    attachment.origin === "generated_artifact" &&
-    ((attachment.previewKind === "image" &&
+    ((attachment.origin === "generated_artifact" &&
+      attachment.previewKind === "image" &&
       ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(
         attachment.contentType,
       )) ||
-      (attachment.previewKind === "video" &&
+      ((attachment.origin === "generated_artifact" || attachment.origin === "tool") &&
+        attachment.previewKind === "video" &&
         attachment.contentType === "video/mp4"))
       ? attachment.previewKind
       : "download";

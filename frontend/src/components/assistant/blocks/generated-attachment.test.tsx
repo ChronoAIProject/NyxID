@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GeneratedAttachment } from "./generated-attachment";
+import { ToolImage } from "./tool-image";
 import { assistantHttp } from "@/lib/assistant/assistant-http";
 import { clearGeneratedAttachmentCache } from "@/lib/assistant/generated-attachment-cache";
 vi.mock("@/lib/assistant/assistant-http", () => ({ assistantHttp: vi.fn() }));
@@ -42,6 +43,12 @@ it("renders supported video controls and a download when preview decoding fails"
     "download",
     "movie.mp4",
   );
+});
+it("opens a verified CMA tool video through the private attachment route", async () => {
+  render(<ToolImage image={{ ...file, origin: "tool", resultVersion: undefined }} />);
+  expect(await screen.findByLabelText("Preview movie.mp4")).toHaveAttribute("controls");
+  expect(assistantHttp).toHaveBeenCalledWith(file.endpoint, expect.anything());
+  expect(screen.getByRole("link", { name: /Download/ })).toHaveAttribute("download", "movie.mp4");
 });
 it("falls back safely for future preview, MIME and origin values without fetching on mount", () => {
   const view = render(
