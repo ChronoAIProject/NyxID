@@ -41,7 +41,7 @@ These rules also apply to agent threads in group chats. Guest turns and shared-a
 
 **Overview**, **Access**, **Activity**, and **Settings and rules** are in the same place on every machine. A connected machine shows node operations in Activity and offers owner confirmation, saved-login typing and supported updater controls in Settings and rules. A NyxID-managed machine also shows its lifecycle events in Activity, its runtime policy in Settings and rules, and additional tabs for Jobs, Confirmations and Billing.
 
-**Sandboxes** is a separate sidebar entry for accounts with `assistant:cma-sandboxes` enabled. It shows personal CMA environments created through NyxID. Ask NyxBot to create one for a task, then use Sandboxes to inspect its allocation, rename it, pause, resume or retire it. Opening Sandboxes only displays the current inventory. Use Machines to choose a named computer and configure which agents can operate it.
+For a cloud task, ask NyxBot for the result in chat. NyxBot can reuse or create a CMA environment when the task needs one. Follow progress in the chat’s task card. To inspect or manage that specific environment, open **View execution → Environment**. If setup stopped before the task had an agent, owners with CMA Sandboxes enabled can search for **Sandboxes** to review their allocation and recovery options. Use **Machines** when you want an agent to work on a particular computer.
 
 ### Verify a browser task
 
@@ -1109,7 +1109,7 @@ Uploads use the shared HTTP cancellation path through response completion.
 
 ## Assistant workspace
 
-The assistant sidebar and mobile drawer include Machines and, when the account has CMA Sandboxes enabled, Sandboxes. Both NyxAgent and legacy assistant
+The assistant sidebar and mobile drawer include Machines. Both NyxAgent and legacy assistant
 engines use these workspace views inside `AssistantShell`.
 
 - `/assistant/automations` manages schedules and assistant webhooks; `setup`

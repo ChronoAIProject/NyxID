@@ -42,7 +42,6 @@ import { ChatKindIcon } from "@/components/assistant/nyxbot-channel-chats";
 import type { AssistantAgent, AssistantGroup } from "@/schemas/assistant-nyxagent";
 import {
   Activity,
-  Box,
   Building2,
   ChevronRight,
   ChevronsUpDown,
@@ -1099,7 +1098,6 @@ export function AssistantSidebar({
   );
   const counts = useAssistantWorkspaceCounts();
   const workspacePreview = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_PREVIEW);
-  const cmaEnabled = useFeature(FEATURE_FLAG.ASSISTANT_CMA_SANDBOXES);
   const pluginsActive = activeView === "plugins";
   const approvalsActive = activeView === "approvals";
   const [deleteTarget, setDeleteTarget] = useState<Conversation | undefined>();
@@ -1262,7 +1260,6 @@ export function AssistantSidebar({
               get label() { return translateUi("Machines"); },
               icon: MachinesGlyph,
             },
-            ...(cmaEnabled ? [{ view: "sandboxes", to: "/assistant/sandboxes", label: "Sandboxes", icon: Box }] as const : []),
           ] as const
         ).map((item) => (
           <Link
@@ -1531,13 +1528,11 @@ function SidebarRail({
 }) {
   useUiTranslation();
   const homeActive = agents ? Boolean(agents.homeActive) : false;
-  const cmaEnabled = useFeature(FEATURE_FLAG.ASSISTANT_CMA_SANDBOXES);
   const iconClass = (active: boolean) => cn("h-4 w-4", active && "text-nyx-secondary-400");
   const linkClass = (active: boolean) => cn(RAIL_BUTTON, active && "bg-overlay-strong text-foreground");
   const destinations = [
     { view: "automations", to: "/assistant/automations", get label() { return translateUi("Automations"); }, icon: AutomationsGlyph },
     { view: "machines", to: "/assistant/machines", get label() { return translateUi("Machines"); }, icon: MachinesGlyph },
-    ...(cmaEnabled ? [{ view: "sandboxes", to: "/assistant/sandboxes", label: "Sandboxes", icon: Box }] as const : []),
     { view: "plugins", to: "/assistant/plugins", label: "Plugins", icon: PluginsGlyph },
   ] as const;
   const liveAgents = (agents?.agents ?? []).filter((agent) => agent.status !== "destroyed");

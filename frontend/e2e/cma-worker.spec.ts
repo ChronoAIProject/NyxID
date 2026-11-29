@@ -423,12 +423,10 @@ for (const width of [1440, 390]) {
         /Your allocation stays in use until retirement is confirmed/,
       ),
     ).toBeVisible();
-    await expect(
-      environment.getByRole("button", {
-        name: "Retire environment",
-        exact: true,
-      }),
-    ).toBeDisabled();
+    await environment.getByRole("button", { name: "Retry retirement" }).click();
+    await expect(dialog).toBeVisible();
+    await expect(submit).toBeDisabled();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(
       page.getByText("Room for your next task", { exact: true }),
     ).toHaveCount(0);
@@ -541,6 +539,26 @@ for (const width of [1440, 390]) {
     expect(api.sockets).toEqual([]);
   });
 }
+
+test("keeps environment controls contextual and lets owners find recovery by name", async ({ page }) => {
+  const api = await cmaApi(page);
+  await page.goto(`/assistant/cma-agents/${agentId}`);
+  const environment = page.getByRole("link", { name: "Environment", exact: true });
+  await expect(environment).toHaveAttribute("href", `/assistant/sandboxes/${sandbox.id}`);
+
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  const search = page.getByRole("dialog", { name: "Search", exact: true });
+  const inventory = search.getByRole("option", { name: "Sandboxes", exact: true });
+  await expect(search.getByRole("option", { name: "Machines", exact: true })).toBeVisible();
+  await expect(inventory).toHaveCount(0);
+  await search.getByRole("combobox").fill("cloud");
+  await expect(inventory).toHaveCount(0);
+  await search.getByRole("combobox").fill("Sandbox");
+  await inventory.click();
+  await expect(page).toHaveURL(/\/assistant\/sandboxes$/);
+  await expect(page.getByRole("region", { name: `Environment ${sandbox.label}` })).toBeVisible();
+  expect(api.writes).toEqual([]);
+});
 
 test("feature-off direct routes make no CMA calls", async ({
   page,
