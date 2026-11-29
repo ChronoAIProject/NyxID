@@ -66,7 +66,9 @@ impl AppError {
             | Self::ServicePoolSlugTaken(_)
             | Self::ServicePoolMemberInvalid(_)
             | Self::AnonymousIncompatibleBilling(_) => true,
-            Self::InvocationDiagnostic { source, .. } => source.counts_for_refusal_throttle(),
+            Self::OperationScope { source, .. } | Self::InvocationDiagnostic { source, .. } => {
+                source.counts_for_refusal_throttle()
+            }
             Self::Unauthorized(_)
             | Self::OAuthAuthorityUnavailable
             | Self::SkillRead(_)
