@@ -983,6 +983,12 @@ a fixed notice only to an existing authorized owner thread. No
 public-manager readback is added. The implementation contract
 is in [NyxBot channel delivery](chat/09-nyxbot-orchestrator.md#channel-turn-delivery-after-the-provider-stream-closes).
 
+A Telegram NyxBot connection registers the bot's default route ID in
+`sources[].route_ids`. The relay signs the selected conversation route ID.
+Reusing the key on a second exact group route does not register that ID with
+the gateway. Owners can see this configuration before sending a group message.
+See [conversation routing](CHANNEL_BOT_RELAY.md#how-conversations-map-to-agents).
+
 ### Reconciling a retained relay source
 
 An existing conversation reader can pass the workflow's `source_event_id` to

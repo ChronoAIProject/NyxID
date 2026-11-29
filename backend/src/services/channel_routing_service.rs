@@ -12,6 +12,90 @@ use crate::errors::{AppError, AppResult};
 use crate::models::api_key::{ApiKey, COLLECTION_NAME as API_KEYS};
 use crate::models::channel_conversation::{COLLECTION_NAME, ChannelConversation};
 
+pub(crate) const TELEGRAM_OUTSIDE_SOURCE: &str = "telegram_group_route_outside_source";
+
+/// The create API historically defaulted an omitted chat type to "private".
+/// Telegram group and supergroup chat IDs are negative.
+fn exact_telegram_group(route: &ChannelConversation) -> bool {
+    route.is_active
+        && super::channel_platform::canonical_platform(&route.platform) == "telegram"
+        && !matches!(route.platform_conversation_id.as_str(), "" | "*")
+        && (matches!(
+            route.platform_conversation_type.as_str(),
+            "group" | "supergroup"
+        ) || (route.platform_conversation_type == "private"
+            && route
+                .platform_conversation_id
+                .parse::<i64>()
+                .is_ok_and(|id| id < 0)))
+}
+
+/// Project source restrictions for one owner's management response. Looking up
+/// the active bindings together also covers routes created before a bot linked.
+pub(crate) async fn telegram_route_warnings<'a>(
+    db: &mongodb::Database,
+    owner: &str,
+    routes: &'a [ChannelConversation],
+) -> std::collections::HashMap<&'a str, &'static str> {
+    use std::collections::{HashMap, HashSet};
+    #[derive(serde::Deserialize)]
+    struct Source {
+        channel_bot_id: String,
+        route_id: String,
+        route_api_key_id: String,
+    }
+    let candidates: Vec<_> = routes.iter().filter(|r| exact_telegram_group(r)).collect();
+    let bots: HashSet<_> = candidates
+        .iter()
+        .filter_map(|r| r.channel_bot_id.as_deref())
+        .collect();
+    if bots.is_empty() {
+        return HashMap::new();
+    }
+    let mut filter = telegram_gateway_source_filter(owner);
+    filter.insert("channel_bot_id", doc! {"$in": Vec::from_iter(bots)});
+    let sources = async {
+        db.collection::<Source>(crate::models::nyxbot_channel::COLLECTION_NAME)
+            .find(filter)
+            .projection(doc! {"_id":0, "channel_bot_id":1, "route_id":1, "route_api_key_id":1})
+            .await?
+            .try_collect::<Vec<_>>()
+            .await
+    }
+    .await;
+    let Ok(sources) = sources else {
+        // POST/PUT may already have committed. Report an unknown status without
+        // turning a completed mutation into a retryable failure.
+        return candidates
+            .into_iter()
+            .map(|r| (r.id.as_str(), "route_check_unavailable"))
+            .collect();
+    };
+    let registered: HashMap<_, _> = sources
+        .iter()
+        .map(|s| {
+            (
+                (s.channel_bot_id.as_str(), s.route_api_key_id.as_str()),
+                s.route_id.as_str(),
+            )
+        })
+        .collect();
+    candidates
+        .into_iter()
+        .filter_map(|r| {
+            let source =
+                registered.get(&(r.channel_bot_id.as_deref()?, r.agent_api_key_id.as_str()))?;
+            (*source != r.id).then_some((r.id.as_str(), TELEGRAM_OUTSIDE_SOURCE))
+        })
+        .collect()
+}
+
+pub(super) fn telegram_gateway_source_filter(owner: &str) -> bson::Document {
+    doc! {"transport":"gateway", "gateway_source":null, "route_id":{"$type":"string"},
+    "status":"active", "platform":"telegram", "$or":[{"bot_owner_id":owner},
+        {"bot_owner_id":null,"user_id":owner}]}
+}
+
 /// A resolved routing target: the conversation, the callback URL, and the
 /// API key ID to sign callbacks with.
 #[derive(Debug, Clone)]

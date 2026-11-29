@@ -508,6 +508,23 @@ graph TD
     AGENT --> CB[POST agent callback_url]
 ```
 
+An exact Telegram group route can reuse the connected NyxBot's gateway key.
+The gateway accepts callbacks for the route ID registered during connection.
+The exact group route has its own ID, so the gateway can refuse its callback
+after the relay records a match. To use the connected specialist, keep its
+registered default route and manage the group in NyxBot Channels. A group
+assigned to a separate agent uses that agent's callback.
+
+For personal owners and org admins, the conversation create, update, list and
+detail responses include `route_warning: "telegram_group_route_outside_source"`
+on an active exact group route with this mismatch. The check uses the current
+binding and applies to existing routes before the next inbound message. A
+failed binding read returns `route_check_unavailable` on candidate routes.
+`is_active` still controls relay matching. The bot detail page shows the
+warning in Conversation Routes. Its Health card displays the last recorded
+inbound outcome and the recovery advice from `GET /channel-bots/{id}/health`.
+Member and Viewer access follows the existing bot and conversation ACLs.
+
 ### Integration with Agent Isolation (PR #132)
 
 The callback URL lives on the **ApiKey** (the agent), not on individual conversation routes. When a user sets up an agent on NyxID (`nyxid api-key create --platform claude-code --callback-url "https://my-agent.example.com/webhook"`), they register the agent's callback URL as part of the agent configuration. Conversation routes then just say "send to this agent" -- NyxID already knows how to reach it.
