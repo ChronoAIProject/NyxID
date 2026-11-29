@@ -6,8 +6,8 @@ use crate::{
     models::machine_external_grant::{ExternalGrantBinding, MachineExternalGrant},
     mw::auth::AuthUser,
     services::machine_external_grant_service::{
-        self as grants, GrantSelection, GrantValidity, OAuthMachineServiceDisplay,
-        OAuthMachineStatus, SourceReference, ValidityReason,
+        self as grants, AppAuthorization, GrantSelection, GrantValidity,
+        OAuthMachineServiceDisplay, OAuthMachineStatus, SourceReference, ValidityReason,
     },
 };
 use axum::{
@@ -148,6 +148,8 @@ pub struct GrantReadResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth_machine_status: Option<OAuthMachineStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<AppAuthorization>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth_machine_services: Option<BTreeMap<String, OAuthMachineServiceDisplay>>,
 }
 
@@ -164,6 +166,7 @@ impl GrantReadResponse {
             grant_valid: validity.grant.valid,
             grant_validity_reason: validity.grant.reason,
             source_and_grant_valid: validity.combined,
+            authorization: oauth_machine_status.map(Into::into),
             oauth_machine_status,
             oauth_machine_services: None,
         }
