@@ -117,18 +117,19 @@ pub(crate) fn trusted(catalog: Option<&DownstreamService>, endpoint: &McpToolEnd
         .ok()
         .and_then(|inputs| inputs.into_iter().find(|input| input.name == OPERATION))
         .is_some_and(|expected| {
-            lark_attachment_tool::inputs(endpoint)
-                == lark_attachment_tool::inputs(&McpToolEndpoint {
-                    method: expected.method,
-                    path: expected.path,
-                    parameters: expected.parameters,
-                    target_id: expected.target_id,
-                    request_content_type: expected.request_content_type,
-                    request_body_schema: expected.request_body_schema,
-                    request_body_required: expected.request_body_required,
-                    async_operation: expected.async_operation,
-                    ..Default::default()
-                })
+            expected.response == endpoint.response
+                && lark_attachment_tool::inputs(endpoint)
+                    == lark_attachment_tool::inputs(&McpToolEndpoint {
+                        method: expected.method,
+                        path: expected.path,
+                        parameters: expected.parameters,
+                        target_id: expected.target_id,
+                        request_content_type: expected.request_content_type,
+                        request_body_schema: expected.request_body_schema,
+                        request_body_required: expected.request_body_required,
+                        async_operation: expected.async_operation,
+                        ..Default::default()
+                    })
         })
 }
 
@@ -671,7 +672,48 @@ fn extra_query(
     base: &str,
     download_path: &str,
     file_url: Option<&str>,
+    record_extra: Option<&Value>,
 ) -> AppResult<Option<String>> {
+    let url_context = url_permission(base, download_path, file_url)?;
+    let record_context = match record_extra {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(decode_permission(value)?),
+        Some(value @ Value::Object(_)) if value.to_string().len() <= EXTRA_LIMIT => {
+            Some(permission(value)?)
+        }
+        _ => return Err(provider_invalid()),
+    };
+    if let (Some(url), Some(record)) = (&url_context, &record_context)
+        && url != record
+    {
+        return Err(provider_invalid());
+    }
+    Ok(url_context
+        .or(record_context)
+        .map(|context| query_pair("extra", &json!({"bitablePerm":context}).to_string())))
+}
+
+fn permission(value: &Value) -> AppResult<Value> {
+    value
+        .get("bitablePerm")
+        .filter(|value| value.is_object())
+        .cloned()
+        .ok_or_else(provider_invalid)
+}
+
+fn decode_permission(extra: &str) -> AppResult<Value> {
+    if extra.len() > EXTRA_LIMIT {
+        return Err(provider_invalid());
+    }
+    let value = serde_json::from_str(extra).map_err(|_| provider_invalid())?;
+    permission(&value)
+}
+
+fn url_permission(
+    base: &str,
+    download_path: &str,
+    file_url: Option<&str>,
+) -> AppResult<Option<Value>> {
     let Some(file_url) = file_url else {
         return Ok(None);
     };
@@ -695,18 +737,10 @@ fn extra_query(
     let Some(extra) = extras.next() else {
         return Ok(None);
     };
-    if extras.next().is_some() || extra.len() > EXTRA_LIMIT {
+    if extras.next().is_some() {
         return Err(provider_invalid());
     }
-    let value: Value = serde_json::from_str(&extra).map_err(|_| provider_invalid())?;
-    let permission = value
-        .get("bitablePerm")
-        .filter(|value| value.is_object())
-        .ok_or_else(provider_invalid)?;
-    Ok(Some(query_pair(
-        "extra",
-        &json!({"bitablePerm":permission}).to_string(),
-    )))
+    decode_permission(&extra).map(Some)
 }
 
 #[derive(Clone, Copy)]
@@ -833,7 +867,12 @@ pub(crate) async fn execute(
         return Err(file_too_large());
     }
     let download_path = format!("/drive/v1/medias/{file_token}/download");
-    let query = extra_query(&connection.base, &download_path, file["url"].as_str())?;
+    let query = extra_query(
+        &connection.base,
+        &download_path,
+        file["url"].as_str(),
+        file.get("extra"),
+    )?;
     drop(record);
     let response = transport
         .get(&effect, &download_path, query.as_deref())
@@ -893,10 +932,10 @@ mod tests {
         let query = query_pair("extra", &extra.to_string());
         let official = format!("{base}{path}?{query}");
         assert_eq!(
-            extra_query(base, path, Some(&official)).unwrap(),
+            extra_query(base, path, Some(&official), None).unwrap(),
             Some(query.clone())
         );
-        assert_eq!(extra_query(base, path, None).unwrap(), None);
+        assert_eq!(extra_query(base, path, None, None).unwrap(), None);
         for url in [
             official.replace("open.larksuite.com", "files.invalid"),
             official.replace("fileSelected", "fileOther"),
@@ -905,11 +944,39 @@ mod tests {
             format!("{official}#private"),
             format!("{base}{path}?extra=%7B%22other%22%3Atrue%7D"),
         ] {
-            let error = extra_query(base, path, Some(&url)).unwrap_err();
+            let error = extra_query(base, path, Some(&url), None).unwrap_err();
             let text = error.to_string();
             assert!(text.contains("LARK_INVALID_RESPONSE"));
             assert!(!text.contains("fileSelected"));
             assert!(!text.contains("files.invalid"));
+        }
+    }
+
+    #[test]
+    fn provider_record_extra_supports_object_or_encoded_json_and_must_agree_with_url() {
+        let base = "https://open.feishu.cn/open-apis";
+        let path = "/drive/v1/medias/fileSelected/download";
+        let record = json!({"bitablePerm":{"tableId":"fixture","revision":2}});
+        let encoded_record = Value::String(record.to_string());
+        let query = query_pair("extra", &record.to_string());
+        let official = format!("{base}{path}?{query}");
+        for extra in [&record, &encoded_record] {
+            assert_eq!(
+                extra_query(base, path, None, Some(extra)).unwrap(),
+                Some(query.clone())
+            );
+            assert_eq!(
+                extra_query(base, path, Some(&official), Some(extra)).unwrap(),
+                Some(query.clone())
+            );
+        }
+        for invalid in [
+            json!({"bitablePerm":{"tableId":"different"}}),
+            json!({"bitablePerm":true}),
+            json!({"bitablePerm":{"oversized":"x".repeat(EXTRA_LIMIT)}}),
+            json!("x".repeat(EXTRA_LIMIT + 1)),
+        ] {
+            assert!(extra_query(base, path, Some(&official), Some(&invalid)).is_err());
         }
     }
 
@@ -943,6 +1010,10 @@ mod tests {
             endpoint.parameters = None;
             assert!(!trusted(Some(&catalog), &endpoint));
             endpoint.parameters = row.parameters;
+            endpoint.response.binary_artifact = Some(true);
+            assert!(!trusted(Some(&catalog), &endpoint));
+            endpoint.response = row.response;
+            assert!(trusted(Some(&catalog), &endpoint));
             catalog.slug.push_str("-bot");
             assert!(!trusted(Some(&catalog), &endpoint));
         }

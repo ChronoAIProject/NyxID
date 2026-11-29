@@ -527,8 +527,11 @@ Give the tool `app_token`, `table_id`, `record_id` and `field_id`. Omit
 token of one file in that field. NyxID reads the field schema and record on
 each call, verifies attachment field type and membership, then uses the
 selected file's media token and provider permission context to download it
-through the same connection. The operation accepts fixed resource identifiers.
-There is no caller-supplied download URL, permission context or redirect.
+through the same connection. NyxID accepts a bounded `bitablePerm` object
+from the provider's official media URL or the attachment's `extra` metadata.
+If both carry a permission context, they must agree. A caller supplies fixed
+resource identifiers. The download uses the official host and path with
+redirects disabled.
 
 The result contains `file_name`, `mime_type`, `size` in bytes, untrusted
 document `text`, `page`, `total_pages`, `chunk`, `total_chunks`, `has_more`
