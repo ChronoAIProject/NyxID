@@ -122,11 +122,34 @@ pub(crate) async fn execute(
     ))
     .await?
     {
+        if refusal["status"] == "used" && refusal["code"] == "acknowledgement_used" {
+            // A direct call and a meta call may race on the same exact card.
+            // Its consumer can still be acquiring the MongoDB dispatch claim.
+            let db = transaction_service::durable_database(&state.db);
+            let mut current = owned(&db, &row.user_id, &row.id).await?;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while current.state == TransferState::Reviewed
+                && current.confirmation == row.confirmation
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                current = owned(&db, &row.user_id, &row.id).await?;
+            }
+            if current.state != TransferState::Reviewed {
+                return Ok(ResultBody::Receipt(wait_for_receipt(&db, current).await?));
+            }
+        }
         if let Some(object) = refusal.as_object_mut() {
             object.retain(|key, _| {
                 matches!(
                     key.as_str(),
-                    "status" | "error" | "code" | "acknowledgement_id" | "kind" | "instructions"
+                    "status"
+                        | "error"
+                        | "code"
+                        | "acknowledgement_id"
+                        | "kind"
+                        | "instructions"
+                        | "review_path"
                 )
             });
         }

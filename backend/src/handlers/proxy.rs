@@ -13593,7 +13593,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             start_node_executor_with_credentials(state.clone(), &node, credentials, 3).await;
         state.node_ws_manager.record_capabilities(
             &node.id,
-            &NodeCapabilitiesMsg {
+            &crate::services::node_ws_manager::NodeCapabilitiesMsg {
                 http_signature_v2: true,
                 ..Default::default()
             },

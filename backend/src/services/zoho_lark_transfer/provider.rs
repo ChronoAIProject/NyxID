@@ -73,6 +73,9 @@ impl Leg {
     }
 
     fn refusal(self, error: AppError) -> AppError {
+        if matches!(error, AppError::NodeHttpSignatureUnsupported) {
+            return error;
+        }
         if matches!(
             error.status_code(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
@@ -383,8 +386,11 @@ fn safe_filename(name: &str) -> bool {
 
 fn parse_zoho_metadata(body: &[u8], scope: &TransferScope) -> AppResult<(String, usize)> {
     let result: ZohoMetadata = serde_json::from_slice(body).map_err(|_| Leg::Zoho.unavailable())?;
-    if result.status.code != 200 {
+    if matches!(result.status.code, 400 | 401 | 403 | 404) {
         return Err(Leg::Zoho.denied());
+    }
+    if result.status.code != 200 {
+        return Err(Leg::Zoho.unavailable());
     }
     let data = result
         .data
@@ -449,6 +455,16 @@ struct LarkResult<T> {
     data: Option<T>,
 }
 
+impl<T> LarkResult<T> {
+    fn permitted(self) -> AppResult<T> {
+        match self.code {
+            0 => self.data.ok_or_else(|| Leg::Lark.unavailable()),
+            1061003 | 1061004 | 1061041 | 1061044 | 1061073 | 1061500 => Err(Leg::Lark.denied()),
+            _ => Err(Leg::Lark.unavailable()),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct LarkPreparation {
     upload_id: String,
@@ -483,9 +499,7 @@ async fn folder_visible(
     let bytes = metadata_body(Leg::Lark, response, MAX_METADATA_BYTES).await?;
     let result: LarkResult<serde::de::IgnoredAny> =
         serde_json::from_slice(&bytes).map_err(|_| Leg::Lark.unavailable())?;
-    if result.code != 0 || result.data.is_none() {
-        return Err(Leg::Lark.denied());
-    }
+    result.permitted()?;
     Ok(())
 }
 
@@ -540,8 +554,8 @@ async fn verify_upload_permission(
     let bytes = metadata_body(Leg::Lark, response, MAX_RECEIPT_BYTES).await?;
     let result: LarkResult<LarkPreparation> =
         serde_json::from_slice(&bytes).map_err(|_| Leg::Lark.unavailable())?;
-    if result.code != 0 || !result.data.is_some_and(|data| valid_token(&data.upload_id)) {
-        return Err(Leg::Lark.denied());
+    if !valid_token(&result.permitted()?.upload_id) {
+        return Err(Leg::Lark.unavailable());
     }
     Ok(())
 }

@@ -99,15 +99,53 @@ async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt(
         "acknowledgement_invalid"
     );
     assert!(vendor.uploads.lock().unwrap().is_empty());
-    let final_receipt = result(call(&f, &auth, TOOL, approved.clone()).await, false).await;
+    let (direct, meta) = tokio::join!(
+        direct_call(&f, &auth, TOOL, approved.clone()),
+        call(&f, &auth, TOOL, approved.clone())
+    );
+    let final_receipt = result(meta, false).await;
     assert_eq!(final_receipt["status"], "succeeded", "{final_receipt}");
     assert_eq!(final_receipt.as_object().unwrap().len(), 2);
+    assert_eq!(result(direct, false).await, final_receipt);
     assert_eq!(
         result(direct_call(&f, &auth, TOOL, approved).await, false).await,
         final_receipt
     );
     assert_eq!(vendor.downloads.load(Ordering::SeqCst), 1);
     assert_eq!(vendor.uploads.lock().unwrap().len(), 1);
+    let mut denied = json!({"selection":selection});
+    denied["selection"]["destination_folder_token"] = json!("folder_denied");
+    let pending = result(direct_call(&f, &auth, TOOL, denied.clone()).await, true).await;
+    let denied_id = pending["acknowledgement_id"].as_str().unwrap();
+    acks::decide(&f.state.db, &f.owner, &f.row.id, denied_id, false)
+        .await
+        .unwrap();
+    denied["acknowledgement_id"] = json!(denied_id);
+    let denied_reply = result(call(&f, &auth, TOOL, denied).await, true).await;
+    assert_eq!(denied_reply["status"], "denied");
+    let mut halted = json!({"selection":selection});
+    halted["selection"]["destination_folder_token"] = json!("folder_lost");
+    let pending = result(call(&f, &auth, TOOL, halted.clone()).await, true).await;
+    let id = pending["acknowledgement_id"].as_str().unwrap();
+    acks::decide(&f.state.db, &f.owner, &f.row.id, id, true)
+        .await
+        .unwrap();
+    halted["acknowledgement_id"] = json!(id);
+    let conversations = f.state.db.collection::<mongodb::bson::Document>(
+        crate::models::assistant_conversation::COLLECTION_NAME,
+    );
+    for update in [
+        doc! {"active_turn.stop_requested":true},
+        doc! {"active_turn.stop_requested":false,"active_turn.lease_expires_at":bson::DateTime::from_millis(0)},
+    ] {
+        conversations
+            .update_one(doc! {"_id":&f.row.id}, doc! {"$set":update})
+            .await
+            .unwrap();
+        let _refusal = result(call(&f, &auth, TOOL, halted.clone()).await, true).await;
+        assert_eq!(vendor.downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(vendor.uploads.lock().unwrap().len(), 1);
+    }
     for collection in [
         "assistant_messages",
         "assistant_acknowledgements",
