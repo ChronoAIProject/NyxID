@@ -403,18 +403,22 @@ pub async fn create(
         .start_session()
         .await?
         .start_transaction()
-        .and_run2(async |session| {
-            transactions::transaction_result(
+        .and_run(
+            (db, owner, group_id, &task_id, &input, &digest, &coordinator),
+            |session, context| {
+                Box::pin(async move {
+                    let &(db, owner, group_id, task_id, input, digest, coordinator) = &*context;
+                    transactions::transaction_result(
                 async {
                     super::erasure_admission::fence_in_session(db, owner, session).await?;
                     let group = group_in_session(db, owner, group_id, session).await?;
                     if let Some(existing) = db
                         .collection::<GroupTask>(COLLECTION_NAME)
-                        .find_one(filter(owner, group_id, &task_id))
+                        .find_one(filter(owner, group_id, task_id))
                         .session(&mut *session)
                         .await?
                     {
-                        if existing.create_digest != digest {
+                        if existing.create_digest.as_str() != digest.as_str() {
                             return Err(conflict(
                                 "This request_id belongs to a different group task",
                             ));
@@ -520,7 +524,9 @@ pub async fn create(
                 }
                 .await,
             )
-        })
+                })
+            },
+        )
         .await
         .map_err(transactions::map_transaction_error)
 }
@@ -586,70 +592,77 @@ pub async fn update(
         .start_session()
         .await?
         .start_transaction()
-        .and_run2(async |session| {
-            transactions::transaction_result(
-                async {
-                    super::erasure_admission::fence_in_session(db, owner, session).await?;
-                    group_in_session(db, owner, group, session).await?;
-                    let mut task = read_task(db, owner, group, task_id, session).await?;
-                    if let Some(action) = input.action {
-                        let (status, label) = match action {
-                            TaskAction::Cancel => (TaskStatus::Cancelled, "cancelled"),
-                            TaskAction::Complete => (TaskStatus::Completed, "marked complete"),
-                        };
-                        if task.status == status {
-                            return Ok(task);
+        .and_run((db, owner, group, task_id, &input), |session, context| {
+            Box::pin(async move {
+                let &(db, owner, group, task_id, input) = &*context;
+                transactions::transaction_result(
+                    async {
+                        super::erasure_admission::fence_in_session(db, owner, session).await?;
+                        group_in_session(db, owner, group, session).await?;
+                        let mut task = read_task(db, owner, group, task_id, session).await?;
+                        if let Some(action) = input.action {
+                            let (status, label) = match action {
+                                TaskAction::Cancel => (TaskStatus::Cancelled, "cancelled"),
+                                TaskAction::Complete => (TaskStatus::Completed, "marked complete"),
+                            };
+                            if task.status == status {
+                                return Ok(task);
+                            }
+                            if task.status.terminal() {
+                                return Err(conflict("This group task is already closed"));
+                            }
+                            let receipt = post(
+                                db,
+                                &task,
+                                None,
+                                &format!("Owner {label} group task {}.", task.id),
+                                Vec::new(),
+                                session,
+                            )
+                            .await?;
+                            finish(&mut task, status, TerminalActor::Owner, receipt);
+                            clear_jobs(db, &task, None, session).await?;
+                        } else {
+                            let due = input
+                                .due_at
+                                .map(|at| date(at).to_chrono())
+                                .unwrap_or(task.due_at);
+                            let timezone = input.timezone.as_deref().unwrap_or(&task.timezone);
+                            if due == task.due_at && timezone == task.timezone {
+                                return Ok(task);
+                            }
+                            if task.status.terminal() || task.deadline_checked_at.is_some() {
+                                return Err(conflict(
+                                    "Deadline can be edited before the check runs",
+                                ));
+                            }
+                            valid_deadline(due)?;
+                            task.due_at = due;
+                            task.timezone = timezone.to_owned();
+                            task.updated_at = Utc::now();
+                            task.deadline_revision =
+                                task.deadline_revision.checked_add(1).ok_or_else(|| {
+                                    AppError::Internal(
+                                        "Group task deadline revision exhausted".into(),
+                                    )
+                                })?;
+                            clear_jobs(db, &task, Some(JobRole::Deadline), session).await?;
+                            queue(
+                                db,
+                                &task,
+                                JobRole::Deadline,
+                                &task.coordinator_agent_id,
+                                session,
+                            )
+                            .await?;
                         }
-                        if task.status.terminal() {
-                            return Err(conflict("This group task is already closed"));
-                        }
-                        let receipt = post(
-                            db,
-                            &task,
-                            None,
-                            &format!("Owner {label} group task {}.", task.id),
-                            Vec::new(),
-                            session,
-                        )
-                        .await?;
-                        finish(&mut task, status, TerminalActor::Owner, receipt);
-                        clear_jobs(db, &task, None, session).await?;
-                    } else {
-                        let due = input
-                            .due_at
-                            .map(|at| date(at).to_chrono())
-                            .unwrap_or(task.due_at);
-                        let timezone = input.timezone.as_deref().unwrap_or(&task.timezone);
-                        if due == task.due_at && timezone == task.timezone {
-                            return Ok(task);
-                        }
-                        if task.status.terminal() || task.deadline_checked_at.is_some() {
-                            return Err(conflict("Deadline can be edited before the check runs"));
-                        }
-                        valid_deadline(due)?;
-                        task.due_at = due;
-                        task.timezone = timezone.to_owned();
-                        task.updated_at = Utc::now();
-                        task.deadline_revision =
-                            task.deadline_revision.checked_add(1).ok_or_else(|| {
-                                AppError::Internal("Group task deadline revision exhausted".into())
-                            })?;
-                        clear_jobs(db, &task, Some(JobRole::Deadline), session).await?;
-                        queue(
-                            db,
-                            &task,
-                            JobRole::Deadline,
-                            &task.coordinator_agent_id,
-                            session,
-                        )
-                        .await?;
+                        save(db, &task, session).await?;
+                        audit(db, &task, "group_task_owner_updated", None, session).await?;
+                        Ok(task)
                     }
-                    save(db, &task, session).await?;
-                    audit(db, &task, "group_task_owner_updated", None, session).await?;
-                    Ok(task)
-                }
-                .await,
-            )
+                    .await,
+                )
+            })
         })
         .await
         .map_err(transactions::map_transaction_error)
@@ -711,10 +724,11 @@ pub(crate) async fn receipt(
             "A receipt needs 1 to 3200 characters of group-visible text",
         ));
     }
-    db.client().start_session().await?.start_transaction().and_run2(async |session| {
+    db.client().start_session().await?.start_transaction().and_run((db, chat, task_id.as_str(), turn_id, text.as_str(), &receipt), |session, context| Box::pin(async move {
+            let &(db, chat, task_id, turn_id, text, receipt) = &*context;
         transactions::transaction_result(async {
             let task = db.collection::<GroupTask>(COLLECTION_NAME)
-                .find_one(doc! {"_id": &task_id, "user_id": &chat.user_id})
+                .find_one(doc! {"_id": task_id, "user_id": &chat.user_id})
                 .session(&mut *session).await?.ok_or_else(not_found)?;
             let group = group_in_session(db, &chat.user_id, &task.group_id, session).await?;
             let agent = group_agent(db, &group, &chat.agent_id, session).await?;
@@ -733,7 +747,7 @@ pub(crate) async fn receipt(
             }
             super::erasure_admission::fence_in_session(db, &task.user_id, session).await?;
             let mut task = task;
-            let receipt_id = match &receipt {
+            let receipt_id = match receipt {
                 Receipt::Deliver { .. } => {
                     let index = task.assignees.iter().position(|assignment| assignment.agent_id == chat.agent_id &&
                         bound(assignment.binding.as_ref(), chat, turn_id)).ok_or_else(receipt_refusal)?;
@@ -797,7 +811,7 @@ pub(crate) async fn receipt(
             audit(db, &task, "group_task_receipt_recorded", Some(&agent.id), session).await?;
             Ok(receipt_id)
         }.await)
-    }).await.map_err(transactions::map_transaction_error)
+    })).await.map_err(transactions::map_transaction_error)
 }
 
 #[derive(Clone)]
@@ -1049,41 +1063,51 @@ pub(crate) async fn refuse(
         .start_session()
         .await?
         .start_transaction()
-        .and_run2(async |session| {
-            transactions::transaction_result(
-                async {
-                    if !job.consume(db, session).await? {
-                        return Ok(());
-                    }
-                    let mut task =
-                        match read_task(db, &job.owner, &job.group, &job.task_id, session).await {
+        .and_run((db, job, disposition), |session, context| {
+            Box::pin(async move {
+                let &(db, job, disposition) = &*context;
+                transactions::transaction_result(
+                    async {
+                        if !job.consume(db, session).await? {
+                            return Ok(());
+                        }
+                        let mut task = match read_task(
+                            db,
+                            &job.owner,
+                            &job.group,
+                            &job.task_id,
+                            session,
+                        )
+                        .await
+                        {
                             Ok(task) => task,
                             Err(AppError::NotFound(_)) => return Ok(()),
                             Err(error) => return Err(error),
                         };
-                    let now = Utc::now();
-                    if !job.active(&task, now) {
-                        return Ok(());
+                        let now = Utc::now();
+                        if !job.active(&task, now) {
+                            return Ok(());
+                        }
+                        super::erasure_admission::fence_in_session(db, &job.owner, session).await?;
+                        if job.role == JobRole::Deadline {
+                            record_deadline(&mut task, disposition, now);
+                        } else {
+                            task.status = TaskStatus::Stalled;
+                            task.updated_at = now;
+                        }
+                        save(db, &task, session).await?;
+                        audit(
+                            db,
+                            &task,
+                            "group_task_turn_unavailable",
+                            Some(&job.agent),
+                            session,
+                        )
+                        .await
                     }
-                    super::erasure_admission::fence_in_session(db, &job.owner, session).await?;
-                    if job.role == JobRole::Deadline {
-                        record_deadline(&mut task, disposition, now);
-                    } else {
-                        task.status = TaskStatus::Stalled;
-                        task.updated_at = now;
-                    }
-                    save(db, &task, session).await?;
-                    audit(
-                        db,
-                        &task,
-                        "group_task_turn_unavailable",
-                        Some(&job.agent),
-                        session,
-                    )
-                    .await
-                }
-                .await,
-            )
+                    .await,
+                )
+            })
         })
         .await
         .map_err(transactions::map_transaction_error)
