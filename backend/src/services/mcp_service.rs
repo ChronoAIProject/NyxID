@@ -1845,11 +1845,13 @@ async fn load_user_tools_with_grants(
             (generic_proxy_endpoints(endpoint_label), true, false)
         };
         let mut published = published;
-        // Even an unusable override that falls back to template rows must not
-        // advertise attachment authority through an instance-mounted spec.
+        // A failed mount can fall back to stored catalog rows. Preserve a
+        // catalog image publisher there so the merge below can rebind its row.
         if user_spec_url.is_some() {
             for endpoint in &mut published.endpoints {
-                endpoint.attachment_input = super::lark_attachment_tool::untrusted(endpoint);
+                if !super::image_publication::candidate(endpoint) {
+                    endpoint.attachment_input = super::lark_attachment_tool::untrusted(endpoint);
+                }
             }
         }
         if let Some(catalog_id) = us.catalog_service_id.as_deref() {
@@ -2137,13 +2139,21 @@ async fn fetch_and_parse_user_spec(
     owner_id: &str,
 ) -> AppResult<ParsedMcpEndpoints> {
     let spec = api_docs_service::fetch_spec_json_scoped(spec_url, owner_id).await?;
-    let parsed = openapi_parser::parse_openapi_spec_for_url(&spec, spec_url)?;
+    let mut parsed = openapi_parser::parse_openapi_spec_for_url(&spec, spec_url)?;
+    let hosted = api_docs_service::hosted_catalog_spec_for_url(spec_url)?
+        .filter(|hosted| hosted.as_ref() == spec.as_ref());
+    if hosted.is_some() {
+        // The hosted image publisher is implemented by NyxID. Only its
+        // published catalog row can supply the operation during discovery.
+        parsed.retain(|ep| {
+            !(ep.name == super::image_publication::OPERATION
+                && ep.path == super::image_publication::PATH)
+        });
+    }
     let mut endpoints = parsed_endpoints_to_mcp(parsed);
     // Async contracts come only from the exact compiled overlay; a different
     // document at a lookalike hosted URL never supplies NyxID extensions.
-    if let Some(hosted) = super::api_docs_service::hosted_catalog_spec_for_url(spec_url)?
-        .filter(|hosted| hosted.as_ref() == spec.as_ref())
-    {
+    if let Some(hosted) = hosted {
         for endpoint in &mut endpoints.endpoints {
             if let Some(value) = hosted["paths"][&endpoint.path]
                 [endpoint.method.to_ascii_lowercase()]
@@ -3546,6 +3556,11 @@ pub(crate) fn build_input_schema(endpoint: &McpToolEndpoint) -> serde_json::Valu
             .insert("required".into(), serde_json::Value::Array(required));
     }
 
+    if super::image_publication::candidate(endpoint) {
+        schema["properties"]["author"] = serde_json::json!({"type": "string", "description": "Personal profile or organization author identifier for this connection."});
+        schema["properties"]["company"]["description"] =
+            serde_json::json!("Legacy alias for author.");
+    }
     if super::lark_im_tool::kind(endpoint).is_some()
         && let Some(body) = &endpoint.request_body_schema
     {
@@ -4893,7 +4908,20 @@ pub fn prepare_chat_proxy_tool_call<'a>(
 ) -> futures::future::BoxFuture<'a, AppResult<PreparedProxyCall>> {
     Box::pin(async move {
         if super::image_publication::candidate(endpoint) {
-            let mut prepared = prepare_proxy_tool_call_inner(service, endpoint, args)?;
+            // Normalize the chat alias to the original published wire contract.
+            // Existing draft, approval, and operation-generation fences stay valid.
+            let mut args = args.clone();
+            if let Some(obj) = args.as_object_mut()
+                && let Some(author) = obj.remove("author")
+            {
+                if !author.is_string()
+                    || obj.get("company").is_some_and(|company| company != &author)
+                {
+                    return Err(super::image_publication::refused("author"));
+                }
+                obj.insert("company".into(), author);
+            }
+            let mut prepared = prepare_proxy_tool_call_inner(service, endpoint, &args)?;
             prepared.authorize_agent_operations(scopes, service, endpoint)?;
             let input = serde_json::from_slice(prepared.body.as_deref().unwrap_or_default())
                 .map_err(|_| super::image_publication::refused("arguments"))?;
