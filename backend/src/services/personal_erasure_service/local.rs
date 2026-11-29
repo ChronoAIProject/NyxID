@@ -253,6 +253,7 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             m::assistant_tool_result::COLLECTION_NAME,
             doc! {"$or":[{"user_id":owner},{"actor_id":owner}]},
         ),
+        (m::zoho_lark_transfer::COLLECTION_NAME, doc! {"user_id":owner}),
         (m::lark_base_write::COLLECTION_NAME, doc! {"user_id":owner}),
         (
             m::image_publication::COLLECTION_NAME,

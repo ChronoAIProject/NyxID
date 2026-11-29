@@ -3375,6 +3375,15 @@ async fn dispatch_tools_call(
         ))
         .await;
     }
+    if tool_name == crate::services::zoho_lark_transfer::chat::TOOL {
+        return Box::pin(handle_archive_zoho(
+            state,
+            auth,
+            &arguments,
+            request.id.clone(),
+        ))
+        .await;
+    }
     let mut auto_allowed = None;
     if tool_name.starts_with("nyx__")
         && !matches!(
@@ -5484,6 +5493,32 @@ async fn handle_account_tool(
     tool_result(request_id, &result.value.to_string(), result.is_error)
 }
 
+async fn handle_archive_zoho(
+    state: &AppState,
+    auth: &McpAuthContext,
+    args: &serde_json::Value,
+    id: Option<serde_json::Value>,
+) -> Response {
+    use crate::services::zoho_lark_transfer::chat;
+    let outcome = async {
+        let user = build_permission_dispatch_auth(auth, auth.api_key_credential_id.clone())?;
+        Box::pin(chat::execute(state, &user, args)).await
+    }
+    .await;
+    match outcome {
+        Ok(chat::ResultBody::Card(card)) => tool_result(id, &card.to_string(), true),
+        Ok(chat::ResultBody::Receipt(receipt)) => {
+            tool_result(id, &serde_json::json!(receipt).to_string(), false)
+        }
+        Err(error) => tool_result(
+            id,
+            &serde_json::json!({"error":error.error_key(),"message":error.response_body().message})
+                .to_string(),
+            true,
+        ),
+    }
+}
+
 async fn handle_artifact_delivery(
     state: &AppState,
     auth: &McpAuthContext,
@@ -5854,6 +5889,9 @@ async fn handle_meta_call_tool(
         update_activity_label(state, auth, tool_name).await;
     }
 
+    if tool_name == crate::services::zoho_lark_transfer::chat::TOOL {
+        return Box::pin(handle_archive_zoho(state, auth, &inner_args, request_id)).await;
+    }
     if crate::services::machine_tools::is_tool(tool_name) {
         return handle_machine_tool(state, auth, tool_name, inner_args, request_id).await;
     }
@@ -6350,6 +6388,9 @@ async fn chat_native_definitions(
     chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
 ) -> Vec<mcp_service::McpToolDefinition> {
     let mut tools = Box::pin(machine_discovery_definitions(state, chat)).await;
+    if crate::services::zoho_lark_transfer::chat::available(chat) {
+        tools.push(crate::services::zoho_lark_transfer::chat::definition());
+    }
     tools.push(crate::services::assistant_upload_service::definition());
     tools.push(crate::services::assistant_upload_service::list_definition());
     tools.push(crate::services::assistant_nyxagent::conversation_history_definition());

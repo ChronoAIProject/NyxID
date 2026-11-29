@@ -403,6 +403,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "lark_base_write_photos" => {
             roundtrip::<crate::models::lark_base_write_photo::LarkBaseWritePhoto>(row)
         }
+        "zoho_lark_transfers" => roundtrip::<crate::models::zoho_lark_transfer::Transfer>(row),
         "lark_base_writes" => roundtrip::<crate::models::lark_base_write::LarkBaseWrite>(row),
         "login_approvals" => roundtrip::<crate::models::login_approval::LoginApproval>(row),
         "login_codes" => roundtrip::<crate::models::login_code::LoginCode>(row),

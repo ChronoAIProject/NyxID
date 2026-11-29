@@ -191,6 +191,37 @@ separate `assistant:attachment-writes` gate. Confirmed binary files captured wit
 byte and memory limits return compact file handles in owner turns without a flag.
 Textual candidates and unavailable capture preserve the legacy response reader.
 
+### Archive one Zoho Mail attachment in Lark Drive
+
+In a live personal NyxBot turn, `nyx__archive_zoho_attachment` takes a closed
+`selection` of the seven IDs below. Tool listing, search, direct calls and
+`nyx__call_tool` use the same contract. A human action card displays the exact
+selection, filename and size in every access mode. After Allow, retry with the
+same selection and its `acknowledgement_id`. The card binds the stored review
+and both credential bindings. NyxBot receives the status and successful file
+token. Denial, a stopped turn and changed authority prevent dispatch.
+
+A first-party user runs `nyxid service archive-zoho-attachment --help` for the
+required selectors. Supply the two personal service connection IDs shown by
+`nyxid keys`, the Zoho account, folder, message and attachment IDs, and the
+Lark Drive folder token. The CLI displays the exact source, filename, byte
+count and destination for confirmation. The terminal review is separate from
+standard output, which carries the status and, on success, the Drive file token.
+
+`POST /api/v1/zoho-lark-transfers/review` checks the two selected connections
+and provider metadata. The response binds a short-lived confirmation to those
+resources and their credential bindings. `POST /api/v1/zoho-lark-transfers/{id}/confirm`
+accepts only the confirmation. After approval the server rechecks the source
+and folder, reads bounded bytes into private memory and uploads the original
+file to the selected Drive folder. No operation exposes those bytes, a
+download URL, a chat attachment or a readable temporary handle.
+
+One durable intent per owner, source and destination serializes the external
+write. A successful acknowledgement stores the provider file token. A retry
+replays that receipt. A lost acknowledgement or interrupted dispatch with no
+durable provider identity reports `uncertain`. A filename match does not
+resolve it. The server keeps the intent and suppresses further uploads.
+
 The Lark/Feishu `bitable_media_upload` operation has a separate live-chat
 capability. It appears in MCP `tools/list`, search and `nyx__call_tool` only for
 owner chat keys with `assistant:attachment-writes` enabled (default off). Both

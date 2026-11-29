@@ -387,6 +387,10 @@ handled by that specialist alone: an ungranted call returns `missing_access`
 continues; the owner grants access in the agent's details. See
 [NyxBot orchestrator §8](09-nyxbot-orchestrator.md#8-permission-requests-specialist--nyxbot).
 
+The personal NyxBot attachment archive uses a one-use owner action card in
+every access mode. The tool's selectors, private byte handling and receipt
+are documented in [API discovery](../API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive).
+
 Every owner has one persistent **NyxBot** agent. The workspace access mode is
 selected in NyxBot settings and is visible in the composer toolbars; an agent may have its own override, shown on the agent page and in its
 thread. The server resolves the effective mode from that persisted policy, so a

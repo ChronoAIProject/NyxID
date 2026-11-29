@@ -584,6 +584,7 @@ backend/src/models/user_provider_credentials.rs: COLLECTION_NAME=user_provider_c
 backend/src/models/user_provider_token.rs: COLLECTION_NAME=user_provider_tokens | credential_user_id, user_id
 backend/src/models/user_service.rs: COLLECTION_NAME=user_services | created_by, identity_include_email, identity_include_user_id, user_id
 backend/src/models/user_service_connection.rs: COLLECTION_NAME=user_service_connections | user_id
+backend/src/models/zoho_lark_transfer.rs: COLLECTION_NAME=zoho_lark_transfers | user_id
 ```
 
 Targeted organization invitations expire after 24 hours. The local inventory deletes pending invitations for the departing issuer or target user ID. The export includes the existing metadata projection for invitations the account redeemed.

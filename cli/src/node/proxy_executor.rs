@@ -299,9 +299,21 @@ async fn execute_proxy_request_inner(
         .await;
         return;
     }
+    let fixed_transfer = request["target_id"].as_str() == Some("nyxid:zoho-lark-transfer");
+    let zoho_transfer = fixed_transfer && is_zoho_transfer_read(request, base_url);
+    if fixed_transfer && !zoho_transfer && !is_lark_transfer_request(request, base_url) {
+        metrics.record_error();
+        let _ = send_ws_message(tx, destination_refusal(request_id)).await;
+        return;
+    }
     if target_selected
         && !cred.header().is_some_and(|(name, value)| {
-            name.eq_ignore_ascii_case("Authorization") && value.starts_with("Bearer ")
+            name.eq_ignore_ascii_case("Authorization")
+                && if zoho_transfer {
+                    value.starts_with("Zoho-oauthtoken ")
+                } else {
+                    value.starts_with("Bearer ")
+                }
         })
     {
         metrics.record_error();
@@ -653,7 +665,8 @@ async fn execute_proxy_request_inner(
                 }
             }
             let status = response.status().as_u16();
-            let is_streaming = streamed_request || should_stream_response(&response, status);
+            let is_streaming =
+                fixed_transfer || streamed_request || should_stream_response(&response, status);
 
             if is_streaming {
                 stream_proxy_response(
@@ -709,6 +722,86 @@ async fn execute_proxy_request_inner(
             .await;
         }
     }
+}
+
+fn is_zoho_transfer_read(request: &serde_json::Value, origin: &str) -> bool {
+    if !matches!(
+        origin,
+        "https://mail.zoho.com"
+            | "https://mail.zoho.eu"
+            | "https://mail.zoho.in"
+            | "https://mail.zoho.com.au"
+            | "https://mail.zoho.jp"
+            | "https://mail.zohocloud.ca"
+            | "https://mail.zoho.sa"
+            | "https://mail.zoho.com.cn"
+    ) || request["method"].as_str() != Some("GET")
+        || !request["query"].is_null()
+    {
+        return false;
+    }
+    let Some(path) = request["path"].as_str() else {
+        return false;
+    };
+    let segments: Vec<&str> = path.split('/').collect();
+    let id = |segment: &str| {
+        segment
+            .parse::<u64>()
+            .is_ok_and(|value| value > 0 && value.to_string() == segment)
+    };
+    match segments.as_slice() {
+        [
+            "",
+            "api",
+            "accounts",
+            account,
+            "folders",
+            folder,
+            "messages",
+            message,
+            "attachmentinfo",
+        ] => [account, folder, message]
+            .into_iter()
+            .all(|segment| id(segment)),
+        [
+            "",
+            "api",
+            "accounts",
+            account,
+            "folders",
+            folder,
+            "messages",
+            message,
+            "attachments",
+            attachment,
+        ] => [account, folder, message, attachment]
+            .into_iter()
+            .all(|segment| id(segment)),
+        _ => false,
+    }
+}
+
+fn is_lark_transfer_request(request: &serde_json::Value, origin: &str) -> bool {
+    let allowed = origin == "https://open.larksuite.com";
+    #[cfg(any(test, feature = "node-proxy-test"))]
+    let allowed = allowed
+        || reqwest::Url::parse(origin).is_ok_and(|url| {
+            url.scheme() == "http"
+                && url.host_str() == Some("127.0.0.1")
+                && url.origin().ascii_serialization() == origin
+        });
+    allowed
+        && match (request["method"].as_str(), request["path"].as_str()) {
+            (Some("GET"), Some("/open-apis/drive/v1/files")) => true,
+            (
+                Some("POST"),
+                Some(
+                    "/open-apis/drive/v1/files/upload_prepare"
+                    | "/open-apis/drive/v1/files/upload_all",
+                ),
+            ) => request["query"].is_null(),
+            _ => false,
+        }
 }
 
 #[cfg(any(test, feature = "node-proxy-test"))]
