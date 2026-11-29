@@ -2065,6 +2065,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "mobile_social_deliveries holds a short-lived encrypted sign-in response. Account erasure deletes it by user_id.",
     },
     Entry {
+        collection: "social_invite_flows",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("pre-authentication flow with TTL"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "social_invite_flows binds a registration attempt to an invitation before the provider identifies a person.",
+    },
+    Entry {
         collection: "mobile_social_flows",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::NotPersonal("pre-authentication flow with TTL"),

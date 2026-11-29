@@ -780,6 +780,18 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
                 .build(),
         )
         .build();
+    let invite_flows = db.collection::<crate::models::social_invite_flow::SocialInviteFlow>(
+        crate::models::social_invite_flow::COLLECTION_NAME,
+    );
+    invite_flows.create_index(expiry.clone()).await?;
+    invite_flows
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"state_hash": 1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
     mobile_flows.create_index(expiry.clone()).await?;
     mobile_deliveries.create_index(expiry).await?;
     mobile_flows
