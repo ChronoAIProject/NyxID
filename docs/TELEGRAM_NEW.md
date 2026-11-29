@@ -506,6 +506,13 @@ change the message type; a text-only external reply remains admissible with
 gateway media disabled. The gateway's existing `CMAEG_MEDIA_ENABLED=true` setting
 is needed for the sending message's own top-level media.
 
+When the gateway refuses an authorized message's own media, the bot replies to
+that message in its original chat and Telegram topic. The English notice reads
+“I couldn’t process this attachment here. Please resend the relevant details as
+text.” NyxBot uses the chat's fixed-notice language when configured. The notice
+contains only this text and starts no assistant turn.
+[Delivery and replay rules](CHANNEL_EVENT_GATEWAY.md#telegram-media-refused-at-gateway-ingress-3026)
+
 Known demo limitation: on `nyxid_relay` gateway channels, NyxBot receives the
 gateway's plain text plus `relay_input`'s authenticated original-message flag and
 own/quoted file handles. Forward-origin names, quote/external-reply text and
