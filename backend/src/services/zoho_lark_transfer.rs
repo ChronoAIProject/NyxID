@@ -260,7 +260,7 @@ pub(crate) async fn confirm(
         doc! {"state":"dispatching"},
     )
     .await?;
-    let update = match Box::pin(upload.send(state, auth)).await {
+    let update = match Box::pin(upload.send(state, auth, &attempt)).await {
         provider::UploadOutcome::Succeeded { file_token } => {
             doc! {"state":"succeeded", "file_token":file_token}
         }
@@ -271,6 +271,29 @@ pub(crate) async fn confirm(
         }
     };
     receipt(&transition(&db, &attempt, TransferState::Dispatching, update).await?)
+}
+
+pub(super) async fn require_live_dispatch(
+    db: &Database,
+    owner: &str,
+    id: &str,
+    attempt: &str,
+) -> AppResult<()> {
+    let db = transaction_service::durable_database(db);
+    let filter = doc! {"_id":id,"user_id":owner,"state":"dispatching","attempt":attempt,
+    "deadline_at":{"$gt":bson::DateTime::now()}};
+    if db
+        .collection::<Document>(COLLECTION_NAME)
+        .find_one(filter)
+        .projection(doc! {"_id":1})
+        .await?
+        .is_none()
+    {
+        return Err(AppError::Conflict(
+            "The approved archive attempt is no longer dispatchable".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn invalidate_review(db: &Database, row: &Transfer, from: TransferState) -> AppResult<()> {

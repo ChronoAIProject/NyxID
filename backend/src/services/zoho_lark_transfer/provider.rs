@@ -14,7 +14,7 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         assistant_conversation::{AssistantConversation, COLLECTION_NAME as CONVERSATIONS},
-        zoho_lark_transfer::{Preview, TransferScope},
+        zoho_lark_transfer::{Preview, Transfer, TransferScope},
     },
     mw::auth::AuthUser,
     services::{
@@ -133,6 +133,14 @@ pub(crate) struct ExactRequest {
     path: String,
     query: Option<String>,
     source: Option<(String, String)>,
+    dispatch: Option<DispatchAttempt>,
+}
+
+#[derive(Clone)]
+struct DispatchAttempt {
+    owner: String,
+    id: String,
+    attempt: String,
 }
 
 impl ExactRequest {
@@ -214,6 +222,15 @@ impl ExactRequest {
                     &conversation,
                 )?;
             }
+            if let Some(dispatch) = &self.dispatch {
+                super::require_live_dispatch(
+                    &state.db,
+                    &dispatch.owner,
+                    &dispatch.id,
+                    &dispatch.attempt,
+                )
+                .await?;
+            }
             Ok(())
         })
     }
@@ -225,6 +242,7 @@ struct BoundConnection {
     slug: String,
     binding: String,
     source_fence: Option<(String, String)>,
+    dispatch: Option<DispatchAttempt>,
 }
 
 impl BoundConnection {
@@ -256,6 +274,7 @@ impl BoundConnection {
             slug: resolved.target.service.slug.clone(),
             binding: connection_binding(leg, &resolved)?,
             source_fence: None,
+            dispatch: None,
         })
     }
 
@@ -301,6 +320,7 @@ impl BoundConnection {
             path: path.to_owned(),
             query: query.map(str::to_owned),
             source: self.source_fence.clone(),
+            dispatch: self.dispatch.clone(),
         });
         crate::handlers::proxy::proxy_request_by_slug_boxed(
             state,
@@ -738,7 +758,12 @@ fn multipart(
 }
 
 impl PreparedUpload {
-    pub(super) async fn send(self, state: &AppState, auth: &AuthUser) -> UploadOutcome {
+    pub(super) async fn send(
+        self,
+        state: &AppState,
+        auth: &AuthUser,
+        attempt: &Transfer,
+    ) -> UploadOutcome {
         let checked = async {
             require_actor(auth)?;
             let source =
@@ -772,6 +797,13 @@ impl PreparedUpload {
                 return Err(Leg::Zoho.denied());
             }
             destination.source_fence = Some((source.connection, source.binding));
+            destination.dispatch = Some(DispatchAttempt {
+                owner: attempt.user_id.clone(),
+                id: attempt.id.clone(),
+                attempt: attempt.attempt.clone().ok_or_else(|| {
+                    AppError::Conflict("Transfer dispatch is no longer active".into())
+                })?,
+            });
             Ok(destination)
         }
         .await;

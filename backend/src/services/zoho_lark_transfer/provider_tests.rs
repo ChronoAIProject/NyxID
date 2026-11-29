@@ -64,6 +64,7 @@ pub(crate) async fn mcp_fixture(
     state: &AppState,
     owner: &str,
 ) -> (TransferScope, Arc<Vendor>, tokio::task::JoinHandle<()>) {
+    test_utils::set_test_approval_preference(&state.db, owner, false).await;
     let vendor = Arc::new(Vendor::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -264,18 +265,20 @@ async fn http_call(router: &Router, bearer: &str, path: &str, body: Value) -> (S
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-#[tokio::test]
-async fn real_transfer_http_keeps_bytes_inside_proxy_and_fences_lost_receipt() {
-    let trace = TraceOutput::default();
-    let writer = trace.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    Box::pin(exercise_provider_routes())
-        .with_subscriber(subscriber)
-        .await;
-    assert_private_bytes_absent(&String::from_utf8_lossy(&trace.0.lock().unwrap()));
+#[test]
+fn real_transfer_http_keeps_bytes_inside_proxy_and_fences_lost_receipt() {
+    test_utils::run_native_journey_test("zoho-lark-transfer", || async {
+        let trace = TraceOutput::default();
+        let writer = trace.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        Box::pin(exercise_provider_routes())
+            .with_subscriber(subscriber)
+            .await;
+        assert_private_bytes_absent(&String::from_utf8_lossy(&trace.0.lock().unwrap()));
+    });
 }
 
 fn assert_private_bytes_absent(text: &str) {
@@ -293,6 +296,7 @@ async fn exercise_provider_routes() {
         .insert_one(test_utils::test_user(&owner, UserType::Person))
         .await
         .unwrap();
+    test_utils::set_test_approval_preference(&db, &owner, false).await;
     let state = test_utils::test_app_state(db.clone());
     let token = jwt::generate_access_token(
         &state.jwt_keys,
@@ -422,13 +426,14 @@ async fn exercise_provider_routes() {
         0
     );
     let audits = db
-        .collection::<mongodb::bson::Document>("audit_logs")
+        .collection::<mongodb::bson::Document>(crate::models::audit_log::COLLECTION_NAME)
         .find(doc! {})
         .await
         .unwrap()
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
+    assert!(!audits.is_empty());
     assert_private_bytes_absent(&format!("{audits:?}"));
     server.abort();
     db.drop().await.unwrap();
