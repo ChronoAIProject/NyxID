@@ -39,6 +39,13 @@ vi.mock("@/hooks/use-nyxbot-agents", () => ({
           services: ["github"],
           account_read: true,
         },
+        {
+          id: "read-only",
+          name: "Shared specialist",
+          kind: "specialist",
+          can_maintain: false,
+          machines: [],
+        },
       ],
     },
   }),
@@ -148,6 +155,7 @@ it("does not label separated machines as non-isolated", () => {
 
 it("changes one machine grant while preserving the specialist services and other machines", async () => {
   render(<MachineSettings node={node} canManage />);
+  expect(screen.getByRole("checkbox", { name: "Shared specialist" })).toBeDisabled();
   fireEvent.click(screen.getByRole("checkbox", { name: "Coder" }));
   expect(grant).not.toHaveBeenCalled();
   fireEvent.click(

@@ -90,6 +90,7 @@ export function MachineSettings({
   const reviewer = assignedAgents?.find((agent) => agent.id === reviewAgent);
   const grantChanges = specialists.filter(
     (agent) =>
+      agent.can_maintain !== false &&
       draftGrants[agent.id] !== undefined &&
       draftGrants[agent.id] !== (agent.machines?.includes(node.id) ?? false),
   );
@@ -365,6 +366,7 @@ export function MachineSettings({
                             {agent.display_name ?? agent.name}
                           </span>
                           <Checkbox
+                            disabled={agent.can_maintain === false}
                             checked={
                               draftGrants[agent.id] ??
                               agent.machines?.includes(node.id) ??

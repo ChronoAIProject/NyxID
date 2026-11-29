@@ -305,8 +305,9 @@ it("lists both hosting types as machine cards with a shared setup entry", async 
   const hosted = screen.getByRole("article", { name: "Remote work" });
   const personal = screen.getByRole("article", { name: "My VM" });
   expect(hosted.parentElement).toBe(personal.parentElement);
-  expect(within(hosted).getByText("NyxID hosted")).toBeVisible();
-  expect(within(personal).getByText("Self-hosted")).toBeVisible();
+  expect(within(hosted).getByText("Managed by NyxID")).toBeVisible();
+  expect(within(personal).getByText("Personal connection")).toBeVisible();
+  expect(within(screen.getByRole("article", { name: "Team VM" })).getByText("Organization connection")).toBeVisible();
   expect(within(hosted).getByRole("button", { name: "Details for Remote work" })).toBeVisible();
   expect(within(personal).getByRole("button", { name: "Details for My VM" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Create remote machine" })).not.toBeInTheDocument();

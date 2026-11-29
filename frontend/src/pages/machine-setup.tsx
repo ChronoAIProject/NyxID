@@ -120,8 +120,8 @@ function MachineSetupContent() {
       separation: "automatic",
       legacy_warning_acknowledged: false,
       name: "my-machine",
-      where: "vm",
-      capabilities: ["shell", "files"],
+      where: "this_computer",
+      capabilities: [],
       grant_to: null,
       automatic_updates: true,
     },
@@ -151,6 +151,7 @@ function MachineSetupContent() {
   }, [setup.data]);
   const updater = useVerifiedUpdaterImage();
   const where = form.watch("where");
+  const organizationOwned = Boolean(form.watch("owner_id"));
   const capabilities = form.watch("capabilities");
   const locked =
     issuing ||
@@ -237,19 +238,20 @@ function MachineSetupContent() {
               value="hosted"
               disabled={locked}
               className="px-2 sm:px-3"
-            >{translateUi("NyxID hosted")}</TabsTrigger>
+            >{translateUi("Managed by NyxID")}</TabsTrigger>
           )}
         </TabsList>
       </Tabs>
-      <p className="text-14 text-muted-foreground">
-        {hosted
+      <div className="space-y-1">
+        {!hosted && <h2 className="type-card-title">{organizationOwned ? translateUi("Organization connection") : translateUi("Personal connection")}</h2>}
+        <p className="text-14 text-muted-foreground">{hosted
           ? translateUi("NyxID creates and runs this machine for you. Review the workspace and billing terms below.")
           : {
               this_computer: translateUi("Connect this computer by running the setup command on it."),
               vm: translateUi("Connect a VM you already manage by running the setup command inside it."),
               docker: translateUi("Run the setup command on your Docker host to start a machine container."),
-            }[where]}
-      </p>
+            }[where]}</p>
+      </div>
       {!hosted && <SetupSafety docker={where === "docker"} />}
       {hosted ? (
         <RemoteMachineCreate
@@ -346,7 +348,7 @@ function MachineSetupContent() {
                 </GroupedRow>
               )}
             </GroupedList>
-            <GroupedList title={translateUi("Enable on this machine")}>
+            <GroupedList title={translateUi("Enable on this machine")} footer={translateUi("Choose at least one tool to connect this machine. Commands run with the operating system user’s permissions.")}>
               {(["shell", "files", "browser", "computer"] as const).map(
                 (capability) => (
                   <GroupedRow key={capability} asChild>
@@ -397,6 +399,7 @@ function MachineSetupContent() {
                           .filter(
                             (agent) =>
                               agent.kind !== "nyxbot" &&
+                              agent.can_maintain !== false &&
                               agent.status !== "destroyed",
                           )
                           .map((agent) => (

@@ -142,7 +142,7 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
     resolver: zodResolver(formSchema),
     defaultValues: {
       ...remoteMachineHostedConfigurationSchema.parse(
-        stored.intent?.body ?? {},
+        stored.intent?.body ?? { capabilities: ["browser"] },
       ),
       acknowledged: false,
     },
@@ -199,6 +199,7 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
     agents.data?.agents.filter(
       (agent) =>
         agent.kind !== "nyxbot" &&
+        agent.can_maintain !== false &&
         agent.status !== "destroyed" &&
         agent.owner_kind !== "org" &&
         (!agent.owner_id || agent.owner_id === ownerId),
@@ -310,7 +311,7 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
             )}
           />
         </GroupedList>
-        <GroupedList title={translateUi("Enable on this machine")}>
+        <GroupedList title={translateUi("Enable on this machine")} footer={translateUi("Browser runs in the managed browser. Enable Commands, Files or Computer if your task needs them.")}>
           <fieldset disabled={locked}>
             <Label asChild><legend className="sr-only">{translateUi("Enable on this machine")}</legend></Label>
             {(["shell", "files", "browser", "computer"] as const).map(

@@ -347,8 +347,8 @@ for (const width of [1440, 390]) {
     await page.goto("/assistant/machines");
     const hosted = page.getByRole("article", { name: machine.name! });
     const personal = page.getByRole("article", { name: "Personal Mac" });
-    await expect(hosted.getByText("NyxID hosted")).toBeVisible();
-    await expect(personal.getByText("Self-hosted")).toBeVisible();
+    await expect(hosted.getByText("Managed by NyxID")).toBeVisible();
+    await expect(personal.getByText("Personal connection")).toBeVisible();
     await expect(personal.getByRole("button", { name: "Details for Personal Mac" })).toBeVisible();
     await noHorizontalOverflow(page);
     await page.screenshot({
@@ -394,10 +394,10 @@ for (const width of [1440, 390]) {
       .getByRole("button", { name: "Add a machine", exact: true })
       .click();
     await expect(page).toHaveURL(/\/assistant\/machines\/new$/);
-    await page.getByRole("tab", { name: "NyxID hosted" }).click();
+    await page.getByRole("tab", { name: "Managed by NyxID" }).click();
     await expect(page.getByRole("tab")).toHaveCount(4);
     await expect(
-      page.getByRole("tab", { name: "NyxID hosted" }),
+      page.getByRole("tab", { name: "Managed by NyxID" }),
     ).toHaveAttribute("aria-selected", "true");
     expect(
       await page.getByRole("tablist").evaluate((list) => {
@@ -421,7 +421,10 @@ for (const width of [1440, 390]) {
     ).toBeVisible();
     await expect(create.getByText(/2 GiB temporary storage/)).toHaveCount(0);
     await create.getByLabel("Machine name").fill("remote-research");
-    await create.getByRole("checkbox", { name: /^Browser/ }).check();
+    await expect(create.getByRole("checkbox", { name: /^Browser/ })).toBeChecked();
+    for (const name of [/^Commands/, /^Files/, /^Computer/]) {
+      await expect(create.getByRole("checkbox", { name })).not.toBeChecked();
+    }
     await expect(create.getByText("Eligible", { exact: true })).toBeVisible();
     await expect(
       create.getByText(/Paid creation requires a live synchronized quote/),
@@ -449,7 +452,7 @@ for (const width of [1440, 390]) {
     await expect.poll(() => writes.length).toBe(1);
     expect(writes[0]?.body).toEqual({
       name: "remote-research",
-      capabilities: ["shell", "files", "browser"],
+      capabilities: ["browser"],
       specialist_id: null,
       free_slot: true,
       profile_version: "remote-machine",
@@ -818,7 +821,7 @@ for (const featureMode of ["absent", "off"] as const) {
     await expect(
       page.getByRole("heading", { name: "Add a machine" }),
     ).toBeVisible();
-    await expect(page.getByRole("tab", { name: "NyxID hosted" })).toHaveCount(
+    await expect(page.getByRole("tab", { name: "Managed by NyxID" })).toHaveCount(
       0,
     );
     for (const name of ["This computer", "Remote VM", "Docker"])

@@ -73,7 +73,7 @@ function HostedMachineCard({ machine, onOpen }: { readonly machine: RemoteMachin
   return (
     <MachineCard
       name={machine.name ?? machine.sandbox_name}
-      hosting={translateUi("NyxID hosted")}
+      hosting={translateUi("Managed by NyxID")}
       status={<Badge variant={state === "ready" ? "success" : state === "failed" ? "destructive" : "secondary"}>{translateUi(label(state))}</Badge>}
       onOpen={onOpen}
     >
@@ -99,7 +99,7 @@ function SelfHostedMachineCard({
   return (
     <MachineCard
       name={node.name}
-      hosting={translateUi("Self-hosted")}
+      hosting={node.owner.kind === "org" ? translateUi("Organization connection") : translateUi("Personal connection")}
       status={<NodeStatusBadge status={node.status} isConnected={node.is_connected} />}
       onOpen={onSettings}
       actions={
@@ -210,7 +210,7 @@ function MachinesContent() {
     <div className="shell-page-stack">
       <WorkspacePageHeader
         title={translateUi("Machines")}
-        description={translateUi("Remote and self-hosted computers for authorized agents and clients.")}
+        description={translateUi("Manage connected computers and machines hosted by NyxID.")}
         actions={search.tab !== "logins" && (
           <AddCtaButton
             label={translateUi("Add a machine")}

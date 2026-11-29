@@ -173,7 +173,7 @@ it("requires policy acceptance and sends only explicit free-slot creation with d
   expect(state.create.mock.calls[0]![0]).toEqual({
     body: {
       name: "my-remote-machine",
-      capabilities: ["shell", "files"],
+      capabilities: ["browser"],
       specialist_id: null,
       free_slot: true,
       profile_version: "remote-machine",
@@ -325,11 +325,10 @@ it("collects personal hosted configuration and enforces browser before computer"
     "my-remote-machine",
   );
   expect(screen.getByText(/Personal account/)).toBeInTheDocument();
-  expect(screen.getByRole("checkbox", { name: /^Commands/ })).toBeChecked();
-  expect(screen.getByRole("checkbox", { name: /^Files/ })).toBeChecked();
-  expect(screen.getByRole("checkbox", { name: /^Browser/ })).not.toBeChecked();
-  expect(screen.getByRole("checkbox", { name: /^Computer/ })).toBeDisabled();
-  await userEvent.click(screen.getByRole("checkbox", { name: /^Browser/ }));
+  expect(screen.getByRole("checkbox", { name: /^Commands/ })).not.toBeChecked();
+  expect(screen.getByRole("checkbox", { name: /^Files/ })).not.toBeChecked();
+  expect(screen.getByRole("checkbox", { name: /^Browser/ })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: /^Computer/ })).not.toBeChecked();
   await userEvent.click(screen.getByRole("checkbox", { name: /^Computer/ }));
   await userEvent.click(screen.getByRole("checkbox", { name: /^Browser/ }));
   expect(screen.getByRole("checkbox", { name: /^Computer/ })).not.toBeChecked();
@@ -340,7 +339,6 @@ it("sends selected name, capabilities and specialist and freezes them for lost-r
   show();
   await userEvent.clear(screen.getByLabelText("Machine name"));
   await userEvent.type(screen.getByLabelText("Machine name"), "research");
-  await userEvent.click(screen.getByRole("checkbox", { name: /^Browser/ }));
   await userEvent.click(screen.getByRole("checkbox", { name: /^Computer/ }));
   await userEvent.click(
     screen.getByRole("combobox", {
@@ -358,7 +356,7 @@ it("sends selected name, capabilities and specialist and freezes them for lost-r
   await screen.findByText("Response lost");
   expect(state.create.mock.calls[0]![0].body).toMatchObject({
     name: "research",
-    capabilities: ["shell", "files", "browser", "computer"],
+    capabilities: ["browser", "computer"],
     specialist_id: "specialist-1",
   });
   expect(screen.getByLabelText("Machine name")).toBeDisabled();
@@ -379,7 +377,7 @@ it("preserves configuration through free and paid quote review and replays a pai
   const view = show();
   await userEvent.clear(screen.getByLabelText("Machine name"));
   await userEvent.type(screen.getByLabelText("Machine name"), "paid-research");
-  await userEvent.click(screen.getByRole("checkbox", { name: /^Browser/ }));
+  await userEvent.click(screen.getByRole("checkbox", { name: /^Files/ }));
   await userEvent.click(
     screen.getByRole("combobox", {
       name: "Select a specialist for this machine",
@@ -422,7 +420,7 @@ it("preserves configuration through free and paid quote review and replays a pai
   const submitted = state.create.mock.calls[0]![0];
   expect(submitted.body).toMatchObject({
     name: "paid-research",
-    capabilities: ["shell", "files", "browser"],
+    capabilities: ["browser", "files"],
     specialist_id: "specialist-1",
     free_slot: false,
     quote_id: "quote-one",
@@ -446,8 +444,7 @@ it("preserves configuration through free and paid quote review and replays a pai
 it("requires a valid name and at least one enabled capability", async () => {
   show();
   await accept();
-  await userEvent.click(screen.getByRole("checkbox", { name: /^Commands/ }));
-  await userEvent.click(screen.getByRole("checkbox", { name: /^Files/ }));
+  await userEvent.click(screen.getByRole("checkbox", { name: /^Browser/ }));
   expect(
     (
       screen.queryByRole("button", { name: "Create free remote machine" }) as HTMLButtonElement | null
@@ -475,7 +472,7 @@ it("keeps selected configuration when a rejected intent is explicitly reset for 
   show();
   await userEvent.clear(screen.getByLabelText("Machine name"));
   await userEvent.type(screen.getByLabelText("Machine name"), "preserved-name");
-  await userEvent.click(screen.getByRole("checkbox", { name: /^Browser/ }));
+  await userEvent.click(screen.getByRole("checkbox", { name: /^Files/ }));
   await accept();
   await userEvent.click(
     screen.getByRole("button", { name: "Create free remote machine" }),
@@ -489,6 +486,7 @@ it("keeps selected configuration when a rejected intent is explicitly reset for 
   );
   expect(screen.getByLabelText("Machine name")).toBeEnabled();
   expect(screen.getByLabelText("Machine name")).toHaveValue("preserved-name");
+  expect(screen.getByRole("checkbox", { name: /^Files/ })).toBeChecked();
   expect(screen.getByRole("checkbox", { name: /^Browser/ })).toBeChecked();
   expect(
     screen.getByRole("switch", { name: /I accept the shared environment/ }),

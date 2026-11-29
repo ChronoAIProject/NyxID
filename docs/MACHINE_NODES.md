@@ -8,18 +8,20 @@ criteria to automated coverage and gives repeatable performance commands.
 
 Open **Machines** in the web workspace sidebar. A machine can be online while an agent still needs permission to use it. Setup establishes the machine and its capabilities. Access settings select which agent may use those capabilities and how it shares the workspace.
 
-The Machines tab lists hosted and self-hosted machines together. Each card shows the machine name, hosting type, status and a **Details** button. Hosted cards show runtime and billing information. Self-hosted cards show node information and available desktop or activity actions.
+The Machines tab lists hosted and self-hosted machines together. Each card shows the machine name, who manages it, its status and a **Details** button. **Personal connection** identifies a node connected under your personal account. **Organization connection** identifies a node owned by your organization. **Managed by NyxID** identifies a machine NyxID provisions and runs. Hosted cards show runtime and billing information. Self-hosted cards show node information and available desktop or activity actions.
 
 ### Choose where the machine runs
 
 | In Machines | Where it runs | What the owner does |
 | --- | --- | --- |
-| **Add a machine → NyxID hosted** | A personal machine provisioned by NyxID | Choose a name and capabilities, review the workspace and billing terms, then create. The hosted choice appears for accounts with hosted creation enabled. |
+| **Add a machine → Managed by NyxID** | A personal machine provisioned by NyxID | Choose a name and capabilities, review the workspace and billing terms, then create. The hosted choice appears for accounts with hosted creation enabled. |
 | **Add a machine → This computer** | The computer on which you install the node | Select the owner, enabled tools and separation preference. Run the generated setup command on that computer. |
 | **Add a machine → Remote VM** | A VM you administer | Run the generated command inside that VM. The node connects back to NyxID. |
 | **Add a machine → Docker** | A container on your own host | Run the generated Docker setup on the intended host. Review the mounted workspace and the tools you enable. |
 
 For hosted machines the current profile has 2 vCPU, 2 GiB RAM and a 20 GiB persistent workspace. One free slot is available per personal account. Additional machines require a paid quote with a synchronized runtime price. Wait for **Ready** and a connected node before testing. Pause retains the workspace. Delete requires an explicit data-loss acknowledgement and retains the slot until cleanup completes. Recreating the same name gives the replacement a new machine ID and an empty workspace.
+
+For a new setup from **Add a machine**, **This computer** opens with all tools off. Personal and organization connections require you to select at least one tool before generating the setup command. **Managed by NyxID** starts with **Browser** only. Enable **Commands**, **Files** or **Computer** when the task requires those permissions. Neither flow assigns a specialist by default. A saved setup or creation retry uses the choices in its original request.
 
 For a self-hosted machine, select **Browser** if the agent will visit websites. Choose **Automatic** or **Require separated workspaces and browsers** to require confirmed host support. **Explicit shared legacy access** requires acknowledging the shared OS user and workspace. Select **Create my setup command** and run the single-use command on the intended host within 15 minutes. When the node connects, use **Open machine settings** or **Review machine separation** in setup progress to open that machine.
 
