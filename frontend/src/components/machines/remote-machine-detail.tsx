@@ -331,6 +331,15 @@ function RemoteMachineDetailView({
       (acceptedAction === "pause" && machine.resource_state === "paused") ||
       (acceptedAction === "resume" && machine.resource_state === "ready")
     );
+  const createStopMessage = (() => {
+    switch (machine.stop_reason) {
+      case "create_quota_exceeded": return translateUi("Provisioning stopped because the provider quota was reached.");
+      case "create_capacity_unavailable": return translateUi("Provisioning stopped because the provider had no capacity.");
+      case "create_retry_limit_reached": return translateUi("Provisioning stopped at the retry limit.");
+      case "create_cancelled": return translateUi("You cancelled provisioning.");
+      case "expansion_deadline_exceeded": return translateUi("Provisioning timed out.");
+    }
+  })();
   const title = closed
     ? machine.cleanup_state === "pending"
       ? "Background supplemental cleanup"
@@ -445,6 +454,12 @@ function RemoteMachineDetailView({
               <h3 className="type-card-title">{title}</h3>
               <p className="text-14 text-muted-foreground">{attention}</p>
             </div>
+          )}
+          {createStopMessage && (
+            <p role="status">
+              {createStopMessage}{" "}
+              {translateUi("Once the pause is confirmed, you can resume this machine.")}
+            </p>
           )}
           {notice && (
             <div className="space-y-1 text-14">

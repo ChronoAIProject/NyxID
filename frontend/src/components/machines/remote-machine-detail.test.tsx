@@ -66,6 +66,7 @@ const fixture = vi.hoisted(() => ({
   nodeError: undefined as Error | undefined,
   loading: false,
   missing: false,
+  createRecovery: vi.fn(),
   retryDelete: vi.fn(),
   retryPending: false,
 }));
@@ -120,6 +121,7 @@ vi.mock("@/hooks/use-machines", () => ({
   useRemoteMachineEntitlement: () => ({
     data: { policy: remoteMachinePaidQuoteFixture.policy },
   }),
+  useRemoteMachineCreateRecovery: () => ({ mutate: fixture.createRecovery, isPending: false }),
   useRetryRemoteMachineDelete: () => ({
     mutateAsync: fixture.retryDelete,
     isPending: fixture.retryPending,
@@ -1388,4 +1390,35 @@ it("recovers the identical unknown retry after remount even if the lifetime coun
     screen.getByRole("button", { name: "Confirm retry result" }),
   );
   expect(fixture.retryDelete.mock.calls[1]?.[0]).toEqual(first);
+});
+
+
+it("binds provisioning actions to the pending create and shows the server limit", async () => {
+  Object.assign(fixture.machine, { resource_state: "resuming", active_operation_id: "operation-1" });
+  fixture.operation = {
+    ...remoteMachineOperationFixture, machine_id: fixture.machine.node_id, action: "create",
+    id: "operation-1", state: "reconciling", retry_count: 9, create_retry_limit: 10, terminal_at: null,
+  };
+  const detail = <RemoteMachineDetail machineId={fixture.machine.node_id} />;
+  const view = render(detail);
+  expect(screen.getByText("9 / 10")).toBeInTheDocument();
+  const retry = screen.getByRole("button", { name: "Retry provisioning check" });
+  await userEvent.click(retry);
+  await userEvent.click(screen.getByRole("button", { name: "Cancel provisioning" }));
+  for (const action of ["retry", "cancel"]) {
+    expect(fixture.createRecovery).toHaveBeenCalledWith({
+      action, machineId: fixture.machine.node_id, operationId: "operation-1", retryCount: 9,
+    });
+  }
+  fixture.operation = { ...fixture.operation, retry_count: 10 };
+  view.rerender(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
+  expect(screen.getByRole("button", { name: "Retry provisioning check" })).toBeDisabled();
+});
+
+it("keeps the provider reason and next step visible after the create is superseded by its safety pause", () => {
+  Object.assign(fixture.machine, { resource_state: "stopping", stop_reason: "create_quota_exceeded" });
+  render(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
+  expect(screen.getByText(/Provisioning stopped because the provider quota was reached/)).toHaveTextContent("you can resume this machine");
+  expect(screen.queryByRole("button", { name: "Retry provisioning check" })).not.toBeInTheDocument();
+  Reflect.deleteProperty(fixture.machine, "stop_reason");
 });

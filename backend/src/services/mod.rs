@@ -512,6 +512,7 @@ pub mod machine_oauth_consent_service;
 pub mod machine_external_grant_service;
 pub mod machine_external_service;
 
+pub mod remote_machine_create_recovery;
 pub mod remote_machine_delete_recovery;
 pub mod remote_machine_delete_retry;
 pub mod remote_machine_events;

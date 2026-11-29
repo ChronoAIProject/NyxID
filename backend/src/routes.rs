@@ -3582,6 +3582,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::remote_machine::operation),
         )
         .route(
+            "/remote-machine-operations/{operation_id}/retry-create",
+            post(handlers::remote_machine::retry_create),
+        )
+        .route(
+            "/remote-machine-operations/{operation_id}/cancel-create",
+            post(handlers::remote_machine::cancel_create),
+        )
+        .route(
             "/remote-machine-operations/{operation_id}/retry-delete",
             post(handlers::remote_machine::retry_delete),
         )
