@@ -5,6 +5,7 @@ import {
   agentTitle,
   channelChatTitle,
   splitChannelThreads,
+  describeChannelBot,
   describeEventNotice,
   eventNotices,
   greetingFor,
@@ -104,6 +105,18 @@ describe("describeEventNotice", () => {
         'Specialist writer was stopped. Reply excerpt: "half" Read more with nyxid__read_subagent.',
       ),
     ).toMatchObject({ tone: "warning", summary: "writer was stopped" });
+  });
+
+  it("renders structured bot identity and localizes the unnamed fallback", async () => {
+    const bot = { kind: "channel_bot_linked", platform: "telegram", agent: "cake-shop-assistant", bot_label: "中文 机器人 🤖" };
+    expect(describeChannelBot(bot)?.summary).toBe("Telegram bot 中文 机器人 🤖 linked to cake-shop-assistant");
+    expect(describeChannelBot({ ...bot, bot_username: "CakeBot" })?.summary).toBe("Telegram bot @CakeBot linked to cake-shop-assistant");
+    const verified = { ...bot, kind: "channel_owner_verified" };
+    expect(describeChannelBot(verified)?.summary).toBe("Verified your Telegram account on 中文 机器人 🤖");
+    expect(describeChannelBot({ ...verified, bot_username: "CakeBot" })?.summary).toBe("Verified your Telegram account on @CakeBot");
+    await appI18n.changeLanguage("zh-CN");
+    expect(describeChannelBot({ ...verified, bot_label: null })?.summary).toBe("已在 未命名机器人 上验证你的 Telegram 账号");
+    expect(describeEventNotice("The user verified their telegram account on channel bot unknown;").summary).toBe("已在 未命名机器人 上验证你的 Telegram 账号");
   });
 
   it("summarises permission requests without the model-facing instruction", () => {

@@ -1679,7 +1679,7 @@ async fn setup_links_create_bots_that_link_themselves_and_resume_the_chat() {
     );
     // The user finishes the setup page: NyxID links the new bot and resumes
     // the chat that asked.
-    let created = bot_doc("lark", "Support desk");
+    let created = bot_doc("lark", "Support desk 蛋糕");
     let bot_id = created.get_str("_id").unwrap().to_owned();
     state
         .db
@@ -1707,11 +1707,23 @@ async fn setup_links_create_bots_that_link_themselves_and_resume_the_chat() {
         event.contains("Keep unanswered questions pending"),
         "{event}"
     );
-    // Untrusted names reach the model only as sanitized identifiers.
+    // The display label belongs to the transcript. The model receives the bot handle.
     assert!(
-        event.contains("Supportdesk") && event.contains("owner-verification"),
+        event.contains("@helper_bot")
+            && event.contains("owner-verification")
+            && !event.contains("Support desk"),
         "{event}"
     );
+    let transcript = engine::messages(&state.db, OWNER, &home.id, 100, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.role == "event" && row.text == event)
+        .unwrap();
+    let metadata = transcript.turn_metadata.unwrap();
+    let notice = metadata.channel_bot_notices[0].as_ref().unwrap();
+    assert_eq!(notice.bot_label.as_deref(), Some("Support desk 蛋糕"));
+    assert_eq!(notice.bot_username.as_deref(), Some("helper_bot"));
     // The bot exists; now the chat waits for the owner to verify, and
     // stops once they have.
     let waiting_now = titles(waiting(&state, OWNER, &home.id).await.unwrap());

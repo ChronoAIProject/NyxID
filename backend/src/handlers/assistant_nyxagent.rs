@@ -571,7 +571,18 @@ pub struct ChannelDeliveryResponse {
 }
 
 #[derive(Serialize)]
+struct ChannelBotNoticeResponse {
+    kind: String,
+    platform: String,
+    bot_label: Option<String>,
+    bot_username: Option<String>,
+    agent: Option<String>,
+}
+
+#[derive(Serialize)]
 pub struct TurnMetadataResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    channel_bot_notices: Vec<Option<ChannelBotNoticeResponse>>,
     failure_reason: Option<TurnFailureReasonResponse>,
     channel_delivery: Option<ChannelDeliveryResponse>,
     attempts: Option<u32>,
@@ -808,6 +819,19 @@ impl From<AssistantMessage> for MessageResponse {
             upstream_error_code: row.upstream_error_code,
             error_detail: row.error_detail.map(ErrorDetailResponse::from),
             turn_metadata: row.turn_metadata.map(|data| TurnMetadataResponse {
+                channel_bot_notices: data
+                    .channel_bot_notices
+                    .into_iter()
+                    .map(|notice| {
+                        notice.map(|n| ChannelBotNoticeResponse {
+                            kind: n.kind,
+                            platform: n.platform,
+                            bot_label: n.bot_label,
+                            bot_username: n.bot_username,
+                            agent: n.agent,
+                        })
+                    })
+                    .collect(),
                 failure_reason: data.failure_reason.map(|reason| TurnFailureReasonResponse {
                     model_route: reason.model_route.map(|d| ModelRouteDiagnosticResponse {
                         reason: d.reason,

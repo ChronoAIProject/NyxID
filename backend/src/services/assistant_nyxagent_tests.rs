@@ -72,6 +72,48 @@ fn closed_request_grammar_and_unicode_limit() {
 }
 
 #[test]
+fn channel_bot_notice_preserves_unicode_display_and_prefers_username() {
+    assert_eq!(
+        bot_display_label("  中文机器人\u{202e}\u{200b}  "),
+        Some("中文机器人".into())
+    );
+    let with_username = channel_bot_notice(
+        "channel_bot_linked",
+        "telegram",
+        "中文机器人",
+        Some("@StagingCakeWh1Bot"),
+        Some("cake-shop-assistant"),
+    );
+    assert_eq!(with_username.bot_label.as_deref(), Some("中文机器人"));
+    assert_eq!(
+        with_username.bot_username.as_deref(),
+        Some("StagingCakeWh1Bot")
+    );
+    assert_eq!(with_username.agent.as_deref(), Some("cake-shop-assistant"));
+    assert_eq!(bot_reference("中文机器人", None, "bot-id"), "bot-id");
+    assert_eq!(
+        bot_reference("中文机器人", Some("StagingCakeWh1Bot"), "bot-id"),
+        "@StagingCakeWh1Bot"
+    );
+    assert_eq!(
+        bot_display_label("A\nB\u{2028}C\u{2066}D").as_deref(),
+        Some("ABCD")
+    );
+    assert_eq!(
+        bot_display_label(&"界".repeat(61)).unwrap().chars().count(),
+        60
+    );
+    assert_eq!(
+        bot_key_name("NyxBot channel route", "甜点 店"),
+        "NyxBot channel route 甜点 店"
+    );
+    assert!(bot_key_name("NyxBot channel route", &"🤖".repeat(60)).len() <= 200);
+    let unnamed = channel_bot_notice("channel_owner_verified", "telegram", "\u{200b}", None, None);
+    assert!(unnamed.bot_label.is_none());
+    assert!(unnamed.bot_username.is_none());
+}
+
+#[test]
 fn upstream_body_is_exact_closed_contract_and_never_injects_history_as_input() {
     let body = upstream_body(DEFAULT_MODEL, "new question", Some("conv_id"), "recap");
     assert_eq!(

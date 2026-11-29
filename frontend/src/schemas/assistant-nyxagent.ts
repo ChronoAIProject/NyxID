@@ -185,7 +185,17 @@ const nyxAgentFailureReasonSchema = z.object({
   nyxid_error_code: z.number().int().nullish(),
 });
 export type NyxAgentFailureReason = z.infer<typeof nyxAgentFailureReasonSchema>;
+const channelBotNoticeSchema = z.object({
+  kind: z.string(),
+  platform: z.string(),
+  bot_label: z.string().nullish(),
+  bot_username: z.string().nullish(),
+  agent: z.string().nullish(),
+});
+export type ChannelBotNotice = z.infer<typeof channelBotNoticeSchema>;
+
 const turnMetadataSchema = z.object({
+  channel_bot_notices: z.array(channelBotNoticeSchema.nullable().catch(null)).optional(),
   attempts: z.number().int().nonnegative().nullish(),
   capacity_wait_ms: z.number().nonnegative().nullish(),
   failure_reason: nyxAgentFailureReasonSchema.nullish(),
