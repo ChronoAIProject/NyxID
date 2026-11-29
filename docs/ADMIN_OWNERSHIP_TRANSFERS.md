@@ -19,8 +19,7 @@ keys, scheduled-invocation keys, and keys limited to connected services cannot
 transfer these assets. A platform admin's Agent Key does not inherit cross-owner
 platform authority.
 
-There is no mobile approval or recipient acceptance step. The web flow uses a
-preview and explicit confirmation; agents submit that same preview version.
+Every transfer requires acceptance, including transfers requested by a platform administrator, an Agent Key or a person who administers both sides. A person accepts for their own account. An active organization administrator accepts for the organization. The recipient uses a first-party human session.
 
 For services, this feature transfers the definitions managed under Admin →
 Services. It does not transfer users' connected `UserService` / `UserEndpoint` /
@@ -43,17 +42,8 @@ described below.
    another destination without exposing the full platform directory. Platform
    admins retain global destination search.
 3. Review the authoritative current owner, destination, effects, and blockers.
-4. Confirm. The backend rechecks live ownership, organization membership or
-   platform authority, Agent Key permissions, destination, dependencies, and bot
-   capacity before committing. Actor, key and membership writes participate in
-   the ownership transaction so revocation cannot be bypassed by an old preview.
-
-After a bot transfer, the UI returns to Channel Bots because the actor may no
-longer have access to the bot. The destination creates its own routes. After a
-catalog transfer, the connected-service page remains open and refreshes transfer
-authority; the connected service and its credentials remain in place. The admin
-inventory remains available and reuses the same review dialog and searchable
-destination picker.
+4. Confirm to issue a transfer request. The resource stays with its current owner. The recipient opens **Organizations → Incoming ownership transfers**, reviews the resource, owners and routes to retire, and chooses **Accept transfer** within 24 hours.
+5. Acceptance rechecks the preview version, sender authority, recipient authority, dependencies and capacity. Claim, resource mutation, route retirement, receipt and chained audit commit in one transaction.
 
 A stale preview returns 409 and requires another review. MongoDB transactions
 commit the resource change, route retirement, and an `ownership_transfers` receipt
@@ -75,13 +65,7 @@ from the ownership generation used to fence channel delivery.
 
 The chained audit event retains the name `admin_ownership_transferred` for
 compatibility. It includes the actor and Agent Key identity when applicable,
-transfer ID, resource kind and ID, both owners, and retired-route count. It uses
-the existing audit append service. Audit delivery is awaited before returning
-success. If it fails after the ownership transaction committed, retrying the same
-request replays the receipt and retries the audit append. Replays can produce
-multiple audit entries for the same transfer ID, but do not repeat the transfer.
-The transactional receipt remains available even if the process exits before
-the audit append.
+transfer ID, resource kind and ID, both owners, and retired-route count. The transaction records the accepting user ID. The sender can replay a completed request using its original UUID. Pre-consent receipts retain their original audit retry behavior.
 
 ## Asset API
 
@@ -91,6 +75,8 @@ The asset routes accept human sessions and eligible Agent Keys:
 - `GET /api/v1/ownership/{kind}/{id}/destinations?user_type=person&search=...&offset=0` — compact destination search, 20 results per page.
 - `POST /api/v1/ownership/{kind}/{id}/preview` — body `{ "new_owner_user_id": "UUID" }`.
 - `POST /api/v1/ownership/{kind}/{id}/transfer` — body `{ "new_owner_user_id": "UUID", "expected_version": "preview version", "request_id": "UUID v4" }`.
+
+A proposal returns 202 with `pending: true`. `GET /api/v1/ownership/incoming` lists live proposals for the recipient, and `POST /api/v1/ownership/incoming/{invitation_id}/accept` performs the transfer. The server-generated invitation ID binds the action to this particular proposal. Upgrade or drain all replicas serving transfer writes before enforcing recipient acceptance on the original route and its admin alias. Older readers do not treat proposals as completed transfer receipts.
 
 `kind` is `service` or `channel_bot`. The existing `/admin/ownership` inventory
 and preview/transfer aliases remain for compatibility; the admin inventory is
@@ -209,14 +195,14 @@ These adapters require their own registration or subscription handover.
 
 ## API
 
-All endpoints require a live NyxID platform admin. `kind` is `service` or
+The admin aliases require a live NyxID platform admin. `kind` is `service` or
 `channel_bot`. They are included in the generated OpenAPI document.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/v1/admin/ownership/{kind}` | List up to 50 active resources; optional `owner_user_id`, `search`, and `offset`. Follow `next_offset`. |
 | POST | `/api/v1/admin/ownership/{kind}/{id}/preview` | Read-only preview with destination, effects, blockers, and version. |
-| POST | `/api/v1/admin/ownership/{kind}/{id}/transfer` | Commit or replay the reviewed transfer. |
+| POST | `/api/v1/admin/ownership/{kind}/{id}/transfer` | Propose a reviewed transfer or replay its committed receipt. |
 
 Preview body:
 

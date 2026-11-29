@@ -139,6 +139,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"approved_user_id":owner},
         ),
         (
+            m::ownership_transfer::PENDING_COLLECTION_NAME,
+            doc! {"$or":[{"actor_user_id":owner},{"previous_owner_user_id":owner},{"new_owner_user_id":owner}]},
+        ),
+        (
             m::oracle_session::COLLECTION_NAME,
             doc! {"owner_user_id":owner},
         ),

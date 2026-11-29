@@ -24,6 +24,8 @@
         crate::handlers::admin_ownership::destinations,
         crate::handlers::admin_ownership::preview,
         crate::handlers::admin_ownership::transfer,
+        crate::handlers::admin_ownership::incoming,
+        crate::handlers::admin_ownership::accept,
         crate::handlers::admin_usage::get_usage,
         crate::handlers::admin_usage::get_analytics,
         crate::handlers::admin_usage::get_free_grants,

@@ -62,6 +62,11 @@ vi.mock("@/components/orgs/org-avatar", () => ({
   OrgAvatar: () => <div aria-hidden="true" />,
 }));
 
+vi.mock("@/hooks/use-ownership-transfers", () => ({
+  useIncomingTransfers: () => ({ data: [] }),
+  useAcceptTransfer: () => ({ mutate: vi.fn() }),
+}));
+
 import { OrgsPage } from "./orgs";
 
 function makeOrg(overrides: Partial<OrgListItem> = {}): OrgListItem {

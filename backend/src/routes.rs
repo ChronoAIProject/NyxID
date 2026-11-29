@@ -4008,6 +4008,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
 
     let ownership_routes = Router::new()
         .route(
+            "/ownership/incoming",
+            get(handlers::admin_ownership::incoming),
+        )
+        .route(
+            "/ownership/incoming/{invitation_id}/accept",
+            post(handlers::admin_ownership::accept),
+        )
+        .route(
             "/ownership/{kind}/{id}/authorization",
             get(handlers::admin_ownership::authorization),
         )

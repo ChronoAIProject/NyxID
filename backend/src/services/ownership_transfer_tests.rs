@@ -356,7 +356,7 @@ async fn owner_destination_search_does_not_expose_platform_directory() {
 }
 
 #[tokio::test]
-async fn agent_can_transfer_through_public_asset_routes_without_mobile_approval() {
+async fn agent_can_propose_a_transfer_and_recipient_acceptance_records_the_key() {
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode},
@@ -367,7 +367,7 @@ async fn agent_can_transfer_through_public_asset_routes_without_mobile_approval(
     let read_key = management_key(&f, &f.owner, "proxy").await;
     let state = test_utils::test_app_state(f.db.clone());
     let (_, router) = crate::routes::build_router_with_state(state.clone());
-    let app = router.with_state(state);
+    let app = router.with_state(state.clone());
     let base = format!("/api/v1/ownership/service/{}", f.service.id);
     let body = serde_json::json!({"new_owner_user_id": f.destination});
     let call = |path: String, token: &str, body: serde_json::Value| {
@@ -397,10 +397,46 @@ async fn agent_can_transfer_through_public_asset_routes_without_mobile_approval(
     assert_eq!(response.status(), StatusCode::OK);
     let reviewed: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 100_000).await.unwrap()).unwrap();
-    let moved = app.clone().oneshot(call(format!("{base}/transfer"), &key.full_key, serde_json::json!({
+    let proposed = app.oneshot(call(format!("{base}/transfer"), &key.full_key, serde_json::json!({
         "new_owner_user_id": f.destination, "expected_version": reviewed["version"], "request_id": Uuid::new_v4().to_string()
     }))).await.unwrap();
-    assert_eq!(moved.status(), StatusCode::OK);
+    assert_eq!(proposed.status(), StatusCode::ACCEPTED);
+    let offers =
+        f.db.collection::<crate::models::ownership_transfer::PendingTransfer>(
+            crate::models::ownership_transfer::PENDING_COLLECTION_NAME,
+        );
+    let offer = offers
+        .find_one(doc! {"resource_id": &f.service.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(offer.actor_api_key_id.as_deref(), Some(key.id.as_str()));
+    assert_eq!(
+        f.db.collection::<Document>(TRANSFERS)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    f.db.collection::<crate::models::org_membership::OrgMembership>(
+        crate::models::org_membership::COLLECTION_NAME,
+    )
+    .insert_one(test_utils::test_membership(
+        &f.destination,
+        &f.admin,
+        OrgRole::Admin,
+        None,
+    ))
+    .await
+    .unwrap();
+    let axum::Json(receipt) = Box::pin(crate::handlers::admin_ownership::accept(
+        axum::extract::State(state),
+        test_utils::test_auth_user(&f.admin),
+        axum::extract::Path(offer.invitation_id),
+    ))
+    .await
+    .unwrap();
+    assert!(!receipt.pending);
     let audit =
         f.db.collection::<Document>(crate::models::audit_log::COLLECTION_NAME)
             .find_one(doc! {"event_type": "admin_ownership_transferred", "api_key_id": &key.id})
@@ -1995,7 +2031,7 @@ async fn admin_handlers_preview_without_writes_and_never_serialize_credentials()
             .unwrap(),
         0
     );
-    let Json(result) = handlers::transfer(
+    let (status, Json(result)) = handlers::transfer(
         State(state.clone()),
         test_utils::test_auth_user(&f.admin),
         Path((ResourceKind::ChannelBot, bot.id.clone())),
@@ -2007,7 +2043,52 @@ async fn admin_handlers_preview_without_writes_and_never_serialize_credentials()
     )
     .await
     .unwrap();
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    assert!(result.pending);
     assert_eq!(result.new_owner_user_id, f.destination);
+    assert_eq!(
+        f.db.collection::<Document>(BOTS)
+            .find_one(doc! {"_id":&bot.id})
+            .await
+            .unwrap()
+            .unwrap(),
+        before
+    );
+    f.db.collection::<crate::models::org_membership::OrgMembership>(
+        crate::models::org_membership::COLLECTION_NAME,
+    )
+    .insert_one(test_utils::test_membership(
+        &f.destination,
+        &f.owner,
+        OrgRole::Admin,
+        None,
+    ))
+    .await
+    .unwrap();
+    let Json(rows) = handlers::incoming(State(state.clone()), test_utils::test_auth_user(&f.owner))
+        .await
+        .unwrap();
+    let id = serde_json::to_value(rows).unwrap()[0]["invitation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        handlers::accept(
+            State(state.clone()),
+            test_utils::test_auth_user(&f.admin),
+            Path(id.clone())
+        )
+        .await
+        .is_err()
+    );
+    let Json(result) = handlers::accept(
+        State(state.clone()),
+        test_utils::test_auth_user(&f.owner),
+        Path(id),
+    )
+    .await
+    .unwrap();
+    assert!(!result.pending);
     let audit =
         f.db.collection::<Document>(crate::models::audit_log::COLLECTION_NAME)
             .find_one(doc! { "event_type": "admin_ownership_transferred" })
@@ -2028,6 +2109,99 @@ async fn admin_handlers_preview_without_writes_and_never_serialize_credentials()
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn personal_transfer_expires_and_only_the_named_person_can_accept() {
+    use crate::handlers::admin_ownership as handlers;
+    use crate::models::ownership_transfer::PENDING_COLLECTION_NAME;
+    use axum::{
+        Json,
+        extract::{Path, State},
+    };
+
+    let f = fixture("personal_transfer_consent").await;
+    let state = test_utils::test_app_state(f.db.clone());
+    let path = || Path((ResourceKind::Service, f.service.id.clone()));
+    let sender = || test_utils::test_auth_user(&f.owner);
+    let recipient = || test_utils::test_auth_user(&f.admin);
+    let Json(preview) = Box::pin(handlers::preview(
+        State(state.clone()),
+        sender(),
+        path(),
+        Json(handlers::PreviewRequest {
+            new_owner_user_id: f.admin.clone(),
+        }),
+    ))
+    .await
+    .unwrap();
+    let proposals = f.db.collection::<Document>(PENDING_COLLECTION_NAME);
+    for expire in [true, false] {
+        let request_id = Uuid::new_v4().to_string();
+        let (_, Json(proposal)) = Box::pin(handlers::transfer(
+            State(state.clone()),
+            sender(),
+            path(),
+            Json(handlers::TransferRequest {
+                new_owner_user_id: f.admin.clone(),
+                request_id: request_id.clone(),
+                expected_version: preview.version.clone(),
+            }),
+        ))
+        .await
+        .unwrap();
+        assert!(proposal.pending);
+        let row = proposals
+            .find_one(doc! {"_id": &request_id})
+            .await
+            .unwrap()
+            .unwrap();
+        let invitation = row.get_str("invitation_id").unwrap().to_owned();
+        assert!(
+            Box::pin(handlers::accept(
+                State(state.clone()),
+                sender(),
+                Path(invitation.clone())
+            ))
+            .await
+            .is_err()
+        );
+        if expire {
+            proposals
+                .update_one(
+                    doc! {"_id": &request_id},
+                    doc! {"$set": {"expires_at": bson::DateTime::from_millis(0)}},
+                )
+                .await
+                .unwrap();
+            assert!(
+                Box::pin(handlers::accept(
+                    State(state.clone()),
+                    recipient(),
+                    Path(invitation)
+                ))
+                .await
+                .is_err()
+            );
+            assert_eq!(
+                f.db.collection::<Document>(TRANSFERS)
+                    .count_documents(doc! {})
+                    .await
+                    .unwrap(),
+                0
+            );
+        } else {
+            let Json(receipt) = Box::pin(handlers::accept(
+                State(state.clone()),
+                recipient(),
+                Path(invitation),
+            ))
+            .await
+            .unwrap();
+            assert!(!receipt.pending);
+            assert_eq!(receipt.new_owner_user_id, f.admin);
+        }
+    }
 }
 
 #[tokio::test]
@@ -3254,7 +3428,7 @@ async fn enforce_admin_mfa_gates_cross_owner_access_and_preserves_own_transfers(
     .await
     .unwrap();
     assert_eq!(admin_review.previous_owner_user_id, f.owner);
-    let Json(moved) = Box::pin(admin_ownership::transfer(
+    let (_, Json(moved)) = Box::pin(admin_ownership::transfer(
         State(state),
         owner,
         path(),
