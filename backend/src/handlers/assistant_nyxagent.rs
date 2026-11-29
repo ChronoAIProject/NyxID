@@ -129,7 +129,7 @@ pub struct ActivityResponse {
     started_at: DateTime<Utc>,
     ended_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    failure: Option<crate::models::assistant_conversation::ToolFailure>,
+    failure: Option<crate::models::assistant_conversation::ActivityFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_recovery: Option<MemoryRecoveryResponse>,
 }

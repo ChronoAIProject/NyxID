@@ -7859,7 +7859,7 @@ pub async fn activity_finished_for_turn(
     turn_id: &str,
     activity_id: &str,
     ok: bool,
-    failure: Option<crate::models::assistant_conversation::ToolFailure>,
+    failure: Option<crate::models::assistant_conversation::ActivityFailure>,
 ) -> AppResult<()> {
     let recorded = db.collection::<bson::Document>(CONVERSATIONS)
         .find_one_and_update(

@@ -570,7 +570,10 @@ async fn refresh_scoped(
             if d.kind == "acknowledgement"
                 && let Some(failure) = skill_failures.get(&d.id)
             {
-                activity.failure = Some(failure.clone());
+                activity.failure = Some(crate::models::assistant_conversation::ActivityFailure {
+                    classification: failure.clone(),
+                    provider_detail: None,
+                });
             }
             d.state = states
                 .get(&(d.kind.clone(), d.id.clone()))

@@ -135,7 +135,7 @@ function ThinkingBlock({
 }
 
 function toolFailureCopy(
-  failure: { kind: string; status?: number; reason?: string } | null | undefined,
+  failure: { kind: string; status?: number; reason?: string; provider_detail?: string } | null | undefined,
   tool?: string,
 ): string {
   const reason = failure?.kind === "retry_duplicate_action" ? null : larkAttachmentFailureReason(tool, failure?.reason);
@@ -195,7 +195,7 @@ function toolFailureCopy(
     case "service_status":
       return failure.status == null
         ? translateUi("The service returned an error. No HTTP status is available.")
-        : `The service responded with HTTP ${failure.status}.`;
+        : [`The service responded with HTTP ${failure.status}.`, failure.provider_detail].filter(Boolean).join(" ");
     case "refused":
       return translateUi("NyxID refused this call.");
     case "internal":
