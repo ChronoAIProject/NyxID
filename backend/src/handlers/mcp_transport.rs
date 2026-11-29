@@ -560,9 +560,9 @@ async fn service_tool_content(
     if guest_downstream_error {
         GuestServiceFailure::DownstreamHttpError.record(Stage::Mcp, Some(status));
     }
-    let Some(media) = response.media.filter(|_| !is_error) else {
+    let Some(media) = response.media.as_ref().filter(|_| !is_error) else {
         let text = if is_error {
-            format!("Error ({status}): {}", response.text)
+            response.service_error_text()
         } else {
             let evidence = auth.chat.as_ref().and_then(|_| {
                 response.resources.as_ref().and_then(|read| {
@@ -8836,6 +8836,44 @@ mod tests {
                 assert_eq!(failure.status, Some(status));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn html_refusal_is_a_service_error_without_the_upstream_page() {
+        let state = crate::test_utils::test_app_state_no_db().await;
+        let auth = api_key_auth(Vec::new());
+        for (mime, body) in [
+            (None, " \n<!doctype html><title>403</title>403 Forbidden"),
+            (Some("text/plain"), "\u{feff}<HTML lang=en>Forbidden</HTML>"),
+            (Some("Text/HTML; charset=UTF-8"), "<p>private details</p>"),
+        ] {
+            let response = mcp_service::tool_response(403, mime, body.as_bytes());
+            let (content, is_error, failure) =
+                service_tool_content(&state, &auth, "catalog__operation", response, None).await;
+            assert!(is_error);
+            let failure = failure.unwrap();
+            assert_eq!(failure.kind, "service_status");
+            assert_eq!(failure.status, Some(403));
+            assert_eq!(
+                content[0]["text"],
+                "The upstream service returned HTTP 403 Forbidden. HTML error page omitted."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn long_downstream_error_keeps_a_bounded_utf8_detail() {
+        let state = crate::test_utils::test_app_state_no_db().await;
+        let auth = api_key_auth(Vec::new());
+        let body = format!("detail {}", "界".repeat(2000));
+        let response = mcp_service::tool_response(422, Some("text/plain"), body.as_bytes());
+        let (content, is_error, _) =
+            service_tool_content(&state, &auth, "catalog__operation", response, None).await;
+        assert!(is_error);
+        let text = content[0]["text"].as_str().unwrap();
+        let detail = text.strip_prefix("Error (422): ").unwrap();
+        assert!(detail.len() <= 2048);
+        assert!(body.starts_with(detail.strip_suffix("…").unwrap()));
     }
 
     #[test]

@@ -6000,6 +6000,7 @@ pub struct ToolResponse {
     pub status: u16,
     pub text: String,
     pub media: Option<ToolMedia>,
+    html_error_page: bool,
     origin: ToolResponseOrigin,
     body_error: Option<ToolResponseBodyError>,
 }
@@ -6024,6 +6025,7 @@ impl ToolResponse {
             status,
             text,
             media: None,
+            html_error_page: false,
             origin: ToolResponseOrigin::Downstream,
             body_error: None,
         }
@@ -6038,6 +6040,7 @@ impl ToolResponse {
             status: 409,
             text: refusal.to_string(),
             media: None,
+            html_error_page: false,
             origin: ToolResponseOrigin::AssistantPolicy,
             body_error: None,
         }
@@ -6054,6 +6057,44 @@ impl ToolResponse {
     pub(crate) fn is_policy_refusal(&self) -> bool {
         matches!(self.origin, ToolResponseOrigin::AssistantPolicy)
     }
+
+    pub(crate) fn service_error_text(&self) -> String {
+        const MAX_DETAIL_BYTES: usize = 2048;
+        let body = self
+            .text
+            .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{feff}');
+        if self.html_error_page
+            || ["<!doctype html", "<html"].iter().any(|tag| {
+                body.get(..tag.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(tag))
+                    && body
+                        .as_bytes()
+                        .get(tag.len())
+                        .is_some_and(|c| c.is_ascii_whitespace() || *c == b'>')
+            })
+        {
+            let status = http::StatusCode::from_u16(self.status)
+                .map_or_else(|_| self.status.to_string(), |s| s.to_string());
+            return format!(
+                "The upstream service returned HTTP {status}. HTML error page omitted."
+            );
+        }
+        if self.text.len() > MAX_DETAIL_BYTES {
+            let end = self.text.floor_char_boundary(MAX_DETAIL_BYTES - "…".len());
+            return format!("Error ({}): {}…", self.status, &self.text[..end]);
+        }
+        format!("Error ({}): {}", self.status, self.text)
+    }
+}
+
+fn html_error_page(status: u16, content_type: Option<&str>) -> bool {
+    !(200..300).contains(&status)
+        && content_type.is_some_and(|mime| {
+            matches!(
+                super::content_type::normalize_content_type(mime).as_str(),
+                "text/html" | "application/xhtml+xml"
+            )
+        })
 }
 
 /// Only raster formats browsers render without script (never SVG).
@@ -6104,6 +6145,7 @@ pub(crate) fn tool_response(status: u16, content_type: Option<&str>, body: &[u8]
         status,
         text: String::from_utf8_lossy(body).to_string(),
         media: tool_media(status, content_type, body),
+        html_error_page: html_error_page(status, content_type),
         origin: ToolResponseOrigin::Downstream,
         body_error: None,
     }
@@ -6143,6 +6185,7 @@ fn owned_tool_response(
         status,
         text,
         media: None,
+        html_error_page: html_error_page(status, content_type),
         origin: ToolResponseOrigin::Downstream,
         body_error,
     }
@@ -7381,16 +7424,11 @@ async fn execute_tool_resolved_inner(
                     admission.receipt(db, chat, assistant_auto).await;
                 }
             }
-            return Ok(McpToolExecutionOutcome::Response(ToolResponse {
-                resources: None,
-                concurrency: None,
-                status: managed.status,
-                text: String::from_utf8(managed.body.to_vec())
+            return Ok(McpToolExecutionOutcome::Response(ToolResponse::execution_receipt(
+                managed.status,
+                String::from_utf8(managed.body.to_vec())
                     .map_err(|_| AppError::Internal("Invalid managed response encoding".into()))?,
-                media: None,
-                origin: ToolResponseOrigin::Downstream,
-                body_error: None,
-            }));
+            )));
         }
         let metered = box_mcp_forwarding(|| billing.open(&billing_ctx))
             .await
@@ -8086,11 +8124,8 @@ async fn execute_tool_resolved_inner(
                 }),
                 None => response.text().await.map(|text| (text, None)),
             }.map(|(text, media)| (ToolResponse {
-                resources: None,
-                concurrency: None,
-                status, text, media,
-                origin: ToolResponseOrigin::Downstream,
-                body_error: None,
+                media,
+                ..ToolResponse::execution_receipt(status, text)
             }, None))
         };
         let (mut response, raw_usage) = match read {
@@ -8108,6 +8143,7 @@ async fn execute_tool_resolved_inner(
                 ));
             }
         };
+        response.html_error_page = html_error_page(status, Some(&response_mime));
         box_mcp_forwarding(|| billing.settle(
                 &metered,
                 raw_usage.unwrap_or_else(|| mcp_platform_usage_for_path(
