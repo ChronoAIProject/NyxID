@@ -200,7 +200,7 @@ export function ServiceGrantPicker({
                   aria-hidden
                   className={
                     value.includes(service.slug)
-                      ? "size-[1.125em] shrink-0 text-primary"
+                      ? "size-[1.125em] shrink-0 text-current"
                       : "invisible size-[1.125em] shrink-0"
                   }
                 />

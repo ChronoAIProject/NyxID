@@ -116,7 +116,7 @@ export function MachineGrantPicker({
                   aria-hidden
                   className={
                     value.includes(row.id)
-                      ? "size-[1.125em] shrink-0 text-primary"
+                      ? "size-[1.125em] shrink-0 text-current"
                       : "invisible size-[1.125em] shrink-0"
                   }
                 />
