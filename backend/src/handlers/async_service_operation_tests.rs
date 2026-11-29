@@ -577,14 +577,14 @@ async fn cma_mp4_download_retains_private_video_and_reports_unverified_outputs()
     let db = &a.f.state.db;
     let target = flags::FlagTarget::User(a.f.owner.clone());
     let auth = authenticate(&a.f).await;
-    let download = async |name: &str| {
-        let response = direct_call(
-            &a.f,
-            &auth,
-            "sandbox__get_agent_file_download",
-            json!({"id":"agt_coffee","path":name}),
-        )
-        .await;
+    let download = async |name: &str, wrapped: bool| {
+        let tool = "sandbox__get_agent_file_download";
+        let args = json!({"id":"agt_coffee","path":name});
+        let response = if wrapped {
+            call(&a.f, &auth, tool, args).await
+        } else {
+            direct_call(&a.f, &auth, tool, args).await
+        };
         let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
             .unwrap();
@@ -611,7 +611,7 @@ async fn cma_mp4_download_retains_private_video_and_reports_unverified_outputs()
     )
     .await
     .unwrap();
-    let (ordinary, error) = download("review.mp4").await;
+    let (ordinary, error) = download("review.mp4", false).await;
     assert!(!error);
     assert_eq!(ordinary["type"], "application/octet-stream");
     assert!(ordinary["preview"].is_null());
@@ -625,7 +625,7 @@ async fn cma_mp4_download_retains_private_video_and_reports_unverified_outputs()
     )
     .await
     .unwrap();
-    let (movie, error) = download("review.mp4").await;
+    let (movie, error) = download("review.mp4", false).await;
     assert!(!error);
     assert_eq!(movie["preview"], "video");
     assert_eq!(movie["type"], "video/mp4");
@@ -660,11 +660,26 @@ async fn cma_mp4_download_retains_private_video_and_reports_unverified_outputs()
         Err(AppError::NotFound(_))
     ));
 
-    let (unverified, error) = download("bad.mp4").await;
+    let (same_file, error) = download("review.mp4", true).await;
+    assert!(!error);
+    assert_eq!(same_file["preview"], "video");
+    let wrapped_id = same_file["attachment_id"].as_str().unwrap();
+    let wrapped_read = engine::read_attachment(
+        db,
+        &a.f.state.encryption_keys,
+        &a.f.owner,
+        &a.f.row.id,
+        wrapped_id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrapped_read, read);
+
+    let (unverified, error) = download("bad.mp4", false).await;
     assert!(!error);
     assert_eq!(unverified["preview"], "mp4_unverified");
     assert_eq!(unverified["type"], "application/octet-stream");
-    let (large, error) = download("large.mp4").await;
+    let (large, error) = download("large.mp4", false).await;
     assert!(!error);
     assert_eq!(large["preview"], "preview_size_limit");
     assert_eq!(large["size"], 9 * 1024 * 1024);
@@ -681,10 +696,43 @@ async fn cma_mp4_download_retains_private_video_and_reports_unverified_outputs()
         .await,
         Err(AppError::NotFound(_))
     ));
-    let (not_retained, error) = download("mime.mp4").await;
+    let (not_retained, error) = download("mime.mp4", false).await;
     assert!(error);
     assert_eq!(not_retained["reason"], "cma_file_response_invalid");
     assert!(not_retained["attachment"].is_null());
+    assert_eq!(a.mutations.load(Ordering::SeqCst), 0);
+
+    use crate::models::assistant_upload_retention::{Policy, Settings};
+    let settings = Settings {
+        policy: Some(Policy {
+            tool_image_days: Some(1),
+            ..Policy::default()
+        }),
+        ..Settings::default()
+    };
+    db.collection::<Settings>(crate::models::platform_settings::COLLECTION_NAME)
+        .replace_one(doc! {"_id": &settings.id}, &settings)
+        .upsert(true)
+        .await
+        .unwrap();
+    a.f.finish_turn(&a.f.row).await;
+    let history = a.history().await;
+    let reply = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .unwrap();
+    let attachment = reply["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|attachment| attachment["id"] == wrapped_id)
+        .unwrap();
+    assert_eq!(attachment["content_type"], "video/mp4");
+    assert_eq!(attachment["filename"], "review.mp4");
+    assert_eq!(attachment["preview_kind"], "video");
+    assert!(attachment["expires_at"].is_string());
 }
 
 #[tokio::test]
