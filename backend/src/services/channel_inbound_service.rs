@@ -299,6 +299,9 @@ async fn process_messages(
             &route.api_key_id,
             &uuid::Uuid::new_v4().to_string(),
         );
+        metadata.telegram_media_callback =
+            super::telegram_media_notice::source_proof(bot, inbound, &route.callback_url);
+        let media = metadata.telegram_media_callback.is_some();
         metadata.activity = activity.clone();
         if super::channel_adapters::meta::is_meta(&bot.platform) {
             metadata.meta_authority = Some(super::channel_adapters::meta::authority(
@@ -353,6 +356,9 @@ async fn process_messages(
         {
             Ok(true) => {}
             Ok(false) => {
+                if media {
+                    super::telegram_media_notice::reconcile(&state, bot, adapter, inbound).await;
+                }
                 matched.record(Outcome::Duplicate).await;
                 continue;
             }
@@ -386,6 +392,9 @@ async fn process_messages(
         let stored_message = match stored {
             Ok(Some(message)) => message,
             Ok(None) => {
+                if media {
+                    super::telegram_media_notice::reconcile(&state, bot, adapter, inbound).await;
+                }
                 if !matches!(bot.platform.as_str(), "x" | "whatsapp")
                     && !super::channel_adapters::meta::is_meta(&bot.platform)
                 {
@@ -776,6 +785,15 @@ async fn process_messages(
                 )
                 .await;
             }
+        }
+
+        if media
+            && matches!(
+                delivery.disposition,
+                Some(crate::models::channel_message::CallbackDisposition::Refused { .. })
+            )
+        {
+            super::telegram_media_notice::reconcile(&state, bot, adapter, inbound).await;
         }
 
         // Touch conversation last_message_at timestamp
