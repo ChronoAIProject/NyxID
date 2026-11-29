@@ -3460,6 +3460,34 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         )
         .await?;
 
+    for field in [
+        "targeted.recipient.user_id",
+        "targeted.recipient.verified_email",
+        "targeted.issuer_id",
+    ] {
+        org_invites
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field: 1, "redeemed_at": 1, "expires_at": 1})
+                    .build(),
+            )
+            .await?;
+    }
+    org_invites
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"expires_at": 1})
+                .options(
+                    IndexOptions::builder()
+                        .name("targeted_invite_expiry".to_owned())
+                        .expire_after(std::time::Duration::ZERO)
+                        .partial_filter_expression(doc! {"targeted": {"$exists": true}})
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+
     // ── telemetry erasure queue (docs/TELEMETRY.md §8) ──
     // The drain worker atomically claims the oldest pending job; the
     // `status + created_at` compound index matches that query. `user_id`

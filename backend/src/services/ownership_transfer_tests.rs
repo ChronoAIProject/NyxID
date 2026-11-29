@@ -340,6 +340,15 @@ async fn owner_destination_search_does_not_expose_platform_directory() {
             .await
             .unwrap();
     assert_eq!(exact.len(), 1);
+    let admin_email = exact[0].get_str("email").unwrap();
+    for email in [admin_email, "unknown-user@example.invalid"] {
+        let (rows, total) =
+            access::destination_candidates(&f.db, &f.owner, &f.owner, false, "person", email, 0)
+                .await
+                .unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(total, 0);
+    }
     let (all, _) = access::destination_candidates(&f.db, &f.admin, &f.owner, true, "person", "", 0)
         .await
         .unwrap();

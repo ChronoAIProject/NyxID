@@ -2370,11 +2370,15 @@ pub static ENTRIES: &[Entry] = &[
     },
     Entry {
         collection: "org_invites",
-        owner: OwnerSelector::Fields(&["created_by"]),
+        owner: OwnerSelector::Fields(&[
+            "created_by",
+            "targeted.issuer_id",
+            "targeted.recipient.user_id",
+        ]),
         erasure: Erasure::LocalInventory,
         export: Export::Section("account"),
         export_selector: ExportSelector::Person("redeemed_by"),
-        why: "org_invites stores the person-owned org invites record keyed by created_by; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "org_invites stores organization invitations. Local cleanup deletes pending invitations issued by a departing person or addressed to their account ID.",
     },
     Entry {
         collection: "org_memberships",

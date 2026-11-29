@@ -498,9 +498,11 @@ async fn add_member(
     match auth.output {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp)?),
         OutputFormat::Table => {
-            eprintln!("Member added: {user_id} ({role})");
-            eprintln!();
-            eprintln!("Tip: prefer `nyxid org invite create` so the recipient explicitly opts in.");
+            if resp["targeted"] == true {
+                eprintln!("Invitation pending for {user_id} ({role})");
+            } else {
+                eprintln!("Member added: {user_id} ({role})");
+            }
         }
     }
     Ok(())
@@ -1275,7 +1277,9 @@ mod command_tests {
             .and(body_json(
                 serde_json::json!({ "user_id": "u-9", "role": "member" }),
             ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": 1 })))
+            .respond_with(
+                ResponseTemplate::new(202).set_body_json(serde_json::json!({ "targeted": true })),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -1306,7 +1310,9 @@ mod command_tests {
                 "scope_source": "override",
                 "allowed_service_ids": ["svc-a", "svc-b", "svc-c"],
             })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": 1 })))
+            .respond_with(
+                ResponseTemplate::new(202).set_body_json(serde_json::json!({ "targeted": true })),
+            )
             .expect(1)
             .mount(&server)
             .await;

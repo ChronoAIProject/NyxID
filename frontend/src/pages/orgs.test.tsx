@@ -36,6 +36,8 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 
 vi.mock("@/hooks/use-orgs", () => ({
+  usePendingOrgInvitations: () => ({ data: [] }),
+  useMembershipDecision: () => ({ mutate: vi.fn() }),
   useOrgs: () => ({
     data: fixtures.orgs,
     isLoading: fixtures.isLoading,

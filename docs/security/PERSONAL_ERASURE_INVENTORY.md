@@ -533,7 +533,7 @@ backend/src/models/oracle_session.rs: COLLECTION_NAME=oracle_sessions | owner_us
 backend/src/models/oracle_task.rs: COLLECTION_NAME=oracle_tasks | submitter_user_id
 backend/src/models/oracle_worker.rs: COLLECTION_NAME=oracle_workers | owner_user_id
 backend/src/models/oracle_worker_command.rs: COLLECTION_NAME=oracle_worker_commands | created_by_user_id
-backend/src/models/org_invite.rs: COLLECTION_NAME=org_invites | created_by, org_user_id
+backend/src/models/org_invite.rs: COLLECTION_NAME=org_invites | created_by, org_user_id, targeted.issuer_id, targeted.recipient.user_id
 backend/src/models/org_membership.rs: COLLECTION_NAME=org_memberships | member_user_id, org_user_id
 backend/src/models/org_role_scope.rs: COLLECTION_NAME=org_role_scopes | org_user_id
 backend/src/models/ownership_transfer.rs: COLLECTION_NAME=ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
@@ -582,6 +582,8 @@ backend/src/models/user_provider_token.rs: COLLECTION_NAME=user_provider_tokens 
 backend/src/models/user_service.rs: COLLECTION_NAME=user_services | created_by, identity_include_email, identity_include_user_id, user_id
 backend/src/models/user_service_connection.rs: COLLECTION_NAME=user_service_connections | user_id
 ```
+
+Targeted organization invitations expire after 24 hours. The local inventory deletes pending invitations for the departing issuer or target user ID. The export includes the existing metadata projection for invitations the account redeemed.
 
 ## Ownership and retained lifecycle evidence
 

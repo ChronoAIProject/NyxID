@@ -2661,7 +2661,7 @@ pub enum OrgMemberCommands {
         #[command(flatten)]
         auth: AuthArgs,
     },
-    /// Add a member directly by user ID (admin only). Prefer `org invite create`.
+    /// Invite a person by user ID. Membership starts when they accept.
     Add {
         /// Org ID
         org_id: String,

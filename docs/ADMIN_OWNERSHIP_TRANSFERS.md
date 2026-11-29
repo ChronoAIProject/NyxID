@@ -39,7 +39,7 @@ described below.
    the destination account in the searchable owner dropdown. Search, results,
    and pagination are part of the same picker. Inactive accounts and the current
    owner cannot be selected. Owners see themselves, their organizations, and
-   members of the owning organization. An exact email or account ID can find
+   members of the owning organization. An exact account ID can find
    another destination without exposing the full platform directory. Platform
    admins retain global destination search.
 3. Review the authoritative current owner, destination, effects, and blockers.

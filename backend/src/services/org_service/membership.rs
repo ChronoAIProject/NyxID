@@ -183,6 +183,7 @@ pub(crate) async fn create_in_session(
     }
 }
 
+#[cfg(test)]
 pub(super) async fn create(
     db: &Database,
     org_user_id: &str,
@@ -219,6 +220,7 @@ pub(super) async fn create(
     .await;
     Ok(membership)
 }
+#[cfg(test)]
 async fn create_and_audit(
     db: &Database,
     creation: Creation<'_>,
