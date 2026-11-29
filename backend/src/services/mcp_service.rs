@@ -4488,11 +4488,7 @@ impl PreparedProxyCall {
         {
             return Ok(false);
         }
-        let path = if self.is_generic_proxy_endpoint {
-            super::proxy_authorization::CanonicalPath::from_mcp_literal(&self.path)?
-        } else {
-            super::proxy_authorization::CanonicalPath::from_mcp_built(&self.path)?
-        };
+        let path = self.operation_scope_path()?;
         let endpoint_id = (!self.is_generic_proxy_endpoint
             && producer_operation_generation(service, endpoint).is_some())
         .then_some(endpoint.endpoint_id.as_str());
@@ -4553,6 +4549,16 @@ impl PreparedProxyCall {
 
     pub(crate) fn query(&self) -> Option<&str> {
         self.query.as_deref()
+    }
+
+    pub(crate) fn operation_scope_path(
+        &self,
+    ) -> AppResult<super::proxy_authorization::CanonicalPath> {
+        if self.is_generic_proxy_endpoint {
+            self.canonical_path()
+        } else {
+            super::proxy_authorization::CanonicalPath::from_typed_endpoint(&self.path)
+        }
     }
 
     pub(crate) fn canonical_path(&self) -> AppResult<super::proxy_authorization::CanonicalPath> {
