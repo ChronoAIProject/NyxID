@@ -44,10 +44,28 @@ pub enum TurnOrigin {
     Trigger,
 }
 
+/// Display-only identity for a channel setup notice. Kept out of model input.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChannelBotNotice {
+    pub kind: String,
+    pub platform: String,
+    pub bot_label: Option<String>,
+    pub bot_username: Option<String>,
+    pub agent: Option<String>,
+}
+
+impl std::fmt::Debug for ChannelBotNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChannelBotNotice([REDACTED])")
+    }
+}
+
 /// A server-authored wake-up item waiting for the agent's next event turn.
 /// `text` is NyxID-authored and bounded; it never carries secrets.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AgentEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_bot: Option<Box<ChannelBotNotice>>,
     /// Producer's authority for a delegated result. A personal producer records the actor as owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_owner_id: Option<String>,

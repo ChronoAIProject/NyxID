@@ -538,7 +538,9 @@ async fn durable_wake_owner_step_hash_commits_with_admission_and_relink_refuses_
     f.state
         .db
         .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
-        .insert_one(doc! {"_id":&bot,"user_id":&f.owner,"platform":"telegram","label":"Example"})
+        .insert_one(
+            doc! {"_id":&bot,"user_id":&f.owner,"platform":"telegram","label":"中文 机器人🤖"},
+        )
         .await
         .unwrap();
     let row: NyxbotChannel = bson::from_document(doc! {
@@ -604,6 +606,21 @@ async fn durable_wake_owner_step_hash_commits_with_admission_and_relink_refuses_
     .await
     .unwrap();
     let text = &admitted.active_turn.as_ref().unwrap().events[0].text;
+    let message = engine::messages(&f.state.db, &f.owner, &f.row.id, 10, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.role == "event")
+        .unwrap();
+    let response = serde_json::to_value(
+        crate::handlers::assistant_nyxagent::MessageResponse::from(message),
+    )
+    .unwrap();
+    assert_eq!(
+        response["turn_metadata"]["channel_bot_notices"][0]["bot_label"],
+        "中文 机器人🤖"
+    );
+    assert!(!text.contains("中文"));
     let code = text
         .split("?start=")
         .nth(1)

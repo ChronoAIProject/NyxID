@@ -407,6 +407,59 @@ pub fn identifier(value: &str) -> String {
     }
 }
 
+/// The channel binding stores up to 60 label characters. Filter before bounding
+/// so invisible prefixes cannot crowd a real name out of the display.
+pub(crate) fn bot_display_label(value: &str) -> Option<String> {
+    static INVISIBLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("Unicode character categories")
+    });
+    let cleaned = INVISIBLE.replace_all(value, "");
+    let label: String = cleaned.trim().chars().take(60).collect();
+    (!label.is_empty()).then_some(label)
+}
+
+pub(crate) fn bot_key_name(prefix: &str, label: &str) -> String {
+    let name = match bot_display_label(label) {
+        Some(label) => format!("{prefix} {label}"),
+        None => prefix.to_owned(),
+    };
+    name[..name.floor_char_boundary(200)].to_owned()
+}
+
+pub(crate) fn channel_bot_notice(
+    kind: &str,
+    platform: &str,
+    label: &str,
+    username: Option<&str>,
+    agent: Option<&str>,
+) -> Box<crate::models::assistant_conversation::ChannelBotNotice> {
+    Box::new(crate::models::assistant_conversation::ChannelBotNotice {
+        kind: kind.into(),
+        platform: identifier(platform),
+        bot_label: bot_display_label(label),
+        bot_username: username.and_then(bot_display_label).and_then(|name| {
+            let handle = name.trim_start_matches('@').trim();
+            (!handle.is_empty()).then(|| handle.to_owned())
+        }),
+        agent: agent.map(identifier),
+    })
+}
+
+/// Only identifier-safe names enter model instructions. Other display names
+/// stay in the notice and the model can still refer to the exact bot by ID.
+pub(crate) fn bot_reference(label: &str, username: Option<&str>, id: &str) -> String {
+    if let Some(name) = username.map(|name| name.trim().trim_start_matches('@'))
+        && !name.is_empty()
+        && name == identifier(name)
+    {
+        return format!("@{name}");
+    }
+    if !label.is_empty() && label == identifier(label) {
+        return label.to_owned();
+    }
+    identifier(id)
+}
+
 /// Bounded plain excerpt; `limit` is in characters.
 pub fn excerpt(text: &str, limit: usize) -> String {
     let trimmed = text.trim();
@@ -4449,6 +4502,13 @@ pub(crate) async fn begin_owner_turn_in_session(
         media_bound: None,
         turn_metadata: row.active_turn.as_ref().map(|turn| {
             crate::models::assistant_message::TurnMetadata {
+                channel_bot_notices: if turn.origin == TurnOrigin::Event
+                    && turn.events.iter().any(|e| e.channel_bot.is_some())
+                {
+                    turn.events.iter().map(|e| e.channel_bot.clone()).collect()
+                } else {
+                    Vec::new()
+                },
                 eligibility_revision: row.member_use.eligibility_revision,
                 channel_text_completeness: turn
                     .channel_context
@@ -5653,6 +5713,7 @@ pub(crate) async fn finish_turn_inner(
                         if let Some(detail) = saved.error_detail.as_ref() {
                             error.metadata = Some(Box::new(crate::models::assistant_message::TurnMetadata {
                                 eligibility_revision: saved.turn_metadata.as_ref().map_or(0, |m| m.eligibility_revision),
+                                channel_bot_notices: Vec::new(),
                                 channel_text_completeness: Default::default(),
                                 continued_after_restart: saved.turn_metadata.as_ref().is_some_and(|metadata| metadata.continued_after_restart),
                                 voice_link_publication: None,
