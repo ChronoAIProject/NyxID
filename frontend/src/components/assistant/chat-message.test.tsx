@@ -1857,3 +1857,15 @@ it.each([
   expect(screen.getByText(label)).toBeVisible();
   expect(screen.getByText(recovery)).toBeVisible();
 });
+
+it("keeps a refused scope attempt and a subsequent successful save visible in the same turn", () => {
+  const name = "nyxid__set_agent_operations";
+  render(<ChatMessageBubble message={{ ...BASE, status: "complete", toolCalls: [
+    { id: "stale", name, status: "error", startedAt: 1, failure: { kind: "tool_error", reason: "scope_revision_changed" } },
+    { id: "saved", name, status: "done", startedAt: 2 },
+  ] }} />);
+  fireEvent.click(screen.getByRole("button", { name: /Turn details:/ }));
+  expect(screen.getByText(/Read its current revision before retrying/).closest("summary")).toHaveAttribute("data-tool-status", "error");
+  expect(screen.getAllByText(name)[1]?.closest("summary")).toHaveAttribute("data-tool-status", "done");
+  expect(screen.queryByText(/The tool reported an error/)).toBeNull();
+});

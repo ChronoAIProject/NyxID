@@ -66,9 +66,10 @@ operations that stay selected.
 Native `nyxid__set_agent_operations` and `nyxid__request_agent_operations`
 validate the `selection.inputs` dictionary before reading or changing scope
 state. Malformed entries return a bounded field path such as
-`selection.inputs.<endpoint-id>.body: expected path/query/body rules`; the
-error names only the rule location and never echoes rule values. A failed
-validation leaves the existing permission unchanged. The body vocabulary above
+`selection.inputs[0].body: expected path/query/body rules`. The zero-based
+index identifies the entry in the decoded input map. Field paths omit
+caller-supplied keys and rule values. A failed validation leaves the existing
+permission unchanged. The body vocabulary above
 is NyxID's tagged `JsonShape` form, rather than standard JSON Schema.
 
 The **contract digest** (`contract_digest`) is a SHA-256 over the compiled
@@ -166,15 +167,34 @@ Specialists:
 
 - `GET /api/v1/assistant/nyxagent/agents/{id}/operations`,
   `PUT .../operations/{service_id}` (human owner, expected revision).
-- NyxBot's `nyxid__set_agent_operations` may narrow immediately. Widening,
-  including removing a restriction or changing input limits, requires a one-use
-  owner action card. The card binds the selection's compiled contract digest;
+- NyxBot's `nyxid__set_agent_operations` may narrow immediately. Full access
+  can approve widening with an automatic receipt. Auto, Ask every time and
+  webhook policies that require confirmation use a one-use owner action card. The card binds the selection's compiled contract digest;
   the model must retry with the refusal's `retry_arguments` plus
   `acknowledgement_id`, and an endpoint change after the card was shown makes
   the retry conflict. The global skip-destructive setting cannot bypass it.
 - Specialists cannot change their own scopes; their requests use the
   permission flow with NyxBot as decider and are bound to the contract digest
   computed when the request is raised.
+
+After granting a service, read it with unfiltered `get_agent_operations` to
+completion. Copy the service's `expected_revision` (or `revision` on older
+replicas) to `selection.expected_revision`. Choose IDs from
+`operations[].endpoint_id`. When narrowing, omit `all_operations` and send
+the saved `inputs` for each retained endpoint. Query rules accept `exact`,
+`one_of`, `max_integer` and `max_length`. Path rules accept literal strings
+through `exact` and `one_of`. A first grant starts at revision zero. A
+re-granted service can already have a saved revision and limits.
+
+Native set and request errors retain the public `error` class. Validation
+and conflict responses carry a safe `message` and a stable `details.reason`.
+For a stale scope revision or changed reviewed contract, `details` includes
+`expected_revision` and `current_revision` from validation. Use
+`retry_tool` and `retry_arguments` for a fresh unfiltered read, then review
+the selection before resubmitting. The returned
+revision alone cannot establish the owner's intent. A pending widening card
+carries its own `retry_arguments` for the approved selection. Actions records
+the closed failure reason and shows each later save as a separate attempt.
 
 Agent Keys:
 

@@ -3350,7 +3350,7 @@ async fn dispatch_tools_call(
             && !(tool_name == crate::services::assistant_tool_result_service::TOOL_NAME
                 && retained_results::chat(auth).is_some())
         {
-            return guest_refused(request.id.clone());
+            return guest_refused_for_tool(tool_name, request.id.clone());
         }
     } else if let Some(refused) = guest_tool_refusal(auth, tool_name, request.id.clone()) {
         return refused;
@@ -4889,6 +4889,15 @@ fn guest_refused(request_id: Option<serde_json::Value>) -> Response {
     )
 }
 
+fn guest_refused_for_tool(name: &str, request_id: Option<serde_json::Value>) -> Response {
+    native_team_tool_result(
+        request_id,
+        name,
+        &crate::services::assistant_acknowledgement_service::guest_refusal(),
+        true,
+    )
+}
+
 /// Refuse a tool a guest turn may not call. NyxBot holds every service of
 /// the owner, so its guest turns call no tools at all; a specialist's guest
 /// turns may discover and read within its grants.
@@ -4899,14 +4908,14 @@ fn guest_tool_refusal(
 ) -> Option<Response> {
     let chat = auth.chat.as_ref().filter(|chat| chat.guest)?;
     if chat.is_orchestrator() {
-        return Some(tool_result(
+        return Some(native_team_tool_result(
             request_id,
-            &crate::services::assistant_acknowledgement_service::orchestrator_guest_refusal()
-                .to_string(),
+            tool_name,
+            &crate::services::assistant_acknowledgement_service::orchestrator_guest_refusal(),
             true,
         ));
     }
-    (!guest_tool_allowed(tool_name)).then(|| guest_refused(request_id))
+    (!guest_tool_allowed(tool_name)).then(|| guest_refused_for_tool(tool_name, request_id))
 }
 
 /// Refuse a guest's service call beyond what the owner lets guests do with
@@ -5308,6 +5317,42 @@ fn native_team_tool_result(
     value: &serde_json::Value,
     is_error: bool,
 ) -> Response {
+    if is_error
+        && matches!(
+            name,
+            "nyxid__set_agent_operations" | "nyxid__request_agent_operations"
+        )
+    {
+        use crate::errors::operation_scope::ScopeReason;
+        let mut refusal = value.clone();
+        let reason = serde_json::from_value::<ScopeReason>(refusal["details"]["reason"].clone())
+            .unwrap_or_else(|_| ScopeReason::for_refusal(&refusal));
+        if refusal["error"] == "conflict" {
+            refusal["instructions"] = serde_json::json!(
+                "Read get_agent_operations again without a cursor. Review the current selection and revision before submitting a new change."
+            );
+        }
+        if !refusal["message"].is_string() {
+            refusal["message"] = refusal
+                .get("instructions")
+                .cloned()
+                .unwrap_or_else(|| reason.to_string().into());
+        }
+        // Card outcomes carry their own state, review instructions and retry arguments.
+        if refusal["acknowledgement_id"].is_string() {
+            return tool_result(request_id, &refusal.to_string(), true);
+        }
+        refusal["details"]["reason"] = serde_json::json!(reason);
+        let mut response = tool_result(request_id, &refusal.to_string(), true);
+        response
+            .extensions_mut()
+            .insert(crate::models::assistant_conversation::ToolFailure {
+                kind: "tool_error".into(),
+                reason: refusal["details"]["reason"].as_str().map(str::to_owned),
+                status: None,
+            });
+        return response;
+    }
     let mut response = tool_result(request_id, &value.to_string(), is_error);
     if name == "nyxid__remember" && value["details"]["failed_activity_id"].is_string() {
         // The reference identifies this activity, so identical rejections
@@ -5396,10 +5441,15 @@ async fn handle_account_tool(
     request_id: Option<serde_json::Value>,
 ) -> Response {
     if guest_turn(auth) {
-        return guest_refused(request_id);
+        return guest_refused_for_tool(name, request_id);
     }
     let Ok(user_id) = uuid::Uuid::parse_str(&auth.user_id) else {
-        return tool_result(request_id, "{\"error\":\"unauthorized\"}", true);
+        return native_team_tool_result(
+            request_id,
+            name,
+            &serde_json::json!({"error":"unauthorized"}),
+            true,
+        );
     };
     let user = auth::AuthUser {
         execution_enrolled: false,
@@ -5457,9 +5507,10 @@ async fn handle_account_tool(
     }
     if crate::services::assistant_team_tools::is_team_tool(name) {
         let Some(chat) = auth.chat.as_ref() else {
-            return tool_result(
+            return native_team_tool_result(
                 request_id,
-                "{\"error\":\"conversation_key_required\"}",
+                name,
+                &serde_json::json!({"error":"conversation_key_required"}),
                 true,
             );
         };
@@ -5846,7 +5897,7 @@ async fn handle_meta_call_tool(
         let retained_read = tool_name == crate::services::assistant_tool_result_service::TOOL_NAME
             && retained_results::chat(auth).is_some();
         if (!guest_sheets_tool_name(tool_name) && !retained_read) || result_query.is_some() {
-            return guest_refused(request_id);
+            return guest_refused_for_tool(tool_name, request_id);
         }
     }
 
