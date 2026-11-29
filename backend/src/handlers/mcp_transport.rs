@@ -142,6 +142,21 @@ fn tool_failure(response: &Response) -> Option<crate::models::assistant_conversa
     })
 }
 
+#[derive(Clone)]
+struct ProviderDetail(String);
+
+fn activity_failure(
+    response: &Response,
+) -> Option<crate::models::assistant_conversation::ActivityFailure> {
+    Some(crate::models::assistant_conversation::ActivityFailure {
+        classification: tool_failure(response)?,
+        provider_detail: response
+            .extensions()
+            .get::<ProviderDetail>()
+            .map(|detail| detail.0.clone()),
+    })
+}
+
 fn result_digest(value: &serde_json::Value) -> ToolResultDigest {
     ToolResultDigest(crate::services::assistant_continuation::canonical_digest(
         value,
@@ -366,6 +381,7 @@ fn classify_service_tool_response(
     response: &mut Response,
     is_policy_refusal: bool,
     failure: Option<crate::models::assistant_conversation::ToolFailure>,
+    provider_detail: Option<String>,
 ) {
     if is_policy_refusal {
         response
@@ -374,6 +390,9 @@ fn classify_service_tool_response(
         response.extensions_mut().insert(ToolOutcome::PolicyRefusal);
     } else if let Some(failure) = failure {
         response.extensions_mut().insert(failure);
+        if let Some(detail) = provider_detail {
+            response.extensions_mut().insert(ProviderDetail(detail));
+        }
     }
 }
 
@@ -3250,7 +3269,7 @@ async fn handle_tools_call_inner(
     }
     lark_diagnostics::decorate_current(&mut response);
     if let Some((chat, id)) = activity {
-        let failure = tool_failure(&response);
+        let failure = activity_failure(&response);
         let _ = crate::services::assistant_nyxagent::activity_finished_for_turn(
             &state.db,
             &chat.user_id,
@@ -4309,6 +4328,7 @@ fn dispatch_service_tool<'a>(
         }
 
         let concurrency = response.concurrency.take();
+        let provider_detail = response.provider_detail.take();
         let is_policy_refusal = response.is_policy_refusal();
         let (content, is_error, failure) = if is_policy_refusal {
             if let (Some((row, output)), Some(chat)) = (&resource, auth.chat.as_ref())
@@ -4375,7 +4395,7 @@ fn dispatch_service_tool<'a>(
         if let Some(digest) = business_digest {
             result.extensions_mut().insert(digest);
         }
-        classify_service_tool_response(&mut result, is_policy_refusal, failure);
+        classify_service_tool_response(&mut result, is_policy_refusal, failure, provider_detail);
         match concurrency {
             Some(lease) => lease.hold_response(result),
             None => result,
@@ -6342,6 +6362,7 @@ async fn handle_meta_call_tool(
     }
 
     let concurrency = response.concurrency.take();
+    let provider_detail = response.provider_detail.take();
     let is_policy_refusal = response.is_policy_refusal();
     let (content, is_error, failure) =
         box_tool_future(|| service_tool_content(state, auth, tool_name, response, result_query))
@@ -6384,7 +6405,7 @@ async fn handle_meta_call_tool(
     if let Some(digest) = business_digest {
         result.extensions_mut().insert(digest);
     }
-    classify_service_tool_response(&mut result, is_policy_refusal, failure);
+    classify_service_tool_response(&mut result, is_policy_refusal, failure, provider_detail);
     match concurrency {
         Some(lease) => lease.hold_response(result),
         None => result,
@@ -8879,7 +8900,12 @@ mod tests {
                 content_result(None, content.clone(), is_error),
                 content_result_with_notifications(None, content.clone(), is_error, Vec::new()),
             ] {
-                classify_service_tool_response(&mut response, is_policy_refusal, failure.clone());
+                classify_service_tool_response(
+                    &mut response,
+                    is_policy_refusal,
+                    failure.clone(),
+                    None,
+                );
                 assert_eq!(response.status(), StatusCode::OK);
                 assert!(!tool_succeeded(&response));
                 let failure = tool_failure(&response).unwrap();
@@ -12435,7 +12461,7 @@ mod typed_outcome_tests {
                     ),
                 ),
             ] {
-                classify_service_tool_response(&mut response, is_policy_refusal, None);
+                classify_service_tool_response(&mut response, is_policy_refusal, None, None);
                 assert!(!tool_succeeded(&response));
                 assert_eq!(tool_failure(&response).is_none(), is_policy_refusal);
                 if is_policy_refusal {
@@ -13413,6 +13439,10 @@ mod broad_enrollment_tests {
 #[cfg(test)]
 #[path = "mcp_invocation_diagnostic_tests.rs"]
 mod invocation_diagnostic_tests;
+
+#[cfg(test)]
+#[path = "mcp_sheets_tests.rs"]
+mod sheets_tests;
 
 #[cfg(test)]
 #[path = "memory_write_tests.rs"]
