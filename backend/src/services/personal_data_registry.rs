@@ -665,7 +665,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "The owner defines the group's task contract and its due date. Export the task and its receipts, and remove the entire record during personal erasure.",
+        why: "assistant_group_tasks holds the personal group owner's task contract, due date and delivery receipts; user_id scopes the export and the complete record is removed during personal erasure.",
     },
     Entry {
         collection: "assistant_group_transfers",
