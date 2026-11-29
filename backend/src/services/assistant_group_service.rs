@@ -818,6 +818,7 @@ pub(crate) async fn delete_prepared(
         {
             return Err(AppError::AssistantTurnActive);
         }
+        super::assistant_group_task::delete_in_session(db, owner, id, &mut session).await?;
         super::trigger_schedule::group::deleted_in_session(db, &group, &mut session).await?;
     }
     let mut attachment_cursor = db

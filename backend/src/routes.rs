@@ -3275,6 +3275,16 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .delete(handlers::assistant_group::delete_group),
         )
         .route(
+            "/nyxagent/groups/{id}/tasks",
+            get(handlers::assistant_group_tasks::list)
+                .post(handlers::assistant_group_tasks::create),
+        )
+        .route(
+            "/nyxagent/groups/{id}/tasks/{task}",
+            get(handlers::assistant_group_tasks::get)
+                .patch(handlers::assistant_group_tasks::update),
+        )
+        .route(
             "/nyxagent/groups/{id}/messages",
             get(handlers::assistant_group::list_messages)
                 .post(handlers::assistant_group::post_message),

@@ -195,6 +195,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `assistant_group_messages` | `user_id`, `group_id`, `author_user_id`, `role`, `text`, `created_at` |
 | `assistant` | `assistant_group_read_states` | `user_id` |
 | `assistant` | `assistant_group_requests` | `actor_user_id`, `created_at` |
+| `assistant` | `assistant_group_tasks` | `user_id`, `group_id`, `coordinator_agent_id`, `reviewer_agent_id`, `assignees.agent_id`, `assignees.delivery_message_id`, `deliverables`, `completion_criteria`, `due_at`, `timezone`, `status`, `source_message_id`, `review_message_id`, `terminal_message_id`, `terminal_actor`, `deadline_checked_at`, `deadline_disposition`, `created_at`, `updated_at` |
 | `assistant` | `assistant_groups` | `user_id`, `name`, `created_at`, `updated_at` |
 | `assistant` | `assistant_invocation_turns` | `user_id`, `conversation_id`, `state`, `created_at` |
 | `assistant` | `assistant_invocations` | `user_id`, `conversation_id`, `created_at` |

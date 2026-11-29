@@ -1,5 +1,6 @@
 import { recordCreatedAvatar } from "../../../../shared/agent-avatars/created";
 import { z } from "zod";
+import { groupTaskSchema, groupTaskListSchema, type CreateGroupTask, type UpdateGroupTask } from "@/schemas/group-task";
 import { orgChannelPreviewSchema } from "@/schemas/org-specialist-channel";
 import { publicModelListSchema } from "@/schemas/platform-models";
 import { assistantJson } from "@/lib/assistant/assistant-http";
@@ -255,6 +256,17 @@ export const nyxBotApi = {
     return assistantGroupSchema.parse(
       await assistantJson(groupPath(id), { method: "PATCH", body }),
     );
+  },
+  async groupTasks(groupId: string) {
+    return groupTaskListSchema.parse(await assistantJson(`${groupPath(groupId)}/tasks`)).tasks;
+  },
+  async createGroupTask(groupId: string, body: CreateGroupTask) {
+    return groupTaskSchema.parse(await assistantJson(`${groupPath(groupId)}/tasks`, { method: "POST", body }));
+  },
+  async updateGroupTask(groupId: string, taskId: string, body: UpdateGroupTask) {
+    return groupTaskSchema.parse(await assistantJson(
+      `${groupPath(groupId)}/tasks/${encodeURIComponent(taskId)}`, { method: "PATCH", body },
+    ));
   },
   async deleteGroup(id: string) {
     await assistantJson(groupPath(id), { method: "DELETE" });

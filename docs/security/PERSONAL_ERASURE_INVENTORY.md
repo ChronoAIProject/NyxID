@@ -234,7 +234,7 @@ per-effect reconciliation disclosure.
 ### Upgrade compatibility and repair cadence
 
 An in-flight job whose `local_inventory` checkpoint was completed by an older
-binary re-runs that domain when `local_inventory_revision` is below 5, before
+binary re-runs that domain when `local_inventory_revision` is below 6, before
 continuing to source cleanup. This binary stamps the current revision when its
 local-inventory checkpoint completes; its newly completed jobs need no repair
 scan.
@@ -380,6 +380,11 @@ or authority for blanket deletion.
 
 Pending ownership transfers expire after 24 hours. Local erasure matches the initiating user and either owner. Account export excludes this transient offer. Completed transfers retain their separate attribution receipt.
 
+Personal group tasks are owned by `user_id`. Group deletion removes the tasks
+and pending scheduler work in the group deletion transaction. Local-inventory
+revision 6 includes `assistant_group_tasks`; the group list index starts with
+`user_id` and covers account cleanup and export.
+
 ## Shared-attribution audit and redaction
 
 The persisted model and writer audit found the following human identity
@@ -462,6 +467,7 @@ backend/src/models/assistant_attachment.rs: COLLECTION_NAME=assistant_attachment
 backend/src/models/assistant_checkpoint.rs: COLLECTION_NAME=assistant_checkpoints | user_id
 backend/src/models/assistant_conversation.rs: COLLECTION_NAME=assistant_conversations | agent_owner_id, user_id
 backend/src/models/assistant_group.rs: COLLECTION_NAME=assistant_groups, MESSAGES_COLLECTION_NAME=assistant_group_messages, REQUESTS_COLLECTION_NAME=assistant_group_requests | actor_user_id, author_user_id, created_by, created_by_user_id, user_id
+backend/src/models/assistant_group_task.rs: COLLECTION_NAME=assistant_group_tasks | user_id
 backend/src/models/assistant_invocation.rs: COLLECTION_NAME=assistant_invocations, TURNS=assistant_invocation_turns | user_id
 backend/src/models/assistant_message.rs: COLLECTION_NAME=assistant_messages | user_id
 backend/src/models/assistant_message_feedback.rs: COLLECTION_NAME=assistant_message_feedback | user_id

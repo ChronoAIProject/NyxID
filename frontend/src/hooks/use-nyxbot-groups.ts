@@ -1,3 +1,4 @@
+import type { CreateGroupTask, UpdateGroupTask } from "@/schemas/group-task";
 import { useCallback, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
@@ -201,4 +202,24 @@ export function useDeleteNyxBotGroup() {
       ]);
     },
   });
+}
+
+/** Only the open tasks dialog reads deadlines. Refresh its view independently of chat traffic. */
+export function useNyxBotGroupTasks(groupId: string) {
+  const userId = useAuthStore((state) => state.user?.id);
+  return useQuery({
+    queryKey: [...nyxBotGroupKeys.all(userId), groupId, "tasks"],
+    queryFn: () => nyxBotApi.groupTasks(groupId),
+    enabled: Boolean(userId && groupId),
+    refetchInterval: GROUP_IDLE_POLL_MS,
+    retry: false,
+  });
+}
+
+export function useCreateGroupTask(groupId: string) {
+  return useGroupsMutation((body: CreateGroupTask) => nyxBotApi.createGroupTask(groupId, body));
+}
+
+export function useUpdateGroupTask(groupId: string, taskId: string) {
+  return useGroupsMutation((body: UpdateGroupTask) => nyxBotApi.updateGroupTask(groupId, taskId, body));
 }

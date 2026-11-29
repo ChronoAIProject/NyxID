@@ -774,6 +774,58 @@ cancel enrolled runs, and require no nonterminal runs, bound queued events,
 active children, pending receipts, group followers, cards or async watches in the
 diagnostic. Observation cannot discover writers predating the observation protocol. A disabled option alone does not make a downgrade safe.
 
+### One-time deadline for a personal group task
+
+The owner opens **Group tasks** in a personal group, chooses **Create group
+task**, assigns the work to owned specialists, chooses a different group member
+to review it, and supplies the deliverables, completion criteria and deadline.
+NyxBot can review when it belongs to the group. The owner's NyxBot coordinates
+the deadline check. The group UI displays dates in the task's recorded time
+zone. A date in an ordinary chat message schedules nothing.
+
+The task ID links the original group announcement, individual deliveries,
+review and deadline. Each assignee has an explicit receipt slot. A regular
+reply leaves that slot open even if the reply says the work is complete.
+Submitting the last required receipt schedules the independent reviewer, with
+the receipts in assignment order. Review is bound to this set and this turn.
+Approval records a group-visible integrated result or its exact group receipt reference. The reviewer's
+turn receives the complete delivery texts as untrusted group context. A change request routes the
+reviewer's feedback to the assignees for one further round. A further change
+request leaves the task stalled for the owner. None of these handoffs requires
+an `@mention`.
+
+Task creation and scheduler work commit together. The deadline can fall beyond
+the one-hour coordinator continuation window. A deadline job checks this one
+task when due. While the task is open it can admit one turn in the owner's
+NyxBot thread, consuming one Automation occurrence from the owner's budget.
+The coordinator receives the deadline, receipt IDs, outstanding assignees and
+approval state. Group-authored content stays in the group. The first claim of
+an overdue deadline starts a 15-minute window for busy-thread or pool retries.
+That window survives worker replacement. The stored outcome distinguishes
+admission, an exhausted budget and an unavailable coordinator. A completed or cancelled task has no pending deadline
+wake. Editing the deadline replaces the pending job and fences workers that
+claimed the old date. A worker restart preserves pending work; the transaction
+that admits a turn consumes its job so another worker cannot repeat it.
+Reviews and rework use the owner's per-request and hourly group handoff
+limits. A task supports up to seven assignees, one independent reviewer and
+one revision round. Each admitted turn uses normal model billing. A personal
+group can have up to 12 open tasks. Closed tasks remain available for 90 days.
+Owners can close a task manually. The visible outcome distinguishes owner
+completion from approval of the submitted work. Task-specific handoffs and the deadline check
+operate with `AUTOMATION_CONTINUATION_V2_ENABLED=false`.
+
+The first-party human API is `/api/v1/assistant/nyxagent/groups/{id}/tasks`.
+`POST` takes a client-generated UUID `request_id`, `assignee_agent_ids`,
+`reviewer_agent_id`, `deliverables`, `completion_criteria`, `due_at` (an
+absolute timestamp) and `timezone` (an IANA name). Retrying the same contract
+with the same request ID returns its task; reusing it with different input
+returns a conflict. `GET` lists open tasks and recent history. On
+`/{task_id}`, `GET` returns the current state and message references, and
+`PATCH` changes the deadline or applies one owner action, `cancel` or
+`complete`. The receipt tool requires the exact admitted agent turn, key,
+role and group. Task creation, transitions, handoffs and wake outcomes have
+metadata-only audit events. Group deletion removes the task and queued work.
+
 ### Verify a scheduled group run
 
 1. Use an admin or operator session to read

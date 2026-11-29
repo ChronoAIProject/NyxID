@@ -660,6 +660,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "assistant_group_requests stores the person-owned assistant group requests record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
+        collection: "assistant_group_tasks",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "The owner defines the group's task contract and its due date. Export the task and its receipts, and remove the entire record during personal erasure.",
+    },
+    Entry {
         collection: "assistant_group_transfers",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::Retained(RetainedCategory::SharedAttribution),

@@ -115,6 +115,8 @@ fn is_free_text_field(field: &str) -> bool {
             | "response"
             | "instruction"
             | "instructions"
+            | "completion_criteria"
+            | "deliverables"
             | "memory"
             | "notes"
             | "comment"
@@ -383,6 +385,7 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         }
         "assistant_group_messages" => Some(("assistant", "assistant_group_messages")),
         "assistant_group_read_states" => Some(("assistant", "assistant_group_read_states")),
+        "assistant_group_tasks" => Some(("assistant", "assistant_group_tasks")),
         "assistant_group_requests" => Some(("assistant", "assistant_group_requests")),
         "assistant_groups" => Some(("assistant", "assistant_groups")),
         "assistant_invocation_turns" => Some(("assistant", "assistant_invocation_turns")),
@@ -748,6 +751,27 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "created_at",
         ],
         "assistant_group_read_states" => &["user_id"],
+        "assistant_group_tasks" => &[
+            "user_id",
+            "group_id",
+            "coordinator_agent_id",
+            "reviewer_agent_id",
+            "assignees.agent_id",
+            "assignees.delivery_message_id",
+            "deliverables",
+            "completion_criteria",
+            "due_at",
+            "timezone",
+            "status",
+            "source_message_id",
+            "review_message_id",
+            "terminal_message_id",
+            "terminal_actor",
+            "deadline_checked_at",
+            "deadline_disposition",
+            "created_at",
+            "updated_at",
+        ],
         "assistant_group_requests" => &["actor_user_id", "created_at"],
         "assistant_groups" => &["user_id", "name", "created_at", "updated_at"],
         "assistant_invocation_turns" => &["user_id", "conversation_id", "state", "created_at"],
