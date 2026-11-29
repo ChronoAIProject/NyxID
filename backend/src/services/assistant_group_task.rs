@@ -201,6 +201,12 @@ async fn audit(
     }
 }
 
+// MongoDB stores instants at millisecond precision. Return that same value
+// from mutations so a retry or read returns identical timestamps.
+fn now_ms() -> DateTime<Utc> {
+    date(Utc::now()).to_chrono()
+}
+
 fn valid_deadline(due_at: DateTime<Utc>) -> AppResult<()> {
     if due_at <= Utc::now() {
         return Err(bad("Deadline must be in the future"));
@@ -331,7 +337,7 @@ async fn post(
     recipients: Vec<String>,
     session: &mut ClientSession,
 ) -> AppResult<String> {
-    let now = Utc::now();
+    let now = now_ms();
     let group = db.collection::<AssistantGroup>(assistant_group::COLLECTION_NAME).find_one_and_update(
         doc! {"_id": &task.group_id, "user_id": &task.user_id, "collaboration": null},
         doc! {"$inc": {"message_count": 1_i64}, "$set": {"last_message_at": date(now), "updated_at": date(now)}},
@@ -370,6 +376,10 @@ pub async fn create(
     group_id: &str,
     input: CreateTask,
 ) -> AppResult<GroupTask> {
+    let input = CreateTask {
+        due_at: date(input.due_at).to_chrono(),
+        ..input
+    };
     let request_id =
         Uuid::parse_str(&input.request_id).map_err(|_| bad("Use a UUID request_id"))?;
     let task_id = Uuid::new_v5(
@@ -447,7 +457,7 @@ pub async fn create(
                             return Err(bad("Choose specialists for assignments"));
                         }
                     }
-                    let now = Utc::now();
+                    let now = now_ms();
                     let mut task = GroupTask {
                         id: task_id.clone(),
                         user_id: owner.into(),
@@ -563,7 +573,7 @@ pub async fn get(db: &Database, owner: &str, group: &str, task: &str) -> AppResu
 
 fn finish(task: &mut GroupTask, status: TaskStatus, actor: TerminalActor, message_id: String) {
     task.status = status;
-    task.updated_at = Utc::now();
+    task.updated_at = now_ms();
     task.expires_at = Some(task.updated_at + Duration::days(90));
     task.terminal_actor = Some(actor);
     task.terminal_message_id = Some(message_id);
@@ -639,7 +649,7 @@ pub async fn update(
                             valid_deadline(due)?;
                             task.due_at = due;
                             task.timezone = timezone.to_owned();
-                            task.updated_at = Utc::now();
+                            task.updated_at = now_ms();
                             task.deadline_revision =
                                 task.deadline_revision.checked_add(1).ok_or_else(|| {
                                     AppError::Internal(
@@ -733,7 +743,7 @@ pub(crate) async fn receipt(
             let group = group_in_session(db, &chat.user_id, &task.group_id, session).await?;
             let agent = group_agent(db, &group, &chat.agent_id, session).await?;
             // The thread write serializes against key rotation, Stop and settlement.
-            let now = Utc::now();
+            let now = now_ms();
             let thread = db.collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
                 .update_one(doc! {
                     "_id": &chat.conversation_id, "user_id": &chat.user_id, "group_id": &task.group_id,
@@ -932,7 +942,7 @@ pub(crate) async fn admit(
     let Ok(job) = ADMITTING.try_with(Clone::clone) else {
         return Ok(());
     };
-    let now = Utc::now();
+    let now = now_ms();
     let mut task = read_task(db, &job.owner, &job.group, &job.task_id, session).await?;
     if !job.active(&task, now)
         || job.expired(now)
@@ -1084,7 +1094,7 @@ pub(crate) async fn refuse(
                             Err(AppError::NotFound(_)) => return Ok(()),
                             Err(error) => return Err(error),
                         };
-                        let now = Utc::now();
+                        let now = now_ms();
                         if !job.active(&task, now) {
                             return Ok(());
                         }
