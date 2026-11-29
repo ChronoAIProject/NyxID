@@ -80,7 +80,7 @@ export function RouteReadiness({
   const eligible = keys.filter((key) => !routeAgentIssue(key, ownerOrgId));
   const readyRoutes = conversations?.filter(
     (route) =>
-      route.is_active &&
+      route.is_active && !route.route_warning &&
       eligible.some((key) => key.id === route.agent_api_key_id),
   );
   const message =
