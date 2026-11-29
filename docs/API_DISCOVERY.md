@@ -513,6 +513,42 @@ Two related requests remain separate follow-ups:
   policies continue to apply. A pre-generated public image URL works without
   changing image-generation authority.
 
+## Reading Lark Base record attachments
+
+The hosted user OAuth catalogs `api-lark` and `api-feishu` publish
+`bitable_attachment_read`. A specialist with the operation selected on its
+connected account can read a Base document during a live turn, including a
+scheduled invocation. Select the reader's endpoint ID in the specialist's
+operation scope. Path input limits can restrict the Base, table, record and
+field. The connection's current Lark permissions also apply to each read.
+
+Give the tool `app_token`, `table_id`, `record_id` and `field_id`. Omit
+`file_token` for a single attachment. For multiple attachments, supply the
+token of one file in that field. NyxID reads the field schema and record on
+each call, verifies attachment field type and membership, then uses the
+selected file's media token and provider permission context to download it
+through the same connection. The operation accepts fixed resource identifiers.
+There is no caller-supplied download URL, permission context or redirect.
+
+The result contains `file_name`, `mime_type`, `size` in bytes, untrusted
+document `text`, `page`, `total_pages`, `chunk`, `total_chunks`, `has_more`
+and `ocr_used: false`. Page and chunk are one-based and default to 1. On a
+PDF, read chunks in order through `total_chunks`, then advance to the next
+physical page and reset `chunk` to 1. DOCX and UTF-8 TXT use logical pages
+of up to 1,024 Unicode characters with a single chunk each. A PDF chunk
+has the same character bound. A painted PDF page without readable text
+returns `OCR_REQUIRED`. Empty documents and blank pages return `NO_TEXT_FOUND`.
+Malformed documents return `TEXT_EXTRACTION_FAILED`. Out-of-range page and
+chunk requests return `PAGE_OUT_OF_RANGE`.
+
+Reads accept up to 20 MiB and 200 PDF pages, with at most one million
+extracted characters. The [document worker](chat/10-uploads.md#documents-and-untrusted-content)
+processes bytes through pipes. Only the requested slice returns from the
+worker. NyxID creates no chat upload, file, cached extraction or result
+handle for this operation. The call deadline is 30 seconds including child
+requests and worker admission. Parser work also has its own eight-second wall
+deadline. A continuation checks current Base contents and authority again.
+
 ## Managed Lark Base writes
 
 `bitable_fields_list` is an ordinary read-only GET with `page_size` and

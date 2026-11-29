@@ -1,6 +1,22 @@
 //! A delayed binding cannot recreate a card descendant after source erasure.
 use super::*;
 
+pub(super) fn operation_bson(operation: &Value) -> Result<bson::Bson, bson::ser::Error> {
+    let managed_path = operation["path"]
+        .as_str()
+        .is_some_and(super::super::lark_base_attachment_read::is_reader_path);
+    if managed_path {
+        // Bind the exact request without persisting Base or file tokens.
+        return bson::to_bson(&json!({
+            "kind": "http",
+            "method": "GET",
+            "path": super::super::lark_base_attachment_read::PATH,
+            "request_digest": digest(operation.clone()),
+        }));
+    }
+    bson::to_bson(operation)
+}
+
 pub(crate) async fn publish(
     db: &Database,
     chat: &acks::ChatAuthority,

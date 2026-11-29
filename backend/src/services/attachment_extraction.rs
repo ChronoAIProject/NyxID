@@ -12,6 +12,9 @@ use tokio::{
     sync::Semaphore,
 };
 
+mod ephemeral;
+pub(crate) use ephemeral::extract_ephemeral;
+
 pub const MAX_BYTES: usize = nyxid_machine::MAX_ATTACHMENT_UPLOAD_BYTES;
 pub(crate) const MAX_PDF_PAGES: usize = 200;
 const MAX_TEXT: usize = 1_000_000;
@@ -58,7 +61,16 @@ pub(crate) fn is_pdf(bytes: &[u8]) -> bool {
 }
 
 /// Filename is only a hint for text dialects; every hinted structure is validated.
+#[cfg(test)]
 fn parse(bytes: &[u8], extension: &str) -> AppResult<Extracted> {
+    parse_document(bytes, extension, None)
+}
+
+fn parse_document(
+    bytes: &[u8],
+    extension: &str,
+    requested_page: Option<usize>,
+) -> AppResult<Extracted> {
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
         return Err(bad("Upload must contain 1 byte to 20 MiB."));
     }
@@ -96,7 +108,10 @@ fn parse(bytes: &[u8], extension: &str) -> AppResult<Extracted> {
             ));
         }
         let pages = document.get_pages();
-        if pages.is_empty() || pages.len() > MAX_PDF_PAGES {
+        if pages.is_empty() {
+            return Err(malformed());
+        }
+        if pages.len() > MAX_PDF_PAGES {
             return Err(bad("PDF must contain at most 200 pages."));
         }
         let mut out = Extracted {
@@ -107,11 +122,14 @@ fn parse(bytes: &[u8], extension: &str) -> AppResult<Extracted> {
         };
         let mut coverage = crate::models::assistant_upload::PdfCoverage::default();
         let mut chars = 0;
-        for page in pages.keys() {
+        for (page, object_id) in &pages {
             let text = document.extract_text(&[*page]).map_err(|_| malformed())?;
             if text.chars().any(|c| !c.is_whitespace()) {
                 coverage.text_pages.push(*page);
             } else {
+                if requested_page == Some(*page as usize) {
+                    return Err(ephemeral::textless_page(&document, *object_id)?);
+                }
                 coverage.unread_pages.push(*page);
             }
             out.sections.push(Section {
@@ -353,13 +371,20 @@ impl XmlStructure {
 }
 
 /// Worker protocol: extension line then raw bytes; JSON response, never parser stderr.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WorkerOutput {
+    Document(Extracted),
+    Page(ephemeral::EphemeralPage),
+}
+
 pub fn worker() {
     let result = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("worker runtime")
         .block_on(async {
             tokio::task::spawn_blocking(|| {
-                let mut input = Vec::new();
+                let mut input = zeroize::Zeroizing::new(Vec::new());
                 std::io::stdin()
                     .take((MAX_BYTES + 33) as u64)
                     .read_to_end(&mut input)
@@ -370,11 +395,19 @@ pub fn worker() {
                     .filter(|n| *n <= MAX_EXTENSION_HINT_BYTES)
                     .ok_or_else(malformed)?;
                 let extension = std::str::from_utf8(&input[..split]).map_err(|_| malformed())?;
-                parse(&input[split + 1..], extension)
+                let bytes = &input[split + 1..];
+                if let Ok(cursor) = std::env::var("NYX_ATTACHMENT_PAGE") {
+                    let (page, chunk) = cursor.split_once('/').ok_or_else(malformed)?;
+                    let page = page.parse().map_err(|_| malformed())?;
+                    let chunk = chunk.parse().map_err(|_| malformed())?;
+                    ephemeral::read(bytes, extension, page, chunk).map(WorkerOutput::Page)
+                } else {
+                    parse_document(bytes, extension, None).map(WorkerOutput::Document)
+                }
             })
             .await
         });
-    let response: Result<Extracted, String> = match result {
+    let response: Result<WorkerOutput, String> = match result {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(AppError::BadRequest(message))) => Err(message),
         _ => Err("Attachment extraction failed. Export a simpler document.".into()),
@@ -392,6 +425,15 @@ async fn extract_deadline(
     extension: String,
     deadline: Duration,
 ) -> AppResult<Extracted> {
+    run_worker(bytes, extension, deadline, None).await
+}
+
+async fn run_worker<T: serde::de::DeserializeOwned + Send + 'static>(
+    bytes: Vec<u8>,
+    extension: String,
+    deadline: Duration,
+    cursor: Option<(usize, usize)>,
+) -> AppResult<T> {
     if bytes.len() > MAX_BYTES {
         return Err(bad("Attachment exceeds 20 MiB."));
     }
@@ -403,6 +445,7 @@ async fn extract_deadline(
         } else {
             extension
         };
+    let bytes = zeroize::Zeroizing::new(bytes);
     let _permit = WORKERS.acquire().await.map_err(|_| malformed())?;
     let mut command =
         tokio::process::Command::new(std::env::current_exe().map_err(|_| malformed())?);
@@ -421,6 +464,9 @@ async fn extract_deadline(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if let Some((page, chunk)) = cursor {
+        command.env("NYX_ATTACHMENT_PAGE", format!("{page}/{chunk}"));
+    }
     // Keep glibc's per-thread arena reservations from crowding the instrumented test binary under RLIMIT_AS.
     #[cfg(all(test, coverage, target_os = "linux", target_env = "gnu"))]
     command.env("MALLOC_ARENA_MAX", "1");
@@ -466,7 +512,7 @@ async fn extract_deadline(
             Ok::<_, std::io::Error>(())
         };
         let receive = async {
-            let mut result = Vec::new();
+            let mut result = zeroize::Zeroizing::new(Vec::new());
             stdout
                 .take((MAX_OUTPUT + 1) as u64)
                 .read_to_end(&mut result)
@@ -489,7 +535,7 @@ async fn extract_deadline(
                 .ok_or_else(malformed)?
                 + marker.len();
             let mut stream = serde_json::Deserializer::from_slice(&output[start..])
-                .into_iter::<Result<Extracted, String>>();
+                .into_iter::<Result<T, String>>();
             stream
                 .next()
                 .ok_or_else(malformed)?

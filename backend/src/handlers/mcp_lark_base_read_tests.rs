@@ -1,0 +1,516 @@
+//! The reader uses one scoped OAuth connection for all three provider reads.
+use super::*;
+use futures::TryStreamExt;
+use wiremock::matchers::header;
+
+const OP: &str = "bitable_attachment_read";
+const FIELD_PATH: &str = "/open-apis/bitable/v1/apps/app2586/tables/tbl2586/fields";
+const RECORD_PATH: &str = "/open-apis/bitable/v1/apps/app2586/tables/tbl2586/records/rec2586";
+const PRIVATE_FILENAME: &str = "Fictional Applicant.txt";
+const FILE_TEXT: &str = "Synthetic resume. 技术栈与职责。";
+
+fn selectors() -> Value {
+    json!({"app_token":"app2586","table_id":"tbl2586","record_id":"rec2586","field_id":"fld2586"})
+}
+
+async fn reader_fixture() -> BaseFixture {
+    let mut u = setup("lark_record_read").await;
+    let db = &u.f.state.db;
+    // A provider-linked user access token, as created by the real OAuth flow.
+    crate::services::provider_service::seed_default_providers(db, &u.f.state.encryption_keys)
+        .await
+        .unwrap();
+    let provider = db
+        .collection::<bson::Document>(crate::models::provider_config::COLLECTION_NAME)
+        .find_one(doc! {"slug":"lark"})
+        .await
+        .unwrap()
+        .unwrap();
+    let provider_id = provider.get_str("_id").unwrap();
+    db.collection::<bson::Document>("user_services")
+        .update_one(
+            doc! {"_id": &u.instance},
+            doc! {"$set": {"auth_key_name": "Authorization"}},
+        )
+        .await
+        .unwrap();
+    db.collection::<bson::Document>(downstream_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&u.catalog.id},
+            doc! {"$set":{"provider_config_id":provider_id}},
+        )
+        .await
+        .unwrap();
+    db.collection::<bson::Document>("user_api_keys")
+        .update_one(
+            doc! {"user_id":&u.f.owner,"credential_type":"oauth2"},
+            doc! {"$set":{"provider_config_id":provider_id}},
+        )
+        .await
+        .unwrap();
+    let overlay = catalog_spec_registry::spec_for_slug("api-lark").unwrap();
+    let input = catalog_spec_sync::destination_endpoint_inputs(&u.catalog, &overlay)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == OP)
+        .unwrap();
+    u.endpoint = service_endpoint_service::endpoint_from_input(
+        &u.catalog.id,
+        input,
+        PublicationState::Published,
+    );
+    db.collection::<ServiceEndpoint>(service_endpoint::COLLECTION_NAME)
+        .insert_one(&u.endpoint)
+        .await
+        .unwrap();
+    writes(&u.f, false).await;
+    u
+}
+
+async fn grant_reader(u: &BaseFixture) {
+    let scope: crate::models::agent_operation_scope::AgentOperationScope = serde_json::from_value(json!({
+        "revision":1,"catalog_service_id":u.catalog.id,
+        "operations":[{"endpoint_id":u.endpoint.id,"rule":{"method":"GET","path_template":u.endpoint.path},
+        "inputs":{"path":{"table_id":{"type":"exact","value":"tbl2586"}}}}]
+    })).unwrap();
+    let scopes =
+        crate::models::agent_operation_scope::OperationScopes::from([(u.instance.clone(), scope)]);
+    u.f.state
+        .db
+        .collection::<bson::Document>("api_keys")
+        .update_one(
+            doc! {"_id":&u.f.chat.api_key_id},
+            doc! {"$set":{"assistant_operation_scopes":bson::to_bson(&scopes).unwrap()}},
+        )
+        .await
+        .unwrap();
+}
+
+fn download_path(token: &str) -> String {
+    format!("/open-apis/drive/v1/medias/{token}/download")
+}
+
+async fn mount_base(u: &BaseFixture, tokens: &[&str], record_delay: std::time::Duration) {
+    use wiremock::matchers::query_param;
+    let fields = json!({"code":0,"data":{"has_more":false,"items":[{"field_id":"fld2586","field_name":"Resume","type":17}]}});
+    Mock::given(method("GET"))
+        .and(path(FIELD_PATH))
+        .and(header("authorization", "Bearer owner-oauth-test-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fields))
+        .mount(&u.server)
+        .await;
+
+    let extra = json!({"bitablePerm":{"tableId":"tbl2586"}}).to_string();
+    let mut cells = Vec::new();
+    for token in tokens {
+        let path = download_path(token);
+        let url =
+            url::Url::parse_with_params(&format!("{}{path}", u.server.uri()), [("extra", &extra)])
+                .unwrap();
+        cells.push(json!({"name":PRIVATE_FILENAME,"file_token":token,"type":"text/plain","size":FILE_TEXT.len(),"url":url.as_str()}));
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(path.as_str()))
+            .and(query_param("extra", &extra))
+            .and(header("authorization", "Bearer owner-oauth-test-token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(FILE_TEXT.as_bytes(), "text/plain"),
+            )
+            .mount(&u.server)
+            .await;
+    }
+    let record =
+        json!({"code":0,"data":{"record":{"record_id":"rec2586","fields":{"Resume":cells}}}});
+    Mock::given(method("GET"))
+        .and(path(RECORD_PATH))
+        .and(header("authorization", "Bearer owner-oauth-test-token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(record_delay)
+                .set_body_json(record),
+        )
+        .mount(&u.server)
+        .await;
+}
+
+#[tokio::test]
+async fn record_reader_exact_grant_two_files_advanced_permissions_and_private_activity() {
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = reader_fixture().await;
+    mount_base(
+        &u,
+        &["fileFirst2586", "fileSecond2586"],
+        std::time::Duration::ZERO,
+    )
+    .await;
+    let auth = authenticate(&u.f).await;
+    assert_error(&named_call(&u, &auth, false, OP, selectors()).await);
+    assert!(requests(&u).await.is_empty());
+    grant_reader(&u).await;
+    let auth = authenticate(&u.f).await;
+    let mut outside = selectors();
+    outside["table_id"] = json!("tblElsewhere");
+    assert_error(&named_call(&u, &auth, true, OP, outside).await);
+    assert!(requests(&u).await.is_empty());
+    for token in [None, Some("fileNotInRecord")] {
+        let mut args = selectors();
+        if let Some(token) = token {
+            args["file_token"] = json!(token);
+        }
+        assert_error(&named_call(&u, &auth, false, OP, args).await);
+        assert!(
+            requests(&u)
+                .await
+                .iter()
+                .all(|r| !r.url.path().contains("/medias/"))
+        );
+    }
+    let attachments =
+        u.f.state
+            .db
+            .collection::<bson::Document>(crate::models::assistant_upload::COLLECTION_NAME);
+    let before = attachments.count_documents(doc! {}).await.unwrap();
+    for (meta, token) in [(false, "fileFirst2586"), (true, "fileSecond2586")] {
+        let mut args = selectors();
+        args["file_token"] = json!(token);
+        let reply = named_call(&u, &auth, meta, OP, args).await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let value = payload(&reply);
+        assert_eq!(value["text"], FILE_TEXT);
+        assert_eq!(value["file_name"], PRIVATE_FILENAME);
+        assert_eq!(value["ocr_used"], false);
+        assert_eq!(value["total_pages"], 1);
+        assert_eq!(value["has_more"], false);
+        assert!(
+            requests(&u)
+                .await
+                .iter()
+                .any(|r| r.url.path() == download_path(token))
+        );
+    }
+    assert_eq!(attachments.count_documents(doc! {}).await.unwrap(), before);
+    assert_eq!(
+        u.f.state
+            .db
+            .collection::<bson::Document>("assistant_tool_results")
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    // The normal activity feed lives on the conversation and settled message.
+    let audit =
+        u.f.state
+            .db
+            .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while audit
+            .count_documents(doc! {"event_type":"mcp_tool_call"})
+            .await
+            .unwrap()
+            < 2
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for collection in [
+        crate::models::audit_log::COLLECTION_NAME,
+        crate::models::assistant_conversation::COLLECTION_NAME,
+        crate::models::assistant_message::COLLECTION_NAME,
+    ] {
+        let rows: Vec<_> =
+            u.f.state
+                .db
+                .collection::<bson::Document>(collection)
+                .find(doc! {})
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+        for row in rows {
+            let row = row.to_string();
+            for secret in [
+                FILE_TEXT,
+                PRIVATE_FILENAME,
+                "fileFirst2586",
+                "fileSecond2586",
+                "owner-oauth-test-token",
+                "bitablePerm",
+            ] {
+                assert!(!row.contains(secret), "private data in {collection}");
+            }
+        }
+    }
+    cleanup(u).await;
+}
+
+#[tokio::test]
+async fn record_reader_grant_revoked_during_record_read_stops_before_media_request() {
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = reader_fixture().await;
+    grant_reader(&u).await;
+    mount_base(&u, &["fileFirst2586"], std::time::Duration::from_secs(2)).await;
+    let auth = authenticate(&u.f).await;
+    let call = named_call(&u, &auth, false, OP, selectors());
+    let revoke = async {
+        wait_path(&u, RECORD_PATH).await;
+        u.f.state
+            .db
+            .collection::<bson::Document>("api_keys")
+            .update_one(
+                doc! {"_id":&u.f.chat.api_key_id},
+                doc! {"$unset":{"assistant_operation_scopes":""}},
+            )
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(call, revoke);
+    assert_error(&result);
+    assert!(
+        requests(&u)
+            .await
+            .iter()
+            .all(|r| !r.url.path().contains("/medias/"))
+    );
+    cleanup(u).await;
+}
+
+#[tokio::test]
+async fn record_reader_refuses_platform_binding_with_a_retained_oauth_key() {
+    let u = reader_fixture().await;
+    grant_reader(&u).await;
+    mount_base(&u, &["filePlatformRefused"], std::time::Duration::ZERO).await;
+    u.f.state
+        .db
+        .collection::<bson::Document>("user_services")
+        .update_one(
+            doc! {"_id": &u.instance, "api_key_id": {"$type": "string"}},
+            doc! {"$set": {"credential_binding": "platform"}},
+        )
+        .await
+        .map(|outcome| assert_eq!(outcome.modified_count, 1))
+        .unwrap();
+    let auth = authenticate(&u.f).await;
+    assert_error(&named_call(&u, &auth, false, OP, selectors()).await);
+    assert!(requests(&u).await.is_empty());
+}
+
+#[tokio::test]
+async fn scheduled_specialist_reads_two_attachments_under_one_run_budget() {
+    use crate::models::{
+        agent_operation_scope::OperationSelection,
+        trigger::{TriggerDelivery, TriggerVerification},
+        trigger_run::{self, RunOutcome, TriggerRun},
+        trigger_schedule::{
+            DeliverTo, IntervalUnit, OverlapPolicy, ScheduleKind, ScheduleSpec, ThreadPolicy,
+            TriggerSource,
+        },
+    };
+    use crate::services::{
+        agent_operation_scope_service as scopes, assistant_nyxagent as engine,
+        assistant_team_service as team, trigger_schedule as schedules, trigger_service,
+    };
+    use axum::{
+        Router,
+        extract::State,
+        response::{Sse, sse::Event},
+        routing::post,
+    };
+    use std::{convert::Infallible, sync::Arc};
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = Arc::new(reader_fixture().await);
+    mount_base(
+        &u,
+        &["fileScheduledA", "fileScheduledB"],
+        std::time::Duration::ZERO,
+    )
+    .await;
+    let db = &u.f.state.db;
+    let owner = &u.f.owner;
+    let (agent, _) = team::create_specialist(
+        db,
+        &u.f.state.encryption_keys,
+        owner,
+        team::CreateRequest {
+            machines: None,
+            logins: None,
+            name: "schedule-reader".into(),
+            description: "Read synthetic Base attachments".into(),
+            display_name: None,
+            persona: None,
+            voice_instructions: None,
+            targets: team::GrantTargets {
+                service_ids: vec![u.instance.clone()],
+                ..Default::default()
+            },
+            account_read: false,
+            specialty: None,
+            created_by: "user",
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    flag(
+        &u.f,
+        crate::services::feature_flag_service::AGENT_OPERATION_SCOPES_FLAG_KEY,
+        true,
+    )
+    .await;
+    let selection = OperationSelection {
+        expected_revision: 0,
+        all_operations: false,
+        endpoint_ids: vec![u.endpoint.id.clone()],
+        rules: Vec::new(),
+        contract_digest: None,
+        inputs: Default::default(),
+    };
+    scopes::set(db, owner, &agent.id, &u.instance, &selection, true)
+        .await
+        .unwrap();
+    schedules::indexes(db).await.unwrap();
+
+    async fn model_callback(
+        State(u): State<Arc<BaseFixture>>,
+        headers: axum::http::HeaderMap,
+    ) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+        let mut key_header = axum::http::HeaderMap::new();
+        let bearer = headers["authorization"].to_str().unwrap();
+        key_header.insert(
+            "x-api-key",
+            bearer.strip_prefix("Bearer ").unwrap().parse().unwrap(),
+        );
+        let auth = authenticate_mcp(&u.f.state, &key_header, false)
+            .await
+            .unwrap();
+        let chat = auth.chat.as_ref().unwrap();
+        assert!(chat.turn_live && !chat.guest);
+        assert_eq!(auth.allowed_service_ids, vec![u.instance.clone()]);
+        assert!(!auth.allow_all_services);
+        assert!(
+            auth.assistant_operation_scopes[&u.instance]
+                .operations
+                .iter()
+                .any(|op| op.endpoint_id.as_deref() == Some(&u.endpoint.id))
+        );
+        for (via_meta, token) in [(false, "fileScheduledA"), (true, "fileScheduledB")] {
+            let mut args = selectors();
+            args["file_token"] = json!(token);
+            let value = Box::pin(named_call(&u, &auth, via_meta, OP, args)).await;
+            assert_eq!(value["result"]["isError"], false, "{value}");
+            assert_eq!(payload(&value)["text"], FILE_TEXT);
+        }
+        let result = json!({"type":"response.completed","sequence_number":1,
+            "response":{"id":"resp_reader_schedule","conversation":{"id":"conv_reader_schedule"},
+                "status":"completed","output":[{"type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":"Two synthetic attachments read."}]}]}});
+        Sse::new(futures::stream::iter([Ok(
+            Event::default().data(result.to_string())
+        )]))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let fake = Router::new()
+        .route("/v1/responses", post(model_callback))
+        .with_state(Arc::clone(&u));
+    let task = tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+
+    let mut model = downstream_service::test_helpers::dummy_service();
+    model.slug = engine::SERVICE_SLUG.into();
+    model.base_url = format!("http://{address}");
+    model.service_category = "internal".into();
+    model.auth_method = "none".into();
+    model.requires_user_credential = false;
+    model.forward_access_token = true;
+    model.inject_delegation_token = false;
+    model.credential_encrypted.clear();
+    db.collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(model)
+        .await
+        .unwrap();
+    let trigger = trigger_service::create(
+        db,
+        &u.f.state.encryption_keys,
+        trigger_service::CreateInput {
+            source: TriggerSource::Schedule,
+            setup_watch_id: None,
+            user_id: owner.clone(),
+            label: "Synthetic document screening".into(),
+            user_service_id: None,
+            overlap: OverlapPolicy::Skip,
+            schedule: Some(ScheduleSpec {
+                timing: ScheduleKind::Every {
+                    amount: 5,
+                    unit: IntervalUnit::Minutes,
+                    anchor: chrono::Utc::now(),
+                },
+                start: None,
+                end: None,
+                max_runs: None,
+                grace_seconds: Some(60),
+            }),
+            verification: TriggerVerification::Schedule,
+            delivery: TriggerDelivery::Assistant {
+                confirmation_policy: Default::default(),
+                agent_id: agent.id,
+                thread_policy: Some(ThreadPolicy::Home),
+                instruction: "Read two synthetic documents.".into(),
+                deliver_to: DeliverTo::Thread,
+            },
+        },
+    )
+    .await
+    .unwrap()
+    .trigger;
+    let queued = schedules::enqueue_now(db, &trigger).await.unwrap();
+    Box::pin(crate::handlers::trigger_scheduler::tick(&u.f.state))
+        .await
+        .unwrap();
+    let run = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let run = db
+                .collection::<TriggerRun>(trigger_run::COLLECTION_NAME)
+                .find_one(doc! {"_id": &queued.id})
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(
+                run.outcome,
+                RunOutcome::Completed | RunOutcome::Failed | RunOutcome::Skipped
+            ) {
+                break run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert_eq!(run.outcome, RunOutcome::Completed, "{:?}", run.reason);
+    let thread = run.thread_id.as_deref().unwrap();
+    assert_eq!(
+        db.collection::<bson::Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
+            .count_documents(doc! {"conversation_id":thread,"kind":"action","status":"pending"})
+            .await
+            .unwrap(),
+        0
+    );
+    let budget = db
+        .collection::<bson::Document>(schedules::BUDGETS)
+        .find_one(doc! {"_id":owner})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(budget.get_i32("hourly"), Ok(1));
+    assert_eq!(budget.get_i32("daily"), Ok(1));
+    assert_eq!(
+        requests(&u)
+            .await
+            .iter()
+            .filter(|request| request.url.path().contains("/medias/"))
+            .count(),
+        2
+    );
+}

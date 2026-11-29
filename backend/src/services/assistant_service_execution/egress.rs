@@ -35,6 +35,7 @@ struct AttachmentEgress<'a> {
 
 enum EgressAuthority<'a> {
     ImagePublication(&'a crate::services::image_publication::transport::Effect<'a>),
+    LarkRead(&'a crate::services::lark_base_attachment_read::Effect<'a>),
     Lark {
         guard: &'a super::LarkManagedGuard<'a>,
         row: &'a crate::models::lark_base_write::LarkBaseWrite,
@@ -359,6 +360,17 @@ impl<'a> HttpEgressGuard<'a> {
             authority: EgressAuthority::Lark { guard, row, phase },
         }
     }
+    pub(crate) fn for_lark_read(
+        effect: &'a crate::services::lark_base_attachment_read::Effect<'a>,
+    ) -> Self {
+        Self {
+            attachment: None,
+            skill_read: None,
+            guest_data: None,
+            model_request: None,
+            authority: EgressAuthority::LarkRead(effect),
+        }
+    }
     pub(crate) fn with_attachment(
         base: Option<Self>,
         db: &'a Database,
@@ -540,6 +552,7 @@ impl<'a> HttpEgressGuard<'a> {
         Box::pin(async move {
             match &self.authority {
                 EgressAuthority::ImagePublication(guard) => guard.revalidate().await,
+                EgressAuthority::LarkRead(effect) => effect.revalidate().await,
                 EgressAuthority::Lark { guard, row, phase } => {
                     guard.revalidate_effect(row, *phase).await
                 }

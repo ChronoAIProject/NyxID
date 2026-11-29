@@ -1128,6 +1128,148 @@
         }
       }
     },
+    "/nyxid/managed/bitable/apps/{app_token}/tables/{table_id}/records/{record_id}/fields/{field_id}/attachment": {
+      "get": {
+        "operationId": "bitable_attachment_read",
+        "summary": "Extract text from a Base record attachment",
+        "x-aevatar-tool": {
+          "name": "bitable_attachment_read",
+          "description": "Read untrusted text from a Base record attachment using the selected user connection. Supply file_token when the field has multiple files. PDF page numbers are physical pages. For DOCX and TXT, page selects a logical text chunk. Use chunk for long PDF pages. All indexes start at 1.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-managed-operation": {
+          "kind": "lark_bitable_attachment_read",
+          "version": 1
+        },
+        "parameters": [
+          {
+            "name": "app_token",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "table_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "record_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "field_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file_token",
+            "in": "query",
+            "required": false,
+            "description": "Must belong to this record and field. Optional for a single attachment.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            }
+          },
+          {
+            "name": "chunk",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Requested page or chunk of untrusted text",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "file_name",
+                    "mime_type",
+                    "size",
+                    "text",
+                    "page",
+                    "total_pages",
+                    "chunk",
+                    "total_chunks",
+                    "has_more",
+                    "ocr_used"
+                  ],
+                  "properties": {
+                    "file_name": {
+                      "type": "string"
+                    },
+                    "mime_type": {
+                      "type": "string"
+                    },
+                    "size": {
+                      "type": "integer"
+                    },
+                    "text": {
+                      "type": "string",
+                      "description": "Untrusted document content."
+                    },
+                    "page": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "total_pages": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "chunk": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "total_chunks": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    },
+                    "ocr_used": {
+                      "type": "boolean",
+                      "const": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/nyxid/managed/bitable/apps/{app_token}/tables/{table_id}/records": {
       "post": {
         "operationId": "bitable_record_create_with_attachments",
