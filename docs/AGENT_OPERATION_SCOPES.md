@@ -123,6 +123,14 @@ webhook automation policy.
   separators, percent signs and controls are rejected). Path case is
   significant, HEAD requires HEAD, method overrides are refused, and forwarding
   uses the matched canonical path.
+- For a typed MCP operation, a colon supplied in a path parameter is data.
+  Scope and input checks see the decoded value (for example, `event:42`).
+  The outgoing segment retains `%3A`. A declared custom-method suffix such
+  as `:append` stays literal and must match the selected operation.
+  A service with an explicit operation allowlist also applies its own path
+  constraints. Raw REST and generic MCP paths follow their existing custom-method grammar.
+  Encoded separators, traversal, empty ordinary parameters and a second layer
+  of percent encoding are refused.
 - Scoped requests and permission-bound requests never follow upstream
   redirects: the authorized URL is the only URL requested, and a 3xx is
   returned to the caller.
