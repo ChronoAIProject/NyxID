@@ -160,7 +160,7 @@ it("requires policy acceptance and sends only explicit free-slot creation with d
     )?.disabled ?? true,
   ).toBe(true);
   expect(
-    screen.getByText(/Account wallet available: 12 Credits/),
+    screen.getByText(/Runtime is free in your personal slot/),
   ).toBeInTheDocument();
   expect(
     screen.getByText(/Paid creation requires a live synchronized quote/),
@@ -310,6 +310,8 @@ it("blocks new admission and explains platform blockers without claiming physica
       screen.queryByRole("button", { name: "Create free remote machine" }) as HTMLButtonElement | null
     )?.disabled ?? true,
   ).toBe(true);
+  expect(screen.getByRole("alert")).toHaveTextContent("Machine setup is unavailable");
+  await userEvent.click(screen.getByText("Technical details and policies"));
   expect(screen.getAllByText(/storage class missing/i).length).toBeGreaterThan(
     0,
   );

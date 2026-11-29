@@ -425,12 +425,15 @@ for (const width of [1440, 390]) {
     await expect(
       page.getByRole("button", { name: "Create my setup command" }),
     ).toHaveCount(0);
-    await expect(
-      create.getByText(
-        /Temporary storage is managed by the deployment environment/,
-      ),
-    ).toBeVisible();
-    await expect(create.getByText(/2 GiB temporary storage/)).toHaveCount(0);
+    await expect(create.getByText(/Runtime is free in your personal slot/)).toBeVisible();
+    await expect(create.getByText(/Save files in \/workspace/)).toBeVisible();
+    const technicalDetails = create.getByText("Technical details and policies", { exact: true });
+    const quota = create.getByText(/Namespace quota:/);
+    await expect(quota).toBeHidden();
+    await technicalDetails.click();
+    await expect(quota).toBeVisible();
+    await expect(create.getByText(/Temporary storage is managed by the deployment environment/)).toBeVisible();
+    await technicalDetails.click();
     await create.getByLabel("Machine name").fill("remote-research");
     await expect(create.getByRole("checkbox", { name: /^Browser/ })).toBeChecked();
     for (const name of [/^Commands/, /^Files/, /^Computer/]) {
@@ -439,7 +442,7 @@ for (const width of [1440, 390]) {
     await expect(create.getByText("Eligible", { exact: true })).toBeVisible();
     await expect(
       create.getByText(/Paid creation requires a live synchronized quote/),
-    ).toBeVisible();
+    ).toBeHidden();
     const submit = create.getByRole("button", {
       name: "Create free remote machine",
     });
