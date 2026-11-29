@@ -20,7 +20,9 @@ requested orientation. Have it check its encoder and caption font, render the
 MP4, then decode it and inspect each shot's image, caption, dimensions and duration.
 For a private Web review copy, use H.264 (`avc1`) and keep the MP4 within 8 MiB.
 Use the discovered `GET /api/v1/agents/{id}/files/download` with the same Agent and
-the output's `/home/`-relative `path`. An attachment ID confirms private delivery.
+the output's `/home/`-relative `path`. Check the attachment ID and preview result.
+Only `preview: video` confirms eligibility for inline playback. Describe a
+download-only result accurately. End the review request at private delivery.
 Report the failed step and missing tool or access. For delivery failure, keep the
 Agent, Response and file path so you can retry the download without rendering again.
 

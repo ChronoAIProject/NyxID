@@ -162,8 +162,9 @@ group and owner purge paths remove roots and all their chunks.
 
 In a live, private Web owner turn, the resolved CMA catalog's `GET /api/v1/agents/{id}/files/download`
 with a single `.mp4` path returns an encrypted attachment in the requesting chat.
-The ordinary operation authorization and CMA owner authentication apply. Retention
-also requires the live `assistant:cma-sandboxes` feature and CMA grant. The successful
+The ordinary operation authorization and CMA owner authentication apply. The
+CMA-specific receipt and preview require the live `assistant:cma-sandboxes` feature
+and CMA grant. With the feature off, ordinary binary tool-file retention applies. The successful
 CMA response must be HTTP 200 with `application/octet-stream`, at most 20 MiB.
 NyxID validates files up to 8 MiB with the bounded Sandbox video parser. Supported
 AVC profiles play in the Web video card. Larger files and files without a confirmed
