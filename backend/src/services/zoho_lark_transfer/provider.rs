@@ -4,7 +4,6 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
-use mongodb::bson::doc;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -12,10 +11,7 @@ use std::time::Duration;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
-    models::{
-        assistant_conversation::{AssistantConversation, COLLECTION_NAME as CONVERSATIONS},
-        zoho_lark_transfer::{Preview, Transfer, TransferScope},
-    },
+    models::zoho_lark_transfer::{Preview, Transfer, TransferScope},
     mw::auth::AuthUser,
     services::{
         assistant_upload_service::byte_budget::{self, ByteReservation},
@@ -80,7 +76,9 @@ impl Leg {
     fn refusal(self, error: AppError) -> AppError {
         if matches!(
             error,
-            AppError::NodeHttpSignatureUnsupported | AppError::NodeOffline(_)
+            AppError::NodeHttpSignatureUnsupported
+                | AppError::NodeOffline(_)
+                | AppError::AssistantTurnRequired
         ) {
             return error;
         }
@@ -229,16 +227,7 @@ impl ExactRequest {
             if let Some(chat) = auth.assistant_chat.as_deref() {
                 // The normal proxy turn gate can be rollout-dependent. This
                 // specific confirmed transfer always fences the persisted turn.
-                let conversation = state
-                    .db
-                    .collection::<AssistantConversation>(CONVERSATIONS)
-                    .find_one(doc! {"_id": &chat.conversation_id, "user_id": &chat.user_id})
-                    .await?
-                    .ok_or(AppError::AssistantTurnRequired)?;
-                crate::services::assistant_access_policy::require_same_live_turn(
-                    chat,
-                    &conversation,
-                )?;
+                super::chat::require_current_turn(&state.db, chat).await?;
             }
             if let Some(dispatch) = &self.dispatch {
                 super::require_live_dispatch(

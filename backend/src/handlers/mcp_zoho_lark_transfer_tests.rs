@@ -151,16 +151,30 @@ async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt(
             .await
             .unwrap();
         let envelope: Value = serde_json::from_slice(&body).unwrap();
-        assert!(
-            matches!(
-                envelope["error"]["message"].as_str(),
-                Some(
-                    "Assistant turn is no longer active"
-                        | "This assistant key is only valid while its conversation has a live turn; start or resume the conversation"
-                )
-            ),
-            "{envelope}"
-        );
+        if envelope.get("error").is_some() {
+            assert!(
+                matches!(
+                    (
+                        envelope["error"]["code"].as_i64(),
+                        envelope["error"]["message"].as_str()
+                    ),
+                    (Some(-32603), Some("Assistant turn is no longer active"))
+                        | (
+                            Some(-32003),
+                            Some(
+                                "This assistant key is only valid while its conversation has a live turn; start or resume the conversation"
+                            )
+                        )
+                ),
+                "{envelope}"
+            );
+        } else {
+            assert_eq!(envelope["result"]["isError"], true);
+            let error: Value =
+                serde_json::from_str(envelope["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(error["error"], "assistant_turn_required");
+        }
         assert_eq!(vendor.downloads.load(Ordering::SeqCst), 1);
         assert_eq!(vendor.uploads.lock().unwrap().len(), 1);
     }

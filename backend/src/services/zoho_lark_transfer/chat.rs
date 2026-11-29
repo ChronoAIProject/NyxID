@@ -56,6 +56,24 @@ pub(crate) enum ResultBody {
     Receipt(Receipt),
 }
 
+pub(super) async fn require_current_turn(
+    db: &Database,
+    chat: &acks::ChatAuthority,
+) -> AppResult<()> {
+    use crate::models::assistant_conversation::{AssistantConversation, COLLECTION_NAME};
+
+    let row = db
+        .collection::<AssistantConversation>(COLLECTION_NAME)
+        .find_one(doc! {"_id": &chat.conversation_id, "user_id": &chat.user_id})
+        .await?
+        .ok_or(AppError::AssistantTurnRequired)?;
+    if crate::services::assistant_access_policy::same_live_turn(chat, &row, Utc::now()) {
+        Ok(())
+    } else {
+        Err(AppError::AssistantTurnRequired)
+    }
+}
+
 pub(crate) async fn execute(
     state: &AppState,
     auth: &AuthUser,
@@ -69,6 +87,7 @@ pub(crate) async fn execute(
         .ok_or_else(|| {
             AppError::Forbidden("Archive is available in the owner's NyxBot turn".into())
         })?;
+    require_current_turn(&state.db, chat).await?;
     let args: Arguments = serde_json::from_value(arguments.clone()).map_err(|_| {
         AppError::BadRequest("Select an exact Zoho attachment and Lark Drive folder".into())
     })?;
