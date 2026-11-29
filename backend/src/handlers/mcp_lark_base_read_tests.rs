@@ -172,7 +172,24 @@ async fn record_reader_exact_grant_two_files_advanced_permissions_and_private_ac
     for (meta, token) in [(false, "fileFirst2586"), (true, "fileSecond2586")] {
         let mut args = selectors();
         args["file_token"] = json!(token);
-        let reply = named_call(&u, &auth, meta, OP, args).await;
+        let context =
+            crate::turn_trace::TurnContext::for_turn(u.f.chat.turn_id.as_deref().unwrap()).unwrap();
+        let (reply, trace) = crate::turn_trace::capture(crate::turn_trace::scope(
+            Some(context),
+            named_call(&u, &auth, meta, OP, args),
+        ))
+        .await;
+        assert!(!trace.is_empty());
+        let trace = serde_json::to_string(&trace).unwrap();
+        for marker in [
+            FILE_TEXT,
+            PRIVATE_FILENAME,
+            token,
+            "owner-oauth-test-token",
+            "bitablePerm",
+        ] {
+            assert!(!trace.contains(marker), "private data in turn trace");
+        }
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         let value = payload(&reply);
         assert_eq!(value["text"], FILE_TEXT);
@@ -218,6 +235,8 @@ async fn record_reader_exact_grant_two_files_advanced_permissions_and_private_ac
         crate::models::audit_log::COLLECTION_NAME,
         crate::models::assistant_conversation::COLLECTION_NAME,
         crate::models::assistant_message::COLLECTION_NAME,
+        crate::models::assistant_acknowledgement::COLLECTION_NAME,
+        crate::services::assistant_service_execution::COLLECTION,
     ] {
         let rows: Vec<_> =
             u.f.state
@@ -278,6 +297,80 @@ async fn record_reader_grant_revoked_during_record_read_stops_before_media_reque
 }
 
 #[tokio::test]
+async fn record_reader_oauth_rotation_during_record_read_stops_before_media_request() {
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    for swap_key_id in [false, true] {
+        let u = reader_fixture().await;
+        grant_reader(&u).await;
+        mount_base(
+            &u,
+            &["fileRotationRefused"],
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        let auth = authenticate(&u.f).await;
+        let services = u.f.state.db.collection::<bson::Document>("user_services");
+        let credentials = u.f.state.db.collection::<bson::Document>("user_api_keys");
+        let connection = services
+            .find_one(doc! {"_id": &u.instance})
+            .await
+            .unwrap()
+            .unwrap();
+        let credential_id = connection.get_str("api_key_id").unwrap();
+        let current = credentials
+            .find_one(doc! {"_id":credential_id})
+            .await
+            .unwrap()
+            .unwrap();
+        let epoch = current.get_i64("credential_epoch").unwrap_or(1);
+        let replacement =
+            if swap_key_id {
+                let id = Uuid::new_v4().to_string();
+                KeySecret::AccessToken.insert(
+                &u.f.state.db,
+                &u.f.state.encryption_keys,
+                doc! {
+                    "_id": &id, "user_id": &u.f.owner, "label": "Replacement OAuth fixture",
+                    "credential_type": "oauth2", "status": "active",
+                    "provider_config_id": current.get_str("provider_config_id").unwrap(),
+                    "credential_epoch": epoch,
+                    "created_at": bson::DateTime::now(), "updated_at": bson::DateTime::now(),
+                },
+                b"owner-oauth-test-token",
+            ).await;
+                Some(id)
+            } else {
+                None
+            };
+        let call = named_call(&u, &auth, false, OP, selectors());
+        let rotate = async {
+            wait_path(&u, RECORD_PATH).await;
+            if let Some(id) = replacement {
+                let update = services
+                    .update_one(
+                        doc! {"_id": &u.instance, "api_key_id": credential_id},
+                        doc! {"$set": {"api_key_id":id}},
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(update.modified_count, 1);
+            } else {
+                bump_credential_epoch(&u.f, credential_id, epoch).await;
+            }
+        };
+        let (result, ()) = tokio::join!(call, rotate);
+        assert_error(&result);
+        assert!(
+            requests(&u)
+                .await
+                .iter()
+                .all(|r| !r.url.path().contains("/medias/"))
+        );
+        cleanup(u).await;
+    }
+}
+
+#[tokio::test]
 async fn record_reader_refuses_platform_binding_with_a_retained_oauth_key() {
     let u = reader_fixture().await;
     grant_reader(&u).await;
@@ -295,6 +388,7 @@ async fn record_reader_refuses_platform_binding_with_a_retained_oauth_key() {
     let auth = authenticate(&u.f).await;
     assert_error(&named_call(&u, &auth, false, OP, selectors()).await);
     assert!(requests(&u).await.is_empty());
+    cleanup(u).await;
 }
 
 #[tokio::test]
@@ -513,4 +607,81 @@ async fn scheduled_specialist_reads_two_attachments_under_one_run_budget() {
             .count(),
         2
     );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn record_reader_denied_provider_and_wrong_field_or_record_never_fetch_media() {
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = reader_fixture().await;
+    grant_reader(&u).await;
+    let auth = authenticate(&u.f).await;
+    for (field_type, record_id, status, expected) in [
+        (17, "rec2586", 403, "LARK_FORBIDDEN"),
+        (1, "rec2586", 200, "FIELD_NOT_ATTACHMENT"),
+        (17, "recDifferent", 200, "LARK_INVALID_RESPONSE"),
+    ] {
+        u.server.reset().await;
+        Mock::given(path(FIELD_PATH)).respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"code":0,"data":{"items":[{"field_name":"Resume","type":field_type,"field_id":"fld2586"}],"has_more":false}})
+        )).mount(&u.server).await;
+        Mock::given(path(RECORD_PATH)).respond_with(ResponseTemplate::new(status).set_body_json(
+            json!({"code":0,"msg":"private provider message","data":{"record":{"record_id":record_id,"fields":{}}}})
+        )).mount(&u.server).await;
+        let reply = named_call(&u, &auth, false, OP, selectors()).await;
+        assert_error(&reply);
+        assert!(text(&reply).contains(expected), "{reply}");
+        assert!(!text(&reply).contains("private provider message"));
+        assert!(
+            requests(&u)
+                .await
+                .iter()
+                .all(|r| !r.url.path().contains("/medias/"))
+        );
+    }
+    cleanup(u).await;
+}
+
+#[tokio::test]
+async fn record_reader_cancellation_and_timeout_release_budget_without_retaining_content() {
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = reader_fixture().await;
+    grant_reader(&u).await;
+    let auth = authenticate(&u.f).await;
+    let available = uploads::byte_budget::available_for_tests();
+    let attachments =
+        u.f.state
+            .db
+            .collection::<bson::Document>(crate::models::assistant_upload::COLLECTION_NAME);
+    let before = attachments.count_documents(doc! {}).await.unwrap();
+    mount_base(&u, &["fileFirst2586"], std::time::Duration::from_secs(45)).await;
+    {
+        let call = named_call(&u, &auth, false, OP, selectors());
+        tokio::select! {
+            result = call => panic!("unexpected completion before cancellation: {result}"),
+            () = wait_path(&u, RECORD_PATH) => {}
+        }
+    }
+    assert_eq!(uploads::byte_budget::available_for_tests(), available);
+    let reply = named_call(&u, &auth, true, OP, selectors()).await;
+    assert_error(&reply);
+    assert!(text(&reply).contains("TIMEOUT"), "{reply}");
+    assert_eq!(uploads::byte_budget::available_for_tests(), available);
+    assert!(
+        requests(&u)
+            .await
+            .iter()
+            .all(|r| !r.url.path().contains("/medias/"))
+    );
+    assert_eq!(attachments.count_documents(doc! {}).await.unwrap(), before);
+    assert_eq!(
+        u.f.state
+            .db
+            .collection::<bson::Document>(crate::models::assistant_tool_result::COLLECTION_NAME)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    cleanup(u).await;
 }

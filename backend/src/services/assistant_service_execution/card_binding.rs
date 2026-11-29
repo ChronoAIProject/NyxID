@@ -42,3 +42,28 @@ pub(crate) async fn publish(
         })
     }).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_card_exactly_binds_private_parameters_without_persisting_them() {
+        let base = "privateBase";
+        let file = "privateFile";
+        let mut operation = json!({
+            "kind": "http",
+            "method": "GET",
+            "path": format!("/nyxid/managed/bitable/apps/{base}/tables/t/records/r/fields/f/attachment"),
+            "query": format!("file_token={file}&page=1"),
+            "endpoint_id": "attachment-operation"
+        });
+        let binding = operation_bson(&operation).unwrap();
+        let response = binding.to_string();
+        assert!(!response.contains(base));
+        assert!(!response.contains(file));
+        assert_eq!(operation_bson(&operation).unwrap(), binding);
+        operation["query"] = json!(format!("file_token={file}&page=2"));
+        assert_ne!(operation_bson(&operation).unwrap(), binding);
+    }
+}
