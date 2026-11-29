@@ -25,6 +25,16 @@ For a new setup from **Add a machine**, **This computer** opens with all tools o
 
 For a self-hosted machine, select **Browser** if the agent will visit websites. Choose **Automatic** or **Require separated workspaces and browsers** to require confirmed host support. **Explicit shared legacy access** requires acknowledging the shared OS user and workspace. Select **Create my setup command** and run the single-use command on the intended host within 15 minutes. When the node connects, use **Open machine settings** or **Review machine separation** in setup progress to open that machine.
 
+### What you can change after setup
+
+| Where | Owner controls |
+| --- | --- |
+| **Details → Access**, all machine types | Assign or remove specialists, review each agent’s workspace, and edit its allowed tools when the machine and account support it. Each agent can use only tools enabled on the machine. |
+| **Details → Settings and rules**, personal and organization connections | Set when operations need owner confirmation. On supported nodes, configure automatic updates and saved-login typing. The node’s local configuration controls its enabled tools. |
+| **Details**, machines managed by NyxID | Pause, resume or delete the machine. **Settings and rules** shows the current confirmation policy and fixed resource limits. The machine’s name and enabled tools are chosen at creation. Its resource profile is fixed at 2 vCPU, 2 GiB RAM and a 20 GiB workspace. |
+
+For example, on a managed machine created with Browser only, you can grant a specialist Secure browser access later. Enabling shell commands for that specialist requires a machine created with Commands enabled.
+
 ### Give an agent access
 
 1. Open **Machines → Details → Access** on the machine you want. The same agent picker is available for a **Personal connection**, an **Organization connection**, and a machine **Managed by NyxID**.

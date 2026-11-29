@@ -131,7 +131,7 @@ npm --prefix frontend test -- --run remote-machine use-machines machines.test.ts
 
 owner 已确认开发阶段 v1 从未部署。本次仅收敛新增 Remote Machine 规格和政策，不保留历史规格、模板、报价、展示或迁移兼容。当前内部标识唯一为：profile `remote-machine`、产品政策 `remote-machine-mvp`、单机数据政策 `remote-machine-data`、账号删除政策 `machine-data-provider-revocation-v2`。字段名称不变；既有 API、签名、AAD、deadline、Billing 费率/账本协议版本不变。
 
-固定 **2 vCPU、2 GiB RAM、20 GiB `/workspace`**；临时容量未声明。Commands/Files 默认启用，Browser/Computer 可选，Computer 依赖 Browser。个人/免费/付费、费用、保留、暂停保盘不收费和手动恢复政策不变。原生生命周期与平台延期边界不变；镜像入口按 0d 整理为原始普通 Machine 与包含 Heca/CMA 的完整 hosted 目标。
+固定 **2 vCPU、2 GiB RAM、20 GiB `/workspace`**；临时容量未声明。网页新建默认仅启用 Browser。API 请求省略 capabilities 时默认启用 Commands/Files。启用 Computer 需要同时启用 Browser。个人/免费/付费、费用、保留、暂停保盘不收费和手动恢复政策不变。原生生命周期与平台延期边界不变；镜像入口按 0d 整理为原始普通 Machine 与包含 Heca/CMA 的完整 hosted 目标。
 
 | 当前验收 | 必须保持的合同 | 新鲜本地证据 |
 |---|---|---|
