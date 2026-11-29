@@ -25,10 +25,10 @@ With isolation:
 
 ### Scope
 
-An API key carries an explicit service scope:
+New ordinary API keys start with `allow_all_services: false` and an empty `allowed_service_ids` list. A key with these defaults can reach no services.
 
-- `allow_all_services: true` (default for new keys) — the key can reach all of the user's services.
-- `allow_all_services: false` + `allowed_service_ids: [...]` — the key can only reach the listed services.
+- To grant access to specific services, add their IDs to `allowed_service_ids`.
+- To grant access to all of the user's services, explicitly set `allow_all_services: true`.
 
 The same scope model applies to nodes: `allow_all_nodes` / `allowed_node_ids`.
 
