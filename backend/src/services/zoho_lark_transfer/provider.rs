@@ -4,6 +4,7 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
+use mongodb::bson::doc;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -11,7 +12,10 @@ use std::time::Duration;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
-    models::zoho_lark_transfer::{Preview, TransferScope},
+    models::{
+        assistant_conversation::{AssistantConversation, COLLECTION_NAME as CONVERSATIONS},
+        zoho_lark_transfer::{Preview, TransferScope},
+    },
     mw::auth::AuthUser,
     services::{
         assistant_upload_service::byte_budget::{self, ByteReservation},
@@ -128,6 +132,7 @@ pub(crate) struct ExactRequest {
     method: Method,
     path: String,
     query: Option<String>,
+    source: Option<(String, String)>,
 }
 
 impl ExactRequest {
@@ -172,6 +177,46 @@ impl ExactRequest {
         request.target_id = Some("nyxid:zoho-lark-transfer".into());
         Ok(())
     }
+
+    pub(crate) fn revalidate<'a>(
+        &'a self,
+        state: &'a AppState,
+        auth: &'a AuthUser,
+    ) -> futures::future::BoxFuture<'a, AppResult<()>> {
+        Box::pin(async move {
+            require_actor(auth)?;
+            if let Some((id, binding)) = &self.source
+                && BoundConnection::resolve(state, auth, Leg::Zoho, id)
+                    .await?
+                    .binding
+                    != *binding
+            {
+                return Err(Leg::Zoho.denied());
+            }
+            if BoundConnection::resolve(state, auth, self.leg, &self.connection)
+                .await?
+                .binding
+                != self.binding
+            {
+                return Err(self.leg.denied());
+            }
+            if let Some(chat) = auth.assistant_chat.as_deref() {
+                // The normal proxy turn gate can be rollout-dependent. This
+                // specific confirmed transfer always fences the persisted turn.
+                let conversation = state
+                    .db
+                    .collection::<AssistantConversation>(CONVERSATIONS)
+                    .find_one(doc! {"_id": &chat.conversation_id, "user_id": &chat.user_id})
+                    .await?
+                    .ok_or(AppError::AssistantTurnRequired)?;
+                crate::services::assistant_access_policy::require_same_live_turn(
+                    chat,
+                    &conversation,
+                )?;
+            }
+            Ok(())
+        })
+    }
 }
 
 struct BoundConnection {
@@ -179,6 +224,7 @@ struct BoundConnection {
     connection: String,
     slug: String,
     binding: String,
+    source_fence: Option<(String, String)>,
 }
 
 impl BoundConnection {
@@ -209,6 +255,7 @@ impl BoundConnection {
             connection: connection.to_owned(),
             slug: resolved.target.service.slug.clone(),
             binding: connection_binding(leg, &resolved)?,
+            source_fence: None,
         })
     }
 
@@ -253,8 +300,9 @@ impl BoundConnection {
             method,
             path: path.to_owned(),
             query: query.map(str::to_owned),
+            source: self.source_fence.clone(),
         });
-        crate::handlers::proxy::proxy_request_by_slug_inner(
+        crate::handlers::proxy::proxy_request_by_slug_boxed(
             state,
             auth,
             &self.slug,
@@ -299,6 +347,7 @@ fn connection_binding(leg: Leg, resolved: &UserServiceResolution) -> AppResult<S
         &resolved.api_key_id,
         resolved.credential_epoch,
         &resolved.node_id,
+        &target.service.proxy_operation_policy,
         resolved
             .org_routing
             .as_ref()
@@ -695,7 +744,7 @@ impl PreparedUpload {
             let source =
                 BoundConnection::resolve(state, auth, Leg::Zoho, &self.scope.source_connection_id)
                     .await?;
-            let destination = BoundConnection::resolve(
+            let mut destination = BoundConnection::resolve(
                 state,
                 auth,
                 Leg::Lark,
@@ -722,6 +771,7 @@ impl PreparedUpload {
             if source.binding != self.reviewed.source_binding {
                 return Err(Leg::Zoho.denied());
             }
+            destination.source_fence = Some((source.connection, source.binding));
             Ok(destination)
         }
         .await;

@@ -2681,6 +2681,24 @@ async fn proxy_request_by_selected_member(
 
 // Construct and box each dispatch future outside the routing poll frame.
 // This also avoids reserving unused pool/legacy futures during exact selection.
+pub(crate) fn proxy_request_by_slug_boxed<'a>(
+    state: &'a AppState,
+    auth_user: &'a AuthUser,
+    slug: &'a str,
+    path: &'a str,
+    request: Request<Body>,
+    resolved_slug: &'a mut String,
+) -> futures::future::BoxFuture<'a, AppResult<Response>> {
+    Box::pin(proxy_request_by_slug_inner(
+        state,
+        auth_user,
+        slug,
+        path,
+        request,
+        resolved_slug,
+    ))
+}
+
 pub(crate) async fn proxy_request_by_slug_inner(
     state: &AppState,
     auth_user: &AuthUser,
@@ -6644,7 +6662,7 @@ async fn execute_resolved_proxy_inner<'a>(
                         )
                         .await?;
                     }
-                    if let Some(guard) = HttpEgressGuard::with_skill_read(
+                    let guard = HttpEgressGuard::with_skill_read(
                         HttpEgressGuard::for_proxy(
                             assistant_decision.admission.as_ref(),
                             machine_ingress.as_ref(),
@@ -6669,7 +6687,13 @@ async fn execute_resolved_proxy_inner<'a>(
                             .observed(model_request.as_ref())
                             .projected(&assistant_projection)
                             .routed(Some(node_route))
-                    }) && let Err(error) = guard.revalidate().await
+                    });
+                    if let Some(guard) = HttpEgressGuard::with_zoho_lark_transfer(
+                        guard,
+                        exact_transfer.as_ref(),
+                        state,
+                        auth_user,
+                    ) && let Err(error) = guard.revalidate().await
                     {
                         if let Some(reservation) = durable_reservation.as_ref() {
                             durable_operation_grant_service::mark_send_rejected(
@@ -8021,6 +8045,12 @@ async fn execute_resolved_proxy_inner<'a>(
                 &state.db,
                 channel_guest_chat,
                 channel_guest_sheets.as_ref(),
+            );
+            let egress_guard = HttpEgressGuard::with_zoho_lark_transfer(
+                egress_guard,
+                exact_transfer.as_ref(),
+                state,
+                auth_user,
             );
             if shared_connect {
                 require_shared_stream_guard(auth_user, egress_guard.as_ref())?;

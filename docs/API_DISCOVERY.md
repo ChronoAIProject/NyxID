@@ -216,6 +216,14 @@ and folder, reads bounded bytes into private memory and uploads the original
 file to the selected Drive folder. No operation exposes those bytes, a
 download URL, a chat attachment or a readable temporary handle.
 
+The helper supports personal `api-zoho-mail` and `api-lark` connections. It
+uses the selected message's attachment metadata and content APIs. Lark's
+metadata-only upload preparation checks edit access to the selected folder.
+The file upload uses `/drive/v1/files/upload_all`, parent type `explorer` and
+the exact folder token. The attachment must fit both Lark's 20 MiB single-file
+limit and the configured proxy request limit including multipart framing.
+A credential node must support signed HTTP v2 for this operation.
+
 One durable intent per owner, source and destination serializes the external
 write. A successful acknowledgement stores the provider file token. A retry
 replays that receipt. A lost acknowledgement or interrupted dispatch with no
