@@ -1791,7 +1791,13 @@ model declaration is not human target selection. See
 [NyxBot execution](NYXBOT_SERVICE_EXECUTION.md).
 
 Externally authorized Remote Machine jobs use their existing source and machine
-grants instead of NyxBot chat consent. Signed gateway requests retain exact
+grants instead of NyxBot chat consent. Authorized Apps shows the saved OAuth
+and Machine permission status, including which source or grant check blocks
+Machine access. The owner starts initial approval or reauthorization from the
+application and selects the Machines in NyxID’s signed consent flow. See the
+[owner grant response](API.md#get-apiv1usersmeconsentsclient_idmachine-grant).
+
+Signed gateway requests retain exact
 service declarations, streaming and billing attribution, with live source,
 grant, runtime and lease checks before dispatch.
 
