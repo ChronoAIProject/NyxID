@@ -13484,7 +13484,7 @@ pub(crate) mod proxy_resolution_integration_tests {
     ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
         let credentials =
             nyxid_node_proxy_test::no_auth_credentials(service_slug, target_url).unwrap();
-        start_node_executor_with_credentials(state, node, credentials, 1).await
+        start_node_executor_with_credentials(state, node, credentials, 1, None).await
     }
 
     async fn connect_test_node_socket(
@@ -13550,11 +13550,15 @@ pub(crate) mod proxy_resolution_integration_tests {
         (socket, ws_server)
     }
 
+    pub(crate) type NodeTestHttpClientBuilder =
+        std::sync::Arc<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>;
+
     async fn start_node_executor_with_credentials(
         state: AppState,
         node: &Node,
         credentials: nyxid_node_proxy_test::CredentialStore,
         request_count: usize,
+        target_client_builder: Option<NodeTestHttpClientBuilder>,
     ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
         let (socket, ws_server) = connect_test_node_socket(state, node).await;
         let signing_secret = proxy_node_signing_secret();
@@ -13578,7 +13582,7 @@ pub(crate) mod proxy_resolution_integration_tests {
                 }
 
                 let (tx, mut rx) = mpsc::channel(8);
-                nyxid_node_proxy_test::proxy_executor::execute_proxy_request(
+                let execute = nyxid_node_proxy_test::proxy_executor::execute_proxy_request(
                     &request,
                     &credentials,
                     Some(&signing_secret),
@@ -13587,8 +13591,14 @@ pub(crate) mod proxy_resolution_integration_tests {
                     &tx,
                     false,
                     &http_client,
-                )
-                .await;
+                );
+                if let Some(builder) = &target_client_builder {
+                    nyxid_node_proxy_test::proxy_executor::TARGET_HTTP_CLIENT_BUILDER
+                        .scope(builder.clone(), execute)
+                        .await;
+                } else {
+                    execute.await;
+                }
                 drop(tx);
 
                 while let Some(response) = rx.recv().await {
@@ -13619,6 +13629,7 @@ pub(crate) mod proxy_resolution_integration_tests {
         state: &AppState,
         owner: &str,
         destination: &str,
+        client_builder: NodeTestHttpClientBuilder,
     ) -> (
         String,
         tokio::task::JoinHandle<()>,
@@ -13631,8 +13642,14 @@ pub(crate) mod proxy_resolution_integration_tests {
             "synthetic-node-credential",
         )
         .unwrap();
-        let (executor, server) =
-            start_node_executor_with_credentials(state.clone(), &node, credentials, 3).await;
+        let (executor, server) = start_node_executor_with_credentials(
+            state.clone(),
+            &node,
+            credentials,
+            3,
+            Some(client_builder),
+        )
+        .await;
         state.node_ws_manager.record_capabilities(
             &node.id,
             &crate::services::node_ws_manager::NodeCapabilitiesMsg {

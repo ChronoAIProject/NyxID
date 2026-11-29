@@ -782,15 +782,7 @@ fn is_zoho_transfer_read(request: &serde_json::Value, origin: &str) -> bool {
 }
 
 fn is_lark_transfer_request(request: &serde_json::Value, origin: &str) -> bool {
-    let allowed = origin == "https://open.larksuite.com";
-    #[cfg(any(test, feature = "node-proxy-test"))]
-    let allowed = allowed
-        || reqwest::Url::parse(origin).is_ok_and(|url| {
-            url.scheme() == "http"
-                && url.host_str() == Some("127.0.0.1")
-                && url.origin().ascii_serialization() == origin
-        });
-    allowed
+    origin == "https://open.larksuite.com"
         && match (request["method"].as_str(), request["path"].as_str()) {
             (Some("GET"), Some("/open-apis/drive/v1/files")) => true,
             (

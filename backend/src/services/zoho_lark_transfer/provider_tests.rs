@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     crypto::jwt,
+    handlers::proxy::proxy_resolution_integration_tests::NodeTestHttpClientBuilder,
     models::{
         downstream_service::{self, DownstreamService},
         user::{self, UserType},
@@ -68,6 +69,7 @@ fn fixed_transfer_refuses_promoted_node_and_discards_fallbacks() {
 
 pub(crate) const ATTACHMENT: &[u8] = b"synthetic-private-record-marker\0\xff\xf0\r\n";
 pub(crate) const NAME: &str = "虚构-onboarding.bin";
+const LARK_NODE_BASE: &str = "https://open.larksuite.com/open-apis";
 
 #[derive(Clone, Default)]
 struct TraceOutput(Arc<Mutex<Vec<u8>>>);
@@ -300,6 +302,51 @@ fn vendor_router(vendor: Arc<Vendor>) -> Router {
         .with_state(vendor)
 }
 
+async fn signed_node_vendor(
+    router: Router,
+) -> (NodeTestHttpClientBuilder, tokio::task::JoinHandle<()>) {
+    use tokio_rustls::rustls;
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let key = rcgen::generate_simple_self_signed(vec!["open.larksuite.com".into()]).unwrap();
+    let certificate = reqwest::Certificate::from_der(key.cert.der()).unwrap();
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![key.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client_builder: NodeTestHttpClientBuilder = Arc::new(move || {
+        reqwest::Client::builder()
+            .no_proxy()
+            .resolve("open.larksuite.com", address)
+            .add_root_certificate(certificate.clone())
+    });
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            let router = router.clone();
+            tokio::spawn(async move {
+                let stream = acceptor.accept(stream).await.unwrap();
+                let service = hyper::service::service_fn(
+                    move |request: hyper::Request<hyper::body::Incoming>| {
+                        router.clone().oneshot(request.map(Body::new))
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (client_builder, server)
+}
+
 async fn http_call(router: &Router, bearer: &str, path: &str, body: Value) -> (StatusCode, Value) {
     let request = Request::builder()
         .method(Method::POST)
@@ -380,13 +427,14 @@ async fn exercise_provider_routes() {
     ))
     .await;
     let services = db.collection::<UserService>(user_service::COLLECTION_NAME);
-    let server_key = services
+    let destination_service = services
         .find_one(doc! {"_id":&destination})
         .await
         .unwrap()
-        .unwrap()
-        .api_key_id
         .unwrap();
+    let server_key = destination_service.api_key_id.unwrap();
+    let endpoint_id = destination_service.endpoint_id;
+    let endpoints = db.collection::<UserEndpoint>(user_endpoint::COLLECTION_NAME);
     for (folder, result) in [
         ("folder_source_denied", "source_denied"),
         ("folder_ok", "succeeded"),
@@ -397,10 +445,19 @@ async fn exercise_provider_routes() {
         ("folder_revoked", "connection_revoked"),
     ] {
         let node = if folder == "folder_node" {
+            let (client_builder, tls_server) =
+                signed_node_vendor(vendor_router(vendor.clone())).await;
             let node = crate::handlers::proxy::proxy_resolution_integration_tests::start_transfer_test_node(
-                &state, &owner, &format!("{base}/open-apis"),
+                &state, &owner, LARK_NODE_BASE, client_builder,
             ).await;
             let node_key = fixture_credential(&state, &owner, "node_managed", "").await;
+            endpoints
+                .update_one(
+                    doc! {"_id":&endpoint_id},
+                    doc! {"$set":{"url":LARK_NODE_BASE}},
+                )
+                .await
+                .unwrap();
             services
                 .update_one(
                     doc! {"_id":&destination},
@@ -408,7 +465,7 @@ async fn exercise_provider_routes() {
                 )
                 .await
                 .unwrap();
-            Some(node)
+            Some((node, tls_server))
         } else {
             None
         };
@@ -512,10 +569,18 @@ async fn exercise_provider_routes() {
         }
         vendor.denied_source.store(false, Ordering::SeqCst);
         vendor.denied_destination.store(false, Ordering::SeqCst);
-        if let Some((_, executor, server)) = node {
+        if let Some(((_, executor, server), tls_server)) = node {
             executor.await.unwrap();
             assert_eq!(vendor.node_dispatches.load(Ordering::SeqCst), 3);
             server.abort();
+            tls_server.abort();
+            endpoints
+                .update_one(
+                    doc! {"_id":&endpoint_id},
+                    doc! {"$set":{"url":format!("{base}/open-apis")}},
+                )
+                .await
+                .unwrap();
             services
                 .update_one(
                     doc! {"_id":&destination},
