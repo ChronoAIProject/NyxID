@@ -649,7 +649,8 @@ mod tests {
         let issuer = "https://issuer.example.test";
         let subject = Uuid::new_v4();
         let audience = Uuid::new_v4().to_string();
-        let nonce = "current-authorization-nonce";
+        let nonce = generate_random_token();
+        let other_nonce = generate_random_token();
         let access = "nyx_sso_ui_opaque-credential";
         let signing_keys = crate::test_utils::cached_test_jwt_keys();
         let tokens = provider::RestrictedTokens {
@@ -661,7 +662,7 @@ mod tests {
                 issuer,
                 &subject,
                 &audience,
-                nonce,
+                &nonce,
                 access,
                 120,
             )
@@ -676,7 +677,7 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            verify_id_token(&tokens, keys(), issuer, &audience, nonce).unwrap(),
+            verify_id_token(&tokens, keys(), issuer, &audience, &nonce).unwrap(),
             subject.to_string()
         );
         assert!(
@@ -685,16 +686,16 @@ mod tests {
                 keys(),
                 "https://other.example.test",
                 &audience,
-                nonce
+                &nonce
             )
             .is_err()
         );
-        assert!(verify_id_token(&tokens, keys(), issuer, "other-client", nonce).is_err());
-        assert!(verify_id_token(&tokens, keys(), issuer, &audience, "old-nonce").is_err());
+        assert!(verify_id_token(&tokens, keys(), issuer, "other-client", &nonce).is_err());
+        assert!(verify_id_token(&tokens, keys(), issuer, &audience, &other_nonce).is_err());
         let tokens = provider::RestrictedTokens {
             access_token: "unbound-token".into(),
             ..tokens
         };
-        assert!(verify_id_token(&tokens, keys(), issuer, &audience, nonce).is_err());
+        assert!(verify_id_token(&tokens, keys(), issuer, &audience, &nonce).is_err());
     }
 }
