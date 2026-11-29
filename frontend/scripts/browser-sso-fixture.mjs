@@ -97,7 +97,7 @@ async function stopBackend(child) {
 
 async function healthy(port, child) {
   for (let i = 0; i < 300; i++) {
-    if (child.exitCode !== null) throw new Error("Fixture backend exited; see its log");
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error("Fixture backend exited; see its log");
     try {
       if ((await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(750) })).ok) return;
     } catch { /* server startup */ }
@@ -136,6 +136,13 @@ async function api(port, host, path, method = "GET", body, headers = {}) {
   return response;
 }
 
+async function setupAdmin(port, host, admin, env) {
+  const response = await api(port, host, "/api/v1/auth/setup", "POST", admin, {
+    Authorization: `Bearer ${env.NYXID_ADMIN_SETUP_SECRET}`,
+  });
+  return (await response.json()).user_id;
+}
+
 function deployment(label, publicUrl, apiUrl, issuer, port, internal) {
   const db = new URL(mongo);
   db.pathname = `/browser_sso_${label}_${id}`;
@@ -145,10 +152,11 @@ function deployment(label, publicUrl, apiUrl, issuer, port, internal) {
   run("openssl", ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072", "-out", privateKey]);
   run("openssl", ["pkey", "-in", privateKey, "-pubout", "-out", publicKey]);
   return {
-    ...cleanEnv, PORT: String(port), INTERNAL_BIND_ADDR: `127.0.0.1:${internal}`, DATABASE_URL: db.href,
+    ...cleanEnv, RUST_MIN_STACK: "8388608", PORT: String(port), INTERNAL_BIND_ADDR: `127.0.0.1:${internal}`, DATABASE_URL: db.href,
     FRONTEND_URL: publicUrl, BASE_URL: apiUrl, JWT_ISSUER: issuer, JWT_PRIVATE_KEY_PATH: privateKey,
     JWT_PUBLIC_KEY_PATH: publicKey, ENCRYPTION_KEY: randomBytes(32).toString("hex"),
-    EMAIL_AUTH_ENABLED: "true", TRUSTED_PROXY_IPS: "127.0.0.1", POSTHOG_ENABLED: "false",
+    EMAIL_AUTH_ENABLED: "true", NYXID_ADMIN_SETUP_SECRET: randomBytes(32).toString("hex"),
+    TRUSTED_PROXY_IPS: "127.0.0.1", POSTHOG_ENABLED: "false",
     CREDENTIAL_ACCEPT_DIST_DIR: join(frontend, "dist/credential-accept"), CHAIN_VERIFY_INTERVAL_SECS: "0",
   };
 }
@@ -216,7 +224,7 @@ try {
   const password = () => randomBytes(24).toString("base64url");
   const providerUser = { email: `source-${id}@example.test`, password: password() };
   const rpUser = { email: `local-${id}@example.test`, password: password() };
-  const providerId = (await (await api(providerPort, providerHost, "/api/v1/auth/setup", "POST", providerUser)).json()).user_id;
+  const providerId = await setupAdmin(providerPort, providerHost, providerUser, providerEnv);
   const legacyLogin = await api(providerPort, providerHost, "/api/v1/auth/login", "POST", { ...providerUser, client: "web" });
   const legacyCookie = legacyLogin.headers.getSetCookie().find((value) => value.startsWith("nyx_session=")).split(";")[0].split("=")[1];
   const native = await (await api(providerPort, providerHost, "/api/v1/auth/login", "POST", { ...providerUser, client: "token" })).json();
@@ -236,7 +244,7 @@ try {
   const rp = startBackend("rp", rpEnv);
   await healthy(rpPort, rp);
   const admin = { email: `rp-admin-${id}@example.test`, password: password() };
-  const rpAdminId = (await (await api(rpPort, rpHost, "/api/v1/auth/setup", "POST", admin)).json()).user_id;
+  const rpAdminId = await setupAdmin(rpPort, rpHost, admin, rpEnv);
   const adminTokens = await (await api(rpPort, rpHost, "/api/v1/auth/login", "POST", { ...admin, client: "token" })).json();
   const rpId = (await (await api(rpPort, rpHost, "/api/v1/admin/users", "POST", { ...rpUser, role: "user" },
     { Authorization: `Bearer ${adminTokens.access_token}` })).json()).id;

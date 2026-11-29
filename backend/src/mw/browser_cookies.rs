@@ -276,10 +276,11 @@ pub async fn middleware(
         .find(|origin| authority_matches(authority, origin));
     let social = path.starts_with("/api/v1/auth/social/");
     let native_start = social
-        && uri.query().is_some_and(|query| {
-            url::form_urlencoded::parse(query.as_bytes())
-                .any(|(name, value)| name == "client" && value == "mobile")
-        });
+        && (path.ends_with("/mobile-code")
+            || uri.query().is_some_and(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .any(|(name, value)| name == "client" && value == "mobile")
+            }));
     let social_callback = social && path.ends_with("/callback");
     let standalone = path.starts_with("/nodes/") && path.ends_with("/accept");
 

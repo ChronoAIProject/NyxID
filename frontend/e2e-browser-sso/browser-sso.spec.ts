@@ -661,8 +661,16 @@ test("Apple web initiation keeps the POST callback and Secure host binding", asy
       domain: new URL(f.providerUrl).hostname, path: "/", secure: true, httpOnly: true, sameSite: "None",
     });
   }
-  const nativeQuery = new URLSearchParams({ client: "mobile", redirect_uri: "nyxid://auth/social/callback" });
-  const native = new URL((await api.get(f.providerApi + start + "?" + nativeQuery)).headers().location);
+  const mobileCallback = "nyxid://auth/social/callback";
+  const legacyQuery = new URLSearchParams({ client: "mobile", redirect_uri: mobileCallback });
+  const retired = new URL((await api.get(f.providerApi + start + "?" + legacyQuery)).headers().location);
+  expect(retired.href.split(/[?#]/)[0]).toBe(mobileCallback);
+  expect(retired.href).toContain("social_auth_update_required");
+  const nativeQuery = new URLSearchParams({
+    redirect_uri: mobileCallback, code_challenge_method: "S256",
+    code_challenge: createHash("sha256").update(randomBytes(32).toString("base64url")).digest("base64url"),
+  });
+  const native = new URL((await api.get(f.providerApi + start + "/mobile-code?" + nativeQuery)).headers().location);
   expect(native.searchParams.get("redirect_uri")).toBe(f.providerApi + start + "/callback");
 });
 
