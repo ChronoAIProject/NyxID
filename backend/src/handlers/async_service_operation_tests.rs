@@ -585,6 +585,17 @@ async fn cma_guide_is_discovered_without_skills_and_has_no_provider_resource_or_
                 .count(),
             1
         );
+        for query in ["你能做视频吗", "export MP4 with captions"] {
+            let results = crate::services::mcp_service::search_all_tools(
+                std::slice::from_ref(&inventory),
+                query,
+            );
+            assert_eq!(
+                results.matches.first().map(|tool| tool.name.as_str()),
+                Some("nyxid__cma_guide"),
+                "{query}"
+            );
+        }
         for name in ["list_cma_resources", "cma_save_attachment"] {
             let endpoint = inventory
                 .endpoints
