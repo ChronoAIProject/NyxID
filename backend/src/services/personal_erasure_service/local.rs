@@ -139,6 +139,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"approved_user_id":owner},
         ),
         (
+            m::ownership_transfer::PENDING_COLLECTION_NAME,
+            doc! {"$or":[{"actor_user_id":owner},{"previous_owner_user_id":owner},{"new_owner_user_id":owner}]},
+        ),
+        (
             m::oracle_session::COLLECTION_NAME,
             doc! {"owner_user_id":owner},
         ),
@@ -150,7 +154,7 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         // its org is retained, as are redeemed attribution/audit records.
         (
             m::org_invite::COLLECTION_NAME,
-            doc! {"created_by":owner,"redeemed_at":bson::Bson::Null},
+            doc! {"$or":[{"created_by":owner},{"targeted.issuer_id":owner},{"targeted.recipient.user_id":owner}],"redeemed_at":bson::Bson::Null},
         ),
         (
             m::assistant_group::REQUESTS_COLLECTION_NAME,

@@ -3666,6 +3666,7 @@ mod tests {
         let invite_nonce = "redeemable-org-invite-nonce-fixture";
         db.collection::<OrgInvite>(ORG_INVITES)
             .insert_one(OrgInvite {
+                targeted: None,
                 id: Uuid::new_v4().to_string(),
                 org_user_id: visible_org_id.to_string(),
                 nonce: invite_nonce.to_string(),

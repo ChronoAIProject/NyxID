@@ -3422,6 +3422,42 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
     crate::services::shared_agent_service::ensure_indexes(db).await?;
     crate::services::org_channel_service::ensure_indexes(db).await?;
 
+    let transfers =
+        db.collection::<Document>(crate::models::ownership_transfer::PENDING_COLLECTION_NAME);
+    for field in [
+        "actor_user_id",
+        "previous_owner_user_id",
+        "new_owner_user_id",
+    ] {
+        transfers
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field: 1, "expires_at":1})
+                    .build(),
+            )
+            .await?;
+    }
+    transfers
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"invitation_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    transfers
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"expires_at":1})
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(std::time::Duration::ZERO)
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+
     // ── org_invites ──
     let org_invites = db.collection::<Document>("org_invites");
     org_invites
@@ -3456,6 +3492,34 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         .create_index(
             IndexModel::builder()
                 .keys(doc! {"org_user_id":1, "created_by":1, "redeemed_at":1, "expires_at":1})
+                .build(),
+        )
+        .await?;
+
+    for field in [
+        "targeted.recipient.user_id",
+        "targeted.recipient.verified_email",
+        "targeted.issuer_id",
+    ] {
+        org_invites
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field: 1, "redeemed_at": 1, "expires_at": 1})
+                    .build(),
+            )
+            .await?;
+    }
+    org_invites
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"expires_at": 1})
+                .options(
+                    IndexOptions::builder()
+                        .name("targeted_invite_expiry".to_owned())
+                        .expire_after(std::time::Duration::ZERO)
+                        .partial_filter_expression(doc! {"targeted": {"$exists": true}})
+                        .build(),
+                )
                 .build(),
         )
         .await?;

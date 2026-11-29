@@ -2288,6 +2288,20 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     // bearer nonces, so their GET must not move to the metadata router.
     let org_routes = Router::new()
         .route("/", post(handlers::orgs::create_org))
+        .route("/me/invitations", get(handlers::orgs::pending_invitations))
+        .route(
+            "/me/invitations/{id}/accept",
+            post(handlers::orgs::accept_invitation),
+        )
+        .route(
+            "/me/invitations/{id}/decline",
+            post(handlers::orgs::decline_invitation),
+        )
+        .route("/{org_id}/leave", post(handlers::orgs::leave_org))
+        .route(
+            "/{org_id}/email-invites",
+            post(handlers::orgs::invite_by_email),
+        )
         .route("/join/{nonce}", post(handlers::orgs::redeem_invite))
         .route(
             "/{org_id}",
@@ -3993,6 +4007,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_relay_tokens));
 
     let ownership_routes = Router::new()
+        .route(
+            "/ownership/incoming",
+            get(handlers::admin_ownership::incoming),
+        )
+        .route(
+            "/ownership/incoming/{invitation_id}/accept",
+            post(handlers::admin_ownership::accept),
+        )
         .route(
             "/ownership/{kind}/{id}/authorization",
             get(handlers::admin_ownership::authorization),

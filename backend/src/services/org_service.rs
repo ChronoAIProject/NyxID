@@ -831,27 +831,6 @@ pub async fn create_membership(
     .await
 }
 
-pub async fn create_membership_as(
-    db: &mongodb::Database,
-    org_user_id: &str,
-    member_user_id: &str,
-    role: OrgRole,
-    scope_source: MemberScopeSource,
-    allowed_service_ids: Option<Vec<String>>,
-    actor: &super::audit_service::AuditActor,
-) -> AppResult<OrgMembership> {
-    membership::create(
-        db,
-        org_user_id,
-        member_user_id,
-        role,
-        scope_source,
-        allowed_service_ids,
-        Some(actor),
-    )
-    .await
-}
-
 /// List the memberships of a given member user. Active by default;
 /// pass `include_revoked = true` to include soft-deleted rows.
 pub async fn list_memberships_for_member(

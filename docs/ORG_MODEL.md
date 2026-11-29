@@ -194,7 +194,7 @@ pub enum MemberScopeSource {
 }
 ```
 
-`COLLECTION_NAME = "org_memberships"`. Soft-deletes use `revoked_at`; rows are kept so re-invites can reactivate the same row in place and audit history is preserved across revoke / rejoin cycles. The founder, admin-added members and invite recipients can receive matching scheduled credits in their personal wallets after the membership commits. An exit preserves issued grants and recipient-cycle anchors. Later issuance checks active membership, and rejoining retains the original anchor. See [scheduled credit eligibility](BILLING_EXACT_ACCOUNTING.md#scheduled-credits-at-signup-sign-in-and-membership-changes).
+`COLLECTION_NAME = "org_memberships"`. Soft-deletes use `revoked_at`; rows are kept so re-invites can reactivate the same row in place and audit history is preserved across revoke / rejoin cycles. The founder and accepted invite recipients can receive matching scheduled credits in their personal wallets after the membership commits. An exit preserves issued grants and recipient-cycle anchors. Later issuance checks active membership, and rejoining retains the original anchor. See [scheduled credit eligibility](BILLING_EXACT_ACCOUNTING.md#scheduled-credits-at-signup-sign-in-and-membership-changes).
 
 **Legacy rows.** Membership rows written before this feature don't have a `scope_source` field. Serde deserializes missing values as `Override` to preserve behavior (null `allowed_service_ids` = full access, previously), and a startup backfill in `db::ensure_indexes` idempotently writes `scope_source = "override"` on any row still missing the field. New memberships created through `create_membership` default to `Inherit`.
 
@@ -486,7 +486,7 @@ General API keys can also call the nine AI-service inventory GETs listed below. 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/orgs/{id}/members` | org member or Direct | List members (response includes `scope_source` and `effective_allowed_service_ids`) |
-| `POST` | `/orgs/{id}/members` | org admin | Add member by user_id (admin add path). Accepts optional `scope_source` and `allowed_service_ids` |
+| `POST` | `/orgs/{id}/members` | org admin | Issue a 24-hour invitation to the exact user ID (202). Accepts optional `scope_source` and `allowed_service_ids` |
 | `PATCH` | `/orgs/{id}/members/{member_user_id}` | org admin | Change role, `scope_source`, or `allowed_service_ids` |
 | `DELETE` | `/orgs/{id}/members/{member_user_id}` | org admin | Revoke membership |
 
@@ -509,6 +509,18 @@ General API keys can also call the nine AI-service inventory GETs listed below. 
 | `GET` | `/orgs/{id}/invites` | org admin | List pending invites |
 | `DELETE` | `/orgs/{id}/invites/{invite_id}` | org admin | Cancel a pending invite |
 | `POST` | `/orgs/join/{nonce}` | session | Redeem an invite — caller joins the org |
+
+Every direct add, including one initiated by a platform administrator with organization authority, requires acceptance. The Organizations page lists pending invitations separately from memberships. Issuance records `org_invite_created`; acceptance records `org_member_joined` in the transaction that claims the invitation and creates or reactivates the membership. Only a first-party human session can list, accept or decline its invitations, or leave an organization. Leaving uses ordinary membership revocation, including its recovery-admin check.
+
+| Method | Path | Effect |
+|---|---|---|
+| GET | `/orgs/me/invitations` | List live invitations addressed to the caller. |
+| POST | `/orgs/me/invitations/{id}/accept` | Join with the offered role and scope. |
+| POST | `/orgs/me/invitations/{id}/decline` | Remove the pending invitation. |
+| POST | `/orgs/{id}/email-invites` | Invite a verified email address without looking up its account. Takes `email`, `role` and optional scope. |
+| POST | `/orgs/{id}/leave` | Revoke the caller’s membership. A sole active administrator receives 409. |
+
+Targeted invitations use the existing `org_invites` collection. Their `targeted` field carries the recipient and issuer. The legacy issuer field is empty so older redemption code rejects these rows. A legacy demotion may conservatively cancel outstanding targeted invitations. Upgrade or drain the replicas serving member-add requests before relying on consent for every write.
 
 Invites carry their own `role`, `scope_source`, and optional `allowed_service_ids`, with the same resolution rules as the member add path. Once redeemed, the invite is marked `redeemed_by` + `redeemed_at` and the corresponding `OrgMembership` is created with the invite's scope mode (or reactivated if a revoked row exists for the same pair; in that case the existing id is kept and the new scope replaces the old one).
 

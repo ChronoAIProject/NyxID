@@ -9069,6 +9069,10 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" \
   http://localhost:3001/api/v1/approvals/service-configs/a1b2c3d4-e5f6-7890-abcd-ef1234567890
 ```
 
+### Organization membership consent
+
+`POST /api/v1/orgs/{id}/members` returns HTTP 202 and the invitation. The role takes effect when the target accepts. The caller reads invitations at `GET /api/v1/orgs/me/invitations`, then posts to `/api/v1/orgs/me/invitations/{id}/accept` or `/decline`. A member leaves with `POST /api/v1/orgs/{id}/leave` (204). The last active administrator must promote another active member or delete the organization. These recipient and leave actions require a first-party human session. See [organization membership](ORG_MODEL.md).
+
 ### Read or replace an organization service's approvers
 
 ```http

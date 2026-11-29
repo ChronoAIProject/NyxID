@@ -950,7 +950,7 @@ const WAVE_3_4_JOURNEYS: readonly JourneyOptions[] = [
       role: "member",
       allowed_service_ids: ["hidden-service"],
     },
-    cta: "Add member",
+    cta: "Invite a member",
     dialogAction: "member_add",
     dialogParams: {
       orgId: "org-member",
