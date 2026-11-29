@@ -72,11 +72,16 @@ impl ImagePublisher for LinkedInMember {
         Ok(Upload {
             url: url.into(),
             image: image.into(),
-            expires_at_ms: None,
-            content_type: Some("application/octet-stream"),
+            // Assets supplies no expiry. The host uses this signed URL immediately,
+            // within the bounded preparation attempt, and never persists it.
+            expires_at_ms: i64::MAX,
             credential: UploadCredential::None,
             headers,
         })
+    }
+
+    fn upload_content_type<'a>(&self, _original: &'a str) -> &'a str {
+        "application/octet-stream"
     }
 
     fn permits_upload(&self, url: &str) -> bool {
@@ -186,7 +191,10 @@ mod tests {
         }}});
         let upload = LinkedInMember.upload(&response).unwrap();
         assert!(matches!(upload.credential, UploadCredential::None));
-        assert_eq!(upload.content_type, Some("application/octet-stream"));
+        assert_eq!(
+            LinkedInMember.upload_content_type("image/png"),
+            "application/octet-stream"
+        );
         assert_eq!(upload.headers.len(), 1);
         response["value"]["uploadMechanism"][UPLOAD]["headers"]["Authorization"] =
             json!("unexpected");

@@ -106,10 +106,11 @@
     "/nyxid/connector/image-publication": {
       "post": {
         "operationId": "publish_image_attachment",
-        "summary": "Prepare, review and publish an image attachment to a LinkedIn profile or company page in this chat",
+        "x-nyxid-chat-description": "Use in this same owner chat. preview uploads the original PNG/JPEG attachment and waits for the registered image to be ready. Set author to the connected member URN (from get_profile sub) or an authorized organization URN. Show the returned author, full caption and original image. To edit, preview with draft_id and changed caption/image, invalidating old approval. publish with draft_id and exactly the same author, caption and attachment_id always asks the human, even Full access. cancel closes the draft. status needs only draft_id to report the saved outcome and check a known post receipt. Never retry publication after an unknown outcome. Personal publishing uses w_member_social. Company publishing requires BYO organization permissions; readback additionally needs r_organization_social.",
+        "summary": "Prepare, review and publish an image attachment to a LinkedIn company page in this chat",
         "x-aevatar-tool": {
           "name": "publish_image_attachment",
-          "description": "Use in this same owner chat. preview uploads the original PNG/JPEG attachment and waits for the registered image to be ready. Set author to the connected member URN (from get_profile sub) or an authorized organization URN. Show the returned author, full caption and original image. To edit, preview with draft_id and changed caption/image, invalidating old approval. publish with draft_id and exactly the same author, caption and attachment_id always asks the human, even Full access. cancel closes the draft. status needs only draft_id to report the saved outcome and check a known post receipt. Never retry publication after an unknown outcome. Personal publishing uses w_member_social. Company publishing requires BYO organization permissions; readback additionally needs r_organization_social.",
+          "description": "Use in this same owner chat. preview uploads the original PNG/JPEG attachment and waits for organization-owned readiness. Show the returned page, full caption and original image. To edit, preview with draft_id and changed caption/image, invalidating old approval. publish with draft_id and exactly the same company, caption and attachment_id always asks the human, even Full access. cancel closes the draft. status needs only draft_id to report the saved outcome and check a known post receipt. Never retry publication after an unknown outcome. BYO organization permissions required; readback additionally needs r_organization_social.",
           "readOnly": false,
           "destructive": false,
           "requiresApproval": true
@@ -138,13 +139,9 @@
                     "type": "string",
                     "description": "Draft UUID returned by preview in this conversation."
                   },
-                  "author": {
-                    "type": "string",
-                    "description": "LinkedIn person URN for the connected member or organization URN for an authorized page."
-                  },
                   "company": {
                     "type": "string",
-                    "description": "Existing alias for author. Both fields must agree if supplied."
+                    "description": "Selected company organization URN; must match connection authority."
                   },
                   "caption": {
                     "type": "string",

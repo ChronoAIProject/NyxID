@@ -253,9 +253,7 @@ impl Transport<'_> {
             return Err(refused("file_transfer_not_admitted"));
         }
         if !adapter.permits_upload(&upload.url)
-            || upload
-                .expires_at_ms
-                .is_some_and(|expiry| expiry <= Utc::now().timestamp_millis())
+            || upload.expires_at_ms <= Utc::now().timestamp_millis()
         {
             return Err(refused("upload_recipient_or_expiry"));
         }
@@ -264,7 +262,7 @@ impl Transport<'_> {
         // injection. No catalog defaults, proxy identity or caller headers cross.
         let mut request = client.put(url).header(
             reqwest::header::CONTENT_TYPE,
-            upload.content_type.unwrap_or(&guard.prepared.mime),
+            adapter.upload_content_type(&guard.prepared.mime),
         );
         for (name, value) in &upload.headers {
             if matches!(
@@ -289,10 +287,7 @@ impl Transport<'_> {
             .map_err(|_| refused("upload_request"))?;
         self.evidence.reserve().await?;
         guard.revalidate().await?;
-        if upload
-            .expires_at_ms
-            .is_some_and(|expiry| expiry <= Utc::now().timestamp_millis())
-        {
+        if upload.expires_at_ms <= Utc::now().timestamp_millis() {
             return Err(refused("upload_expired"));
         }
         self.evidence.begin();

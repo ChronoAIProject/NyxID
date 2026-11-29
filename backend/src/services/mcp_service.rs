@@ -3556,6 +3556,11 @@ pub(crate) fn build_input_schema(endpoint: &McpToolEndpoint) -> serde_json::Valu
             .insert("required".into(), serde_json::Value::Array(required));
     }
 
+    if super::image_publication::candidate(endpoint) {
+        schema["properties"]["author"] = serde_json::json!({"type": "string", "description": "Personal profile or organization author identifier for this connection."});
+        schema["properties"]["company"]["description"] =
+            serde_json::json!("Legacy alias for author.");
+    }
     if super::lark_im_tool::kind(endpoint).is_some()
         && let Some(body) = &endpoint.request_body_schema
     {
@@ -4903,7 +4908,20 @@ pub fn prepare_chat_proxy_tool_call<'a>(
 ) -> futures::future::BoxFuture<'a, AppResult<PreparedProxyCall>> {
     Box::pin(async move {
         if super::image_publication::candidate(endpoint) {
-            let mut prepared = prepare_proxy_tool_call_inner(service, endpoint, args)?;
+            // Normalize the chat alias to the original published wire contract.
+            // Existing draft, approval, and operation-generation fences stay valid.
+            let mut args = args.clone();
+            if let Some(obj) = args.as_object_mut()
+                && let Some(author) = obj.remove("author")
+            {
+                if !author.is_string()
+                    || obj.get("company").is_some_and(|company| company != &author)
+                {
+                    return Err(super::image_publication::refused("author"));
+                }
+                obj.insert("company".into(), author);
+            }
+            let mut prepared = prepare_proxy_tool_call_inner(service, endpoint, &args)?;
             prepared.authorize_agent_operations(scopes, service, endpoint)?;
             let input = serde_json::from_slice(prepared.body.as_deref().unwrap_or_default())
                 .map_err(|_| super::image_publication::refused("arguments"))?;

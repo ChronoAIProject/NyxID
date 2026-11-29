@@ -404,6 +404,10 @@ async fn image_publication_two_adapters_prepare_transfer_ready_human_receipt_and
         }
         let preview = call(&t, t.input.clone(), fixture).await;
         assert_eq!(preview["state"], "ready", "{preview}");
+        if member {
+            let wrong_author = call(&t, json!({"action":"status","draft_id":preview["draft_id"],"author":"urn:li:organization:18482858"}), true).await;
+            assert_eq!(wrong_author["_is_error"], true, "{wrong_author}");
+        }
         let retry = call(&t, t.input.clone(), fixture).await;
         assert_eq!(retry["draft_id"], preview["draft_id"], "{retry}");
         assert_eq!(retry["preview"], preview["preview"], "{retry}");
@@ -989,6 +993,17 @@ async fn image_publication_hosted_mount_and_empty_mount_follow_catalog_publicati
                 assert_eq!(publishers.len(), 1);
                 assert_eq!(publishers[0].endpoint_id, row.id);
                 assert!(publication::candidate(publishers[0]));
+                // The persisted contract binds company-page drafts made by older servers.
+                assert!(
+                    publishers[0].request_body_schema.as_ref().unwrap()["properties"]
+                        .get("author")
+                        .is_none()
+                );
+                assert_eq!(
+                    crate::services::mcp_service::build_input_schema(publishers[0])["properties"]["author"]
+                        ["type"],
+                    "string"
+                );
             } else {
                 assert!(publishers.is_empty());
             }

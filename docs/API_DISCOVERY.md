@@ -289,7 +289,7 @@ cancelled on replay, and a deliberate new revision can reuse its content.
 Preparation applies the existing file-egress confirmation policy separately:
 Auto and Ask every time require a card; Full access retains its automatic
 receipt. It initializes, transfers and verifies readiness before returning a
-ready immutable `draft_id`. The legacy `company` input is an alias for `author`. Image processing is polled for up to 12 reads with
+ready immutable `draft_id`. Chat normalizes `author` to the existing `company` wire field before binding the request. Stored draft contracts retain the same catalog generation. Status, cancellation and publication use the author bound to the draft. Image processing is polled for up to 12 reads with
 two-second intervals inside a 75-second preparation budget. Pending processing
 can resume with the same request ID or `status` without reuploading. A failed
 upload can retry before publication. The ready preview and the publication card

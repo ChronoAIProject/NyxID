@@ -85,13 +85,21 @@ pub(crate) fn mark_catalog_operations(
     catalog: Option<&DownstreamService>,
     endpoints: &mut [McpToolEndpoint],
 ) {
-    if catalog.is_some_and(|c| connector(c).is_ok()) {
+    if let Some(connector) = catalog.and_then(|c| connector(c).ok()) {
         for endpoint in endpoints {
             if endpoint.name == OPERATION && endpoint.path == PATH {
-                endpoint.attachment_input =
-                    Some(super::lark_attachment_tool::Projection::ImagePublication);
+                mark_publisher(endpoint, connector);
             }
         }
+    }
+}
+
+fn mark_publisher(endpoint: &mut McpToolEndpoint, connector: &Connector) {
+    endpoint.attachment_input = Some(super::lark_attachment_tool::Projection::ImagePublication);
+    if let Some(spec) = super::catalog_spec_registry::spec_for_key(connector.managed_spec_key)
+        && let Some(description) = spec["paths"][PATH]["post"]["x-nyxid-chat-description"].as_str()
+    {
+        endpoint.description = Some(description.to_owned());
     }
 }
 
@@ -102,9 +110,9 @@ pub(crate) fn append_catalog_operation(
     rows: &[&ServiceEndpoint],
     catalog: Option<&DownstreamService>,
 ) {
-    if catalog.is_none_or(|c| connector(c).is_err()) {
+    let Some(connector) = catalog.and_then(|c| connector(c).ok()) else {
         return;
-    }
+    };
     if published
         .iter()
         .any(|ep| ep.name == OPERATION && !candidate(ep))
@@ -120,7 +128,7 @@ pub(crate) fn append_catalog_operation(
             .collect::<Vec<_>>(),
     );
     for endpoint in &mut managed {
-        endpoint.attachment_input = Some(super::lark_attachment_tool::Projection::ImagePublication);
+        mark_publisher(endpoint, connector);
     }
     published.extend(managed);
 }
@@ -374,7 +382,6 @@ pub(crate) async fn prepare(
         ![
             "action",
             "company",
-            "author",
             "caption",
             "attachment_id",
             "draft_id",
@@ -400,19 +407,14 @@ pub(crate) async fn prepare(
     if action != "preview" && draft.is_none() {
         return Err(refused("draft_required"));
     }
-    if obj.contains_key("author")
-        && (!body["author"].is_string()
-            || obj.contains_key("company") && body["author"] != body["company"])
-    {
-        return Err(refused("author"));
-    }
-    let company = body
-        .get("author")
-        .unwrap_or(&body["company"])
+    let company = body["company"]
         .as_str()
         .or_else(|| draft.as_ref().map(|d| d.company.as_str()))
         .ok_or_else(|| refused("author"))?
         .to_owned();
+    if action != "preview" && draft.as_ref().is_some_and(|row| row.company != company) {
+        return Err(refused("draft_changed_preview_again"));
+    }
     let adapter = connector.for_author(&company)?;
     let caption = body["caption"].as_str().unwrap_or_default().to_owned();
     if matches!(action, "publish" | "preview")

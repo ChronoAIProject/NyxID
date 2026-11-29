@@ -24,9 +24,8 @@ pub enum UploadCredential {
 pub struct Upload {
     pub url: String,
     pub image: String,
-    pub expires_at_ms: Option<i64>,
+    pub expires_at_ms: i64,
     pub credential: UploadCredential,
-    pub content_type: Option<&'static str>,
     pub headers: Vec<(String, String)>,
 }
 impl std::fmt::Debug for Upload {
@@ -52,6 +51,9 @@ pub trait ImagePublisher: Send + Sync {
     fn initialize(&self, company: &str) -> ApiRequest;
     fn upload(&self, body: &Value) -> Result<Upload>;
     fn permits_upload(&self, url: &str) -> bool;
+    fn upload_content_type<'a>(&self, original: &'a str) -> &'a str {
+        original
+    }
     fn image_status(&self, image: &str) -> ApiRequest;
     fn readiness(&self, body: &Value, company: &str, image: &str) -> Result<Readiness>;
     fn post(&self, company: &str, caption: &str, image: &str) -> ApiRequest;
@@ -202,8 +204,7 @@ impl ImagePublisher for LinkedIn {
         Ok(Upload {
             url: url.into(),
             image: image.into(),
-            expires_at_ms: Some(expiry),
-            content_type: None,
+            expires_at_ms: expiry,
             credential: UploadCredential::SelectedBearer,
             headers: Vec::new(),
         })
@@ -302,8 +303,7 @@ impl ImagePublisher for FixturePublisher {
                 .ok_or("fixture_recipient")?
                 .into(),
             image: body["file"].as_str().ok_or("fixture_file")?.into(),
-            expires_at_ms: Some(body["until"].as_i64().ok_or("fixture_expiry")?),
-            content_type: None,
+            expires_at_ms: body["until"].as_i64().ok_or("fixture_expiry")?,
             credential: UploadCredential::None,
             headers: vec![("fixture-upload".into(), "original".into())],
         })
