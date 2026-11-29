@@ -2903,8 +2903,8 @@ pub fn generate_tool_definitions(
     // -- Meta-tools (always present) --
     tools.push(McpToolDefinition {
         name: "nyx__search_tools".to_string(),
-        description: "Search connected tools by keyword. Use this when you have many \
-            tools and need to find a specific one. At equal relevance, saved connection order \
+        description: "Search connected tools by keyword. Search for the requested action or output \
+            before telling the user a capability is unavailable. At equal relevance, saved connection order \
             refills only the existing slots of the same catalog service; unrelated services keep \
             their slots. This order is advisory: choose the appropriate tool for the task. For a Lark/Feishu /wiki/ document link, search wiki_get_node; resolve its node token, then read the supported object on the same connection. Never ask the owner to extract a hidden docx ID. If no connection exists, discover services and use nyx__connect_service for a hosted link; specialists require an explicit grant."
             .to_string(),
