@@ -50,6 +50,9 @@ pub struct SocialProfile {
 
 pub(crate) fn configured_callback_base<'a>(config: &'a AppConfig, origin: Option<&str>) -> &'a str {
     // Callers pass a server-selected request origin, never a client redirect URL.
+    if config.browser_sso.isolated_cookies && origin == Some(config.frontend_url.as_str()) {
+        return config.frontend_url.trim_end_matches('/');
+    }
     config
         .accepted_base_urls()
         .find(|base| Some(*base) == origin)
@@ -936,6 +939,7 @@ mod tests {
             telemetry_host: None,
             share_analytics: false,
             cookie_domain: None,
+            browser_sso: Default::default(),
             telegram_bot_token: None,
             telegram_webhook_secret: None,
             telegram_webhook_url: None,

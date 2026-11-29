@@ -75,19 +75,13 @@ pub(super) async fn load(
 ) -> AppResult<LoginApproval> {
     uuid::Uuid::parse_str(id).map_err(|_| service::invalid())?;
     let name = cookie_name(id);
-    let cookie = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let mut values = cookie
-        .split(';')
-        .filter_map(|p| p.trim().split_once('='))
-        .filter(|(k, _)| *k == name)
-        .map(|(_, v)| v);
-    let secret = values.next().ok_or_else(service::invalid)?;
-    if values.next().is_some() {
-        return Err(service::invalid());
-    }
+    let name = if state.config.browser_sso.isolated_cookies {
+        format!("__Host-{name}")
+    } else {
+        name
+    };
+    let secret =
+        crate::mw::browser_cookies::unique_cookie(headers, &name).ok_or_else(service::invalid)?;
     service::load(&state.db, state.auth_device_hmac_key.as_slice(), id, secret).await
 }
 
@@ -274,6 +268,7 @@ async fn complete_identity(
             &ip,
             ua.as_deref(),
             app_request,
+            state.config.browser_sso.isolated_cookies,
             transaction,
         )
         .await?;

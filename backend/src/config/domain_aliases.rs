@@ -69,7 +69,7 @@ pub(super) fn parse_origins(raw: &str) -> Result<Vec<String>, &'static str> {
         .collect()
 }
 
-fn parse_cookie_domains(raw: &str) -> Result<Vec<String>, &'static str> {
+pub(super) fn parse_cookie_domains(raw: &str) -> Result<Vec<String>, &'static str> {
     entries(raw)?
         .into_iter()
         .map(|s| {

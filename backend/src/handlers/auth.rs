@@ -5,6 +5,7 @@ use axum::{
     body::Bytes,
     extract::{ConnectInfo, State},
     http::{HeaderMap, header},
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use validator::{Validate, ValidationError};
@@ -497,6 +498,37 @@ pub async fn register(
 /// Authenticate with email and password. If MFA is enabled, returns a
 /// 403 with mfa_required unless a valid mfa_code is provided.
 /// On success, sets HttpOnly cookies and returns the access token.
+pub async fn login_http(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<LoginRequest>,
+) -> AppResult<Response> {
+    let cookie_challenge = state.config.browser_sso.isolated_cookies
+        && resolve_auth_client_mode(&headers, body.client.as_deref())
+            == AuthClientMode::BrowserSession;
+    if cookie_challenge {
+        crate::mw::browser_cookies::require_frontend(&state.config, &headers, peer)?;
+    }
+    match login(State(state), ConnectInfo(peer), headers, Json(body)).await {
+        Ok(result) => Ok(result.into_response()),
+        Err(AppError::MfaRequired { session_token }) if cookie_challenge => {
+            let mut error = AppError::MfaRequired {
+                session_token: String::new(),
+            }
+            .response_body();
+            error.session_token = None;
+            let mut response = (axum::http::StatusCode::FORBIDDEN, Json(error)).into_response();
+            append_set_cookie(
+                response.headers_mut(),
+                super::mfa::mfa_challenge_cookie(&session_token, true, None),
+            )?;
+            Ok(crate::mw::browser_cookies::private_response(response))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -504,10 +536,8 @@ pub async fn login(
     Json(body): Json<LoginRequest>,
 ) -> AppResult<(HeaderMap, Json<LoginResponse>)> {
     body.validate()
-        .map_err(|e| AppError::ValidationError(e.to_string()))?;
-
+        .map_err(|error| AppError::ValidationError(error.to_string()))?;
     let user = auth_service::authenticate_user(&state.db, &body.email, &body.password).await?;
-
     finish_password_login(state, peer, headers, body, user).await
 }
 
@@ -519,6 +549,7 @@ pub(crate) async fn finish_password_login(
     user: crate::models::user::User,
 ) -> AppResult<(HeaderMap, Json<LoginResponse>)> {
     let mut mfa_completion = None;
+    let client_mode = resolve_auth_client_mode(&headers, body.client.as_deref());
     // Check MFA requirement
     if user.mfa_enabled {
         match &body.mfa_code {
@@ -605,7 +636,11 @@ pub(crate) async fn finish_password_login(
                 // The temp_token is hashed and stored in the database
                 // so the MFA step can be tied to a prior password verification.
                 let temp_token = crate::crypto::token::generate_random_token();
-                let temp_token_hash = crate::crypto::token::hash_token(&temp_token);
+                let temp_token_hash = token_service::mfa_challenge_hash(
+                    &temp_token,
+                    state.config.browser_sso.isolated_cookies
+                        && client_mode == AuthClientMode::BrowserSession,
+                );
 
                 // Store the MFA session as a short-lived session record
                 token_service::create_mfa_pending_session_for_password(
@@ -631,7 +666,6 @@ pub(crate) async fn finish_password_login(
     // before-the-match risked reporting "logged in" on a request that
     // later failed inside `create_session*`.
     let tele_login = TelemetryContext::pre_auth(&headers);
-    let client_mode = resolve_auth_client_mode(&headers, body.client.as_deref());
     let secure = state.config.use_secure_cookies();
     let domain = state.config.cookie_domain();
     let mut response_headers = HeaderMap::new();
@@ -655,7 +689,7 @@ pub(crate) async fn finish_password_login(
                 None
             };
             let session_mfa_assured = mfa_completion.is_some();
-            let session_result = token_service::create_session_with_transaction_and_assurance(
+            let session_result = token_service::create_browser_session(
                 &state.db,
                 &user.id,
                 ip.as_deref(),
@@ -665,6 +699,8 @@ pub(crate) async fn finish_password_login(
                     .map(|completion| &mut completion.transaction)
                     .or(password_transaction.as_mut()),
                 session_mfa_assured,
+                None,
+                state.config.browser_sso.isolated_cookies,
             )
             .await;
             let session = match session_result {
@@ -850,6 +886,7 @@ pub async fn logout(
         token_service::revoke_session(
             &state.db,
             &session_id.to_string(),
+            token_service::RevocationReason::Logout,
             Some(&state.mcp_sessions),
         )
         .await?;

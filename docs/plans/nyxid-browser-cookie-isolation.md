@@ -1,0 +1,48 @@
+# Keep the NyxID login cookie off tenant apps
+
+Keep production and staging signed in side by side in two tabs of the same Chrome profile. Each environment owns its own session cookie on its exact browser host. Opening the other environment, switching tabs or refreshing either page must preserve both active sessions until their respective expiry. Ordinary sign-out affects only the environment where the user clicked it.
+
+Registered tenant apps can sign users in through NyxID and receive a one-time authorization code. NyxID receives the central session cookie. The tenant can establish its own session after verifying the sign-in. Consent and MFA still apply when required.
+
+## Choose the browser host
+
+Resolve each browser origin from its deployment’s `FRONTEND_URL`. The hostnames below describe the current deployment. Confirm where each sign-in flow issues its cookie before switching scope. The web client defaults to relative `/api/v1/...` requests. Frontend nginx already forwards both `/api/` and `/oauth/` to the backend. In contrast, discovery builds the authorization endpoint from the configured API base, and the OAuth SDK builds its authorization URL from its own base URL. Those browser entry points need to converge on the host that holds the cookie. [Frontend client](../../frontend/src/lib/api-client.ts) · [Proxy routes](../../frontend/nginx.conf.template) · [Discovery](../../backend/src/handlers/oidc_discovery.rs) · [OAuth SDK](../../sdk/oauth-core/src/index.ts)
+
+| Journey | Proposed route |
+| --- | --- |
+| NyxID website | Login, consent, logout and browser requests that use the session go through `nyxid.ai`. The backend receives authenticated API requests through the frontend proxy. |
+| Tenant sign-in | The browser goes to `nyxid.ai/oauth/authorize`. The tenant validates the returned sign-in using the registered callback and authorization code flow with PKCE. A tenant backend can issue its own host-only session cookie. |
+| Direct API access | Token exchange, discovery keys and requests with a bearer token or API key continue on `api.nyxid.ai`. Move any browser call that depends on the website cookie to the website proxy. |
+| Staging | Route browser login, account checks and logout through `staging.nyxid.ai` to the staging backend. Use a separate staging session and the same host-only HTTPS cookie name on each host. Two-tab coexistence works with each environment's existing login flow. |
+
+### Tenant sign-in popup
+
+Offer a “Sign in with NyxID” button that opens the authorization flow in a separate browser window directly from the click. The tenant page stays open while NyxID recognizes the user or asks for login, MFA or consent. Keep the login page's existing protection against embedding in tenant iframes. If the browser blocks the popup, offer the SDK's existing full-page redirect. Closing the popup cancels that attempt. [Tenant SDK](../../sdk/oauth-core/src/index.ts) · [Browser framing policy](../../frontend/scripts/render-nginx.py)
+
+For a tenant with a backend, its registered callback validates the sign-in transaction, completes the code exchange and establishes the tenant session. The popup can then close and the original tab can check the tenant's own session. Any completion message is a UI notification only. Bind it to the pending attempt, use the exact tenant origin and verify its source. Keep session cookies and tokens out of the message.
+
+## Rollout order
+
+1. **Verify the reported exposure and contain it.** Check the effective production and staging cookie settings, any proxy rewrites, and which host the browser sees for each sign-in method. Record cookie names, domains, paths and flags only. This checkout's web login issues one opaque `nyx_session` and clears the legacy access and refresh cookies. Verify deployed versions and historical settings before scoping revocation. If broad issuance is active, stop it promptly. Where cookie-dependent routes need time to migrate, use trusted tenant ingress to remove NyxID authentication cookies before requests reach tenant workloads, across both reported parent domains. Preserve each tenant's own cookies. [Browser session issuance](../../backend/src/handlers/auth.rs) · [Configuration](../ENV.md) · [Alias middleware](../../backend/src/mw/cookie_domain.rs)
+
+2. **Make the browser routes agree.** Publish the browser authorization URL on the chosen host in both OIDC and OAuth discovery. For existing SDK clients and bookmarked API-host authorization URLs, route browser navigations for authorization to the configured browser host, before authentication or consumption of a pushed request, preserving the full OAuth request, including PKCE, state and silent authorization. Keep JSON API callers and token exchanges on their existing paths. Register each social sign-in callback on the same host that starts its transaction, including Apple's POST callback. Keep exact trusted origins for CORS and CSRF checks. Inventory tenant apps that consume the shared cookie today and move them to a registered sign-in flow. [Authorization handler](../../backend/src/handlers/oauth.rs) · [Social sign-in](../../backend/src/handlers/social_auth.rs) · [OIDC integration guide](../OIDC.md)
+
+3. **Switch cookie scope and retire old credentials.** Remove `COOKIE_DOMAIN` and `COOKIE_DOMAIN_ALIASES` in production and staging. Use `__Host-nyx_session` independently on each HTTPS host with `Secure`, `HttpOnly`, `Path=/` and no `Domain`. Keep the existing localhost HTTP cookie mode for non-federated development. Update login, MFA, cookie authentication, CSRF recognition and logout together. Use prefixed login transaction cookies or a prefixed cookie binding on the initiating host. Include social, MFA and approval flows and preserve callback-specific SameSite behavior. Coordinate all replicas so new sessions use the new scope before recording the revocation cutoff. Expire old cookies under their original names, domains and paths on each applicable site. Retire pre-cutover browser session values server-side in each environment and require fresh sign-in. A legacy cookie never qualifies its holder for a replacement session. Scope additional credential revocation to the issuance cohorts that could have been exposed. Check linked and unlinked legacy refresh tokens and the remaining lifetime of legacy access tokens. Expand revocation to a whole cohort only where exposure cannot be narrowed. Notify affected users, including mobile and CLI users if their credentials fall in that cohort. Assess staging independently. [Cookie readers](../../backend/src/mw/auth.rs) · [CSRF checks](../../backend/src/mw/csrf.rs) · [Session revocation](../../backend/src/services/token_service.rs)
+
+4. **Verify isolation at the existing browser origins.** Keep the current production and staging URLs for this rollout. A future move of tenant hosting or staging to a separate registrable domain would require its own DNS, TLS, callback and compatibility plan. The staging SSO proposal covers how staging can recognize an authorized production user and issue an independent staging session. [Staging sign-in design](staging-production-browser-sso.md)
+
+## Acceptance and recovery
+
+Use isolated HTTPS hosts and test accounts. Exercise these journeys through the browser and production-style proxy before the cookie switch.
+
+| Check | Passing result |
+| --- | --- |
+| Website sign-in | Password, MFA and supported social callbacks complete. An authenticated account request through the website proxy succeeds. |
+| Production and staging in one Chrome profile | Use two tabs in the same browser context. Sign in to production in tab A and staging in tab B. Alternate focus and reload each tab. Check that each account request still returns its expected identity from its own environment. Sign out of B and reload A: production is still signed in. Repeat in reverse order and after ordinary expiry on each host. Confirm the surviving session retains its original absolute expiry. Test device or account security revocation separately. |
+| Tenant SSO | Starting from discovery and from an existing API-based SDK configuration, a signed-in user enters two registered apps with existing consent and no second password prompt. Each app receives only its own session cookie on subsequent visits. Also check signed-out sign-in and the expected OIDC silent authorization result. |
+| API compatibility | A token exchange and an authenticated call to `api.nyxid.ai` succeed. The browser's cookie list scopes the central cookie to the website host. |
+| First-party browser compatibility | Authenticated managed WhatsApp onboarding, node credential acceptance from existing links and loopback HTTP development each complete. The credential-acceptance page retains its verified document and security headers. |
+| Popup sign-in | A click opens NyxID in a separate window. Successful login updates the original tenant tab. Cancellation leaves it signed out, blocked popups offer the redirect, and a tenant iframe cannot display the NyxID login page. |
+| Isolation and migration | Browser cookie inspection shows the central cookie excluded from tenant and staging requests. Signing out of staging preserves the production session. Seeded pre-cutover sessions and refresh tokens fail after revocation, while a fresh sign-in works. |
+
+If a browser flow fails, keep host-only issuance and tenant ingress protection in place. Repair the affected callback or route and offer a fresh sign-in. Track login failures, repeated redirects and API authentication failures without recording credential values. Live cookie scope, tenant dependencies and historical exposure still need deployment verification.

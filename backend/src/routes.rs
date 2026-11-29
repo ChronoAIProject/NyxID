@@ -657,8 +657,13 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/disable", post(handlers::mfa::disable));
 
     let auth_routes = Router::new()
+        .route("/browser-sso/start", get(handlers::browser_sso::start))
+        .route(
+            "/browser-sso/callback",
+            get(handlers::browser_sso::callback),
+        )
         .route("/register", post(handlers::auth::register))
-        .route("/login", post(handlers::auth::login))
+        .route("/login", post(handlers::auth::login_http))
         .route("/logout", post(handlers::auth::logout))
         .route("/refresh", post(handlers::auth::refresh))
         .route("/cli-token", post(handlers::auth::cli_token))
@@ -1809,6 +1814,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route_layer(axum::Extension(crate::mw::auth::OAuthConsentRoute))
         .route("/par", post(handlers::oauth::pushed_authorization_request))
         .route("/token", post(handlers::oauth::token))
+        .route("/browser-sso/status", post(handlers::browser_sso::status))
         .route(
             "/bindings",
             get(handlers::oauth::list_bindings_by_external_subject),
@@ -4246,7 +4252,22 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     let (public_oauth, private) = if let Some(state) = router_state.as_ref() {
         let layer =
             middleware::from_fn_with_state(state.clone(), crate::mw::cookie_domain::middleware);
-        (public_oauth.layer(layer.clone()), private.layer(layer))
+        let browser =
+            middleware::from_fn_with_state(state.clone(), crate::mw::browser_cookies::middleware);
+        (
+            {
+                let public = public_oauth.layer(layer.clone()).layer(browser.clone());
+                if state.config.browser_sso.isolated_cookies {
+                    public.layer(middleware::from_fn_with_state(
+                        state.clone(),
+                        crate::mw::csrf::browser_csrf_middleware,
+                    ))
+                } else {
+                    public
+                }
+            },
+            private.layer(layer).layer(browser),
+        )
     } else {
         (public_oauth, private)
     };

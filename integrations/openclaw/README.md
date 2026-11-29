@@ -15,7 +15,7 @@ source "$HOME/.cargo/env"
 cargo install --git https://github.com/ChronoAIProject/NyxID nyxid-cli
 
 # Log in (opens browser, saves URL for all future commands)
-nyxid login --base-url https://nyx-api.chrono-ai.fun
+nyxid login --base-url https://api.nyxid.ai
 ```
 
 ### Step 2: Optional API key for plugin / env-based auth
@@ -83,7 +83,7 @@ The `nyxid` CLI works with any terminal-based AI assistant.
 ```bash
 # Install and log in (one-time; saves URL for all future commands)
 cargo install --git https://github.com/ChronoAIProject/NyxID nyxid-cli
-nyxid login --base-url https://nyx-api.chrono-ai.fun
+nyxid login --base-url https://api.nyxid.ai
 
 # Add services non-interactively (credential from env var)
 nyxid service add llm-openai --credential-env OPENAI_API_KEY --output json
@@ -117,7 +117,7 @@ The skill drives all of NyxID through the `nyxid` CLI, which must be on `PATH` f
 
 ```bash
 export NYXID_API_KEY="nyxid_your_key_here"
-export NYXID_BASE_URL="https://nyx-api.chrono-ai.fun"
+export NYXID_BASE_URL="https://api.nyxid.ai"
 ```
 
 ## Full plugin setup (OAuth mode -- advanced)
@@ -132,7 +132,7 @@ For interactive OAuth login instead of API key auth, configure the plugin:
   "plugins": {
     "nyxid": {
       "enabled": true,
-      "baseUrl": "https://nyx-api.chrono-ai.fun",
+      "baseUrl": "https://api.nyxid.ai",
       "clientId": "your-client-id",
       "clientSecret": "your-client-secret",
       "delegationScopes": "proxy:*"

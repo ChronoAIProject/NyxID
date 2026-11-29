@@ -20,6 +20,7 @@ async fn session_credentials(state: &crate::AppState, owner: &str) -> (String, S
             mfa_method: None,
             mfa_assured: Some(true),
             mfa_exemption: None,
+            federation: None,
             ip_address: None,
             user_agent: None,
             expires_at: Utc::now() + Duration::hours(1),

@@ -12,6 +12,7 @@ import { useAuthStore } from "./stores/auth-store";
 import { useConsentStore } from "./stores/consent-store";
 import { usePublicConfig } from "./hooks/use-public-config";
 import { initTelemetry, identify as telemetryIdentify } from "./lib/telemetry";
+import { isSessionResumeLogin } from "./lib/return-url";
 import { isPublicPath } from "./lib/public-paths";
 import { subscribeAssistantIdentity } from "./lib/assistant/identity";
 import { announceAssistantAccount } from "./lib/assistant/account-session";
@@ -164,7 +165,7 @@ function Root() {
   // Only block rendering on auth for protected routes.
   // Public routes (landing, login, register, etc.) render immediately.
   if (!ready) {
-    if (!isPublicPath(window.location.pathname)) return null;
+    if (!isPublicPath(window.location.pathname) || isSessionResumeLogin(window.location)) return null;
   }
 
   return (

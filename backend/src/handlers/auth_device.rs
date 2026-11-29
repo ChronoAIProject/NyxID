@@ -437,7 +437,10 @@ pub async fn poll_auth_device_web(
         &state.encryption_keys,
         state.auth_device_hmac_key.as_slice(),
         &body.device_code,
-        &crate::crypto::token::hash_token(&cookie),
+        &crate::services::token_service::browser_session_hash(
+            &cookie,
+            state.config.browser_sso.isolated_cookies,
+        ),
         &browser_ip,
         browser_user_agent.as_deref(),
     )

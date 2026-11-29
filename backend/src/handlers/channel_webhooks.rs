@@ -1901,6 +1901,7 @@ mod tests {
             chain_verify_interval_secs: 0,
             sa_token_ttl_secs: 3600,
             cookie_domain: None,
+            browser_sso: Default::default(),
             telegram_bot_token: None,
             telegram_webhook_secret: None,
             telegram_webhook_url: None,

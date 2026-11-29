@@ -9,7 +9,7 @@ This is the web console flow. If you want the CLI instead, see [CLI: first conne
 
 ## Hosted (recommended for first-time users)
 
-Console URL: **https://nyx.chrono-ai.fun**
+Console URL: **https://nyxid.ai**
 
 ### 1. Sign in
 

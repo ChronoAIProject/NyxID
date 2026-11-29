@@ -11,6 +11,7 @@ use url::Url;
 
 use crate::errors::AppError;
 use crate::mw::auth::{ACCESS_TOKEN_COOKIE_NAME, AuthMethod, SESSION_COOKIE_NAME};
+use crate::mw::browser_cookies::SESSION_COOKIE as ISOLATED_SESSION_COOKIE;
 use crate::{AppState, config::AppConfig};
 
 fn is_unsafe_method(method: &Method) -> bool {
@@ -33,18 +34,24 @@ fn looks_like_browser_request(headers: &HeaderMap) -> bool {
         || headers.contains_key("sec-fetch-dest")
 }
 
-fn has_browser_auth_cookie(headers: &HeaderMap) -> bool {
-    let cookie_header = headers
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-
-    cookie_header.split(';').any(|pair| {
-        let Some((key, _value)) = pair.trim().split_once('=') else {
-            return false;
-        };
-        matches!(key.trim(), SESSION_COOKIE_NAME | ACCESS_TOKEN_COOKIE_NAME)
-    })
+fn has_browser_auth_cookie(headers: &HeaderMap, isolated: bool) -> bool {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .any(|pair| {
+            let Some((key, _value)) = pair.trim().split_once('=') else {
+                return false;
+            };
+            let key = key.trim();
+            if isolated {
+                matches!(key, ISOLATED_SESSION_COOKIE | "__Host-nyx_mfa_challenge")
+                    || key.starts_with("__Host-nyx_approval_")
+            } else {
+                matches!(key, SESSION_COOKIE_NAME | ACCESS_TOKEN_COOKIE_NAME)
+            }
+        })
 }
 
 fn extract_request_origin(headers: &HeaderMap) -> Option<String> {
@@ -150,15 +157,38 @@ pub async fn browser_csrf_middleware(
     // so cross-origin requests that rely solely on explicit Authorization
     // headers carry no CSRF risk. This allows third-party SPAs (e.g. OAuth
     // clients on different domains) to call the proxy with Bearer tokens.
-    if !has_browser_auth_cookie(request.headers()) {
+    if !has_browser_auth_cookie(request.headers(), state.config.browser_sso.isolated_cookies) {
         return Ok(next.run(request).await);
     }
 
-    if !looks_like_browser_request(request.headers()) {
+    if !state.config.browser_sso.isolated_cookies && !looks_like_browser_request(request.headers())
+    {
         return Ok(next.run(request).await);
     }
 
     let Some(request_origin) = extract_request_origin(request.headers()) else {
+        // The consent document intentionally uses no-referrer. A browser can
+        // send Origin: null on its normal form submission. Fetch Metadata
+        // still distinguishes this origin from same-site sibling origins.
+        let headers = request.headers();
+        if state.config.browser_sso.isolated_cookies
+            && request.method() == Method::POST
+            && matches!(
+                request.uri().path(),
+                "/oauth/authorize/decision" | "/oauth/authorize/incremental/decision"
+            )
+            && headers
+                .get("sec-fetch-site")
+                .is_some_and(|value| value == "same-origin")
+            && headers
+                .get("sec-fetch-mode")
+                .is_some_and(|value| value == "navigate")
+            && headers
+                .get("sec-fetch-dest")
+                .is_some_and(|value| value == "document")
+        {
+            return Ok(next.run(request).await);
+        }
         tracing::warn!(
             path = %crate::mw::request_trace::route_label(request.extensions()),
             "Blocked unsafe browser request without Origin or Referer"
@@ -167,6 +197,15 @@ pub async fn browser_csrf_middleware(
             "Cross-site request blocked".to_string(),
         ));
     };
+
+    if state.config.browser_sso.isolated_cookies {
+        if Url::parse(&state.config.frontend_url)
+            .is_ok_and(|url| url.origin().ascii_serialization() == request_origin)
+        {
+            return Ok(next.run(request).await);
+        }
+        return Err(AppError::Forbidden("Cross-site request blocked".into()));
+    }
 
     let allowed = trusted_browser_origins(&state.config);
     if allowed.contains(&request_origin) {
@@ -343,14 +382,14 @@ mod tests {
             header::COOKIE,
             "theme=dark; nyx_session=abc123".parse().unwrap(),
         );
-        assert!(has_browser_auth_cookie(&headers));
+        assert!(has_browser_auth_cookie(&headers, false));
 
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
             "nyx_access_token=jwt; other=value".parse().unwrap(),
         );
-        assert!(has_browser_auth_cookie(&headers));
+        assert!(has_browser_auth_cookie(&headers, false));
     }
 
     #[test]
@@ -360,7 +399,7 @@ mod tests {
             header::COOKIE,
             "nyx_session_extra=abc; flag; other=value".parse().unwrap(),
         );
-        assert!(!has_browser_auth_cookie(&headers));
+        assert!(!has_browser_auth_cookie(&headers, false));
     }
 
     #[test]
@@ -369,7 +408,7 @@ mod tests {
         headers.insert(header::AUTHORIZATION, "Bearer test-token".parse().unwrap());
 
         assert!(!looks_like_browser_request(&headers));
-        assert!(!has_browser_auth_cookie(&headers));
+        assert!(!has_browser_auth_cookie(&headers, false));
     }
 
     #[test]
@@ -384,7 +423,7 @@ mod tests {
         headers.insert(header::AUTHORIZATION, "Bearer oauth-token".parse().unwrap());
 
         assert!(looks_like_browser_request(&headers));
-        assert!(!has_browser_auth_cookie(&headers));
+        assert!(!has_browser_auth_cookie(&headers, false));
         // No auth cookies → CSRF middleware skips → request proceeds
     }
 
@@ -394,7 +433,7 @@ mod tests {
         headers.insert("x-api-key", "nyx_k_test".parse().unwrap());
 
         assert!(!looks_like_browser_request(&headers));
-        assert!(!has_browser_auth_cookie(&headers));
+        assert!(!has_browser_auth_cookie(&headers, false));
     }
 
     #[test]

@@ -1314,6 +1314,27 @@ pub fn generate_id_token(
         .map_err(|e| AppError::Internal(format!("Failed to encode ID token: {e}")))
 }
 
+/// Issue a short-lived subject assertion that carries no application authority.
+pub fn generate_browser_sso_id_token(
+    keys: &JwtKeys,
+    issuer: &str,
+    subject: &Uuid,
+    audience: &str,
+    nonce: &str,
+    access_token: &str,
+    ttl: i64,
+) -> Result<String, AppError> {
+    let iat = Utc::now().timestamp();
+    let hash = Sha256::digest(access_token.as_bytes());
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(keys.kid.clone());
+    encode(&header, &serde_json::json!({
+        "iss": issuer, "sub": subject, "aud": audience, "iat": iat, "exp": iat + ttl,
+        "nonce": nonce, "at_hash": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&hash[..16]),
+    }), &keys.encoding)
+    .map_err(|_| AppError::Internal("Could not sign browser SSO assertion".into()))
+}
+
 /// Extract the RSA public key as a JWK (JSON Web Key) for the JWKS endpoint.
 pub fn public_key_jwk(public_pem: &str) -> Result<serde_json::Value, AppError> {
     use base64::Engine as _;
@@ -1705,6 +1726,7 @@ mod tests {
             telemetry_host: None,
             share_analytics: false,
             cookie_domain: None,
+            browser_sso: Default::default(),
             telegram_bot_token: None,
             telegram_webhook_secret: None,
             telegram_webhook_url: None,

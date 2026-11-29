@@ -73,6 +73,22 @@ domains must be DNS names, without ports, paths, wildcards or attributes. An emp
 list preserves existing behavior. Configure only domains you control; see
 [Domain migration](DOMAIN_MIGRATION.md) for rollout and retirement ordering.
 
+### Browser SSO and cookie cutover
+
+| Variable | Default | Description |
+|---|---|---|
+| `BROWSER_COOKIE_ISOLATION` | `false` | Activate host-only browser cookies and permanently retire the old browser session namespace in this database. Requires HTTPS. |
+| `BROWSER_LEGACY_COOKIE_DOMAINS` | *(unset)* | Historical cookie domains on the browser host for expiration headers only. |
+| `SSO_RESTRICTED_CLIENT_ID` | *(unset)* | Activate an operator-provisioned restricted browser client on the issuer. |
+| `SSO_UPSTREAM_ISSUER` | *(unset)* | Exact HTTPS issuer for a relying-party deployment. |
+| `SSO_UPSTREAM_BROWSER_ORIGIN` | *(unset)* | Upstream HTTPS browser origin for top-level authorization. |
+| `SSO_CLIENT_ID` | *(unset)* | Relying-party client ID from the issuer operator. |
+| `SSO_CLIENT_SECRET` | *(unset)* | Server-only relying-party secret. |
+| `SSO_STATUS_MAX_AGE_SECS` | `300` | Maximum positive grant-status age, from 1 to 300 seconds. |
+| `SSO_UPSTREAM_CA_FILE` | *(unset)* | Additional trusted CA PEM bundle for the relying party. |
+
+See [Browser SSO operations](BROWSER_SSO_OPERATIONS.md) for client setup, enrollment, browser-host routing, cutover, and rollback.
+
 ### Frontend nginx policy
 
 | Variable | Default | Description |

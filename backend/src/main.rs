@@ -494,6 +494,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Create or disable the environment-managed browser SSO registration.
+    BrowserSsoClient {
+        #[arg(long)]
+        disable: bool,
+    },
+    /// Bind an upstream subject to an existing local person.
+    BrowserSsoEnroll {
+        #[arg(long)]
+        subject: uuid::Uuid,
+        #[arg(long)]
+        user: uuid::Uuid,
+        #[arg(long)]
+        remove: bool,
+    },
     /// Authenticate with a NyxID server and print an access token.
     Login(login_cli::LoginArgs),
     /// SSH client helper commands for certificate issuance and ProxyCommand integration.
@@ -639,6 +653,7 @@ async fn server_run(cli: Cli) {
     let mut config = AppConfig::from_env();
     services::proxy_destination::validate_configuration()
         .expect("Invalid proxy destination configuration");
+    config.browser_sso.validate(&config);
     config.validate_ssh_runtime_config();
     config.validate_cluster_runtime_config();
     if config.trusted_proxy_ips.is_empty() {
@@ -693,6 +708,37 @@ async fn server_run(cli: Cli) {
             .expect("Key lifecycle initialization fence changed");
         return;
     }
+    match post_db_command.as_ref() {
+        Some(Commands::BrowserSsoClient { disable }) => {
+            services::browser_sso_provider::provision(&db, &config, *disable)
+                .await
+                .expect("Could not provision browser SSO client");
+            return;
+        }
+        Some(Commands::BrowserSsoEnroll {
+            subject,
+            user,
+            remove,
+        }) => {
+            services::browser_sso_rp::initialize(&db, &config)
+                .await
+                .expect("Could not initialize browser SSO enrollment indexes");
+            services::browser_sso_rp::enroll(&db, &config, *subject, *user, *remove)
+                .await
+                .expect("Could not change browser SSO enrollment");
+            return;
+        }
+        _ => {}
+    }
+    mw::browser_cookies::initialize(&db, &mut config)
+        .await
+        .expect("Failed to initialize browser cookie cutover");
+    services::browser_sso_provider::initialize(&db, &config)
+        .await
+        .expect("Failed to initialize browser SSO provider");
+    services::browser_sso_rp::initialize(&db, &config)
+        .await
+        .expect("Failed to initialize browser SSO relying party");
     services::platform_help_service::ensure(&db)
         .await
         .expect("Failed to initialize public help");

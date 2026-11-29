@@ -114,19 +114,36 @@ pub async fn revoke_own_session(
         .db
         .collection::<Session>(SESSIONS)
         .find_one(doc! { "_id": &session_id })
-        .await?
-        .ok_or_else(|| AppError::NotFound("Session not found".to_string()))?;
-
-    if session.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot revoke another user's session".to_string(),
-        ));
+        .await?;
+    match session {
+        Some(row) if row.user_id != user_id => {
+            return Err(AppError::Forbidden(
+                "Cannot revoke another user's session".into(),
+            ));
+        }
+        None if state.config.browser_sso.restricted_client_id.is_none()
+            || !crate::services::browser_sso_provider::source_owned_by(
+                &state.db,
+                &session_id,
+                &user_id,
+            )
+            .await? =>
+        {
+            return Err(AppError::NotFound("Session not found".into()));
+        }
+        _ => {}
     }
 
     // Shared revoke path: marks the session revoked, nukes its refresh tokens,
     // and cascades to in-memory MCP sessions for this user. Reused so that the
     // DELETE endpoint stays in lock-step with `logout` and admin revocation.
-    token_service::revoke_session(&state.db, &session_id, Some(&state.mcp_sessions)).await?;
+    token_service::revoke_session(
+        &state.db,
+        &session_id,
+        token_service::RevocationReason::Security,
+        Some(&state.mcp_sessions),
+    )
+    .await?;
 
     audit_service::log_for_user(
         state.db.clone(),

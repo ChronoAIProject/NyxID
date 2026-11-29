@@ -25,8 +25,8 @@ it appears at these endpoints.
 
 ```bash
 # Fetch the full playbook and pipe to a pager or save locally
-curl https://nyx-api.chrono-ai.fun/llms-full.txt | less
-curl https://nyx-api.chrono-ai.fun/llms-full.txt > /tmp/nyxid-playbook.txt
+curl https://api.nyxid.ai/llms-full.txt | less
+curl https://api.nyxid.ai/llms-full.txt > /tmp/nyxid-playbook.txt
 ```
 
 ## How agents use these files
@@ -43,7 +43,7 @@ Before beginning any NyxID-related task, an agent can fetch `/llms.txt` to learn
 
 ```bash
 # From a shell
-curl https://nyx-api.chrono-ai.fun/llms.txt
+curl https://api.nyxid.ai/llms.txt
 ```
 
 In an agentic framework that supports system prompt injection, the content of `/llms.txt` can be fetched at agent initialization and prepended to the system prompt so the agent is already oriented before the user speaks.
@@ -88,7 +88,7 @@ If you build on top of NyxID and want your own AI agents to be self-orienting, f
 ```python
 import httpx
 
-NYXID_API = "https://nyx-api.chrono-ai.fun"
+NYXID_API = "https://api.nyxid.ai"
 
 def get_nyxid_context() -> str:
     resp = httpx.get(f"{NYXID_API}/llms.txt", timeout=5)

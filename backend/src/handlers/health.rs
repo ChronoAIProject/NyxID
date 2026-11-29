@@ -122,6 +122,8 @@ pub struct PublicConfigResponse {
     pub social_providers: Vec<String>,
     pub invite_code_required: bool,
     pub email_auth_enabled: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub browser_sso_enabled: bool,
     /// Global `mobile:new-domains` admin flag. Mobile builds that embed both
     /// production domain sets read it from both API hosts at launch.
     pub mobile_new_domains: bool,
@@ -210,6 +212,7 @@ pub async fn public_config(State(state): State<AppState>) -> AppResult<Json<Publ
         social_providers,
         invite_code_required,
         email_auth_enabled: state.config.email_auth_enabled,
+        browser_sso_enabled: state.config.browser_sso.upstream.is_some(),
         mobile_new_domains,
         crash_diagnostics_offered: crate::services::crash_report_service::public_config::offered(
             &state.db,
@@ -426,6 +429,7 @@ mod tests {
             social_providers: vec!["github".to_string()],
             invite_code_required: true,
             email_auth_enabled: true,
+            browser_sso_enabled: false,
             mobile_new_domains: true,
             crash_diagnostics_offered: false,
             telemetry_dsn: None,
@@ -452,6 +456,7 @@ mod tests {
             social_providers: vec![],
             invite_code_required: false,
             email_auth_enabled: false,
+            browser_sso_enabled: false,
             mobile_new_domains: false,
             crash_diagnostics_offered: false,
             telemetry_dsn: None,
@@ -479,6 +484,7 @@ mod tests {
             social_providers: vec![],
             invite_code_required: false,
             email_auth_enabled: false,
+            browser_sso_enabled: false,
             mobile_new_domains: false,
             crash_diagnostics_offered: false,
             telemetry_dsn: Some("phc_test123".to_string()),
