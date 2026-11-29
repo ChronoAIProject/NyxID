@@ -273,7 +273,7 @@ for (const width of [1440, 390]) {
       await page.goto("/assistant/machines");
       await page
         .getByRole("button", {
-          name: width < 768 ? "View details" : `View ${machine.name}`,
+          name: `Details for ${machine.name}`,
           exact: true,
         })
         .click();
@@ -334,29 +334,29 @@ for (const width of [1440, 390]) {
   }, testInfo) => {
     await page.setViewportSize({ width, height: 1000 });
     await machineApi(page);
+    await page.route("**/api/v1/nodes", (route) => route.fulfill({ json: { nodes: [{
+      id: "personal-mac",
+      name: "Personal Mac",
+      owner: { kind: "user", id: "test-user", display_name: "Fixture owner" },
+      status: "online",
+      is_connected: true,
+      machine: { shell: true, os: "macos", arch: "arm64", roots: ["/workspace"] },
+    }] } }));
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto("/assistant/machines");
-    await expect(
-      page.getByRole("region", { name: "Remote machines" }),
-    ).toBeVisible();
+    const hosted = page.getByRole("article", { name: machine.name! });
+    const personal = page.getByRole("article", { name: "Personal Mac" });
+    await expect(hosted.getByText("NyxID hosted")).toBeVisible();
+    await expect(personal.getByText("Self-hosted")).toBeVisible();
+    await expect(personal.getByRole("button", { name: "Details for Personal Mac" })).toBeVisible();
     await noHorizontalOverflow(page);
     await page.screenshot({
       path: testInfo.outputPath("machines-list.png"),
       fullPage: true,
       animations: "disabled",
     });
-    if (width < 768)
-      await page
-        .getByRole("button", { name: "View details", exact: true })
-        .click();
-    else
-      await page
-        .getByRole("button", {
-          name: `View ${machine.name}`,
-          exact: true,
-        })
-        .click();
+    await page.getByRole("button", { name: `Details for ${machine.name}`, exact: true }).click();
     const detail = page.getByRole("dialog");
     await expect(detail.getByText("WSS status unknown")).toBeVisible();
     await expect(
@@ -391,9 +391,10 @@ for (const width of [1440, 390]) {
     const writes = await machineApi(page, true);
     await page.goto("/assistant/machines");
     await page
-      .getByRole("button", { name: "Create remote machine", exact: true })
+      .getByRole("button", { name: "Add a machine", exact: true })
       .click();
-    await expect(page).toHaveURL(/\/assistant\/machines\/new\?where=hosted/);
+    await expect(page).toHaveURL(/\/assistant\/machines\/new$/);
+    await page.getByRole("tab", { name: "NyxID hosted" }).click();
     await expect(page.getByRole("tab")).toHaveCount(4);
     await expect(
       page.getByRole("tab", { name: "NyxID hosted" }),
@@ -605,7 +606,7 @@ for (const width of [1440, 390]) {
     await page.goto("/assistant/machines");
     await page
       .getByRole("button", {
-        name: width < 768 ? "View details" : `View ${machine.name}`,
+        name: `Details for ${machine.name}`,
         exact: true,
       })
       .click();
@@ -745,7 +746,7 @@ for (const width of [1440, 390]) {
     await page.goto("/assistant/machines");
     await page
       .getByRole("button", {
-        name: width < 768 ? "View details" : `View ${machine.name}`,
+        name: `Details for ${machine.name}`,
         exact: true,
       })
       .click();

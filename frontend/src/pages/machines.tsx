@@ -7,26 +7,17 @@ import {
   GroupedSheet as Sheet,
   GroupedSheetContent as SheetContent,
 } from "@/components/ui/grouped-dialog";
-import { useRemoteMachineAdmission } from "@/hooks/use-remote-machine-admission";
 import {
   MachineIsolationBadge,
   MachineSharingBadge,
 } from "@/components/shared/machine-isolation";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { Monitor, Settings, History } from "lucide-react";
+import { Monitor, History } from "lucide-react";
 import { useMachineUpdates, useRemoteMachines } from "@/hooks/use-machines";
 import type { MachineUpdateStatus, RemoteMachine } from "@/schemas/machines";
 import { RemoteMachineDetail } from "@/components/machines/remote-machine-detail";
 import { ErrorBanner } from "@/components/shared/error-banner";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
 import { useNodes } from "@/hooks/use-nodes";
 import { useOrgs } from "@/hooks/use-orgs";
 import { useAuthStore } from "@/stores/auth-store";
@@ -47,7 +38,52 @@ import {
 } from "@/components/ui/sheet";
 import type { NodeInfo } from "@/types/nodes";
 
-function MachineCard({
+function MachineCard({ name, hosting, status, onOpen, actions, children }: {
+  readonly name: string;
+  readonly hosting: string;
+  readonly status: ReactNode;
+  readonly onOpen: () => void;
+  readonly actions?: ReactNode;
+  readonly children: ReactNode;
+}) {
+  return (
+    <article aria-label={name} className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/50 bg-card p-4">
+      <div className="flex items-start gap-2">
+        <Monitor aria-hidden className="mt-0.5 size-4 shrink-0 text-text-tertiary" />
+        <div className="min-w-0 flex-1">
+          <h3 data-machine-card-title="" className={`break-words ${TEXT_STYLES.cardTitle}`}>{name}</h3>
+          <p className="text-13 text-muted-foreground">{hosting}</p>
+        </div>
+        {status}
+      </div>
+      <div className="space-y-2 text-14 text-muted-foreground">{children}</div>
+      <div className="mt-auto flex flex-wrap gap-2">
+        <Button onClick={onOpen} aria-label={translateUi("Details for {{name}}", { name })}>
+          {translateUi("Details")}
+        </Button>
+        {actions}
+      </div>
+    </article>
+  );
+}
+
+function HostedMachineCard({ machine, onOpen }: { readonly machine: RemoteMachine; readonly onOpen: () => void }) {
+  const label = (value: string) => value.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
+  const state = machine.resource_state;
+  return (
+    <MachineCard
+      name={machine.name ?? machine.sandbox_name}
+      hosting={translateUi("NyxID hosted")}
+      status={<Badge variant={state === "ready" ? "success" : state === "failed" ? "destructive" : "secondary"}>{translateUi(label(state))}</Badge>}
+      onOpen={onOpen}
+    >
+      <p>{translateUi("Billing: ")}{translateUi(label(machine.billing_state))}{translateUi(" · Authorization:")}{" "}{translateUi(label(machine.authorization_state))}</p>
+      <p>{translateUi("Generation ")}{machine.runtime_generation} · {machine.profile.workspace_gib}{translateUi(" GiB workspace")}</p>
+    </MachineCard>
+  );
+}
+
+function SelfHostedMachineCard({
   node,
   onSettings,
   onActivity,
@@ -61,22 +97,29 @@ function MachineCard({
   useUiTranslation();
   const machine = node.machine!;
   return (
-    <article className="space-y-3 rounded-xl border border-border/50 bg-card p-4">
+    <MachineCard
+      name={node.name}
+      hosting={translateUi("Self-hosted")}
+      status={<NodeStatusBadge status={node.status} isConnected={node.is_connected} />}
+      onOpen={onSettings}
+      actions={
+        <>
+          {(machine.computer || machine.browser) && (
+            <Button asChild disabled={!node.is_connected}>
+              <Link to="/assistant/machines/$nodeId/desktop" params={{ nodeId: node.id }} disabled={!node.is_connected}>
+                {translateUi("Watch / Take over desktop")}
+              </Link>
+            </Button>
+          )}
+          <Button onClick={onActivity}><History />{translateUi("Activity")}</Button>
+        </>
+      }
+    >
       <div className="flex flex-wrap items-center gap-2">
-        <Monitor className="h-4 w-4 text-text-tertiary" />
-        <h3 data-machine-card-title="" className={`min-w-0 flex-1 truncate ${TEXT_STYLES.cardTitle}`}>
-          {node.name}
-        </h3>
-        {update?.update_available ? (
-          <Badge variant="warning">{translateUi("Update available (")}{update.target_version})
-          </Badge>
-        ) : null}
-        <span className="text-13 text-muted-foreground">
-          v{node.metadata?.agent_version ?? translateUi("unknown")}
-        </span>
-        <NodeStatusBadge status={node.status} isConnected={node.is_connected} />
         <MachineIsolationBadge machine={machine} />
         <MachineSharingBadge />
+        {update?.update_available && <Badge variant="warning">{translateUi("Update available (")}{update.target_version})</Badge>}
+        {node.metadata?.agent_version && <span>v{node.metadata.agent_version}</span>}
       </div>
       <p className="text-14 text-muted-foreground">
         {[
@@ -96,22 +139,7 @@ function MachineCard({
           ? translateUi(" · Computer permissions or display unavailable")
           : ""}
       </p>
-      <div className="flex flex-wrap gap-2">
-        {machine.computer || machine.browser ? (
-          <Button asChild disabled={!node.is_connected}>
-            <Link
-              to="/assistant/machines/$nodeId/desktop"
-              params={{ nodeId: node.id }}
-              disabled={!node.is_connected}
-            >{translateUi("Watch / Take over desktop")}</Link>
-          </Button>
-        ) : null}
-        <Button onClick={onActivity}>
-          <History />{translateUi("Activity")}</Button>
-        <Button onClick={onSettings} aria-label={translateUi("Settings for {{value1}}", { value1: node.name })}>
-          <Settings />{translateUi("Settings")}</Button>
-      </div>
-    </article>
+    </MachineCard>
   );
 }
 
@@ -126,7 +154,6 @@ export function MachinesPage() {
 
 function MachinesContent() {
   useUiTranslation();
-  const remoteAdmission = useRemoteMachineAdmission();
   const navigate = useNavigate();
   const search = parseMachinesSearch(
     useSearch({ strict: false }) as Record<string, unknown>,
@@ -184,6 +211,12 @@ function MachinesContent() {
       <WorkspacePageHeader
         title={translateUi("Machines")}
         description={translateUi("Remote and self-hosted computers for authorized agents and clients.")}
+        actions={search.tab !== "logins" && (
+          <AddCtaButton
+            label={translateUi("Add a machine")}
+            onClick={() => void navigate({ to: "/assistant/machines/new" })}
+          />
+        )}
       />
       <Tabs
         value={search.tab ?? "machines"}
@@ -199,42 +232,16 @@ function MachinesContent() {
           <TabsTrigger value="logins">{translateUi("Saved logins")}</TabsTrigger>
         </TabsList>
         <TabsContent value="machines" className="mt-6 space-y-6">
-          <section aria-label={translateUi("Remote machines")} className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <h3 className="type-card-title">{translateUi("Remote machines")}</h3>
-              {remoteAdmission && (
-                <AddCtaButton label={translateUi("Create remote machine")}
-                  onClick={() => void navigate({ to: "/assistant/machines/new", search: { where: "hosted" } })} />
-              )}
-            </div>
-            <p className="text-14 text-muted-foreground">{translateUi("NyxID hosts these machines. Open a machine to manage its runtime, workspace and access.")}</p>
-            {!remote.isPending &&
-              !remote.error &&
-              !remote.discoveryComplete && (
-                <p role="status" className="text-14 text-muted-foreground">{translateUi("Complete remote Machine discovery is not confirmed by this server.")}</p>
-              )}
-            {remote.isPending ? (
-              <p role="status" className="text-14">{translateUi("Loading remote machines…")}</p>
-            ) : remote.error ? (
-              <ErrorBanner
-                message={translateUi("Remote machine management could not be loaded. This deployment may not expose it yet.")}
-                onRetry={() => void remote.refetch()}
-              />
-            ) : hostedMachines.length ? (
-              <RemoteMachineList
-                machines={hostedMachines}
-                onOpen={openMachine}
-              />
-            ) : (
-              <p className="rounded-lg border border-dashed border-border p-6 text-14 text-muted-foreground">{translateUi("No hosted machines yet.")}</p>
-            )}
-          </section>
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <h3 className="type-card-title">{translateUi("Self-hosted machines")}</h3>
-            <AddCtaButton label={translateUi("Add a machine")}
-              onClick={() => void navigate({ to: "/assistant/machines/new" })} />
-          </div>
-          {nodes.isPending || orgs.isPending ? (
+          {remote.error && (
+            <ErrorBanner
+              message={translateUi("Remote machine management could not be loaded. This deployment may not expose it yet.")}
+              onRetry={() => void remote.refetch()}
+            />
+          )}
+          {!remote.isPending && !remote.error && !remote.discoveryComplete && (
+            <p role="status" className="text-14 text-muted-foreground">{translateUi("Complete remote Machine discovery is not confirmed by this server.")}</p>
+          )}
+          {remote.isPending || nodes.isPending || orgs.isPending ? (
             <p role="status">{translateUi("Loading machines…")}</p>
           ) : null}
           {nodes.error || orgs.error ? (
@@ -246,12 +253,16 @@ function MachinesContent() {
           !orgs.isPending &&
           !nodes.error &&
           !orgs.error &&
-          !machines.length ? (
-            <p className="rounded-xl border border-border/50 p-6 text-14 text-muted-foreground">{translateUi("Connect your own computer, remote VM or Docker container.")}</p>
+          !remote.isPending && !remote.error && remote.discoveryComplete &&
+          !hostedMachines.length && !machines.length ? (
+            <p className="rounded-xl border border-border/50 p-6 text-14 text-muted-foreground">{translateUi("No machines yet.")}</p>
           ) : null}
           <div className="grid gap-4 xl:grid-cols-2">
+            {!remote.error && hostedMachines.map((machine) => (
+              <HostedMachineCard key={machine.node_id} machine={machine} onOpen={() => openMachine(machine.node_id)} />
+            ))}
             {machines.map((node) => (
-              <MachineCard
+              <SelfHostedMachineCard
                 key={node.id}
                 node={node}
                 update={updates.data?.find((row) => row.node_id === node.id)}
@@ -345,95 +356,5 @@ function MachinesContent() {
         </SheetContent>
       </Sheet>
     </div>
-  );
-}
-
-function RemoteMachineList({
-  machines,
-  onOpen,
-}: {
-  readonly machines: RemoteMachine[];
-  readonly onOpen: (id: string) => void;
-}) {
-  useUiTranslation();
-  const label = (value: string) =>
-    value.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
-  const state = (machine: RemoteMachine) => (
-    <div className="flex flex-wrap gap-2">
-      <Badge
-        variant={
-          machine.resource_state === "ready"
-            ? "success"
-            : machine.resource_state === "failed"
-              ? "destructive"
-              : "secondary"
-        }
-      >
-        {label(machine.resource_state)}
-      </Badge>
-      <span className="text-13 text-muted-foreground">{translateUi("Billing: ")}{label(machine.billing_state)}{translateUi(" · Authorization:")}{" "}
-        {label(machine.authorization_state)}
-      </span>
-    </div>
-  );
-  return (
-    <>
-      <div className="flex flex-col gap-3 md:hidden">
-        {machines.map((machine) => (
-          <article
-            key={machine.node_id}
-            className="space-y-3 rounded-xl border border-border/50 bg-card p-4"
-          >
-            <h4 className="break-all type-card-title">
-              {machine.name ?? machine.sandbox_name}
-            </h4>
-            {state(machine)}
-            <p className="text-13 text-muted-foreground">{translateUi("Generation ")}{machine.runtime_generation} ·{" "}
-              {machine.profile.workspace_gib}{translateUi(" GiB workspace")}</p>
-            <Button onClick={() => onOpen(machine.node_id)}>{translateUi("View details")}</Button>
-          </article>
-        ))}
-      </div>
-      <div className="hidden overflow-hidden rounded-xl border border-border/50 bg-card md:block">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>{translateUi("Machine")}</TableHead>
-              <TableHead>{translateUi("State")}</TableHead>
-              <TableHead>{translateUi("Runtime")}</TableHead>
-              <TableHead>
-                <span className="sr-only">{translateUi("Details")}</span>
-              </TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {machines.map((machine) => (
-              <TableRow key={machine.node_id}>
-                <TableCell>
-                  <div className="font-medium">
-                    {machine.name ?? machine.sandbox_name}
-                  </div>
-                  <div className="font-mono text-13 text-muted-foreground">
-                    {machine.node_id}
-                  </div>
-                </TableCell>
-                <TableCell>{state(machine)}</TableCell>
-                <TableCell>{translateUi("Generation ")}{machine.runtime_generation}
-                  <br />
-                  <span className="text-13 text-muted-foreground">
-                    {machine.profile.workspace_gib}{translateUi(" GiB workspace")}</span>
-                </TableCell>
-                <TableCell>
-                  <Button
-                    onClick={() => onOpen(machine.node_id)}
-                    aria-label={translateUi("View {{value1}}", { value1: machine.name ?? machine.sandbox_name })}
-                  >{translateUi("Details")}</Button>
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      </div>
-    </>
   );
 }

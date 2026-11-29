@@ -8,12 +8,14 @@ criteria to automated coverage and gives repeatable performance commands.
 
 Open **Machines** in the web workspace sidebar. A machine can be online while an agent still needs permission to use it. Setup establishes the machine and its capabilities. Access settings select which agent may use those capabilities and how it shares the workspace.
 
+The Machines tab lists hosted and self-hosted machines together. Each card shows the machine name, hosting type, status and a **Details** button. Hosted cards show runtime and billing information. Self-hosted cards show node information and available desktop or activity actions.
+
 ### Choose where the machine runs
 
 | In Machines | Where it runs | What the owner does |
 | --- | --- | --- |
-| **Remote machines → Create remote machine → NyxID hosted** | A personal machine provisioned by NyxID | Choose a name and capabilities, review the workspace and billing terms, then create. The hosted choice appears for accounts with hosted creation enabled. |
-| **Self-hosted machines → Add a machine → This computer** | The computer on which you install the node | Select the owner, enabled tools and separation preference. Run the generated setup command on that computer. |
+| **Add a machine → NyxID hosted** | A personal machine provisioned by NyxID | Choose a name and capabilities, review the workspace and billing terms, then create. The hosted choice appears for accounts with hosted creation enabled. |
+| **Add a machine → This computer** | The computer on which you install the node | Select the owner, enabled tools and separation preference. Run the generated setup command on that computer. |
 | **Add a machine → Remote VM** | A VM you administer | Run the generated command inside that VM. The node connects back to NyxID. |
 | **Add a machine → Docker** | A container on your own host | Run the generated Docker setup on the intended host. Review the mounted workspace and the tools you enable. |
 
@@ -23,7 +25,7 @@ For a self-hosted machine, select **Browser** if the agent will visit websites. 
 
 ### Give an agent access
 
-1. For a hosted machine, open **Details → Access**. For your own computer, VM or container, open **Settings** on its machine card. The self-hosted settings also contain the confirmation policy, updater controls when supported, and saved-login typing controls. The hosted detail shows its current confirmation policy.
+1. For a hosted machine, open **Details → Access**. For your own computer, VM or container, open **Details** on its machine card. The self-hosted settings also contain the confirmation policy, updater controls when supported, and saved-login typing controls. The hosted detail shows its current confirmation policy.
 2. Choose NyxBot or a specialist for this machine. NyxBot has owner membership. For a specialist, save the membership first. On a self-hosted machine, use **Specialist access** for membership and **Agent separation choices** to open an assigned agent. When capability editing is enabled, a newly assigned specialist starts with its tools off.
 3. Review **Workspace** for that agent. **Needs owner selection** blocks execution. Where supported, request **Separate workspace and browser for this agent**. On a host that cannot provide separation, review the shared legacy warning before explicitly requesting shared access. In shared mode, agents can share files and authenticated tabs, and shell commands run with the OS user's permissions. On Linux, separated mode requires Landlock ABI 6 or later and the other prerequisites shown in the capability report.
 4. Review the owner approval card inside Machines and select **Allow** or **Deny**. **Allow** applies the reviewed workspace choice. If the inline card cannot be loaded, **Review owner approval** opens the same card in NyxBot. If the card expires, return to the same machine and request a new one.

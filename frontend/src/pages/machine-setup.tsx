@@ -116,6 +116,7 @@ function MachineSetupContent() {
   const form = useAppForm<MachineChoices>({
     resolver: zodResolver(machineChoicesSchema),
     defaultValues: {
+      owner_id: null,
       separation: "automatic",
       legacy_warning_acknowledged: false,
       name: "my-machine",
@@ -134,6 +135,7 @@ function MachineSetupContent() {
       prefilled.current = setup.data.id;
       form.reset({
         ...setup.data.choices,
+        owner_id: setup.data.choices.owner_id ?? null,
         separation: setup.data.choices.separation ?? "automatic",
         legacy_warning_acknowledged: false,
         automatic_updates: setup.data.choices.automatic_updates ?? true,
@@ -202,13 +204,8 @@ function MachineSetupContent() {
     >
       <PageHeader
         title={translateUi("Add a machine")}
-        description={
-          hosted
-            ? translateUi("Configure a personal NyxID hosted machine and review its billing and data policies.")
-            : translateUi("Review the choices, then run one command on the machine.")
-        }
+        description={translateUi("Choose where the machine runs.")}
       />
-      {!hosted && <SetupSafety />}
       <Tabs
         value={hosted ? "hosted" : where}
         onValueChange={async (value) => {
@@ -223,7 +220,7 @@ function MachineSetupContent() {
             form.setValue("where", value as MachineChoices["where"]);
         }}
       >
-        <TabsList>
+        <TabsList aria-label={translateUi("Choose where the machine runs.")}>
           <TabsTrigger
             value="this_computer"
             disabled={locked}
@@ -244,6 +241,16 @@ function MachineSetupContent() {
           )}
         </TabsList>
       </Tabs>
+      <p className="text-14 text-muted-foreground">
+        {hosted
+          ? translateUi("NyxID creates and runs this machine for you. Review the workspace and billing terms below.")
+          : {
+              this_computer: translateUi("Connect this computer by running the setup command on it."),
+              vm: translateUi("Connect a VM you already manage by running the setup command inside it."),
+              docker: translateUi("Run the setup command on your Docker host to start a machine container."),
+            }[where]}
+      </p>
+      {!hosted && <SetupSafety docker={where === "docker"} />}
       {hosted ? (
         <RemoteMachineCreate
           onCancel={() => void navigate({ to: "/assistant/machines" })}
@@ -268,7 +275,7 @@ function MachineSetupContent() {
                       <OrgScopeSelect
                         grouped
                         value={field.value ?? null}
-                        onChange={field.onChange}
+                        onChange={(value) => field.onChange(value || null)}
                         disabled={locked}
                         label={translateUi("Machine owner")}
                       />
@@ -364,7 +371,7 @@ function MachineSetupContent() {
             </GroupedList>
             <GroupedList
               title={translateUi("Specialist access")}
-              footer={translateUi("After the machine connects, open its Settings in Machines to review the specialist’s workspace and allowed tools.")}
+              footer={translateUi("After the machine connects, open Details in Machines to review the specialist’s workspace and allowed tools.")}
             >
               <FormField
                 control={form.control}
@@ -376,7 +383,7 @@ function MachineSetupContent() {
                       value={field.value ?? "none"}
                       disabled={locked}
                       onValueChange={(value) =>
-                        field.onChange(value === "none" ? null : value)
+                        field.onChange(!value || value === "none" ? null : value)
                       }
                     >
                       <FormControl>
@@ -624,16 +631,20 @@ function MachinePairContent() {
   );
 }
 
-function SetupSafety() {
+function SetupSafety({ docker }: { readonly docker: boolean }) {
   useUiTranslation();
   return (
     <GroupedList
       title={translateUi("Before you start")}
       footer={
         <>
-          <p>{SINGLE_USER_SHELL_WARNING}</p>
-          <p>{translateUi("The Docker command downloads NyxID’s seccomp profile and passes --security-opt seccomp to enable Chromium’s user-namespace sandbox. It grants no additional container capabilities.")}</p>
-          <p>{translateUi("The image is pinned to this server’s release. After a server upgrade, recreate the container with the matching image and the same identity and workspace volumes to keep this machine connected.")}</p>
+          {!docker && <p>{SINGLE_USER_SHELL_WARNING}</p>}
+          {docker && (
+            <>
+              <p>{translateUi("The Docker command downloads NyxID’s seccomp profile and passes --security-opt seccomp to enable Chromium’s user-namespace sandbox. It grants no additional container capabilities.")}</p>
+              <p>{translateUi("The image is pinned to this server’s release. After a server upgrade, recreate the container with the matching image and the same identity and workspace volumes to keep this machine connected.")}</p>
+            </>
+          )}
         </>
       }
     >

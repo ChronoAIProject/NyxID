@@ -11,7 +11,8 @@ import {
   remoteMachinePlatformFixture,
 } from "../src/test/remote-machine-fixture";
 import { billingWallet } from "../src/test/billing-fixture";
-import { assistantAgentListSchema } from "../src/schemas/assistant-nyxagent";
+import type { z } from "zod";
+import type { assistantAgentListSchema } from "../src/schemas/assistant-nyxagent";
 import type { ApiKey } from "../src/types/api";
 
 export const machineId = "11111111-1111-4111-8111-111111111111";
@@ -32,6 +33,7 @@ export const agent = {
   owner_id: "test-user",
   owner_kind: "person",
   kind: "specialist",
+  created_by: "user",
   status: "idle",
   can_maintain: true,
   services: ["preserved-service"],
@@ -41,7 +43,7 @@ export const agent = {
   guest_access: { "preserved-service": "read" },
   created_at: createdAt,
   last_active_at: createdAt,
-};
+} satisfies z.input<typeof assistantAgentListSchema>["agents"][number];
 
 export const sourceKey: ApiKey = {
   id: "parent-key",
@@ -339,7 +341,7 @@ export async function installMachineMock(
     else if (path === "/machine-confirmations")
       body = { confirmations: [], next_cursor: null };
     else if (path === "/assistant/nyxagent/agents")
-      body = assistantAgentListSchema.parse({
+      body = {
         limits: {
           skip_destructive_confirmation: false,
           max_live_subagents: 2,
@@ -357,7 +359,7 @@ export async function installMachineMock(
               },
             ]
           : [],
-      });
+      } satisfies z.input<typeof assistantAgentListSchema>;
     else if (path === `/assistant/nyxagent/agents/${agent.id}`)
       body = {
         agent: {

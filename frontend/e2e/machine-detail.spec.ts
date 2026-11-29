@@ -114,7 +114,7 @@ for (const width of [1440, 320]) {
     await page.goto("/assistant/machines");
     await page
       .getByRole("button", {
-        name: width < 768 ? "View details" : `View ${mock.machine.name}`,
+        name: `Details for ${mock.machine.name}`,
         exact: true,
       })
       .click();

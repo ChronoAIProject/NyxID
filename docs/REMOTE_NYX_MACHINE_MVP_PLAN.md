@@ -51,7 +51,7 @@ The sole rollout key is `experimental:remote-machines`, default **false** in pro
 
 | Operation | Flag requirement | Existing authority and safety |
 |---|---|---|
-| Hosted setup fourth choice/list create entry; direct hosted form | Current authenticated person's flag ON; absent/loading/OFF fail closed | Keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
+| NyxID hosted option in Add a machine and direct hosted form | Current authenticated person's flag ON; absent/loading/OFF fail closed | Keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
 | `POST /api/v1/remote-machine-quotes`, `POST /api/v1/remote-machines` | Personal actor ON before quote/funding/resource effects, including retries | First-party human, personal-owner and existing profile/consent/idempotency checks remain |
 | User Resume or Rekey, dedicated and generic action routes | Personal actor ON before platform, replay, funding or outbox effects | Rekey can restore a paused runtime, so it shares this admission gate; re-enabling preserves exact replay |
 | Runtime-rate stage/resync/retire writes | Personal actor ON after first-party human and platform-admin checks | Ordinary users, operators, external/delegated callers and API keys gain no write permission |
@@ -162,7 +162,7 @@ owner 最初追加要求是在现有完整 Machine 镜像之上增加可选 Dock
 
 | 验收 | 要求与实现合同 | 当前源码验证计划 |
 |---|---|---|
-| H1 统一入口 | `/assistant/machines/new` 保留 This computer、Remote VM、Docker 的原行为，第四项 NyxID hosted。列表快捷入口导航至该页并选中 hosted；只维护一个 hosted 创建表单，不展示安装命令。 | 实际页面 DOM 测试覆盖四项、列表导航与 hosted 创建按钮；旧三项安装命令回归。 |
+| H1 统一入口 | `/assistant/machines/new` 保留 This computer、Remote VM、Docker 的原行为，第四项 NyxID hosted。列表中的唯一入口 Add a machine 导航至该页，用户在这里选择运行位置；只维护一个 hosted 创建表单，不展示安装命令。 | 实际页面 DOM 测试覆盖四项、列表导航与 hosted 创建按钮；旧三项安装命令回归。 |
 | H2 创建配置 | Personal 当前登录人；name 默认 `my-remote-machine`，沿用现有 1–64 小写字母/数字/连字符校验。`capabilities` 为 shell/files/browser/computer 数组，默认 shell/files，至少一项；computer 必须同时启用 browser，取消 browser 同时取消 computer。`specialist_id` 可空，默认无分配。 | handler/service 校验、名称投影、免费/付费报价切换与失败/重试配置保留；非法能力组合、组织 owner、无权 specialist 拒绝。 |
 | H3 持久化及授权 | 规范化 name/capabilities/specialist_id 纳入 durable request digest。显示名独立于 UUID 和确定性 Sandbox/PVC 技术名。ManagedMachine 保存选择，Node.name 保存显示名，sealed bootstrap 携带同一能力；WSS 上报与 live admission 核对能力上限。specialist 通过现有 assignment 服务写入，失败/权限待配置明确返回，重试不得创建另一台机器。 | Mongo 创建/重放/配置冲突、Node/ManagedMachine 一致性、bootstrap 配置、实际 assignment 与 feature-flag 默认权限、拒绝与撤销测试。启用能力不自动给任何客户端授权。 |
 | H4 完整镜像 | 最终目标为 `cli/Dockerfile.machine-hosted`，复用其 Chromium/桌面/cua 安装和共享启动逻辑；保留 nyxid CLI/Node、gh、Chromium，supervisor/command/browser 身份分离。managed 模式受 bootstrap/WSS/代次/期限管理，无 CMA 控制面、额外 Agent Server 或自动升级。machine-node-only 仅有限 shell/files 构建辅助目标。 | 当前源码真实 Docker build、image identity/输入 manifest、四组件 executable/version、managed 启动；真实 Chromium/桌面/cua 功能及进程结束检查。不得以旧镜像或 mock/version-only 代替功能。 |

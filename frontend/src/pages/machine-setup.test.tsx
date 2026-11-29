@@ -126,6 +126,7 @@ it("shows one reviewed command only on the private setup page and removes it whe
   await waitFor(() =>
     expect(mock.issue).toHaveBeenCalledWith("intent", {
       ...choices,
+      owner_id: null,
       automatic_updates: true,
     }),
   );
@@ -289,6 +290,11 @@ it.each(["This computer", "Remote VM", "Docker"])(
     mock.issue.mockResolvedValue({ token: `nyx_nreg_${"a".repeat(64)}` });
     render(<MachineSetupPage />);
     await userEvent.click(screen.getByRole("tab", { name: mode }));
+    if (mode === "Docker") {
+      expect(screen.getByText(/The Docker command downloads/)).toBeVisible();
+    } else {
+      expect(screen.queryByText(/The Docker command downloads/)).not.toBeInTheDocument();
+    }
     await userEvent.click(
       screen.getByRole("button", { name: "Create my setup command" }),
     );
