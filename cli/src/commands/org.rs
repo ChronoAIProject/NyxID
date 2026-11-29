@@ -499,9 +499,9 @@ async fn add_member(
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp)?),
         OutputFormat::Table => {
             if resp["targeted"] == true {
-                eprintln!("Invitation pending for {user_id} ({role})");
+                eprintln!("Invitation sent ({role}). It takes effect when the person accepts it.");
             } else {
-                eprintln!("Member added: {user_id} ({role})");
+                eprintln!("Member added ({role}).");
             }
         }
     }
