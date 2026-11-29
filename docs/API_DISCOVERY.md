@@ -265,8 +265,10 @@ non-guest owner chat keys on a SYSTEM `api-linkedin` catalog connection. It
 requires the published, unmodified hosted operation, a server-held connection
 credential and the trusted LinkedIn API destination. Custom services cannot
 opt in by naming an operation. A mounted instance specification retains its
-operations; NyxID adds this catalog-managed operation alongside them, without
-replacing text publishing or analytics. Existing operations on independently
+operations. When the instance mounts NyxID's hosted LinkedIn spec, the
+published catalog row supplies the image tool. Pausing that row removes the
+tool from chat discovery. An independently supplied operation with the same
+name keeps its own contract. Existing operations on independently
 managed provider media retain their contracts. A ready preview includes the
 draft ID and the authenticated original image. Status returns the draft receipt.
 The provider image ID stays private until creation has a usable post receipt.
@@ -274,7 +276,7 @@ The chat operation is excluded from config, exact, background and ordinary
 external MCP execution.
 
 Use this tool in the originating NyxBot conversation. `preview` accepts a PNG
-or JPEG `attachment_id`, an organization URN, the full literal caption and a
+or JPEG `attachment_id`, an `author` URN, the full literal caption and a
 UUID `request_id`. Use one request ID for retries of the same revision, including
 lost responses and pending processing. A deliberate new revision uses a new
 request ID. An edit also supplies the prior `draft_id`; replacing that draft
@@ -287,11 +289,11 @@ cancelled on replay, and a deliberate new revision can reuse its content.
 Preparation applies the existing file-egress confirmation policy separately:
 Auto and Ask every time require a card; Full access retains its automatic
 receipt. It initializes, transfers and verifies readiness before returning a
-ready immutable `draft_id`. Image processing is polled for up to 12 reads with
+ready immutable `draft_id`. The legacy `company` input is an alias for `author`. Image processing is polled for up to 12 reads with
 two-second intervals inside a 75-second preparation budget. Pending processing
 can resume with the same request ID or `status` without reuploading. A failed
 upload can retry before publication. The ready preview and the publication card
-show the exact company page, full caption and authenticated original image;
+show the exact author, full caption and authenticated original image;
 card metadata persists across reload. `cancel` closes an unsubmitted draft.
 `publish` supplies
 the same inputs and draft ID and always requires a one-use human decision in
@@ -301,7 +303,9 @@ changed authority requires a new preview and approval. No cross-thread file
 handoff is implied by specialist delegation.
 
 The backend owns temporary upload URLs and never exposes them to model
-arguments or routine logs. The LinkedIn adapter initializes an organization
+arguments or routine logs. For a personal profile, the LinkedIn adapter uses the selected member credential to register a feed-share image with `/v2/assets`, uploads the original bytes to the signed URL, and checks the registered asset ID and feed-share recipe. NyxID sends the signed upload without a bearer token. After confirmation, it creates a public image post through `/v2/ugcPosts` with the literal caption. A personal connection needs `w_member_social`; the profile URN uses the connected member’s `sub` from `get_profile`. A provider refusal to read back the UGC post leaves the creation receipt available for independent verification.
+
+For a company page, the LinkedIn adapter initializes an organization
 image and uploads original bytes to the exact HTTPS URL on the compiled LinkedIn
 recipient set with redirects disabled. The Images upload receives only the selected
 connection's OAuth bearer and the original MIME; proxy identity, delegation,

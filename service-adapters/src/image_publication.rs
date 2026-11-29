@@ -3,6 +3,9 @@
 use http::HeaderMap;
 use serde_json::{Value, json};
 
+mod linkedin_member;
+pub use linkedin_member::LinkedInMember;
+
 pub type Result<T> = std::result::Result<T, &'static str>;
 
 pub struct ApiRequest {
@@ -21,8 +24,9 @@ pub enum UploadCredential {
 pub struct Upload {
     pub url: String,
     pub image: String,
-    pub expires_at_ms: i64,
+    pub expires_at_ms: Option<i64>,
     pub credential: UploadCredential,
+    pub content_type: Option<&'static str>,
     pub headers: Vec<(String, String)>,
 }
 impl std::fmt::Debug for Upload {
@@ -198,7 +202,8 @@ impl ImagePublisher for LinkedIn {
         Ok(Upload {
             url: url.into(),
             image: image.into(),
-            expires_at_ms: expiry,
+            expires_at_ms: Some(expiry),
+            content_type: None,
             credential: UploadCredential::SelectedBearer,
             headers: Vec::new(),
         })
@@ -297,7 +302,8 @@ impl ImagePublisher for FixturePublisher {
                 .ok_or("fixture_recipient")?
                 .into(),
             image: body["file"].as_str().ok_or("fixture_file")?.into(),
-            expires_at_ms: body["until"].as_i64().ok_or("fixture_expiry")?,
+            expires_at_ms: Some(body["until"].as_i64().ok_or("fixture_expiry")?),
+            content_type: None,
             credential: UploadCredential::None,
             headers: vec![("fixture-upload".into(), "original".into())],
         })

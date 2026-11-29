@@ -253,16 +253,19 @@ impl Transport<'_> {
             return Err(refused("file_transfer_not_admitted"));
         }
         if !adapter.permits_upload(&upload.url)
-            || upload.expires_at_ms <= Utc::now().timestamp_millis()
+            || upload
+                .expires_at_ms
+                .is_some_and(|expiry| expiry <= Utc::now().timestamp_millis())
         {
             return Err(refused("upload_recipient_or_expiry"));
         }
         let (url, client) = super::super::proxy_destination::http::public_delivery(&upload.url)?;
         // The fixed adapter recipient is checked before selected BYO credential
         // injection. No catalog defaults, proxy identity or caller headers cross.
-        let mut request = client
-            .put(url)
-            .header(reqwest::header::CONTENT_TYPE, &guard.prepared.mime);
+        let mut request = client.put(url).header(
+            reqwest::header::CONTENT_TYPE,
+            upload.content_type.unwrap_or(&guard.prepared.mime),
+        );
         for (name, value) in &upload.headers {
             if matches!(
                 name.to_ascii_lowercase().as_str(),
@@ -286,7 +289,10 @@ impl Transport<'_> {
             .map_err(|_| refused("upload_request"))?;
         self.evidence.reserve().await?;
         guard.revalidate().await?;
-        if upload.expires_at_ms <= Utc::now().timestamp_millis() {
+        if upload
+            .expires_at_ms
+            .is_some_and(|expiry| expiry <= Utc::now().timestamp_millis())
+        {
             return Err(refused("upload_expired"));
         }
         self.evidence.begin();

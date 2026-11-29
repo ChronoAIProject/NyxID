@@ -1845,11 +1845,13 @@ async fn load_user_tools_with_grants(
             (generic_proxy_endpoints(endpoint_label), true, false)
         };
         let mut published = published;
-        // Even an unusable override that falls back to template rows must not
-        // advertise attachment authority through an instance-mounted spec.
+        // A failed mount can fall back to stored catalog rows. Preserve a
+        // catalog image publisher there so the merge below can rebind its row.
         if user_spec_url.is_some() {
             for endpoint in &mut published.endpoints {
-                endpoint.attachment_input = super::lark_attachment_tool::untrusted(endpoint);
+                if !super::image_publication::candidate(endpoint) {
+                    endpoint.attachment_input = super::lark_attachment_tool::untrusted(endpoint);
+                }
             }
         }
         if let Some(catalog_id) = us.catalog_service_id.as_deref() {
@@ -2137,13 +2139,21 @@ async fn fetch_and_parse_user_spec(
     owner_id: &str,
 ) -> AppResult<ParsedMcpEndpoints> {
     let spec = api_docs_service::fetch_spec_json_scoped(spec_url, owner_id).await?;
-    let parsed = openapi_parser::parse_openapi_spec_for_url(&spec, spec_url)?;
+    let mut parsed = openapi_parser::parse_openapi_spec_for_url(&spec, spec_url)?;
+    let hosted = api_docs_service::hosted_catalog_spec_for_url(spec_url)?
+        .filter(|hosted| hosted.as_ref() == spec.as_ref());
+    if hosted.is_some() {
+        // The hosted image publisher is implemented by NyxID. Only its
+        // published catalog row can supply the operation during discovery.
+        parsed.retain(|ep| {
+            !(ep.name == super::image_publication::OPERATION
+                && ep.path == super::image_publication::PATH)
+        });
+    }
     let mut endpoints = parsed_endpoints_to_mcp(parsed);
     // Async contracts come only from the exact compiled overlay; a different
     // document at a lookalike hosted URL never supplies NyxID extensions.
-    if let Some(hosted) = super::api_docs_service::hosted_catalog_spec_for_url(spec_url)?
-        .filter(|hosted| hosted.as_ref() == spec.as_ref())
-    {
+    if let Some(hosted) = hosted {
         for endpoint in &mut endpoints.endpoints {
             if let Some(value) = hosted["paths"][&endpoint.path]
                 [endpoint.method.to_ascii_lowercase()]
