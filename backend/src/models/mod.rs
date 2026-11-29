@@ -138,6 +138,7 @@ pub mod service_pool;
 pub mod service_pool_member_health;
 pub mod service_provider_requirement;
 pub mod session;
+pub mod social_invite_flow;
 pub mod ssh_auth_mode;
 pub mod startup_diagnostic;
 pub mod telegram_bot_claim;
