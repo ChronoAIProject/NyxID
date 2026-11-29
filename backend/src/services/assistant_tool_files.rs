@@ -49,8 +49,9 @@ pub(crate) fn cma_mp4_name(
     if slug != Some("cma") || method != reqwest::Method::GET {
         return None;
     }
+    let path = path.strip_prefix('/').unwrap_or(path);
     let agent = path
-        .strip_prefix("/api/v1/agents/")?
+        .strip_prefix("api/v1/agents/")?
         .strip_suffix("/files/download")?;
     super::assistant_cma_gateway::validate_remote_id(agent).ok()?;
     let mut query = url::form_urlencoded::parse(query?.as_bytes());
@@ -526,11 +527,22 @@ mod tests {
     #[test]
     fn cma_mp4_selection_requires_the_resolved_catalog_and_exact_download_route() {
         let method = reqwest::Method::GET;
-        let path = "/api/v1/agents/agt_one/files/download";
+        let path = "api/v1/agents/agt_one/files/download";
         let query = Some("path=reviews%2Ffile.MP4");
+        for path in [path, "/api/v1/agents/agt_one/files/download"] {
+            assert_eq!(
+                cma_mp4_name(Some("cma"), &method, path, query).as_deref(),
+                Some("file.MP4")
+            );
+        }
         assert_eq!(
-            cma_mp4_name(Some("cma"), &method, path, query).as_deref(),
-            Some("file.MP4")
+            cma_mp4_name(
+                Some("cma"),
+                &method,
+                "//api/v1/agents/agt_one/files/download",
+                query
+            ),
+            None
         );
         assert_eq!(cma_mp4_name(Some("custom"), &method, path, query), None);
         assert_eq!(
