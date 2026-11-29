@@ -3291,6 +3291,7 @@ async fn build_pre_resolved_node_route(
     user_id: &str,
     service_id: &str,
     explicit_node_id: Option<&str>,
+    allow_fallback: bool,
 ) -> AppResult<Option<node_routing_service::NodeRoute>> {
     let Some(explicit_node_id) = explicit_node_id else {
         return Ok(None);
@@ -3308,16 +3309,20 @@ async fn build_pre_resolved_node_route(
     )
     .await?;
 
-    let fallback_node_ids: Vec<String> = node_routing_service::list_dispatchable_binding_node_ids(
-        &state.db,
-        user_id,
-        service_id,
-        state.node_ws_manager.as_ref(),
-    )
-    .await?
-    .into_iter()
-    .filter(|node_id| node_id != explicit_node_id)
-    .collect();
+    let fallback_node_ids: Vec<String> = if allow_fallback {
+        node_routing_service::list_dispatchable_binding_node_ids(
+            &state.db,
+            user_id,
+            service_id,
+            state.node_ws_manager.as_ref(),
+        )
+        .await?
+        .into_iter()
+        .filter(|node_id| node_id != explicit_node_id)
+        .collect()
+    } else {
+        Vec::new()
+    };
 
     if !primary_dispatchable && fallback_node_ids.is_empty() {
         primary_dispatchable = crate::services::node_dispatch::NodeHandover::wait_recent_release(
@@ -3774,6 +3779,9 @@ async fn resolve_proxy_execution_inner(
         effective_owner_for_approval = Some(pre.effective_owner_id.clone());
         effective_billing_owner_id = pre.billing_owner_id;
         is_auto_connected_for_approval = pre.is_auto_connected;
+        let transfer = request
+            .extensions()
+            .get::<crate::services::zoho_lark_transfer::provider::ExactRequest>();
         // New UserService path: target already resolved.
         // Use the resolved service's effective owner (the org's user_id
         // for org-routed calls, the actor for personal) when looking up
@@ -3791,9 +3799,13 @@ async fn resolve_proxy_execution_inner(
                 &pre.effective_owner_id,
                 service_id,
                 pre.node_id.as_deref(),
+                transfer.is_none(),
             )
             .await?
         };
+        if let Some(transfer) = transfer {
+            transfer.pin_node_route(node_route.as_mut())?;
+        }
 
         if crate::services::credential_verification::checking() && node_route.is_some() {
             return Err(AppError::Conflict(
@@ -14195,6 +14207,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             &super::resolved_user_service_owner(&access_token_auth(&owner), &owner, &resolved),
             &resolved.target.service.id,
             resolved.node_id.as_deref(),
+            true,
         )
         .await
         .unwrap();
@@ -14293,7 +14306,11 @@ pub(crate) mod proxy_resolution_integration_tests {
         db.drop().await.unwrap();
     }
 
-    async fn insert_online_node(state: &AppState, owner_user_id: &str, name: &str) -> Node {
+    pub(crate) async fn insert_online_node(
+        state: &AppState,
+        owner_user_id: &str,
+        name: &str,
+    ) -> Node {
         let raw_signing_secret = proxy_node_signing_secret();
         let node_id = Uuid::new_v4().to_string();
         let keys = &state.encryption_keys;
@@ -15359,6 +15376,7 @@ pub(crate) mod proxy_resolution_integration_tests {
                 &owner,
                 &service.id,
                 Some(&primary.id),
+                true,
             )
             .await
             .unwrap()

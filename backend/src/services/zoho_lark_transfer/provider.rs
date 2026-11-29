@@ -20,6 +20,7 @@ use crate::{
     services::{
         assistant_upload_service::byte_budget::{self, ByteReservation},
         billing::{BillingIngress, route_inventory::BillingRoutePolicy},
+        node_routing_service::NodeRoute,
         proxy_service::{self, ProxyTarget, UserServiceResolution},
     },
 };
@@ -77,7 +78,10 @@ impl Leg {
     }
 
     fn refusal(self, error: AppError) -> AppError {
-        if matches!(error, AppError::NodeHttpSignatureUnsupported) {
+        if matches!(
+            error,
+            AppError::NodeHttpSignatureUnsupported | AppError::NodeOffline(_)
+        ) {
             return error;
         }
         if matches!(
@@ -134,6 +138,7 @@ pub(crate) struct ExactRequest {
     query: Option<String>,
     source: Option<(String, String)>,
     dispatch: Option<DispatchAttempt>,
+    node_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -170,6 +175,19 @@ impl ExactRequest {
             return Err(self.leg.denied());
         }
         Ok(())
+    }
+
+    pub(crate) fn pin_node_route(&self, route: Option<&mut NodeRoute>) -> AppResult<()> {
+        match (self.node_id.as_deref(), route) {
+            (None, None) => Ok(()),
+            (Some(expected), Some(route)) if expected == route.node_id.as_str() => {
+                route.fallback_node_ids.clear();
+                Ok(())
+            }
+            _ => Err(AppError::NodeOffline(
+                "The selected attachment transfer node is unavailable".into(),
+            )),
+        }
     }
 
     pub(crate) fn pin_node_request(
@@ -243,6 +261,7 @@ struct BoundConnection {
     binding: String,
     source_fence: Option<(String, String)>,
     dispatch: Option<DispatchAttempt>,
+    node_id: Option<String>,
 }
 
 impl BoundConnection {
@@ -275,6 +294,7 @@ impl BoundConnection {
             binding: connection_binding(leg, &resolved)?,
             source_fence: None,
             dispatch: None,
+            node_id: resolved.node_id,
         })
     }
 
@@ -321,6 +341,7 @@ impl BoundConnection {
             query: query.map(str::to_owned),
             source: self.source_fence.clone(),
             dispatch: self.dispatch.clone(),
+            node_id: self.node_id.clone(),
         });
         crate::handlers::proxy::proxy_request_by_slug_boxed(
             state,

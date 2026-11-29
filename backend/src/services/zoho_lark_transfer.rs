@@ -428,7 +428,22 @@ mod ledger_tests {
         )
         .await
         .unwrap();
+        let current_attempt = current.attempt.as_deref().unwrap();
+        let stale_attempt = stale.attempt.as_deref().unwrap();
+        require_live_dispatch(&db, "owner", &row.id, current_attempt)
+            .await
+            .unwrap();
+        assert!(
+            require_live_dispatch(&db, "owner", &row.id, stale_attempt)
+                .await
+                .is_err()
+        );
         expire().await.unwrap();
+        assert!(
+            require_live_dispatch(&db, "owner", &row.id, current_attempt)
+                .await
+                .is_err()
+        );
         let unresolved = save_review(&db, "owner", pair.clone(), preview())
             .await
             .unwrap();

@@ -75,6 +75,10 @@ async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt(
         .unwrap();
     for selector in [
         &selection.source_connection_id,
+        &selection.account_id,
+        &selection.folder_id,
+        &selection.message_id,
+        &selection.attachment_id,
         &selection.destination_connection_id,
         &selection.destination_folder_token,
     ] {
@@ -142,7 +146,21 @@ async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt(
             .update_one(doc! {"_id":&f.row.id}, doc! {"$set":update})
             .await
             .unwrap();
-        let _refusal = result(call(&f, &auth, TOOL, halted.clone()).await, true).await;
+        let refused = call(&f, &auth, TOOL, halted.clone()).await;
+        let body = axum::body::to_bytes(refused.into_body(), 8192)
+            .await
+            .unwrap();
+        let envelope: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            matches!(
+                envelope["error"]["message"].as_str(),
+                Some(
+                    "Assistant turn is no longer active"
+                        | "This assistant key is only valid while its conversation has a live turn; start or resume the conversation"
+                )
+            ),
+            "{envelope}"
+        );
         assert_eq!(vendor.downloads.load(Ordering::SeqCst), 1);
         assert_eq!(vendor.uploads.lock().unwrap().len(), 1);
     }
@@ -188,4 +206,5 @@ async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt(
         0
     );
     server.abort();
+    f.state.db.drop().await.unwrap();
 }

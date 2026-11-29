@@ -222,7 +222,10 @@ metadata-only upload preparation checks edit access to the selected folder.
 The file upload uses `/drive/v1/files/upload_all`, parent type `explorer` and
 the exact folder token. The attachment must fit both Lark's 20 MiB single-file
 limit and the configured proxy request limit including multipart framing.
-A credential node must support signed HTTP v2 for this operation.
+The selected node must be online and support signed HTTP v2. The node loads its
+operator-managed credential from the service's slug slot and applies the local
+destination policy. The transfer uses the same logical node across replicas and
+reconnects.
 
 One durable intent per owner, source and destination serializes the external
 write. A successful acknowledgement stores the provider file token. A retry
