@@ -1236,7 +1236,7 @@ it("shows loaded event counts and event detail without replacing the active oper
     },
   ];
   render(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
-  await userEvent.click(screen.getByRole("tab", { name: "Events" }));
+  await userEvent.click(screen.getByRole("tab", { name: "Activity" }));
   expect(screen.getByText("Loaded 1 event on this page")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Event details" }));
   expect(

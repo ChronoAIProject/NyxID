@@ -20,11 +20,11 @@ const tabs = {
   jobs: /^(Jobs|Tasks)$/i,
   confirmations: /^(Pending )?Confirmations(?: \d+)?$/i,
   billing: /^(Billing|Costs)$/i,
-  events: /^(Events|Timeline)$/i,
+  events: /^Activity$/i,
   settings: /^(Settings(?: and rules| & rules)?|Policy and setup)$/i,
 };
 const detail = (page: Page) =>
-  page.getByRole("dialog", { name: "Remote machine details", exact: true });
+  page.getByRole("dialog", { name: "Machine details", exact: true });
 async function show(page: Page) {
   await page.goto(`/assistant/machines?machine=${machineId}`);
   await expect(
@@ -124,6 +124,10 @@ for (const width of [1440, 320]) {
     for (const name of Object.keys(tabs) as (keyof typeof tabs)[]) {
       await selectTab(panel, name);
       await expect(panel.getByRole("tabpanel")).toBeVisible();
+      if (name === "events") {
+        await expect(panel.getByRole("combobox", { name: "Filter by agent" })).toBeVisible();
+        await expect(panel.getByRole("heading", { name: "Lifecycle events" })).toBeVisible();
+      }
       await noOverflow(page);
     }
     await selectTab(panel, "overview");
@@ -732,53 +736,66 @@ test("harness blocks unknown API reads, writes and external fetches locally", as
   expect(mock.unknown).toContain("DELETE /never-configured");
 });
 
-test("reviews shared access for the selected machine in place when the capability editor is off", async ({ page }) => {
-  await installMachineMock(page, { agents: true });
-  await page.route("**/api/v1/users/me", async (route) => {
-    await route.fulfill({ json: {
-      id: "test-user", email: "fixture@example.test", is_active: true,
-      email_verified: true, is_admin: false, onboarding_completed: true, created_at: new Date().toISOString(),
-      capabilities: { enabled_features: ["experimental:ai-assistant", "experimental:remote-machines"] },
-    } });
+for (const hosting of ["Managed by NyxID", "Personal connection"]) {
+  test(`reviews workspace approval inside Details for a ${hosting} machine with capability editing off`, async ({ page }) => {
+    const connected = hosting === "Personal connection";
+    const mock = await installMachineMock(page, { agents: true, assigned: true, listed: !connected });
+    if (connected) {
+      await page.route("**/api/v1/nodes", (route) => route.fulfill({ json: { nodes: [{
+        id: machineId, name: mock.machine.name, owner: { kind: "user", id: "test-user", display_name: "Owner" },
+        is_connected: true, status: "online",
+        machine: { os: "linux", arch: "amd64", roots: ["/workspace"], browser: true },
+      }] } }));
+    }
+    await page.route("**/api/v1/users/me", async (route) => {
+      await route.fulfill({ json: {
+        id: "test-user", email: "fixture@example.test", is_active: true,
+        email_verified: true, is_admin: false, onboarding_completed: true, created_at: new Date().toISOString(),
+        capabilities: { enabled_features: ["experimental:ai-assistant", "experimental:remote-machines"] },
+      } });
+    });
+    const api = `**/api/v1/assistant/nyxagent/agents/${agent.id}/machines`;
+    const conversation = "nyxa-00000000000000000000000000000001";
+    const cardId = "10000000-0000-4000-8000-000000000001";
+    const review = `**/api/v1/assistant/nyxagent/conversations/${conversation}`;
+    let allowed = false;
+    const summary = "Approve shared legacy access for Fixture researcher on this machine.";
+    const card = { id: cardId, kind: "action", summary, status: "pending", service_name: null, service_slug: null,
+      tool_name: "nyxid__machine_capabilities", created_at: new Date().toISOString(), decided_at: null,
+      expires_at: new Date(Date.now() + 900_000).toISOString() };
+    await page.route(api, (route) => route.fulfill({ json: [{ node_id: machineId, name: "Test machine",
+      revision: allowed ? 3 : 2, protocol_v2: true, can_edit: true, legacy: false,
+      mode: allowed ? "shared_legacy" : "selection_required", selection_required: !allowed,
+      saved_login_ids: [], ceiling: { ...emptyCapabilities, browser: true }, capabilities: emptyCapabilities }] }));
+    await page.route(`${api}/${machineId}/context-request`, async (route) => {
+      expect(route.request().postDataJSON().selection).toMatchObject({ expected_revision: 2, mode: "shared_legacy" });
+      await route.fulfill({ json: { conversation_id: conversation, acknowledgement_id: cardId, status: "pending" } });
+    });
+    await page.route(`${review}?**`, async (route) => {
+      expect(new URL(route.request().url()).searchParams.get("card")).toBe(cardId);
+      await route.fulfill({ json: { acknowledgements: [card] } });
+    });
+    await page.route(`${review}/acknowledgements/${cardId}`, async (route) => {
+      expect(route.request().postDataJSON()).toEqual({ decision: "allow" });
+      allowed = true;
+      await route.fulfill({ json: { ...card, status: "allowed", decided_at: new Date().toISOString() } });
+    });
+    await page.goto("/assistant/machines");
+    await page.getByRole("article", { name: mock.machine.name! }).getByRole("button", { name: `Details for ${mock.machine.name}` }).click();
+    const panel = detail(page);
+    await expect(panel.getByText(hosting, { exact: true })).toBeVisible();
+    await selectTab(panel, "access");
+    await panel.getByRole("combobox", { name: "Agent for machine access" }).click();
+    await page.getByRole("option", { name: agent.display_name }).click();
+    const request = panel.getByRole("button", { name: "Request shared legacy owner approval" });
+    await expect(request).toBeDisabled();
+    await panel.getByRole("switch", { name: /I explicitly choose shared legacy/ }).click();
+    await request.click();
+    await expect(panel.getByText(summary, { exact: false }).first()).toBeVisible();
+    expect(allowed).toBe(false);
+    await panel.getByRole("button", { name: "Allow", exact: true }).click();
+    await expect(panel.getByText("Shared legacy", { exact: true })).toBeVisible();
+    expect(allowed).toBe(true);
+    expect(new URL(page.url()).pathname).toBe("/assistant/machines");
   });
-  const api = `**/api/v1/assistant/nyxagent/agents/${agent.id}/machines`;
-  const conversation = "nyxa-00000000000000000000000000000001";
-  const cardId = "10000000-0000-4000-8000-000000000001";
-  const review = `**/api/v1/assistant/nyxagent/conversations/${conversation}`;
-  let allowed = false;
-  const summary = "Approve shared legacy access for Fixture researcher on this machine.";
-  const card = { id: cardId, kind: "action", summary, status: "pending", service_name: null, service_slug: null,
-    tool_name: "nyxid__machine_capabilities", created_at: new Date().toISOString(), decided_at: null,
-    expires_at: new Date(Date.now() + 900_000).toISOString() };
-  await page.route(api, (route) => route.fulfill({ json: [{ node_id: machineId, name: "Test machine",
-    revision: allowed ? 3 : 2, protocol_v2: true, can_edit: true, legacy: false,
-    mode: allowed ? "shared_legacy" : "selection_required", selection_required: !allowed,
-    saved_login_ids: [], ceiling: { ...emptyCapabilities, browser: true }, capabilities: emptyCapabilities }] }));
-  await page.route(`${api}/${machineId}/context-request`, async (route) => {
-    expect(route.request().postDataJSON().selection).toMatchObject({ expected_revision: 2, mode: "shared_legacy" });
-    await route.fulfill({ json: { conversation_id: conversation, acknowledgement_id: cardId, status: "pending" } });
-  });
-  await page.route(`${review}?**`, async (route) => {
-    expect(new URL(route.request().url()).searchParams.get("card")).toBe(cardId);
-    await route.fulfill({ json: { acknowledgements: [card] } });
-  });
-  await page.route(`${review}/acknowledgements/${cardId}`, async (route) => {
-    expect(route.request().postDataJSON()).toEqual({ decision: "allow" });
-    allowed = true;
-    await route.fulfill({ json: { ...card, status: "allowed", decided_at: new Date().toISOString() } });
-  });
-  const panel = await show(page);
-  await selectTab(panel, "access");
-  await panel.getByRole("combobox", { name: "Agent for machine access" }).click();
-  await page.getByRole("option", { name: agent.display_name }).click();
-  const request = panel.getByRole("button", { name: "Request shared legacy owner approval" });
-  await expect(request).toBeDisabled();
-  await panel.getByRole("switch", { name: /I explicitly choose shared legacy/ }).click();
-  await request.click();
-  await expect(panel.getByText(summary, { exact: false }).first()).toBeVisible();
-  expect(allowed).toBe(false);
-  await panel.getByRole("button", { name: "Allow", exact: true }).click();
-  await expect(panel.getByText("Shared legacy", { exact: true })).toBeVisible();
-  expect(allowed).toBe(true);
-  expect(new URL(page.url()).pathname).toBe("/assistant/machines");
-});
+}

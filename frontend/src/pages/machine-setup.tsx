@@ -426,7 +426,7 @@ function MachineSetupContent() {
                     (capabilities.includes("computer") ||
                       capabilities.includes("browser")) && (
                       <p>
-                        {SINGLE_USER_WARNING}{translateUi(" Saved-login typing starts off; allow it later in Nodes settings. Setup asks once for administrator access to install browser policies. On macOS, also allow Screen Recording and Accessibility.")}</p>
+                        {SINGLE_USER_WARNING}{translateUi(" To enable saved-login typing later, open Machines → Details → Settings and rules. Setup asks once for administrator access to install browser policies. On macOS, also allow Screen Recording and Accessibility.")}</p>
                     )}
                 </>
               }
@@ -679,7 +679,7 @@ function SetupProgress({ setup }: { readonly setup: MachineSetup }) {
       <GroupedRow title={states[setup.status] ?? translateUi("Waiting for setup…")} />
       {(setup.machine || setup.status === "selection_required") && (
         <GroupedRow asChild interactive>
-          <Link to="/assistant/machines" search={{ machine: setup.id }}>
+          <Link to="/assistant/machines" search={{ machine: setup.id, section: setup.status === "selection_required" ? "access" : "settings" }}>
             {setup.status === "selection_required" ? translateUi("Review machine separation") : translateUi("Open machine settings")}
           </Link>
         </GroupedRow>

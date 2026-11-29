@@ -356,6 +356,17 @@ for (const width of [1440, 390]) {
       fullPage: true,
       animations: "disabled",
     });
+    await personal.getByRole("button", { name: "Details for Personal Mac" }).click();
+    const connectedDetail = page.getByRole("dialog", { name: "Machine details" });
+    await expect(connectedDetail.getByRole("heading", { name: "Personal Mac" })).toBeVisible();
+    await expect(connectedDetail.getByText("Personal connection")).toBeVisible();
+    await connectedDetail.getByRole("tab", { name: "Access", exact: true }).click();
+    await expect(connectedDetail.getByRole("tabpanel")).toBeVisible();
+    await noHorizontalOverflow(page);
+    await connectedDetail.getByRole("button", { name: "Close" }).click();
+    await personal.getByRole("button", { name: "Activity" }).click();
+    await expect(connectedDetail.getByRole("tab", { name: "Activity" })).toHaveAttribute("aria-selected", "true");
+    await connectedDetail.getByRole("button", { name: "Close" }).click();
     await page.getByRole("button", { name: `Details for ${machine.name}`, exact: true }).click();
     const detail = page.getByRole("dialog");
     await expect(detail.getByText("WSS status unknown")).toBeVisible();
@@ -491,7 +502,7 @@ for (const width of [1440, 390]) {
     ).toHaveCount(0);
     await operation.getByRole("button", { name: "Close", exact: true }).click();
     await expect(
-      page.getByRole("heading", { name: "Remote machine details" }),
+      page.getByRole("heading", { name: "Machine details" }),
     ).toBeVisible();
     await expect(
       page.getByRole("heading", { name: "remote-research", exact: true }),

@@ -12,10 +12,11 @@ const state = vi.hoisted(() => ({
   navigate: vi.fn(),
   tab: undefined as string | undefined,
   machine: undefined as string | undefined,
+  section: undefined as string | undefined,
 }));
 vi.mock("@tanstack/react-router", () => ({
   useRouter: () => undefined,
-  useSearch: () => ({ tab: state.tab, machine: state.machine }),
+  useSearch: () => ({ tab: state.tab, machine: state.machine, section: state.section }),
   useNavigate: () => state.navigate,
   Link: ({
     to,
@@ -99,6 +100,7 @@ vi.mock("@/hooks/use-orgs", () => ({
   }),
 }));
 vi.mock("@/components/shared/machine-settings", () => ({
+  MachineNodeOverview: ({ node }: { node: NodeInfo }) => <p>Overview for {node.name}</p>,
   MachineSettings: ({ node }: { node: NodeInfo }) => (
     <p>Settings form for {node.name}</p>
   ),
@@ -165,6 +167,7 @@ afterEach(() => {
   useAuthStore.setState(auth);
   state.tab = undefined;
   state.machine = undefined;
+  state.section = undefined;
   vi.clearAllMocks();
 });
 function show(enabled = true) {
@@ -204,6 +207,12 @@ it("lists usable machines with connection and isolation state and opens their se
   await userEvent.click(
     screen.getByRole("button", { name: "Details for My VM" }),
   );
+  const detail = screen.getByRole("dialog", { name: "Machine details" });
+  expect(within(detail).getByText("Overview for My VM")).toBeVisible();
+  expect(within(detail).getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+    "Overview", "Access", "Activity", "Settings and rules",
+  ]);
+  await userEvent.click(within(detail).getByRole("tab", { name: "Settings and rules" }));
   expect(
     within(screen.getByRole("dialog")).getByText("Settings form for My VM"),
   ).toBeInTheDocument();
@@ -242,6 +251,7 @@ it("Studio machine details are read-only and link to the assistant", () => {
 it("opens a guided-update machine link even when the machines page is already mounted", () => {
   const view = show();
   state.machine = "machine";
+  state.section = "settings";
   view.rerender(
     <TooltipProvider>
       <MachinesPage />

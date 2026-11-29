@@ -8,10 +8,9 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
-import { RemoteMachineAgentAccess } from "./remote-machine-agent-access";
+import { MachineAgentAccess } from "./machine-agent-access";
 import { useAuthStore } from "@/stores/auth-store";
 import type { MachineAccess } from "@/schemas/machine-access";
-import type { NodeInfo } from "@/types/nodes";
 
 const state = vi.hoisted(() => ({
   setGrants: vi.fn(),
@@ -25,6 +24,9 @@ vi.mock("@/hooks/use-nyxbot-agents", () => ({
   useNyxBotAgents: () => ({
     data: {
       agents: [
+        ...["my-org", "another-org"].map((id) => ({
+          id, name: id, owner_kind: "org", owner_id: id, kind: "specialist", status: "idle", can_maintain: false,
+        })),
         {
           id: "agent-1",
           name: "Researcher",
@@ -98,7 +100,7 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 async function show() {
-  const view = render(<RemoteMachineAgentAccess machineId="machine-1" />);
+  const view = render(<MachineAgentAccess machineId="machine-1" />);
   await userEvent.click(
     screen.getByRole("combobox", { name: "Agent for machine access" }),
   );
@@ -106,16 +108,18 @@ async function show() {
   return view;
 }
 
-it("renders Node machine_confirm as read-only detail data", async () => {
-  const node = { id: "node-1", machine_confirm: "changes" } as NodeInfo;
-  render(<RemoteMachineAgentAccess machineId="machine-1" node={node} />);
-  expect(screen.getByText("Confirm changes")).toBeInTheDocument();
-  expect(
-    screen.getByText(/does not save confirmation settings/),
-  ).toBeInTheDocument();
-  expect(
-    screen.queryByRole("button", { name: "Save confirmation policy" }),
-  ).not.toBeInTheDocument();
+it("offers only eligible personal and same-organization specialists, with read-only grants protected", async () => {
+  const view = render(<MachineAgentAccess machineId="machine-1" />);
+  const picker = screen.getByRole("combobox", { name: "Agent for machine access" });
+  await userEvent.click(picker);
+  expect(screen.queryByRole("option", { name: "my-org" })).toBeNull();
+  await userEvent.keyboard("{Escape}");
+  view.rerender(<MachineAgentAccess machineId="machine-1" owner={{ id: "my-org", kind: "org", display_name: "Team" }} />);
+  await userEvent.click(picker);
+  expect(screen.getByRole("option", { name: "Researcher" })).toBeVisible();
+  expect(screen.queryByRole("option", { name: "another-org" })).toBeNull();
+  await userEvent.click(screen.getByRole("option", { name: "my-org" }));
+  expect(within(screen.getByRole("form", { name: "Specialist machine membership" })).getByRole("switch")).toBeDisabled();
 });
 
 it("updates specialist membership through existing grants while preserving services and other machines", async () => {
@@ -151,7 +155,7 @@ it("keeps a successful assignment when the separate capability save fails", asyn
   await waitFor(() => expect(state.setGrants).toHaveBeenCalled());
   // The real grants mutation invalidates and refreshes the Agent list.
   state.assigned = true;
-  view.rerender(<RemoteMachineAgentAccess machineId="machine-1" />);
+  view.rerender(<MachineAgentAccess machineId="machine-1" />);
   expect(
     await screen.findByText(/Machine assignment saved/),
   ).toBeInTheDocument();
@@ -174,7 +178,7 @@ it("keeps a successful assignment when the separate capability save fails", asyn
   ).toBeChecked();
   expect(state.setGrants).toHaveBeenCalledTimes(1);
   state.assigned = false;
-  view.rerender(<RemoteMachineAgentAccess machineId="machine-1" />);
+  view.rerender(<MachineAgentAccess machineId="machine-1" />);
   await waitFor(() =>
     expect(
       within(
@@ -190,7 +194,7 @@ it("keeps a successful assignment when the separate capability save fails", asyn
 it("refreshes authoritative membership without keeping another Machine's feedback", async () => {
   const view = await show();
   state.assigned = true;
-  view.rerender(<RemoteMachineAgentAccess machineId="machine-1" />);
+  view.rerender(<MachineAgentAccess machineId="machine-1" />);
   await waitFor(() =>
     expect(
       within(
@@ -198,7 +202,7 @@ it("refreshes authoritative membership without keeping another Machine's feedbac
       ).getByRole("switch"),
     ).toBeChecked(),
   );
-  view.rerender(<RemoteMachineAgentAccess machineId="different-machine" />);
+  view.rerender(<MachineAgentAccess machineId="different-machine" />);
   expect(
     within(
       screen.getByRole("form", { name: "Specialist machine membership" }),

@@ -39,30 +39,33 @@ import {
   SelectItem,
   SelectValue,
 } from "@/components/ui/select";
+import { NewAgentDialog } from "@/components/assistant/nyxbot-agent-forms";
 import { ErrorBanner } from "@/components/shared/error-banner";
 
 const membershipSchema = z.object({ assigned: z.boolean() });
 
-export function RemoteMachineAgentAccess({
-  node,
+export function MachineAgentAccess({
+  owner,
   machineId,
   preferredAgentId,
 }: {
   readonly preferredAgentId?: string;
-  readonly node?: NodeInfo;
+  readonly owner?: NodeInfo["owner"];
   readonly machineId: string;
 }) {
   useUiTranslation();
   const agents = useNyxBotAgents();
   const userId = useAuthStore((s) => s.user?.id);
+  const [creating, setCreating] = useState(false);
   const [agentId, setAgentId] = useState<string>();
   const guard = useGroupedDraftGuard();
   const options =
     agents.data?.agents.filter(
       (agent) =>
         agent.status !== "destroyed" &&
-        agent.owner_kind !== "org" &&
-        (!agent.owner_id || agent.owner_id === userId),
+        (agent.owner_kind === "org"
+          ? owner?.kind === "org" && agent.owner_id === owner.id
+          : !agent.owner_id || agent.owner_id === userId),
     ) ?? [];
   const selected = agentId
     ? options.find((agent) => agent.id === agentId)
@@ -70,17 +73,7 @@ export function RemoteMachineAgentAccess({
       options.find((agent) => agent.kind === "nyxbot");
   return (
     <GroupedDraftOwnerContext value="machine-access">
-      <div className="space-y-6 px-4 py-3">
-        {node ? (
-          <OwnerConfirmation node={node} />
-        ) : (
-          <GroupedList
-            title={translateUi("Owner confirmation")}
-            footer={translateUi("Confirmation settings will be available when the Node record can be loaded.")}
-          >
-            <GroupedRow title={translateUi("Node record unavailable")} />
-          </GroupedList>
-        )}
+      <div className="space-y-6">
         {agents.error ? (
           <GroupedList footer={<ErrorBanner
             message={translateUi("Agent assignments could not be loaded.")}
@@ -93,10 +86,7 @@ export function RemoteMachineAgentAccess({
             <GroupedList
               title={translateUi("Agent access")}
               footer={
-                <>{translateUi("NyxBot and specialist access uses the existing Agent assignment policy. It remains bound to an owner turn; guests cannot use this machine. A grant does not bypass a paused runtime or funding requirement.")}{!options.length && (
-                    <p>{translateUi("No eligible personal agents are available.")}</p>
-                  )}
-                </>
+                translateUi("In your chat with the selected agent, ask it to use this machine by name. Review its workspace and allowed tools below.")
               }
             >
               <GroupedRow
@@ -125,7 +115,18 @@ export function RemoteMachineAgentAccess({
                   </Select>
                 }
               />
+              {!options.some((agent) => agent.kind !== "nyxbot") && (
+                <GroupedRow asChild interactive>
+                  <button type="button" onClick={() => setCreating(true)}>{translateUi("Create a specialist")}</button>
+                </GroupedRow>
+              )}
             </GroupedList>
+            {creating && (
+              <NewAgentDialog onClose={() => setCreating(false)} onCreated={(agent) => {
+                setCreating(false);
+                setAgentId(agent.id);
+              }} />
+            )}
             {selected ? (
               <AgentAssignment
                 key={`${userId}:${machineId}:${selected.id}`}
@@ -137,30 +138,6 @@ export function RemoteMachineAgentAccess({
         )}
       </div>
     </GroupedDraftOwnerContext>
-  );
-}
-
-function OwnerConfirmation({ node }: { readonly node: NodeInfo }) {
-  useUiTranslation();
-  return (
-    <GroupedList
-      title={translateUi("Owner confirmation")}
-      aria-label={translateUi("Remote machine owner confirmation")}
-      footer={translateUi("Read from the current Node record. This hosted machine detail view does not save confirmation settings; applicable Assistant confirmation rules still apply to each operation.")}
-    >
-      <GroupedRow
-        title={translateUi("Owner confirmation policy")}
-        accessory={
-          node.machine_confirm === "changes"
-            ? "Confirm changes"
-            : node.machine_confirm === "all"
-              ? "Confirm every operation"
-              : node.machine_confirm === "none"
-                ? "No machine-specific confirmation"
-                : "Not reported"
-        }
-      />
-    </GroupedList>
   );
 }
 
@@ -290,7 +267,7 @@ function AgentAssignment({
             onRetry={() => void query.refetch()}
           />
         ) : assignment ? (
-          <HostedCapabilities
+          <AgentCapabilities
             key={`${agent.id}:${assignment.revision}`}
             agentId={agent.id}
             machine={assignment}
@@ -313,7 +290,7 @@ function AgentAssignment({
   );
 }
 
-function HostedCapabilities({
+function AgentCapabilities({
   agentId,
   machine,
   readOnly,
@@ -330,7 +307,7 @@ function HostedCapabilities({
   const enabled = useFeature(FEATURE_FLAG.MACHINE_CAPABILITIES);
   const contextsEnabled = useFeature(FEATURE_FLAG.MACHINE_CONTEXTS);
   return (
-    <section aria-label={translateUi("Hosted agent capabilities")} className="space-y-3">
+    <section aria-label={translateUi("Machine capabilities")} className="space-y-3">
       <GroupedList
         title={translateUi("Capability policy")}
         footer={

@@ -1,6 +1,5 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { CompactChrome } from "@/components/ui/compact-title";
 import { TEXT_STYLES } from "@/lib/typography";
 import {
   GroupedPage,
@@ -21,10 +20,12 @@ import { ErrorBanner } from "@/components/shared/error-banner";
 import { useNodes } from "@/hooks/use-nodes";
 import { useOrgs } from "@/hooks/use-orgs";
 import { useAuthStore } from "@/stores/auth-store";
-import { parseMachinesSearch } from "@/lib/machine-search";
+import { parseMachinesSearch, type MachineDetailSection } from "@/lib/machine-search";
 import { SavedLoginsPage } from "@/pages/saved-logins";
 import { MachineActivity } from "@/components/shared/machine-activity";
-import { MachineSettings } from "@/components/shared/machine-settings";
+import { MachineAgentAccess } from "@/components/machines/machine-agent-access";
+import { MachineDetailLayout } from "@/components/machines/machine-detail-layout";
+import { MachineNodeOverview, MachineSettings } from "@/components/shared/machine-settings";
 import { WorkspacePageHeader } from "@/components/assistant/workspace-page-header";
 import { AddCtaButton } from "@/components/shared/add-cta-button";
 import { NodeStatusBadge } from "@/components/shared/node-status-badge";
@@ -34,7 +35,6 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import {
   SheetHeader,
   SheetTitle,
-  SheetDescription,
 } from "@/components/ui/sheet";
 import type { NodeInfo } from "@/types/nodes";
 
@@ -83,6 +83,35 @@ function HostedMachineCard({ machine, onOpen }: { readonly machine: RemoteMachin
   );
 }
 
+function connectionLabel(node: NodeInfo) {
+  return node.owner.kind === "org" ? translateUi("Organization connection") : translateUi("Personal connection");
+}
+
+function ConnectedMachineDetail({ node, update, initialSection, onClose }: {
+  readonly node: NodeInfo;
+  readonly update?: MachineUpdateStatus;
+  readonly initialSection?: MachineDetailSection;
+  readonly onClose: () => void;
+}) {
+  const [tab, setTab] = useState<string>(initialSection ?? "overview");
+  return (
+    <MachineDetailLayout
+      name={node.name}
+      hosting={connectionLabel(node)}
+      badges={<NodeStatusBadge status={node.status} isConnected={node.is_connected} />}
+      tab={tab}
+      onTabChange={setTab}
+      onClose={onClose}
+      panels={{
+        overview: <MachineNodeOverview node={node} />,
+        access: <MachineAgentAccess machineId={node.id} owner={node.owner} />,
+        activity: <MachineActivity nodeId={node.id} />,
+        settings: <MachineSettings node={node} update={update} canManage />,
+      }}
+    />
+  );
+}
+
 function SelfHostedMachineCard({
   node,
   onSettings,
@@ -99,7 +128,7 @@ function SelfHostedMachineCard({
   return (
     <MachineCard
       name={node.name}
-      hosting={node.owner.kind === "org" ? translateUi("Organization connection") : translateUi("Personal connection")}
+      hosting={connectionLabel(node)}
       status={<NodeStatusBadge status={node.status} isConnected={node.is_connected} />}
       onOpen={onSettings}
       actions={
@@ -163,7 +192,6 @@ function MachinesContent() {
   const remote = useRemoteMachines();
   const orgs = useOrgs();
   const userId = useAuthStore((state) => state.user?.id);
-  const [activityId, setActivityId] = useState<string>();
   const [selectedId, setSelectedId] = useState<string | undefined>(
     search.machine,
   );
@@ -199,12 +227,16 @@ function MachinesContent() {
     !nodes.isPending
       ? selectedId
       : undefined);
-  function openMachine(machineId: string, operationId?: string) {
+  function openMachine(machineId: string, section?: MachineDetailSection) {
     setSelectedId(machineId);
     void navigate({
       to: "/assistant/machines",
-      search: { machine: machineId, operation: operationId },
+      search: { machine: machineId, section },
     });
+  }
+  function closeMachine() {
+    setSelectedId(undefined);
+    void navigate({ to: "/assistant/machines", search: {} });
   }
   return (
     <div className="shell-page-stack">
@@ -267,7 +299,7 @@ function MachinesContent() {
                 node={node}
                 update={updates.data?.find((row) => row.node_id === node.id)}
                 onSettings={() => openMachine(node.id)}
-                onActivity={() => setActivityId(node.id)}
+                onActivity={() => openMachine(node.id, "activity")}
               />
             ))}
           </div>
@@ -277,29 +309,29 @@ function MachinesContent() {
         </TabsContent>
       </Tabs>
       <Sheet
-        open={Boolean(remoteDetailId)}
-        onOpenChange={(open) => {
-          if (!open) {
-            setSelectedId(undefined);
-            void navigate({ to: "/assistant/machines", search: {} });
-          }
-        }}
+        open={Boolean(selected || remoteDetailId)}
+        onOpenChange={(open) => { if (!open) closeMachine(); }}
       >
-        <SheetContent className="w-full overflow-y-auto sm:max-w-3xl">
+        <SheetContent aria-describedby={undefined} className="w-full min-w-0 overflow-y-auto sm:max-w-3xl">
           <SheetHeader className="pr-8">
-            <SheetTitle>{translateUi("Remote machine details")}</SheetTitle>
-            <SheetDescription>{translateUi("Lifecycle, access, work history and billing for this machine.")}</SheetDescription>
+            <SheetTitle className="sr-only">{translateUi("Machine details")}</SheetTitle>
           </SheetHeader>
-          {remoteDetailId ? (
+          {selected ? (
+            <ConnectedMachineDetail
+              key={`${userId}:${selected.id}:${search.section ?? ""}`}
+              node={selected}
+              initialSection={search.section}
+              update={updates.data?.find((row) => row.node_id === selected.id)}
+              onClose={closeMachine}
+            />
+          ) : remoteDetailId ? (
             <RemoteMachineDetail
-              key={`${userId}:${remoteDetailId}:${search.operation ?? ""}:${search.confirmation ?? ""}`}
+              key={`${userId}:${remoteDetailId}:${search.section ?? ""}:${search.operation ?? ""}:${search.confirmation ?? ""}`}
+              initialSection={search.section}
               operationId={search.operation}
               confirmationId={search.confirmation}
               machineId={remoteDetailId}
-              onClose={() => {
-                setSelectedId(undefined);
-                void navigate({ to: "/assistant/machines", search: {} });
-              }}
+              onClose={closeMachine}
               initialMachine={selectedRemote}
               node={
                 nodes.error
@@ -309,48 +341,6 @@ function MachinesContent() {
                         node.id === remoteDetailId && node.owner.id === userId,
                     )
               }
-            />
-          ) : null}
-        </SheetContent>
-      </Sheet>
-      <Sheet
-        open={Boolean(activityId)}
-        onOpenChange={(open) => {
-          if (!open) setActivityId(undefined);
-        }}
-      >
-        <SheetContent className="flex w-full min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-lg">
-          <SheetHeader className="shrink-0 p-5 pr-10">
-            <SheetTitle>{translateUi("Machine activity")}</SheetTitle>
-            <SheetDescription>
-              {machines.find((node) => node.id === activityId)?.name}
-            </SheetDescription>
-          </SheetHeader>
-          {activityId && (
-            <MachineActivity key={activityId} nodeId={activityId} />
-          )}
-        </SheetContent>
-      </Sheet>
-      <Sheet
-        open={Boolean(selected)}
-        onOpenChange={(open) => {
-          if (!open) {
-            setSelectedId(undefined);
-            void navigate({ to: "/assistant/machines", search: {} });
-          }
-        }}
-      >
-        <SheetContent className="flex w-full min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-lg">
-          <CompactChrome><SheetHeader className="shrink-0 p-5 pr-10 [[data-compact=true]_&]:py-2">
-            <SheetTitle className="[[data-compact=true]_&]:text-15">{selected?.name}{translateUi(" settings")}</SheetTitle>
-            <SheetDescription className="[[data-compact=true]_&]:hidden">{translateUi("Control confirmations, saved-login typing and specialist access.")}</SheetDescription>
-          </SheetHeader></CompactChrome>
-          {selected ? (
-            <MachineSettings
-              key={selected.id}
-              node={selected}
-              canManage
-              update={updates.data?.find((row) => row.node_id === selected.id)}
             />
           ) : null}
         </SheetContent>

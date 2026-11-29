@@ -27,11 +27,21 @@ For a self-hosted machine, select **Browser** if the agent will visit websites. 
 
 ### Give an agent access
 
-1. For a hosted machine, open **Details → Access**. For your own computer, VM or container, open **Details** on its machine card. The self-hosted settings also contain the confirmation policy, updater controls when supported, and saved-login typing controls. The hosted detail shows its current confirmation policy.
-2. Choose NyxBot or a specialist for this machine. NyxBot has owner membership. For a specialist, save the membership first. On a self-hosted machine, use **Specialist access** for membership and **Agent separation choices** to open an assigned agent. When capability editing is enabled, a newly assigned specialist starts with its tools off.
+1. Open **Machines → Details → Access** on the machine you want. The same agent picker is available for a **Personal connection**, an **Organization connection**, and a machine **Managed by NyxID**.
+2. Select NyxBot or a specialist. NyxBot has owner membership. For a specialist, switch on **Assign this machine** and save the assignment. When capability editing is enabled, a newly assigned specialist starts with its tools off. An organization specialist can be assigned only to its own organization’s machines. A personal agent can use an organization machine its owner administers.
 3. Review **Workspace** for that agent. **Needs owner selection** blocks execution. Where supported, request **Separate workspace and browser for this agent**. On a host that cannot provide separation, review the shared legacy warning before explicitly requesting shared access. In shared mode, agents can share files and authenticated tabs, and shell commands run with the OS user's permissions. On Linux, separated mode requires Landlock ABI 6 or later and the other prerequisites shown in the capability report.
 4. Review the owner approval card inside Machines and select **Allow** or **Deny**. **Allow** applies the reviewed workspace choice. If the inline card cannot be loaded, **Review owner approval** opens the same card in NyxBot. If the card expires, return to the same machine and request a new one.
 5. Review the resulting **Allowed capabilities**. For a website visit, look for **Secure browser**. When capability editing is available, enable the tools the task needs and save the changes. The node's enabled tools set the upper bound. Workspace choice and owner approval are available even when capability editing is off.
+
+### Use the machine from chat
+
+Open the selected agent’s chat and name the machine and the action. The agent can use `nyx__machine_list` to discover machines and inspect its effective access. The chat needs no separate connection or pairing code. The node must be online and advertise the tool, and the agent must have a usable workspace and permission for the operation. The machine’s confirmation policy and the agent’s access mode can require approval during a turn.
+
+These rules also apply to agent threads in group chats. Guest turns and shared-agent recipients cannot run machine tools. For organization specialists, NyxID checks the acting member’s live organization access and the specialist’s grants.
+
+**Overview**, **Access**, **Activity**, and **Settings and rules** are in the same place on every machine. A connected machine shows node operations in Activity and offers owner confirmation, saved-login typing and supported updater controls in Settings and rules. A NyxID-managed machine also shows its lifecycle events in Activity, its runtime policy in Settings and rules, and additional tabs for Jobs, Confirmations and Billing.
+
+**Sandboxes** is a separate sidebar entry for accounts with `assistant:cma-sandboxes` enabled. It shows personal CMA environments created through NyxID. Ask NyxBot to create one for a task, then use Sandboxes to inspect its allocation, rename it, pause, resume or retire it. Opening Sandboxes only displays the current inventory. Use Machines to choose a named computer and configure which agents can operate it.
 
 ### Verify a browser task
 
@@ -1099,9 +1109,7 @@ Uploads use the shared HTTP cancellation path through response completion.
 
 ## Assistant workspace
 
-The assistant sidebar's Workspace group is Home, Automations, Machines,
-Plugins, Artifacts (coming soon), Approvals and Activity (coming soon), with
-the same active state in the mobile drawer. Both NyxAgent and legacy assistant
+The assistant sidebar and mobile drawer include Machines and, when the account has CMA Sandboxes enabled, Sandboxes. Both NyxAgent and legacy assistant
 engines use these workspace views inside `AssistantShell`.
 
 - `/assistant/automations` manages schedules and assistant webhooks; `setup`

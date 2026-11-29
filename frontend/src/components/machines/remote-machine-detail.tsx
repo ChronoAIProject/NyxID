@@ -13,7 +13,6 @@ import {
   GroupedFooter,
 } from "@/components/ui/grouped-list";
 import { GroupedDialogActions } from "@/components/ui/grouped-form";
-import { useGroupedDraftGuard } from "@/lib/grouped-drafts";
 import {
   assertRemoteMachineAdmission,
   useRemoteMachineAdmission,
@@ -66,7 +65,9 @@ import {
 import { DetailRow } from "@/components/shared/detail-row";
 import { DetailSection } from "@/components/shared/detail-section";
 import { ErrorBanner } from "@/components/shared/error-banner";
-import { PageHeader } from "@/components/shared/page-header";
+import type { MachineDetailSection } from "@/lib/machine-search";
+import { MachineDetailLayout } from "./machine-detail-layout";
+import { MachineActivity } from "@/components/shared/machine-activity";
 import { MachineGrantList } from "@/components/shared/machine-grant-list";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -87,8 +88,7 @@ import {
   useAppForm,
 } from "@/components/ui/form";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { RemoteMachineAgentAccess } from "./remote-machine-agent-access";
+import { MachineAgentAccess } from "./machine-agent-access";
 import { RemoteMachineJobs } from "./remote-machine-jobs";
 import { RemoteMachineBilling } from "./remote-machine-billing";
 import { RemoteMachineConfirmations } from "./remote-machine-confirmations";
@@ -149,6 +149,7 @@ type RemoteMachineDetailProps = {
   readonly onClose?: () => void;
   readonly operationId?: string;
   readonly confirmationId?: string;
+  readonly initialSection?: MachineDetailSection;
   readonly accessPanel?: React.ReactNode;
 };
 
@@ -168,10 +169,10 @@ function RemoteMachineDetailView({
   onClose,
   operationId: linkedOperationId,
   confirmationId,
+  initialSection,
   accessPanel,
 }: RemoteMachineDetailProps) {
   useUiTranslation();
-  const draftGuard = useGroupedDraftGuard();
   const userId = useAuthStore((state) => state.user?.id);
   const remoteAdmission = useRemoteMachineAdmission();
   const query = useRemoteMachine(machineId);
@@ -215,7 +216,7 @@ function RemoteMachineDetailView({
           selectedQuery.data.id === selectedOperationId
         ? selectedQuery.data
         : undefined;
-  const [tab, setTab] = useState(confirmationId ? "confirmations" : "overview");
+  const [tab, setTab] = useState<string>(confirmationId ? "confirmations" : initialSection ?? "overview");
   const [reviewAction, setReviewAction] = useState<OwnerAction | null>(null);
   const [paidResumeOpen, setPaidResumeOpen] = useState(false);
   const [acceptedAction, setAcceptedAction] = useState<OwnerAction | null>(
@@ -375,10 +376,13 @@ function RemoteMachineDetailView({
             : "An accepted request is awaiting a confirmed resource result.";
 
   return (
-    <div className="min-h-0 min-w-0 space-y-6 p-4 sm:p-5 [&_h2]:break-words [&>div:first-child>div:last-child]:max-w-full max-sm:[&_div.flex.text-14]:flex-col max-sm:[&_div.flex.text-14]:items-start max-sm:[&_div.flex.text-14]:gap-1 max-sm:[&_div.flex.text-14>div]:max-w-full max-sm:[&_.text-right]:text-left">
-      <PageHeader
-        title={machine.name ?? node?.name ?? translateUi("Remote Nyx Machine")}
-        description={translateUi("{{value1}} vCPU · {{value2}} GiB RAM · {{value3}} GiB workspace", { value1: machine.profile.cpu_millis / 1000, value2: machine.profile.memory_mib / 1024, value3: machine.profile.workspace_gib })}
+    <>
+      <MachineDetailLayout
+        name={machine.name ?? node?.name ?? machine.sandbox_name}
+        hosting={translateUi("Managed by NyxID")}
+        tab={tab}
+        onTabChange={setTab}
+        onClose={onClose}
         actions={
           <div className="flex flex-wrap gap-2">
             {canPause && (
@@ -406,78 +410,228 @@ function RemoteMachineDetailView({
             </Button>
           </div>
         }
-      />
-      <div className="flex flex-wrap items-center gap-2">
-        <Badge variant={statusVariant(machine.resource_state)}>
-          {readable(machine.resource_state)}
-        </Badge>
-        <div
-          role="group"
-          aria-label={translateUi("Enabled capability badges")}
-          className="flex flex-wrap gap-2"
-        >
-          {machine.capabilities?.length ? (
-            machine.capabilities.map((capability) => (
-              <Badge key={capability} variant="secondary">
-                {capabilityLabels[capability]}
-              </Badge>
-            ))
-          ) : (
-            <Badge variant="secondary">{translateUi("Capabilities not reported")}</Badge>
-          )}
-        </div>
-        <Badge variant="secondary">{translateUi("Shared environment")}</Badge>
-        {onClose && (
-          <Button variant="ghost" onClick={onClose}>{translateUi("Back to machines")}</Button>
+        badges={
+          <>
+            <Badge variant={statusVariant(machine.resource_state)}>
+              {readable(machine.resource_state)}
+            </Badge>
+            <div
+              role="group"
+              aria-label={translateUi("Enabled capability badges")}
+              className="flex flex-wrap gap-2"
+            >
+              {machine.capabilities?.length ? (
+                machine.capabilities.map((capability) => (
+                  <Badge key={capability} variant="secondary">
+                    {capabilityLabels[capability]}
+                  </Badge>
+                ))
+              ) : (
+                <Badge variant="secondary">{translateUi("Capabilities not reported")}</Badge>
+              )}
+            </div>
+            <Badge variant="secondary">{translateUi("Shared environment")}</Badge>
+          </>
+        }
+        notice={(title ||
+          notice ||
+          activeOperation ||
+          operationQuery.error ||
+          acceptancePending) && (
+          <section
+            aria-label={translateUi("Current attention")}
+            className="space-y-4 rounded-xl border border-border bg-card p-4"
+          >
+            {title && (
+              <div className="space-y-1">
+                <h3 className="type-card-title">{title}</h3>
+                <p className="text-14 text-muted-foreground">{attention}</p>
+              </div>
+            )}
+            {notice && (
+              <div className="space-y-1 text-14">
+                <p>{notice.message}</p>
+                <a
+                  className="break-all text-primary-text underline"
+                  href={`/assistant/machines?machine=${encodeURIComponent(machineId)}&operation=${encodeURIComponent(notice.operation_id)}`}
+                >{translateUi("View operation ")}{notice.operation_id}
+                </a>
+              </div>
+            )}
+            {acceptancePending && acceptedAction && (
+              <p role="status" className="text-14">
+                {translateUi(readable(acceptedAction))}{translateUi(" request accepted. Waiting for the resource and runtime result.")}</p>
+            )}
+            {activeOperation && (
+              <RemoteMachineOperationCard
+                key={activeOperation.id}
+                operation={activeOperation}
+                machine={machine}
+                accounting={accounting}
+                onRetryAccepted={() => void refreshProgress()}
+                onReview={refreshProgress}
+              />
+            )}
+            {operationQuery.error && (
+              <ErrorBanner
+                message={translateUi("Operation status unavailable. {{value1}}", { value1: operationQuery.error.message })}
+                onRetry={() => void operationQuery.refetch()}
+              />
+            )}
+          </section>
         )}
-      </div>
-      {(title ||
-        notice ||
-        activeOperation ||
-        operationQuery.error ||
-        acceptancePending) && (
-        <section
-          aria-label={translateUi("Current attention")}
-          className="space-y-4 rounded-xl border border-border bg-card p-4"
-        >
-          {title && (
-            <div className="space-y-1">
-              <h3 className="type-card-title">{title}</h3>
-              <p className="text-14 text-muted-foreground">{attention}</p>
-            </div>
-          )}
-          {notice && (
-            <div className="space-y-1 text-14">
-              <p>{notice.message}</p>
-              <a
-                className="break-all text-primary-text underline"
-                href={`/assistant/machines?machine=${encodeURIComponent(machineId)}&operation=${encodeURIComponent(notice.operation_id)}`}
-              >{translateUi("View operation ")}{notice.operation_id}
-              </a>
-            </div>
-          )}
-          {acceptancePending && acceptedAction && (
-            <p role="status" className="text-14">
-              {translateUi(readable(acceptedAction))}{translateUi(" request accepted. Waiting for the resource and runtime result.")}</p>
-          )}
-          {activeOperation && (
-            <RemoteMachineOperationCard
-              key={activeOperation.id}
-              operation={activeOperation}
-              machine={machine}
-              accounting={accounting}
-              onRetryAccepted={() => void refreshProgress()}
-              onReview={refreshProgress}
+        panels={{
+          overview: (
+            <>
+              <section
+                aria-label={translateUi("Independent machine status")}
+                className="grid min-w-0 gap-4 sm:grid-cols-3"
+              >
+                <div className="min-w-0 space-y-1">
+                  <p className="text-13 text-muted-foreground">{translateUi("Execution")}</p>
+                  <p className="type-card-title">
+                    {machine.authorization_state === "active" && canPause
+                      ? translateUi("Runtime authorized")
+                      : translateUi("Execution unavailable")}
+                  </p>
+                  <p className="text-13 text-muted-foreground">{translateUi("Agent and external grants are checked separately.")}</p>
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <p className="text-13 text-muted-foreground">{translateUi("Runtime billing")}</p>
+                  <p className="type-card-title">{accounting.label}</p>
+                  <p className="text-13 text-muted-foreground">
+                    {accounting.detail}
+                  </p>
+                  <Button variant="link" onClick={() => setTab("billing")}>{translateUi("Review billing")}</Button>
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <p className="text-13 text-muted-foreground">{translateUi("Node connection")}</p>
+                  <p className="type-card-title">
+                    {node
+                      ? node.is_connected
+                        ? translateUi("WSS connected")
+                        : translateUi("WSS disconnected")
+                      : translateUi("WSS status unknown")}
+                  </p>
+                  <p className="text-13 text-muted-foreground">{translateUi("Last heartbeat: ")}{time(machine.last_heartbeat_at)}
+                  </p>
+                </div>
+              </section>
+              <DetailSection title={translateUi("Workspace and temporary storage")}>
+                <DetailRow label={translateUi("CPU")} value={`${machine.profile.cpu_millis / 1000} vCPU`} />
+                <DetailRow label={translateUi("Memory")} value={`${machine.profile.memory_mib / 1024} GiB`} />
+                <DetailRow
+                  label={translateUi("Workspace allocation")}
+                  value={`${machine.profile.workspace_gib} GiB`}
+                />
+                <DetailRow
+                  label={translateUi("Temporary capacity policy")}
+                  value="No fixed capacity declared"
+                />
+                <RemoteMachineUsage machineId={machineId} />
+                <details className="text-14">
+                  <summary className="cursor-pointer px-4 py-3 font-medium">{translateUi("Storage and recovery rules")}</summary>
+                  <div className="space-y-3 px-4 py-3 text-muted-foreground">
+                    <p>{translateUi("Temporary storage is managed by the deployment environment. Temporary data may be lost after pause or Pod recreation.")}</p>
+                    <p>{translateUi("If a disk fills, writes and jobs may fail. Disk pressure can evict the Pod. Use an authorized file or shell client to remove unneeded files when available. This fixed profile cannot be expanded; review recovery with the platform operator before irreversible deletion.")}</p>
+                  </div>
+                </details>
+              </DetailSection>
+              <DetailSection title={translateUi("Using this machine")}>
+                <div className="space-y-3 px-4 py-3 text-14 text-muted-foreground">
+                  <p className="font-medium text-foreground">
+                    {machine.specialist_assignment_state
+                      ? {
+                          none: "No specialist assigned",
+                          pending: "Specialist assignment is pending",
+                          assigned: "Specialist assigned",
+                          permissions_required:
+                            "Specialist permissions need configuration",
+                          failed: "Specialist assignment could not be completed",
+                        }[machine.specialist_assignment_state]
+                      : translateUi("Specialist assignment status is unavailable")}
+                  </p>
+                  <p>{translateUi("Agent permissions are configured separately. External OAuth and Agent Key tools remain limited to authorized Commands and Files. All granted clients share the OS user and workspace; file roots do not isolate shell commands.")}</p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button onClick={() => setTab("access")}>{translateUi("Review agent access")}</Button>
+                    {desktopNode &&
+                      (desktopUnavailable ? (
+                        <Button disabled>{translateUi("Watch / Take over desktop")}</Button>
+                      ) : (
+                        <Button asChild>
+                          <Link
+                            to="/assistant/machines/$nodeId/desktop"
+                            params={{ nodeId: desktopNode.id }}
+                          >{translateUi("Watch / Take over desktop")}</Link>
+                        </Button>
+                      ))}
+                  </div>
+                  {desktopUnavailable ? (
+                    <p role="status">{desktopUnavailable}</p>
+                  ) : desktopNode && !desktopNode.machine?.computer_ready ? (
+                    <p role="status">{translateUi("Computer permissions or display unavailable")}</p>
+                  ) : null}
+                </div>
+              </DetailSection>
+              <RemoteMachineTechnicalDetails machine={machine} />
+            </>
+          ),
+          access: (
+            <>
+              {accessPanel ?? (
+                <MachineAgentAccess machineId={machineId} preferredAgentId={machine.specialist_id ?? undefined} />
+              )}
+              <MachineGrantList machineId={machineId} />
+            </>
+          ),
+          jobs: (
+            <RemoteMachineJobs machineId={machineId} />
+          ),
+          confirmations: (
+            <RemoteMachineConfirmations
+              machineId={machineId}
+              confirmationId={confirmationId}
             />
-          )}
-          {operationQuery.error && (
-            <ErrorBanner
-              message={translateUi("Operation status unavailable. {{value1}}", { value1: operationQuery.error.message })}
-              onRetry={() => void operationQuery.refetch()}
-            />
-          )}
-        </section>
-      )}
+          ),
+          billing: (
+            <>
+              <RemoteMachineBilling
+                machineId={machineId}
+                billingState={machine.billing_state}
+              />
+              <RemoteMachineServiceUsage machineId={machineId} />
+            </>
+          ),
+          activity: (
+            <>
+              {node?.machine && !closed && <MachineActivity nodeId={machineId} />}
+              <DetailSection title={translateUi("Lifecycle events")}>
+                <div className="p-4">
+                  <RemoteMachineTimeline machineId={machineId} onOperation={setSelectedOperationId} />
+                </div>
+              </DetailSection>
+            </>
+          ),
+          settings: (
+            <>
+              <RemoteMachinePolicyPanel machine={machine} policy={policy} />
+              <RemoteMachineClientSetup />
+              {!closed && (
+                <GroupedList footer={translateUi("Permanent workspace deletion. Review pending work and accounting before continuing.")}>
+                  <GroupedRow asChild interactive>
+                    <button
+                      type="button"
+                      className="text-destructive"
+                      onClick={() => setReviewAction("delete")}
+                      disabled={machine.resource_state === "deleting"}
+                    >{translateUi("Delete machine")}</button>
+                  </GroupedRow>
+                </GroupedList>
+              )}
+            </>
+          ),
+        }}
+      />
       <RemoteMachinePaidStart
         open={paidResumeOpen && remoteAdmission}
         onOpenChange={setPaidResumeOpen}
@@ -488,161 +642,6 @@ function RemoteMachineDetailView({
           void query.refetch();
         }}
       />
-      <Tabs
-        value={tab}
-        onValueChange={async (value) => {
-          if (!draftGuard || (await draftGuard.confirmDiscard())) setTab(value);
-        }}
-        className="min-w-0"
-      >
-        <TabsList
-          className="w-full justify-start"
-          aria-label={translateUi("Machine detail sections")}
-        >
-          <TabsTrigger value="overview">{translateUi("Overview")}</TabsTrigger>
-          <TabsTrigger value="access">{translateUi("Access")}</TabsTrigger>
-          <TabsTrigger value="jobs">{translateUi("Jobs")}</TabsTrigger>
-          <TabsTrigger value="confirmations">{translateUi("Confirmations")}</TabsTrigger>
-          <TabsTrigger value="billing">{translateUi("Billing")}</TabsTrigger>
-          <TabsTrigger value="timeline">{translateUi("Events")}</TabsTrigger>
-          <TabsTrigger value="policy">{translateUi("Settings and rules")}</TabsTrigger>
-        </TabsList>
-        <TabsContent value="overview" className="mt-6 space-y-6">
-          <section
-            aria-label={translateUi("Independent machine status")}
-            className="grid min-w-0 gap-4 sm:grid-cols-3"
-          >
-            <div className="min-w-0 space-y-1">
-              <p className="text-13 text-muted-foreground">{translateUi("Execution")}</p>
-              <p className="type-card-title">
-                {machine.authorization_state === "active" && canPause
-                  ? translateUi("Runtime authorized")
-                  : translateUi("Execution unavailable")}
-              </p>
-              <p className="text-13 text-muted-foreground">{translateUi("Agent and external grants are checked separately.")}</p>
-            </div>
-            <div className="min-w-0 space-y-1">
-              <p className="text-13 text-muted-foreground">{translateUi("Runtime billing")}</p>
-              <p className="type-card-title">{accounting.label}</p>
-              <p className="text-13 text-muted-foreground">
-                {accounting.detail}
-              </p>
-              <Button variant="link" onClick={() => setTab("billing")}>{translateUi("Review billing")}</Button>
-            </div>
-            <div className="min-w-0 space-y-1">
-              <p className="text-13 text-muted-foreground">{translateUi("Node connection")}</p>
-              <p className="type-card-title">
-                {node
-                  ? node.is_connected
-                    ? translateUi("WSS connected")
-                    : translateUi("WSS disconnected")
-                  : translateUi("WSS status unknown")}
-              </p>
-              <p className="text-13 text-muted-foreground">{translateUi("Last heartbeat: ")}{time(machine.last_heartbeat_at)}
-              </p>
-            </div>
-          </section>
-          <DetailSection title={translateUi("Workspace and temporary storage")}>
-            <DetailRow
-              label={translateUi("Workspace allocation")}
-              value={`${machine.profile.workspace_gib} GiB`}
-            />
-            <DetailRow
-              label={translateUi("Temporary capacity policy")}
-              value="No fixed capacity declared"
-            />
-            <RemoteMachineUsage machineId={machineId} />
-            <details className="text-14">
-              <summary className="cursor-pointer px-4 py-3 font-medium">{translateUi("Storage and recovery rules")}</summary>
-              <div className="space-y-3 px-4 py-3 text-muted-foreground">
-                <p>{translateUi("Temporary storage is managed by the deployment environment. Temporary data may be lost after pause or Pod recreation.")}</p>
-                <p>{translateUi("If a disk fills, writes and jobs may fail. Disk pressure can evict the Pod. Use an authorized file or shell client to remove unneeded files when available. This fixed profile cannot be expanded; review recovery with the platform operator before irreversible deletion.")}</p>
-              </div>
-            </details>
-          </DetailSection>
-          <DetailSection title={translateUi("Using this machine")}>
-            <div className="space-y-3 px-4 py-3 text-14 text-muted-foreground">
-              <p className="font-medium text-foreground">
-                {machine.specialist_assignment_state
-                  ? {
-                      none: "No specialist assigned",
-                      pending: "Specialist assignment is pending",
-                      assigned: "Specialist assigned",
-                      permissions_required:
-                        "Specialist permissions need configuration",
-                      failed: "Specialist assignment could not be completed",
-                    }[machine.specialist_assignment_state]
-                  : translateUi("Specialist assignment status is unavailable")}
-              </p>
-              <p>{translateUi("Agent permissions are configured separately. External OAuth and Agent Key tools remain limited to authorized Commands and Files. All granted clients share the OS user and workspace; file roots do not isolate shell commands.")}</p>
-              <div className="flex flex-wrap gap-2">
-                <Button onClick={() => setTab("access")}>{translateUi("Review agent access")}</Button>
-                {desktopNode &&
-                  (desktopUnavailable ? (
-                    <Button disabled>{translateUi("Watch / Take over desktop")}</Button>
-                  ) : (
-                    <Button asChild>
-                      <Link
-                        to="/assistant/machines/$nodeId/desktop"
-                        params={{ nodeId: desktopNode.id }}
-                      >{translateUi("Watch / Take over desktop")}</Link>
-                    </Button>
-                  ))}
-              </div>
-              {desktopUnavailable ? (
-                <p role="status">{desktopUnavailable}</p>
-              ) : desktopNode && !desktopNode.machine?.computer_ready ? (
-                <p role="status">{translateUi("Computer permissions or display unavailable")}</p>
-              ) : null}
-            </div>
-          </DetailSection>
-          <RemoteMachineTechnicalDetails machine={machine} />
-        </TabsContent>
-        <TabsContent value="access" className="mt-6 space-y-6">
-          {accessPanel ?? (
-            <RemoteMachineAgentAccess machineId={machineId} node={node} preferredAgentId={machine.specialist_id ?? undefined} />
-          )}
-          <MachineGrantList machineId={machineId} />
-        </TabsContent>
-        <TabsContent value="jobs" className="mt-6">
-          <RemoteMachineJobs machineId={machineId} />
-        </TabsContent>
-        <TabsContent value="confirmations" className="mt-6">
-          <RemoteMachineConfirmations
-            machineId={machineId}
-            confirmationId={confirmationId}
-          />
-        </TabsContent>
-        <TabsContent value="billing" className="mt-6 space-y-6">
-          <RemoteMachineBilling
-            machineId={machineId}
-            billingState={machine.billing_state}
-          />
-          <RemoteMachineServiceUsage machineId={machineId} />
-        </TabsContent>
-        <TabsContent value="timeline" className="mt-6">
-          <RemoteMachineTimeline
-            machineId={machineId}
-            onOperation={setSelectedOperationId}
-          />
-        </TabsContent>
-        <TabsContent value="policy" className="mt-6 space-y-8">
-          <RemoteMachinePolicyPanel machine={machine} policy={policy} />
-          <RemoteMachineClientSetup />
-          {!closed && (
-            <GroupedList footer={translateUi("Permanent workspace deletion. Review pending work and accounting before continuing.")}>
-              <GroupedRow asChild interactive>
-                <button
-                  type="button"
-                  className="text-destructive"
-                  onClick={() => setReviewAction("delete")}
-                  disabled={machine.resource_state === "deleting"}
-                >{translateUi("Delete machine")}</button>
-              </GroupedRow>
-            </GroupedList>
-          )}
-        </TabsContent>
-      </Tabs>
       {selectedOperationId && (
         <Dialog
           open
@@ -691,7 +690,7 @@ function RemoteMachineDetailView({
           onReload={() => void query.refetch()}
         />
       )}
-    </div>
+    </>
   );
 }
 

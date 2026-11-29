@@ -311,6 +311,8 @@ export async function installMachineMock(
         nodes: state.machine.resource_state === "deleted" ? [] : [node()],
       };
     else if (path === `/nodes/${machineId}`) body = node();
+    else if (path === `/machines/${machineId}/activity`)
+      body = { machine_name: state.machine.name, entries: [], agents: [], next_cursor: null };
     else if (path === `/remote-machines/${machineId}/usage`)
       body = {
         available: false,
