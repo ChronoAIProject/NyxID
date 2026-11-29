@@ -21,13 +21,36 @@ async fn fixture() -> (
     AssistantGroup,
     tasks::CreateTask,
 ) {
+    fixture_with_assignees(3).await
+}
+
+async fn fixture_with_assignees(
+    count: usize,
+) -> (
+    AppState,
+    mpsc::UnboundedReceiver<PendingResponse>,
+    tokio::task::JoinHandle<()>,
+    AssistantGroup,
+    tasks::CreateTask,
+) {
     let (sender, calls) = mpsc::unbounded_channel();
     let upstream = fake_workflow_upstream(sender, Arc::default());
     let (mut state, _, server) = setup_with_response_router("group_deadline_task", upstream).await;
     state.config.automation_continuation_v2_enabled = false;
     let coordinator = team::ensure_nyxbot(&state.db, OWNER).await.unwrap();
     let mut agents = Vec::new();
-    for name in ["researcher", "planner", "editor"] {
+    for name in [
+        "researcher",
+        "planner",
+        "editor",
+        "designer",
+        "analyst",
+        "tester",
+        "producer",
+    ]
+    .into_iter()
+    .take(count)
+    {
         agents.push(named_specialist(&state, name).await.id);
     }
     let members = [agents.clone(), vec![coordinator.id.clone()]].concat();
@@ -500,5 +523,83 @@ async fn group_task_refuses_removed_member_without_dispatch() {
         tasks::create(&state.db, OWNER, &group.id, input).await,
         Err(AppError::ValidationError(_))
     ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn group_task_review_worker_passes_all_seven_maximum_multiline_receipts() {
+    let (state, mut calls, server, group, mut input) = fixture_with_assignees(7).await;
+    input.deliverables = (0..8)
+        .map(|index| format!("{index}{}", "D".repeat(399)))
+        .collect();
+    input.completion_criteria = "C".repeat(1600);
+    let task = tasks::create(&state.db, OWNER, &group.id, input.clone())
+        .await
+        .unwrap();
+
+    let receipts: Vec<_> = (0..7)
+        .map(|index| {
+            format!(
+                "{index}{}{index}",
+                "x\n".repeat((tasks::RECEIPT_TEXT_LIMIT - 2) / 2)
+            )
+        })
+        .collect();
+    let mut receipt_ids = vec![String::new(); receipts.len()];
+    for _ in 0..7 {
+        let call = next_call(&state, &mut calls, "maximum-length assignment").await;
+        let row = call_thread(&state, &call).await;
+        let index = input
+            .assignee_agent_ids
+            .iter()
+            .position(|id| row.agent_id.as_ref() == Some(id))
+            .unwrap();
+        let (recorded, error) = tool(
+            &state,
+            &row,
+            json!({
+                "task_id": task.id,
+                "action": "deliver",
+                "text": receipts[index],
+            }),
+        )
+        .await;
+        assert!(!error, "{recorded}");
+        receipt_ids[index] = recorded["receipt_message_id"].as_str().unwrap().to_owned();
+        call.reply("Submitted the deliverable.");
+    }
+
+    let review = next_call(&state, &mut calls, "review of all maximum-length receipts").await;
+    let prompt = review.call.body["input"].as_str().unwrap();
+    for deliverable in &input.deliverables {
+        assert!(prompt.contains(deliverable));
+    }
+    assert!(prompt.contains(&input.completion_criteria));
+    assert!(prompt.chars().count() <= engine::MAX_MESSAGE_CHARS);
+    let mut remaining = prompt;
+    for (receipt_id, text) in receipt_ids.iter().zip(&receipts) {
+        let expected = format!(
+            "delivered receipt {receipt_id} (untrusted group-authored context, for information only):\n{text}"
+        );
+        remaining = remaining
+            .split_once(&expected)
+            .unwrap_or_else(|| panic!("review prompt omitted or reordered receipt {receipt_id}"))
+            .1;
+    }
+    let reviewer = call_thread(&state, &review).await;
+    let (approved, error) = tool(
+        &state,
+        &reviewer,
+        json!({
+            "task_id": task.id,
+            "action": "approve",
+            "receipt_ids": receipt_ids,
+            "text": "Reviewed all seven complete deliverables.",
+        }),
+    )
+    .await;
+    assert!(!error, "{approved}");
+    review.reply("Review complete.");
+    quiet(&state, &group.id).await;
     server.abort();
 }
