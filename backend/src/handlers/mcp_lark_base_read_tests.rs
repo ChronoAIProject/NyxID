@@ -407,7 +407,7 @@ async fn scheduled_specialist_reads_two_attachments_under_one_run_budget() {
         assistant_team_service as team, trigger_schedule as schedules, trigger_service,
     };
     use axum::{
-        Router,
+        Json, Router,
         extract::State,
         response::{Sse, sse::Event},
         routing::post,
@@ -469,6 +469,7 @@ async fn scheduled_specialist_reads_two_attachments_under_one_run_budget() {
     async fn model_callback(
         State(u): State<Arc<BaseFixture>>,
         headers: axum::http::HeaderMap,
+        Json(request): Json<Value>,
     ) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
         let mut key_header = axum::http::HeaderMap::new();
         let bearer = headers["authorization"].to_str().unwrap();
@@ -496,13 +497,20 @@ async fn scheduled_specialist_reads_two_attachments_under_one_run_budget() {
             assert_eq!(value["result"]["isError"], false, "{value}");
             assert_eq!(payload(&value)["text"], FILE_TEXT);
         }
+        let session = format!("conv_{}", Uuid::new_v4().simple());
+        let response = format!("resp_{}_{}", &session[5..], Uuid::new_v4().simple());
+        let mut events = Vec::new();
+        if request["background"] == true {
+            let created = json!({"type":"response.created","sequence_number":0,
+                "response":{"id":response,"conversation":{"id":session}}});
+            events.push(Ok(Event::default().data(created.to_string())));
+        }
         let result = json!({"type":"response.completed","sequence_number":1,
-            "response":{"id":"resp_reader_schedule","conversation":{"id":"conv_reader_schedule"},
+            "response":{"id":response,"conversation":{"id":session},
                 "status":"completed","output":[{"type":"message","role":"assistant",
                     "content":[{"type":"output_text","text":"Two synthetic attachments read."}]}]}});
-        Sse::new(futures::stream::iter([Ok(
-            Event::default().data(result.to_string())
-        )]))
+        events.push(Ok(Event::default().data(result.to_string())));
+        Sse::new(futures::stream::iter(events))
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
