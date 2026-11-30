@@ -243,3 +243,19 @@ verdict is **APPROVED — no remaining actionable findings**. The record contain
 all 17 dispositions, follow-up corrections and final validation evidence; the
 [change guide](2026-11-28-agent-details-change-guide.md#machine-ux-follow-up--2026-11-30)
 explains the resulting organization with current committed captures.
+
+
+## Additional Opus 5.5 completeness review
+
+A fresh Claude Opus 5.5 reviewer independently checked the implementation and
+backend contracts, ran 346 focused tests across 15 suites, and reproduced the
+coordinated-save, revision, conflict and navigation paths in the fixture browser.
+The primary corrected the remaining findings and updated the governing machine
+and frontend contracts. Opus re-reviewed the source and documentation and returned
+**APPROVE**. The final primary gate is 515 tests across 20 suites and 25 Chromium
+scenarios, plus production build/TypeScript, lint/typography/i18n and independent
+wizard freshness verification. The [remediation record](2026-11-30-machine-ux-remediation.md#additional-independent-opus-55-review)
+contains the individual findings, resolutions and evidence. The creation menu
+uses one modal owner, restores its opener only on cancellation and leaves successful
+navigation focus to the destination. Opus separately verified 116 creation tests
+and the keyboard/pointer behavior before its final approval.

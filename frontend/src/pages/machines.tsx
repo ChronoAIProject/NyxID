@@ -160,6 +160,7 @@ function MachinesContent() {
         (node.owner.kind === "org" && adminOrgs.has(node.owner.id))),
   );
   const selected = machines.find((node) => node.id === selectedId);
+  const knownSelfHosted = (nodes.data ?? []).some(node => node.id === selectedId && node.machine && node.metadata?.provisioning_source !== "remote_machine" && !hostedIds.has(node.id));
   const selectedRemote = hostedMachines.find(
     (machine) => machine.node_id === selectedId,
   );
@@ -170,6 +171,7 @@ function MachinesContent() {
     (selectedId &&
     selectedId === search.machine &&
     !selected &&
+    !knownSelfHosted &&
     !nodes.isPending
       ? selectedId
       : undefined);
@@ -246,6 +248,7 @@ function MachinesContent() {
             )}
           </section>
           <h3 className="type-card-title">{translateUi("Self-hosted machines")}</h3>
+          {knownSelfHosted && !selected ? <p role="status" className="type-secondary text-text-tertiary">{translateUi("This machine is available to you, but its settings require the owner or an organization admin.")}</p> : null}
           {nodes.isPending || orgs.isPending ? (
             <p role="status">{translateUi("Loading machines…")}</p>
           ) : null}

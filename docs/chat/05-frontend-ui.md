@@ -19,10 +19,15 @@ Instructions, approval override and channel progress retain independent drafts a
 
 Machine assignments link to the nested workspace/capability editor; machine rows
 show assignment, mode, enabled tools and pending updates. `details=grants` accepts
-`machine=<node>` to reveal that editor. Machine-local saved-logins controls show
+`machine=<node>` to reveal that editor. Machine and channel-connection targets
+survive latest-conversation adoption when an agent link opens from a fresh page.
+Machine-local saved-logins controls show
 inherited, none and explicit choices, with specialist-grant and organization
 boundaries and separated-browser reset disclosure. Capability drafts survive
-refresh failures and external revision changes; a blocked draft names its machine
+refresh failures and external revision changes. Revisions with unchanged machine
+permissions and authority retain drafts and adopt the new revision; changed
+permissions require explicit recovery. The initial machine link is consumed once,
+so returning to Access after Back does not reopen it. A blocked draft names its machine
 and provides inline refresh/reload. Saves adopt the server-accepted values and
 revision. Owner mode requests link to the returned approval card and retain their
 independent owner approval path. See [Machine nodes](../MACHINE_NODES.md#shared-machines-action-cards-and-activity)
@@ -41,6 +46,12 @@ Register a bot inside Agent details keeps the selected agent and retained drafts
 Search uses translated static labels, full or compact accessible prompts and breadcrumbs, including the Agent memory label. User-provided names, note text and skill titles remain verbatim. Section help caches only its finite static reverse lookup and refreshes when language or catalogs change.
 
 The assistant page presents one continuous transcript, an anchored composer, and a conversation sidebar. Network and stream states change the same surface in place; loading, thinking, streaming, terminal, and recovery states do not replace the application shell.
+
+The sidebar creation menu opens modal agent and crew dialogs without retaining
+a separate background pointer lock after they close. Keyboard focus enters the
+dialog’s first control. Cancel or Escape returns focus to its Create opener in
+the expanded sidebar, compact rail or mobile drawer. Successful creation leaves
+focus to the destination instead of restoring the opener during navigation.
 
 The NyxBot sidebar lists visible personal and organization specialists, with
 their activity and pending-request indicators. This roster is account-wide;

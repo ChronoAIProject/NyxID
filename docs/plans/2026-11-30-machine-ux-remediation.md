@@ -3,8 +3,8 @@
 - **Date:** 2026-11-30
 - **Scope:** Machine assignment, capability editing, saved logins, W9.4 separation (`selection_required` / `separated` / `shared_legacy`) and owner-card approval, save/discard/refresh/error lifecycles, mobile hierarchy, settings navigation, localization, and specialist filtering.
 - **Ownership:** AGY Neon `gemini-4-neon-xhigh` produced the independent source audit. The primary implemented and personally verified the corrections.
-- **Final review:** Neon re-reviewed the initial corrections, identified four follow-ups and three polish items, then re-reviewed their corrections and returned **APPROVED — source converged with no remaining actionable findings**. No provider commands or browser tests were run; the primary owns the test/build/browser evidence below.
-- **Verification Method Note:** `run_command` failed on every invocation due to host harness hook `jsonhook__heca-antigravity-hook_PreToolUse_0_0` (`signal: killed`), blocking live `git diff` and `rg`. Per guardrails, no workaround or bypass was attempted; independent verification was performed directly against the current working-tree source, backend handlers/services, schemas, locale catalogs, and unit tests via native `read_file`.
+- **Final review:** Neon approved its source correction rounds. A subsequent independent Opus 5.5 review approved the additional corrections and final documentation; its independent tests and browser probes are recorded below. The primary implemented the fixes and owns the final integration/build/browser checks.
+- **Verification method:** Neon independently inspected source, backend contracts, catalogs and regression coverage. The primary performed automated and visual checks.
 
 
 ## Final disposition and validation
@@ -41,16 +41,20 @@ finish desktop/accounting/residual-warning translation.
 
 Primary validation on the final product source:
 
-- **376 tests passed across 16 suites** in `/tmp/machine-ux-final-unit.log`.
-- **14/14 Chromium scenarios passed** in `/tmp/machine-ux-final-browser.log`;
+- **515 tests passed across 20 suites** in `/tmp/agent-details-opus-final-unit3.log`.
+- **25/25 Chromium scenarios passed** in `/tmp/agent-details-opus-final-browser3.log`;
   English 390/1280 and Chinese 390 flows include exact-machine deep-link, nested
   login search reopen/focus, login scope review/save, owner-card handoff, draft
-  retention/recovery, registration, connection and existing persona persistence.
+  retention/recovery, registration, connection, persona persistence and creation
+  focus in the expanded sidebar, compact rail and mobile drawer.
+- The existing creation/display-name/persona browser case also passed **10/10
+  repeat runs** after the handoff correction
+  (`/tmp/agent-details-opus-persona-repeat-final.log`).
 - Final lint: **0 errors / 58 pre-existing warnings**; typography and i18n guards
-  passed (`/tmp/machine-ux-final-lint.log`). No new warning remains.
+  passed (`/tmp/agent-details-opus-final-lint3.log`). No new warning remains.
 - Production build and TypeScript passed, including credential-accept,
-  mock-footprint and **92 public pages** (`/tmp/machine-ux-packaged-build.log`).
-- The final 376-test integration includes revealing a linked tab after
+  mock-footprint and **92 public pages** (`/tmp/agent-details-opus-final-build3.log`).
+- The final integration includes revealing a linked tab after
   asynchronous detail loading. The active-tab effect follows both the selection
   and the availability of the loaded machine.
 - The CLI wizard was rebuilt and its **216-module** source closure independently
@@ -58,10 +62,6 @@ Primary validation on the final product source:
 - Current guide captures are committed assets from fictional local fixtures.
   No authenticated production data or writes were used.
 
-The production-connected preview health returned 200; unauthenticated account
-read returned 401. The production-connected local preview remains `http://127.0.0.1:4614/assistant`.
-It uses the existing Vite proxy to `https://api.nyxid.ai`; the user authenticates
-and compares their own settings. Automated validation uses isolated local fixtures.
 
 ---
 
@@ -495,9 +495,41 @@ and compares their own settings. Automated validation uses isolated local fixtur
 From `frontend/`:
 
 ```sh
-npm test -- src/components/assistant/machine-capabilities.test.tsx src/components/assistant/machine-grant-picker.test.tsx src/components/assistant/nyxbot-agent-details.test.tsx src/components/machines/remote-machine-agent-access.test.tsx src/components/machines/remote-machine-detail.test.tsx src/components/machines/remote-machine-create.test.tsx src/components/shared/machine-settings.test.tsx src/components/shared/machine-isolation.test.tsx src/pages/machines.test.tsx src/pages/machine-setup.test.tsx src/hooks/use-machine-access.test.tsx src/hooks/use-machines.test.tsx src/hooks/use-machine-desktops.test.tsx src/lib/drawer-search.test.tsx src/lib/assistant/search.test.ts src/components/ui/grouped-form.test.tsx
-./node_modules/.bin/playwright test e2e/agent-details.spec.ts e2e/agent-connections.spec.ts e2e/nyxagent.spec.ts --grep 'Agent details retains|registration returns|Agent Details groups|Add context keeps|agents get a display name and persona|Find skills keeps|Machine access keeps|Machine login scope' --output=/tmp/agent-machine-ux-browser-results
+npm test -- src/components/assistant/assistant-chat-page.details.test.tsx src/components/assistant/machine-capabilities.test.tsx src/components/assistant/machine-grant-picker.test.tsx src/components/assistant/nyxbot-agent-details.test.tsx src/components/machines/remote-machine-agent-access.test.tsx src/components/machines/remote-machine-detail.test.tsx src/components/machines/remote-machine-create.test.tsx src/components/shared/machine-settings.test.tsx src/components/shared/machine-isolation.test.tsx src/pages/machines.test.tsx src/pages/machine-setup.test.tsx src/hooks/use-machine-access.test.tsx src/hooks/use-machines.test.tsx src/hooks/use-machine-desktops.test.tsx src/lib/drawer-search.test.tsx src/lib/assistant/search.test.ts src/components/ui/grouped-form.test.tsx src/components/assistant/assistant-sidebar.test.tsx src/components/assistant/nyxbot-agent-forms.test.tsx src/components/assistant/nyxbot-group-forms.test.tsx
+./node_modules/.bin/playwright test e2e/agent-details.spec.ts e2e/agent-connections.spec.ts e2e/nyxagent.spec.ts --grep 'Agent details retains|registration returns|Agent Details groups|Add context keeps|agents get a display name and persona|Find skills keeps|Machine access keeps|Machine login scope|Machine assignment and capability drafts|Creation returns|Creation keeps|mobile drawer: a crew' --output=/tmp/agent-machine-ux-browser-results
+./node_modules/.bin/playwright test e2e/nyxagent.spec.ts --grep 'agents get a display name and persona' --repeat-each=10 --output=/tmp/agent-creation-repeat-results
 npm run lint
 npm run build
 npm run build:wizard
 ```
+
+
+## Additional independent Opus 5.5 review
+
+After Neon’s review, the user requested a separate Opus 5.5 completeness check.
+Claude Opus 5.5 independently reviewed the source and backend contracts, ran
+**346 tests across 15 focused suites**, checked touched-source ESLint and locale
+coverage, and exercised fictional browser probes against the local mock preview.
+The primary implemented and personally verified the corrections below. After
+rechecking the source and final specification updates, Opus returned **APPROVE**,
+with no remaining product or documentation findings.
+
+| Finding | Final correction and evidence |
+| --- | --- |
+| Coordinated grants save advanced the agent-wide machine revision and blocked its own capability draft. | Compare the saved machine permissions and authority, retain dirty values and adopt a newer equivalent revision. Actual capability, login, mode or ceiling changes retain the conflict lock. Unit and 390/1280 browser regressions verify both PUTs and the accepted revision. |
+| Accepted capability cache updates briefly produced a false conflict during awaited readback. | Pending writes do not present their own accepted update as a stale draft. The reviewer verified this with a delayed GET; browser coverage watches for transient false alerts. |
+| Returning to Access reopened an exact-machine page after Back. | Keep the initial machine target stable across tab selection and consume its reveal once. Reviewer browser probes and retained-page tests cover Back → Overview → Access. |
+| Fresh machine/connection links dropped their nested targets during latest-thread adoption. | Preserve both targets in canonical replacement and dependencies. New regressions failed before the correction and passed after; the reviewer also verified fresh machine links in the browser. |
+| Owner approval of an unassigned machine could also assign it and grant available capabilities without explaining this. | Explain membership and the precise backend ceiling-snapshot condition before the request; document it in Machine nodes. |
+| A login removed from specialist grants remained selected on a machine and caused unrelated saves to fail. | Retain the known inventory label, identify revoked entries, block saving with recovery guidance and keep removal usable with Browser off. Organization agents have a stale-personal-login removal action. Unit and en/zh-CN/zh-TW browser coverage exercise recovery. |
+| Member-visible self-hosted links could be mistaken for remote tombstones. | Known self-hosted IDs show their maintenance-status notice instead of a remote detail sheet. The role regression verifies the boundary. |
+| Read-only cached machine names did not update when the cache changed. | Subscribe through a disabled node query; the renamed cache entry updates without a network read. |
+| Duplicate error banners, misleading empty-state creation guidance, inconsistent Chinese terms and missing dynamic fallback translations. | One retryable agent-read error; eligibility-specific empty state; established Chinese specialist terms; all fixed fallback strings in both Chinese catalogs. |
+| Creation menu and modal dialogs could retain a pointer lock, and restoring the opener after success stole destination focus. | Use a non-modal creation menu, suppress its close autofocus while opening a dialog, restore the recorded opener only on cancellation, and prevent delayed success restoration. Both dialogs invoke submit handlers inside event/save closures. Expanded/rail/mobile Escape, agent/crew success and mobile crew creation browser checks pass; the reviewer independently verified behavior and 116 creation tests. |
+| Publication details lagged final behavior and verification. | Update the governing revision/approval/login/member contracts, final counts and guide; remove local preview-session addresses and internal provider diagnostics from published documentation. |
+
+Final primary checks: **515 tests / 20 suites**, **25 Chromium scenarios**,
+production build with TypeScript, credential/public/mock gates and 92 public pages,
+and lint with zero errors and 58 existing warnings. Typography and i18n passed.
+The embedded wizard source closure remains unchanged by these follow-up source
+files and is independently verified against its committed hash.

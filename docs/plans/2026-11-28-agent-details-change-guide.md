@@ -46,10 +46,20 @@ shows inherited, none or selected access and lets personal agents choose eligibl
 logins. Specialist choices stay within the agent's saved grants; organization
 agents cannot use personal logins. The UI states that changing a separated
 machine's logins resets its browser profile and signs out its browser sessions.
-A login can still be removed while Secure browser is off.
+A login can still be removed while Secure browser is off. If a specialist loses
+an agent-level login grant, its machine picker retains the known label and asks
+for removal before saving. Owner approval of an unassigned workspace also assigns
+the machine, with available-tool grants disclosed when the server uses that
+snapshot. Organization members get a truthful maintenance-status notice for known
+self-hosted machines they cannot manage.
 
-Saving uses the server-accepted values and revision. Refresh errors and newer
-external revisions keep edits visible and expose recovery inside the nested page.
+Saving uses the server-accepted values and revision. Revision changes that leave
+the machine’s saved permissions and authority unchanged retain the draft and
+adopt the new revision, so assignment and capability drafts save together. Actual
+permission changes and refresh failures retain edits and expose recovery inside
+the nested page. A pending save does not announce its own accepted update as a
+conflict. Fresh machine and channel links survive adoption of the latest
+conversation, and leaving a linked machine with Back consumes its initial reveal.
 The pinned summary names the affected machine and explains blocked changes.
 Inventory states distinguish loading, failed read and confirmed absence, with
 Retry available even when editing is disabled. Saved-login rows include origin,
@@ -136,7 +146,7 @@ The original Agent details verification after rebasing onto `dev` includes **487
 
 The current behavior contracts are documented in [Agent details](../chat/05-frontend-ui.md#agent-details), [progress replies](../chat/09-nyxbot-orchestrator.md#progress-replies-during-external-checks) and [Telegram setup](../TELEGRAM_NEW.md#what-the-customer-sees).
 
-The 2026-11-30 machine follow-up passed **376 tests / 16 suites**, **14 Chromium
+The 2026-11-30 machine follow-up passed **515 tests / 20 suites**, **25 Chromium
 scenarios**, production build/TypeScript and the credential/public/mock gates,
 and lint/typography/i18n checks. Neon performed source review; the primary performed
 the automated and visual checks. The remediation record links each result to its
@@ -144,5 +154,24 @@ scope and keeps the original findings with their final dispositions.
 
 The final integration includes the hosted-tab loading regression. The
 embedded CLI wizard was rebuilt and its 216-module source hash independently
-verified. The production-connected preview is available locally at
-`http://127.0.0.1:4614/assistant`; sign in normally to compare your settings.
+verified.
+
+
+## Additional Opus 5.5 review
+
+A fresh **Claude Opus 5.5** review independently challenged completeness after the
+Neon review and returned **APPROVE** after the corrections and final documentation
+updates. It reproduced and rechecked coordinated assignment/capability saving,
+false conflict feedback during readback, revision-only rebasing, genuine permission
+conflicts, exact-machine navigation and fresh-link adoption in Chromium. It also
+checked owner-request consequences, revoked-login recovery, organization-member
+machine links, cache-only read-only labels, empty/error states and Chinese copy.
+It also checked the creation menu/dialog handoff: cancellation restores the opener,
+success does not pull focus back, and closing leaves no background pointer lock.
+Its independent focused runs passed **346 tests / 15 suites** for the machine
+review and **116 tests / 3 suites** for creation; no-cache lint on all 20 changed
+TypeScript files passed. The primary fixed the findings and completed the final **515-test / 20-suite** integration and
+**25-scenario** browser checks. The remediation record distinguishes the reviewer’s
+checks from the primary’s verification. The existing creation/display-name/persona
+browser case also passed **10 consecutive repeat runs** after the focus and
+pointer handoff correction.

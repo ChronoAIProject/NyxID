@@ -401,6 +401,10 @@ test("agents get a display name and persona, shown with their @handle everywhere
   await expect(composerInput(page)).toHaveAttribute("data-placeholder", "Message Luna");
   await expect(nav(page).getByRole("button", { name: "Luna (@writer), specialist, Idle" })).toBeVisible();
 
+  await expect(dialog).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => document.body.style.pointerEvents)).not.toBe("none");
+  await expect(nav(page).getByRole("button", { name: "Create new agent", exact: true })).not.toBeFocused();
+
   // The drawer edits both; they persist.
   await page.getByRole("button", { name: "Agent details", exact: true }).and(page.getByTitle("Agent details", { exact: true })).click();
   const profile = page.getByRole("dialog", { name: "Agent details" }).getByRole("form", { name: "Profile" });

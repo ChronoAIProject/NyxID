@@ -10,15 +10,15 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MachineCapabilities, MachineCapabilityForm } from "./machine-capabilities";
 import type { MachineAccess } from "@/schemas/machine-access";
-const { save, contextSave, feature, query } = vi.hoisted(() => ({ save: vi.fn(), contextSave: vi.fn(), feature: vi.fn(), query: vi.fn() }));
+const { save, contextSave, feature, query, saving } = vi.hoisted(() => ({ save: vi.fn(), contextSave: vi.fn(), feature: vi.fn(), query: vi.fn(), saving: { current: false } }));
 const { loginQuery } = vi.hoisted(() => ({ loginQuery: vi.fn() }));
 vi.mock("@/hooks/use-saved-logins", () => ({ useSavedLogins: loginQuery }));
 vi.mock("@/hooks/use-nodes", () => ({ useNodes: () => ({ data: [] }) }));
 vi.mock("@/hooks/use-feature-flag", () => ({ useFeature: feature }));
-vi.mock("@/hooks/use-machine-access", () => ({ useMachineAccess: query, useSetMachineAccess: () => ({ mutateAsync: save, isPending: false }), useRequestMachineContext: () => ({ mutateAsync: contextSave, isPending: false, isSuccess: false }) }));
+vi.mock("@/hooks/use-machine-access", () => ({ useMachineAccess: query, useSetMachineAccess: () => ({ mutateAsync: save, isPending: saving.current }), useRequestMachineContext: () => ({ mutateAsync: contextSave, isPending: false, isSuccess: false }) }));
 const off = { shell: false, files: false, browser: false, computer: false, developer_browser: false };
 const machine: MachineAccess = { node_id: "node", name: "Work Mac", revision: 3, protocol_v2: true, can_edit: true, capabilities: off, ceiling: { shell: true, files: true, browser: true, computer: true, developer_browser: true }, legacy: false, saved_login_ids: null, separated: { available: true, landlock_abi: 6, reason: null } };
-beforeEach(() => { vi.clearAllMocks(); loginQuery.mockReturnValue({ data: [{ id: "login-a", label: "Work account", allowed_origins: ["https://example.com"], username_hint: "a***" }, { id: "login-b", label: "Other account", allowed_origins: ["https://other.example.com"] }] }); feature.mockReturnValue(true); query.mockReturnValue({ data: [machine] }); save.mockImplementation(async ({selection}) => [{ ...machine, revision: selection.expected_revision + 1, capabilities: selection.capabilities, saved_login_ids: selection.saved_login_ids }]); contextSave.mockResolvedValue({ status: "pending", conversation_id: "conv-1", acknowledgement_id: "11111111-1111-4111-8111-111111111111", message: "Owner approval requested" }); });
+beforeEach(() => { vi.clearAllMocks(); saving.current = false; loginQuery.mockReturnValue({ data: [{ id: "login-a", label: "Work account", allowed_origins: ["https://example.com"], username_hint: "a***" }, { id: "login-b", label: "Other account", allowed_origins: ["https://other.example.com"] }] }); feature.mockReturnValue(true); query.mockReturnValue({ data: [machine] }); save.mockImplementation(async ({selection}) => [{ ...machine, revision: selection.expected_revision + 1, capabilities: selection.capabilities, saved_login_ids: selection.saved_login_ids }]); contextSave.mockResolvedValue({ status: "pending", conversation_id: "conv-1", acknowledgement_id: "11111111-1111-4111-8111-111111111111", message: "Owner approval requested" }); });
 describe("machine capability editor", () => {
   it("keeps configured headless shared work usable and separates setup diagnostics", () => {
     render(<MachineCapabilityForm machine={{ ...machine, mode: "shared_legacy", legacy: true,
@@ -334,7 +334,7 @@ it("reveals a linked machine and makes assignment and permission state visible",
 
 it("lets owners remove a revoked login while Secure browser is off", async () => {
   render(<MachineCapabilityForm machine={{ ...machine, mode: "separated", saved_login_ids: ["revoked-login"], ceiling: off }} agent={personalAgent} agentId="agent" />);
-  const obsolete = screen.getByRole("checkbox", { name: "revoked-login (unavailable)" });
+  const obsolete = screen.getByRole("checkbox", { name: /revoked-login.*No longer granted/ });
   expect(obsolete).toBeEnabled();
   expect(screen.getByText("Saved logins require Secure browser.")).toBeVisible();
   fireEvent.click(obsolete);
@@ -358,4 +358,55 @@ it("keeps flags-off empty accounts clear while preserving recovery for existing 
   query.mockReturnValue({ data: [machine] });
   view.rerender(<MachineCapabilities agentId="agent" />);
   expect(screen.getByRole("region", { name: "Machine capabilities" })).toBeVisible();
+});
+
+it("keeps a dirty capability draft through a revision-only change and saves with the new fence", async () => {
+  const view = render(<MachineCapabilityForm machine={machine} agentId="agent" />);
+  fireEvent.click(screen.getByRole("checkbox", { name: "File tools" }));
+  view.rerender(<MachineCapabilityForm machine={{ ...machine, revision: 4 }} agentId="agent" />);
+  expect(screen.getByRole("checkbox", { name: "File tools" })).toBeChecked();
+  expect(screen.queryByText(/Machine access changed while you were editing/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Save capabilities" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Save capabilities" }));
+  await confirmChanges();
+  expect(save).toHaveBeenCalledWith({ node: "node", selection: { expected_revision: 4, capabilities: { ...off, files: true }, saved_login_ids: null } });
+});
+it.each([
+  { mode: "separated" as const, saved_login_ids: [] },
+  { saved_login_ids: ["new-login"] },
+  { ceiling: { ...machine.ceiling, files: false } },
+])("keeps the conflict lock when a newer revision changes the machine policy (%j)", changed => {
+  const view = render(<MachineCapabilityForm machine={machine} agentId="agent" />);
+  fireEvent.click(screen.getByRole("checkbox", { name: "File tools" }));
+  view.rerender(<MachineCapabilityForm machine={{ ...machine, ...changed, revision: 4 }} agentId="agent" />);
+  expect(screen.getByText(/Machine access changed while you were editing/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Save capabilities" })).toBeDisabled();
+  expect(screen.getByRole("checkbox", { name: "File tools" })).toBeChecked();
+});
+it("does not announce a conflict while its own accepted save awaits readback", () => {
+  const view = render(<MachineCapabilityForm machine={machine} agentId="agent" />);
+  fireEvent.click(screen.getByRole("checkbox", { name: "File tools" }));
+  saving.current = true;
+  view.rerender(<MachineCapabilityForm machine={{ ...machine, revision: 4, capabilities: { ...off, files: true } }} agentId="agent" />);
+  expect(screen.queryByText(/Machine access changed while you were editing/)).toBeNull();
+});
+
+it("labels revoked machine logins and blocks unrelated saves until they are removed", async () => {
+  render(<MachineCapabilityForm machine={{ ...machine, mode: "separated", saved_login_ids: ["login-b"] }} agent={personalAgent} agentId="agent" />);
+  const revoked = screen.getByRole("checkbox", { name: /Other account.*No longer granted to this agent/ });
+  expect(revoked).toBeEnabled();
+  expect(revoked).toBeChecked();
+  fireEvent.click(screen.getByRole("checkbox", { name: "File tools" }));
+  expect(screen.getByRole("button", { name: "Save capabilities" })).toBeDisabled();
+  expect(screen.getByText("Remove saved logins that are no longer granted to this agent before saving machine changes.")).toBeVisible();
+  fireEvent.click(revoked);
+  expect(screen.getByRole("button", { name: "Save capabilities" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Save capabilities" }));
+  await confirmChanges();
+  expect(save).toHaveBeenCalledWith(expect.objectContaining({ selection: expect.objectContaining({ saved_login_ids: [], capabilities: { ...off, files: true } }) }));
+});
+it("explains that approving an unassigned machine grants membership and available tools", () => {
+  render(<MachineCapabilityForm machine={{ ...machine, mode: "selection_required", selection_required: true }} agent={{ ...personalAgent, machines: [] }} agentId="agent" capabilityEditing={false} />);
+  expect(screen.getByText("Approving a workspace request also assigns this machine to the specialist.")).toBeVisible();
+  expect(screen.getByText("Approving this request grants the capabilities currently available on this machine.")).toBeVisible();
 });

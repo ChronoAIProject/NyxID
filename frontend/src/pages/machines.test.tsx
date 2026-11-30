@@ -338,3 +338,11 @@ it("uses a disabled desktop button for a disconnected machine and keeps its name
   expect(within(card).getByRole("heading", { name: "Team VM" }).parentElement).toHaveTextContent("Offline");
   expect(within(card).getByRole("heading", { name: "Team VM" }).parentElement).not.toHaveTextContent("Sharing set per agent");
 });
+
+it("does not mistake a known self-hosted organization member node for a remote tombstone", () => {
+  state.machine = "member";
+  show();
+  expect(screen.getByText("This machine is available to you, but its settings require the owner or an organization admin.")).toHaveAttribute("role", "status");
+  expect(screen.queryByText("Hosted details for member")).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "Remote machine details" })).toBeNull();
+});

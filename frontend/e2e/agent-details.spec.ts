@@ -163,9 +163,10 @@ for (const width of [390, 1280]) {
     await expect(sheet.getByText("Machine status could not be refreshed. Your edits are kept. Refresh before saving.")).toBeVisible();
     await expect(sheet.getByRole("button", { name: "Save changes", exact: true })).toBeDisabled();
     await page.evaluate(() => {
-      const fixture = (window as unknown as { __machineUx: { machine: { revision: number }; failed: boolean } }).__machineUx;
+      const fixture = (window as unknown as { __machineUx: { machine: { revision: number; capabilities: { shell: boolean } }; failed: boolean } }).__machineUx;
       fixture.failed = false;
       fixture.machine.revision = 4;
+      fixture.machine.capabilities.shell = true;
     });
     await sheet.getByRole("button", { name: "Refresh machine status", exact: true }).click();
     await expect(fileTools).toBeChecked();
@@ -180,7 +181,7 @@ for (const width of [390, 1280]) {
     await review.getByRole("button", { name: "Save changes", exact: true }).click();
     await expect(review).toHaveCount(0);
     const writes = await page.evaluate(() => (window as unknown as { __machineUx: { writes: unknown[] } }).__machineUx.writes);
-    expect(writes).toEqual([{ expected_revision: 4, capabilities: { ...off, files: true }, saved_login_ids: null }]);
+    expect(writes).toEqual([{ expected_revision: 4, capabilities: { ...off, shell: true, files: true }, saved_login_ids: null }]);
     await sheet.getByRole("button", { name: "Back to Access", exact: true }).click();
     await sheet.getByRole("tab", { name: "Overview", exact: true }).click();
     await expect(instructions).toHaveValue("Retain this unrelated draft.");
@@ -202,7 +203,7 @@ for (const scenario of [{ width: 390, language: "en" }, { width: 1280, language:
         capabilities: { shell: false, files: false, browser: true, computer: false, developer_browser: false },
         ceiling: { shell: true, files: true, browser: true, computer: true, developer_browser: true }, legacy: false, saved_login_ids: [] as string[], mode: "separated",
         separated: { available: true, landlock_abi: 8, reason: null } };
-      const fixture = { machine: initial, writes: [] as unknown[], context: [] as unknown[] };
+      const fixture = { machine: initial, writes: [] as unknown[], context: [] as unknown[], loginsRevoked: false };
       (window as unknown as { __loginUx: typeof fixture }).__loginUx = fixture;
       const previous = globalThis.__nyxidAssistantHttpMock;
       globalThis.__nyxidAssistantHttpMock = async request => {
@@ -221,10 +222,11 @@ for (const scenario of [{ width: 390, language: "en" }, { width: 1280, language:
         const response = await previous?.(request);
         if (/\/agents\/[^/]+$/.test(request.endpoint) && request.init.method !== "PUT" && response?.ok) {
           const data = await response.clone().json();
-          if (data.agent) return Response.json({ ...data, agent: { ...data.agent, logins: ["fixture-login"] } });
+          if (data.agent) return Response.json({ ...data, agent: { ...data.agent, logins: fixture.loginsRevoked ? [] : ["fixture-login"] } });
         }
         return response;
       };
+      await client.cancelQueries({ queryKey: ["saved-logins"] });
       client.setQueryDefaults(["saved-logins"], { staleTime: Infinity });
       client.setQueryData(["saved-logins", "all"], [{ id: "fixture-login", owner_id: user.id, label: "Work account", allowed_origins: ["https://example.com"], username_hint: "w***", confirm_each_sign_in: true }]);
       await client.invalidateQueries({ predicate: query => query.queryKey.includes("agents") });
@@ -238,7 +240,7 @@ for (const scenario of [{ width: 390, language: "en" }, { width: 1280, language:
       const { appI18n } = await import(modulePath);
       const { translateUi } = await import(uiModulePath);
       await appI18n.changeLanguage(language);
-      return Object.fromEntries(["Back to Access", "Agent details", "Saved logins on this machine", "None allowed on this machine", "Changing saved logins on a separated machine resets its browser profile and signs out existing browser sessions.", "Save changes", "Review changes", "Saved logins", "Switch to shared legacy access (advanced)", "I explicitly choose shared legacy access and acknowledge this warning.", "Request shared legacy owner approval", "Open owner approval card"].map(key => [key, translateUi(key)]).concat([["Search details", translateUi("Search {{agent}} agent details", { agent: "researcher" })]]));
+      return Object.fromEntries(["Back to Access", "Agent details", "Saved logins on this machine", "None allowed on this machine", "Changing saved logins on a separated machine resets its browser profile and signs out existing browser sessions.", "Save changes", "Review changes", "Saved logins", "Switch to shared legacy access (advanced)", "I explicitly choose shared legacy access and acknowledge this warning.", "Request shared legacy owner approval", "Open owner approval card", "Remove saved logins that are no longer granted to this agent before saving machine changes."].map(key => [key, translateUi(key)]).concat([["Search details", translateUi("Search {{agent}} agent details", { agent: "researcher" })]]));
     }, scenario.language);
     sheet = page.getByRole("dialog", { name: labels["Agent details"], exact: true });
     await expect(sheet.getByText(labels["None allowed on this machine"], { exact: true })).toBeVisible();
@@ -269,5 +271,145 @@ for (const scenario of [{ width: 390, language: "en" }, { width: 1280, language:
     const form = sheet.getByRole("form", { name: /Review workstation/ });
     await form.evaluate(element => { const scroll = element.closest(".assistant-scrollbar"); scroll?.scrollTo({ top: 0 }); });
     await page.screenshot({ path: testInfo.outputPath(`machine-owner-card-${scenario.width}-${scenario.language}.png`) });
+
+    await page.evaluate(async () => {
+      (window as unknown as { __loginUx: { loginsRevoked: boolean } }).__loginUx.loginsRevoked = true;
+      await window.__nyxQueryClient!.invalidateQueries({ predicate: query => query.queryKey.includes("agents") });
+    });
+    const revoked = sheet.getByRole("checkbox", { name: /Work account/ });
+    await expect(revoked).toBeChecked();
+    await expect(revoked).toBeEnabled();
+    const fileToolsName = await page.evaluate(async () => { const path = "/src/i18n/use-ui-translation.ts"; return (await import(path)).translateUi("File tools"); });
+    await sheet.getByRole("checkbox", { name: fileToolsName, exact: true }).check();
+    await expect(sheet.getByRole("button", { name: labels["Save changes"], exact: true })).toBeDisabled();
+    await expect(sheet.getByText(labels["Remove saved logins that are no longer granted to this agent before saving machine changes."], { exact: true })).toBeVisible();
+    await revoked.click();
+    await expect(revoked).toHaveCount(0);
+    await expect(sheet.getByRole("button", { name: labels["Save changes"], exact: true })).toBeEnabled();
+
+  });
+}
+
+for (const width of [390, 1280]) {
+  test(`Machine assignment and capability drafts save together without false conflicts at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const sheet = await openResearcherDetails(page);
+    await page.evaluate(async () => {
+      const { authStore } = window.__nyxApp!;
+      const client = window.__nyxQueryClient!;
+      const user = authStore.getState().user!;
+      authStore.getState().setUser({ ...user, capabilities: { ...user.capabilities!, enabled_features: [...user.capabilities!.enabled_features, "assistant:machine-capabilities"] } });
+      const off = { shell: false, files: false, browser: false, computer: false, developer_browser: false };
+      const rows = ["Alpha", "Beta"].map(name => ({ node_id: `node-${name.toLowerCase()}`, name: `${name} workstation`, revision: 3,
+        protocol_v2: true, can_edit: true, mode: "shared_legacy", legacy: false, saved_login_ids: null,
+        capabilities: off, ceiling: { shell: true, files: true, browser: true, computer: true, developer_browser: true } }));
+      const fixture = { rows, writes: [] as { kind: string; body: Record<string, unknown> }[], delay: false, conflict: false };
+      (window as unknown as { __combinedMachine: typeof fixture }).__combinedMachine = fixture;
+      const previous = globalThis.__nyxidAssistantHttpMock;
+      globalThis.__nyxidAssistantHttpMock = async request => {
+        if (/\/agents\/[^/]+\/grants$/.test(request.endpoint) && request.init.method === "PUT") {
+          fixture.writes.push({ kind: "grants", body: JSON.parse(String(request.init.body)) });
+          fixture.rows = fixture.rows.map(row => ({ ...row, revision: row.revision + 1 }));
+        }
+        if (/\/agents\/[^/]+\/machines(?:\/node-alpha)?$/.test(request.endpoint)) {
+          if (request.init.method === "PUT") {
+            const body = JSON.parse(String(request.init.body));
+            fixture.writes.push({ kind: "capabilities", body });
+            if (body.expected_revision !== fixture.rows[0].revision) return Response.json({ error: "conflict", message: "Machine access changed" }, { status: 409 });
+            fixture.rows = fixture.rows.map(row => ({ ...row, revision: row.revision + 1, ...(row.node_id === "node-alpha" ? { capabilities: body.capabilities } : {}) }));
+          } else if (fixture.delay) await new Promise(resolve => setTimeout(resolve, 800));
+          return Response.json(fixture.rows);
+        }
+        return previous?.(request);
+      };
+      client.setQueryDefaults(["nodes"], { staleTime: Infinity });
+      client.setQueryData(["nodes"], [{ id: "node-beta", name: "Beta workstation", owner: { id: user.id, kind: "user", display_name: "Owner" }, machine: { shell: true }, is_connected: true }]);
+      await client.invalidateQueries({ predicate: query => query.queryKey.includes("machine-access") });
+    });
+    await sheet.getByRole("tab", { name: "Access", exact: true }).click();
+    await sheet.getByRole("checkbox", { name: /Beta workstation/ }).check();
+    await sheet.getByRole("button", { name: /^Alpha workstation/ }).click();
+    await sheet.getByRole("checkbox", { name: "File tools", exact: true }).check();
+    await page.evaluate(() => {
+      const fixture = (window as unknown as { __combinedMachine: { delay: boolean; conflict: boolean } }).__combinedMachine;
+      fixture.delay = true;
+      new MutationObserver(() => {
+        if (document.body.textContent?.includes("Machine access changed while you were editing")) fixture.conflict = true;
+      }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    });
+    await sheet.getByRole("button", { name: "Save changes", exact: true }).click();
+    const review = page.getByRole("dialog", { name: "Review changes", exact: true });
+    await expect(review).toContainText("Beta workstation");
+    await expect(review).toContainText("File tools");
+    await review.getByRole("button", { name: "Save changes", exact: true }).click();
+    await expect(review).toHaveCount(0);
+    await expect(sheet.getByRole("region", { name: "Unsaved changes" })).toHaveCount(0);
+    const result = await page.evaluate(() => (window as unknown as { __combinedMachine: { writes: { kind: string; body: Record<string, unknown> }[]; conflict: boolean } }).__combinedMachine);
+    expect(result.writes.map(write => write.kind)).toEqual(["grants", "capabilities"]);
+    expect(result.writes[1].body).toEqual({ expected_revision: 4, capabilities: { shell: false, files: true, browser: false, computer: false, developer_browser: false }, saved_login_ids: null });
+    expect(result.conflict).toBe(false);
+    await sheet.getByRole("button", { name: "Back to Access", exact: true }).click();
+    await page.evaluate(async () => {
+      const { router } = window.__nyxApp!;
+      const previous = router.state.location.search as { agent?: string };
+      await router.navigate({ to: "/assistant", search: { agent: previous.agent ?? "00000000-0000-4000-8000-000000000002", details: "grants", machine: "node-alpha", mock: 1 } });
+    });
+    await expect(page).toHaveURL(/machine=node-alpha/);
+    await expect(page).toHaveURL(/c=/);
+    await expect(sheet.getByRole("form", { name: "Alpha workstation capabilities" })).toBeVisible();
+    await sheet.getByRole("button", { name: "Back to Access", exact: true }).click();
+    await sheet.getByRole("tab", { name: "Overview", exact: true }).click();
+    await sheet.getByRole("tab", { name: "Access", exact: true }).click();
+    await expect(sheet.getByRole("form", { name: "Alpha workstation capabilities" })).toHaveCount(0);
+    await expect(sheet.getByRole("button", { name: /^Alpha workstation/ })).toBeVisible();
+  });
+}
+
+for (const layout of ["expanded", "rail", "mobile"] as const) {
+  for (const kind of ["Personal agent", "Crew"] as const) {
+    test(`Creation returns keyboard focus after ${kind} closes in the ${layout} sidebar`, async ({ page }) => {
+      await page.setViewportSize({ width: layout === "mobile" ? 390 : 1280, height: 900 });
+      await openAssistant(page, { faults: { nyxagentEnabled: true } });
+      if (layout === "mobile") await page.getByRole("button", { name: "Open chats", exact: true }).click();
+      if (layout === "rail") await page.getByRole("button", { name: "Hide sidebar", exact: true }).click();
+      const trigger = page.getByRole("button", { name: "Create new agent", exact: true });
+      await trigger.focus();
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("Home");
+      if (kind === "Crew") await page.keyboard.press("End");
+      await expect(page.getByRole("menuitem", { name: kind, exact: true })).toBeFocused();
+      await page.keyboard.press("Enter");
+      const dialog = page.getByRole("dialog", { name: kind === "Crew" ? "New crew" : "New agent", exact: true });
+      await expect(kind === "Crew" ? dialog.getByRole("combobox", { name: "Ownership", exact: true }) : dialog.getByRole("textbox", { name: "Name", exact: true })).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(dialog).toHaveCount(0);
+      await expect(trigger).toBeVisible();
+      await expect(trigger).toBeFocused();
+      if (layout !== "mobile") await expect.poll(() => page.evaluate(() => document.body.style.pointerEvents)).not.toBe("none");
+    });
+  }
+}
+
+for (const kind of ["Personal agent", "Crew"] as const) {
+  test(`Creation keeps focus off the opener after ${kind} succeeds`, async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await openAssistant(page, { faults: { nyxagentEnabled: true } });
+    const trigger = page.getByRole("button", { name: "Create new agent", exact: true });
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    await page.getByRole("menuitem", { name: kind, exact: true }).focus();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog", { name: kind === "Crew" ? "New crew" : "New agent", exact: true });
+    await dialog.getByRole("textbox", { name: "Name", exact: true }).fill(kind === "Crew" ? "Keyboard crew" : "keyboard-agent");
+    if (kind === "Personal agent") await dialog.getByRole("textbox", { name: "Role", exact: true }).fill("Checks keyboard flow");
+    await dialog.getByRole("button", { name: kind === "Crew" ? "Create crew" : "Create agent", exact: true }).focus();
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(kind === "Crew" ? /g=nyxg-[a-f0-9]{32}/ : /c=nyxa-[a-f0-9]{32}/);
+    await expect(dialog).toHaveCount(0);
+    await expect.poll(() => page.evaluate(() => document.body.style.pointerEvents)).not.toBe("none");
+    // Let the delayed modal autofocus complete before checking that it stayed in chat.
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))));
+    await expect(trigger).not.toBeFocused();
+    await expect.poll(() => page.evaluate(() => document.activeElement === document.body || document.activeElement?.matches("[data-composer-textbox]"))).toBe(true);
   });
 }

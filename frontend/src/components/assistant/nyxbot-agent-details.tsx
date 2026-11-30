@@ -647,7 +647,7 @@ function AgentDetailsContent({
                             <MachineCapabilities
                               agentId={agent.id}
                               agent={agent}
-                              initialMachineId={selected === "grants" ? machineId : undefined}
+                              initialMachineId={machineId}
                               disabled={readOnly}
                             />
                           ) : null}
@@ -1255,8 +1255,7 @@ function ApprovalSummary({ agent }: { readonly agent: AssistantAgent }) {
 }
 
 function ReadOnlyGrants({ agent, requestMode }: { readonly agent: AssistantAgent; readonly requestMode?: "denied" | "routed_to_nyxbot" }) {
-  const client = useQueryClient();
-  const cachedNodes = client.getQueryData<readonly import("@/types/nodes").NodeInfo[]>(["nodes"]);
+  const cachedNodes = useNodes({ enabled: false }).data;
   const target = useDrawerSearchTarget({ id: "agent-service-access", title: translateUi("Service and guest access"), breadcrumb: "Access" });
   return (<section ref={target} tabIndex={-1} aria-label={translateUi("Access grants")}>
                                   <GroupedList title={translateUi("Services")}>

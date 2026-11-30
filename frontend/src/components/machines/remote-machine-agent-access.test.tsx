@@ -467,7 +467,7 @@ it("retains hosted capability drafts on a refresh error or concurrent revision c
   expect(screen.getByRole("checkbox", { name: "File tools" })).toBeChecked();
   expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
   state.readError = null;
-  state.machine = { ...state.machine!, revision: 9 };
+  state.machine = { ...state.machine!, revision: 9, capabilities: { ...state.machine!.capabilities, shell: true } };
   view.rerender(<RemoteMachineAgentAccess machineId="machine-1" />);
   expect(screen.getByRole("checkbox", { name: "File tools" })).toBeChecked();
   expect(screen.getByText(/Machine access changed while you were editing/)).toBeVisible();

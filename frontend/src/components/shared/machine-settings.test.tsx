@@ -26,10 +26,11 @@ vi.mock("@/hooks/use-machines", () => ({
   useMachineSettings: () => ({ mutateAsync: save }),
   useMachineUpdatePolicy: () => ({ mutateAsync: vi.fn() }),
 }));
-const { agentRows } = vi.hoisted(() => ({ agentRows: { current: undefined as Record<string, unknown>[] | undefined } }));
+const { agentRows } = vi.hoisted(() => ({ agentRows: { current: undefined as Record<string, unknown>[] | undefined, error: null as Error | null, refetch: vi.fn() } }));
 vi.mock("@/hooks/use-nyxbot-agents", () => ({
   useSetNyxBotAgentGrants: () => ({ mutateAsync: grant }),
   useNyxBotAgents: () => ({
+    error: agentRows.error, refetch: agentRows.refetch,
     data: {
       agents: agentRows.current ?? [
         {
@@ -48,6 +49,7 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   agentRows.current = undefined;
+  agentRows.error = null;
 });
 const node = {
   id: "node",
@@ -225,4 +227,19 @@ it("refreshes pristine settings and retains a dirty confirmation choice", async 
   await user.click(screen.getByRole("option", { name: "Confirm changes" }));
   view.rerender(<MachineSettings node={{ ...node, machine_confirm: "none" }} canManage />);
   expect(confirmation).toHaveTextContent("Confirm changes");
+});
+
+it("shows one agent read error with a retry action", () => {
+  agentRows.error = new Error("Unavailable");
+  render(<MachineSettings node={node} canManage />);
+  expect(screen.getAllByText("Agent assignments could not be loaded.")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(agentRows.refetch).toHaveBeenCalledOnce();
+});
+it("distinguishes ineligible specialists from an empty agent roster", () => {
+  agentRows.current = [{ id: "shared", name: "Shared colleague", kind: "specialist", status: "idle", share_role: "user" }];
+  render(<MachineSettings node={node} canManage />);
+  expect(screen.getByText("No eligible specialists for this machine")).toBeVisible();
+  expect(screen.queryByText("No specialists yet")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Create a specialist" })).toBeNull();
 });

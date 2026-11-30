@@ -66,7 +66,9 @@ export function MachineGrantPicker({
   const error = inventory.error;
   const unknown = value
     .filter((id) => !rows.some((row) => row.id === id))
-    .map((id) => ({ id, label: translateUi(loading ? "{{id}} (loading…)" : error ? "{{id}} (could not load)" : "{{id}} (unavailable)", { id }), description: undefined }));
+    .map((id) => kind === "logins" && allowedIds && !allowedIds.includes(id)
+      ? { id, label: logins.data?.find(login => login.id === id)?.label ?? id, description: translateUi("No longer granted to this agent. Remove before saving.") }
+      : { id, label: translateUi(loading ? "{{id}} (loading…)" : error ? "{{id}} (could not load)" : "{{id}} (unavailable)", { id }), description: undefined });
   const allRows = [...rows, ...unknown];
   useDrawerSearchEntries(allRows.map((row) => ({
     id: `${idPrefix}-${row.id}`, title: row.label,

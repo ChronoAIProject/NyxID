@@ -345,9 +345,6 @@ export function MachineSettings({
                 footer={
                   <>
                     <p>{translateUi("NyxBot uses configured assignments on machines you own or administer. Choose which specialists may use this one, then review their separation choices and capabilities.")}</p>
-                    {agents.error && (
-                      <ErrorBanner message={translateUi("Agent assignments could not be loaded.")} onRetry={() => void agents.refetch()} />
-                    )}
                   </>
                 }
               >
@@ -379,6 +376,8 @@ export function MachineSettings({
                       </GroupedRow>
                     ))}
                   </fieldset>
+                ) : (agents.data?.agents ?? []).some(agent => agent.kind === "specialist" && agent.status !== "destroyed") ? (
+                  <GroupedRow title={translateUi("No eligible specialists for this machine")} description={translateUi("Only specialists you maintain with a compatible owner can be assigned here.")} />
                 ) : (
                   !agents.error && (
                     <>

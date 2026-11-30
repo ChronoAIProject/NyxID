@@ -901,7 +901,7 @@ function machineAccessFixture() {
     separated: { available: true, landlock_abi: 6, reason: null },
   };
   const original = globalThis.__nyxidAssistantHttpMock!;
-  const control = { fail: "" };
+  const control = { fail: "", advanceMachineRevision: false };
   globalThis.__nyxidAssistantHttpMock = (request) => {
     const { endpoint, init } = request;
     if (endpoint.endsWith("/machines"))
@@ -925,6 +925,7 @@ function machineAccessFixture() {
       };
       return new Response(JSON.stringify([machine]));
     }
+    if (grantsWrite && control.advanceMachineRevision) machine = { ...machine, revision: machine.revision + 1 };
     return original(request);
   };
   return control;
@@ -1913,8 +1914,40 @@ it("names cached machines for read-only organization members without the maintai
   renderSheet({ tab: "grants" });
   expect(await screen.findByText("Known workstation")).toBeVisible();
   expect(screen.getByText("unknown-node")).toBeVisible();
+  act(() => client.setQueryData(["nodes"], [{ id: "node", name: "Renamed workstation" }]));
+  expect(await screen.findByText("Renamed workstation")).toBeVisible();
   expect(screen.getByText("Detailed workspace separation and per-machine capability settings are visible only to maintainers.")).toBeVisible();
   expect(reads.some(endpoint => /\/agents\/[^/]+\/machines$/.test(endpoint))).toBe(false);
   expect(document.querySelector("[data-agent-header] [role=note]")).toBeNull();
   expect(screen.getByRole("note", { name: "Read-only" })).toBeVisible();
+});
+
+it("saves machine assignments and a capability draft in one reviewed operation despite the agent-wide revision change", async () => {
+  const control = machineAccessFixture();
+  control.advanceMachineRevision = true;
+  client.setQueryDefaults(["nodes"], { staleTime: Infinity });
+  client.setQueryData(["nodes"], [{ id: "other-node", name: "Other workstation", machine: { shell: true }, is_connected: true }]);
+  const { user } = renderSheet({ tab: "grants" });
+  const grants = await screen.findByRole("form", { name: "Access grants" });
+  await user.click(within(grants).getByRole("checkbox", { name: /Other workstation/ }));
+  await user.click(screen.getByRole("button", { name: /Work Mac/ }));
+  await user.click(screen.getByRole("checkbox", { name: "File tools" }));
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull());
+  expect(writes).toEqual([
+    expect.objectContaining({ endpoint: expect.stringMatching(/grants$/), body: expect.objectContaining({ machines: ["other-node"] }) }),
+    expect.objectContaining({ endpoint: expect.stringMatching(/machines\/node$/), body: expect.objectContaining({ expected_revision: 4, capabilities: expect.objectContaining({ files: true }) }) }),
+  ]);
+  expect(screen.queryByText(/Machine access changed while you were editing/)).toBeNull();
+});
+it("does not reopen an explicitly left machine page when returning to Access", async () => {
+  machineAccessFixture();
+  const { user } = renderSheet({ tab: "grants", machineId: "node" });
+  expect(await screen.findByRole("form", { name: "Work Mac capabilities" })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Back to Access" }));
+  await user.click(screen.getByRole("tab", { name: "Overview" }));
+  await user.click(screen.getByRole("tab", { name: "Access" }));
+  expect(screen.queryByRole("form", { name: "Work Mac capabilities" })).toBeNull();
+  expect(screen.getByRole("button", { name: /Work Mac/ })).toBeVisible();
 });

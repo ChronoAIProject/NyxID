@@ -19,6 +19,7 @@ import { useSavedLogins } from "@/hooks/use-saved-logins";
 import type { MachineContextRequestResponse } from "@/schemas/machine-access";
 import type { MachineContextSelection } from "@/schemas/machine-access";
 import { useCallback, useEffect, useState } from "react";
+import { z } from "zod";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useAppForm } from "@/components/ui/form";
 import { Button } from "@/components/ui/button";
@@ -42,6 +43,24 @@ const descriptions: Record<keyof typeof labels, string> = {
   computer: "Operate applications through their UI",
   developer_browser: "Run JavaScript in a separate browser",
 };
+
+// The server revision belongs to the whole agent, so unrelated assignments can
+// advance it without changing this editor's saved permissions or authority.
+function permissionSignature(machine: MachineAccess) {
+  const keys = Object.keys(labels) as Array<keyof typeof labels>;
+  return JSON.stringify([
+    machine.node_id, machine.mode, Boolean(machine.selection_required),
+    machine.can_edit, machine.protocol_v2, machine.legacy,
+    keys.map(key => machine.capabilities[key]), keys.map(key => machine.ceiling[key]),
+    machine.saved_login_ids,
+  ]);
+}
+const machineDraftSchema = machineSelectionSchema.safeExtend({ permission_signature: z.string() });
+type MachineDraft = z.infer<typeof machineDraftSchema>;
+function machineDraft(machine: MachineAccess): MachineDraft {
+  return { expected_revision: machine.revision, capabilities: machine.capabilities,
+    saved_login_ids: machine.saved_login_ids, permission_signature: permissionSignature(machine) };
+}
 
 export function MachineCapabilities({
   agentId,
@@ -214,25 +233,27 @@ export function MachineCapabilityForm({
   const legacyAccepted = legacyAcceptedRevision === machine.revision;
   const needsSelection = machine.selection_required === true || machine.mode === "selection_required";
   const separationAvailable = machine.separated?.available === true && !machine.separated.reason;
-  const form = useAppForm<MachineSelection>({ resolver: zodResolver(machineSelectionSchema), defaultValues: {
-    expected_revision: machine.revision, capabilities: machine.capabilities, saved_login_ids: machine.saved_login_ids,
-  } });
+  const form = useAppForm<MachineDraft>({ resolver: zodResolver(machineDraftSchema), defaultValues: machineDraft(machine) });
   const caps = form.watch("capabilities");
+  const selectedLogins = form.watch("saved_login_ids");
+  const revokedLogins = agent?.kind === "specialist" ? (selectedLogins ?? []).filter(id => !agent.logins?.includes(id)) : [];
   const baselineRevision = form.watch("expected_revision");
   const dirty = form.formState.isDirty;
-  const stale = baselineRevision < machine.revision;
+  const newerRevision = baselineRevision < machine.revision;
+  const unchangedPermissions = form.formState.defaultValues?.permission_signature === permissionSignature(machine);
   const pending = mutation.isPending || contextMutation.isPending;
+  const stale = newerRevision && !unchangedPermissions && !pending;
   const resetToCurrent = () => {
-    form.reset({ expected_revision: machine.revision, capabilities: machine.capabilities, saved_login_ids: machine.saved_login_ids });
+    form.reset(machineDraft(machine));
     setError(undefined);
     setLegacyAcceptedRevision(undefined);
     setContextResult(undefined);
   };
   useEffect(() => {
-    if (stale && !dirty && !pending) {
-      form.reset({ expected_revision: machine.revision, capabilities: machine.capabilities, saved_login_ids: machine.saved_login_ids });
+    if (newerRevision && !pending && (!dirty || unchangedPermissions)) {
+      form.reset(machineDraft(machine), { keepDirtyValues: dirty });
     }
-  }, [stale, dirty, pending, machine.revision, machine.capabilities, machine.saved_login_ids, form]);
+  }, [newerRevision, unchangedPermissions, dirty, pending, machine, form]);
   const requestContext = async (mode: MachineContextSelection["mode"] = "separated") => {
     if (disabled || unavailable || dirty || stale || pending || !machine.can_edit) return;
     setError(undefined);
@@ -251,14 +272,18 @@ export function MachineCapabilityForm({
       setError(cause instanceof Error ? cause.message : "Could not request this machine selection. Reload if access changed; automatic and required need current confirmed support.");
     }
   };
-  const save = form.handleSubmit(async (selection) => {
-    if (disabled || stale || unavailable || !capabilityEditing || needsSelection || !machine.can_edit || !machine.protocol_v2 || pending) return;
+  const save = form.handleSubmit(async (draft) => {
+    if (disabled || stale || unavailable || !capabilityEditing || needsSelection || !machine.can_edit || !machine.protocol_v2 || pending || revokedLogins.length) return;
     setError(undefined);
     try {
+      const selection: MachineSelection = {
+        expected_revision: unchangedPermissions ? Math.max(machine.revision, draft.expected_revision) : draft.expected_revision,
+        capabilities: draft.capabilities, saved_login_ids: draft.saved_login_ids,
+      };
       const updated = await mutation.mutateAsync({ node: machine.node_id, selection });
       const accepted = updated.find(row => row.node_id === machine.node_id);
       if (!accepted) throw new Error("Machine access could not be confirmed. Refresh machine status before editing again.");
-      form.reset({ expected_revision: accepted.revision, capabilities: accepted.capabilities, saved_login_ids: accepted.saved_login_ids });
+      form.reset(machineDraft(accepted));
       onSaveSuccess?.();
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not save capabilities. Reload if access changed."); onSaveError?.(); }
   });
@@ -292,7 +317,7 @@ export function MachineCapabilityForm({
           </div>
         } />
       ) : null}
-      {stale && dirty ? (
+      {stale && dirty && !pending ? (
         <GroupedList footer={
           <div className="space-y-2">
             <p role="alert">{translateUi("Machine access changed while you were editing. Your edits are kept. Reload the latest settings before saving.")}</p>
@@ -326,7 +351,7 @@ export function MachineCapabilityForm({
             {dirty ? <p>{translateUi("Save or discard capability edits before requesting a workspace change. Owner approval requests use the saved permissions and apply separately from Save changes.")}</p> : null}
             {contextRequest ? <div className="space-y-2"><p role="status">{translateUi("Owner approval requested in the NyxBot Assistant thread.")}</p><Link className="type-button underline underline-offset-4" to="/assistant" search={{ c: contextRequest.conversation_id, card: contextRequest.acknowledgement_id }}>{translateUi("Open owner approval card")}</Link></div> : null}
             {machine.saved_login_ids === null && machine.can_edit ? <p>{translateUi("Workspace approval requests start with no saved logins on this machine. Review Saved logins on this machine after approval.")}</p> : null}
-            {agent?.kind === "specialist" && !agent.machines?.includes(machine.node_id) ? <p>{translateUi("Saving capabilities also assigns this machine to the specialist.")}</p> : null}
+            {agent?.kind === "specialist" && !agent.machines?.includes(machine.node_id) ? <><p>{translateUi("Saving capabilities also assigns this machine to the specialist.")}</p><p>{translateUi("Approving a workspace request also assigns this machine to the specialist.")}</p>{!machine.protocol_v2 || (needsSelection && !capabilityEditing) ? <p>{translateUi("Approving this request grants the capabilities currently available on this machine.")}</p> : null}</> : null}
             <MachineSeparationSupport
               support={machine.separated}
               setupNote={machine.separated_setup_note}
@@ -426,13 +451,14 @@ export function MachineCapabilityForm({
           ))}
         </fieldset>
       </GroupedList>
+      {revokedLogins.length ? <p role="alert" className="type-secondary text-warning">{translateUi("Remove saved logins that are no longer granted to this agent before saving machine changes.")}</p> : null}
       {agent ? <MachineLoginScope agent={agent} form={form} machine={machine} disabled={blocked || pending} onLabels={updateLoginLabels} /> : null}
       <GroupedFormActions
           changes={() => [...recordChanges(form.formState.defaultValues?.capabilities, form.getValues("capabilities"), (key) => translateUi(labels[key as keyof typeof labels] ?? key)), ...describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "saved_login_ids", label: translateUi("Saved logins"), format: value => value === null ? translateUi("Inherited") : changeList(value).map(id => loginLabels[id] ?? id).join(", ") || translateUi("None") }])]}
         label={translateUi("{{value1}} capabilities", { value1: machine.name })}
         dirty={form.formState.isDirty}
         pending={pending}
-        disabled={blocked}
+        disabled={blocked || revokedLogins.length > 0}
         saveLabel={translateUi("Save capabilities")}
         save={save}
         discard={resetToCurrent}
@@ -443,7 +469,7 @@ export function MachineCapabilityForm({
 
 function MachineLoginScope({ agent, form, machine, disabled, onLabels }: {
   readonly agent: AssistantAgent;
-  readonly form: UseFormReturn<MachineSelection>;
+  readonly form: UseFormReturn<MachineDraft>;
   readonly machine: MachineAccess;
   readonly disabled: boolean;
   readonly onLabels: (labels: Record<string, string>) => void;
@@ -465,6 +491,7 @@ function MachineLoginScope({ agent, form, machine, disabled, onLabels }: {
   return <div className="space-y-3">
     <GroupedList title={translateUi("Saved logins on this machine")} footer={org ? translateUi("Organization agents cannot use personal saved logins.") : footer}>
       <GroupedRow title={translateUi("Allowed saved logins")} accessory={org || ids?.length === 0 ? translateUi("None allowed on this machine") : ids === null ? translateUi(agent.kind === "nyxbot" ? "All account saved logins (inherited)" : "All agent saved logins (inherited)") : translateUi("{{count}} allowed on this machine", { count: ids.length })} />
+      {org && Boolean(ids?.length) ? <GroupedRow asChild interactive><button type="button" disabled={disabled} onClick={() => form.setValue("saved_login_ids", [])}>{translateUi("Remove personal saved logins from this machine")}</button></GroupedRow> : null}
       {!org && machine.mode !== "separated" && machine.mode !== "selection_required" && !machine.selection_required ? <GroupedRow asChild interactive><Label>
         <span className="min-w-0 flex-1">{translateUi("Limit to specific saved logins")}</span>
         <Switch disabled={disabled} checked={ids !== null} onCheckedChange={value => form.setValue("saved_login_ids", value ? [] : null)} />
