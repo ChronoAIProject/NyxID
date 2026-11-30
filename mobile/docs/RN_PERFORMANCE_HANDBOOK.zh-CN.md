@@ -43,9 +43,11 @@ Android vitals 和 Apple 的平台报告各有分发、用户共享设置和聚�
 
 每个版本分别记录 CI 生成的 APK/AAB/IPA 字节数、指定设备经过拆分和压缩后的下载量、设备安装后的占用。每版用同一架构、签名方式、构建配置比较。Android 可对相同设备规格使用 `bundletool get-size total`，iOS 查看 App Thinning Size Report。同为 ARM64 的 NyxID QA build 8 到 9 从 63,062,771 增至 63,071,651 字节，增长 8,880 字节，Hermes 业务包的增量也是 8,880 字节。这是历史 QA 产物的实测示例，不是本次性能采集接入的包体积验证。[Android bundletool](https://developer.android.google.cn/tools/bundletool?hl=zh-cn) · [Apple 包体积](https://developer.apple.com/documentation/xcode/reducing-your-app-s-size)
 
-改动移动端打包输入并向 `dev` 提 PR 后，在 PR 的 **Checks → Mobile package size → Details → Summary** 查看本次构建。摘要按平台显示文件大小、精确字节数和预算。Android 从同一份源码构建多架构 Release AAB 和 ARM64 单架构 APK，iOS 把含 Watch 应用的未签名真机 Release 归档压成参考 IPA。比较两次 PR 的 iOS 体积时，选相同类型的参考包。正式出包走 `pnpm build:android` 或 `pnpm build:ios`，构建日志也会记录最终 AAB 或已签名 IPA 的大小。在 GitHub Actions 内运行这两个命令时，同一份结果会写进运行摘要。
+给测试人员出包时，打开 **Actions → Mobile QA → Run workflow**，选择默认分支 `dev`、平台、递增构建号，填写本次要走的操作路径。打开运行的 **Summary** 可以看到版本、构建号、提交、应用标识、API 环境、字节数、预算和测试重点。Android 用户登录 GitHub 后可从摘要直接下载 ARM64 APK。iOS 用户在 Apple 完成处理并向测试组开放后，从 TestFlight 邀请链接找到对应构建。摘要与邀请链接在本公开仓库中可见。上一个同类型、同应用标识、同 API 来源的交付包提供比较基线，历史记录保留 90 天，首次交付显示暂无基线。[签名、测试组与环境配置](../README.md#give-testers-a-signed-build)
 
-初始提醒线为 Android AAB 110 MiB、iOS 未签名参考 IPA 30 MiB、已签名 IPA 25 MiB。ARM64 单架构 QA APK 的结果也会显示在摘要中，可在 `mobile/` 运行 `node scripts/ci-package-size.js android-arm64-apk /path/to/arm64.apk`，提醒线为 70 MiB。超过预算时 Actions 发出警告，构建可继续。这些值是团队可在 `mobile/scripts/ci-package-size.js` 调整的预算。报告直接读取构建产物，查看时无需配置 PostHog。
+排查某次改动对包体积的影响时，手动运行 **Actions → Mobile reference size comparison**，输入 `base_ref` 和 `head_ref`。工作流分别构建两个提交，在摘要中逐项比较多架构 Release AAB、ARM64 APK 和含 Watch 应用的未签名真机参考 IPA。正式 Play 内部测试发布由 `pnpm submit:android` 完成，Google Play 提交成功后回执显示实际上传 AAB 的字节数和 Play 返回的版本号。
+
+预算为 Android AAB 110 MiB、ARM64 QA APK 70 MiB、iOS 未签名参考 IPA 30 MiB、已签名 IPA 25 MiB。超过预算时 Actions 会发出警告，构建可继续。要检查已有文件，在 `mobile/` 运行 `node scripts/ci-package-size.js android-arm64-apk /path/to/arm64.apk`。预算定义在 `mobile/scripts/ci-package-size.js`，查看构建摘要无需配置 PostHog。
 
 稳定性与速度一同观察。Android 看用户感知 ANR（应用无响应）和崩溃，iOS 看 hangs 和崩溃。终止进程的会话可能来不及发最后一个业务事件。若看“无崩溃会话占比”，先确认数据源确实具备同口径的受影响会话数与会话总数。耗电和发热放在连续语音等长时间工作场景。
 

@@ -1,0 +1,117 @@
+name: Android ARM64 QA APK
+
+on:
+  workflow_call:
+    inputs:
+      build_number:
+        required: true
+        type: string
+      test_focus:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  apk:
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: mobile-qa
+    defaults:
+      run:
+        shell: bash
+        working-directory: mobile
+    env:
+      APP_VERSION: ${{ vars.QA_APP_VERSION }}
+      APP_ENV: dev
+      APP_NAME: NyxID QA
+      DEV_ANDROID_PACKAGE: ${{ vars.QA_ANDROID_PACKAGE }}
+      # The shared Expo profile resolves both identifiers even for Android-only prebuild.
+      DEV_IOS_BUNDLE_ID: ${{ vars.QA_ANDROID_PACKAGE }}
+      DEV_ANDROID_VERSION_CODE: ${{ inputs.build_number }}
+      DEV_API_BASE_URL: ${{ vars.QA_API_URL }}
+      DEV_FRONTEND_URL: ${{ vars.QA_FRONTEND_URL }}
+      DEV_LEGAL_BASE_URL: ${{ vars.QA_FRONTEND_URL }}
+      DEV_GOOGLE_SERVICES_FILE: ''
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate QA configuration
+        env:
+          QA_API_URL: ${{ vars.QA_API_URL }}
+          QA_FRONTEND_URL: ${{ vars.QA_FRONTEND_URL }}
+        run: |
+          node scripts/check-qa-endpoints.js
+          if [[ ! "$DEV_ANDROID_PACKAGE" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$ || "$DEV_ANDROID_PACKAGE" == 'fun.chronoai.nyxid' ]]; then
+            echo 'QA_ANDROID_PACKAGE must be a dedicated Android QA application ID.' >&2
+            exit 1
+          fi
+          if [[ ! "$DEV_ANDROID_VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]] || (( DEV_ANDROID_VERSION_CODE > 2100000000 )); then
+            echo 'The Android build number must be an integer between 1 and 2100000000.' >&2
+            exit 1
+          fi
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.17.1
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: mobile/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare Android toolchain and QA Firebase configuration
+        env:
+          QA_ANDROID_GOOGLE_SERVICES_BASE64: ${{ secrets.QA_ANDROID_GOOGLE_SERVICES_BASE64 }}
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" "ndk;27.1.12297006" "cmake;3.22.1"
+          if [[ -n "$QA_ANDROID_GOOGLE_SERVICES_BASE64" ]]; then
+            umask 077
+            printf '%s' "$QA_ANDROID_GOOGLE_SERVICES_BASE64" | base64 -d > "$RUNNER_TEMP/qa-google-services.json"
+            echo "DEV_GOOGLE_SERVICES_FILE=$RUNNER_TEMP/qa-google-services.json" >> "$GITHUB_ENV"
+          fi
+      - name: Build the ARM64 release APK
+        run: |
+          pnpm exec expo prebuild --platform android --clean --no-install
+          EAS_BUILD_PLATFORM=android node scripts/patch-android-build-gradle.js
+          ./android/gradlew -p android :app:assembleRelease -PreactNativeArchitectures=arm64-v8a
+      - name: Sign and verify the APK for testers
+        id: sign
+        env:
+          QA_ANDROID_KEYSTORE_BASE64: ${{ secrets.QA_ANDROID_KEYSTORE_BASE64 }}
+          QA_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.QA_ANDROID_KEYSTORE_PASSWORD }}
+          QA_ANDROID_KEY_ALIAS: ${{ secrets.QA_ANDROID_KEY_ALIAS }}
+          QA_ANDROID_KEY_PASSWORD: ${{ secrets.QA_ANDROID_KEY_PASSWORD }}
+        run: |
+          version=$(node -p 'const { appIdentity, loadEnv } = require("./scripts/lib/load-env"); appIdentity(loadEnv()).version')
+          file="release/qa/NyxID-QA-$version-$DEV_ANDROID_VERSION_CODE-arm64-r$GITHUB_RUN_ATTEMPT.apk"
+          bash scripts/sign-qa-android.sh android/app/build/outputs/apk/release/app-release.apk "$file" "$version"
+          echo "file=mobile/$file" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Upload the verified APK
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.sign.outputs.file }}
+          if-no-files-found: error
+          archive: false
+          retention-days: 14
+      - name: Report the downloadable APK
+        uses: ./.github/actions/report-qa-size
+        with:
+          profile: android-arm64-apk
+          file: ${{ steps.sign.outputs.file }}
+          version: ${{ steps.sign.outputs.version }}
+          build: ${{ inputs.build_number }}
+          app-id: ${{ env.DEV_ANDROID_PACKAGE }}
+          api-url: ${{ env.DEV_API_BASE_URL }}
+          link: ${{ steps.upload.outputs.artifact-url }}
+          test-focus: ${{ inputs.test_focus }}

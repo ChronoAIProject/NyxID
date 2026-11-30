@@ -1,0 +1,53 @@
+name: Test mobile QA artifact reporting
+
+on:
+  pull_request:
+    paths:
+      - '.github/actions/report-qa-size/**'
+      - '.github/workflows/mobile-qa*.yml'
+      - 'mobile/scripts/qa-size-report.js'
+      - 'mobile/scripts/check-qa-endpoints.js'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  round-trip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare a small transfer fixture
+        run: |
+          echo 'This run tests the Actions download link with a text fixture.' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' 'GitHub Actions raw artifact transport test.' > transport-test.txt
+          ln transport-test.txt measurement.apk
+      - name: Upload the raw test file
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          path: transport-test.txt
+          archive: false
+          retention-days: 1
+          if-no-files-found: error
+      - uses: ./.github/actions/report-qa-size
+        with:
+          profile: android-arm64-apk
+          file: measurement.apk
+          version: fixture
+          build: '1'
+          app-id: org.example.ci
+          api-url: https://qa.example.org/api/v1
+          link: ${{ steps.upload.outputs.artifact-url }}
+          test-focus: Verify the downloaded test file matches the reported bytes.
+      - name: Download the artifact that the summary links to
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ steps.upload.outputs.artifact-id }}
+          path: recovered
+          skip-decompress: true
+      - name: Verify the recovered bytes
+        run: cmp transport-test.txt recovered/transport-test.txt

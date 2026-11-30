@@ -148,6 +148,25 @@ iOS uploads land in **TestFlight** (ASC routes all uploads here first — automa
 
 > **macOS required for iOS builds.** Xcode + CocoaPods are needed locally.
 
+### Give testers a signed build
+
+1. Open **Actions → Mobile QA → Run workflow**, select the default branch (`dev`), and choose `both`, `android` or `ios`. Enter a new numeric `build_number` higher than the last one delivered on each selected platform. Put the precise user path in `test_focus`, for example “Open a saved chat, send a photo, then reopen it from history.”
+2. Open the run's **Summary**. Each delivered package lists its version, build number, commit, application ID, API origin, bytes, budget and change from its previous comparable delivery. The first delivery establishes the baseline. Size records are kept for 90 days and matched by package type, application ID and API origin.
+3. **Android** testers sign in to GitHub, download the ARM64 APK from that build's link and open it on their device. Android can install an update over an earlier QA build with the same package ID and signing key. APK downloads are retained for 14 days, subject to the repository retention limit.
+4. **iOS** testers open the TestFlight group link and select the version and build number in the summary. Apple must finish processing and make that build available to the group. If a run was interrupted after upload, check App Store Connect before starting a new dispatch and use a new build number if Apple accepted the previous one.
+
+The Actions summary for this public repository can be read by anyone. Signed-in GitHub users with repository read access can download the APK. The TestFlight invitation and test instructions appear in that summary. Configure the tester group's enrollment criteria and use a QA backend suitable for that audience.
+
+Configure **Settings → Environments → mobile-qa** on GitHub before the first delivery. Restrict deployment branches to the default branch. Use the environment's variables and secrets below.
+
+| Platform | Variables | Secrets |
+| --- | --- | --- |
+| Both | `QA_API_URL` (device-accessible HTTPS API base including its path), `QA_FRONTEND_URL` (HTTPS frontend origin). Optional `QA_APP_VERSION` overrides the checked-in marketing version. For iOS choose a version accepted by App Store Connect. | — |
+| Android | `QA_ANDROID_PACKAGE`, a dedicated QA application ID | `QA_ANDROID_KEYSTORE_BASE64`, `QA_ANDROID_KEYSTORE_PASSWORD`, `QA_ANDROID_KEY_ALIAS`, `QA_ANDROID_KEY_PASSWORD`. Keep the signing identity stable for updates. Optional `QA_ANDROID_GOOGLE_SERVICES_BASE64` enables FCM with Firebase configuration matching the QA package. |
+| iOS | `QA_IOS_BUNDLE_ID`, `QA_TESTFLIGHT_URL` (the group's `https://testflight.apple.com/join/…` invitation), `APPLE_TEAM_ID`, `ASC_API_KEY_ID`, `ASC_API_KEY_ISSUER_ID` | `IOS_SIGNING_P12_BASE64` (distribution certificate with its private key), `IOS_SIGNING_P12_PASSWORD`, `ASC_API_KEY_P8_BASE64`. Configure the app and its Watch extension for signing with this team. |
+
+For a size investigation, open **Actions → Mobile reference size comparison → Run workflow**. Supply `base_ref` and `head_ref` as branches, tags, full commits or PR head refs such as `refs/pull/123/head`. The comparison builds both revisions and displays AAB, ARM64 APK and unsigned iOS reference IPA sizes with their byte deltas. [Performance handbook](docs/RN_PERFORMANCE_HANDBOOK.zh-CN.md#包大小与稳定性)
+
 ### Build flow (iOS)
 
 ```
@@ -190,6 +209,8 @@ pnpm submit:android
    3. edits.tracks.update                  # track="internal"
    4. edits.commit
 ```
+
+After Play commits the internal release, the submit command prints the accepted version code, uploaded AAB bytes, budget and Play's SHA-256 when supplied. An Actions run also receives this receipt in its summary. To include a tester link, copy the opt-in URL from **Play Console → Testing → Internal testing → Testers** into `DEV_PLAY_INTERNAL_TEST_URL` or `PROD_PLAY_INTERNAL_TEST_URL` for the submitted profile. Without that setting the receipt points the release operator to the Play Console. Testers use an enrolled Google account.
 
 ## One-time setup for each contributor
 

@@ -1,25 +1,20 @@
-name: Mobile package size
+name: Mobile reference size comparison
 
 on:
-  pull_request:
-    branches: [dev]
-    paths:
-      - 'mobile/**'
-      - '!mobile/docs/**'
-      - '!mobile/release/**'
-      - '!mobile/**/*.md'
-      - '!mobile/**/*.test.*'
-      - 'shared/**'
-      - '.node-version'
-      - '.github/workflows/mobile-package-size.yml'
   workflow_dispatch:
+    inputs:
+      base_ref:
+        description: Baseline branch, tag, full commit SHA or refs/pull/<number>/head
+        type: string
+        default: dev
+        required: true
+      head_ref:
+        description: Target branch, tag, full commit SHA or refs/pull/<number>/head
+        type: string
+        required: true
 
 permissions:
   contents: read
-
-concurrency:
-  group: mobile-package-size-${{ github.ref }}
-  cancel-in-progress: true
 
 defaults:
   run:
@@ -35,30 +30,57 @@ env:
   PROD_ANDROID_PACKAGE: fun.chronoai.nyxid
 
 jobs:
+  resolve:
+    name: Resolve both revisions
+    runs-on: ubuntu-24.04
+    outputs:
+      base: ${{ steps.base.outputs.commit }}
+      head: ${{ steps.head.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v6
+        id: base
+        with:
+          ref: ${{ inputs.base_ref }}
+          path: base
+          sparse-checkout: .node-version
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        id: head
+        with:
+          ref: ${{ inputs.head_ref }}
+          path: head
+          sparse-checkout: .node-version
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
   measure:
-    name: ${{ matrix.artifact }}
+    needs: resolve
+    name: ${{ matrix.revision }} · ${{ matrix.platform }}
     strategy:
       fail-fast: false
       matrix:
+        revision: [base, head]
+        platform: [android, ios]
         include:
-          - artifact: Android release AAB and ARM64 APK
+          - platform: android
             runner: ubuntu-24.04
-          - artifact: iOS unsigned reference IPA
+          - platform: ios
             runner: macos-15
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ needs.resolve.outputs[matrix.revision] }}
           persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
           version: 10.17.1
       - uses: actions/setup-node@v6
         with:
-          node-version-file: .node-version
-          cache: pnpm
-          cache-dependency-path: mobile/pnpm-lock.yaml
+          node-version: 22
+          package-manager-cache: false
       - run: pnpm install --frozen-lockfile
 
       - uses: actions/setup-java@v4
@@ -83,7 +105,27 @@ jobs:
           keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$ANDROID_KEYSTORE_PATH" \
             -storepass:env ANDROID_KEYSTORE_PASSWORD -keypass:env ANDROID_KEY_PASSWORD \
             -alias "$ANDROID_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 2 -dname "CN=Package Size CI"
-          pnpm build:android
+          pnpm exec expo prebuild --platform android --clean --no-install
+          EAS_BUILD_PLATFORM=android node scripts/patch-android-build-gradle.js
+          # Older revisions expose these seven Apple permission labels as Android translations.
+          # The reference measurement keeps the resources intact and runs all other release lint checks.
+          python3 - <<'PYLINT'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          config = Path("android/app/lint.xml")
+          tree = ET.parse(config) if config.exists() else ET.ElementTree(ET.Element("lint"))
+          issue = ET.SubElement(tree.getroot(), "issue", id="ExtraTranslation")
+          names = "Camera|FaceID|LocalNetwork|Microphone|PhotoLibraryAdd|PhotoLibrary|SpeechRecognition"
+          ET.SubElement(issue, "ignore", regexp=rf'"NS({names})UsageDescription" is translated here but not found in default locale')
+          tree.write(config, encoding="utf-8", xml_declaration=True)
+          PYLINT
+          env "ORG_GRADLE_PROJECT_android.injected.signing.store.file=$ANDROID_KEYSTORE_PATH" \
+            ORG_GRADLE_PROJECT_android.injected.signing.store.password=android \
+            ORG_GRADLE_PROJECT_android.injected.signing.key.alias=size-check \
+            ORG_GRADLE_PROJECT_android.injected.signing.key.password=android \
+            ./android/gradlew -p android :app:bundleRelease
+          mkdir -p "$RUNNER_TEMP/reference-bytes"
+          wc -c < android/app/build/outputs/bundle/release/app-release.aab > "$RUNNER_TEMP/reference-bytes/android-aab"
 
       - name: Build and measure the ARM64 APK
         if: runner.os == 'Linux'
@@ -96,7 +138,7 @@ jobs:
           apk=android/app/build/outputs/apk/release/app-release.apk
           abis=$(unzip -Z1 "$apk" | awk -F/ '/^lib\/[^/]+\/[^/]+\.so$/ {print $2}' | sort -u)
           test "$abis" = arm64-v8a
-          node scripts/ci-package-size.js android-arm64-apk "$apk"
+          wc -c < "$apk" > "$RUNNER_TEMP/reference-bytes/android-arm64-apk"
 
       - name: Archive unsigned iOS device app
         if: runner.os == 'macOS'
@@ -117,4 +159,31 @@ jobs:
           mkdir "$RUNNER_TEMP/Payload"
           mv "$app" "$RUNNER_TEMP/Payload/"
           ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/Payload" "$RUNNER_TEMP/reference.ipa"
-          node scripts/ci-package-size.js ios-reference-ipa "$RUNNER_TEMP/reference.ipa"
+          mkdir -p "$RUNNER_TEMP/reference-bytes"
+          wc -c < "$RUNNER_TEMP/reference.ipa" > "$RUNNER_TEMP/reference-bytes/ios-reference-ipa"
+      - name: Save reference byte counts
+        uses: actions/upload-artifact@v7
+        with:
+          name: reference-${{ matrix.revision }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/reference-bytes
+          if-no-files-found: error
+          overwrite: true
+
+  compare:
+    name: Compare reference packages
+    needs: [resolve, measure]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: reference-*
+          path: ${{ runner.temp }}/reference-bytes
+      - name: Compare the same package profile at both commits
+        env:
+          BASE_SHA: ${{ needs.resolve.outputs.base }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+        run: node scripts/compare-reference-sizes.js "$RUNNER_TEMP/reference-bytes" "$BASE_SHA" "$HEAD_SHA"

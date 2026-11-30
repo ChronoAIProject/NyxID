@@ -1,0 +1,52 @@
+name: Mobile QA
+run-name: Mobile QA · ${{ inputs.platform }} · build ${{ inputs.build_number }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to deliver to testers
+        type: choice
+        options: [both, android, ios]
+        default: both
+        required: true
+      build_number:
+        description: New numeric build number for every selected platform
+        type: string
+        required: true
+      test_focus:
+        description: What testers should verify in this build (visible in the summary)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify-branch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the default branch for signed QA delivery
+        if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        run: |
+          echo "Select the repository default branch to distribute a QA build." >&2
+          exit 1
+      - name: Check the QA test focus
+        env:
+          TEST_FOCUS: ${{ inputs.test_focus }}
+        run: '[[ "$TEST_FOCUS" =~ [^[:space:]] ]] || { echo "Provide a test focus." >&2; exit 1; }'
+  android:
+    needs: verify-branch
+    if: inputs.platform == 'both' || inputs.platform == 'android'
+    uses: ./.github/workflows/mobile-qa-android.yml
+    with:
+      build_number: ${{ inputs.build_number }}
+      test_focus: ${{ inputs.test_focus }}
+  ios:
+    needs: verify-branch
+    if: inputs.platform == 'both' || inputs.platform == 'ios'
+    uses: ./.github/workflows/mobile-qa-ios.yml
+    with:
+      build_number: ${{ inputs.build_number }}
+      test_focus: ${{ inputs.test_focus }}

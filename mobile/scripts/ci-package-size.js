@@ -18,11 +18,17 @@ const profiles = new Map([
   ],
 ]);
 
-async function reportPackageSize(profile, file) {
+async function packageSize(profile, file) {
   const config = profiles.get(profile);
   if (!config || !file)
     throw new Error("Expected a package profile and a matching file path");
   const size = await measureArtifact(config.kind, file);
+  return describePackageSize(profile, size);
+}
+
+function describePackageSize(profile, size) {
+  const config = profiles.get(profile);
+  if (!config) throw new Error("Unknown package profile");
   if (!Number.isSafeInteger(size) || size < 1)
     throw new Error("Empty or invalid package");
 
@@ -31,7 +37,15 @@ async function reportPackageSize(profile, file) {
   const over = size > limit;
   const display = (size / bytesPerMiB).toFixed(2) + " MiB";
   const status = over ? "Over budget" : "Within budget";
-  const message = `${config.label} • ${display} (${size} bytes) • ${config.limitMiB} MiB budget • ${status}`;
+  return { ...config, size, display, status, over };
+}
+
+async function reportPackageSize(profile, file) {
+  const { label, size, display, status, over, limitMiB } = await packageSize(
+    profile,
+    file,
+  );
+  const message = `${label} • ${display} (${size} bytes) • ${limitMiB} MiB budget • ${status}`;
   if (over && process.env.GITHUB_ACTIONS === "true")
     console.warn(`::warning title=Mobile package size::${message}`);
   else console.log(message);
@@ -44,7 +58,7 @@ async function reportPackageSize(profile, file) {
         "",
         "| Package | File size | Bytes | Budget | Result |",
         "| --- | ---: | ---: | ---: | --- |",
-        `| ${config.label} | ${display} | ${size} | ${config.limitMiB} MiB | ${status} |`,
+        `| ${label} | ${display} | ${size} | ${limitMiB} MiB | ${status} |`,
         "",
         "",
       ].join("\n"),
@@ -52,7 +66,7 @@ async function reportPackageSize(profile, file) {
   }
 }
 
-module.exports = { reportPackageSize };
+module.exports = { describePackageSize, packageSize, reportPackageSize };
 
 if (require.main === module) {
   reportPackageSize(process.argv[2], process.argv[3]).catch((error) => {
