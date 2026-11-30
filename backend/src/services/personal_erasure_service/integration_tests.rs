@@ -56,6 +56,119 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 }
 
 #[tokio::test]
+async fn revision_six_completed_job_reconciles_browser_sso_and_group_tasks_once() {
+    let (db, owner) = tests::fixture().await;
+    let other = uuid::Uuid::new_v4().to_string();
+    let state = test_app_state(db.clone());
+    let accepted = accept(&db, &owner, &owner, None).await.unwrap();
+    let mut domains = accepted.domains;
+    for domain in &mut domains {
+        domain.status = DomainStatus::Complete;
+        domain.completed_at = Some(accepted.accepted_at);
+    }
+    // Model a completed job from either revision-6 lineage, with its durable
+    // write-admission tombstone surviving the source account's removal.
+    db.collection::<Document>(USERS)
+        .delete_one(doc! {"_id": &owner})
+        .await
+        .unwrap();
+    db.collection::<Document>(JOBS)
+        .update_one(
+            doc! {"_id": &accepted.id},
+            vec![doc! {"$set": {
+                "status": "complete",
+                "domains": {"$literal": bson::to_bson(&domains).unwrap()},
+                "completed_at": "$$NOW",
+                "local_inventory_revision": 6_i32,
+                "retry_at": "$$NOW",
+                "lease_token": bson::Bson::Null,
+                "lease_expires_at": bson::Bson::Null,
+            }}],
+        )
+        .await
+        .unwrap();
+    let collections = [
+        "browser_sso_enrollments",
+        "browser_sso_codes",
+        "browser_sso_grants",
+        "assistant_group_tasks",
+    ];
+    let mut bystanders = Vec::new();
+    for collection in collections {
+        let bystander = doc! {
+            "_id": uuid::Uuid::new_v4().to_string(),
+            "user_id": &other,
+            "fixture_payload": "preserve the other person's record",
+        };
+        db.collection::<Document>(collection)
+            .insert_many([
+                doc! {"_id": uuid::Uuid::new_v4().to_string(), "user_id": &owner},
+                bystander.clone(),
+            ])
+            .await
+            .unwrap();
+        bystanders.push((collection, bystander));
+    }
+
+    assert!(
+        super::worker::reconcile_completed_once(&state)
+            .await
+            .unwrap()
+    );
+    for (collection, bystander) in &bystanders {
+        let rows = db.collection::<Document>(collection);
+        assert_eq!(
+            rows.count_documents(doc! {"user_id": &owner})
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            rows.find_one(doc! {}).await.unwrap(),
+            Some(bystander.clone())
+        );
+        assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 1);
+    }
+    let jobs = db.collection::<Document>(JOBS);
+    let repaired = jobs
+        .find_one(doc! {"_id": &accepted.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(7));
+    assert_eq!(repaired.get_str("status"), Ok("complete"));
+    let admission = db.collection::<Document>(super::super::erasure_admission::COLLECTION);
+    let fence = admission
+        .find_one(doc! {"_id": &owner})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fence.get_bool("erasure_accepted"), Ok(true));
+
+    // An empty second sweep must not even claim the job or run another local
+    // page: both the job and cleanup fence remain byte-for-byte identical.
+    assert!(
+        !super::worker::reconcile_completed_once(&state)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        jobs.find_one(doc! {"_id": &accepted.id}).await.unwrap(),
+        Some(repaired)
+    );
+    assert_eq!(
+        admission.find_one(doc! {"_id": &owner}).await.unwrap(),
+        Some(fence)
+    );
+    for (collection, bystander) in bystanders {
+        let rows = db.collection::<Document>(collection);
+        assert_eq!(rows.find_one(doc! {}).await.unwrap(), Some(bystander));
+        assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 1);
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn concurrent_browser_sso_enrollment_and_real_erasure_leave_no_identity_orphan() {
     use crate::config::browser_sso::Upstream;
     use crate::services::browser_sso_rp;

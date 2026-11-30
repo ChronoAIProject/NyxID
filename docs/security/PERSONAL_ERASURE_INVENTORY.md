@@ -237,7 +237,7 @@ per-effect reconciliation disclosure.
 ### Upgrade compatibility and repair cadence
 
 An in-flight job whose `local_inventory` checkpoint was completed by an older
-binary re-runs that domain when `local_inventory_revision` is below 6, before
+binary re-runs that domain when `local_inventory_revision` is below 7, before
 continuing to source cleanup. This binary stamps the current revision when its
 local-inventory checkpoint completes; its newly completed jobs need no repair
 scan.
@@ -933,5 +933,6 @@ write-admission fence in the same transaction as their writes. Erasure acceptanc
 closes that fence permanently; a held writer cannot recreate rows after cleanup
 or source deletion. Enrollment removal conflicts with local session admission on
 the exact enrollment revision. Unrelated people and adjacent upstream subjects
-are retained. Local inventory revision 6 covers these stores, and the production
+are retained. Local inventory revision 7 covers these stores and reconciles
+completed revision-6 jobs under the surviving admission barrier. The production
 source scan includes all six collections.
