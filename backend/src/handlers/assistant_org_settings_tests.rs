@@ -567,14 +567,7 @@ async fn organization_limits_atomic_audit_rollback_exact_previous_and_concurrent
     let Json(saved) = put(&f, &f.admin, &f.org, 7).await.unwrap();
     assert_eq!(saved.max_live_subagents, 7);
     let event = audit.find_one(filter.clone()).await.unwrap().unwrap();
-    assert_eq!(
-        event
-            .get_document("event_data")
-            .unwrap()
-            .get_i32("previous_max_live_subagents")
-            .unwrap(),
-        5
-    );
+    assert_eq!(audit_cap_change(&event), (5, 7));
     let Json(unchanged) = put(&f, &f.admin, &f.org, 7).await.unwrap();
     assert_eq!(unchanged.max_live_subagents, 7);
     assert_eq!(audit.count_documents(filter.clone()).await.unwrap(), 1);
@@ -590,13 +583,7 @@ async fn organization_limits_atomic_audit_rollback_exact_previous_and_concurrent
         .unwrap();
     let mut edges: Vec<_> = events
         .iter()
-        .map(|row| {
-            let data = row.get_document("event_data").unwrap();
-            (
-                data.get_i32("previous_max_live_subagents").unwrap(),
-                data.get_i32("max_live_subagents").unwrap(),
-            )
-        })
+        .map(audit_cap_change)
         .collect();
     edges.sort_unstable();
     assert!(
@@ -604,4 +591,9 @@ async fn organization_limits_atomic_audit_rollback_exact_previous_and_concurrent
         "{edges:?}"
     );
     f.state.db.drop().await.unwrap();
+}
+
+fn audit_cap_change(event: &bson::Document) -> (i64, i64) {
+    let data: Value = bson::from_document(event.get_document("event_data").unwrap().clone()).unwrap();
+    (data["previous_max_live_subagents"].as_i64().unwrap(), data["max_live_subagents"].as_i64().unwrap())
 }
