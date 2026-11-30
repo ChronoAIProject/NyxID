@@ -961,10 +961,11 @@ async fn post_with_uploads(
     if addressed.is_empty() && author.is_none() && available_ids.contains(&group.lead_agent_id) {
         addressed.push(group.lead_agent_id.clone());
     }
-    if addressed.is_empty() && ordinary_default {
-        if let Some(id) = available_ids.first() {
-            addressed.push(id.clone());
-        }
+    if addressed.is_empty()
+        && ordinary_default
+        && let Some(id) = available_ids.first()
+    {
+        addressed.push(id.clone());
     }
     let message = match follower.filter(|_| !addressed.is_empty()) {
         Some(follower) => {
