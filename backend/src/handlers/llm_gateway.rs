@@ -860,7 +860,7 @@ async fn llm_proxy_request_inner(
                 .await
                 .inspect_err(|error| request_audit.admission_error(error))?
         };
-    let billing_ctx = billing_ctx
+    let mut billing_ctx = billing_ctx
         .with_assistant_payer(auth_user.assistant_chat.as_deref())
         .with_assistant_provenance(
             auth_user.assistant_turn_fence.is_some(),
@@ -874,6 +874,7 @@ async fn llm_proxy_request_inner(
         )
         .with_operation(priced_operation.as_deref())
         .with_request_body(Some(&body_bytes));
+    billing_ctx.capture_requested_model(&body_bytes);
     let metered = state
         .billing
         .open(&billing_ctx)
@@ -1860,7 +1861,7 @@ async fn gateway_provider_request(
                 .await
                 .inspect_err(|error| request_audit.admission_error(error))?
         };
-    let billing_ctx = billing_ctx
+    let mut billing_ctx = billing_ctx
         .with_assistant_payer(auth_user.assistant_chat.as_deref())
         .with_assistant_provenance(
             auth_user.assistant_turn_fence.is_some(),
@@ -1874,6 +1875,7 @@ async fn gateway_provider_request(
         )
         .with_operation(priced_operation.as_deref())
         .with_request_body(Some(&body_bytes));
+    billing_ctx.capture_requested_model(&body_bytes);
     let metered = state
         .billing
         .open(&billing_ctx)

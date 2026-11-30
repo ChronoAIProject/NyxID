@@ -7548,10 +7548,11 @@ async fn execute_tool_resolved_inner(
             )
             .await?;
         let billing_ctx = billing_ctx.with_assistant_payer(assistant_chat.as_ref());
-        let billing_ctx = billing_ctx.with_assistant_provenance(
+        let mut billing_ctx = billing_ctx.with_assistant_provenance(
             assistant_chat.is_some(), false,
             super::llm_usage_service::model_execution(super::llm_usage_service::inference_service(&target.service), method.as_str(), &path, false),
         ).with_request_body(body.as_deref());
+        if let Some(body) = body.as_deref() { billing_ctx.capture_requested_model(body); }
         let attribution = exec_ctx.attribution.clone().unwrap_or_else(|| {
             super::service_insights_activity::RequestAttribution {
                 actor: super::audit_service::AuditActor {
@@ -11590,6 +11591,7 @@ mod tests {
     ) -> crate::services::assistant_acknowledgement_service::ChatAuthority {
         crate::services::assistant_acknowledgement_service::ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,

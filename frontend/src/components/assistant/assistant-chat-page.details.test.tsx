@@ -191,6 +191,20 @@ it("keeps the sheet open across the latest-thread redirect a bare agent link per
   expect(redirect?.search).toEqual({ c: "nyxa-latest", agent: specialist.id, details: "grants" });
 });
 
+it.each([
+  { details: "grants", machine: "target-machine" },
+  { details: "channels", connection: "11111111-1111-4111-8111-111111111111" },
+])("keeps the nested target of a fresh $details link when adopting the latest thread", async (target) => {
+  state.search = { agent: specialist.id, ...target };
+  state.threads = [{ id: "nyxa-latest" }];
+  state.threadsLoaded = true;
+  mount();
+  await waitFor(() => expect(state.navigations.some((navigation) => navigation.replace)).toBe(true));
+  expect(state.navigations.find((navigation) => navigation.replace)?.search).toEqual({
+    c: "nyxa-latest", agent: specialist.id, ...target,
+  });
+});
+
 it("stays closed without a section param and stays local when opened from the header", () => {
   state.search = { agent: specialist.id };
   mount();

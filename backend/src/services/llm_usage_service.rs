@@ -744,14 +744,16 @@ fn reported_model(value: &serde_json::Value) -> Option<String> {
     ]
     .iter()
     .find_map(|pointer| value.pointer(pointer)?.as_str())
-    .filter(|model| {
-        !model.is_empty()
-            && model.len() <= MAX_REPORTED_MODEL_LEN
-            && model
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._:/@+".contains(&b))
-    })
+    .filter(|model| valid_model_identifier(model))
     .map(str::to_owned)
+}
+
+pub(crate) fn valid_model_identifier(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= MAX_REPORTED_MODEL_LEN
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:/@+".contains(&b))
 }
 
 pub fn is_image_generation_path(path: &str) -> bool {

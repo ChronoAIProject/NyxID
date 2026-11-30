@@ -46,20 +46,24 @@ const membershipSchema = z.object({ assigned: z.boolean() });
 export function RemoteMachineAgentAccess({
   node,
   machineId,
+  initialAgentId,
 }: {
+  readonly initialAgentId?: string;
   readonly node?: NodeInfo;
   readonly machineId: string;
 }) {
   useUiTranslation();
   const agents = useNyxBotAgents();
   const userId = useAuthStore((s) => s.user?.id);
-  const [agentId, setAgentId] = useState<string>();
+  const [agentId, setAgentId] = useState<string | undefined>(initialAgentId);
   const guard = useGroupedDraftGuard();
   const options =
     agents.data?.agents.filter(
       (agent) =>
         agent.status !== "destroyed" &&
         agent.owner_kind !== "org" &&
+        !agent.share_role &&
+        agent.can_maintain !== false &&
         (!agent.owner_id || agent.owner_id === userId),
     ) ?? [];
   const selected = options.find((agent) => agent.id === agentId);
@@ -113,7 +117,7 @@ export function RemoteMachineAgentAccess({
                     <SelectContent>
                       {options.map((agent) => (
                         <SelectItem key={agent.id} value={agent.id}>
-                          {agent.display_name ?? agent.name}
+                          {agent.display_name ?? agent.name}{agent.kind === "nyxbot" || agent.machines?.includes(machineId) ? ` · ${translateUi("Assigned")}` : ""}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -147,12 +151,12 @@ function OwnerConfirmation({ node }: { readonly node: NodeInfo }) {
         title={translateUi("Owner confirmation policy")}
         accessory={
           node.machine_confirm === "changes"
-            ? "Confirm changes"
+            ? translateUi("Confirm changes")
             : node.machine_confirm === "all"
-              ? "Confirm every operation"
+              ? translateUi("Confirm every operation")
               : node.machine_confirm === "none"
-                ? "No machine-specific confirmation"
-                : "Not reported"
+                ? translateUi("No machine-specific confirmation")
+                : translateUi("Not reported")
         }
       />
     </GroupedList>
@@ -258,13 +262,13 @@ function AgentAssignment({
                       form.setValue("assigned", value === true)
                     }
                   />
-                  <span className="min-w-0 flex-1">{translateUi("Assign this machine to ")}{agent.display_name ?? agent.name}
+                  <span className="min-w-0 flex-1">{translateUi("Assign this machine to {{name}}", { name: agent.display_name ?? agent.name })}
                   </span>
                 </Label>
               </GroupedRow>
             </GroupedList>
             <GroupedFormActions
-          changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "assigned", label: "Machine membership" }])}
+          changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "assigned", label: translateUi("Machine membership") }])}
               label={translateUi("machine membership")}
               dirty={form.formState.isDirty}
               pending={mutation.isPending}
@@ -283,11 +287,16 @@ function AgentAssignment({
             message={translateUi("Could not load the current capability revision.")}
             onRetry={() => void query.refetch()}
           />
-        ) : assignment ? (
+        ) : null}
+        {assignment ? (
           <HostedCapabilities
-            key={`${agent.id}:${assignment.revision}`}
+            key={agent.id}
+            agent={agent}
             agentId={agent.id}
             machine={assignment}
+            unavailable={Boolean(query.error)}
+            refreshing={query.isFetching}
+            onRefresh={() => void query.refetch()}
             onSaveError={() => {
               setCapabilitySaveFailed(true);
             }}
@@ -295,11 +304,11 @@ function AgentAssignment({
               setCapabilitySaveFailed(false);
             }}
           />
-        ) : (
+        ) : !query.error ? (
           <GroupedList title={translateUi("Capabilities")}>
-            <GroupedRow title={translateUi("Capabilities are not yet available from this Node.")} />
+            <GroupedRow role={query.isPending ? "status" : undefined} title={translateUi(query.isPending ? "Loading capabilities…" : "Capabilities are not yet available from this machine.")} />
           </GroupedList>
-        )}
+        ) : null}
         <GroupedFormBar />
       </div>
     </GroupedFormScope>
@@ -311,7 +320,15 @@ function HostedCapabilities({
   machine,
   onSaveError,
   onSaveSuccess,
+  unavailable,
+  agent,
+  refreshing,
+  onRefresh,
 }: {
+  readonly agent: AssistantAgent;
+  readonly refreshing?: boolean;
+  readonly onRefresh?: () => void;
+  readonly unavailable?: boolean;
   readonly agentId: string;
   readonly machine: MachineAccess;
   readonly onSaveError?: () => void;
@@ -319,6 +336,7 @@ function HostedCapabilities({
 }) {
   useUiTranslation();
   const enabled = useFeature(FEATURE_FLAG.MACHINE_CAPABILITIES);
+  const contextsEnabled = useFeature(FEATURE_FLAG.MACHINE_CONTEXTS);
   return (
     <section aria-label={translateUi("Hosted agent capabilities")} className="space-y-3">
       <GroupedList
@@ -340,7 +358,12 @@ function HostedCapabilities({
       <MachineCapabilityForm
         machine={machine}
         agentId={agentId}
-        disabled={!enabled}
+        agent={agent}
+        contextEnabled={contextsEnabled}
+        capabilityEditing={enabled}
+        refreshing={refreshing}
+        onRefresh={onRefresh}
+        unavailable={unavailable}
         onSaveError={onSaveError}
         onSaveSuccess={onSaveSuccess}
       />

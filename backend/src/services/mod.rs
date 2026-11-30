@@ -687,3 +687,5 @@ pub(crate) mod nyxbot_channel_setup_service;
 pub mod assistant_avatar_service;
 pub(crate) mod channel_meta_journal_erasure;
 pub mod channel_meta_management_service;
+
+pub mod zoho_lark_transfer;
