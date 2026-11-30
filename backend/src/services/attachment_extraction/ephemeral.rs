@@ -47,9 +47,9 @@ fn public_error(error: AppError) -> AppError {
         }
         "PDF must contain at most 200 pages." => bad("PAGE_LIMIT_EXCEEDED"),
         "Document exceeds one million extracted characters." => bad("TEXT_LIMIT_EXCEEDED"),
-        "DOCX exceeds the 40 MiB decompression limit." | "DOCX contains too many ZIP entries." => {
-            bad("DOCUMENT_EXPANSION_LIMIT")
-        }
+        "DOCX exceeds the 40 MiB decompression limit."
+        | "DOCX contains too many ZIP entries."
+        | "PDF exceeds the text or Form resource limit." => bad("DOCUMENT_EXPANSION_LIMIT"),
         "Document extraction timed out. Export a smaller or simpler document." => bad("TIMEOUT"),
         _ => bad("TEXT_EXTRACTION_FAILED"),
     }

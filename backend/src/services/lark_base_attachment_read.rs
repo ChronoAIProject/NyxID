@@ -594,16 +594,24 @@ impl Transport<'_> {
         effect: &Effect<'_>,
         path: &str,
         query: Option<&str>,
+        missing: &str,
     ) -> AppResult<Value> {
         let response = self.get(effect, path, query).await?;
         let status = response.status().as_u16();
         if matches!(status, 401 | 403 | 429) {
-            provider_error(status, None, "RECORD_NOT_FOUND")?;
+            provider_error(status, None, missing)?;
             return Err(provider_invalid());
         }
         let bytes = read_body(response, METADATA_LIMIT, provider_invalid).await?;
-        let json: Value = serde_json::from_slice(&bytes).map_err(|_| provider_invalid())?;
-        provider_error(status, json["code"].as_i64(), "RECORD_NOT_FOUND")?;
+        let json: Value = match serde_json::from_slice(&bytes) {
+            Ok(json) => json,
+            Err(_) if status == 404 => {
+                provider_error(status, None, missing)?;
+                return Err(provider_invalid());
+            }
+            Err(_) => return Err(provider_invalid()),
+        };
+        provider_error(status, json["code"].as_i64(), missing)?;
         json.as_object()
             .and_then(|object| object.get("data"))
             .filter(|data| data.is_object())
@@ -651,7 +659,10 @@ async fn read_body(
     {
         return Err(too_large());
     }
-    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(limit));
+    let capacity = response
+        .content_length()
+        .map_or(0, |length| length.min(limit as u64) as usize);
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
     while let Some(chunk) = response.chunk().await.map_err(|_| {
         invalid(
             "LARK_UNAVAILABLE",
@@ -890,7 +901,9 @@ async fn resolve_field(
     let path = format!("{table}/fields");
     let mut query = String::from("page_size=100");
     for _ in 0..5 {
-        let data = transport.metadata(effect, &path, Some(&query)).await?;
+        let data = transport
+            .metadata(effect, &path, Some(&query), "TABLE_NOT_FOUND")
+            .await?;
         if let Some(name) = field_name(&data, field_id)? {
             return Ok(name.to_owned());
         }
@@ -934,7 +947,9 @@ pub(crate) async fn execute(
     );
     let name = resolve_field(transport, &effect, &table, &args.field_id).await?;
     let record_path = format!("{table}/records/{}", args.record_id);
-    let record = transport.metadata(&effect, &record_path, None).await?;
+    let record = transport
+        .metadata(&effect, &record_path, None, "RECORD_NOT_FOUND")
+        .await?;
     // Record fields are keyed by display name. Recheck the stable field ID
     // after the record read before trusting the name-to-cell association.
     if resolve_field(transport, &effect, &table, &args.field_id).await? != name {
@@ -1015,6 +1030,65 @@ pub(crate) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn response_buffers_follow_actual_lengths_and_keep_streamed_limits() {
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .header("Content-Length", "5")
+                .body(b"small".to_vec())
+                .unwrap(),
+        );
+        let bytes = read_body(response, METADATA_LIMIT, provider_invalid)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_slice(), b"small");
+        assert!(
+            bytes.capacity() < 64,
+            "small metadata must not reserve the full limit"
+        );
+
+        let streamed = |chunks: Vec<Vec<u8>>| {
+            reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(
+                futures::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>)),
+            )))
+        };
+        let response = streamed(vec![b"sm".to_vec(), b"all".to_vec()]);
+        assert_eq!(response.content_length(), None);
+        let bytes = read_body(response, MAX_BYTES, file_too_large)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_slice(), b"small");
+        assert!(
+            bytes.capacity() < 64,
+            "unknown length must start with a small buffer"
+        );
+        let response = streamed(vec![vec![]]);
+        let bytes = read_body(response, MAX_BYTES, file_too_large)
+            .await
+            .unwrap();
+        assert_eq!(bytes.capacity(), 0);
+        for response in [
+            reqwest::Response::from(
+                http::Response::builder()
+                    .header("Content-Length", "5")
+                    .body(b"small".to_vec())
+                    .unwrap(),
+            ),
+            streamed(vec![b"sm".to_vec(), b"all".to_vec()]),
+        ] {
+            assert!(matches!(read_body(response, 4, file_too_large).await,
+                Err(AppError::BadRequest(reason)) if reason.starts_with("FILE_TOO_LARGE:")));
+        }
+        let bytes = read_body(
+            streamed(vec![b"sm".to_vec(), b"al".to_vec()]),
+            4,
+            file_too_large,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes.as_slice(), b"smal");
+    }
 
     #[test]
     fn inherited_compiled_member_rebinds_only_the_genuine_published_reader() {

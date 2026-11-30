@@ -1,14 +1,25 @@
 //! Adapt lopdf's text decoding for explicit Unicode maps and positioned runs.
-use super::{AppResult, MAX_TEXT, bad, malformed};
+use super::pdf_metrics::Widths;
+use super::{MAX_TEXT, PdfError, PdfResult, PdfTextBudget, bad, pdf_unread as malformed};
 use lopdf::{Document, Encoding, Object, ObjectId, content::Content};
 use std::collections::BTreeMap;
 
-pub(super) fn page_text(document: &Document, page: u32, id: ObjectId) -> AppResult<String> {
+#[cfg(test)]
+pub(super) fn page_text(document: &Document, page: u32, id: ObjectId) -> PdfResult<String> {
+    page_text_bounded(document, page, id, &mut PdfTextBudget::default())
+}
+
+pub(super) fn page_text_bounded(
+    document: &Document,
+    page: u32,
+    id: ObjectId,
+    budget: &mut PdfTextBudget,
+) -> PdfResult<String> {
     let content = document
         .get_and_decode_page_content(id)
         .map_err(|_| malformed())?;
     let expanded = super::pdf_forms::expand(document, id, &content)?;
-    let fonts = if let Some(expanded) = &expanded {
+    let originals = if let Some(expanded) = &expanded {
         expanded.fonts.clone()
     } else {
         document
@@ -18,30 +29,51 @@ pub(super) fn page_text(document: &Document, page: u32, id: ObjectId) -> AppResu
             .map(|(name, font)| (name, font.clone()))
             .collect()
     };
-    if expanded.is_none() && fonts.values().all(|font| font.get(b"ToUnicode").is_err()) {
-        return document.extract_text(&[page]).map_err(|_| malformed());
+    if expanded.is_none()
+        && originals
+            .values()
+            .all(|font| font.get(b"ToUnicode").is_err())
+    {
+        let text = document.extract_text(&[page]).map_err(|_| malformed())?;
+        budget.charge(text.chars().count())?;
+        return Ok(text);
     }
-    // A ToUnicode map describes extraction, while Encoding describes glyph
-    // selection. Removing Encoding only from these temporary dictionaries
-    // makes lopdf parse the explicit map instead of guessing from glyph names.
-    let fonts: BTreeMap<_, _> = fonts
-        .into_iter()
+    // Encoding selects glyphs; ToUnicode supplies their actual text. Modify
+    // temporary font dictionaries only to select lopdf's explicit map decoder.
+    let preferred: BTreeMap<_, _> = originals
+        .iter()
         .map(|(name, font)| {
             let mut font = font.clone();
             if font.get(b"ToUnicode").is_ok() {
                 font.remove(b"Encoding");
             }
-            (name, font)
+            (name.clone(), font)
         })
         .collect();
-    let mut encodings = BTreeMap::new();
-    for (name, font) in &fonts {
+    let mut fonts = BTreeMap::new();
+    for (name, font) in &preferred {
         let encoding = font.get_font_encoding(document).map_err(|_| malformed())?;
         if font.get(b"ToUnicode").is_ok() && !matches!(encoding, Encoding::UnicodeMapEncoding(_)) {
-            // lopdf falls back to StandardEncoding after a malformed map.
             return Err(malformed());
         }
-        encodings.insert(name.as_slice(), encoding);
+        let original = &originals[name];
+        let fallback = if standard_fallback(original) {
+            Some(
+                original
+                    .get_font_encoding(document)
+                    .map_err(|_| malformed())?,
+            )
+        } else {
+            None
+        };
+        fonts.insert(
+            name.as_slice(),
+            Font {
+                encoding,
+                fallback,
+                widths: Widths::load(document, original)?,
+            },
+        );
     }
     collect(
         document,
@@ -49,8 +81,40 @@ pub(super) fn page_text(document: &Document, page: u32, id: ObjectId) -> AppResu
         expanded
             .as_ref()
             .map_or(&content, |expanded| &expanded.content),
-        &encodings,
+        &fonts,
+        budget,
     )
+}
+
+fn standard_fallback(font: &lopdf::Dictionary) -> bool {
+    font.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type1")
+        && matches!(
+            font.get(b"BaseFont").and_then(Object::as_name).ok(),
+            Some(
+                b"Helvetica"
+                    | b"Helvetica-Bold"
+                    | b"Helvetica-Oblique"
+                    | b"Helvetica-BoldOblique"
+                    | b"Times-Roman"
+                    | b"Times-Bold"
+                    | b"Times-Italic"
+                    | b"Times-BoldItalic"
+                    | b"Courier"
+                    | b"Courier-Bold"
+                    | b"Courier-Oblique"
+                    | b"Courier-BoldOblique"
+            )
+        )
+        && matches!(
+            font.get(b"Encoding").and_then(Object::as_name).ok(),
+            Some(b"WinAnsiEncoding" | b"StandardEncoding")
+        )
+}
+
+struct Font<'a> {
+    encoding: Encoding<'a>,
+    fallback: Option<Encoding<'a>>,
+    widths: Widths,
 }
 
 #[derive(Default)]
@@ -60,16 +124,18 @@ struct Text {
 }
 
 impl Text {
-    fn push(&mut self, value: &str) -> AppResult<()> {
+    fn push(&mut self, value: &str) -> PdfResult<()> {
         self.chars += value.chars().count();
         if self.chars > MAX_TEXT {
-            return Err(bad("Document exceeds one million extracted characters."));
+            return Err(PdfError::Limit(bad(
+                "Document exceeds one million extracted characters.",
+            )));
         }
         self.value.push_str(value);
         Ok(())
     }
 
-    fn newline(&mut self) -> AppResult<()> {
+    fn newline(&mut self) -> PdfResult<()> {
         if !self.value.is_empty() && !self.value.ends_with('\n') {
             self.push("\n")?;
         }
@@ -82,56 +148,166 @@ struct MarkedText {
     emitted: bool,
 }
 
+type Matrix = [f32; 6];
+const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+fn multiply(left: Matrix, right: Matrix) -> Matrix {
+    let [a, b, c, d, e, f] = left;
+    let [g, h, i, j, k, l] = right;
+    [
+        a * g + c * h,
+        b * g + d * h,
+        a * i + c * j,
+        b * i + d * j,
+        a * k + c * l + e,
+        b * k + d * l + f,
+    ]
+}
+fn point(matrix: Matrix, x: f32, y: f32) -> [f32; 2] {
+    [
+        matrix[0] * x + matrix[2] * y + matrix[4],
+        matrix[1] * x + matrix[3] * y + matrix[5],
+    ]
+}
+fn matrix(operands: &[Object]) -> PdfResult<Matrix> {
+    if operands.len() != 6 {
+        return Err(malformed());
+    }
+    let mut values = IDENTITY;
+    for (index, value) in operands.iter().enumerate() {
+        values[index] = number(Some(value))?;
+    }
+    Ok(values)
+}
+
+#[derive(Clone, Copy)]
+struct State<'a> {
+    font: Option<&'a Font<'a>>,
+    size: f32,
+    char_space: f32,
+    word_space: f32,
+    scale: f32,
+    leading: f32,
+    rise: f32,
+    text: Matrix,
+    line: Matrix,
+    ctm: Matrix,
+}
+impl Default for State<'_> {
+    fn default() -> Self {
+        Self {
+            font: None,
+            size: 0.0,
+            char_space: 0.0,
+            word_space: 0.0,
+            scale: 1.0,
+            leading: 0.0,
+            rise: 0.0,
+            text: IDENTITY,
+            line: IDENTITY,
+            ctm: IDENTITY,
+        }
+    }
+}
+impl State<'_> {
+    fn move_line(&mut self, x: f32, y: f32) {
+        self.line = multiply(self.line, [1.0, 0.0, 0.0, 1.0, x, y]);
+        self.text = self.line;
+    }
+    fn advance(&mut self, distance: f32) {
+        self.text = multiply(self.text, [1.0, 0.0, 0.0, 1.0, distance, 0.0]);
+    }
+    fn rendered(&self) -> Matrix {
+        multiply(self.ctm, self.text)
+    }
+    fn width(&self, bytes: &[u8]) -> Option<f32> {
+        let widths = &self.font?.widths;
+        let length = widths.code_bytes?;
+        if !bytes.len().is_multiple_of(length) {
+            return None;
+        }
+        let mut advance = 0.0;
+        for bytes in bytes.chunks_exact(length) {
+            let code = bytes
+                .iter()
+                .fold(0u32, |code, byte| code * 256 + u32::from(*byte));
+            advance += (widths.get(code)? * self.size / 1000.0
+                + self.char_space
+                + if length == 1 && code == 32 {
+                    self.word_space
+                } else {
+                    0.0
+                })
+                * self.scale;
+        }
+        advance.is_finite().then_some(advance)
+    }
+}
+
+struct Tail {
+    end: [f32; 2],
+    direction: [f32; 2],
+    em: f32,
+}
+
+fn cjk(character: char) -> bool {
+    matches!(character as u32, 0x2e80..=0x9fff | 0xac00..=0xd7ff | 0xf900..=0xfaff | 0x20000..=0x323af)
+}
+
 fn collect(
     document: &Document,
     page: ObjectId,
     content: &Content,
-    encodings: &BTreeMap<&[u8], Encoding<'_>>,
-) -> AppResult<String> {
+    fonts: &BTreeMap<&[u8], Font<'_>>,
+    budget: &mut PdfTextBudget,
+) -> PdfResult<String> {
     let mut output = Text::default();
-    let mut current = None;
-    let mut marked: Vec<MarkedText> = Vec::new();
-    let mut position = [0.0, 0.0];
-    let mut transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut state = State::default();
     let mut graphics = Vec::new();
+    let mut marked: Vec<MarkedText> = Vec::new();
     let mut last_y: Option<f32> = None;
+    let mut tail: Option<Tail> = None;
     let mut next_line = false;
     for operation in &content.operations {
         let operands = &operation.operands;
         match operation.operator.as_str() {
-            "BT" => position = [0.0, 0.0],
-            "q" => graphics.push((current, position, transform)),
-            "Q" => {
-                (current, position, transform) = graphics.pop().ok_or_else(malformed)?;
+            "BT" => {
+                state.text = IDENTITY;
+                state.line = IDENTITY;
             }
-            "cm" => {
-                let matrix = (0..6)
-                    .map(|index| number(operands.get(index)))
-                    .collect::<AppResult<Vec<_>>>()?;
-                let [a, b, c, d, e, f] = transform;
-                transform = [
-                    a * matrix[0] + c * matrix[1],
-                    b * matrix[0] + d * matrix[1],
-                    a * matrix[2] + c * matrix[3],
-                    b * matrix[2] + d * matrix[3],
-                    a * matrix[4] + c * matrix[5] + e,
-                    b * matrix[4] + d * matrix[5] + f,
-                ];
-            }
+            "q" => graphics.push(state),
+            "Q" => state = graphics.pop().ok_or_else(malformed)?,
+            "cm" => state.ctm = multiply(state.ctm, matrix(operands)?),
             "Tf" => {
                 let name = operands
                     .first()
                     .ok_or_else(malformed)?
                     .as_name()
                     .map_err(|_| malformed())?;
-                current = Some(encodings.get(name).ok_or_else(malformed)?);
+                state.font = Some(fonts.get(name).ok_or_else(malformed)?);
+                state.size = number(operands.get(1))?;
             }
-            "Tm" => position = [number(operands.get(4))?, number(operands.get(5))?],
+            "Tc" => state.char_space = number(operands.first())?,
+            "Tw" => state.word_space = number(operands.first())?,
+            "Tz" => state.scale = number(operands.first())? / 100.0,
+            "TL" => state.leading = number(operands.first())?,
+            "Ts" => state.rise = number(operands.first())?,
+            "Tm" => {
+                state.text = matrix(operands)?;
+                state.line = state.text;
+            }
             "Td" | "TD" => {
-                position[0] += number(operands.first())?;
-                position[1] += number(operands.get(1))?;
+                let x = number(operands.first())?;
+                let y = number(operands.get(1))?;
+                if operation.operator == "TD" {
+                    state.leading = -y;
+                }
+                state.move_line(x, y);
             }
-            "T*" => next_line = true,
+            "T*" => {
+                state.move_line(0.0, -state.leading);
+                next_line = true;
+            }
             "BMC" | "BDC" => {
                 let replacement = if operation.operator == "BDC" {
                     marked_replacement(document, page, operands.get(1).ok_or_else(malformed)?)?
@@ -147,46 +323,135 @@ fn collect(
                 marked.pop().ok_or_else(malformed)?;
             }
             "Tj" | "TJ" | "'" | "\"" => {
+                if operation.operator == "\"" {
+                    state.word_space = number(operands.first())?;
+                    state.char_space = number(operands.get(1))?;
+                }
                 if matches!(operation.operator.as_str(), "'" | "\"") {
+                    state.move_line(0.0, -state.leading);
                     next_line = true;
                 }
-                let mut text = Text::default();
-                if let Some(span) = marked.iter_mut().find(|span| span.replacement.is_some()) {
-                    if !span.emitted {
-                        text.push(span.replacement.as_deref().unwrap())?;
-                        span.emitted = true;
-                    }
+                let operand = operands
+                    .get(if operation.operator == "\"" { 2 } else { 0 })
+                    .ok_or_else(malformed)?;
+                let items = if operation.operator == "TJ" {
+                    operand.as_array().map_err(|_| malformed())?.as_slice()
                 } else {
-                    let operand = operands
-                        .get(if operation.operator == "\"" { 2 } else { 0 })
-                        .ok_or_else(malformed)?;
-                    let encoding = current.ok_or_else(malformed)?;
-                    if operation.operator == "TJ" {
-                        for item in operand.as_array().map_err(|_| malformed())? {
-                            decode_item(item, encoding, &mut text)?;
+                    operand.as_str().map_err(|_| malformed())?;
+                    std::slice::from_ref(operand)
+                };
+                for item in items {
+                    if matches!(item, Object::Integer(_) | Object::Real(_)) {
+                        let adjustment = number(Some(item))?;
+                        state.advance(-adjustment * state.size * state.scale / 1000.0);
+                        // Retain the ordinary numeric-gap convention if this
+                        // font has no declared advances; never invent widths.
+                        if tail.is_none()
+                            && adjustment < -100.0
+                            && !marked.iter().any(|span| span.replacement.is_some())
+                        {
+                            budget.charge(1)?;
+                            output.push(" ")?;
+                        }
+                        continue;
+                    }
+                    let bytes = item.as_str().map_err(|_| malformed())?;
+                    let font = state.font.ok_or_else(malformed)?;
+                    let mut text = Text::default();
+                    let decoded = if let Some(span) =
+                        marked.iter_mut().find(|span| span.replacement.is_some())
+                    {
+                        if !span.emitted {
+                            span.emitted = true;
+                            text.push(span.replacement.as_deref().unwrap())
+                        } else {
+                            Ok(())
                         }
                     } else {
-                        operand.as_str().map_err(|_| malformed())?;
-                        decode_item(operand, encoding, &mut text)?;
+                        decode_item_fallback(
+                            item,
+                            &font.encoding,
+                            font.fallback.as_ref(),
+                            &mut text,
+                        )
+                    };
+                    // Charge decoded text even if a later glyph makes this
+                    // page unread; unread pages cannot reset the global cap.
+                    budget.charge(text.chars)?;
+                    decoded?;
+                    let rendered = state.rendered();
+                    let start = point(rendered, 0.0, state.rise);
+                    let axis = [rendered[0], rendered[1]];
+                    let magnitude = axis[0].hypot(axis[1]);
+                    let direction = [axis[0] / magnitude, axis[1] / magnitude];
+                    let em = magnitude * (state.size * state.scale).abs();
+                    if !text.value.is_empty() {
+                        let new_line = next_line
+                            || tail.as_ref().map_or_else(
+                                || last_y.is_some_and(|previous| (previous - start[1]).abs() > 0.5),
+                                |tail| {
+                                    let delta = [start[0] - tail.end[0], start[1] - tail.end[1]];
+                                    (delta[0] * tail.direction[1] - delta[1] * tail.direction[0])
+                                        .abs()
+                                        > 0.5
+                                        || direction[0] * tail.direction[0]
+                                            + direction[1] * tail.direction[1]
+                                            < 0.99
+                                },
+                            );
+                        if new_line {
+                            if !output.value.is_empty() && !output.value.ends_with('\n') {
+                                budget.charge(1)?;
+                            }
+                            output.newline()?;
+                        } else if let Some(tail) = &tail {
+                            let delta = [start[0] - tail.end[0], start[1] - tail.end[1]];
+                            let gap = delta[0] * tail.direction[0] + delta[1] * tail.direction[1];
+                            let cross =
+                                (delta[0] * tail.direction[1] - delta[1] * tail.direction[0]).abs();
+                            let aligned = direction[0] * tail.direction[0]
+                                + direction[1] * tail.direction[1]
+                                > 0.99;
+                            let edges = output
+                                .value
+                                .chars()
+                                .next_back()
+                                .zip(text.value.chars().next());
+                            if aligned
+                                && cross <= 0.5
+                                && gap > 0.20 * em.max(tail.em)
+                                && edges.is_some_and(|(left, right)| {
+                                    !left.is_whitespace()
+                                        && !right.is_whitespace()
+                                        && !(cjk(left) && cjk(right))
+                                })
+                            {
+                                budget.charge(1)?;
+                                output.push(" ")?;
+                            }
+                        }
+                        output.push(&text.value)?;
+                        last_y = Some(start[1]);
+                        next_line = false;
                     }
-                }
-                if !text.value.is_empty() {
-                    let y = transform[1] * position[0] + transform[3] * position[1] + transform[5];
-                    // ET ends a text object, which may contain only one glyph.
-                    // Positioned runs at the same baseline belong to one line.
-                    if next_line || last_y.is_some_and(|previous| (previous - y).abs() > 0.5) {
-                        output.newline()?;
-                    }
-                    output.push(&text.value)?;
-                    last_y = Some(y);
-                    next_line = false;
+                    tail = if let Some(width) = state.width(bytes) {
+                        let end = point(rendered, width, state.rise);
+                        state.advance(width);
+                        (em.is_finite() && em > 0.0 && end.iter().all(|v| v.is_finite()))
+                            .then_some(Tail { end, direction, em })
+                    } else {
+                        None
+                    };
                 }
             }
             _ => {}
         }
     }
-    if !marked.is_empty() {
+    if !marked.is_empty() || !graphics.is_empty() {
         return Err(malformed());
+    }
+    if !output.value.is_empty() && !output.value.ends_with('\n') {
+        budget.charge(1)?;
     }
     output.newline()?;
     Ok(output.value)
@@ -196,7 +461,7 @@ fn marked_replacement(
     document: &Document,
     page: ObjectId,
     operand: &Object,
-) -> AppResult<Option<String>> {
+) -> PdfResult<Option<String>> {
     let (_, value) = document.dereference(operand).map_err(|_| malformed())?;
     let properties = if let Object::Name(name) = value {
         let (direct, ids) = document.get_page_resources(page).map_err(|_| malformed())?;
@@ -228,14 +493,18 @@ fn marked_replacement(
         .transpose()
 }
 
-fn number(value: Option<&Object>) -> AppResult<f32> {
-    value
+fn number(value: Option<&Object>) -> PdfResult<f32> {
+    let number = value
         .ok_or_else(malformed)?
         .as_float()
-        .map_err(|_| malformed())
+        .map_err(|_| malformed())?;
+    if !number.is_finite() {
+        return Err(malformed());
+    }
+    Ok(number)
 }
 
-fn actual_text(value: &Object) -> AppResult<String> {
+fn actual_text(value: &Object) -> PdfResult<String> {
     let bytes = value.as_str().map_err(|_| malformed())?;
     if bytes.starts_with(b"\xfe\xff") && bytes.len() % 2 != 0 {
         return Err(malformed());
@@ -248,7 +517,17 @@ fn actual_text(value: &Object) -> AppResult<String> {
     lopdf::decode_text_string(value).map_err(|_| malformed())
 }
 
-fn decode_item(operand: &Object, encoding: &Encoding<'_>, output: &mut Text) -> AppResult<()> {
+#[cfg(test)]
+fn decode_item(operand: &Object, encoding: &Encoding<'_>, output: &mut Text) -> PdfResult<()> {
+    decode_item_fallback(operand, encoding, None, output)
+}
+
+fn decode_item_fallback(
+    operand: &Object,
+    encoding: &Encoding<'_>,
+    fallback: Option<&Encoding<'_>>,
+    output: &mut Text,
+) -> PdfResult<()> {
     match operand {
         Object::String(bytes, _) => {
             if let Encoding::UnicodeMapEncoding(map) = encoding {
@@ -263,7 +542,20 @@ fn decode_item(operand: &Object, encoding: &Encoding<'_>, output: &mut Text) -> 
                             break;
                         }
                     }
-                    let (length, value) = found.ok_or_else(malformed)?;
+                    let (length, value) = if let Some(found) = found {
+                        found
+                    } else if let Some(fallback) = fallback {
+                        let text = Document::decode_text(fallback, &remaining[..1])
+                            .map_err(|_| malformed())?;
+                        if text.chars().count() != 1 || text.contains('\u{fffd}') {
+                            return Err(malformed());
+                        }
+                        output.push(&text)?;
+                        remaining = &remaining[1..];
+                        continue;
+                    } else {
+                        return Err(malformed());
+                    };
                     // Decode each mapped sequence into the bounded output.
                     // Surrogate pairs count as one Unicode character.
                     for character in char::decode_utf16(value) {
@@ -436,6 +728,269 @@ mod tests {
             (1, 1, 1)
         );
         assert!(!slice.has_more);
+    }
+
+    // Standard PDF dictionaries and generated CMaps only: no platform font files.
+    fn mapped_fixture(
+        contents: &[&[u8]],
+        cid: bool,
+        standard: Option<&str>,
+        partial: bool,
+    ) -> Document {
+        let mut document = Document::with_version("1.7");
+        let pages = document.new_object_id();
+        let mut entries = if partial {
+            vec![(65, 'A')]
+        } else {
+            (32u32..=126)
+                .map(|code| (code, char::from_u32(code).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        if cid {
+            entries.extend([(256, '中'), (257, '文')]);
+        }
+        let mut mapping = format!(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Synthetic def /CMapType 2 def\n1 begincodespacerange\n{}\nendcodespacerange\n{} beginbfchar\n",
+            if cid { "<0000> <FFFF>" } else { "<00> <FF>" },
+            entries.len()
+        );
+        for (code, character) in entries {
+            mapping.push_str(&format!(
+                "<{code:0width$X}> <{:04X}>\n",
+                character as u32,
+                width = if cid { 4 } else { 2 }
+            ));
+        }
+        mapping.push_str("endbfchar endcmap CMapName currentdict /CMap defineresource pop end end");
+        let unicode = document.add_object(Stream::new(dictionary! {}, mapping.into_bytes()));
+        let font = if cid {
+            let descendant = document.add_object(dictionary! {
+                "Type"=>"Font", "Subtype"=>"CIDFontType2", "BaseFont"=>"SyntheticCID",
+                "CIDSystemInfo"=>dictionary! {"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0},
+                "DW"=>500, "W"=>vec![69.into(),Object::Array(vec![500.into()]),256.into(),257.into(),1000.into()],
+            });
+            dictionary! {"Type"=>"Font","Subtype"=>"Type0","BaseFont"=>"SyntheticCID","Encoding"=>"Identity-H",
+            "DescendantFonts"=>vec![descendant.into()],"ToUnicode"=>unicode}
+        } else {
+            dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>if standard.is_some() {"Helvetica"} else {"SyntheticSubset"},
+            "Encoding"=>standard.unwrap_or("WinAnsiEncoding"),"FirstChar"=>32,"Widths"=>vec![Object::Integer(500);95],"ToUnicode"=>unicode}
+        };
+        let font = document.add_object(font);
+        let mut kids = Vec::new();
+        for content in contents {
+            let content = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
+            let page = document.add_object(dictionary! {"Type"=>"Page","Parent"=>pages,
+            "MediaBox"=>vec![0.into(),0.into(),600.into(),800.into()],"Contents"=>content,
+            "Resources"=>dictionary! {"Font"=>dictionary! {"F"=>font}}});
+            kids.push(page.into());
+        }
+        document.objects.insert(
+            pages,
+            Object::Dictionary(
+                dictionary! {"Type"=>"Pages","Count"=>kids.len() as i64,"Kids"=>kids},
+            ),
+        );
+        let catalog = document.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+        document.trailer.set("Root", catalog);
+        document
+    }
+
+    async fn assert_both_workers(mut document: Document, expected: &str) {
+        let bytes = bytes(&mut document);
+        let shared = super::super::extract(bytes.clone(), "pdf".into())
+            .await
+            .unwrap();
+        assert_eq!(shared.text, expected);
+        let slice = super::super::extract_ephemeral(bytes, "pdf".into(), 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(slice.text, expected);
+        assert_eq!((slice.page, slice.total_pages), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn strict_content_failures_are_confined_to_the_affected_physical_page_in_both_workers() {
+        for bad_page in [
+            b"BT /F 12 Tf (do not leak this prefix) Tj <FF> Tj ET".as_slice(),
+            b"BT /F 12 Tf (do not leak this prefix) Tj ET Q",
+            b"BT /F 12 Tf (do not leak this prefix) Tj ET EMC",
+            b"BT /F 12 Tf (do not leak this prefix) Tj ET /Span << /ActualText (unterminated) >> BDC",
+        ] {
+            let mut document = mapped_fixture(&[
+                b"BT /F 12 Tf 1 0 0 1 30 760 Tm (First project) Tj ET",
+                b"BT /F 12 Tf 1 0 0 1 30 760 Tm (Second project) Tj ET", bad_page,
+            ], false, None, false);
+            let bytes = bytes(&mut document);
+            let shared = super::super::extract(bytes.clone(), "pdf".into()).await.unwrap();
+            assert_eq!(shared.text, "First project\n\nSecond project\n\n\n");
+            let coverage = shared.pdf.as_ref().unwrap();
+            assert_eq!(coverage.classification, "mixed");
+            assert_eq!(coverage.text_pages, [1,2]);
+            assert_eq!(coverage.unread_pages, [3]);
+            assert_eq!(shared.sections.len(), 3);
+            assert_eq!(shared.sections[2].offset, "First project\n\nSecond project\n\n".chars().count());
+            for (page, expected) in [(1,"First project\n\n"),(2,"Second project\n\n")] {
+                let read = super::super::extract_ephemeral(bytes.clone(), "pdf".into(), page, 1).await.unwrap();
+                assert_eq!(read.text, expected);
+                assert_eq!(read.total_pages, 3);
+            }
+            assert!(matches!(super::super::extract_ephemeral(bytes, "pdf".into(), 3, 1).await,
+                Err(crate::errors::AppError::BadRequest(code)) if code == "TEXT_EXTRACTION_FAILED"));
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_unicode_maps_use_only_declared_standard_font_fallback_in_both_workers() {
+        for (encoding, content, expected) in [
+            (
+                "WinAnsiEncoding",
+                b"BT /F 12 Tf (AB caf\xe9 \x80) Tj ET".as_slice(),
+                "AB café €\n\n",
+            ),
+            (
+                "StandardEncoding",
+                b"BT /F 12 Tf (AB words) Tj ET",
+                "AB words\n\n",
+            ),
+        ] {
+            assert_both_workers(
+                mapped_fixture(&[content], false, Some(encoding), true),
+                expected,
+            )
+            .await;
+            // Identical bytes in a custom font cannot borrow the standard map.
+            let mut custom = mapped_fixture(&[content], false, None, true);
+            let page = custom.get_pages()[&1];
+            assert!(matches!(page_text(&custom, 1, page), Err(PdfError::Unread)));
+            let font_id = custom.get_page_fonts(page).unwrap()[b"F".as_slice()]
+                .get(b"ToUnicode")
+                .unwrap()
+                .clone();
+            let custom_font = custom.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica",
+                "Encoding"=>dictionary! {"BaseEncoding"=>encoding,"Differences"=>vec![66.into(),Object::Name(b"gid1".to_vec())]},"ToUnicode"=>font_id});
+            custom
+                .get_object_mut(page)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set(
+                    "Resources",
+                    dictionary! {"Font"=>dictionary! {"F"=>custom_font}},
+                );
+            assert!(matches!(page_text(&custom, 1, page), Err(PdfError::Unread)));
+        }
+    }
+
+    #[tokio::test]
+    async fn later_page_text_limits_fail_the_whole_document_even_after_an_unread_page() {
+        let huge = format!("BT /F 12 Tf ({}) Tj ET", "A".repeat(MAX_TEXT));
+        let mut document = mapped_fixture(
+            &[b"BT /F 12 Tf (First) Tj ET", b"Q", huge.as_bytes()],
+            false,
+            None,
+            false,
+        );
+        let serialized = bytes(&mut document);
+        assert!(
+            matches!(super::super::extract(serialized.clone(), "pdf".into()).await,
+            Err(crate::errors::AppError::BadRequest(reason)) if reason == "Document exceeds one million extracted characters.")
+        );
+        for page in [1, 2, 3] {
+            assert!(
+                matches!(super::super::extract_ephemeral(serialized.clone(), "pdf".into(), page, 1).await,
+                Err(crate::errors::AppError::BadRequest(reason)) if reason == "TEXT_LIMIT_EXCEEDED")
+            );
+        }
+        // Decoded text on a page that later becomes unread still consumes the cap.
+        let discarded = format!("BT /F 12 Tf ({}) Tj <FF> Tj ET", "A".repeat(MAX_TEXT / 2));
+        let second = format!("BT /F 12 Tf ({}) Tj ET", "A".repeat(MAX_TEXT / 2 + 1));
+        let mut document = mapped_fixture(
+            &[discarded.as_bytes(), second.as_bytes()],
+            false,
+            None,
+            false,
+        );
+        let budget = &mut PdfTextBudget::default();
+        assert!(matches!(
+            page_text_bounded(&document, 1, document.get_pages()[&1], budget),
+            Err(PdfError::Unread)
+        ));
+        assert_eq!(budget.0, MAX_TEXT / 2);
+        // Exercise the worker boundary as well as the precise internal counter.
+        assert!(
+            matches!(super::super::extract_ephemeral(bytes(&mut document), "pdf".into(), 1, 1).await,
+            Err(crate::errors::AppError::BadRequest(reason)) if reason == "TEXT_LIMIT_EXCEEDED")
+        );
+    }
+
+    #[tokio::test]
+    async fn declared_advances_distinguish_word_gaps_from_contiguous_glyphs_and_cjk_in_both_workers()
+     {
+        for cid in [false, true] {
+            let encode = |text: &str| -> String {
+                text.chars()
+                    .map(|character| {
+                        if cid {
+                            format!("{:04X}", character as u32)
+                        } else {
+                            format!("{:02X}", character as u32)
+                        }
+                    })
+                    .collect()
+            };
+            let content = format!(
+                "BT /F 10 Tf 1 0 0 1 30 760 Tm <{}> Tj ET BT /F 10 Tf 1 0 0 1 70 760 Tm <{}> Tj ET\n\
+                 BT /F 10 Tf 1 0 0 1 30 730 Tm <{}> Tj ET BT /F 10 Tf 1 0 0 1 35 730 Tm <{}> Tj ET\n\
+                 BT /F 10 Tf 2 Tc 50 Tz 1 0 0 1 30 700 Tm <{}> Tj ET BT /F 10 Tf 1 0 0 1 33.5 700 Tm <{}> Tj ET\n\
+                 BT /F 10 Tf 0 Tc 100 Tz 1 0 0 1 30 670 Tm [<{}> -600 <{}>] TJ ET\n\
+                 BT /F 10 Tf 1 0 0 1 30 640 Tm [<{}> 50 <{}>] TJ ET\n\
+                 q 2 0 0 2 0 0 cm BT /F 10 Tf 1 0 0 1 15 300 Tm <{}> Tj ET BT /F 10 Tf 1 0 0 1 35 300 Tm <{}> Tj ET Q\n\
+                 BT /F 10 Tf 0 1 -1 0 200 600 Tm <{}> Tj ET BT /F 10 Tf 0 1 -1 0 200 620 Tm <{}> Tj ET\n\
+                 BT /F 10 Tf 1 0 0 1 30 570 Tm 4 Tw <{}> Tj ET BT /F 10 Tf 1 0 0 1 {} 570 Tm <{}> Tj ET",
+                encode("Quality"),
+                encode("Engineer"),
+                encode("A"),
+                encode("B"),
+                encode("A"),
+                encode("B"),
+                encode("Quality"),
+                encode("Engineer"),
+                encode("A"),
+                encode("B"),
+                encode("Gap"),
+                encode("Word"),
+                encode("Gap"),
+                encode("Word"),
+                encode("A B"),
+                if cid { 45 } else { 49 },
+                encode("C")
+            );
+            assert_both_workers(
+                mapped_fixture(&[content.as_bytes()], cid, None, false),
+                "Quality Engineer\nAB\nAB\nQuality Engineer\nAB\nGap Word\nGap Word\nA BC\n\n",
+            )
+            .await;
+        }
+        // A visible but small extra gap does not turn CJK into separate words.
+        assert_both_workers(mapped_fixture(&[b"BT /F 10 Tf 1 0 0 1 30 760 Tm <0100> Tj ET BT /F 10 Tf 1 0 0 1 43 760 Tm <0101> Tj ET"], true, None, false), "中文\n\n").await;
+    }
+
+    #[tokio::test]
+    async fn actual_text_suppresses_tj_fallback_separators_without_declared_widths_in_both_workers()
+    {
+        let mut document = mapped_fixture(&[b"/Span << /ActualText (Proof) >> BDC BT /F 12 Tf 1 0 0 1 30 760 Tm [(AA) -250 (AA)] TJ EMC (read) Tj ET"],false,None,false);
+        let page = document.get_pages()[&1];
+        let font = document.get_page_fonts(page).unwrap()[b"F".as_slice()].clone();
+        let mut font = font;
+        font.remove(b"Widths");
+        let font = document.add_object(font);
+        document
+            .get_object_mut(page)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Resources", dictionary! {"Font"=>dictionary! {"F"=>font}});
+        assert_both_workers(document, "Proofread\n\n").await;
     }
 
     #[test]

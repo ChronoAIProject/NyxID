@@ -1,5 +1,5 @@
 //! Expand invoked Form XObjects in drawing order with bounded work/resources.
-use super::{AppResult, malformed};
+use super::{PdfResult, pdf_limit, pdf_unread as malformed};
 use lopdf::{
     Dictionary, Document, Object, ObjectId, Stream,
     content::{Content, Operation},
@@ -31,7 +31,7 @@ fn resource<'a>(
     resources: &Resources<'a>,
     category: &[u8],
     name: &[u8],
-) -> AppResult<&'a Object> {
+) -> PdfResult<&'a Object> {
     for dictionary in &resources.dictionaries {
         if let Ok(category) = dictionary.get(category) {
             let (_, category) = document.dereference(category).map_err(|_| malformed())?;
@@ -47,7 +47,7 @@ pub(super) fn expand(
     document: &Document,
     page: ObjectId,
     content: &Content,
-) -> AppResult<Option<Expanded>> {
+) -> PdfResult<Option<Expanded>> {
     let (direct, ids) = document.get_page_resources(page).map_err(|_| malformed())?;
     let resources = Resources {
         owner: page,
@@ -121,11 +121,11 @@ impl<'a> Traversal<'a> {
         }
     }
 
-    fn push(&mut self, operation: Operation) -> AppResult<()> {
+    fn push(&mut self, operation: Operation) -> PdfResult<()> {
         self.remaining_operations = self
             .remaining_operations
             .checked_sub(1)
-            .ok_or_else(malformed)?;
+            .ok_or_else(pdf_limit)?;
         self.operations.push(operation);
         Ok(())
     }
@@ -135,7 +135,7 @@ impl<'a> Traversal<'a> {
         content: &Content,
         resources: &Resources<'a>,
         depth: usize,
-    ) -> AppResult<()> {
+    ) -> PdfResult<()> {
         let mut marked = 0usize;
         let mut graphics = 0usize;
         for operation in &content.operations {
@@ -211,7 +211,7 @@ impl<'a> Traversal<'a> {
                         continue;
                     }
                     if depth >= MAX_DEPTH || self.remaining_invocations == 0 {
-                        return Err(malformed());
+                        return Err(pdf_limit());
                     }
                     // PDF streams are indirect objects; identity also lets the
                     // active recursion path reject aliases of the same cycle.
@@ -257,7 +257,7 @@ impl<'a> Traversal<'a> {
     }
 }
 
-fn decoded(stream: &Stream, mut remaining: usize) -> AppResult<(Vec<u8>, usize)> {
+fn decoded(stream: &Stream, mut remaining: usize) -> PdfResult<(Vec<u8>, usize)> {
     let initial_budget = remaining;
     let filters = if stream.dict.get(b"Filter").is_ok() {
         stream.filters().map_err(|_| malformed())?
@@ -266,7 +266,7 @@ fn decoded(stream: &Stream, mut remaining: usize) -> AppResult<(Vec<u8>, usize)>
     };
     if filters.is_empty() {
         if stream.content.len() > remaining {
-            return Err(malformed());
+            return Err(pdf_limit());
         }
         return Ok((stream.content.clone(), stream.content.len()));
     }
@@ -306,7 +306,7 @@ fn decoded(stream: &Stream, mut remaining: usize) -> AppResult<(Vec<u8>, usize)>
                 .read_to_end(&mut bytes)
                 .map_err(|_| malformed())?;
             if bytes.len() > remaining {
-                return Err(malformed());
+                return Err(pdf_limit());
             }
             bytes
         };
@@ -318,7 +318,7 @@ fn decoded(stream: &Stream, mut remaining: usize) -> AppResult<(Vec<u8>, usize)>
     Ok((content.into_owned(), initial_budget - remaining))
 }
 
-fn ascii85(bytes: &[u8], limit: usize) -> AppResult<Vec<u8>> {
+fn ascii85(bytes: &[u8], limit: usize) -> PdfResult<Vec<u8>> {
     let mut input = bytes
         .iter()
         .copied()
@@ -347,7 +347,7 @@ fn ascii85(bytes: &[u8], limit: usize) -> AppResult<Vec<u8>> {
             }
             b'z' if count == 0 => {
                 if limit - output.len() < 4 {
-                    return Err(malformed());
+                    return Err(pdf_limit());
                 }
                 output.extend_from_slice(&[0; 4]);
             }
@@ -369,9 +369,9 @@ fn ascii85_group(
     length: usize,
     output: &mut Vec<u8>,
     limit: usize,
-) -> AppResult<()> {
+) -> PdfResult<()> {
     if limit - output.len() < length {
-        return Err(malformed());
+        return Err(pdf_limit());
     }
     let mut value = 0u32;
     for digit in group {
@@ -710,7 +710,10 @@ mod tests {
                     .0,
                 bytes
             );
-            assert!(decoded(form(&mut document, form_id), bytes.len() - 1).is_err());
+            assert!(matches!(
+                decoded(form(&mut document, form_id), bytes.len() - 1),
+                Err(super::super::PdfError::Limit(_))
+            ));
         }
         let content = Content::decode(b"/Fm Do /Fm Do").unwrap();
         let dictionaries = vec![
@@ -736,13 +739,102 @@ mod tests {
             traversal.remaining_bytes = byte_limit;
             traversal.remaining_operations = operation_limit;
             traversal.remaining_invocations = invocations;
-            assert_eq!(traversal.visit(&content, &resources, 0).is_ok(), accepted);
+            let result = traversal.visit(&content, &resources, 0);
+            if accepted {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(super::super::PdfError::Limit(_))));
+            }
         }
         let mut unsupported = Stream::new(dictionary! {"Filter"=>"LZWDecode"}, vec![]);
         assert!(decoded(&unsupported, MAX_EXPANDED).is_err());
         unsupported.dict.set("Filter", "FlateDecode");
         unsupported.set_content(b"not zlib".to_vec());
         assert!(decoded(&unsupported, MAX_EXPANDED).is_err());
+    }
+
+    #[tokio::test]
+    async fn later_page_unsupported_forms_are_unread_but_exhausted_form_limits_reject_both_workers()
+    {
+        for hard_limit in [false, true] {
+            let (mut document, first, original_form) = fixture(false);
+            let page = document.get_dictionary(first).unwrap().clone();
+            let parent = page.get(b"Parent").unwrap().as_reference().unwrap();
+            let second = document.add_object(page.clone());
+            let third = document.add_object(page);
+            let third_content =
+                document.add_object(Stream::new(dictionary! {}, b"/Fm Do".to_vec()));
+            document
+                .get_object_mut(third)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("Contents", third_content);
+            document
+                .get_object_mut(parent)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set(
+                    "Kids",
+                    vec![Object::Reference(first), second.into(), third.into()],
+                );
+            document
+                .get_object_mut(parent)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("Count", 3);
+            if hard_limit {
+                document
+                    .change_page_content(third, b"/Fm Do ".repeat(MAX_INVOCATIONS + 1))
+                    .unwrap();
+            } else {
+                let mut unsupported = form(&mut document, original_form).clone();
+                unsupported.dict.set("Filter", "LZWDecode");
+                let unsupported = document.add_object(unsupported);
+                page_resources(&mut document, third)
+                    .get_mut(b"XObject")
+                    .unwrap()
+                    .as_dict_mut()
+                    .unwrap()
+                    .set("Fm", unsupported);
+                // Text before the unsupported Form must be discarded too.
+                document
+                    .change_page_content(third, b"BT /F 12 Tf (do not leak) Tj ET /Fm Do".to_vec())
+                    .unwrap();
+            }
+            let mut bytes = Vec::new();
+            document.save_to(&mut bytes).unwrap();
+            let shared = super::super::extract(bytes.clone(), "pdf".into()).await;
+            if hard_limit {
+                assert!(
+                    matches!(shared,Err(crate::errors::AppError::BadRequest(reason)) if reason == "PDF exceeds the text or Form resource limit.")
+                );
+            } else {
+                let shared = shared.unwrap();
+                assert_eq!(
+                    shared.text,
+                    "Synthetic project responsibilities\n\nSynthetic project responsibilities\n\n\n"
+                );
+                assert_eq!(shared.pdf.as_ref().unwrap().text_pages, [1, 2]);
+                assert_eq!(shared.pdf.as_ref().unwrap().unread_pages, [3]);
+                assert_eq!(shared.sections.len(), 3);
+            }
+            for page in 1..=3 {
+                let read =
+                    super::super::extract_ephemeral(bytes.clone(), "pdf".into(), page, 1).await;
+                if hard_limit || page == 3 {
+                    assert!(
+                        matches!(read,Err(crate::errors::AppError::BadRequest(reason)) if reason == if hard_limit {"DOCUMENT_EXPANSION_LIMIT"} else {"TEXT_EXTRACTION_FAILED"})
+                    );
+                } else {
+                    let read = read.unwrap();
+                    assert_eq!(read.text, "Synthetic project responsibilities\n\n");
+                    assert_eq!((read.page, read.total_pages), (page, 3));
+                }
+            }
+        }
     }
 
     #[tokio::test]

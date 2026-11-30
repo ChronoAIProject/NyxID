@@ -804,6 +804,44 @@ async fn reader_detects_field_rename_reassignment_and_type_change_before_media()
 }
 
 #[tokio::test]
+async fn reader_classifies_uncoded_metadata_404_by_the_child_resource() {
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = reader_fixture().await;
+    grant_reader(&u).await;
+    let auth = authenticate(&u.f).await;
+    for (request_path, expected) in [
+        (FIELD_PATH, "TABLE_NOT_FOUND"),
+        (RECORD_PATH, "RECORD_NOT_FOUND"),
+    ] {
+        for non_json in [true, false] {
+            u.server.reset().await;
+            mount_document(&u, text_file(), FILE_TEXT.as_bytes(), "text/plain").await;
+            let response = if non_json {
+                ResponseTemplate::new(404).set_body_string("private gateway detail")
+            } else {
+                ResponseTemplate::new(404).set_body_json(json!({"msg":"private provider detail"}))
+            };
+            Mock::given(path(request_path))
+                .respond_with(response)
+                .with_priority(1)
+                .mount(&u.server)
+                .await;
+            let reply = named_call(&u, &auth, false, OP, selectors()).await;
+            assert_error(&reply);
+            assert!(text(&reply).contains(expected), "{reply}");
+            assert!(!text(&reply).contains("private"));
+            assert!(
+                requests(&u)
+                    .await
+                    .iter()
+                    .all(|r| !r.url.path().contains("/medias/"))
+            );
+        }
+    }
+    cleanup(u).await;
+}
+
+#[tokio::test]
 async fn reader_classifies_non_json_metadata_429_and_provider_rate_limit_code() {
     let _budget_guard = uploads::byte_budget::test_guard().await;
     let u = reader_fixture().await;

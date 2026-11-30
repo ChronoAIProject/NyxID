@@ -586,22 +586,39 @@ On PDF pages with explicit ToUnicode maps, text extraction gives those maps
 precedence over glyph encodings and honors marked-content `ActualText`, including
 named page properties. Positioned text objects on the same baseline form one
 line; changes of baseline and text-line operators preserve line boundaries.
-TJ arrays do not add trailing spaces. Missing mappings, invalid Unicode, malformed
-marked content and nested TJ arrays fail extraction. Decoded characters are
-bounded during mapping, counting a UTF-16 surrogate pair as one character.
+TJ arrays do not automatically add trailing spaces. Position-based word
+separators require a measured same-baseline gap greater than 0.2 of the larger
+rendered font size.
+Advances use declared simple-font `/Widths` or Identity-H CID `/W` and `/DW`,
+character/word spacing, horizontal scaling, TJ adjustments, text matrices and the
+current transformation matrix. Missing or unsupported advance information does
+not supply guessed widths. With no declared advances, numeric TJ gaps retain
+the ordinary text-separator convention; inside an ActualText replacement they
+change position without inserting replacement text. Contiguous glyphs and
+adjacent CJK text do not gain position-based word separators. A partial ToUnicode map can fall back only to explicitly named
+WinAnsiEncoding or StandardEncoding on the standard Latin Type1 fonts; custom
+font names and Differences do not supply guessed characters.
+Missing mappings without that fallback, invalid Unicode, malformed marked
+content and nested TJ arrays make the affected physical page unread and discard
+all of its text. Other pages retain their text and section offsets, and PDF
+coverage includes the unread page. Decoded characters are bounded during
+mapping, counting a UTF-16 surrogate pair as one character. Decoded text on an
+unread page still consumes the document character budget.
 Invoked Form XObjects contribute text in drawing order, including nested Forms,
 with local resources or the invoking resources when a Form omits them. Font and
 named-property bindings follow that resource scope; Form matrices and graphics
 state are restored after each invocation. Reusing a Form through sibling aliases
-preserves each invocation. Active-path cycles fail extraction. Each page permits
-32 nested Forms, 1,000 Form invocations, 40 MiB of actual decoded Form bytes and
+preserves each invocation. Active-path cycles make that page unread. Each page
+permits 32 nested Forms, 1,000 Form invocations, 40 MiB of actual decoded Form bytes and
 1,000,000 flattened operators, alongside the document character limit. Form
 streams support raw content, ASCII85Decode, FlateDecode, and ASCII85Decode followed
 by FlateDecode, without predictors. Each decoding stage consumes the cumulative
-byte budget, including intermediate output. Other filters, malformed content and exhausted limits fail extraction rather
-than returning partial text. Raster-only Forms remain eligible for the existing
-OCR-required classification. Pages without ToUnicode maps or invoked Forms use
-lopdf's ordinary text extraction.
+byte budget, including intermediate output. Unsupported filters and malformed
+Form content make that page unread without returning partial text. Exhausted
+text or Form resource limits reject the entire document, including requests for
+earlier pages; they never become unread-page success. Raster-only Forms remain
+eligible for the existing OCR-required classification. Pages without ToUnicode
+maps or invoked Forms use lopdf's ordinary text extraction.
 
 Extraction runs off the async executor with `spawn_blocking`, a wall-clock
 limit and bounded concurrency. A separate worker process provides a killable

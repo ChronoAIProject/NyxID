@@ -14,6 +14,7 @@ use tokio::{
 
 mod ephemeral;
 mod pdf_forms;
+mod pdf_metrics;
 mod pdf_text;
 pub(crate) use ephemeral::extract_ephemeral;
 
@@ -54,6 +55,48 @@ fn bad(message: &'static str) -> AppError {
 }
 fn malformed() -> AppError {
     bad("Malformed or unsupported attachment. Use PDF, DOCX, UTF-8 text, PNG, JPEG, GIF or WebP.")
+}
+
+// Content/encoding failures belong to one page. Resource failures must never
+// become a successful partial document, including reads of an earlier page.
+#[derive(Debug)]
+enum PdfError {
+    Unread,
+    Limit(AppError),
+}
+
+impl std::fmt::Display for PdfError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unread => f.write_str("Unread PDF page"),
+            Self::Limit(error) => error.fmt(f),
+        }
+    }
+}
+
+type PdfResult<T> = Result<T, PdfError>;
+
+fn pdf_unread() -> PdfError {
+    PdfError::Unread
+}
+
+fn pdf_limit() -> PdfError {
+    PdfError::Limit(bad("PDF exceeds the text or Form resource limit."))
+}
+
+#[derive(Default)]
+struct PdfTextBudget(usize);
+
+impl PdfTextBudget {
+    fn charge(&mut self, chars: usize) -> PdfResult<()> {
+        self.0 = self.0.saturating_add(chars);
+        if self.0 > MAX_TEXT {
+            return Err(PdfError::Limit(bad(
+                "Document exceeds one million extracted characters.",
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// PDFs can consist entirely of UTF-8 bytes; recognize their structure before
@@ -132,13 +175,24 @@ fn parse_document(
         };
         let mut coverage = crate::models::assistant_upload::PdfCoverage::default();
         let mut chars = 0;
+        let mut budget = PdfTextBudget::default();
+        let mut requested_error = None;
         for (page, object_id) in &pages {
-            let text = pdf_text::page_text(&document, *page, *object_id)?;
+            let (text, unread) =
+                match pdf_text::page_text_bounded(&document, *page, *object_id, &mut budget) {
+                    Ok(text) => (text, false),
+                    Err(PdfError::Unread) => (String::new(), true),
+                    Err(PdfError::Limit(error)) => return Err(error),
+                };
             if text.chars().any(|c| !c.is_whitespace()) {
                 coverage.text_pages.push(*page);
             } else {
                 if requested_page == Some(*page as usize) {
-                    return Err(ephemeral::textless_page(&document, *object_id)?);
+                    requested_error = Some(if unread {
+                        malformed()
+                    } else {
+                        ephemeral::textless_page(&document, *object_id)?
+                    });
                 }
                 coverage.unread_pages.push(*page);
             }
@@ -152,6 +206,13 @@ fn parse_document(
             }
             out.text.push_str(&text);
             out.text.push('\n');
+            budget.charge(1).map_err(|error| match error {
+                PdfError::Limit(error) => error,
+                PdfError::Unread => malformed(),
+            })?;
+        }
+        if let Some(error) = requested_error {
+            return Err(error);
         }
         coverage.classification = if coverage.text_pages.is_empty() {
             "no_text"
