@@ -24,6 +24,19 @@ pub struct Preview {
     pub destination_binding: String,
 }
 
+/// Authorized provider namespaces and absolute resource IDs, independent of a
+/// NyxID connection UUID or credential epoch. No credential material is stored.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceIdentity {
+    pub source_namespace: String,
+    pub destination_namespace: String,
+    pub account_id: String,
+    pub message_id: String,
+    pub attachment_id: String,
+    pub destination_folder_token: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferState {
@@ -40,6 +53,10 @@ pub struct Transfer {
     pub id: String,
     pub user_id: String,
     pub scope_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_identity: Option<ResourceIdentity>,
     pub scope: TransferScope,
     pub review: Preview,
     pub confirmation: String,

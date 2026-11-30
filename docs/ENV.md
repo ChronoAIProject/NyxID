@@ -203,6 +203,12 @@ host route. If route detection fails, NyxID falls back to `HOSTNAME` and then
 
 ## Assistant Diagnostics
 
+### Archive draft compatibility
+
+| Variable | Default | Description |
+|---|---|---|
+| `ZOHO_LARK_TRANSFER_PRERELEASE_DRAINED` | `false` | Acknowledge that older unreleased archive draft writers have stopped before proving matching historical transfer rows. Empty ledgers and resources with no matching legacy rows need no acknowledgement. This does not resolve ambiguous history or authorize another upload. See [Archive one Zoho Mail attachment in Lark Drive](API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive). |
+
 ### Upload ingress
 
 Assistant uploads add no environment variables. Every reverse proxy, CDN and

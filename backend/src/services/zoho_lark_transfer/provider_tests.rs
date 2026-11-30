@@ -527,6 +527,7 @@ pub(crate) struct Vendor {
     source_node_dispatches: AtomicUsize,
     late_preflight_reached: Notify,
     late_preflight_continue: Notify,
+    pub(crate) metadata_reads: AtomicUsize,
     pub(crate) downloads: AtomicUsize,
     pub(crate) uploads: Mutex<Vec<(String, String, Bytes)>>,
 }
@@ -673,9 +674,10 @@ fn check_zoho_credential(vendor: &Vendor, headers: &HeaderMap) {
 
 fn vendor_router(vendor: Arc<Vendor>) -> Router {
     Router::new()
-        .route("/api/accounts/1/folders/2/messages/3/attachmentinfo", get(
+        .route("/api/accounts/1/folders/{folder}/messages/3/attachmentinfo", get(
             |State(vendor): State<Arc<Vendor>>, headers: HeaderMap| async move {
                 check_zoho_credential(&vendor, &headers);
+                vendor.metadata_reads.fetch_add(1, Ordering::SeqCst);
                 if vendor.denied_source.load(Ordering::SeqCst) {
                     return (StatusCode::BAD_REQUEST, Json(json!({"status":{"code":400},"data":{"moreInfo":"synthetic upstream private denial"}}))).into_response();
                 }
@@ -684,7 +686,7 @@ fn vendor_router(vendor: Arc<Vendor>) -> Router {
                 ]}})).into_response()
             },
         ))
-        .route("/api/accounts/1/folders/2/messages/3/attachments/4", get(
+        .route("/api/accounts/1/folders/{folder}/messages/3/attachments/4", get(
             |State(vendor): State<Arc<Vendor>>, headers: HeaderMap| async move {
                 check_zoho_credential(&vendor, &headers);
                 vendor.downloads.fetch_add(1, Ordering::SeqCst);
@@ -969,7 +971,7 @@ async fn exercise_provider_routes() {
             )
             .unwrap();
             let node = crate::handlers::proxy::proxy_resolution_integration_tests::start_transfer_test_node_with_credentials(
-                &state, &owner, credentials, 4, client_builder,
+                &state, &owner, credentials, 5, client_builder,
             ).await;
             let key = fixture_credential(&state, &owner, "node_managed", "").await;
             endpoints
@@ -1175,7 +1177,7 @@ async fn exercise_provider_routes() {
             executor.await.unwrap();
             assert_eq!(
                 vendor.node_dispatches.load(Ordering::SeqCst) - node_dispatches_before,
-                3
+                if result == "succeeded" { 4 } else { 3 }
             );
             server.abort();
             tls_server.abort();
@@ -1196,7 +1198,7 @@ async fn exercise_provider_routes() {
         }
         if let Some(((_, executor, server), tls_server)) = source_node {
             executor.await.unwrap();
-            assert_eq!(vendor.source_node_dispatches.load(Ordering::SeqCst), 4);
+            assert_eq!(vendor.source_node_dispatches.load(Ordering::SeqCst), 5);
             server.abort();
             tls_server.abort();
             endpoints
@@ -1345,4 +1347,450 @@ async fn assert_offline_transfer_nodes(
             .await
             .unwrap();
     }
+}
+
+#[test]
+fn absolute_folder_identity_refuses_relative_root_alias() {
+    let mut scope = metadata_scope();
+    for relative in ["root", "ROOT", "Root"] {
+        scope.destination_folder_token = relative.into();
+        assert!(validate_scope(&scope).is_err());
+    }
+    scope.destination_folder_token = "fldcnSyntheticAbsolute".into();
+    assert!(validate_scope(&scope).is_ok());
+}
+
+async fn alias_connection(state: &AppState, id: &str) -> String {
+    let services = state
+        .db
+        .collection::<UserService>(user_service::COLLECTION_NAME);
+    let mut alias = services.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+    alias.id = Uuid::new_v4().to_string();
+    alias.slug = format!("{}-{}", alias.slug, Uuid::new_v4());
+    services.insert_one(&alias).await.unwrap();
+    alias.id
+}
+
+#[tokio::test]
+async fn resource_replay_requires_live_metadata_across_aliases_rotation_and_mailbox_move() {
+    let _budget = byte_budget::test_guard().await;
+    let db = test_utils::connect_transaction_test_database("zoho_lark_resource_replay").await;
+    crate::db::ensure_zoho_lark_transfer_indexes(&db)
+        .await
+        .unwrap();
+    let owner = Uuid::new_v4().to_string();
+    db.collection::<user::User>(user::COLLECTION_NAME)
+        .insert_one(test_utils::test_user(&owner, UserType::Person))
+        .await
+        .unwrap();
+    let state = test_utils::test_app_state(db.clone());
+    let auth = test_utils::test_auth_user(&owner);
+    let (pair, vendor, server) = mcp_fixture(&state, &owner).await;
+    let source_alias = alias_connection(&state, &pair.source_connection_id).await;
+    let destination_alias = alias_connection(&state, &pair.destination_connection_id).await;
+    for uncertain in [false, true] {
+        let mut selected = pair.clone();
+        selected.destination_folder_token = if uncertain {
+            "folder_lost"
+        } else {
+            "folder_ok"
+        }
+        .into();
+        vendor.lose_receipt.store(uncertain, Ordering::SeqCst);
+        let reviewed = super::super::review(&state, &auth, selected.clone())
+            .await
+            .unwrap();
+        let first = super::super::confirm(&state, &auth, &reviewed.id, &reviewed.confirmation)
+            .await
+            .unwrap();
+        assert_eq!(
+            first.status,
+            if uncertain { "uncertain" } else { "succeeded" }
+        );
+        let writes = vendor.uploads.lock().unwrap().len();
+        let downloads = vendor.downloads.load(Ordering::SeqCst);
+        // Both aliases share the same saved personal credentials. Rotate each
+        // credential epoch without changing the proved provider resource.
+        for id in [&pair.source_connection_id, &pair.destination_connection_id] {
+            let connection = db
+                .collection::<UserService>(user_service::COLLECTION_NAME)
+                .find_one(doc! {"_id":id})
+                .await
+                .unwrap()
+                .unwrap();
+            db.collection::<mongodb::bson::Document>(crate::models::user_api_key::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":connection.api_key_id.unwrap()},
+                    doc! {"$inc":{"credential_epoch":1}},
+                )
+                .await
+                .unwrap();
+        }
+        for (source, destination, folder) in [
+            (&source_alias, &selected.destination_connection_id, "2"),
+            (&selected.source_connection_id, &destination_alias, "5"),
+            (&source_alias, &destination_alias, "5"),
+        ] {
+            let alias = TransferScope {
+                source_connection_id: source.clone(),
+                destination_connection_id: destination.clone(),
+                folder_id: folder.into(),
+                ..selected.clone()
+            };
+            let replay = super::super::review(&state, &auth, alias.clone())
+                .await
+                .unwrap();
+            assert_eq!(replay.id, reviewed.id);
+            assert_eq!(super::super::receipt(&replay).unwrap().status, first.status);
+            assert_eq!(replay.file_token.as_deref(), first.file_token.as_deref());
+            // Provider denial cannot hand out a stored receipt/uncertainty.
+            vendor.denied_source.store(true, Ordering::SeqCst);
+            assert!(
+                super::super::review(&state, &auth, alias.clone())
+                    .await
+                    .is_err()
+            );
+            vendor.denied_source.store(false, Ordering::SeqCst);
+            let services = db.collection::<mongodb::bson::Document>(user_service::COLLECTION_NAME);
+            services
+                .update_one(doc! {"_id":destination}, doc! {"$set":{"is_active":false}})
+                .await
+                .unwrap();
+            assert!(super::super::review(&state, &auth, alias).await.is_err());
+            services
+                .update_one(doc! {"_id":destination}, doc! {"$set":{"is_active":true}})
+                .await
+                .unwrap();
+        }
+        assert_eq!(vendor.uploads.lock().unwrap().len(), writes);
+        assert_eq!(vendor.downloads.load(Ordering::SeqCst), downloads);
+    }
+    // Remove and re-add both personal connections. Historical UUIDs are not a
+    // substitute for fresh resource proof on the two newly selected aliases.
+    db.collection::<UserService>(user_service::COLLECTION_NAME)
+        .delete_many(
+            doc! {"_id":{"$in":[&pair.source_connection_id,&pair.destination_connection_id]}},
+        )
+        .await
+        .unwrap();
+    let readded = TransferScope {
+        source_connection_id: alias_connection(&state, &source_alias).await,
+        destination_connection_id: alias_connection(&state, &destination_alias).await,
+        ..pair
+    };
+    let readded_uncertain = TransferScope {
+        destination_folder_token: "folder_lost".into(),
+        ..readded.clone()
+    };
+    assert_eq!(
+        super::super::receipt(
+            &super::super::review(&state, &auth, readded_uncertain)
+                .await
+                .unwrap()
+        )
+        .unwrap()
+        .status,
+        "uncertain"
+    );
+    assert_eq!(
+        super::super::receipt(&super::super::review(&state, &auth, readded).await.unwrap())
+            .unwrap()
+            .status,
+        "succeeded"
+    );
+    assert_eq!(vendor.uploads.lock().unwrap().len(), 2);
+    server.abort();
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn approval_admission_renews_without_spending_the_actual_wire_lease() {
+    let db = test_utils::connect_transaction_test_database("zoho_lark_admission_lease").await;
+    crate::db::ensure_zoho_lark_transfer_indexes(&db)
+        .await
+        .unwrap();
+    let owner = Uuid::new_v4().to_string();
+    let state = test_utils::test_app_state(db.clone());
+    let auth = test_utils::test_auth_user(&owner);
+    let row = super::super::save_review(
+        &db,
+        &owner,
+        metadata_scope(),
+        Preview {
+            filename: NAME.into(),
+            size: ATTACHMENT.len(),
+            source_binding: "s".into(),
+            destination_binding: "d".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let attempt = super::super::claim(&db, &row).await.unwrap().unwrap();
+    db.collection::<mongodb::bson::Document>(super::super::COLLECTION_NAME)
+        .update_one(doc! {"_id":&row.id},doc! {"$set":{
+            "updated_at":bson::DateTime::from_chrono(chrono::Utc::now()-chrono::Duration::minutes(4)),
+            "deadline_at":bson::DateTime::from_chrono(chrono::Utc::now()+chrono::Duration::seconds(20))}}).await.unwrap();
+    super::super::renew_admission(&state, &auth, &attempt)
+        .await
+        .unwrap();
+    let renewed = super::super::owned(&db, &owner, &row.id).await.unwrap();
+    assert_eq!(
+        renewed.state,
+        crate::models::zoho_lark_transfer::TransferState::Preparing
+    );
+    assert!(renewed.deadline_at > chrono::Utc::now() + chrono::Duration::minutes(2));
+    super::super::begin_dispatch(&state, &owner, &row.id, attempt.attempt.as_deref().unwrap())
+        .await
+        .unwrap();
+    let wired = super::super::owned(&db, &owner, &row.id).await.unwrap();
+    assert_eq!(
+        wired.state,
+        crate::models::zoho_lark_transfer::TransferState::Dispatching
+    );
+    assert!(wired.deadline_at >= renewed.deadline_at);
+    assert!(
+        super::super::renew_admission(&state, &auth, &attempt)
+            .await
+            .is_err()
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_readiness_is_resource_local_and_never_discloses_ambiguous_receipts() {
+    use crate::models::zoho_lark_transfer::{COLLECTION_NAME, TransferState};
+    let db = test_utils::connect_transaction_test_database("zoho_lark_legacy_readiness").await;
+    crate::db::ensure_zoho_lark_transfer_indexes(&db)
+        .await
+        .unwrap();
+    let owner = Uuid::new_v4().to_string();
+    db.collection::<user::User>(user::COLLECTION_NAME)
+        .insert_one(test_utils::test_user(&owner, UserType::Person))
+        .await
+        .unwrap();
+    let state = test_utils::test_app_state(db.clone());
+    let auth = test_utils::test_auth_user(&owner);
+    let (pair, vendor, server) = mcp_fixture(&state, &owner).await;
+    let mut drained = state.clone();
+    Arc::make_mut(&mut drained.config).zoho_lark_transfer_prerelease_drained = true;
+    for (folder, terminal) in [
+        ("folder_ok", TransferState::Succeeded),
+        ("folder_lost", TransferState::Uncertain),
+        ("folder_upload_denied", TransferState::Dispatching),
+    ] {
+        let selected = TransferScope {
+            destination_folder_token: folder.into(),
+            ..pair.clone()
+        };
+        let mut old = super::super::review(&state, &auth, selected.clone())
+            .await
+            .unwrap();
+        old.resource_key = None;
+        old.resource_identity = None;
+        old.scope_key =
+            crate::services::internal_auth::sha256_hex(&serde_json::to_vec(&old.scope).unwrap());
+        old.state = terminal;
+        old.attempt = Some(Uuid::new_v4().to_string());
+        old.deadline_at = chrono::Utc::now() - chrono::Duration::minutes(1);
+        old.file_token =
+            (terminal == TransferState::Succeeded).then(|| "synthetic-historic-file".into());
+        db.collection::<Transfer>(COLLECTION_NAME)
+            .replace_one(doc! {"_id":&old.id}, &old)
+            .await
+            .unwrap();
+        let reads = vendor.metadata_reads.load(Ordering::SeqCst);
+        assert!(matches!(
+            super::super::review(&state, &auth, selected.clone()).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert_eq!(
+            vendor.metadata_reads.load(Ordering::SeqCst),
+            reads,
+            "matching old history refuses before provider access"
+        );
+        // Unrelated modern resource still works without a first-install flag.
+        let unrelated = TransferScope {
+            destination_folder_token: "folder_source_node".into(),
+            ..pair.clone()
+        };
+        assert!(super::super::review(&state, &auth, unrelated).await.is_ok());
+        let alias = TransferScope {
+            source_connection_id: alias_connection(&state, &selected.source_connection_id).await,
+            ..selected.clone()
+        };
+        assert!(
+            super::super::review(&drained, &auth, alias.clone())
+                .await
+                .is_err(),
+            "drain does not prove an old alias"
+        );
+        let adopted = super::super::review(&drained, &auth, selected.clone())
+            .await
+            .unwrap();
+        assert_eq!(adopted.id, old.id);
+        assert_eq!(adopted.state, terminal);
+        assert!(adopted.resource_identity.is_some());
+        let mut duplicate = old.clone();
+        duplicate.id = Uuid::new_v4().to_string();
+        duplicate.scope = alias;
+        duplicate.scope_key = crate::services::internal_auth::sha256_hex(
+            &serde_json::to_vec(&duplicate.scope).unwrap(),
+        );
+        duplicate.file_token = Some("other-draft-token-must-not-escape".into());
+        db.collection::<Transfer>(COLLECTION_NAME)
+            .insert_one(duplicate)
+            .await
+            .unwrap();
+        assert!(
+            super::super::review(&drained, &auth, selected)
+                .await
+                .is_err()
+        );
+        assert!(
+            super::super::confirm(&drained, &auth, &adopted.id, &adopted.confirmation)
+                .await
+                .is_err()
+        );
+    }
+    assert!(vendor.uploads.lock().unwrap().is_empty());
+    assert_eq!(vendor.downloads.load(Ordering::SeqCst), 0);
+    server.abort();
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn upload_send_evidence_distinguishes_local_refusal_from_possible_write() {
+    for possible_send in [false, true] {
+        let evidence = SendEvidence(Arc::new(AtomicBool::new(possible_send)));
+        for response in [
+            Err(AppError::Forbidden("synthetic local refusal".into())),
+            Err(AppError::NodeCredentialDestinationMismatch),
+            Ok(Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Body::from("synthetic malformed response"))
+                .unwrap()),
+        ] {
+            let outcome = finish_upload(response, &evidence).await;
+            if possible_send {
+                assert!(matches!(outcome, UploadOutcome::Uncertain));
+            } else {
+                assert!(matches!(outcome, UploadOutcome::Rejected(_)));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn concurrent_authorized_alias_confirms_receive_one_vendor_upload_and_fence_old_review() {
+    let _budget = byte_budget::test_guard().await;
+    let db = test_utils::connect_transaction_test_database("zoho_lark_alias_wire_race").await;
+    crate::db::ensure_zoho_lark_transfer_indexes(&db)
+        .await
+        .unwrap();
+    let actor = Uuid::new_v4();
+    let owner = actor.to_string();
+    db.collection::<user::User>(user::COLLECTION_NAME)
+        .insert_one(test_utils::test_user(&owner, UserType::Person))
+        .await
+        .unwrap();
+    let state = test_utils::test_app_state(db.clone());
+    let (pair, vendor, server) = mcp_fixture(&state, &owner).await;
+    let alias = TransferScope {
+        source_connection_id: alias_connection(&state, &pair.source_connection_id).await,
+        destination_connection_id: alias_connection(&state, &pair.destination_connection_id).await,
+        ..pair.clone()
+    };
+    let token = jwt::generate_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &actor,
+        "openid profile proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let (public, private) = crate::routes::build_router_with_state(state.clone());
+    let router = public.merge(private).with_state(state.clone());
+    let (status, first) = http_call(
+        &router,
+        &token,
+        "/api/v1/zoho-lark-transfers/review",
+        serde_json::to_value(&pair).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, second) = http_call(
+        &router,
+        &token,
+        "/api/v1/zoho-lark-transfers/review",
+        serde_json::to_value(&alias).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["id"], second["id"]);
+    assert_ne!(first["confirmation"], second["confirmation"]);
+    let path = format!(
+        "/api/v1/zoho-lark-transfers/{}/confirm",
+        first["id"].as_str().unwrap()
+    );
+    let (obsolete, current) = tokio::join!(
+        http_call(
+            &router,
+            &token,
+            &path,
+            json!({"confirmation":first["confirmation"]})
+        ),
+        http_call(
+            &router,
+            &token,
+            &path,
+            json!({"confirmation":second["confirmation"]})
+        )
+    );
+    assert_eq!(obsolete.0, StatusCode::CONFLICT);
+    assert_eq!(current.0, StatusCode::OK);
+    assert_eq!(
+        current.1,
+        json!({"status":"succeeded","file_token":"synthetic_file_1"})
+    );
+    assert_eq!(vendor.uploads.lock().unwrap().len(), 1);
+    assert_eq!(vendor.downloads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        http_call(
+            &router,
+            &token,
+            &path,
+            json!({"confirmation":second["confirmation"]})
+        )
+        .await,
+        current
+    );
+    assert_eq!(
+        http_call(
+            &router,
+            &token,
+            &path,
+            json!({"confirmation":first["confirmation"]})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    for selected in [pair, alias] {
+        let replay = http_call(
+            &router,
+            &token,
+            "/api/v1/zoho-lark-transfers/review",
+            serde_json::to_value(selected).unwrap(),
+        )
+        .await;
+        assert_eq!(replay, current);
+    }
+    assert_eq!(vendor.uploads.lock().unwrap().len(), 1);
+    assert_eq!(vendor.downloads.load(Ordering::SeqCst), 1);
+    server.abort();
+    db.drop().await.unwrap();
 }

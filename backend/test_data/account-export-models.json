@@ -5149,6 +5149,54 @@
           "$numberLong": "1700000000000"
         }
       }
+    },
+    {
+      "_id": "00000000-0000-4000-8000-000000000001",
+      "user_id": "fixture-value",
+      "scope_key": "223d8443ef0e29701212947af47a4b7236c2834e27cbc14a0b4d5dcb3a11c0c7",
+      "scope": {
+        "source_connection_id": "fixture-value",
+        "account_id": "101",
+        "folder_id": "202",
+        "message_id": "303",
+        "attachment_id": "404",
+        "destination_connection_id": "fixture-value",
+        "destination_folder_token": "fldcnSyntheticArchive"
+      },
+      "review": {
+        "filename": "synthetic-archive.bin",
+        "size": 1,
+        "source_binding": "synthetic-source-binding",
+        "destination_binding": "synthetic-destination-binding"
+      },
+      "confirmation": "fixture-value",
+      "state": "succeeded",
+      "attempt": "fixture-value",
+      "file_token": "synthetic-file-token",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "updated_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "deadline_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "resource_key": "223d8443ef0e29701212947af47a4b7236c2834e27cbc14a0b4d5dcb3a11c0c7",
+      "resource_identity": {
+        "source_namespace": "https://mail.zoho.eu/api",
+        "destination_namespace": "https://open.larksuite.com/open-apis",
+        "account_id": "101",
+        "message_id": "303",
+        "attachment_id": "404",
+        "destination_folder_token": "fldcnSyntheticArchive"
+      }
     }
   ]
 }

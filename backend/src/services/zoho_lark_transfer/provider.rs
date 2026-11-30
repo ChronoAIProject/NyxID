@@ -17,7 +17,7 @@ use std::{
 use crate::{
     AppState,
     errors::{AppError, AppResult},
-    models::zoho_lark_transfer::{Preview, Transfer, TransferScope},
+    models::zoho_lark_transfer::{Preview, ResourceIdentity, Transfer, TransferScope},
     mw::auth::AuthUser,
     services::{
         assistant_upload_service::byte_budget::{self, ByteReservation},
@@ -140,7 +140,7 @@ pub(crate) struct ExactRequest {
     method: Method,
     path: String,
     query: Option<String>,
-    source: Option<(String, String)>,
+    source: Option<(String, String, String)>,
     dispatch: Option<DispatchAttempt>,
     node_id: Option<String>,
 }
@@ -150,16 +150,33 @@ struct DispatchAttempt {
     owner: String,
     id: String,
     attempt: String,
-    rejected_before_dispatch: Arc<AtomicBool>,
+    evidence: SendEvidence,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct SendEvidence(Arc<AtomicBool>);
+
+impl SendEvidence {
+    pub(super) fn possible_send(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 impl ExactRequest {
     pub(crate) fn reject_before_dispatch(&self) {
         if let Some(dispatch) = &self.dispatch {
-            dispatch
-                .rejected_before_dispatch
-                .store(true, Ordering::Release);
+            dispatch.evidence.0.store(false, Ordering::Release);
         }
+    }
+
+    /// Called only after the real transport finishes request preparation and
+    /// final authority checks, immediately before its send/enqueue boundary.
+    pub(crate) async fn begin_dispatch(&self, state: &AppState) -> AppResult<()> {
+        if let Some(dispatch) = &self.dispatch {
+            super::begin_dispatch(state, &dispatch.owner, &dispatch.id, &dispatch.attempt).await?;
+            dispatch.evidence.0.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub(crate) fn verify_resolution(&self, resolution: &UserServiceResolution) -> AppResult<()> {
@@ -228,28 +245,29 @@ impl ExactRequest {
                 tests::before_upload_guard().await;
             }
             require_actor(auth)?;
-            if let Some((id, binding)) = &self.source
-                && BoundConnection::resolve(state, auth, Leg::Zoho, id)
-                    .await?
-                    .binding
-                    != *binding
-            {
-                return Err(Leg::Zoho.denied());
+            if let Some((id, binding, path)) = &self.source {
+                let source = BoundConnection::resolve(state, auth, Leg::Zoho, id).await?;
+                if source.binding != *binding {
+                    return Err(Leg::Zoho.denied());
+                }
+                source
+                    .require_live_policy(state, auth, &Method::GET, path)
+                    .await?;
             }
-            if BoundConnection::resolve(state, auth, self.leg, &self.connection)
-                .await?
-                .binding
-                != self.binding
-            {
+            let current = BoundConnection::resolve(state, auth, self.leg, &self.connection).await?;
+            if current.binding != self.binding {
                 return Err(self.leg.denied());
             }
+            current
+                .require_live_policy(state, auth, &self.method, &self.path)
+                .await?;
             if let Some(chat) = auth.assistant_chat.as_deref() {
                 // The normal proxy turn gate can be rollout-dependent. This
                 // specific confirmed transfer always fences the persisted turn.
                 super::chat::require_current_turn(&state.db, chat).await?;
             }
             if let Some(dispatch) = &self.dispatch {
-                super::require_live_dispatch(
+                super::require_live_attempt(
                     &state.db,
                     &dispatch.owner,
                     &dispatch.id,
@@ -267,7 +285,9 @@ struct BoundConnection {
     connection: String,
     slug: String,
     binding: String,
-    source_fence: Option<(String, String)>,
+    namespace: String,
+    policy_service_id: String,
+    source_fence: Option<(String, String, String)>,
     dispatch: Option<DispatchAttempt>,
     node_id: Option<String>,
 }
@@ -300,10 +320,40 @@ impl BoundConnection {
             connection: connection.to_owned(),
             slug: resolved.target.service.slug.clone(),
             binding: connection_binding(leg, &resolved)?,
+            namespace: resolved.target.base_url.trim_end_matches('/').to_owned(),
+            policy_service_id: resolved.target.service.id.clone(),
             source_fence: None,
             dispatch: None,
             node_id: resolved.node_id,
         })
+    }
+
+    async fn require_live_policy(
+        &self,
+        state: &AppState,
+        auth: &AuthUser,
+        method: &Method,
+        path: &str,
+    ) -> AppResult<()> {
+        let owner = auth.user_id.to_string();
+        let operation = crate::services::operation_descriptor::build_http_descriptor(
+            method.as_str(),
+            path,
+            None,
+        );
+        if crate::services::approval_service::evaluate_deny_only(
+            &state.db,
+            &owner,
+            &owner,
+            &self.policy_service_id,
+            &operation,
+            false,
+        )
+        .await?
+        {
+            return Err(self.leg.denied());
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -433,6 +483,7 @@ fn validate_scope(scope: &TransferScope) -> AppResult<()> {
         || !number(&scope.message_id)
         || !number(&scope.attachment_id)
         || !valid_token(&scope.destination_folder_token)
+        || scope.destination_folder_token.eq_ignore_ascii_case("root")
     {
         return Err(AppError::BadRequest(
             "Select a valid Zoho attachment and Lark Drive folder".into(),
@@ -633,7 +684,7 @@ pub(super) async fn preview(
     state: &AppState,
     auth: &AuthUser,
     scope: &TransferScope,
-) -> AppResult<Preview> {
+) -> AppResult<(Preview, ResourceIdentity)> {
     require_actor(auth)?;
     validate_scope(scope)?;
     let source =
@@ -642,12 +693,23 @@ pub(super) async fn preview(
         BoundConnection::resolve(state, auth, Leg::Lark, &scope.destination_connection_id).await?;
     let (filename, size) = attachment_metadata(state, auth, &source, scope).await?;
     folder_visible(state, auth, &destination, scope).await?;
-    Ok(Preview {
-        filename,
-        size,
-        source_binding: source.binding,
-        destination_binding: destination.binding,
-    })
+    let resource = ResourceIdentity {
+        source_namespace: source.namespace.clone(),
+        destination_namespace: destination.namespace.clone(),
+        account_id: scope.account_id.clone(),
+        message_id: scope.message_id.clone(),
+        attachment_id: scope.attachment_id.clone(),
+        destination_folder_token: scope.destination_folder_token.clone(),
+    };
+    Ok((
+        Preview {
+            filename,
+            size,
+            source_binding: source.binding,
+            destination_binding: destination.binding,
+        },
+        resource,
+    ))
 }
 
 async fn verify_upload_permission(
@@ -819,8 +881,8 @@ impl PreparedUpload {
         state: &AppState,
         auth: &AuthUser,
         attempt: &Transfer,
+        evidence: &SendEvidence,
     ) -> UploadOutcome {
-        let rejected_before_dispatch = Arc::new(AtomicBool::new(false));
         let checked = async {
             require_actor(auth)?;
             let source =
@@ -853,14 +915,22 @@ impl PreparedUpload {
             if source.binding != self.reviewed.source_binding {
                 return Err(Leg::Zoho.denied());
             }
-            destination.source_fence = Some((source.connection, source.binding));
+            destination.source_fence = Some((
+                source.connection,
+                source.binding,
+                format!(
+                    "{}/attachments/{}",
+                    message_path(&self.scope),
+                    self.scope.attachment_id
+                ),
+            ));
             destination.dispatch = Some(DispatchAttempt {
                 owner: attempt.user_id.clone(),
                 id: attempt.id.clone(),
                 attempt: attempt.attempt.clone().ok_or_else(|| {
                     AppError::Conflict("Transfer dispatch is no longer active".into())
                 })?,
-                rejected_before_dispatch: rejected_before_dispatch.clone(),
+                evidence: evidence.clone(),
             });
             Ok(destination)
         }
@@ -881,13 +951,17 @@ impl PreparedUpload {
                 Body::from(self.body),
             )
             .await;
-        match response {
-            Err(error) if rejected_before_dispatch.load(Ordering::Acquire) => {
-                UploadOutcome::Rejected(error)
-            }
-            response => interpret_upload(response).await,
-        }
+        finish_upload(response, evidence).await
     }
+}
+
+async fn finish_upload(response: AppResult<Response>, evidence: &SendEvidence) -> UploadOutcome {
+    if !evidence.possible_send() {
+        // Local responses as well as errors can precede the transport. The
+        // exact request cannot write without crossing its durable wire guard.
+        return UploadOutcome::Rejected(response.err().unwrap_or_else(|| Leg::Lark.unavailable()));
+    }
+    interpret_upload(response).await
 }
 
 async fn interpret_upload(response: AppResult<Response>) -> UploadOutcome {

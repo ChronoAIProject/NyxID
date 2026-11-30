@@ -103,10 +103,10 @@ pub(crate) async fn execute(
             "This transfer requires access to both selected connections".into(),
         ));
     }
-    let row = Box::pin(review(state, auth, args.selection)).await?;
+    let row = Box::pin(review(state, auth, args.selection.clone())).await?;
     if row.state != TransferState::Reviewed {
         return Ok(ResultBody::Receipt(
-            wait_for_receipt(&transaction_service::durable_database(&state.db), row).await?,
+            authorized_wait_for_receipt(state, auth, row, &args.selection).await?,
         ));
     }
     let mut binding =
@@ -155,7 +155,9 @@ pub(crate) async fn execute(
                 current = owned(&db, &row.user_id, &row.id).await?;
             }
             if current.state != TransferState::Reviewed {
-                return Ok(ResultBody::Receipt(wait_for_receipt(&db, current).await?));
+                return Ok(ResultBody::Receipt(
+                    authorized_wait_for_receipt(state, auth, current, &args.selection).await?,
+                ));
             }
         }
         if let Some(object) = refusal.as_object_mut() {

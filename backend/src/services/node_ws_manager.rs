@@ -2098,6 +2098,26 @@ impl NodeWsManager {
         expected_connection_id: Option<&str>,
         _billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
     ) -> Result<ProxyResponseType, NodeProxyFailure> {
+        self.send_proxy_request_classified_prepared_guarded(
+            node_id,
+            request,
+            prepared_signature,
+            expected_connection_id,
+            _billing_egress_permit,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_proxy_request_classified_prepared_guarded(
+        &self,
+        node_id: &str,
+        request: NodeProxyRequest,
+        prepared_signature: Option<NodeRequestSignature>,
+        expected_connection_id: Option<&str>,
+        _billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
+        guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
+    ) -> Result<ProxyResponseType, NodeProxyFailure> {
         let mut operation = crate::turn_trace::Operation::start(
             crate::turn_trace::TurnContext::current(),
             crate::turn_trace::Stage::NodeHeaders,
@@ -2157,23 +2177,6 @@ impl NodeWsManager {
             }
             let request_id = request.request_id.clone();
             let dispatch_gate = conn.proxy_dispatch_gate.clone();
-            let _dispatch_guard = dispatch_gate.lock().map_err(|_| {
-                NodeProxyFailure::before_dispatch(AppError::Internal(
-                    "Node proxy dispatch gate is unavailable".to_string(),
-                ))
-            })?;
-            if self.take_proxy_cancellation(node_id, &request_id) {
-                return Err(NodeProxyFailure::before_dispatch(
-                    AppError::ClientDisconnected,
-                ));
-            }
-
-            // Create oneshot channel for response correlation. The response may be a
-            // complete payload or a live streaming receiver.
-            let (resp_tx, resp_rx) = oneshot::channel();
-            conn.pending
-                .insert(request_id.clone(), PendingRequest::Awaiting(resp_tx));
-
             // Build headers as JSON object
             let headers_map: serde_json::Map<String, serde_json::Value> = request
                 .headers
@@ -2216,11 +2219,44 @@ impl NodeWsManager {
             };
 
             let msg_json = crate::crypto::secret_json::to_secret_string(&ws_msg).map_err(|e| {
-                conn.pending.remove(&request_id);
                 NodeProxyFailure::before_dispatch(AppError::Internal(format!(
                     "Failed to serialize proxy request: {e}"
                 )))
             })?;
+
+            // All request encoding/capability checks precede the fixed transfer's
+            // durable wire CAS. Never hold the synchronous cancellation lock
+            // across its database/authority awaits.
+            let connection_id = conn.connection_id.clone();
+            drop(conn);
+            #[cfg(test)]
+            tests::before_proxy_wire()
+                .await
+                .map_err(NodeProxyFailure::before_dispatch)?;
+            if let Some(guard) = guard {
+                if let Err(error) = guard.begin_zoho_lark_dispatch().await {
+                    return Err(NodeProxyFailure::before_dispatch(error));
+                }
+            }
+            let conn = self
+                .connection_for(node_id, Some(&connection_id))
+                .map_err(NodeProxyFailure::before_dispatch)?;
+            let _dispatch_guard = dispatch_gate.lock().map_err(|_| {
+                NodeProxyFailure::before_dispatch(AppError::Internal(
+                    "Node dispatch gate unavailable".into(),
+                ))
+            })?;
+            if self.take_proxy_cancellation(node_id, &request_id) {
+                return Err(NodeProxyFailure::before_dispatch(
+                    AppError::ClientDisconnected,
+                ));
+            }
+
+            // Correlation and enqueue share the cancellation gate. No pending
+            // entry or transport cancellation guard exists across the await.
+            let (resp_tx, resp_rx) = oneshot::channel();
+            conn.pending
+                .insert(request_id.clone(), PendingRequest::Awaiting(resp_tx));
 
             // H4: Use try_send on bounded channel. If the channel is full, the node
             // is not keeping up (slow or malicious) — treat as offline.
@@ -4864,6 +4900,138 @@ mod tests {
             ingress,
         )
         .expect("test billing route classification must be valid")
+    }
+
+    tokio::task_local! {
+        static BEFORE_PROXY_WIRE: std::cell::RefCell<Option<futures::future::BoxFuture<'static, AppResult<()>>>>;
+    }
+    pub(super) async fn before_proxy_wire() -> AppResult<()> {
+        if let Some(hook) = BEFORE_PROXY_WIRE
+            .try_with(|slot| slot.borrow_mut().take())
+            .ok()
+            .flatten()
+        {
+            hook.await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pre_wire_refusal_drop_and_cancellation_do_not_cancel_or_close_shared_node() {
+        for outcome in ["refuse", "drop", "cancel"] {
+            let manager = NodeWsManager::new(5, 100);
+            let (tx, mut rx) = mpsc::channel(1);
+            manager.register_connection_with_id("node", "socket".into(), tx);
+            manager.record_capabilities(
+                "node",
+                &NodeCapabilitiesMsg {
+                    http_cancellation: true,
+                    ..Default::default()
+                },
+            );
+            let close = manager
+                .connections
+                .get("node")
+                .unwrap()
+                .close_tx
+                .subscribe();
+            manager
+                .connections
+                .get("node")
+                .unwrap()
+                .tx
+                .try_send(NodeOutboundMessage::Text("occupied".to_owned().into()))
+                .unwrap();
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (arrived, proceed) = (reached.clone(), release.clone());
+            let hook: futures::future::BoxFuture<'static, AppResult<()>> = Box::pin(async move {
+                arrived.notify_one();
+                if outcome == "refuse" {
+                    return Err(AppError::Forbidden("synthetic pre-wire refusal".into()));
+                }
+                proceed.notified().await;
+                Ok(())
+            });
+            let mut pending = Box::pin(BEFORE_PROXY_WIRE.scope(
+                std::cell::RefCell::new(Some(hook)),
+                manager.send_proxy_request_classified_prepared(
+                    "node",
+                    cancellation_request("never-sent"),
+                    None,
+                    Some("socket"),
+                    billing_egress_permit(crate::services::billing::BillingIngress::Proxy),
+                ),
+            ));
+            if outcome == "refuse" {
+                let failure = pending.await.err().expect("pre-wire refusal");
+                assert!(!failure.dispatched);
+            } else {
+                tokio::time::timeout(Duration::from_secs(1),async {
+                    tokio::select! { _ = reached.notified()=>{}, _ = &mut pending=>panic!("guard must wait") }
+                }).await.unwrap();
+                assert!(!manager.has_pending_proxy_request("node", "never-sent"));
+                if outcome == "cancel" {
+                    manager
+                        .cancel_proxy_request_if("node", "socket", "never-sent")
+                        .unwrap();
+                    release.notify_one();
+                    let failure = pending.await.err().expect("cancelled before enqueue");
+                    assert!(!failure.dispatched);
+                    assert!(matches!(failure.error, AppError::ClientDisconnected));
+                } else {
+                    drop(pending);
+                }
+            }
+            assert!(!manager.has_pending_proxy_request("node", "never-sent"));
+            assert!(
+                close.borrow().is_none(),
+                "a no-send refusal cannot close the shared connection"
+            );
+            let NodeOutboundMessage::Text(occupied) = rx.try_recv().unwrap() else {
+                panic!("sentinel")
+            };
+            assert_eq!(occupied.as_str(), "occupied");
+            assert!(
+                rx.try_recv().is_err(),
+                "neither request nor cancellation was queued"
+            );
+            assert!(manager.has_connection("node", "socket"));
+            // Ordinary traffic on the same socket still completes, without a
+            // cancellation frame or a connection lifecycle signal.
+            let ordinary = manager.send_proxy_request_classified_prepared(
+                "node",
+                cancellation_request("ordinary"),
+                None,
+                Some("socket"),
+                billing_egress_permit(crate::services::billing::BillingIngress::Proxy),
+            );
+            let respond = async {
+                let NodeOutboundMessage::Text(frame) = rx.recv().await.unwrap() else {
+                    panic!("ordinary request")
+                };
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(frame["type"], "proxy_request");
+                assert_eq!(frame["request_id"], "ordinary");
+                manager.deliver_proxy_response(
+                    "node",
+                    NodeProxyResponse {
+                        request_id: "ordinary".into(),
+                        status: 200,
+                        headers: vec![],
+                        body: b"synthetic".to_vec(),
+                    },
+                );
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(ordinary, respond)
+            })
+            .await
+            .unwrap();
+            assert!(result.is_ok());
+            assert!(rx.try_recv().is_err());
+            assert!(close.borrow().is_none());
+        }
     }
 
     #[tokio::test]

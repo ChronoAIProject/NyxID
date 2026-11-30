@@ -346,6 +346,27 @@ pub(crate) async fn ensure_zoho_lark_transfer_indexes(
                 .build(),
         )
         .await?;
+    let rows = db.collection::<Document>(crate::models::zoho_lark_transfer::COLLECTION_NAME);
+    rows.create_index(
+        IndexModel::builder()
+            .keys(doc! {"user_id":1,"resource_key":1})
+            .options(
+                IndexOptions::builder()
+                    .unique(true)
+                    .partial_filter_expression(doc! {"resource_key":{"$type":"string"}})
+                    .build(),
+            )
+            .build(),
+    )
+    .await?;
+    // Non-unique raw lookup: distinct proven provider realms may share IDs.
+    rows.create_index(
+        IndexModel::builder()
+            .keys(doc! {"user_id":1,"scope.account_id":1,"scope.message_id":1,
+            "scope.attachment_id":1,"scope.destination_folder_token":1})
+            .build(),
+    )
+    .await?;
     Ok(())
 }
 

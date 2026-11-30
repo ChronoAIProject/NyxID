@@ -539,3 +539,356 @@ async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt(
     server.abort();
     f.state.db.drop().await.unwrap();
 }
+
+// Exercise the mounted MCP ingress and human routes, including authentication,
+// rather than deciding a service request through an internal service helper.
+async fn mounted_archive_request(
+    f: &Fixture,
+    human: bool,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> Response {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    if human {
+        let token = crate::crypto::jwt::generate_access_token(
+            &f.state.jwt_keys,
+            &f.state.config,
+            &uuid::Uuid::parse_str(&f.owner).unwrap(),
+            "openid profile proxy",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    } else {
+        let key = credentials::load_for_conversation(
+            &f.state.db,
+            &f.state.encryption_keys,
+            &f.owner,
+            &f.row.id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        builder = builder.header("x-api-key", key.raw_key.as_str());
+    }
+    let (public, private) = crate::routes::build_router_with_state(f.state.clone());
+    Box::pin(
+        public
+            .merge(private)
+            .with_state(f.state.clone())
+            .oneshot(builder.body(Body::from(body.to_string())).unwrap()),
+    )
+    .await
+    .unwrap()
+}
+
+async fn mounted_archive_call(f: &Fixture, args: Value) -> Response {
+    mounted_archive_request(
+        f,
+        false,
+        "POST",
+        "/mcp",
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":TOOL,"arguments":args}
+        }),
+    )
+    .await
+}
+
+async fn mounted_owner_allow_archive(f: &Fixture, args: Value) -> Value {
+    let pending = result(mounted_archive_call(f, args.clone()).await, true).await;
+    assert_eq!(pending["error"], "acknowledgement_required");
+    let id = pending["acknowledgement_id"].as_str().unwrap();
+    let path = format!(
+        "/api/v1/assistant/nyxagent/conversations/{}/acknowledgements/{id}",
+        f.row.id
+    );
+    let response =
+        mounted_archive_request(f, true, "POST", &path, json!({"decision":"allow"})).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let mut approved = args;
+    approved["acknowledgement_id"] = json!(id);
+    approved
+}
+
+async fn deny_archive_upload_all(f: &Fixture, connection: &str) {
+    use crate::models::service_approval_config::{
+        self, ApprovalEffect, ApprovalMode, ApprovalRule, ServiceApprovalConfig,
+    };
+    let now = chrono::Utc::now();
+    f.state
+        .db
+        .collection::<ServiceApprovalConfig>(service_approval_config::COLLECTION_NAME)
+        .insert_one(ServiceApprovalConfig {
+            approvers: Default::default(),
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: f.owner.clone(),
+            service_id: f
+                .state
+                .db
+                .collection::<crate::models::user_service::UserService>(
+                    crate::models::user_service::COLLECTION_NAME,
+                )
+                .find_one(doc! {"_id":connection})
+                .await
+                .unwrap()
+                .unwrap()
+                .catalog_service_id
+                .unwrap(),
+            service_name: "Synthetic Lark".into(),
+            approval_required: true,
+            approval_mode: ApprovalMode::PerRequest,
+            rules: vec![ApprovalRule {
+                mandatory_review: false,
+                methods: vec!["POST".into()],
+                resource_pattern: "*/upload_all".into(),
+                verbs: vec![],
+                effect: ApprovalEffect::Deny,
+                mode: ApprovalMode::PerRequest,
+            }],
+            default_effect: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refuse_before_wire() {
+    use crate::models::{
+        approval_request,
+        assistant_settings::AccessMode,
+        service_approval_config::{self, ServiceApprovalConfig},
+        zoho_lark_transfer::{self, Transfer, TransferState},
+    };
+    let _budget = crate::services::assistant_upload_service::byte_budget::test_guard().await;
+    let f = Box::pin(orchestrator_fixture("zoho_lark_default_approvals")).await;
+    crate::db::ensure_zoho_lark_transfer_indexes(&f.state.db)
+        .await
+        .unwrap();
+    let (pair, vendor, server) = vendors::mcp_fixture(&f.state, &f.owner).await;
+    set_access_mode(&f, AccessMode::Nyxmode).await;
+    // Remove the old fixture's explicit bypass: absence is Writes-only.
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::notification_channel::COLLECTION_NAME)
+        .update_one(
+            doc! {"user_id":&f.owner},
+            doc! {"$unset":{"approval_required":""}},
+        )
+        .await
+        .unwrap();
+    assert!(
+        crate::services::approval_service::user_requires_approval(
+            &f.state.db,
+            &f.owner,
+            &crate::models::service_approval_config::ApprovalVerb::Write,
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !crate::services::approval_service::user_requires_approval(
+            &f.state.db,
+            &f.owner,
+            &crate::models::service_approval_config::ApprovalVerb::Read,
+        )
+        .await
+        .unwrap()
+    );
+    let requests = f
+        .state
+        .db
+        .collection::<bson::Document>(approval_request::COLLECTION_NAME);
+    let transfers = f
+        .state
+        .db
+        .collection::<Transfer>(zoho_lark_transfer::COLLECTION_NAME);
+    for (case, folder) in [
+        ("allow", "folder_ok"),
+        ("deny", "folder_denied"),
+        ("timeout", "folder_lost"),
+        ("target_refusal", "folder_revoked"),
+        ("late_policy_deny", "folder_final_destination_denied"),
+        ("policy_deny", "folder_source_denied"),
+    ] {
+        let selection = zoho_lark_transfer::TransferScope {
+            destination_folder_token: folder.into(),
+            ..pair.clone()
+        };
+        let args = json!({"selection":selection});
+        let approved = mounted_owner_allow_archive(&f, args.clone()).await;
+        let old_acknowledgement = approved["acknowledgement_id"].clone();
+        let before = transfers
+            .find_one(doc! {"user_id":&f.owner,"scope.destination_folder_token":folder})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.state, TransferState::Reviewed);
+        let writes = vendor.uploads.lock().unwrap().len();
+        if case == "policy_deny" {
+            deny_archive_upload_all(&f, &selection.destination_connection_id).await;
+        }
+        let action = mounted_archive_call(&f, approved);
+        tokio::pin!(action);
+        for leg in ["upload_prepare", "upload_all"] {
+            if case == "policy_deny" && leg == "upload_all" {
+                break;
+            }
+            let pending = tokio::time::timeout(std::time::Duration::from_secs(15),async {
+                tokio::select! {
+                    response = &mut action => panic!("{case}/{leg} returned before ordinary approval: {}",response.status()),
+                    pending = async {
+                        loop {
+                            if let Some(row) = requests.find_one(doc! {"user_id":&f.owner,"status":"pending"}).await.unwrap() {break row;}
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                    } => pending,
+                }
+            }).await.expect("bounded synthetic pending approval");
+            assert!(pending.get_str("resource").unwrap().ends_with(leg));
+            assert_eq!(pending.get_str("http_method").unwrap(), "POST");
+            assert_eq!(pending.get_str("approval_mode").unwrap(), "per_request");
+            assert_eq!(vendor.uploads.lock().unwrap().len(), writes);
+            let waiting = transfers
+                .find_one(doc! {"_id":&before.id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                waiting.state,
+                TransferState::Preparing,
+                "human waiting is not a wire attempt"
+            );
+            if leg == "upload_all" && case == "late_policy_deny" {
+                deny_archive_upload_all(&f, &selection.destination_connection_id).await;
+            }
+            let id = pending.get_str("_id").unwrap();
+            if leg == "upload_all" && case == "timeout" {
+                // The production waiter polls persisted synthetic expiry. This
+                // is the same no-send outcome as sweep/timeout, without 300s.
+                requests
+                    .update_one(
+                        doc! {"_id":id},
+                        doc! {"$set":{"expires_at":bson::DateTime::from_millis(0)}},
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                if leg == "upload_all" && case == "target_refusal" {
+                    f.state
+                        .db
+                        .collection::<bson::Document>(crate::models::user_service::COLLECTION_NAME)
+                        .update_one(
+                            doc! {"_id":&selection.destination_connection_id},
+                            doc! {"$set":{"is_active":false}},
+                        )
+                        .await
+                        .unwrap();
+                }
+                let response = mounted_archive_request(
+                    &f,
+                    true,
+                    "POST",
+                    &format!("/api/v1/approvals/requests/{id}/decide"),
+                    json!({"approved":!(leg == "upload_all" && case == "deny")}),
+                )
+                .await;
+                assert_eq!(
+                    response.status(),
+                    axum::http::StatusCode::OK,
+                    "{case}/{leg}"
+                );
+            }
+        }
+        let response = tokio::time::timeout(std::time::Duration::from_secs(15), &mut action)
+            .await
+            .unwrap();
+        if case == "allow" {
+            let value = result(response, false).await;
+            assert_eq!(
+                value,
+                json!({"status":"succeeded","file_token":"synthetic_file_1"})
+            );
+            assert_eq!(vendor.uploads.lock().unwrap().len(), writes + 1);
+        } else {
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let refusal: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(refusal.get("error").is_some() || refusal["result"]["isError"] == true);
+            let row = transfers
+                .find_one(doc! {"_id":&before.id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, TransferState::Reviewed);
+            assert!(row.attempt.is_none() && row.file_token.is_none());
+            assert_ne!(row.confirmation, before.confirmation);
+            assert_eq!(vendor.uploads.lock().unwrap().len(), writes);
+            if case == "target_refusal" {
+                f.state
+                    .db
+                    .collection::<bson::Document>(crate::models::user_service::COLLECTION_NAME)
+                    .update_one(
+                        doc! {"_id":&selection.destination_connection_id},
+                        doc! {"$set":{"is_active":true}},
+                    )
+                    .await
+                    .unwrap();
+            }
+            let fresh = result(mounted_archive_call(&f, args).await, true).await;
+            assert_eq!(fresh["error"], "acknowledgement_required");
+            assert_ne!(fresh["acknowledgement_id"], old_acknowledgement);
+            assert_eq!(vendor.uploads.lock().unwrap().len(), writes);
+        }
+        if matches!(case, "policy_deny" | "late_policy_deny") {
+            f.state
+                .db
+                .collection::<ServiceApprovalConfig>(service_approval_config::COLLECTION_NAME)
+                .delete_many(doc! {"user_id":&f.owner})
+                .await
+                .unwrap();
+        }
+    }
+    let records = requests
+        .find(doc! {"user_id":&f.owner})
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        records.len(),
+        11,
+        "one ordinary evaluation per POST, including refused attempts"
+    );
+    // Includes the stored operation descriptor, summaries and all nested fields.
+    let serialized = serde_json::to_string(&records).unwrap();
+    use base64::Engine as _;
+    for sensitive in [
+        "synthetic-private-record-marker".to_owned(),
+        base64::engine::general_purpose::STANDARD.encode(vendors::ATTACHMENT),
+        "synthetic-test-credential".into(),
+        "synthetic-node-credential".into(),
+    ] {
+        assert!(
+            !serialized.contains(&sensitive),
+            "ordinary approval metadata must omit payload and credentials"
+        );
+    }
+    assert_eq!(vendor.uploads.lock().unwrap().len(), 1);
+    server.abort();
+    f.state.db.drop().await.unwrap();
+}

@@ -6700,12 +6700,14 @@ async fn execute_resolved_proxy_inner<'a>(
                             .projected(&assistant_projection)
                             .routed(Some(node_route))
                     });
-                    if let Some(guard) = HttpEgressGuard::with_zoho_lark_transfer(
+                    let transfer_guard = HttpEgressGuard::with_zoho_lark_transfer(
                         guard,
                         exact_transfer.as_ref(),
                         state,
                         auth_user,
-                    ) && let Err(error) = guard.revalidate().await
+                    );
+                    if let Some(guard) = &transfer_guard
+                        && let Err(error) = guard.revalidate().await
                     {
                         if !had_dispatched_failure && let Some(transfer) = &exact_transfer {
                             transfer.reject_before_dispatch();
@@ -6838,11 +6840,12 @@ async fn execute_resolved_proxy_inner<'a>(
                     } else {
                         state
                             .node_dispatch
-                            .send_proxy_request_classified(
+                            .send_proxy_request_classified_guarded(
                                 node_id,
                                 attempt_request,
                                 signing_secret.as_ref().map(|secret| secret.as_slice()),
                                 billing_egress_permit,
+                                transfer_guard.as_ref(),
                             )
                             .await
                     };
@@ -13662,7 +13665,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             "synthetic-node-credential",
         )
         .unwrap();
-        start_transfer_test_node_with_credentials(state, owner, credentials, 3, client_builder)
+        start_transfer_test_node_with_credentials(state, owner, credentials, 4, client_builder)
             .await
     }
 

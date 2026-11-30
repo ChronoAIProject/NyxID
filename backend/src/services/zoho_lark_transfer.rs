@@ -7,12 +7,13 @@ use crate::{
     AppState,
     errors::{AppError, AppResult},
     models::zoho_lark_transfer::{
-        COLLECTION_NAME, Preview, Transfer, TransferScope, TransferState,
+        COLLECTION_NAME, Preview, ResourceIdentity, Transfer, TransferScope, TransferState,
     },
     mw::auth::AuthUser,
 };
 use bson::{Document, doc};
 use chrono::{Duration, Utc};
+use futures::TryStreamExt;
 use mongodb::{Database, options::ReturnDocument};
 use serde::Serialize;
 use uuid::Uuid;
@@ -37,23 +38,65 @@ pub(super) fn require_transfer_actor(auth: &AuthUser) -> AppResult<()> {
     crate::mw::auth::require_first_party_human(auth)
 }
 
-pub(super) async fn save_review(
+fn identity_key(identity: &ResourceIdentity) -> AppResult<String> {
+    Ok(super::internal_auth::sha256_hex(
+        &serde_json::to_vec(identity)
+            .map_err(|_| AppError::Internal("Cannot identify transfer".into()))?,
+    ))
+}
+
+fn raw_resources(owner: &str, scope: &TransferScope) -> Document {
+    doc! {"user_id":owner,"scope.account_id":&scope.account_id,
+    "scope.message_id":&scope.message_id,
+    "scope.attachment_id":&scope.attachment_id,
+    "scope.destination_folder_token":&scope.destination_folder_token}
+}
+
+fn history_conflict() -> AppError {
+    AppError::Conflict("Archive history cannot be proved for these resources".into())
+}
+
+// Released dev has no archive writer. Only an installation that ran an older
+// unreleased draft needs to stop those writers and acknowledge the drain.
+async fn require_resource_writer(
+    state: &AppState,
+    owner: &str,
+    scope: &TransferScope,
+) -> AppResult<()> {
+    let mut legacy = raw_resources(owner, scope);
+    legacy.insert("resource_key", bson::Bson::Null);
+    if !state.config.zoho_lark_transfer_prerelease_drained
+        && transaction_service::durable_database(&state.db)
+            .collection::<Document>(COLLECTION_NAME)
+            .find_one(legacy)
+            .projection(doc! {"_id":1})
+            .await?
+            .is_some()
+    {
+        return Err(AppError::Conflict(
+            "Archive draft history requires its older writers to be drained before use".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn save_review_proven(
     db: &Database,
     owner: &str,
     scope: TransferScope,
     review: Preview,
+    identity: ResourceIdentity,
 ) -> AppResult<Transfer> {
-    // The compound unique index also starts with the owner for bounded erasure.
-    let key = super::internal_auth::sha256_hex(
-        &serde_json::to_vec(&scope)
-            .map_err(|_| AppError::Internal("Cannot identify transfer".into()))?,
-    );
+    let key = identity_key(&identity)?;
     let now = Utc::now();
     let proposed = Transfer {
         id: Uuid::new_v4().to_string(),
         user_id: owner.into(),
         scope,
-        scope_key: key,
+        // Retain the older index, but new keys are independent of aliases.
+        scope_key: key.clone(),
+        resource_key: Some(key),
+        resource_identity: Some(identity),
         review,
         confirmation: Uuid::new_v4().to_string(),
         state: TransferState::Reviewed,
@@ -67,20 +110,48 @@ pub(super) async fn save_review(
         Box::pin(async move {
             erasure_admission::fence_in_session(db, &proposed.user_id, tx).await?;
             let rows = db.collection::<Transfer>(COLLECTION_NAME);
-            let existing = rows
-                .find_one(doc! { "user_id": &proposed.user_id, "scope_key": &proposed.scope_key })
-                .session(&mut *tx)
-                .await?;
-            let Some(existing) = existing else {
+            let mut filter = raw_resources(&proposed.user_id, &proposed.scope);
+            // Unknown historical realms block the raw tuple. Proven distinct
+            // modern realms do not share a mutex or expose one another's token.
+            filter.insert(
+                "$or",
+                bson::bson!([
+                    {"resource_key":&proposed.resource_key}, {"resource_key":null}
+                ]),
+            );
+            let mut cursor = rows.find(filter).limit(2).session(&mut *tx).await?;
+            let candidates: Vec<Transfer> = cursor.stream(&mut *tx).try_collect().await?;
+            if candidates.len() > 1 {
+                return Err(history_conflict());
+            }
+            let Some(mut existing) = candidates.into_iter().next() else {
                 rows.insert_one(proposed).session(tx).await?;
                 return Ok(proposed.clone());
             };
+            if existing.resource_key.is_none() {
+                // Exact historic bindings include the provider base and epoch.
+                // Fresh metadata alone cannot identify an old row after re-add.
+                if existing.scope != proposed.scope || existing.review != proposed.review {
+                    return Err(history_conflict());
+                }
+                existing.resource_key.clone_from(&proposed.resource_key);
+                existing
+                    .resource_identity
+                    .clone_from(&proposed.resource_identity);
+                existing.scope_key.clone_from(&proposed.scope_key);
+                rows.replace_one(doc! {"_id":&existing.id}, &existing)
+                    .session(&mut *tx)
+                    .await?;
+            } else if existing.resource_identity != proposed.resource_identity {
+                return Err(history_conflict());
+            }
             if existing.state == TransferState::Reviewed
                 || (existing.state == TransferState::Preparing
                     && existing.deadline_at <= proposed.created_at)
             {
                 if existing.state == TransferState::Reviewed
                     && existing.deadline_at > proposed.created_at
+                    && existing.scope == proposed.scope
                     && existing.review == proposed.review
                 {
                     return Ok(existing);
@@ -95,14 +166,13 @@ pub(super) async fn save_review(
                     .await?;
                 return Ok(updated);
             }
-            if existing.review.source_binding != proposed.review.source_binding
-                || existing.review.destination_binding != proposed.review.destination_binding
+            if existing.review.filename != proposed.review.filename
+                || existing.review.size != proposed.review.size
             {
-                return Err(AppError::Conflict(
-                    "A transfer exists for these resources under a different connection binding"
-                        .into(),
-                ));
+                return Err(history_conflict());
             }
+            // Never rebind an active attempt or reuse a human approval for an
+            // alias. A terminal receipt may replay only this proved identity.
             Ok(existing)
         })
     })
@@ -114,14 +184,83 @@ pub(crate) async fn review(
     auth: &AuthUser,
     scope: TransferScope,
 ) -> AppResult<Transfer> {
-    let review = Box::pin(provider::preview(state, auth, &scope)).await?;
-    save_review(
+    require_transfer_actor(auth)?;
+    require_resource_writer(state, &auth.user_id.to_string(), &scope).await?;
+    let (review, resource) = Box::pin(provider::preview(state, auth, &scope)).await?;
+    save_review_proven(
         &transaction_service::durable_database(&state.db),
         &auth.user_id.to_string(),
         scope,
         review,
+        resource,
     )
     .await
+}
+
+async fn require_unambiguous_history(db: &Database, row: &Transfer) -> AppResult<()> {
+    let identity = row
+        .resource_identity
+        .as_ref()
+        .ok_or_else(history_conflict)?;
+    if row.resource_key.as_deref() != Some(identity_key(identity)?.as_str())
+        || identity.account_id != row.scope.account_id
+        || identity.message_id != row.scope.message_id
+        || identity.attachment_id != row.scope.attachment_id
+        || identity.destination_folder_token != row.scope.destination_folder_token
+    {
+        return Err(history_conflict());
+    }
+    let mut history = raw_resources(&row.user_id, &row.scope);
+    history.insert(
+        "$or",
+        bson::bson!([
+            {"resource_key":&row.resource_key},{"resource_key":null}
+        ]),
+    );
+    if row.resource_key.is_none()
+        || db
+            .collection::<Document>(COLLECTION_NAME)
+            .count_documents(history)
+            .limit(2)
+            .await?
+            != 1
+    {
+        return Err(history_conflict());
+    }
+    Ok(())
+}
+
+async fn verify_receipt_authority(
+    state: &AppState,
+    auth: &AuthUser,
+    row: &Transfer,
+    scope: &TransferScope,
+) -> AppResult<()> {
+    require_resource_writer(state, &auth.user_id.to_string(), scope).await?;
+    require_unambiguous_history(&transaction_service::durable_database(&state.db), row).await?;
+    let (preview, identity) = Box::pin(provider::preview(state, auth, scope)).await?;
+    if row.user_id != auth.user_id.to_string()
+        || row.resource_identity.as_ref() != Some(&identity)
+        || row.resource_key.as_deref() != Some(identity_key(&identity)?.as_str())
+        || row.review.filename != preview.filename
+        || row.review.size != preview.size
+    {
+        return Err(history_conflict());
+    }
+    Ok(())
+}
+
+async fn authorized_wait_for_receipt(
+    state: &AppState,
+    auth: &AuthUser,
+    row: Transfer,
+    scope: &TransferScope,
+) -> AppResult<Receipt> {
+    let db = transaction_service::durable_database(&state.db);
+    wait_for_receipt(&db, row.clone()).await?;
+    let latest = owned(&db, &row.user_id, &row.id).await?;
+    verify_receipt_authority(state, auth, &latest, scope).await?;
+    receipt(&latest)
 }
 
 async fn owned(db: &Database, owner: &str, id: &str) -> AppResult<Transfer> {
@@ -221,9 +360,11 @@ pub(crate) async fn confirm(
     id: &str,
     confirmation: &str,
 ) -> AppResult<Receipt> {
+    require_transfer_actor(auth)?;
     let db = transaction_service::durable_database(&state.db);
     let owner = auth.user_id.to_string();
     let row = owned(&db, &owner, id).await?;
+    require_resource_writer(state, &owner, &row.scope).await?;
     if row.confirmation != confirmation {
         return Err(AppError::Conflict(
             "Confirmation changed; review the transfer again".into(),
@@ -236,51 +377,113 @@ pub(crate) async fn confirm(
                 "Confirmation expired or changed; review the transfer again".into(),
             ));
         }
-        return wait_for_receipt(&db, latest).await;
+        return authorized_wait_for_receipt(state, auth, latest, &row.scope).await;
     };
-    let upload = match Box::pin(provider::prepare_upload(
-        state,
-        auth,
-        &attempt.scope,
-        &attempt.review,
-    ))
-    .await
-    {
-        Ok(upload) => upload,
-        Err(error) => {
-            invalidate_review(&db, &attempt, TransferState::Preparing).await?;
-            return Err(error);
+    let evidence = provider::SendEvidence::default();
+    let operation = async {
+        match Box::pin(provider::prepare_upload(
+            state,
+            auth,
+            &attempt.scope,
+            &attempt.review,
+        ))
+        .await
+        {
+            Ok(upload) => Box::pin(upload.send(state, auth, &attempt, &evidence)).await,
+            Err(error) => provider::UploadOutcome::Rejected(error),
         }
     };
-    // Majority acknowledgement is required before the first possible Drive write.
-    transition(
-        &db,
-        &attempt,
-        TransferState::Preparing,
-        doc! {"state":"dispatching"},
-    )
-    .await?;
-    let update = match Box::pin(upload.send(state, auth, &attempt)).await {
+    tokio::pin!(operation);
+    let mut renewal = tokio::time::interval(std::time::Duration::from_secs(10));
+    renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    renewal.tick().await;
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            result = &mut operation => break result,
+            _ = renewal.tick() => {
+                // Approval waiting renews admission, never the wire deadline.
+                if !evidence.possible_send()
+                    && let Err(error) = renew_admission(state, auth, &attempt).await
+                {
+                    break provider::UploadOutcome::Rejected(error);
+                }
+            }
+        }
+    };
+    let update = match outcome {
         provider::UploadOutcome::Succeeded { file_token } => {
             doc! {"state":"succeeded", "file_token":file_token}
         }
         provider::UploadOutcome::Uncertain => doc! {"state":"uncertain"},
         provider::UploadOutcome::Rejected(error) => {
-            invalidate_review(&db, &attempt, TransferState::Dispatching).await?;
+            invalidate_unsent(&db, &attempt).await?;
             return Err(error);
         }
     };
     receipt(&transition(&db, &attempt, TransferState::Dispatching, update).await?)
 }
 
-pub(super) async fn require_live_dispatch(
+pub(super) async fn begin_dispatch(
+    state: &AppState,
+    owner: &str,
+    id: &str,
+    attempt: &str,
+) -> AppResult<()> {
+    let db = transaction_service::durable_database(&state.db);
+    let row = owned(&db, owner, id).await?;
+    require_resource_writer(state, owner, &row.scope).await?;
+    require_unambiguous_history(&db, &row).await?;
+    let now = Utc::now();
+    let updated = db
+        .collection::<Document>(COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":id,"user_id":owner,"state":"preparing","attempt":attempt,
+            "deadline_at":{"$gt":bson::DateTime::from_chrono(now)}},
+            doc! {"$set":{"state":"dispatching","updated_at":bson::DateTime::from_chrono(now),
+            "deadline_at":bson::DateTime::from_chrono(now + Duration::minutes(ATTEMPT_MINUTES))}},
+        )
+        .await?;
+    if updated.modified_count != 1 {
+        return Err(AppError::Conflict(
+            "The approved archive attempt is no longer dispatchable".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn renew_admission(state: &AppState, auth: &AuthUser, row: &Transfer) -> AppResult<()> {
+    require_transfer_actor(auth)?;
+    if let Some(chat) = auth.assistant_chat.as_deref() {
+        chat::require_current_turn(&state.db, chat).await?;
+    }
+    let db = transaction_service::durable_database(&state.db);
+    let now = Utc::now();
+    let renewed = db
+        .collection::<Document>(COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&row.id,"user_id":&row.user_id,"attempt":&row.attempt,"state":"preparing",
+            "deadline_at":{"$gt":bson::DateTime::from_chrono(now)}},
+            doc! {"$set":{"updated_at":bson::DateTime::from_chrono(now),
+            "deadline_at":bson::DateTime::from_chrono(now + Duration::minutes(ATTEMPT_MINUTES))}},
+        )
+        .await?;
+    if renewed.matched_count != 1 {
+        return Err(AppError::Conflict(
+            "Archive admission changed; review it again".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn require_live_attempt(
     db: &Database,
     owner: &str,
     id: &str,
     attempt: &str,
 ) -> AppResult<()> {
     let db = transaction_service::durable_database(db);
-    let filter = doc! {"_id":id,"user_id":owner,"state":"dispatching","attempt":attempt,
+    let filter = doc! {"_id":id,"user_id":owner,"state":{"$in":["preparing","dispatching"]},"attempt":attempt,
     "deadline_at":{"$gt":bson::DateTime::now()}};
     if db
         .collection::<Document>(COLLECTION_NAME)
@@ -296,16 +499,48 @@ pub(super) async fn require_live_dispatch(
     Ok(())
 }
 
-async fn invalidate_review(db: &Database, row: &Transfer, from: TransferState) -> AppResult<()> {
-    transition(
-        db,
-        row,
-        from,
-        doc! {"state":"reviewed", "deadline_at":bson::DateTime::now(),
-        "confirmation":Uuid::new_v4().to_string(), "attempt":bson::Bson::Null},
-    )
-    .await?;
+async fn invalidate_unsent(db: &Database, row: &Transfer) -> AppResult<()> {
+    // A trusted no-send result can follow a durable CAS whose acknowledgement
+    // was lost, or a node's explicit credential/destination refusal. Neither
+    // permits an external write; fence the exact attempt in either phase.
+    let result = db
+        .collection::<Document>(COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&row.id,"user_id":&row.user_id,"attempt":&row.attempt,
+            "state":{"$in":["preparing","dispatching"]}},
+            doc! {"$set":{"state":"reviewed","deadline_at":bson::DateTime::now(),
+            "confirmation":Uuid::new_v4().to_string(),"attempt":bson::Bson::Null,
+            "updated_at":bson::DateTime::now()}},
+        )
+        .await?;
+    if result.matched_count != 1 {
+        return Err(AppError::Conflict(
+            "Archive attempt changed; review it again".into(),
+        ));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+fn synthetic_identity(scope: &TransferScope) -> ResourceIdentity {
+    ResourceIdentity {
+        source_namespace: "https://mail.zoho.eu/api".into(),
+        destination_namespace: "https://open.larksuite.com/open-apis".into(),
+        account_id: scope.account_id.clone(),
+        message_id: scope.message_id.clone(),
+        attachment_id: scope.attachment_id.clone(),
+        destination_folder_token: scope.destination_folder_token.clone(),
+    }
+}
+#[cfg(test)]
+pub(super) async fn save_review(
+    db: &Database,
+    owner: &str,
+    scope: TransferScope,
+    preview: Preview,
+) -> AppResult<Transfer> {
+    let proof = synthetic_identity(&scope);
+    save_review_proven(db, owner, scope, preview, proof).await
 }
 
 #[cfg(test)]
@@ -430,17 +665,17 @@ mod ledger_tests {
         .unwrap();
         let current_attempt = current.attempt.as_deref().unwrap();
         let stale_attempt = stale.attempt.as_deref().unwrap();
-        require_live_dispatch(&db, "owner", &row.id, current_attempt)
+        require_live_attempt(&db, "owner", &row.id, current_attempt)
             .await
             .unwrap();
         assert!(
-            require_live_dispatch(&db, "owner", &row.id, stale_attempt)
+            require_live_attempt(&db, "owner", &row.id, stale_attempt)
                 .await
                 .is_err()
         );
         expire().await.unwrap();
         assert!(
-            require_live_dispatch(&db, "owner", &row.id, current_attempt)
+            require_live_attempt(&db, "owner", &row.id, current_attempt)
                 .await
                 .is_err()
         );
@@ -468,5 +703,243 @@ mod ledger_tests {
             .unwrap();
         assert_ne!(row.id, other.id);
         assert!(claim(&db, &other).await.unwrap().is_some());
+    }
+    #[tokio::test]
+    async fn resource_alias_claims_and_terminal_epoch_replay_share_one_mutex() {
+        let db = database("zoho_lark_alias_mutex").await;
+        for terminal in [TransferState::Succeeded, TransferState::Uncertain] {
+            let mut pair = scope();
+            pair.destination_folder_token = Uuid::new_v4().simple().to_string();
+            let mut alias = pair.clone();
+            alias.source_connection_id = Uuid::new_v4().to_string();
+            alias.destination_connection_id = Uuid::new_v4().to_string();
+            let (a, b) = tokio::join!(
+                save_review(&db, "owner", pair.clone(), preview()),
+                save_review(&db, "owner", alias.clone(), preview())
+            );
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert_eq!(a.id, b.id);
+            assert_ne!(
+                a.confirmation, b.confirmation,
+                "an alias needs its own exact review"
+            );
+            let (a_claim, b_claim) = tokio::join!(claim(&db, &a), claim(&db, &b));
+            let winners: Vec<_> = [a_claim.unwrap(), b_claim.unwrap()]
+                .into_iter()
+                .flatten()
+                .collect();
+            assert_eq!(winners.len(), 1);
+            let winner = &winners[0];
+            let active = save_review(&db, "owner", pair.clone(), preview())
+                .await
+                .unwrap();
+            assert!(active.scope == winner.scope && active.confirmation == winner.confirmation);
+            transition(
+                &db,
+                winner,
+                TransferState::Preparing,
+                doc! {"state":"dispatching"},
+            )
+            .await
+            .unwrap();
+            let update = if terminal == TransferState::Succeeded {
+                doc! {"state":"succeeded","file_token":"owner-receipt"}
+            } else {
+                doc! {"state":"uncertain"}
+            };
+            transition(&db, winner, TransferState::Dispatching, update)
+                .await
+                .unwrap();
+            // Permute one/both aliases, credential epochs and a mailbox move.
+            for (source, destination, folder) in [
+                (
+                    &pair.source_connection_id,
+                    &alias.destination_connection_id,
+                    "22",
+                ),
+                (
+                    &alias.source_connection_id,
+                    &pair.destination_connection_id,
+                    "23",
+                ),
+                (
+                    &alias.source_connection_id,
+                    &alias.destination_connection_id,
+                    "24",
+                ),
+            ] {
+                let selection = TransferScope {
+                    source_connection_id: source.clone(),
+                    destination_connection_id: destination.clone(),
+                    folder_id: folder.into(),
+                    ..pair.clone()
+                };
+                let rotated = Preview {
+                    source_binding: Uuid::new_v4().to_string(),
+                    destination_binding: Uuid::new_v4().to_string(),
+                    ..preview()
+                };
+                let replay = save_review(&db, "owner", selection, rotated).await.unwrap();
+                assert_eq!(replay.id, winner.id);
+                assert_eq!(replay.state, terminal);
+                assert!(claim(&db, &replay).await.unwrap().is_none());
+                assert_eq!(
+                    receipt(&replay).unwrap().file_token.as_deref(),
+                    (terminal == TransferState::Succeeded).then_some("owner-receipt")
+                );
+            }
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resource_realms_owners_and_different_attachments_remain_independent() {
+        let db = database("zoho_lark_resource_realms").await;
+        let pair = scope();
+        let eu = save_review(&db, "owner", pair.clone(), preview())
+            .await
+            .unwrap();
+        let us_identity = ResourceIdentity {
+            source_namespace: "https://mail.zoho.com/api".into(),
+            ..synthetic_identity(&pair)
+        };
+        let us = save_review_proven(&db, "owner", pair.clone(), preview(), us_identity.clone())
+            .await
+            .unwrap();
+        let other_owner = save_review(&db, "other", pair.clone(), preview())
+            .await
+            .unwrap();
+        let different = TransferScope {
+            attachment_id: "45".into(),
+            ..pair.clone()
+        };
+        let attachment = save_review(&db, "owner", different, preview())
+            .await
+            .unwrap();
+        let mailbox = TransferScope {
+            account_id: "12".into(),
+            ..pair.clone()
+        };
+        let account = save_review(&db, "owner", mailbox, preview()).await.unwrap();
+        for row in [&us, &other_owner, &attachment, &account] {
+            assert_ne!(eu.id, row.id);
+        }
+        for (row, token) in [(&eu, "eu-file"), (&us, "us-file")] {
+            let claimed = claim(&db, row).await.unwrap().unwrap();
+            transition(
+                &db,
+                &claimed,
+                TransferState::Preparing,
+                doc! {"state":"dispatching"},
+            )
+            .await
+            .unwrap();
+            transition(
+                &db,
+                &claimed,
+                TransferState::Dispatching,
+                doc! {"state":"succeeded","file_token":token},
+            )
+            .await
+            .unwrap();
+        }
+        let eu = save_review(&db, "owner", pair.clone(), preview())
+            .await
+            .unwrap();
+        let us = save_review_proven(&db, "owner", pair, preview(), us_identity)
+            .await
+            .unwrap();
+        assert_eq!(receipt(&eu).unwrap().file_token.as_deref(), Some("eu-file"));
+        assert_eq!(receipt(&us).unwrap().file_token.as_deref(), Some("us-file"));
+        db.drop().await.unwrap();
+    }
+
+    async fn historical(db: &Database, scope: TransferScope, state: TransferState) -> Transfer {
+        let mut row = save_review(db, "owner", scope, preview()).await.unwrap();
+        row.resource_key = None;
+        row.resource_identity = None;
+        row.scope_key =
+            super::super::internal_auth::sha256_hex(&serde_json::to_vec(&row.scope).unwrap());
+        row.state = state;
+        row.attempt = Some(Uuid::new_v4().to_string());
+        row.deadline_at = Utc::now() - Duration::minutes(1);
+        row.file_token = (state == TransferState::Succeeded).then(|| "historic-owner-file".into());
+        db.collection::<Transfer>(COLLECTION_NAME)
+            .replace_one(doc! {"_id":&row.id}, &row)
+            .await
+            .unwrap();
+        row
+    }
+
+    #[tokio::test]
+    async fn legacy_history_requires_proof_and_ambiguous_groups_never_choose_receipts() {
+        let db = database("zoho_lark_legacy_proof").await;
+        for terminal in [
+            TransferState::Succeeded,
+            TransferState::Uncertain,
+            TransferState::Dispatching,
+        ] {
+            let mut pair = scope();
+            pair.destination_folder_token = Uuid::new_v4().simple().to_string();
+            let old = historical(&db, pair.clone(), terminal).await;
+            let alias = TransferScope {
+                source_connection_id: Uuid::new_v4().to_string(),
+                ..pair.clone()
+            };
+            assert!(save_review(&db, "owner", alias, preview()).await.is_err());
+            let rotated = Preview {
+                source_binding: "rotated".into(),
+                ..preview()
+            };
+            assert!(
+                save_review(&db, "owner", pair.clone(), rotated)
+                    .await
+                    .is_err()
+            );
+            let other_realm = ResourceIdentity {
+                source_namespace: "https://mail.zoho.com/api".into(),
+                ..synthetic_identity(&pair)
+            };
+            // The proposed proof cannot replace the legacy bindings' namespace.
+            // The production preview binds its regional base into source_binding.
+            let different_binding = Preview {
+                source_binding: "us-region".into(),
+                ..preview()
+            };
+            assert!(
+                save_review_proven(&db, "owner", pair.clone(), different_binding, other_realm)
+                    .await
+                    .is_err()
+            );
+            let adopted = save_review(&db, "owner", pair.clone(), preview())
+                .await
+                .unwrap();
+            assert_eq!(adopted.id, old.id);
+            assert_eq!(adopted.state, terminal);
+            assert!(adopted.resource_identity.is_some());
+            assert!(claim(&db, &adopted).await.unwrap().is_none());
+            // Recreate an ambiguous earlier-draft alias alongside the adopted row.
+            let mut ambiguous = old.clone();
+            ambiguous.id = Uuid::new_v4().to_string();
+            ambiguous.scope.source_connection_id = Uuid::new_v4().to_string();
+            ambiguous.scope_key = Uuid::new_v4().to_string();
+            ambiguous.file_token = Some("must-never-return-this-token".into());
+            db.collection::<Transfer>(COLLECTION_NAME)
+                .insert_one(&ambiguous)
+                .await
+                .unwrap();
+            assert!(matches!(
+                save_review(&db, "owner", pair, preview()).await,
+                Err(AppError::Conflict(_))
+            ));
+            assert_eq!(
+                db.collection::<Transfer>(COLLECTION_NAME)
+                    .count_documents(doc! {"_id":{"$in":[&old.id,&ambiguous.id]}})
+                    .await
+                    .unwrap(),
+                2
+            );
+        }
+        db.drop().await.unwrap();
     }
 }

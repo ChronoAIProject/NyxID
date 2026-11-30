@@ -1742,6 +1742,8 @@ mod tests {
             Transfer {
                 id: uuid::Uuid::new_v4().to_string(),
                 user_id: owner.into(),
+                resource_key: None,
+                resource_identity: None,
                 scope_key: crate::services::internal_auth::sha256_hex(
                     &serde_json::to_vec(&scope).unwrap(),
                 ),
