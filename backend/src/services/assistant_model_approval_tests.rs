@@ -4,6 +4,11 @@ use crate::services::assistant_model_observer::*;
 use crate::services::{approval_service as approvals, assistant_authority_tests::direct_fixture};
 use serde_json::json;
 
+async fn cleanup(state: &crate::AppState) {
+    crate::services::security_readiness_service::stop_test_replica(&state.db).await;
+    crate::test_utils::drop_test_database(&state.db).await;
+}
+
 #[tokio::test]
 async fn model_approval_personal_config_variants_and_non_assistant_callers() {
     let mut f = Box::pin(direct_fixture("model_approval_policy_scope")).await;
@@ -143,7 +148,7 @@ async fn model_approval_personal_config_variants_and_non_assistant_callers() {
             observer.complete().await.unwrap();
         }
     }
-    f.state.db.drop().await.unwrap();
+    cleanup(&f.state).await;
 }
 
 #[tokio::test]
@@ -216,7 +221,7 @@ async fn model_approval_live_specialist_llm_policy_uses_same_exemption() {
         0
     );
     observer.complete().await.unwrap();
-    f.state.db.drop().await.unwrap();
+    cleanup(&f.state).await;
 }
 
 #[tokio::test]
@@ -294,5 +299,5 @@ async fn stateless_model_exemption_keeps_key_specific_denials_and_ignores_siblin
             observer.complete().await.unwrap();
         }
     }
-    f.state.db.drop().await.unwrap();
+    cleanup(&f.state).await;
 }
