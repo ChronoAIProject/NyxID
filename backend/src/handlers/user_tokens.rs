@@ -1410,6 +1410,11 @@ pub async fn resume_connector_continuation(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> AppResult<axum::response::Response> {
+    // The fallback includes this path segment in a Location header. Validate
+    // before either lookup or redirect construction, including expired IDs.
+    if id.len() != 36 || uuid::Uuid::parse_str(&id).is_err() {
+        return Err(AppError::NotFound("Connection request not found".into()));
+    }
     let fallback = || {
         axum::response::Redirect::to(&format!(
             "{}/connector-continuation/{id}",
@@ -4613,6 +4618,25 @@ mod tests {
             Some("nyxid://services/oauth-return")
         );
         assert_eq!((saved.expires_at - saved.created_at).num_seconds(), 600);
+    }
+
+    #[tokio::test]
+    async fn connector_resume_rejects_malformed_ids_before_redirect_or_database_access() {
+        let state = crate::test_utils::test_app_state_no_db().await;
+        for id in [
+            "invalid",
+            "\n",
+            "invalid\r\nLocation: https://other.example",
+        ] {
+            let result = resume_connector_continuation(
+                State(state.clone()),
+                OptionalAuthUser(None),
+                Path(id.to_owned()),
+                HeaderMap::new(),
+            )
+            .await;
+            assert!(matches!(result, Err(AppError::NotFound(_))));
+        }
     }
 
     #[tokio::test]
