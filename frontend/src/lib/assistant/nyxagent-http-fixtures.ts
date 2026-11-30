@@ -1614,7 +1614,7 @@ export class NyxAgentHttpFixtures {
     if (url.pathname === `${ROOT}/settings/organizations` && method === "GET") {
       return json({organizations:Object.keys(this.organizationLimits).map((id) => this.organizationLimit(id)),max_live_subagents_limit:LIMITS.max_live_subagents_limit});
     }
-    const organizationSettings = /^\/assistant\/nyxagent\/settings\/organizations\/([^/]+)$/.exec(url.pathname);
+    const organizationSettings = new RegExp(`^${ROOT}/settings/organizations/([^/]+)$`).exec(url.pathname);
     if (organizationSettings && method === "PUT") {
       const org = organizationSettings[1]!;
       if (!Object.hasOwn(this.organizationLimits, org)) return failure(404,"Organization not found");
