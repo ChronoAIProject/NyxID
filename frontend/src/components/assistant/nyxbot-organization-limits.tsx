@@ -29,10 +29,14 @@ export function OrganizationAgentsSection({ section }: { readonly section?: stri
     if (!visible || focused.current) return;
     const heading = container.current?.querySelector("h3");
     if (!heading) return;
-    focused.current = true;
-    heading.tabIndex = -1;
-    heading.scrollIntoView?.({ block: "start" });
-    heading.focus({ preventScroll: true });
+    // Cached data can render before the dialog's initial autofocus finishes.
+    const frame = requestAnimationFrame(() => {
+      focused.current = true;
+      heading.tabIndex = -1;
+      heading.scrollIntoView?.({ block: "start" });
+      heading.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
   }, [section, visible]);
   if (!enabled) return null;
   if (query.isPending) return (
@@ -94,7 +98,8 @@ function OrganizationLimitForm({ org, ceiling }: { readonly org: NyxBotOrgLimit;
       <GroupedRow asChild>
         <form
           noValidate
-          onSubmit={form.handleSubmit(save)}
+          // The scope's save bar reviews and validates every dirty organization.
+          onSubmit={(event) => event.preventDefault()}
           aria-label={translateUi("Specialist limit for {{name}}", { name: org.name })}
         >
           <FormField control={form.control} name="max_live_subagents" render={({ field }) => (

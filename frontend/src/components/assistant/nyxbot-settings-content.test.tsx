@@ -20,6 +20,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
+import { nyxAgentSettingsSchema } from "@/schemas/assistant-nyxagent";
 import { NyxBotSettingsContent } from "./nyxbot-settings-content";
 import { loadPersonalBindings } from "@/lib/platform-personal";
 
@@ -938,4 +940,18 @@ it("hides organization limits without memberships or the rollout flag", async ()
   expect(screen.queryByRole("heading",{name:"Organization agents"})).not.toBeInTheDocument();
   act(() => {organizationFixtures();useAuthStore.getState().setUser({...useAuthStore.getState().user!,capabilities:{enabled_features:[]}});});
   expect(screen.queryByRole("heading",{name:"Organization agents"})).not.toBeInTheDocument();
+});
+
+it("focuses cached organization deep links after dialog autofocus and keeps Enter on the reviewed save path", async () => {
+  organizationFixtures();
+  client.setQueryData(nyxBotQueryKeys.settings("owner"),nyxAgentSettingsSchema.parse(settings));
+  client.setQueryData(nyxBotQueryKeys.orgLimits("owner"),{organizations,max_live_subagents_limit:32});
+  const user=renderPage("tasks/organizations");
+  await waitFor(() => expect(screen.getByRole("heading",{name:"Organization agents"})).toHaveFocus());
+  const field=screen.getByRole("spinbutton",{name:"Metacortex"});
+  fireEvent.change(field,{target:{value:"12"}});
+  await user.click(field);
+  await user.keyboard("{Enter}");
+  expect(writes).toEqual([]);
+  expect(screen.getByRole("button",{name:"Save changes"})).toBeEnabled();
 });
