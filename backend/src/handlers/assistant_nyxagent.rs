@@ -219,12 +219,15 @@ pub(crate) async fn mark_expired_attachments(
     attachments: Vec<&mut AttachmentResponse>,
 ) -> AppResult<()> {
     let ids = attachments.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
-    let expired = Box::pin(crate::services::assistant_upload_retention::expired_ids(
-        db, user, &ids,
-    ))
+    let availability = Box::pin(
+        crate::services::assistant_upload_retention::transcript_availability(db, user, &ids),
+    )
     .await?;
     for attachment in attachments {
-        attachment.expired = expired.contains(&attachment.id);
+        attachment.expired = availability.expired.contains(&attachment.id);
+        if let Some(expiry) = availability.cma_expiry.get(&attachment.id) {
+            attachment.expires_at = Some(*expiry);
+        }
     }
     Ok(())
 }

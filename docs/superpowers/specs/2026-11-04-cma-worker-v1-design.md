@@ -217,9 +217,13 @@ The operations use the existing grant, scope and attachment records.
 
 The three native tools are `nyxid__list_cma_resources`, `nyxid__cma_save_attachment`, and `nyxid__cma_guide`. Listing returns only created resources, preserves pagination and fresh creation-key behavior, and does not reserve/select resources. Attachment copying reads an original file from the current conversation, applies action policy and verifies the selected Agent. Its path is relative to CMA's `/home/` API root; it returns path, absolute_path, size and SHA256 without raw bytes. An identical existing file is idempotent; different content is not overwritten. These bridges exclude guests, shared/collaboration and organization contexts and require the live personal feature/grant authority.
 
-`nyxid__cma_guide` returns versioned local Markdown from `docs/assistant/CMA_WORKER_GUIDE.md` after the existing live-authority and eligibility checks. Its native discovery description names cloud environments, cloud assistants and shared desktops, including creating an assistant without running a task. It requires no Ornn installation/binding and performs no provider requests, resource queries/allocation or confirmation-card creation. Only CMA native tool descriptions point to the guide; general catalog operation descriptions do not name assistant-only tools. Detailed operation rules have one source in the guide. Models read instructions and current resources on demand; the generic turn runtime performs no CMA guidance or snapshot injection, and eligibility changes do not enter the stable instruction fingerprint.
+`nyxid__cma_guide` returns versioned local Markdown from `docs/assistant/CMA_WORKER_GUIDE.md` after the existing live-authority and eligibility checks. Its native discovery description covers short-video production from supplied images and captions, MP4 export, cloud environments, cloud assistants and shared desktops, including creating an assistant without running a task. It requires no Ornn installation/binding and performs no provider requests, resource queries/allocation or confirmation-card creation. Only CMA native tool descriptions point to the guide; general catalog operation descriptions do not name assistant-only tools. Detailed operation rules have one source in the guide. Models read instructions and current resources on demand; the generic turn runtime performs no CMA guidance or snapshot injection, and eligibility changes do not enter the stable instruction fingerprint.
 
 Observed external callbacks retain their existing `cma_operation` validation.
+
+Web chat video delivery uses the discovered CMA `GET /api/v1/agents/{id}/files/download`
+operation. The producer authenticates the selected Agent and returns its file bytes.
+NyxID validates and retains MP4 responses using [the private attachment contract](../../chat/10-uploads.md#cma-video-files).
 
 ## Frontend and Desktop transport
 

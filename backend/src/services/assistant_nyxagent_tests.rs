@@ -906,6 +906,29 @@ fn handoff_cards_are_offered_only_in_direct_specialist_user_turns() {
 }
 
 #[test]
+fn capability_refusal_guidance_searches_authorized_procedures_without_starting_work() {
+    let mut row = stale_test_row(Utc::now());
+    for role in [AgentRole::Orchestrator, AgentRole::Subagent] {
+        row.role = role;
+        for guest in [false, true] {
+            row.guest_turn = guest;
+            let prompt = base_prompt(&row, None);
+            for required in [
+                "Before refusing because no direct operation exists, search authorized skills",
+                "discover a suitable execution tool or worker",
+                "unless current evidence already settles availability",
+                "Keep capability questions discovery-only; report the missing stage",
+                "These rules never extend guest access, grants or approval authority",
+            ] {
+                assert!(prompt.contains(required), "{required}");
+            }
+            assert!(!TASK_COMPLETION_PROMPT.contains("CMA"));
+            assert!(!TASK_COMPLETION_PROMPT.contains("cma_guide"));
+        }
+    }
+}
+
+#[test]
 fn web_research_guidance_reaches_both_roles_without_lifting_guest_limits() {
     let mut row = stale_test_row(Utc::now());
     for role in [AgentRole::Orchestrator, AgentRole::Subagent] {

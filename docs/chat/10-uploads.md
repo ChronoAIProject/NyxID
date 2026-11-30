@@ -158,6 +158,45 @@ conversation and message fences. Tool files use `tool_image_days` retention,
 including its conversation-lifetime default, and the existing conversation,
 group and owner purge paths remove roots and all their chunks.
 
+### CMA video files
+
+In a live, private Web owner turn, the resolved CMA catalog's `GET /api/v1/agents/{id}/files/download`
+with a single `.mp4` path returns an encrypted attachment in the requesting chat.
+The ordinary operation authorization and CMA owner authentication apply. The
+CMA-specific receipt and preview require the live `assistant:cma-sandboxes` feature
+and CMA grant. With the feature off, ordinary binary tool-file retention applies. The successful
+CMA response must be HTTP 200 with `application/octet-stream`, at most 20 MiB.
+An eligibility lookup failure returns a sanitized 503 attachment receipt before
+acquiring a byte reservation or reading the body; it does not use the ordinary
+file/text fallback. The 20 MiB ceiling applies to actual bytes for responses
+without a declared length as well, and an empty response is not retained.
+After reading and validating bytes, retention rechecks eligibility. A denied
+check returns 403; a failed lookup returns a retryable 503. Both use
+`cma_delivery_authority_unavailable` without retaining or exposing file bytes.
+NyxID validates files up to 8 MiB with the bounded Sandbox video parser. Supported
+AVC profiles play in the Web video card. Larger files and files without a confirmed
+preview remain downloadable as opaque files. File bytes stay out of model results,
+and the tool identifies the preview or delivery outcome. Retry the same download operation to
+retrieve the original output. The attachment follows tool-file retention and
+owner/conversation access. Conversation keys may read CMA attachments only in
+their bound conversation. Chat history supplies the current retention deadline
+when the tool-file policy sets one. The server marks these attachments with
+`source: cma`, including opaque files, so history and the private Web card can
+distinguish CMA recovery from ordinary tool-file recovery. An inline or opaque
+CMA card whose local deadline, persisted history marker or authorized GET has
+expired tells the owner to ask the agent for the existing saved worker file when
+it is still available. HTTP 410 and error code 12101 are terminal for that copy
+and hide retry controls for its expired endpoint; transient failures remain
+retryable. Non-expiry failures use the same localized retry, authorization or
+not-found guidance in inline and opaque CMA cards, without asking the owner to
+upload a worker file. An opaque card that is still readable keeps the ordinary
+download control. A CMA GET from a different bound conversation returns not
+found before expiry is evaluated,
+including after the payload has been purged; an authorized expired read returns
+HTTP 410. Expiry tombstones carry a boolean `private_file` scope bit and no
+producer metadata. Legacy tool tombstones without that bit are conservatively
+not found to a different bound conversation.
+
 ## Publishing image attachments to LinkedIn company pages
 
 NyxBot uses the managed connector in the same conversation for image preview,
@@ -926,6 +965,16 @@ nosniff and sandboxed, with safe UTF-8 Content-Disposition. Verified rasters and
 supported MP4 can render inline; other files download. A conversation key can read
 generated files only in its bound conversation. Existing uploads/tool images keep
 their exact legacy read and response path.
+The shared Web preview cache rechecks deadlines beyond the browser's maximum
+timer delay before revoking an active object URL. Its idle eviction and byte
+limits still apply independently.
+
+The generated-artifact prompt and `nyx__artifact_delivery` description scope
+saved-result recovery to the server-associated SandboxExecute result. The
+no-argument recovery action never chooses an identifier or submits another
+execution. Other producers follow their own guidance to retrieve an original
+saved file; the generated-artifact recovery tool does not claim authority for
+those files.
 
 An empty-body human-owner POST to
 `/api/v1/assistant/nyxagent/conversations/{id}/messages/{message_id}/artifact-delivery`
