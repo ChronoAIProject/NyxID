@@ -40,12 +40,10 @@ or open settings; Members ask an organization Admin. The canonical deep link is
 `/assistant?panel=nyxbot&panelTab=tasks/organizations`, also returned by
 `nyxid__settings_link` area `organization_agent_limits`. The web panel focuses the
 Organization agents heading when it renders. The group loads independently of
-personal preferences, and Enter in either settings form opens the change review.
-Creation dialogs show capacity and
-open settings above their retained drafts. The settings panel owns focus and
-Escape while open; closing it restores the Change limit action. Saved caps
-refresh creation capacity without losing the typed profile or grants. Workspace
-search exposes the same destination.
+personal preferences. Creation dialogs show capacity and offer a settings action
+at the cap; Members are told to ask an organization Admin. Dialog and panel
+behavior follows the [grouped form rules](../DESIGN.md#grouped-lists-assistant-forms).
+Workspace search exposes the same destination.
 
 ## Member access and governance
 
