@@ -1,6 +1,7 @@
 use super::*;
 use crate::models::user::UserType;
 use crate::test_utils::{connect_transaction_test_database, test_user};
+use futures::TryStreamExt;
 
 async fn fixture() -> (Database, String, String, String) {
     let db = connect_transaction_test_database("org_credit_transfer").await;
@@ -693,6 +694,345 @@ async fn paid_transfer_recovers_missing_receipt_rejects_subcent_and_releases_def
         }
         db.drop().await.unwrap();
     }
+}
+
+#[derive(Default)]
+struct FundingLago {
+    calls: AtomicUsize,
+    selections: AtomicUsize,
+    posted: AtomicUsize,
+    purchases: bool,
+    deposit: Option<(Database, String)>,
+}
+
+#[async_trait::async_trait]
+impl LagoApi for FundingLago {
+    fn supports_wallet_transfers(&self) -> bool {
+        true
+    }
+    async fn wallet_transfer_eligible(&self, _: &str) -> AppResult<bool> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    }
+    async fn wallet_transactions(&self, _: &str) -> AppResult<Vec<LagoWalletTransaction>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.selections.fetch_add(1, Ordering::SeqCst) == 1
+            && let Some((db, org)) = &self.deposit
+        {
+            db.collection::<Document>(WALLETS)
+                .update_one(
+                    doc! {"owner_id":org},
+                    doc! {"$set":{"balance_credits":Credits::from_whole(10)}},
+                )
+                .await?;
+        }
+        let now = Utc::now();
+        Ok(if self.purchases {
+            vec![LagoWalletTransaction {
+                id: "funding-purchase".into(),
+                status: "settled".into(),
+                transaction_status: "purchased".into(),
+                transaction_type: "inbound".into(),
+                credit_amount: Credits::from_whole(80),
+                remaining_credit: Some(Credits::from_whole(80)),
+                name: None,
+                settled_at: Some(now),
+                created_at: now,
+            }]
+        } else {
+            vec![]
+        })
+    }
+    async fn wallet_balance(&self, _: &str) -> AppResult<i64> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(if self.purchases { 80 } else { 0 })
+    }
+    async fn current_usage(&self, customer: &str, subscription: &str) -> AppResult<LagoUsage> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(LagoUsage {
+            customer_id: customer.into(),
+            subscription_id: subscription.into(),
+            raw: serde_json::json!({"customer_usage":{"amount_cents":0,"total_amount_cents":0,"currency":"USD"}}),
+        })
+    }
+    async fn create_wallet_transfer(
+        &self,
+        _: &WalletTransferInput,
+    ) -> AppResult<WalletTransferReceipt> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.posted.fetch_add(1, Ordering::SeqCst);
+        Err(AppError::Internal("Unexpected provider transfer".into()))
+    }
+    async fn ensure_customer(&self, _: &OwnerProvisionInput) -> AppResult<String> {
+        unreachable!("Funding must not provision a customer")
+    }
+    async fn ensure_subscription(&self, _: &str, _: &str) -> AppResult<String> {
+        unreachable!("Funding must not provision a subscription")
+    }
+    async fn record_event(&self, _: &LagoEvent) -> Result<LagoAck, LagoError> {
+        unreachable!("Funding must not emit usage")
+    }
+    async fn record_events_batch(&self, _: &[LagoEvent]) -> Result<Vec<LagoAck>, LagoError> {
+        unreachable!("Funding must not emit usage")
+    }
+    async fn entitlements(&self, _: &str) -> AppResult<Vec<Entitlement>> {
+        unreachable!("Funding must not read entitlements")
+    }
+}
+
+async fn funding_fixture(
+    sources: Vec<CreditTransferSourceKind>,
+) -> (
+    Database,
+    String,
+    String,
+    String,
+    crate::models::billing_funding_link::BillingFundingLink,
+) {
+    use crate::models::feature_flag_override::COLLECTION_NAME as FLAGS;
+    use crate::services::billing::funding_links::{self, LinkTerms};
+    let (db, donor, org, grant) = fixture().await;
+    crate::services::security_readiness_service::ready_test_replica(&db).await;
+    for flag in [
+        FLAG,
+        crate::services::feature_flag_service::BILLING_FLAG_KEY,
+    ] {
+        db.collection::<Document>(FLAGS)
+            .insert_one(doc! {"_id":Uuid::new_v4().to_string(),"flag_key":flag,
+            "target_kind":"global","enabled":true,"created_at":bson::DateTime::now(),
+            "updated_at":bson::DateTime::now(),"updated_by":"fixture"})
+            .await
+            .unwrap();
+    }
+    let link = funding_links::create(
+        &db,
+        &donor,
+        &org,
+        LinkTerms {
+            allowed_source_kinds: sources,
+            threshold: Credits::from_whole(10),
+            replenish_amount: Credits::from_whole(3),
+            period_kind: None,
+            period_limit: None,
+            total_limit: Credits::from_whole(30),
+            expires_at: None,
+            cooldown_secs: 60,
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    db.collection::<Document>(crate::models::billing_funding_link::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&link.id},
+            doc! {"$set":{"last_failure_code":"funding_source_insufficient_or_unavailable"}},
+        )
+        .await
+        .unwrap();
+    (db, donor, org, grant, link)
+}
+
+#[tokio::test]
+async fn linked_funding_above_threshold_skips_all_sources_and_clears_stale_failures() {
+    use crate::services::billing::funding_links;
+    use CreditTransferSourceKind::{Grant, Wallet};
+    for (sources, balance, org_grant) in [
+        (vec![Wallet], 10, false),
+        (vec![Wallet, Grant], 12, false),
+        (vec![Grant], 10, false),
+        (vec![Wallet, Grant], -2, true),
+    ] {
+        let (db, donor, org, grant, link) = funding_fixture(sources).await;
+        wallet_fixture(&db, &donor).await;
+        db.collection::<Document>(WALLETS)
+            .update_one(
+                doc! {"owner_id":&org},
+                doc! {"$set":{"balance_credits":Credits::from_whole(balance)}},
+            )
+            .await
+            .unwrap();
+        let grants = db.collection::<CreditGrant>(GRANTS);
+        if org_grant {
+            let mut award = grants.find_one(doc! {"_id":&grant}).await.unwrap().unwrap();
+            award.id = Uuid::new_v4().to_string();
+            award.recipient_user_id = org.clone();
+            award.allow_org_transfer = false;
+            award.amount = Credits::from_whole(12);
+            award.amount_credits = 12;
+            award.remaining = Credits::from_whole(12);
+            award.reserved = Credits::from_whole(2);
+            grants.insert_one(award).await.unwrap();
+        }
+        // A depleted donor must not turn an already-funded destination into a failure.
+        db.collection::<Document>(GRANTS)
+            .update_one(
+                doc! {"_id":&grant},
+                doc! {"$set":{"remaining":Credits::ZERO,"status":"consumed"}},
+            )
+            .await
+            .unwrap();
+        let lago = FundingLago {
+            purchases: true,
+            ..Default::default()
+        };
+        let now = Utc::now();
+        funding_links::reconcile(&db, Some(&lago), now)
+            .await
+            .unwrap();
+        let live = funding_links::get(&db, &link.id).await.unwrap();
+        assert_eq!(lago.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(live.last_failure_code, None);
+        assert_eq!(
+            live.last_attempt_at.unwrap().timestamp_millis(),
+            now.timestamp_millis()
+        );
+        assert_eq!(live.total_reserved, Credits::ZERO);
+        assert_eq!(
+            db.collection::<Document>(TRANSFERS)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            0
+        );
+        db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn linked_funding_unavailable_destination_skips_provider_and_records_destination_failure() {
+    use crate::services::billing::funding_links;
+    for unavailable in 0..4 {
+        let (db, _, org, _, link) = funding_fixture(vec![CreditTransferSourceKind::Wallet]).await;
+        let wallets = db.collection::<Document>(WALLETS);
+        if unavailable == 0 {
+            wallets.delete_one(doc! {"owner_id":&org}).await.unwrap();
+        } else {
+            let set = match unavailable {
+                1 => doc! {"suspended":true},
+                2 => doc! {"lago_wallet_id":null},
+                _ => doc! {"lago_subscription_id":null},
+            };
+            wallets
+                .update_one(doc! {"owner_id":&org}, doc! {"$set":set})
+                .await
+                .unwrap();
+        }
+        let lago = FundingLago::default();
+        let now = Utc::now();
+        funding_links::reconcile(&db, Some(&lago), now)
+            .await
+            .unwrap();
+        let live = funding_links::get(&db, &link.id).await.unwrap();
+        assert_eq!(
+            live.last_failure_code.as_deref(),
+            Some("destination_unavailable")
+        );
+        assert_eq!(
+            live.last_attempt_at.unwrap().timestamp_millis(),
+            now.timestamp_millis()
+        );
+        assert_eq!(lago.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            db.collection::<Document>(TRANSFERS)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            0
+        );
+        db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn linked_funding_empty_purchased_wallet_falls_back_to_eligible_grant() {
+    use crate::services::billing::funding_links;
+    let (db, donor, _, grant, link) = funding_fixture(vec![
+        CreditTransferSourceKind::Wallet,
+        CreditTransferSourceKind::Grant,
+    ])
+    .await;
+    wallet_fixture(&db, &donor).await;
+    let lago = FundingLago::default();
+    funding_links::reconcile(&db, Some(&lago), Utc::now())
+        .await
+        .unwrap();
+    let live = funding_links::get(&db, &link.id).await.unwrap();
+    assert!(lago.calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(lago.posted.load(Ordering::SeqCst), 0);
+    assert_eq!(live.last_failure_code, None);
+    assert_eq!(live.total_transferred, Credits::from_whole(3));
+    assert_eq!(live.total_reserved, Credits::ZERO);
+    let transfers: Vec<BillingCreditTransfer> = db
+        .collection::<BillingCreditTransfer>(TRANSFERS)
+        .find(doc! {})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(transfers.len(), 1);
+    assert_eq!(transfers[0].source_kind, CreditTransferSourceKind::Grant);
+    assert_eq!(
+        transfers[0].source_grant_id.as_deref(),
+        Some(grant.as_str())
+    );
+    assert_eq!(transfers[0].status, CreditTransferStatus::Completed);
+    assert_eq!(
+        transfers[0].funding_link_id.as_deref(),
+        Some(link.id.as_str())
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn linked_funding_concurrent_deposit_finishes_without_transfer_or_wallet_holds() {
+    use crate::services::billing::funding_links;
+    let (db, donor, org, _, link) = funding_fixture(vec![
+        CreditTransferSourceKind::Wallet,
+        CreditTransferSourceKind::Grant,
+    ])
+    .await;
+    let source = wallet_fixture(&db, &donor).await;
+    let lago = FundingLago {
+        purchases: true,
+        deposit: Some((db.clone(), org)),
+        ..Default::default()
+    };
+    funding_links::reconcile(&db, Some(&lago), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(lago.selections.load(Ordering::SeqCst), 2);
+    assert_eq!(lago.posted.load(Ordering::SeqCst), 0);
+    let live = funding_links::get(&db, &link.id).await.unwrap();
+    assert_eq!(live.last_failure_code, None);
+    assert!(live.last_attempt_at.is_some());
+    assert_eq!(live.total_reserved, Credits::ZERO);
+    assert_eq!(live.total_transferred, Credits::ZERO);
+    assert_eq!(live.active_replenishment_transfer_id, None);
+    let saved = db
+        .collection::<BillingWallet>(WALLETS)
+        .find_one(doc! {"_id":&source.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.balance_credits, source.balance_credits);
+    assert_eq!(saved.pending_transfer_out_credits, Credits::ZERO);
+    assert!(saved.active_wallet_transfer.is_none());
+    assert_eq!(
+        db.collection::<Document>(WALLETS)
+            .count_documents(doc! {"active_wallet_transfer":{"$ne":null}})
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.collection::<Document>(TRANSFERS)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]

@@ -378,24 +378,14 @@ async fn replenish_grant(
             {
                 return Ok(());
             }
-            let wallet = db
-                .collection::<BillingWallet>(WALLETS)
-                .find_one(doc! {"owner_id":&link.org_id})
-                .session(&mut *session)
-                .await?
-                .ok_or_else(|| AppError::Conflict("Organization wallet is unavailable".into()))?;
             let grants = db.collection::<CreditGrant>(GRANTS);
             let unrestricted = doc! {"status":"active","issued_ledgered_at":{"$type":"date"},
             "revoke_requested_at":null,"active_settlement":null,"remaining":{"$gt":0},
             "scope.all_services":true,"service_limits":{"$in":[[],null]},
             "$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::from_chrono(now)}}]};
-            let mut org_filter = unrestricted.clone();
-            org_filter.insert("recipient_user_id", &link.org_id);
-            let mut cursor = grants.find(org_filter).session(&mut *session).await?;
-            let mut available = wallet.available_credits()?.max(Credits::ZERO);
-            while let Some(grant) = cursor.next(&mut *session).await.transpose()? {
-                available = available.checked_add(super::grants::available_grant(&grant)?)?;
-            }
+            let available = destination_spendable(&db, &link.org_id, now, Some(&mut *session))
+                .await?
+                .ok_or_else(|| AppError::Conflict("Organization wallet is unavailable".into()))?;
             if available >= link.threshold {
                 links.update_one(doc! {"_id":&link.id,"revision":link.revision,"status":"active"},
                     doc! {"$set":{"last_attempt_at":bson::DateTime::from_chrono(now),"last_failure_code":null}})
@@ -484,6 +474,59 @@ async fn replenish_grant(
     .await
 }
 
+async fn destination_spendable(
+    db: &Database,
+    org: &str,
+    now: DateTime<Utc>,
+    mut session: Option<&mut ClientSession>,
+) -> AppResult<Option<Credits>> {
+    let wallets = db.collection::<BillingWallet>(WALLETS);
+    let wallet = match session.as_deref_mut() {
+        Some(session) => {
+            wallets
+                .find_one(doc! {"owner_id":org})
+                .session(session)
+                .await?
+        }
+        None => wallets.find_one(doc! {"owner_id":org}).await?,
+    };
+    let Some(wallet) = wallet.filter(transfers::wallet_ready) else {
+        return Ok(None);
+    };
+    let mut available = wallet.available_credits()?.max(Credits::ZERO);
+    let grants = db.collection::<CreditGrant>(GRANTS);
+    let filter = doc! {"recipient_user_id":org,"status":"active",
+    "issued_ledgered_at":{"$type":"date"},"revoke_requested_at":null,"scope.all_services":true,
+    "service_limits":{"$in":[[],null]},"$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::from_chrono(now)}}]};
+    if let Some(session) = session {
+        let mut cursor = grants.find(filter).session(&mut *session).await?;
+        while let Some(grant) = cursor.next(&mut *session).await.transpose()? {
+            available = available.checked_add(super::grants::available_grant(&grant)?)?;
+        }
+    } else {
+        let mut cursor = grants.find(filter).await?;
+        while let Some(grant) = cursor.try_next().await? {
+            available = available.checked_add(super::grants::available_grant(&grant)?)?;
+        }
+    }
+    Ok(Some(available))
+}
+
+async fn record_attempt(
+    db: &Database,
+    link: &BillingFundingLink,
+    now: DateTime<Utc>,
+    failure: Option<&str>,
+) -> AppResult<()> {
+    db.collection::<BillingFundingLink>(LINKS)
+        .update_one(
+            doc! {"_id":&link.id,"revision":link.revision,"status":"active","active_replenishment_transfer_id":null},
+            doc! {"$set":{"last_attempt_at":bson::DateTime::from_chrono(now),"last_failure_code":failure}},
+        )
+        .await?;
+    Ok(())
+}
+
 pub async fn reconcile(
     db: &Database,
     lago: Option<&dyn super::lago_client::LagoApi>,
@@ -507,6 +550,12 @@ pub async fn reconcile(
                 links.update_one(doc! {"_id":&link.id,"revision":link.revision,"status":"active","active_replenishment_transfer_id":null},
                     doc! {"$set":{"status":"revoked","revoked_at":bson::DateTime::from_chrono(now),"revoked_reason":"expired"},"$inc":{"revision":1_i64}}).await?;
                 return Ok(());
+            }
+            let Some(available) = destination_spendable(db, &link.org_id, now, None).await? else {
+                return record_attempt(db, &link, now, Some("destination_unavailable")).await;
+            };
+            if available >= link.threshold {
+                return record_attempt(db, &link, now, None).await;
             }
             // Evaluate the frozen priority list. A wallet attempt can be
             // omitted when no compatible spendable bought funds exist.
@@ -722,7 +771,7 @@ pub(super) async fn reserve_wallet_link_in_session(
     db: &Database,
     session: &mut ClientSession,
     transfer: &mut BillingCreditTransfer,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let links = db.collection::<BillingFundingLink>(LINKS);
     let mut link = links
         .find_one(
@@ -751,24 +800,14 @@ pub(super) async fn reserve_wallet_link_in_session(
     // Source selection outside this transaction is advisory. Confirm the
     // recipient really needs replenishment in the live financial snapshot.
     transfers::require_destination_wallet(db, session, &link.org_id).await?;
-    let wallet = db
-        .collection::<BillingWallet>(WALLETS)
-        .find_one(doc! {"owner_id":&link.org_id})
-        .session(&mut *session)
+    let available = destination_spendable(db, &link.org_id, now, Some(&mut *session))
         .await?
         .ok_or_else(|| AppError::Conflict("Destination unavailable".into()))?;
-    let mut available = wallet.available_credits()?.max(Credits::ZERO);
-    let mut cursor=db.collection::<CreditGrant>(GRANTS).find(doc! {"recipient_user_id":&link.org_id,"status":"active",
-        "issued_ledgered_at":{"$type":"date"},"revoke_requested_at":null,"scope.all_services":true,
-        "service_limits":{"$in":[[],null]},"$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::from_chrono(now)}}]})
-        .session(&mut *session).await?;
-    while let Some(grant) = cursor.next(&mut *session).await.transpose()? {
-        available = available.checked_add(super::grants::available_grant(&grant)?)?;
-    }
     if available >= link.threshold {
-        return Err(AppError::Conflict(
-            "Organization does not need replenishment".into(),
-        ));
+        links.update_one(doc! {"_id":&link.id,"revision":link.revision,"status":"active"},
+            doc! {"$set":{"last_attempt_at":bson::DateTime::from_chrono(now),"last_failure_code":null}})
+            .session(&mut *session).await?;
+        return Ok(false);
     }
     link.total_reserved = link.total_reserved.checked_add(transfer.amount)?;
     if link.period_kind.is_some() {
@@ -785,7 +824,7 @@ pub(super) async fn reserve_wallet_link_in_session(
         )
         .session(&mut *session)
         .await?;
-    Ok(())
+    Ok(true)
 }
 
 pub(super) async fn finish_wallet_link_in_session(
@@ -883,5 +922,7 @@ async fn replenish_wallet(
     };
     // An admitted, unresolved operation owns the budget. A definitive rejection
     // releases it, permitting the next consented source to be considered.
-    Ok(status != crate::models::billing_credit_transfer::CreditTransferStatus::Failed)
+    Ok(status.is_none_or(|status| {
+        status != crate::models::billing_credit_transfer::CreditTransferStatus::Failed
+    }))
 }

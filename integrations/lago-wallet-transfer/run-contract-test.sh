@@ -79,7 +79,15 @@ if [[ -n "${NYXID_PROVIDER_BRIDGE_BINARY:-}" ]]; then
     if curl -s -o /dev/null "http://127.0.0.1:$port/api/v1/wallet_transfers"; then break; fi
     sleep 1
   done
-  NYXID_PROVIDER_BRIDGE_FIXTURE="$bridge_dir/fixture.json" \
+  bridge_output="$(NYXID_PROVIDER_BRIDGE_FIXTURE="$bridge_dir/fixture.json" \
   NYXID_PROVIDER_BRIDGE_URL="http://127.0.0.1:$port" \
-  "$NYXID_PROVIDER_BRIDGE_BINARY" services::billing::lago_client::tests::real_provider_bridge --ignored --exact
+  "$NYXID_PROVIDER_BRIDGE_BINARY" services::billing::lago_client::tests::real_provider_bridge --ignored --exact 2>&1)" || {
+    printf '%s\n' "$bridge_output"
+    exit 1
+  }
+  printf '%s\n' "$bridge_output"
+  if [[ "$bridge_output" != *"test result: ok. 1 passed;"* ]]; then
+    printf '%s\n' 'Expected exactly one passing Rust provider bridge test' >&2
+    exit 1
+  fi
 fi

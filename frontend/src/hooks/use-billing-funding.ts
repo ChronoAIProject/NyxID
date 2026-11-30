@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api-client";
+import { ApiError } from "@/lib/api-error";
 import {
   fundingLinkListSchema,
   fundingLinkSchema,
@@ -56,12 +57,23 @@ export function useTransferReceipt(id?: string) {
         ),
       ),
     enabled: Boolean(id),
-    refetchInterval: (query) =>
-      ["pending", "source_held", "provider_committed"].includes(
+    refetchInterval: (query) => {
+      const error = query.state.error;
+      if (
+        query.state.status === "error" &&
+        error instanceof ApiError &&
+        error.status >= 400 &&
+        error.status < 500 &&
+        error.status !== 408 &&
+        error.status !== 429
+      )
+        return false;
+      return ["pending", "source_held", "provider_committed"].includes(
         query.state.data?.status ?? "pending",
       )
         ? 2000
-        : false,
+        : false;
+    },
     retry: false,
   });
 }

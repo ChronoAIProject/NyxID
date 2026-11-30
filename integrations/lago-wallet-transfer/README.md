@@ -29,6 +29,8 @@ Set `NYXID_PROVIDER_BRIDGE_BINARY` to the absolute path of the compiled NyxID
 server unit-test executable to also test the Rust HTTP client against a real
 local Rails API. The runner seeds a separate private fixture and opens only a
 localhost port. It removes the temporary credentials and containers at exit.
+The runner requires exactly one passing Rust bridge test and rejects an empty
+test selection.
 For a Docker VM that shares only the home directory, set `TMPDIR` to a private
 directory under your home so the Rust process can read the mounted fixture.
 

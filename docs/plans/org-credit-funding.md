@@ -450,7 +450,7 @@ Lock ordering is strictly **`source_wallet` (Person) → `dest_wallet` (Org)** (
   1. Check `status == Active`, `active_replenishment_transfer_id.is_none()`, cooldown elapsed.
   2. If `expires_at <= now`, atomically revoke (`revoked_reason = "expired"`).
   3. Re-verify live authority (`fence_authority`: donor active `Admin | Member`, org active, wallet ready, rollout/readiness). On donor authority loss, revoke (`revoked_reason = "authority_lost"`). On suspended/unready destination, record sanitized `last_failure_code = "destination_unavailable"`.
-  4. Compute `org_spendable = org_wallet.available_credits().max(0) + sum(available_grant for active, ledgered, non-expired, non-reclaim-requested org grants with scope.all_services && service_limits.is_empty())`. If `org_spendable >= link.threshold`, clear nudge and stop.
+  4. Before evaluating donor sources or calling Lago, require a ready, non-suspended destination wallet and compute `org_spendable = org_wallet.available_credits().max(0) + sum(available_grant for active, ledgered, non-expired, non-reclaim-requested org grants with scope.all_services && service_limits.is_empty())`. An unavailable destination records `destination_unavailable` and the attempt time. If `org_spendable >= link.threshold`, clear the failure nudge, record the attempt time, and stop without provider calls. The wallet reservation transaction repeats the threshold check; a concurrent deposit that meets the threshold clears the nudge and completes the cycle without creating a transfer or reserving budget.
   5. Pick first available source in `link.allowed_source_kinds`:
      - **`Grant`:** Soonest-expiring personal grant satisfying `grant_eligible(g, now)` (`allow_org_transfer == true`, `target_kind == SelectedUsers`, `transfer_origin.is_none()`) with `scope.all_services && service_limits.is_empty() && available_grant(g) > 0`. (Service-scoped or capped grants are manual-transfer only.)
      - **`Wallet`:** Only when `lago.supports_wallet_transfers()`. Donor wallet non-suspended, unlocked, unexpired settled purchased remainder `>= 0.01` credits; size floored to cent-aligned `0.01`-credit (`10_000_000_000` pico at `rate_amount = "1"`) multiples (never exceeding `replenish_amount`, `period_limit`, or `total_limit`).
@@ -500,6 +500,8 @@ All new forms use `useAppForm` (never raw `useForm`), semantic `type-*` roles an
 5. **Admin Credits & Schedules (`credit-grants-table.tsx`, `credits-dialogs.tsx`, schedules UI):**
    - Add `Allow organization transfer` toggle (default `false`, enabled only when `target_kind === "selected_users"`) in grant & schedule forms.
    - Display `Transferred from <donor>` provenance badge, `Transferred out` amount, and enable **Reclaim** on `Consumed` parent grants that still have `active_transferred_children_count > 0` with explicit cascade warning.
+
+The contribution review retains its idempotency key and disables Back after a network error, HTTP 408/429, or a 5xx response other than 501. A definite response, including 501 `credit_transfer_unsupported`, clears the unresolved state and saved review and enables Back, including after an earlier ambiguous attempt. Receipt polling stops on definite 4xx responses; 408 and 429 retain retry polling.
 
 ### 8.2 CLI Parity (`cli/src/cli.rs`, `cli/src/cli/billing.rs`, `cli/src/commands/billing*.rs`)
 All commands require first-party human login (`billing_support::require_human`) and support `--output table|json`:

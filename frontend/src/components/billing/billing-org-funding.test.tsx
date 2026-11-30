@@ -9,6 +9,7 @@ import {
   TransferHistory,
 } from "./billing-org-funding";
 import type { FundingLink } from "@/schemas/billing-funding";
+import { ApiError } from "@/lib/api-error";
 
 const api = vi.hoisted(() => ({
   get: vi.fn(),
@@ -53,6 +54,26 @@ const receipt = {
   created_at: "2026-02-01T12:00:00Z",
   grant_expires_at: null,
   failure_code: null,
+};
+const sources = {
+  destination_org_id: "org",
+  destination_org_name: "Example organization",
+  destination_ready: true,
+  wallet_transfer_supported: false,
+  wallet_transfer_step_credits: "0.01",
+  wallet: null,
+  grants: [
+    {
+      grant_id: "grant",
+      reason: "Issuer award",
+      available: "10",
+      remaining: "10",
+      scope: { all_services: true, service_ids: [], service_slugs: [] },
+      expires_at: null,
+      full_transfer_only: false,
+      full_transfer_blocked_by_holds: false,
+    },
+  ],
 };
 function setup(node: ReactNode) {
   return render(
@@ -245,6 +266,90 @@ it("locks the reviewed transfer after ambiguity, reuses the request and reads ba
     await screen.findByText("Transfer status · Completed"),
   ).toBeInTheDocument();
   expect(screen.getByText("Transfer receipt · receipt")).toBeInTheDocument();
+});
+
+it.each([400, 401, 402, 403, 404, 409, 422, 501])(
+  "clears unresolved state and the saved review after a definite HTTP %s retry",
+  async (status) => {
+    api.get.mockResolvedValue(sources);
+    api.post
+      .mockRejectedValueOnce(new Error("Network unavailable"))
+      .mockRejectedValueOnce(
+        new ApiError(status, {
+          error: status === 501 ? "credit_transfer_unsupported" : "conflict",
+          error_code: status === 501 ? 13600 : 1004,
+          message: "Transfer refused",
+        }),
+      );
+    setup(<TransferForm orgId="org" onClose={vi.fn()} />);
+    await userEvent.selectOptions(
+      await screen.findByLabelText("Personal credit source"),
+      "grant",
+    );
+    await userEvent.type(screen.getByLabelText("Amount"), "1");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Review contribution" }),
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "Confirm transfer" }),
+    );
+    expect(
+      await screen.findByText(/outcome is unresolved/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Back" })).toBeDisabled();
+    const storageKey = "credit-transfer-in-flight:donor:org";
+    expect(sessionStorage.getItem(storageKey)).not.toBeNull();
+    const request = api.post.mock.calls[0]?.[1];
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Confirm transfer" }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByText(/outcome is unresolved/),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Back" })).toBeEnabled();
+      expect(sessionStorage.getItem(storageKey)).toBeNull();
+    });
+    expect(api.post).toHaveBeenNthCalledWith(2, "/billing/transfers", request);
+    await userEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByLabelText("Personal credit source")).toBeInTheDocument();
+  },
+);
+
+it("keeps Back enabled and clears the saved review after a 501 refusal", async () => {
+  api.get.mockResolvedValue({
+    ...sources,
+    wallet_transfer_supported: true,
+    wallet: { available: "10", transferable: "10" },
+  });
+  api.post.mockRejectedValue(
+    new ApiError(501, {
+      error: "credit_transfer_unsupported",
+      error_code: 13600,
+      message: "Purchased transfers are unavailable",
+    }),
+  );
+  setup(<TransferForm orgId="org" onClose={vi.fn()} />);
+  await userEvent.selectOptions(
+    await screen.findByLabelText("Personal credit source"),
+    "wallet",
+  );
+  await userEvent.type(screen.getByLabelText("Amount"), "1");
+  await userEvent.click(
+    screen.getByRole("button", { name: "Review contribution" }),
+  );
+  await userEvent.click(
+    screen.getByRole("button", { name: "Confirm transfer" }),
+  );
+  expect(
+    await screen.findByText("Purchased transfers are unavailable"),
+  ).toBeInTheDocument();
+  expect(screen.queryByText(/outcome is unresolved/)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Back" })).toBeEnabled();
+  expect(
+    sessionStorage.getItem("credit-transfer-in-flight:donor:org"),
+  ).toBeNull();
 });
 
 it("paginates a member's own history with readable statuses", async () => {

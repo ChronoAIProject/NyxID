@@ -150,7 +150,9 @@ pub async fn submit(
     actor: &str,
     input: TransferInput,
 ) -> AppResult<(BillingCreditTransfer, bool)> {
-    submit_internal(db, lago, actor, input, None).await
+    submit_internal(db, lago, actor, input, None)
+        .await?
+        .ok_or_else(|| AppError::Internal("Manual transfer was not admitted".into()))
 }
 
 pub(in crate::services::billing) async fn submit_linked(
@@ -158,7 +160,7 @@ pub(in crate::services::billing) async fn submit_linked(
     lago: &dyn LagoApi,
     link: &crate::models::billing_funding_link::BillingFundingLink,
     amount: Credits,
-) -> AppResult<CreditTransferStatus> {
+) -> AppResult<Option<CreditTransferStatus>> {
     let input = TransferInput {
         destination_org_id: link.org_id.clone(),
         source_kind: CreditTransferSourceKind::Wallet,
@@ -167,8 +169,11 @@ pub(in crate::services::billing) async fn submit_linked(
         idempotency_key: Uuid::new_v4().to_string(),
         note: None,
     };
-    let (row, _) = submit_internal(db, lago, &link.donor_user_id, input, Some(link)).await?;
-    Ok(row.status)
+    Ok(
+        submit_internal(db, lago, &link.donor_user_id, input, Some(link))
+            .await?
+            .map(|(row, _)| row.status),
+    )
 }
 
 async fn submit_internal(
@@ -177,7 +182,7 @@ async fn submit_internal(
     actor: &str,
     mut input: TransferInput,
     link: Option<&crate::models::billing_funding_link::BillingFundingLink>,
-) -> AppResult<(BillingCreditTransfer, bool)> {
+) -> AppResult<Option<(BillingCreditTransfer, bool)>> {
     super::super::exact_migration::require_ready(db).await?;
     let durable = transaction_service::durable_database(db);
     let db = &durable;
@@ -200,7 +205,7 @@ async fn submit_internal(
                 "Idempotency key was used for different transfer settings".into(),
             ));
         }
-        return Ok((existing, true));
+        return Ok(Some((existing, true)));
     }
     let source = load_wallet(db, actor).await?;
     let destination = load_wallet(db, &candidate.destination_owner_id).await?;
@@ -251,7 +256,7 @@ async fn submit_internal(
     candidate.lease_until = Some(now + Duration::seconds(LEASE_SECONDS));
     candidate.status = CreditTransferStatus::SourceHeld;
     let context = (candidate, source, destination);
-    let (row,reused) = transaction_service::run_db_only(db,&context, |session,context| {
+    let admitted = transaction_service::run_db_only(db,&context, |session,context| {
         let db=db.clone();
         Box::pin(async move {
             let (candidate,source,destination)=context;
@@ -260,12 +265,13 @@ async fn submit_internal(
                 if existing.request_fingerprint != candidate.request_fingerprint {
                     return Err(AppError::Conflict("Idempotency key was used for different transfer settings".into()));
                 }
-                return Ok((existing,true));
+                return Ok(Some((existing,true)));
             }
             fence_authority(&db,session,&candidate.source_owner_id,&candidate.destination_owner_id,false).await?;
             let mut candidate = candidate.clone();
-            if candidate.funding_link_id.is_some() {
-                super::super::funding_links::reserve_wallet_link_in_session(&db,session,&mut candidate).await?;
+            if candidate.funding_link_id.is_some()
+                && !super::super::funding_links::reserve_wallet_link_in_session(&db,session,&mut candidate).await? {
+                return Ok(None);
             }
             for (wallet,outgoing) in [(source,true),(destination,false)] {
                 let mut filter=doc! {"_id":&wallet.id,"owner_id":&wallet.owner_id,
@@ -290,13 +296,16 @@ async fn submit_internal(
                 if result.matched_count != 1 {return Err(AppError::Conflict("Wallet changed during transfer preparation; retry".into()));}
             }
             transfers.insert_one(&candidate).session(&mut *session).await?;
-            Ok((candidate,false))
+            Ok(Some((candidate,false)))
         })
     }).await?;
+    let Some((row, reused)) = admitted else {
+        return Ok(None);
+    };
     if reused {
-        return Ok((row, true));
+        return Ok(Some((row, true)));
     }
-    drive(db, lago, row).await.map(|row| (row, false))
+    drive(db, lago, row).await.map(|row| Some((row, false)))
 }
 
 fn validate_receipt(input: &WalletTransferInput, receipt: &WalletTransferReceipt) -> AppResult<()> {

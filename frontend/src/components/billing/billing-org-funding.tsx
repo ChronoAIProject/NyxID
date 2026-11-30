@@ -290,10 +290,12 @@ export function TransferForm({
                   onError: (error) => {
                     const ambiguous =
                       !(error instanceof ApiError) ||
-                      error.status >= 500 ||
-                      error.status === 408;
-                    if (uncertain || ambiguous) setUncertain(true);
-                    else if (storageKey) sessionStorage.removeItem(storageKey);
+                      error.status === 408 ||
+                      error.status === 429 ||
+                      (error.status >= 500 && error.status !== 501);
+                    setUncertain(ambiguous);
+                    if (!ambiguous && storageKey)
+                      sessionStorage.removeItem(storageKey);
                   },
                 },
               );
