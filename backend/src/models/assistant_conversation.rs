@@ -44,10 +44,28 @@ pub enum TurnOrigin {
     Trigger,
 }
 
+/// Display-only identity for a channel setup notice. Kept out of model input.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChannelBotNotice {
+    pub kind: String,
+    pub platform: String,
+    pub bot_label: Option<String>,
+    pub bot_username: Option<String>,
+    pub agent: Option<String>,
+}
+
+impl std::fmt::Debug for ChannelBotNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChannelBotNotice([REDACTED])")
+    }
+}
+
 /// A server-authored wake-up item waiting for the agent's next event turn.
 /// `text` is NyxID-authored and bounded; it never carries secrets.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AgentEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_bot: Option<Box<ChannelBotNotice>>,
     /// Producer's authority for a delegated result. A personal producer records the actor as owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_owner_id: Option<String>,
@@ -292,13 +310,16 @@ pub struct TurnActivity {
     pub label: String,
     #[serde(default)]
     pub digest: Option<String>,
-    /// Additive semantic retry identity; `digest` retains the legacy exact call.
+    /// Legacy normalized native identity, consumed by older Retry readers.
     #[serde(default)]
     pub retry_identity: Option<String>,
+    /// Decoded business identity; v2 preserves literal provider types.
+    #[serde(default)]
+    pub business_identity: Option<String>,
     /// `running`, `completed`, or `error`.
     pub status: String,
     #[serde(default)]
-    pub failure: Option<ToolFailure>,
+    pub failure: Option<ActivityFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_recovery: Option<MemoryRecovery>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
@@ -341,6 +362,23 @@ pub struct ActivityExecution {
     pub turn_id: String,
     pub activity_id: String,
     pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActivityFailure {
+    #[serde(flatten)]
+    pub classification: ToolFailure,
+    /// Fixed provider diagnostic text, with all request and response values removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_detail: Option<String>,
+}
+
+impl std::ops::Deref for ActivityFailure {
+    type Target = ToolFailure;
+
+    fn deref(&self) -> &ToolFailure {
+        &self.classification
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -390,6 +428,19 @@ pub struct ToolProgress {
     pub started: i64,
     pub calls: i64,
     pub digest: String,
+}
+
+/// Modern matching keeps literal provider types separate from historical hashes.
+/// The parallel retry_digests remains available to older readers during rollout.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RetryMatch {
+    pub identities: Vec<String>,
+    pub historical_digests: Vec<String>,
+    pub historical_provider_tools: Vec<String>,
+    #[serde(default)]
+    pub historical_native_tools: Vec<String>,
+    /// Generic historical labels also require review for native writes.
+    pub provider_review_required: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -464,6 +515,8 @@ pub struct OutputPartLength {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActiveTurn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_task_source: Option<super::assistant_group_task::ProposalSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_guest: Option<super::channel_guest_access::GuestTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -570,6 +623,8 @@ pub struct ActiveTurn {
     /// with the same tool and arguments is refused (`retry_duplicate_action`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retry_digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_match: Option<RetryMatch>,
     /// The running response, not the previous committed response head.
     #[serde(default)]
     pub running_response: Option<Box<RunningResponse>>,

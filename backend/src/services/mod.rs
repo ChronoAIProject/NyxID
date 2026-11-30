@@ -314,6 +314,7 @@ mod startup_seed_service;
 #[cfg(test)]
 mod startup_seed_tests;
 pub mod telegram_formatting;
+pub(crate) mod telegram_media_notice;
 pub mod telegram_new_admin;
 pub mod telegram_new_api;
 pub mod telegram_new_claims;
@@ -363,6 +364,7 @@ mod assistant_citation_markers;
 pub mod assistant_continuation;
 pub mod assistant_group_kind;
 pub mod assistant_group_service;
+pub mod assistant_group_task;
 pub mod assistant_instruction_context;
 pub mod assistant_job_service_use;
 pub mod assistant_live;
@@ -511,6 +513,7 @@ pub mod machine_oauth_consent_service;
 pub mod machine_external_grant_service;
 pub mod machine_external_service;
 
+pub mod remote_machine_create_recovery;
 pub mod remote_machine_delete_recovery;
 pub mod remote_machine_delete_retry;
 pub mod remote_machine_events;
@@ -587,6 +590,7 @@ pub(crate) mod platform_faq_service;
 pub mod assistant_invocation_service;
 pub(crate) mod platform_native_reply_service;
 
+pub mod image_publication;
 pub mod lark_base_writes;
 pub mod session_authority;
 

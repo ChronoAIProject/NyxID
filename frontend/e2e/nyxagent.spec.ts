@@ -46,7 +46,7 @@ test("the home composer starts a NyxBot thread: durable reload, connect link, re
   await expect(composerInput(page)).toHaveAttribute("data-placeholder", "Message NyxBot");
   await sendMessage(page, "List connected services");
   await expect(page).toHaveURL(/c=nyxa-[a-f0-9]{32}/);
-  await expect(page.getByRole("heading", { name: "NyxBot", exact: true })).toBeVisible();
+  await expect(page.getByLabel("Conversation controls").getByRole("heading", { name: "NyxBot", exact: true })).toBeVisible();
   const connect = page.getByRole("link", { name: "Connect GitHub" });
   await expect(connect).toBeVisible();
   await page.reload();
@@ -182,6 +182,7 @@ test("the NyxBot home shows what happened, what NyxBot remembers, the roster and
   await expect(homeHeading(page)).toBeVisible();
   await expect(memory).toContainText("I prefer short answers");
   await memory.getByRole("button", { name: "Manage" }).click();
+  await page.getByRole("dialog", { name: "Agent details" }).getByRole("tab", { name: "Memory", exact: true }).click();
   await expect(
     page.getByRole("dialog", { name: "Agent details" }).getByRole("list", { name: "NyxBot memory" }),
   ).toContainText("I prefer short answers");
@@ -199,12 +200,12 @@ test("the NyxBot home shows what happened, what NyxBot remembers, the roster and
   // Roster "Chat" opens the agent's latest thread.
   await agents.getByRole("button", { name: "Chat with researcher" }).click();
   await expect(page).toHaveURL(/c=nyxa-[a-f0-9]{32}/);
-  await expect(page.getByRole("heading", { name: "researcher" })).toBeVisible();
+  await expect(page.getByLabel("Conversation controls").getByRole("heading", { name: "researcher", exact: true })).toBeVisible();
   await expect(composerInput(page)).toHaveAttribute("data-placeholder", "Message researcher");
 
   // Deep links still work: ?draft opens a fresh NyxBot thread, not the home.
   await page.goto("/assistant?mock=1&draft=true");
-  await expect(page.getByRole("heading", { name: "NyxBot", exact: true })).toBeVisible();
+  await expect(page.getByLabel("Conversation controls").getByRole("heading", { name: "NyxBot", exact: true })).toBeVisible();
   await expect(homeHeading(page)).toHaveCount(0);
 });
 
@@ -265,11 +266,12 @@ test("a group routes @mentions, shows who is working, and can be renamed, pruned
     page.getByRole("article", { name: "Message from researcher" }).last(),
   ).toContainText("Found 3 urgent issues: #12, #15 and #18.", { timeout: 10_000 });
 
-  // Member avatars open the agent's details.
+  // Member avatars open the agent's details; memory remains in its dedicated tab.
   await page
     .getByRole("group", { name: "Members" })
     .getByRole("button", { name: "researcher — agent details" })
     .click();
+  await page.getByRole("dialog", { name: "Agent details" }).getByRole("tab", { name: "Memory", exact: true }).click();
   await expect(
     page.getByRole("dialog", { name: "Agent details" }).getByRole("list", {
       name: "researcher memory",
@@ -283,6 +285,10 @@ test("a group routes @mentions, shows who is working, and can be renamed, pruned
   await settings.getByRole("textbox", { name: "Name", exact: true }).fill("Release crew");
   await settings.getByRole("checkbox", { name: /researcher/ }).click();
   await settings.getByRole("button", { name: "Save", exact: true }).click();
+  const review = page.getByRole("dialog", { name: "Review changes" });
+  await expect(review).toContainText("Release crew");
+  await expect(review).toContainText("researcher");
+  await review.getByRole("button", { name: "Save changes", exact: true }).click();
   await expect(page.getByRole("dialog", { includeHidden: true })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Release crew", exact: true })).toBeVisible();
   await expect(
@@ -341,7 +347,8 @@ test("a destroyed member stays visible, cannot be mentioned, and leaves on the n
   const researcher = settings.getByRole("checkbox", { name: /researcher/ });
   await expect(researcher).not.toBeChecked();
   await expect(researcher).toBeDisabled();
-  await settings.getByRole("button", { name: "Save", exact: true }).click();
+  await settings.getByRole("button", { name: "Remove unavailable agents", exact: true }).click();
+  await page.getByRole("dialog", { name: "Review changes" }).getByRole("button", { name: "Save changes", exact: true }).click();
   await expect(page.getByRole("dialog", { includeHidden: true })).toHaveCount(0);
   await expect(members.getByRole("button")).toHaveCount(1);
   await expect(

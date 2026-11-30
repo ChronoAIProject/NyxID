@@ -66,7 +66,9 @@ impl AppError {
             | Self::ServicePoolSlugTaken(_)
             | Self::ServicePoolMemberInvalid(_)
             | Self::AnonymousIncompatibleBilling(_) => true,
-            Self::InvocationDiagnostic { source, .. } => source.counts_for_refusal_throttle(),
+            Self::OperationScope { source, .. } | Self::InvocationDiagnostic { source, .. } => {
+                source.counts_for_refusal_throttle()
+            }
             Self::Unauthorized(_)
             | Self::OAuthAuthorityUnavailable
             | Self::SkillRead(_)
@@ -142,6 +144,7 @@ impl AppError {
             | Self::NodeOffline(_)
             | Self::NodeProxyTimeout
             | Self::NodeCredentialMissing(_)
+            | Self::NodeCredentialDestinationMismatch
             | Self::NodeHttpSignatureUnsupported
             | Self::WorkspaceDestinationsNotActivated
             | Self::WsProxyDownstream(_)
@@ -328,6 +331,7 @@ mod tests {
             AppError::NodeProxyTimeout,
             AppError::NodeCredentialMissing("synthetic".into()),
             AppError::NodeHttpSignatureUnsupported,
+            AppError::NodeCredentialDestinationMismatch,
             AppError::WorkspaceDestinationsNotActivated,
             AppError::WsProxyDownstream("synthetic".into()),
             AppError::ClientDisconnected,

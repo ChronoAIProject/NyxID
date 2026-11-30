@@ -10,7 +10,7 @@ const PAGE: i64 = 32;
 
 /// Bump only when the local inventory gains coverage. `INVENTORY_VERSION` is
 /// the durable domain shape and intentionally remains unchanged for old jobs.
-pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 5;
+pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 6;
 
 pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     use crate::models as m;
@@ -139,6 +139,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"approved_user_id":owner},
         ),
         (
+            m::ownership_transfer::PENDING_COLLECTION_NAME,
+            doc! {"$or":[{"actor_user_id":owner},{"previous_owner_user_id":owner},{"new_owner_user_id":owner}]},
+        ),
+        (
             m::oracle_session::COLLECTION_NAME,
             doc! {"owner_user_id":owner},
         ),
@@ -150,7 +154,7 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         // its org is retained, as are redeemed attribution/audit records.
         (
             m::org_invite::COLLECTION_NAME,
-            doc! {"created_by":owner,"redeemed_at":bson::Bson::Null},
+            doc! {"$or":[{"created_by":owner},{"targeted.issuer_id":owner},{"targeted.recipient.user_id":owner}],"redeemed_at":bson::Bson::Null},
         ),
         (
             m::assistant_group::REQUESTS_COLLECTION_NAME,
@@ -250,6 +254,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"$or":[{"user_id":owner},{"actor_id":owner}]},
         ),
         (m::lark_base_write::COLLECTION_NAME, doc! {"user_id":owner}),
+        (
+            m::image_publication::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
         (
             m::lark_base_write_photo::COLLECTION_NAME,
             doc! {"user_id":owner},
@@ -402,6 +410,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         ),
         (
             m::notification_channel::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
+        (
+            m::assistant_group_task::COLLECTION_NAME,
             doc! {"user_id":owner},
         ),
         (

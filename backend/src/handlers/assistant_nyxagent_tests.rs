@@ -5021,15 +5021,19 @@ fn activity_response_failure_contract_omits_absent_http_status() {
             memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             digest: None,
             machine: None,
             id: "activity".into(),
             label: "tool".into(),
             status: "error".into(),
-            failure: Some(ToolFailure {
-                reason: None,
-                kind: kind.into(),
-                status,
+            failure: Some(crate::models::assistant_conversation::ActivityFailure {
+                classification: ToolFailure {
+                    reason: None,
+                    kind: kind.into(),
+                    status,
+                },
+                provider_detail: None,
             }),
             started_at: Utc::now(),
             ended_at: None,

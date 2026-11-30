@@ -424,20 +424,53 @@ async fn exact_group_route(same_key: bool, org: bool) {
     } else {
         &other_key.id
     };
-    let exact = channel_routing_service::create_conversation(
-        &state.db,
-        &bot.user_id,
-        Some(&bot.id),
-        &bot.platform,
-        "-100200",
-        "group",
-        None,
-        selected_key,
-        false,
-        false,
+    use crate::handlers::channel_conversations as conversations;
+    use crate::test_utils::test_auth_user;
+    let (_, Json(exact)) = Box::pin(conversations::create_conversation(
+        State(state.clone()),
+        test_auth_user(OWNER),
+        Default::default(),
+        Json(
+            serde_json::from_value(json!({
+                "channel_bot_id": bot.id, "platform_conversation_id": "-100200",
+                "platform_conversation_type": "group", "agent_api_key_id": selected_key,
+                "target_org_id": row.bot_owner_id,
+            }))
+            .unwrap(),
+        ),
+    ))
+    .await
+    .unwrap();
+    let warning = if same_key {
+        json!("telegram_group_route_outside_source")
+    } else {
+        Value::Null
+    };
+    assert_eq!(
+        serde_json::to_value(&exact).unwrap()["route_warning"],
+        warning
+    );
+    let list = conversations::list_conversations(
+        State(state.clone()),
+        test_auth_user(OWNER),
+        axum::extract::Query(conversations::ListConversationsQuery {
+            bot_id: Some(bot.id.clone()),
+            org_id: row.bot_owner_id.clone(),
+        }),
     )
     .await
     .unwrap();
+    for item in &list.conversations {
+        let expected = if item.id == exact.id {
+            &warning
+        } else {
+            &Value::Null
+        };
+        assert_eq!(
+            &serde_json::to_value(item).unwrap()["route_warning"],
+            expected
+        );
+    }
     let bots = state
         .db
         .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME);
@@ -541,6 +574,66 @@ async fn exact_group_route(same_key: bool, org: bool) {
             .contains("Conversation Routes")
     );
     assert!(health.recommended_action_text.contains(&exact.id));
+    if same_key {
+        let Json(updated) = Box::pin(conversations::update_conversation(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            Path(exact.id.clone()),
+            Json(serde_json::from_value(json!({"agent_api_key_id": other_key.id})).unwrap()),
+        ))
+        .await
+        .unwrap();
+        assert!(
+            serde_json::to_value(&updated)
+                .unwrap()
+                .get("route_warning")
+                .is_none()
+        );
+        let Json(updated) = Box::pin(conversations::update_conversation(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            Path(exact.id.clone()),
+            Json(
+                serde_json::from_value(json!({"agent_api_key_id": row.route_api_key_id})).unwrap(),
+            ),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&updated).unwrap()["route_warning"],
+            warning
+        );
+    }
+    if same_key && org {
+        use crate::models::org_membership::{COLLECTION_NAME, OrgRole};
+        for role in [OrgRole::Member, OrgRole::Viewer] {
+            let actor = Uuid::new_v4().to_string();
+            state
+                .db
+                .collection(COLLECTION_NAME)
+                .insert_one(crate::test_utils::test_membership(
+                    &bot.user_id,
+                    &actor,
+                    role,
+                    None,
+                ))
+                .await
+                .unwrap();
+            let Json(item) = conversations::get_conversation(
+                State(state.clone()),
+                test_auth_user(&actor),
+                Path(exact.id.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(
+                serde_json::to_value(item)
+                    .unwrap()
+                    .get("route_warning")
+                    .is_none()
+            );
+        }
+    }
     model.abort();
     state.db.drop().await.unwrap();
 }
@@ -1039,3 +1132,6 @@ async fn telegram_group_redelivery_preserves_native_event_and_bot_diagnostics() 
     model.abort();
     db.drop().await.unwrap();
 }
+
+#[path = "nyxbot_telegram_media_refusal_tests.rs"]
+mod media_refusal;

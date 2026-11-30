@@ -89,8 +89,19 @@ const oauthMachineStatusSchema = z.enum([
 ]);
 export type OAuthMachineStatus = z.infer<typeof oauthMachineStatusSchema>;
 
+export const appAuthorizationSchema = z.object({
+  status: z.enum(["authorized", "partially_authorized", "machine_reauthorization_required", "reauthorization_required", "machine_unavailable", "unavailable"]),
+  machine_reason: oauthMachineStatusSchema,
+  required_action: z.object({
+    kind: z.literal("reauthorize"),
+    start: z.literal("from_application"),
+  }).nullable(),
+});
+export type AppAuthorization = z.infer<typeof appAuthorizationSchema>;
+
 export const machineGrantReadSchema = z.object({
   grant: machineGrantSchema.nullable(),
+  authorization: appAuthorizationSchema.optional().catch(undefined),
   oauth_machine_status: oauthMachineStatusSchema.catch("unknown").optional(),
   oauth_machine_services: z.record(z.string(), z.object({
     label: z.string().nullable(),

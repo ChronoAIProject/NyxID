@@ -86,7 +86,7 @@ export type RuntimeToolCallInfo = {
   finishedAt?: number;
   result?: string;
   error?: string;
-  failure?: { readonly reason?: string; readonly kind: string; readonly status?: number } | null;
+  failure?: { readonly reason?: string; readonly kind: string; readonly status?: number; readonly provider_detail?: string } | null;
   memoryRecovery?: {
     readonly failed_activity_id: string;
     readonly part: number;

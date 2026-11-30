@@ -2061,7 +2061,7 @@ pub(crate) mod tests {
         let release_handler = release.clone();
         let router = Router::new()
             .route("/models", get(|| async {
-                Json(serde_json::json!({"data":[{"id":"gpt-6-luna"}]}))
+                Json(serde_json::json!({"data":[{"id":"gpt-6.2-sol"}]}))
             }))
             .route("/chat/completions", post(move || {
                 let entered = entered_handler.clone();
@@ -2194,9 +2194,9 @@ pub(crate) mod tests {
         set_flag(true).await;
         Mock::given(method("POST")).respond_with(|request: &wiremock::Request| {
             let body: serde_json::Value = request.body_json().unwrap();
-            assert_eq!(body["model"], "gpt-6-luna");
+            assert_eq!(body["model"], "gpt-6.2-sol");
             assert_eq!(body["max_completion_tokens"], 1024);
-            assert_eq!(body["reasoning_effort"], "none");
+            assert_eq!(body["reasoning_effort"], "low");
             ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":"{\"schema_version\":1,\"kind\":\"none\"}"}}]}))
         }).expect(1).mount(&mock).await;
         let run_id = run.id.clone();

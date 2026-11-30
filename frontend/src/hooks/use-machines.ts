@@ -355,6 +355,45 @@ export function useRemoteMachineAction() {
   });
 }
 
+export function useRemoteMachineCreateRecovery() {
+  const client = useQueryClient();
+  return useRemoteMachineOwnerMutation({
+    mutationFn: async ({ machineId, operationId, action, retryCount, owner }: {
+      readonly machineId: string;
+      readonly operationId: string;
+      readonly action: "retry" | "cancel";
+      readonly retryCount: number;
+      readonly owner: string;
+    }) => {
+      const { operation } = remoteMachineOperationResponseSchema.parse(
+        await apiClient<unknown>(
+          `/remote-machine-operations/${encodeURIComponent(operationId)}/${action}-create`,
+          {
+            method: "POST",
+            body: action === "retry" ? { expected_retry_count: retryCount } : undefined,
+            ...remoteMachineAuthority(owner, action === "retry"),
+          },
+        ),
+      );
+      if (operation.id !== operationId || operation.machine_id !== machineId || operation.action !== "create") {
+        throw new Error("Provisioning response did not match the original machine and operation");
+      }
+      return operation;
+    },
+    retry: false,
+    onSuccess: (operation, { owner }) => {
+      if (useAuthStore.getState().user?.id === owner) {
+        client.setQueryData(remoteMachineOperationKey(owner, operation.id), operation);
+      }
+    },
+    onSettled: (_data, _error, { owner, operationId, machineId }) => {
+      if (useAuthStore.getState().user?.id !== owner) return;
+      void client.invalidateQueries({ queryKey: remoteMachineOperationKey(owner, operationId) });
+      void client.invalidateQueries({ queryKey: remoteMachineKey(owner, machineId) });
+    },
+  });
+}
+
 export function useRetryRemoteMachineDelete() {
   const client = useQueryClient();
   return useRemoteMachineOwnerMutation({

@@ -12,8 +12,8 @@ Personal erasure prunes the erased person from each organization specialist’s 
 ## Owner-index rollout
 
 These startup additions never drop, rename, or rebuild an existing index. They
-reuse any existing index whose first key is the erasure owner predicate and
-add only the audited gaps below. The names are stable, so a rolling deploy
+reuse any existing non-partial index whose first key is the erasure owner
+predicate and add only the audited gaps below. The names are stable, so a rolling deploy
 can run old and new replicas against the same database. These indexes support
 bounded owner scans for account erasure and the pre-job orphan sweep; they do
 not change retention or ownership decisions. The manifest adds 17 indexes, comprising
@@ -234,7 +234,7 @@ per-effect reconciliation disclosure.
 ### Upgrade compatibility and repair cadence
 
 An in-flight job whose `local_inventory` checkpoint was completed by an older
-binary re-runs that domain when `local_inventory_revision` is below 5, before
+binary re-runs that domain when `local_inventory_revision` is below 6, before
 continuing to source cleanup. This binary stamps the current revision when its
 local-inventory checkpoint completes; its newly completed jobs need no repair
 scan.
@@ -378,6 +378,13 @@ or authority for blanket deletion.
 | Billing / grants / effects | Settle outstanding operations and preserve immutable financial/effect records. Apply existing grant/wallet/account lifecycle to personally owned balances. | Billing ledger, audit chain, retained settlement/checkpoint/operation and transfer evidence remain under their existing retention rules. Personal erasure does not scrub, TTL-delete or re-sign them. |
 | Telemetry | Central consent/account fence, durable dispatch settlement and current provider-generation drain precede vendor deletion/no-data attestation. Fan out historical destinations and keep unresolved configuration actionable. | Capture acceptance does not prove provider processing is drained. Completion requires supported authenticated deletion/status evidence or a current-generation operator attestation with the same transport/drain fences. |
 
+Pending ownership transfers expire after 24 hours. Local erasure matches the initiating user and either owner. Account export excludes this transient offer. Completed transfers retain their separate attribution receipt.
+
+Personal group tasks are owned by `user_id`. Group deletion removes the tasks
+and pending scheduler work in the group deletion transaction. Local-inventory
+revision 6 includes `assistant_group_tasks`; the group list index starts with
+`user_id` and covers account cleanup and export.
+
 ## Shared-attribution audit and redaction
 
 The persisted model and writer audit found the following human identity
@@ -460,6 +467,7 @@ backend/src/models/assistant_attachment.rs: COLLECTION_NAME=assistant_attachment
 backend/src/models/assistant_checkpoint.rs: COLLECTION_NAME=assistant_checkpoints | user_id
 backend/src/models/assistant_conversation.rs: COLLECTION_NAME=assistant_conversations | agent_owner_id, user_id
 backend/src/models/assistant_group.rs: COLLECTION_NAME=assistant_groups, MESSAGES_COLLECTION_NAME=assistant_group_messages, REQUESTS_COLLECTION_NAME=assistant_group_requests | actor_user_id, author_user_id, created_by, created_by_user_id, user_id
+backend/src/models/assistant_group_task.rs: COLLECTION_NAME=assistant_group_tasks | user_id
 backend/src/models/assistant_invocation.rs: COLLECTION_NAME=assistant_invocations, TURNS=assistant_invocation_turns | user_id
 backend/src/models/assistant_message.rs: COLLECTION_NAME=assistant_messages | user_id
 backend/src/models/assistant_message_feedback.rs: COLLECTION_NAME=assistant_message_feedback | user_id
@@ -499,6 +507,7 @@ backend/src/models/durable_operation_execution.rs: COLLECTION_NAME=durable_opera
 backend/src/models/durable_operation_grant.rs: COLLECTION_NAME=durable_operation_grants | created_by, user_id
 backend/src/models/feature_flag_definition.rs: COLLECTION_NAME=feature_flag_definitions | created_by
 backend/src/models/feature_flag_override.rs: COLLECTION_NAME=feature_flag_overrides | org_user_id
+backend/src/models/image_publication.rs: COLLECTION_NAME=image_publications | user_id
 backend/src/models/invite_code.rs: COLLECTION_NAME=invite_codes | created_by, email, user_id
 backend/src/models/lark_base_write.rs: COLLECTION_NAME=lark_base_writes | user_id
 backend/src/models/lark_base_write_photo.rs: COLLECTION_NAME=lark_base_write_photos | user_id
@@ -532,9 +541,10 @@ backend/src/models/oracle_session.rs: COLLECTION_NAME=oracle_sessions | owner_us
 backend/src/models/oracle_task.rs: COLLECTION_NAME=oracle_tasks | submitter_user_id
 backend/src/models/oracle_worker.rs: COLLECTION_NAME=oracle_workers | owner_user_id
 backend/src/models/oracle_worker_command.rs: COLLECTION_NAME=oracle_worker_commands | created_by_user_id
-backend/src/models/org_invite.rs: COLLECTION_NAME=org_invites | created_by, org_user_id
+backend/src/models/org_invite.rs: COLLECTION_NAME=org_invites | created_by, org_user_id, targeted.issuer_id, targeted.recipient.user_id
 backend/src/models/org_membership.rs: COLLECTION_NAME=org_memberships | member_user_id, org_user_id
 backend/src/models/org_role_scope.rs: COLLECTION_NAME=org_role_scopes | org_user_id
+backend/src/models/ownership_transfer.rs: PENDING_COLLECTION_NAME=pending_ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
 backend/src/models/ownership_transfer.rs: COLLECTION_NAME=ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
 backend/src/models/permission_policy.rs: COLLECTION_NAME=permission_key_policies | user_id
 backend/src/models/platform_binding.rs: COLLECTION_NAME=platform_onboarding_bindings, REQUESTS=platform_onboarding_binding_requests | approved_user_id, user_id
@@ -581,6 +591,8 @@ backend/src/models/user_provider_token.rs: COLLECTION_NAME=user_provider_tokens 
 backend/src/models/user_service.rs: COLLECTION_NAME=user_services | created_by, identity_include_email, identity_include_user_id, user_id
 backend/src/models/user_service_connection.rs: COLLECTION_NAME=user_service_connections | user_id
 ```
+
+Targeted organization invitations expire after 24 hours. The local inventory deletes pending invitations for the departing issuer or target user ID. The export includes the existing metadata projection for invitations the account redeemed.
 
 ## Ownership and retained lifecycle evidence
 

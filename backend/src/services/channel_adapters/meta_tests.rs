@@ -168,11 +168,16 @@ pub(crate) async fn admit_original(state: &crate::AppState, message: &ChannelMes
 #[tokio::test]
 async fn raw_signature_and_asset_split_never_leak_neighbor_events() {
     let (state, a, _, bot) = fixture("instagram").await;
+    let mut selected = event("222", "333", "same-mid");
+    // A legitimate timestamp can contain the neighboring asset's digits.
+    selected["timestamp"] = json!((Utc::now().timestamp() - 1) * 1000 + 444);
+    let mut neighbor = event("444", "333", "same-mid");
+    neighbor["message"]["text"] = json!("Neighbor-only message");
     let body = payload(
         a.inbox,
         vec![
-            json!({"id":"222","messaging":[event("222","333","same-mid")]}),
-            json!({"id":"444","messaging":[event("444","333","same-mid")]}),
+            json!({"id":"444","messaging":[neighbor]}),
+            json!({"id":"222","messaging":[selected]}),
         ],
     );
     let headers = signed(&body);
@@ -187,10 +192,16 @@ async fn raw_signature_and_asset_split_never_leak_neighbor_events() {
         messages[0].conversation_id,
         format!("instagram:{}:222:333", bot.id)
     );
-    assert!(
-        !serde_json::to_string(&messages[0].raw_data)
-            .unwrap()
-            .contains("444")
+    assert_eq!(
+        messages[0].raw_data,
+        json!({
+            "object": "instagram",
+            "asset_id": "222",
+            "sender": {"id": "333"},
+            "recipient": {"id": "222"},
+            "timestamp": selected["timestamp"],
+            "message": selected["message"],
+        })
     );
     let mut changed = body.clone();
     changed.push(b' ');

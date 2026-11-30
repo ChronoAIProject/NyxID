@@ -570,7 +570,18 @@ pub fn safe_view(machine: &ManagedMachine) -> SafeManagedMachineView {
 
 pub fn safe_operation_view(operation: &MachineOperation) -> SafeMachineOperationView {
     let retry_stopped = super::remote_machine_delete_retry::stopped(operation, Utc::now());
-    let safe_code = operation.error_code.as_deref().map(|code| match code {
+    let code = if operation.action == LifecycleAction::Create
+        && (operation.terminal_at.is_none()
+            || matches!(
+                operation.error_code.as_deref(),
+                Some("expansion_deadline_exceeded" | "create_retry_limit_reached")
+            )) {
+        super::remote_machine_create_recovery::refusal_code(operation)
+            .or(operation.error_code.as_deref())
+    } else {
+        operation.error_code.as_deref()
+    };
+    let safe_code = code.map(|code| match code {
         "sandbox_effect_pending"
         | "runtime_evidence_pending"
         | "account_inactive"
@@ -578,6 +589,17 @@ pub fn safe_operation_view(operation: &MachineOperation) -> SafeMachineOperation
         | "organization_not_eligible"
         | "account_deletion_pending"
         | "machine_security_restriction" => code,
+        "create_quota_exceeded"
+        | "create_capacity_unavailable"
+        | "create_cancelled"
+        | "create_retry_limit_reached"
+            if matches!(
+                operation.action,
+                LifecycleAction::Create | LifecycleAction::Pause
+            ) =>
+        {
+            code
+        }
         "operation_superseded"
         | "runtime_funding_unavailable"
         | "runtime_funding_expired"
@@ -607,6 +629,7 @@ pub fn safe_operation_view(operation: &MachineOperation) -> SafeMachineOperation
         state: operation.state,
         cleanup_state: operation.cleanup_state,
         retry_count: operation.retry_count,
+        create_retry_limit: (operation.action == LifecycleAction::Create).then_some(super::remote_machine_create_recovery::LIMIT),
         delete_retry_attempts: (operation.action == LifecycleAction::Delete)
             .then(|| super::remote_machine_delete_retry::attempts(operation).min(super::remote_machine_delete_retry::LIMIT)),
         delete_retry_limit: (operation.action == LifecycleAction::Delete)
@@ -614,6 +637,11 @@ pub fn safe_operation_view(operation: &MachineOperation) -> SafeMachineOperation
         delete_retry_stopped: retry_stopped,
         error_code: safe_code.map(str::to_string),
         error_message: safe_code.map(|code| match code {
+            "sandbox_effect_pending" | "runtime_evidence_pending" if operation.action == LifecycleAction::Create => "Waiting for the provider to confirm this machine. Retry the original check or cancel provisioning.",
+            "create_quota_exceeded" => "The provider refused provisioning because its sandbox quota was reached. Wait for quota to become available before resuming the paused machine.",
+            "create_capacity_unavailable" => "The provider refused provisioning because capacity was unavailable. Resume the paused machine when capacity returns.",
+            "create_retry_limit_reached" => "Provisioning stopped at the retry limit. Once the pause is confirmed, you can resume this machine.",
+            "create_cancelled" => "You cancelled provisioning. Your workspace is retained. Once the pause is confirmed, you can resume this machine.",
             "delete_kubernetes_authentication_failed" | "delete_kubernetes_credentials_unavailable" => "Deletion is waiting for platform Kubernetes credentials. Ask a platform operator to restore access; cleanup and slot release remain pending.",
             "delete_kubernetes_access_denied" => "Kubernetes denied access required to verify deletion. Ask a platform operator to check the required cleanup permissions; cleanup and slot release remain pending.",
             "delete_kubernetes_observation_timed_out" | "delete_attempt_timed_out" => "Deletion observation timed out. Cleanup and slot release remain pending until verification succeeds.",
@@ -625,8 +653,8 @@ pub fn safe_operation_view(operation: &MachineOperation) -> SafeMachineOperation
             _ => "The operation requires reconciliation. Check its cleanup and resource state before retrying.",
         }.into()),
         evidence_digest: operation.evidence_digest.as_ref().map(|reference| hex::encode(Sha256::digest(reference.as_bytes()))),
-        next_attempt_at: if retry_stopped { None } else { operation.next_attempt_at },
-        deadline_at: operation.deadline_at,
+        next_attempt_at: if retry_stopped || operation.terminal_at.is_some() { None } else { operation.next_attempt_at },
+        deadline_at: if operation.action == LifecycleAction::Create { Some(super::remote_machine_create_recovery::deadline(operation)) } else { operation.deadline_at },
         created_at: operation.created_at,
         updated_at: operation.updated_at,
         terminal_at: operation.terminal_at,
@@ -765,6 +793,8 @@ async fn create_machine_inner(
         evidence_digest: None,
         retry_count: 0,
         delete_retry: None,
+        create_refusal: None,
+        create_observation_until: None,
         next_attempt_at: Some(now),
         deadline_at: Some(now + chrono::Duration::minutes(15)),
         created_at: now,
@@ -1199,7 +1229,7 @@ async fn request_action_inner(
                     error_code: None,
                     error_message: None,
                     evidence_digest: None,
-                    retry_count: 0, delete_retry: None,
+                    retry_count: 0, delete_retry: None, create_refusal: None, create_observation_until: None,
                     next_attempt_at: Some(now),
                     deadline_at: Some(now + if input_owned.action == LifecycleAction::Delete { chrono::Duration::hours(24) } else { chrono::Duration::minutes(15) }),
                     created_at: now,
@@ -1957,7 +1987,7 @@ async fn suspend_ineligible_filtered(
                     request_digest: identity.request_digest,
                     expected_revision: Some(current.revision), desired_runtime_generation: Some(current.runtime_generation),
                     state: OperationState::Accepted, cleanup_state: CleanupState::Pending, effect_id: Some(effect_id.clone()),
-                    error_code: Some(reason.into()), error_message: None, evidence_digest: None, retry_count: 0, delete_retry: None,
+                    error_code: Some(reason.into()), error_message: None, evidence_digest: None, retry_count: 0, delete_retry: None, create_refusal: None, create_observation_until: None,
                     next_attempt_at: Some(now), deadline_at: Some(now+chrono::Duration::hours(24)), created_at: now, updated_at: now, terminal_at: None,
                 };
                 let outbox = MachineEffectOutbox {

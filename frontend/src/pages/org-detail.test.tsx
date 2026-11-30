@@ -156,6 +156,7 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 
 vi.mock("@/hooks/use-orgs", () => ({
+  useMembershipDecision: () => ({ mutate: vi.fn() }),
   useOrg: () => ({
     data: { ...fixtures.org, your_role: fixtures.orgRole },
     isLoading: false,

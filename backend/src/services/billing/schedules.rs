@@ -30,6 +30,19 @@ mod progress;
 pub mod recipients;
 pub mod seeding;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_CALENDAR_NOW: DateTime<Utc>;
+}
+
+pub(crate) fn calendar_now() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Ok(now) = TEST_CALENDAR_NOW.try_with(|at| *at) {
+        return now;
+    }
+    Utc::now()
+}
+
 pub const DISBURSEMENT_CHUNK: usize = 200;
 pub const MAX_RECIPIENTS_PER_TICK: usize = 5_000;
 pub const PERIOD_LEASE_SECS: i64 = 300;
@@ -573,7 +586,7 @@ async fn claim_period(
     allow_insert: bool,
 ) -> AppResult<PeriodClaim> {
     let id = period_id(&schedule.id, period.start);
-    let claim_time = Utc::now();
+    let claim_time = calendar_now();
     let update = doc! {
         "$setOnInsert": {
             "schedule_id": &schedule.id,

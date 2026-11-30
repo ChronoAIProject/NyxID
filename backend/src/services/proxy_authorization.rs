@@ -7,6 +7,9 @@ use crate::models::downstream_service::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalPath {
     segments: Vec<String>,
+    // A typed endpoint encodes argument colons and leaves its declared verb literal.
+    // Raw and decoded paths have no such evidence.
+    argument_colons: std::collections::BTreeMap<usize, Option<String>>,
 }
 
 impl CanonicalPath {
@@ -31,14 +34,35 @@ impl CanonicalPath {
         Self::from_decoded(&decoded)
     }
 
+    pub(crate) fn from_typed_endpoint(wire_path: &str) -> AppResult<Self> {
+        let mut path = Self::from_mcp_built(wire_path)?;
+        for (index, segment) in wire_path.trim_start_matches('/').split('/').enumerate() {
+            if segment
+                .as_bytes()
+                .windows(3)
+                .any(|bytes| bytes.eq_ignore_ascii_case(b"%3a"))
+            {
+                let verb = segment.split_once(':').map(|(_, verb)| verb.to_owned());
+                path.argument_colons.insert(index, verb);
+            }
+        }
+        Ok(path)
+    }
+
     fn from_decoded(path: &str) -> AppResult<Self> {
         reject_common_ambiguity(path, true)?;
         let trimmed = path.strip_prefix('/').unwrap_or(path);
         if trimmed.is_empty() {
-            return Ok(Self { segments: vec![] });
+            return Ok(Self {
+                segments: vec![],
+                argument_colons: Default::default(),
+            });
         }
         let segments = trimmed.split('/').map(str::to_string).collect();
-        Ok(Self { segments })
+        Ok(Self {
+            segments,
+            argument_colons: Default::default(),
+        })
     }
 
     pub fn as_policy_path(&self) -> String {
@@ -315,6 +339,9 @@ pub(crate) fn match_path_arguments(
     for (template_index, template) in template_segments.iter().enumerate() {
         let (resource, verb) = split_template_segment(template);
         let Some(name) = parameter_name(resource) else {
+            if path.argument_colons.contains_key(&actual_index) {
+                return None;
+            }
             if path.segments.get(actual_index)?.as_str() != *template {
                 return None;
             }
@@ -347,11 +374,23 @@ pub(crate) fn match_path_arguments(
             actual_index += 1;
             actual.to_string()
         };
+        let argument_colons = actual_index
+            .checked_sub(1)
+            .and_then(|i| path.argument_colons.get(&i));
+        if argument_colons.is_some_and(|wire_verb| wire_verb.as_deref() != verb) {
+            return None;
+        }
         let value = match verb {
             Some(verb) => strip_custom_method(&value, verb)?.to_string(),
             None => value,
         };
-        if !multi_segment && !parameter_matches(rule.path_parameter_constraints.get(name), &value) {
+        if !multi_segment
+            && !parameter_matches(
+                rule.path_parameter_constraints.get(name),
+                &value,
+                argument_colons.is_some(),
+            )
+        {
             return None;
         }
         if let Some(previous) = arguments.get(name) {
@@ -413,7 +452,11 @@ pub(crate) fn rule_forwarding_path(
     Some(segments.join("/"))
 }
 
-fn parameter_matches(constraint: Option<&ProxyPathConstraint>, value: &str) -> bool {
+fn parameter_matches(
+    constraint: Option<&ProxyPathConstraint>,
+    value: &str,
+    encoded_colons: bool,
+) -> bool {
     if matches!(value, "" | "." | "..")
         || value.contains(['%', '/', '\\', '?', '#'])
         || value.chars().any(char::is_control)
@@ -423,7 +466,7 @@ fn parameter_matches(constraint: Option<&ProxyPathConstraint>, value: &str) -> b
     match constraint {
         Some(ProxyPathConstraint::SheetsA1Range) => sheets_a1_range(value),
         Some(ProxyPathConstraint::MultiSegment) => true,
-        None => !value.contains(':') && !value.chars().any(char::is_whitespace),
+        None => (encoded_colons || !value.contains(':')) && !value.chars().any(char::is_whitespace),
     }
 }
 
@@ -534,6 +577,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn typed_colons_are_parameter_data_and_only_a_declared_suffix_is_literal() {
+        let bare = rule_from_endpoint("GET", "/items/{id}", None).unwrap();
+        let custom = rule_from_endpoint("GET", "/items/{id}:read", None).unwrap();
+        for value in ["event:42", "item:read", "urn:a:b"] {
+            let encoded = format!("items/{}", urlencoding::encode(value));
+            let path = CanonicalPath::from_typed_endpoint(&encoded).unwrap();
+            assert_eq!(match_path_arguments(&bare, &path).unwrap()["id"], value);
+            assert_eq!(
+                rule_forwarding_path(&bare, "GET", &path),
+                Some(encoded.clone())
+            );
+            assert!(!rule_matches(&custom, "GET", &path));
+            let with_method = format!("{encoded}:read");
+            let path = CanonicalPath::from_typed_endpoint(&with_method).unwrap();
+            assert!(!rule_matches(&bare, "GET", &path));
+            assert_eq!(match_path_arguments(&custom, &path).unwrap()["id"], value);
+            assert_eq!(
+                rule_forwarding_path(&custom, "GET", &path),
+                Some(with_method)
+            );
+        }
+        for path in [
+            "items/",
+            "items/.",
+            "items/..",
+            "items/a%2Fb",
+            "items/%2e%2e",
+            "items/a%252Fb",
+            "items/%5C",
+            "items/%00",
+        ] {
+            assert!(CanonicalPath::from_typed_endpoint(path).is_err(), "{path}");
+        }
+        for path in ["items/a/b", "items/event%3A42%20x", "items/id:read"] {
+            assert!(
+                !rule_matches(
+                    &bare,
+                    "GET",
+                    &CanonicalPath::from_typed_endpoint(path).unwrap()
+                ),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn legacy_policy_serialization_preserves_approval_digest_input() {
         let original = serde_json::json!({"method": "GET", "path_template": "/files/{id}"});
         let rule: ProxyOperationRule = serde_json::from_value(original.clone()).unwrap();
@@ -610,7 +699,8 @@ mod tests {
         let range = "'Q1 100%'!A1:B2";
         assert!(!parameter_matches(
             Some(&ProxyPathConstraint::SheetsA1Range),
-            range
+            range,
+            false
         ));
         for suffix in ["", ":append", ":clear"] {
             let decoded = format!("/v4/spreadsheets/id/values/{range}{suffix}");

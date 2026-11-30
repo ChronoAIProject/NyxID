@@ -930,11 +930,22 @@ pub(crate) fn admission(
     sender_id: &str,
     addressed: Option<bool>,
 ) -> Admission {
-    let owner = row.owner_sender_ids.iter().any(|id| id == sender_id);
+    chat_admission(row, chat.kind.as_deref(), Some(chat), sender_id, addressed)
+}
+
+pub(super) fn chat_admission(
+    row: &NyxbotChannel,
+    kind: Option<&str>,
+    chat: Option<&NyxbotThread>,
+    sender: &str,
+    addressed: Option<bool>,
+) -> Admission {
+    let owner = row.owner_sender_ids.iter().any(|id| id == sender);
+    let members = chat.and_then(|c| c.members.as_deref());
     // When the platform cannot tell, the owner's messages count as addressed
     // and nobody else's do.
     let addressed = addressed.unwrap_or(owner);
-    if chat.kind.as_deref() == Some("private") {
+    if kind == Some("private") {
         return if owner {
             Admission::Owner
         } else if row.private_chats.as_deref() == Some("everyone") {
@@ -943,20 +954,17 @@ pub(crate) fn admission(
             Admission::Refuse
         };
     }
-    if !(addressed
-        || chat.kind.as_deref() == Some("private")
-        || chat.reply_mode.as_deref() == Some("all"))
-    {
+    if !(addressed || chat.and_then(|c| c.reply_mode.as_deref()) == Some("all")) {
         Admission::Silent
     } else if owner {
         Admission::Owner
-    } else if match chat.members.as_deref() {
+    } else if match members {
         Some("everyone") => true,
         Some(_) => false,
-        None => chat.owner_seen,
+        None => chat.is_some_and(|c| c.owner_seen),
     } {
         Admission::Guest
-    } else if chat.members.is_none() && addressed && chat.kind.as_deref() == Some("group") {
+    } else if members.is_none() && addressed && kind == Some("group") {
         // A broadcast channel's posts come from the channel, never the owner:
         // no promise that cannot come true.
         Admission::Waiting

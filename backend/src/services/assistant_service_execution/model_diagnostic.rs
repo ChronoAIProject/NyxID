@@ -13,7 +13,7 @@ pub(crate) enum Reason {
     MethodOverride,
     Pool,
     AgentUnavailable,
-    ProfileUnknown,
+    OwnerSetupRequired,
     ConnectionNotPlatform,
     ConnectionOverride,
     CatalogInactiveOrNotMaster,
@@ -25,7 +25,8 @@ impl Reason {
     pub(crate) fn needs_owner_setup(code: &str) -> bool {
         matches!(
             code,
-            "profile_unknown"
+            "owner_setup_required"
+                | "profile_unknown" // A callback handled by an older replica.
                 | "connection_not_platform"
                 | "connection_override"
                 | "catalog_inactive_or_not_master"
@@ -36,9 +37,11 @@ impl Reason {
     }
     pub(crate) fn fix(self) -> &'static str {
         match self {
+            Self::OwnerSetupRequired => {
+                "Visitor setup starts automatically with the first visitor message."
+            }
             Self::ConnectionNotPlatform
             | Self::ConnectionOverride
-            | Self::ProfileUnknown
             | Self::RouteMismatch
             | Self::TargetMismatch
             | Self::HeaderMismatch => {
@@ -68,9 +71,13 @@ impl Reason {
 #[test]
 fn guest_setup_2092_only_route_drift_requests_owner_setup() {
     for reason in [
+        Reason::OwnerSetupRequired,
         Reason::RouteMismatch,
         Reason::ConnectionNotPlatform,
         Reason::HeaderMismatch,
+        Reason::ConnectionOverride,
+        Reason::CatalogInactiveOrNotMaster,
+        Reason::TargetMismatch,
     ] {
         assert!(Reason::needs_owner_setup(&reason.code()));
     }
@@ -138,7 +145,7 @@ pub(super) async fn record(
             "attempt_id":"$active_turn.model_attempt_id", "at":bson::DateTime::now()
         }}}]
     ).await?;
-    if changed.modified_count > 0 {
+    if changed.modified_count > 0 && diagnostic.reason != Reason::OwnerSetupRequired {
         // Setup owns owner notifications. A first guest callback may reveal
         // mapping drift and is automatically retried after an owner setup turn.
         tracing::warn!(target:"nyxid::assistant_model_route", conversation_id=%chat.conversation_id,

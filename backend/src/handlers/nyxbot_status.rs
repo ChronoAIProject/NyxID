@@ -840,23 +840,29 @@ async fn notify_failing(
         "Messages sent to the {platform} bot {} are not reaching {}: {} (newest at {} UTC). \
         Tell the user plainly that their {platform} messages did not arrive. {remedy} No \
         confirmation is needed.",
-        identifier(&row.bot_label),
+        crate::services::assistant_nyxagent::bot_reference(
+            &row.bot_label,
+            row.bot_username.as_deref(),
+            &row.channel_bot_id
+        ),
         identifier(&agent.name),
         failure_reason(code, &row.transport),
         at.format("%Y-%m-%d %H:%M"),
     );
-    super::super::assistant_team::notify(
-        state,
-        &row.user_id,
-        &target,
-        vec![crate::services::assistant_team_service::bound_event(
-            "channel_delivery_failing",
-            text,
-            None,
-            None,
-        )],
-    )
-    .await;
+    let mut event = crate::services::assistant_team_service::bound_event(
+        "channel_delivery_failing",
+        text,
+        None,
+        None,
+    );
+    event.channel_bot = Some(super::engine::channel_bot_notice(
+        "channel_delivery_failing",
+        &row.platform,
+        &row.bot_label,
+        row.bot_username.as_deref(),
+        Some(&agent.name),
+    ));
+    super::super::assistant_team::notify(state, &row.user_id, &target, vec![event]).await;
     Ok(())
 }
 

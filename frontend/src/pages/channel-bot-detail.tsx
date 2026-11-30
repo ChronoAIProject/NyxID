@@ -112,6 +112,21 @@ import {
   statusLabel,
 } from "./channel-bot-detail.helpers";
 
+function routeWarning(code: string | undefined) {
+  if (!code) return null;
+  return code === "telegram_group_route_outside_source"
+    ? translateUi("Outside the connected NyxBot source")
+    : translateUi("Route status unavailable");
+}
+
+function RouteStatus({ route }: { readonly route: ChannelConversationItem }) {
+  const warning = routeWarning(route.route_warning);
+  if (warning) return <Badge variant="warning">{warning}</Badge>;
+  return route.is_active
+    ? <Badge variant="success">{translateUi("Active")}</Badge>
+    : <Badge variant="secondary">{translateUi("Inactive")}</Badge>;
+}
+
 function ConversationRow({
   conversation,
   apiKeyNames,
@@ -159,11 +174,7 @@ function ConversationRow({
         )}
       </TableCell>
       <TableCell>
-        {conversation.is_active ? (
-          <Badge variant="success">{translateUi("Active")}</Badge>
-        ) : (
-          <Badge variant="secondary">{translateUi("Inactive")}</Badge>
-        )}
+        <RouteStatus route={conversation} />
       </TableCell>
       <TableCell className="text-14 text-muted-foreground">
         {activities.length ? <LatestActivity activity={latest} descriptors={activities} unavailable={activityError} loading={activityLoading} /> : conversation.last_message_at
@@ -292,7 +303,7 @@ function ConversationsSection({
                   <p className="text-13 text-muted-foreground">{translateUi("Agent: ")}{agentName}</p>
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     <Badge variant="secondary">{conversationTypeLabel(conv.platform_conversation_type)}</Badge>
-                    {conv.is_active ? <Badge variant="success">{translateUi("Active")}</Badge> : <Badge variant="secondary">{translateUi("Inactive")}</Badge>}
+                    <RouteStatus route={conv} />
                     {conv.default_agent && <Badge variant="info">{translateUi("Default")}</Badge>}
                   </div>
                   <div className="mt-3 text-13 text-muted-foreground">
@@ -507,7 +518,9 @@ export function AddRouteDialog({
       },
       {
         onSuccess: (route) => {
-          toast.success(translateUi("Conversation route added"), {
+          const warning = routeWarning(route?.route_warning);
+          if (warning) toast.warning(warning);
+          else toast.success(translateUi("Conversation route added"), {
             description: guestRouteStatus(route?.guest_access_state),
           });
           reset();

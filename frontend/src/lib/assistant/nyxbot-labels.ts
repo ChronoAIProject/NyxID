@@ -1,3 +1,4 @@
+import type { ChannelBotNotice } from "@/schemas/assistant-nyxagent";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { getProviderBrand } from "@/lib/provider-branding";
 import type {
@@ -141,6 +142,35 @@ export interface EventNotice {
   readonly agent?: string;
 }
 
+export function describeChannelBot(notice: ChannelBotNotice, t = translateUi, detail?: string): EventNotice | undefined {
+  const platform = channelPlatformName(notice.platform);
+  const label = notice.bot_username ? `@${notice.bot_username}` : notice.bot_label || t("Unnamed bot");
+  switch (notice.kind) {
+    case "channel_bot_linked":
+      if (!notice.agent) return undefined;
+      return {
+        kind: "channel", tone: "success",
+        summary: t("{{platform}} bot {{label}} linked to {{agent}}", { platform, label, agent: notice.agent }),
+      };
+    case "channel_bot_link_failed":
+      return {
+        kind: "channel", tone: "destructive",
+        summary: t("{{platform}} bot {{label}} could not be linked", { platform, label }),
+      };
+    case "channel_delivery_failing":
+      if (!notice.agent) return undefined;
+      return {
+        kind: "channel", tone: "warning", detail,
+        summary: t("Messages to {{platform}} bot {{label}} are not reaching {{agent}}", { platform, label, agent: notice.agent }),
+      };
+    case "channel_owner_verified":
+      return {
+        kind: "channel", tone: "success",
+        summary: t("Verified your {{platform}} account on {{label}}", { platform, label }),
+      };
+  }
+}
+
 function firstSentence(text: string): string {
   const flat = text.replace(/\s+/g, " ").trim();
   const end = flat.search(/[.!?](\s|$)/);
@@ -238,7 +268,8 @@ export function describeEventNotice(text: string, t = translateUi): EventNotice 
     notice,
   );
   if (match) {
-    const [, platform = "", label = "", agent] = match;
+    const [, platform = "", legacyLabel = "", agent] = match;
+    const label = legacyLabel === "unknown" ? t("Unnamed bot") : legacyLabel;
     const name = channelPlatformName(platform);
     return {
       kind: "channel",
@@ -250,7 +281,8 @@ export function describeEventNotice(text: string, t = translateUi): EventNotice 
   }
   match = /^The user verified their (\S+) account on channel bot (\S+);/.exec(notice);
   if (match) {
-    const [, platform = "", label = ""] = match;
+    const [, platform = "", legacyLabel = ""] = match;
+    const label = legacyLabel === "unknown" ? t("Unnamed bot") : legacyLabel;
     return {
       kind: "channel",
       tone: "success",

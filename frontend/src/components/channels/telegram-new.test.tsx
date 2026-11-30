@@ -485,6 +485,7 @@ it("shows the server setup reason and recovery actions instead of stale creation
   expect(screen.queryByText(/Waiting for a verified bot creation/)).not.toBeInTheDocument();
   expect(screen.queryByText(/Saved until/)).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Cancel setup" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Check progress" })).toBeEnabled();
   expect(mockPost).not.toHaveBeenCalled();
 });
 
@@ -615,3 +616,193 @@ it("rejects a mismatched owner returned by a new request before handoff or compl
   expect(view.onStarted).not.toHaveBeenCalled();
   expect(view.onConnected).not.toHaveBeenCalled();
 });
+
+const closedSetup = {
+  reason: "context_changed",
+  message: "Review this saved setup in NyxID.",
+  status_url: "https://app.nyxid.test/channel-bots?request_id=saved",
+  new_setup_url: "https://app.nyxid.test/channel-bots",
+  agent_url: null,
+};
+
+it("hides a foreign setup notice and recovery links in organization registration", async () => {
+  mockGet.mockResolvedValue(configuration({ ...recoverable, setup_notice: closedSetup }));
+  setup(request.id, "org-a");
+  expect(await screen.findByText(/belongs to a different account or organization/)).toHaveAttribute("role", "status");
+  expect(screen.queryByText(closedSetup.message)).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "Check status" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Open creation form" })).not.toBeInTheDocument();
+});
+
+it("blocks starting organization setup when a foreign request enters an invalidated cache before render", async () => {
+  mockGet.mockResolvedValue(configuration(null));
+  const view = setup(undefined, "org-a");
+  const start = await screen.findByRole("button", { name: "Continue in Telegram" });
+  act(() => {
+    view.client.setQueryData(["telegram-new", mockActor.id, undefined, undefined], configuration(request));
+    void view.client.invalidateQueries({ queryKey: ["telegram-new"], refetchType: "none" });
+    fireEvent.click(start);
+  });
+  expect(window.open).not.toHaveBeenCalled();
+  expect(mockPost).not.toHaveBeenCalled();
+});
+
+it.each(["cancel", "connect"])("permits %s on a matching organization request while recovery configuration is invalidated", async (action) => {
+  const owned = { ...ready, owner_user_id: "org-a", auto_connect: false };
+  mockGet.mockResolvedValue(configuration(owned));
+  mockDelete.mockResolvedValue(undefined);
+  mockPost.mockResolvedValue({ ...owned, status: "connected", channel_bot_id: "saved-bot" });
+  const view = setup(undefined, "org-a");
+  const button = await screen.findByRole("button", { name: action === "cancel" ? "Cancel setup" : "Finish saved connection" });
+  act(() => {
+    void view.client.invalidateQueries({ queryKey: ["telegram-new"], refetchType: "none" });
+    fireEvent.click(button);
+  });
+  if (action === "cancel") {
+    await waitFor(() => expect(mockDelete).toHaveBeenCalledWith(`/channel-bots/telegram-new/requests/${request.id}`));
+    await waitFor(() => expect(view.onCancelled).toHaveBeenCalledOnce());
+  } else {
+    await waitFor(() => expect(mockPost).toHaveBeenCalledWith(`/channel-bots/telegram-new/requests/${request.id}/connect`, {
+      telegram_bot_id: owned.telegram_bot_id, revision: owned.revision,
+    }));
+    await waitFor(() => expect(view.onConnected).toHaveBeenCalledWith("saved-bot", owned.bot_username));
+  }
+});
+
+it.each(["polled notice", "returned notice", "returned refusal", "failed refresh", "different request", "polled destination", "returned destination", "returned request", "returned revision", "returned expiry", "returned status"])(
+  "suppresses an outstanding creation form after %s",
+  async (change) => {
+    mockGet.mockResolvedValue(configuration(recoverable));
+    let settle: (value: unknown) => void = () => {};
+    mockPost.mockReturnValue(new Promise((resolve) => { settle = resolve; }));
+    const view = setup(request.id);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Open creation form" }));
+    if (change === "polled notice") {
+      mockGet.mockResolvedValue(configuration({ ...recoverable, setup_notice: closedSetup }));
+      await act(() => view.client.invalidateQueries({ queryKey: ["telegram-new"] }));
+    } else if (change === "polled destination") {
+      mockGet.mockResolvedValue(configuration({ ...recoverable, owner_user_id: "different-owner" }));
+      await act(() => view.client.invalidateQueries({ queryKey: ["telegram-new"] }));
+    } else if (change === "failed refresh") {
+      mockGet.mockRejectedValue(new Error("Progress unavailable"));
+    } else if (change === "different request") {
+      const other = { ...recoverable, id: "c7235ce6-7b7b-409a-b13a-7b6b5d6c3a9a" };
+      mockGet.mockResolvedValue(configuration(other));
+      view.rerender(<QueryClientProvider client={view.client}><TelegramNew label="Other setup" orgId={null} requestId={other.id} onConnected={view.onConnected} /></QueryClientProvider>);
+      await waitFor(() => expect(mockGet).toHaveBeenCalledWith(`/channel-bots/telegram-new?request_id=${other.id}`));
+    }
+    await act(async () => settle({
+      request: {
+        ...recoverable,
+        ...(change === "returned notice" ? { setup_notice: closedSetup } : {}),
+        ...(change === "returned refusal" ? { can_open_creation_form: false } : {}),
+        ...(change === "returned destination" ? { owner_user_id: "different-owner" } : {}),
+        ...(change === "returned request" ? { id: "c7235ce6-7b7b-409a-b13a-7b6b5d6c3a9a" } : {}),
+        ...(change === "returned revision" ? { revision: recoverable.revision + 1 } : {}),
+        ...(change === "returned expiry" ? { expires_at: new Date(Date.now() - 1000).toISOString() } : {}),
+        ...(change === "returned status" ? { status: "ready" } : {}),
+      },
+      creation_url: creationUrl,
+    }));
+    expect(replace).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("link", { name: "Open Telegram creation form" })).not.toBeInTheDocument();
+    expect(mockPost).toHaveBeenCalledExactlyOnceWith(`/channel-bots/telegram-new/requests/${request.id}/creation-link`);
+    expect(view.onStarted).not.toHaveBeenCalled();
+  },
+);
+
+it("discards a cached form after failed progress and requires fresh issuance after reads recover", async () => {
+  vi.mocked(window.open).mockReturnValue(null);
+  mockGet.mockResolvedValue(configuration(recoverable));
+  mockPost.mockResolvedValue({ request: recoverable, creation_url: creationUrl });
+  const view = setup(request.id);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Open creation form" }));
+  expect(await screen.findByRole("link", { name: "Open Telegram creation form" })).toBeVisible();
+  mockGet.mockRejectedValue(new Error("Progress unavailable"));
+  await user.click(screen.getByRole("button", { name: "Check progress" }));
+  expect(await screen.findByText("Progress unavailable")).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Open Telegram creation form" })).not.toBeInTheDocument();
+  mockGet.mockResolvedValue(configuration(recoverable));
+  await act(() => view.client.invalidateQueries({ queryKey: ["telegram-new"] }));
+  expect(screen.queryByRole("link", { name: "Open Telegram creation form" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Open creation form" }));
+  expect(await screen.findByRole("link", { name: "Open Telegram creation form" })).toBeVisible();
+  expect(mockPost.mock.calls).toEqual(Array(2).fill([`/channel-bots/telegram-new/requests/${request.id}/creation-link`]));
+  expect(view.onStarted).not.toHaveBeenCalled();
+});
+
+it("does not restore a cached form after switching away from and back to the saved request", async () => {
+  vi.mocked(window.open).mockReturnValue(null);
+  mockGet.mockImplementation(async (path: string) => configuration({ ...recoverable,
+    id: new URL(`https://app.nyxid.test${path}`).searchParams.get("request_id") ?? request.id,
+  }));
+  mockPost.mockResolvedValue({ request: recoverable, creation_url: creationUrl });
+  const view = setup(request.id);
+  await userEvent.setup().click(await screen.findByRole("button", { name: "Open creation form" }));
+  expect(await screen.findByRole("link", { name: "Open Telegram creation form" })).toBeVisible();
+  for (const id of ["c7235ce6-7b7b-409a-b13a-7b6b5d6c3a9a", request.id]) {
+    view.rerender(<QueryClientProvider client={view.client}><TelegramNew label="Support" orgId={null} requestId={id} onConnected={view.onConnected} /></QueryClientProvider>);
+    await screen.findByRole("button", { name: "Open creation form" });
+    expect(screen.queryByRole("link", { name: "Open Telegram creation form" })).not.toBeInTheDocument();
+  }
+  expect(mockPost).toHaveBeenCalledTimes(1);
+});
+
+it("uses the current manager after a same-request rename, preserving the selected username and encoded label", async () => {
+  vi.mocked(window.open).mockReturnValue(null);
+  const saved = { ...recoverable, label: "Support & 你好 /?#", username_suggestions: usernames };
+  const response = {
+    request: saved,
+    creation_url: `https://t.me/newbot/NyxSetupBot/${usernames[0]}?name=${encodeURIComponent(saved.label)}`,
+    username_suggestions: usernames.map((username) => ({ username,
+      creation_url: `https://t.me/newbot/NyxSetupBot/${username}?name=${encodeURIComponent(saved.label)}`,
+    })),
+  };
+  mockGet.mockResolvedValue(configuration(saved));
+  mockPost.mockResolvedValue(response);
+  const view = setup(request.id);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: `Use ${usernames[1]}` }));
+  const oldUrl = response.username_suggestions[1]!.creation_url;
+  expect(await screen.findByRole("link", { name: "Open Telegram creation form" })).toHaveAttribute("href", oldUrl);
+
+  mockGet.mockResolvedValue({ ...configuration(saved), manager_username: "RenamedSetupBot" });
+  await act(() => view.client.invalidateQueries({ queryKey: ["telegram-new"] }));
+  const currentUrl = oldUrl.replace("/NyxSetupBot/", "/RenamedSetupBot/");
+  await waitFor(() => expect(screen.getByRole("link", { name: "Open Telegram creation form" })).toHaveAttribute("href", currentUrl));
+  expect(new URL(currentUrl).searchParams.get("name")).toBe(saved.label);
+  vi.mocked(window.open).mockReturnValue({ opener: null, closed: false, location: { replace }, close } as unknown as Window);
+  // Even an issuance response produced before the rename uses the current config.
+  await user.click(screen.getByRole("button", { name: `Use ${usernames[1]}` }));
+  expect(replace).toHaveBeenCalledExactlyOnceWith(currentUrl);
+  expect(screen.queryByRole("link", { name: "Open Telegram creation form" })).not.toHaveAttribute("href", oldUrl);
+
+  mockGet.mockResolvedValue({ ...configuration(saved), manager_username: null });
+  await act(() => view.client.invalidateQueries({ queryKey: ["telegram-new"] }));
+  await waitFor(() => expect(screen.queryByRole("link", { name: "Open Telegram creation form" })).not.toBeInTheDocument());
+  expect(screen.getByRole("button", { name: "Open creation form" })).toBeDisabled();
+  expect(view.onStarted).not.toHaveBeenCalled();
+  expect(view.onCancelled).not.toHaveBeenCalled();
+  expect(mockPost.mock.calls).toEqual(Array(2).fill([`/channel-bots/telegram-new/requests/${request.id}/creation-link`]));
+});
+
+it.each(["waiting_telegram", "waiting_consent", "ready", "provisioning", "connected", "cancelled", "expired", "suspended", "notice", "not allowed", "deadline"])(
+  "does not offer alternate-client recovery for %s",
+  async (state) => {
+    const saved = {
+      ...recoverable,
+      ...(state === "notice" ? { setup_notice: closedSetup }
+        : state === "not allowed" ? { can_open_creation_form: false }
+          : state === "deadline" ? { expires_at: new Date(Date.now() - 1000).toISOString() }
+            : { status: state as TelegramNewRequest["status"] }),
+    };
+    mockGet.mockResolvedValue(configuration(saved));
+    setup(request.id);
+    await waitFor(() => expect(screen.queryByText("Checking Telegram setup…")).not.toBeInTheDocument());
+    expect(screen.queryByText(/same Telegram account on an up-to-date/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open creation form" })).not.toBeInTheDocument();
+    expect(mockPost).not.toHaveBeenCalled();
+  },
+);

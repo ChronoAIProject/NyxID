@@ -249,6 +249,7 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> 
         )
         .await?;
     ensure_lark_base_write_indexes(db).await?;
+    ensure_image_publication_indexes(db).await?;
     db.collection::<crate::models::assistant_skill_draft_attempt::AssistantSkillDraftAttempt>(
         crate::models::assistant_skill_draft_attempt::COLLECTION_NAME,
     )
@@ -309,6 +310,27 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> 
     backfill_org_scope_sources(db).await?;
     purge_legacy_channel_message_content(db).await?;
 
+    Ok(())
+}
+
+pub(crate) async fn ensure_image_publication_indexes(
+    db: &Database,
+) -> Result<(), mongodb::error::Error> {
+    let indexes = [
+        IndexModel::builder()
+            .keys(doc! {"key": 1})
+            .options(IndexOptions::builder().unique(true).build())
+            .build(),
+        IndexModel::builder()
+            .keys(doc! {"user_id": 1, "conversation_id": 1})
+            .build(),
+        IndexModel::builder()
+            .keys(doc! {"state": 1, "lease_until": 1})
+            .build(),
+    ];
+    db.collection::<Document>(crate::models::image_publication::COLLECTION_NAME)
+        .create_indexes(indexes)
+        .await?;
     Ok(())
 }
 
@@ -758,6 +780,18 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
                 .build(),
         )
         .build();
+    let invite_flows = db.collection::<crate::models::social_invite_flow::SocialInviteFlow>(
+        crate::models::social_invite_flow::COLLECTION_NAME,
+    );
+    invite_flows.create_index(expiry.clone()).await?;
+    invite_flows
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"state_hash": 1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
     mobile_flows.create_index(expiry.clone()).await?;
     mobile_deliveries.create_index(expiry).await?;
     mobile_flows
@@ -3388,6 +3422,42 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
     crate::services::shared_agent_service::ensure_indexes(db).await?;
     crate::services::org_channel_service::ensure_indexes(db).await?;
 
+    let transfers =
+        db.collection::<Document>(crate::models::ownership_transfer::PENDING_COLLECTION_NAME);
+    for field in [
+        "actor_user_id",
+        "previous_owner_user_id",
+        "new_owner_user_id",
+    ] {
+        transfers
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field: 1, "expires_at":1})
+                    .build(),
+            )
+            .await?;
+    }
+    transfers
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"invitation_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    transfers
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"expires_at":1})
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(std::time::Duration::ZERO)
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+
     // ── org_invites ──
     let org_invites = db.collection::<Document>("org_invites");
     org_invites
@@ -3422,6 +3492,34 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         .create_index(
             IndexModel::builder()
                 .keys(doc! {"org_user_id":1, "created_by":1, "redeemed_at":1, "expires_at":1})
+                .build(),
+        )
+        .await?;
+
+    for field in [
+        "targeted.recipient.user_id",
+        "targeted.recipient.verified_email",
+        "targeted.issuer_id",
+    ] {
+        org_invites
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field: 1, "redeemed_at": 1, "expires_at": 1})
+                    .build(),
+            )
+            .await?;
+    }
+    org_invites
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"expires_at": 1})
+                .options(
+                    IndexOptions::builder()
+                        .name("targeted_invite_expiry".to_owned())
+                        .expire_after(std::time::Duration::ZERO)
+                        .partial_filter_expression(doc! {"targeted": {"$exists": true}})
+                        .build(),
+                )
                 .build(),
         )
         .await?;
@@ -4486,7 +4584,7 @@ fn is_duplicate_key_error_including_commands(error: &mongodb::error::Error) -> b
 
 /// Name of the `schema_migrations` collection used to track one-off
 /// data migrations that are too expensive to replay on every boot.
-const SCHEMA_MIGRATIONS: &str = "schema_migrations";
+pub(crate) const SCHEMA_MIGRATIONS: &str = "schema_migrations";
 
 /// Migration marker id for `purge_legacy_channel_message_content`.
 const PURGE_CHANNEL_MESSAGE_CONTENT_MIGRATION: &str = "purge_channel_message_content_v1";

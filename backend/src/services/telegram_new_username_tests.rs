@@ -233,6 +233,17 @@ async fn telegram_new_unbound_username_suggestions_regenerate_without_creating_a
 
 #[tokio::test]
 async fn telegram_new_username_handler_requires_human_empty_body_and_rate_limit() {
+    // Leave the fixture bucket ahead of MongoDB's real TTL monitor.
+    let at = bson::DateTime::from_chrono(Utc::now() + chrono::Duration::days(1));
+    crate::services::coordination_service::TEST_RATE_WINDOW_NOW
+        .scope(
+            std::cell::Cell::new(at),
+            check_username_handler_in_one_minute(),
+        )
+        .await;
+}
+
+async fn check_username_handler_in_one_minute() {
     use crate::mw::auth::AuthMethod;
     use axum::{
         body::Bytes,

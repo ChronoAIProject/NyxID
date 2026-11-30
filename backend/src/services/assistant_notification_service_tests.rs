@@ -2032,6 +2032,8 @@ async fn concurrent_producers_on_one_source_yield_one_unread_row_with_the_full_c
         updated_at: Utc::now(),
     };
     let message = |seq: i64| GroupMessage {
+        owner_task_source: false,
+        task_proposal: None,
         collaboration: None,
         activities: Vec::new(),
         org_group: false,
