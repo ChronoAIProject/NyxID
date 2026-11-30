@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
 import { useSetMachineAccess } from "./use-machine-access";
-import { useSetNyxBotAgentGrants } from "./use-nyxbot-agents";
+import { nyxBotQueryKeys, useSetNyxBotAgentGrants } from "./use-nyxbot-agents";
 
 const transport = vi.fn<typeof fetch>();
 function wrapper(client: QueryClient) {
@@ -26,6 +26,9 @@ function useCapabilityWrite() {
   const body = { node: "machine-one", selection: { expected_revision: 7, capabilities: { shell: true, files: true, browser: false, computer: false, developer_browser: false }, saved_login_ids: [] } };
   return { run: () => mutation.mutateAsync(body), send: (onSuccess: () => void) => mutation.mutate(body, { onSuccess }), body, mutation };
 }
+const capabilities = { shell: true, files: true, browser: false, computer: false, developer_browser: false };
+const savedMachines = [{ node_id: "machine-one", name: "Machine one", revision: 8, protocol_v2: true,
+  capabilities, ceiling: capabilities, legacy: false, can_edit: true, saved_login_ids: [] }];
 beforeEach(() => {
   transport.mockReset();
   vi.stubGlobal("fetch", transport);
@@ -67,7 +70,10 @@ for (const scenario of [
     });
 
     it("preserves the original endpoint and mutation caller contract", async () => {
-      transport.mockResolvedValueOnce(new Response(null, { status: 204 }));
+      const savesCapabilities = scenario.name === "machine capabilities";
+      transport.mockResolvedValueOnce(savesCapabilities
+        ? new Response(JSON.stringify(savedMachines), { status: 200, headers: { "Content-Type": "application/json" } })
+        : new Response(null, { status: 204 }));
       const client = new QueryClient();
       const { result } = renderHook(() => scenario.useWrite(), { wrapper: wrapper(client) });
       const success = vi.fn();
@@ -76,6 +82,10 @@ for (const scenario of [
       expect(transport.mock.calls[0]?.[0]).toBe(scenario.endpoint);
       expect(transport.mock.calls[0]?.[1]?.method).toBe("PUT");
       expect(result.current.mutation.variables).toEqual(result.current.body);
+      if (savesCapabilities) {
+        expect(result.current.mutation.data).toEqual(savedMachines);
+        expect(client.getQueryData([...nyxBotQueryKeys.agents("owner-one"), "agent-one", "machine-access"])).toEqual(savedMachines);
+      }
       client.clear();
     });
   });

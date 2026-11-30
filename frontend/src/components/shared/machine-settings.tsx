@@ -1,3 +1,6 @@
+import { isEligibleMachineSpecialist } from "@/lib/machine-agent-eligibility";
+import { useAuthStore } from "@/stores/auth-store";
+import { ErrorBanner } from "./error-banner";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { Label } from "@/components/ui/label";
@@ -52,6 +55,7 @@ export function MachineSettings({
   readonly update?: MachineUpdateStatus;
 }) {
   useUiTranslation();
+  const actorId = useAuthStore(state => state.user?.id);
   const settings = useMachineSettings(node.id);
   const updatePolicy = useMachineUpdatePolicy(node.id);
   const [automaticDraft, setAutomaticDraft] = useState<boolean>();
@@ -60,7 +64,8 @@ export function MachineSettings({
   const grants = useSetNyxBotAgentGrants();
   const form = useAppForm({
     resolver: zodResolver(machineSettingsFormSchema),
-    defaultValues: {
+    resetOptions: { keepDirtyValues: true },
+    values: {
       confirm: node.machine_confirm ?? "none",
       allow: node.allow_single_user_saved_logins ?? false,
     },
@@ -75,7 +80,7 @@ export function MachineSettings({
   const machine = node.machine;
   const specialists =
     agents.data?.agents.filter(
-      (agent) => agent.kind !== "nyxbot" && agent.status !== "destroyed",
+      (agent) => isEligibleMachineSpecialist(agent, node.owner?.kind === "org" ? node.owner.id : undefined, actorId),
     ) ?? [];
   const grantChanges = specialists.filter(
     (agent) =>
@@ -101,6 +106,7 @@ export function MachineSettings({
           acknowledge_single_user_risk: acknowledged,
         });
         form.reset({ confirm, allow });
+        setAcknowledged(false);
       }
       for (const agent of grantChanges) {
         await grants.mutateAsync({
@@ -181,10 +187,10 @@ export function MachineSettings({
             <GroupedRow
               title={translateUi("Enabled capabilities")}
               description={[
-                machine.shell && "Commands",
-                machine.files && "Files",
-                (machine.browser ?? machine.computer) && "Browser",
-                machine.computer && "Computer",
+                machine.shell && translateUi("Commands"),
+                machine.files && translateUi("Files"),
+                (machine.browser ?? machine.computer) && translateUi("Browser"),
+                machine.computer && translateUi("Computer"),
               ]
                 .filter(Boolean)
                 .join(" · ")}
@@ -273,7 +279,7 @@ export function MachineSettings({
             !machine.browser_isolated && (
               <GroupedList
                 title={translateUi("Saved logins on a shared OS user")}
-                footer={<p className="text-warning">{SINGLE_USER_WARNING}</p>}
+                footer={<p className="text-warning">{translateUi(SINGLE_USER_WARNING)}</p>}
               >
                 <GroupedRow asChild interactive>
                   <Label>
@@ -288,7 +294,7 @@ export function MachineSettings({
                     />
                   </Label>
                 </GroupedRow>
-                {allow && !node.allow_single_user_saved_logins && (
+                {allow && !form.formState.defaultValues?.allow && (
                   <GroupedRow asChild interactive>
                     <Label>
                       <span className="min-w-0 flex-1">{translateUi("I understand the shared-user risk and allow typing.")}</span>
@@ -310,21 +316,22 @@ export function MachineSettings({
                 footer={
                   <>
                     <p>{translateUi("New assignments need a recorded choice and confirmed support. Existing Shared legacy assignments retain their configured access. Open an agent’s access settings to select supported separation or explicitly approve shared legacy access through its owner card.")}</p>
-                    <p className="text-warning">{SHARED_LEGACY_WARNING}</p>
+                    <p className="text-warning">{translateUi(SHARED_LEGACY_WARNING)}</p>
                   </>
                 }
               >
+                {agents.isPending ? <GroupedRow role="status" title={translateUi("Loading agents…")} /> : agents.error ? <GroupedRow><ErrorBanner message={translateUi("Agent assignments could not be loaded.")} onRetry={() => void agents.refetch()} /></GroupedRow> : !(agents.data?.agents ?? []).some(agent => !agent.share_role && agent.can_maintain !== false && agent.status !== "destroyed" && (agent.kind === "nyxbot" || agent.machines?.includes(node.id))) ? <GroupedRow title={translateUi("No assigned agents to review yet")} /> : null}
                 {(agents.data?.agents ?? [])
                   .filter(
-                    agent => agent.status !== "destroyed" && (agent.kind === "nyxbot" || agent.machines?.includes(node.id)),
+                    agent => agent.status !== "destroyed" && !agent.share_role && agent.can_maintain !== false && (agent.kind === "nyxbot" || agent.machines?.includes(node.id)),
                   )
                   .map((agent) => (
                     <GroupedRow key={agent.id} asChild interactive>
                       <Link
                         to="/assistant"
-                        search={{ agent: agent.id, details: "grants" }}
+                        search={{ agent: agent.id, details: "grants", machine: node.id }}
                       >
-                        <span className="min-w-0 flex-1">{translateUi("Review ")}{agent.display_name ?? agent.name}{translateUi(" separation")}</span>
+                        <span className="min-w-0 flex-1">{translateUi("Review {{name}} separation", { name: agent.display_name ?? agent.name })}</span>
                         <ChevronRight
                           aria-hidden
                           className="size-[1.125em] shrink-0 text-text-tertiary"
@@ -338,11 +345,6 @@ export function MachineSettings({
                 footer={
                   <>
                     <p>{translateUi("NyxBot uses configured assignments on machines you own or administer. Choose which specialists may use this one, then review their separation choices and capabilities.")}</p>
-                    {agents.error && (
-                      <p role="alert" className="text-destructive">
-                        {agents.error.message}
-                      </p>
-                    )}
                   </>
                 }
               >
@@ -374,6 +376,8 @@ export function MachineSettings({
                       </GroupedRow>
                     ))}
                   </fieldset>
+                ) : (agents.data?.agents ?? []).some(agent => agent.kind === "specialist" && agent.status !== "destroyed") ? (
+                  <GroupedRow title={translateUi("No eligible specialists for this machine")} description={translateUi("Only specialists you maintain with a compatible owner can be assigned here.")} />
                 ) : (
                   !agents.error && (
                     <>
@@ -395,11 +399,7 @@ export function MachineSettings({
             footer={
               <>
                 <p>{translateUi("Manage website logins separately. Agents can fill approved fields in the secure browser; the developer browser never receives saved logins.")}</p>
-                {error && (
-                  <p role="alert" className="text-destructive">
-                    {translateUi(error)}
-                  </p>
-                )}
+
               </>
             }
           >
@@ -414,21 +414,22 @@ export function MachineSettings({
             </GroupedRow>
           </GroupedList>
         </CompactScroll></FormViewport>
+        {error ? <p role="alert" className="px-5 py-2 type-secondary text-destructive">{translateUi(error)}</p> : null}
         {canManage && (
           <GroupedFormActions
             changes={() => [
               ...describeChanges(form.formState.defaultValues, form.getValues(), [
-                { key: "confirm", label: "Confirmations", format: labelValue({ none: "No confirmation", changes: "Confirm changes", all: "Confirm every operation" }) },
-                { key: "allow", label: "Allow saved logins on single-user machines" },
+                { key: "confirm", label: translateUi("Confirmations"), format: labelValue({ none: translateUi("No confirmation"), changes: translateUi("Confirm changes"), all: translateUi("Confirm every operation") }) },
+                { key: "allow", label: translateUi("Allow saved logins on single-user machines") },
               ]),
-              ...describeChanges({ automatic: update?.automatic ?? false }, { automatic }, [{ key: "automatic", label: "Update automatically when idle" }]),
-              ...grantChanges.map((agent) => ({ label: `Specialist access · ${agent.display_name || agent.name}`, before: agent.machines?.includes(node.id) ? "On" : "Off", after: draftGrants[agent.id] ? "On" : "Off" })),
+              ...describeChanges({ automatic: update?.automatic ?? false }, { automatic }, [{ key: "automatic", label: translateUi("Update automatically when idle") }]),
+              ...grantChanges.map((agent) => ({ label: `${translateUi("Specialist access")} · ${agent.display_name || agent.name}`, before: translateUi(agent.machines?.includes(node.id) ? "On" : "Off"), after: translateUi(draftGrants[agent.id] ? "On" : "Off") })),
             ]}
             label={translateUi("machine settings")}
             dirty={Boolean(changed)}
             pending={saving}
             disabled={
-              allow && !node.allow_single_user_saved_logins && !acknowledged
+              allow && !form.formState.defaultValues?.allow && !acknowledged
             }
             save={form.handleSubmit(save)}
             discard={discard}

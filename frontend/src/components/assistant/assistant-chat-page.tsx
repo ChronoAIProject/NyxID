@@ -898,6 +898,8 @@ function NyxAgentThreadPage() {
         c: latestThreadId,
         ...(linkedDetails ? { agent: search.agent } : {}),
         ...(search.details ? { details: search.details } : {}),
+        ...(search.machine ? { machine: search.machine } : {}),
+        ...(search.connection ? { connection: search.connection } : {}),
         ...(search.proposal ? { proposal: search.proposal } : {}),
         ...(search.mock ? { mock: 1 as const } : {}),
       }),
@@ -913,6 +915,8 @@ function NyxAgentThreadPage() {
     search.agent,
     search.c,
     search.details,
+    search.machine,
+    search.connection,
     search.draft,
     search.mock,
     search.proposal,
@@ -1238,7 +1242,7 @@ function NyxAgentThreadPage() {
         {restrictedAgentId && <Button variant="outline" onClick={() => setDetailsAgentId(restrictedAgentId)}>{translateUi("Agent details")}</Button>}
       </div>
       <AgentDetailsSheet agentId={openDetailsAgentId} agents={agents.data?.agents ?? []}
-        tab={search.details} proposalId={search.proposal} connectionId={search.connection}
+        tab={search.details} proposalId={search.proposal} connectionId={search.connection} machineId={search.machine}
         open={Boolean(openDetailsAgentId)} onOpenChange={(next) => {
           if (!next) { setDetailsAgentId(undefined); if (linkedDetails) navigateTo({ agent: restrictedAgentId }); }
         }} onDeleted={() => navigateTo({})} />
@@ -1313,7 +1317,7 @@ function NyxAgentThreadPage() {
           agentId={openDetailsAgentId}
           agents={agents.data?.agents ?? []}
           proposalId={search.proposal}
-          connectionId={search.connection}
+          connectionId={search.connection} machineId={search.machine}
           tab={search.details}
           open={openDetailsAgentId !== undefined}
           onOpenChange={(open) => {
