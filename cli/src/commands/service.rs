@@ -273,6 +273,9 @@ fn build_ws_frame_injections_body(preset: Option<&str>, clear: bool) -> Result<O
 
 pub async fn run(command: ServiceCommands) -> Result<()> {
     match command {
+        ServiceCommands::ArchiveZohoAttachment { selection, auth } => {
+            super::zoho_lark_transfer::run(selection, auth).await
+        }
         ServiceCommands::Preference { command } => run_service_preference(command).await,
         ServiceCommands::Add {
             catalog,

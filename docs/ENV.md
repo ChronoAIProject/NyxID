@@ -779,6 +779,12 @@ and worker payloads at 16 MiB. Ordinary API JSON extractors retain the app-wide 
 All manual forwarding limits return the structured `request_body_too_large` error (HTTP
 413, code 11700) and state the effective byte limit.
 
+## Archive draft compatibility
+
+| Variable | Default | Description |
+|---|---|---|
+| `ZOHO_LARK_TRANSFER_PRERELEASE_DRAINED` | `false` | Acknowledge that older unreleased archive draft writers have stopped before proving matching historical transfer rows. Empty ledgers and resources with no matching legacy rows need no acknowledgement. This does not resolve ambiguous history or authorize another upload. See [Archive one Zoho Mail attachment in Lark Drive](API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive). |
+
 ## SSH Tunneling (Optional)
 
 | Variable | Default | Description |

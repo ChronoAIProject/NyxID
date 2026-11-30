@@ -139,6 +139,7 @@ Strict separation: `handlers/` -> `services/` -> `models/`
 - 13301 `MonitoringNotConfigured` (HTTP 404, `monitoring_not_configured`): `CHRONO_PROBE_URL` is unset or invalid; monitoring UI stays hidden.
 - 13302 `DiagnosticNotReady` (HTTP 409, `diagnostic_not_ready`, `Retry-After: 1`): a diagnostic handle is not ready for redemption; retry without treating it as a server fault.
 - 13400-13401 crash reporting: 13400 `CrashReportingUnavailable` (HTTP 404, `crash_reporting_unavailable`); 13401 `CrashReportConsentRequired` (HTTP 403, `crash_report_consent_required`).
+- 13500 `LarkTransferUnavailable` (HTTP 503, `lark_transfer_unavailable`): a proven connection refusal for the fixed direct Lark Upload All request sent no upload bytes; review the transfer again before retrying. Excluded from proxy-fault telemetry.
 - 12500-12502 assistant voice: 12500 `VoiceQueueFull` (HTTP 429), 12501 `VoiceProviderUnavailable` (HTTP 503), 12502 `VoiceApprovalUnsupported` (HTTP 403).
 
 ### 4. Frontend Patterns

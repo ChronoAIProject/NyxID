@@ -3468,6 +3468,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     // Routes that BLOCK service account tokens (human-only endpoints)
     let api_v1_human_only = Router::new()
         .route(
+            "/zoho-lark-transfers/review",
+            post(handlers::zoho_lark_transfer::review).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/zoho-lark-transfers/{id}/confirm",
+            post(handlers::zoho_lark_transfer::confirm).layer(DefaultBodyLimit::max(128)),
+        )
+        .route(
             "/triggers/{id}/runs/{run_id}/cancel",
             post(handlers::triggers::cancel_run),
         )

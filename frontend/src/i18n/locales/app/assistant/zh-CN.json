@@ -124,6 +124,7 @@
   "Approve participant access": "批准参与者访问",
   "Approving a workspace request also assigns this machine to the specialist.": "批准工作区请求也会将此机器分配给该专属智能体。",
   "Approving this request grants the capabilities currently available on this machine.": "批准此请求会授予此机器当前可用的能力。",
+  "Archiving this attachment requires your confirmation, including in Full access.": "归档此附件需要你的确认，在“完全访问”模式下也是如此。",
   "Artifacts": "产物",
   "Ask NyxBot anything": "向 NyxBot 提问",
   "Ask every time": "每次询问",

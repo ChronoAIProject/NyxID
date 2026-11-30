@@ -170,6 +170,29 @@ pub(crate) fn encode_image(
     )
 }
 
+pub(crate) fn encode_drive(
+    name: &str,
+    folder: &str,
+    file: &[u8],
+) -> AppResult<(bytes::Bytes, String)> {
+    filename(name)?;
+    scalar(folder)?;
+    let boundary = format!("nyxid-{}", uuid::Uuid::new_v4().simple());
+    encode_parts(
+        &[
+            ("file_name".into(), name.into()),
+            ("parent_type".into(), "explorer".into()),
+            ("parent_node".into(), folder.into()),
+            ("size".into(), file.len().to_string()),
+        ],
+        name,
+        "file",
+        "application/octet-stream",
+        file,
+        &boundary,
+    )
+}
+
 fn encode_parts(
     fields: &[(String, String)],
     filename: &str,

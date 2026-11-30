@@ -1416,6 +1416,27 @@ pub enum ServicePreferenceCommands {
     },
 }
 
+#[derive(clap::Args, Debug, serde::Serialize)]
+pub struct ArchiveZohoSelection {
+    /// Personal Zoho Mail service ID from nyxid keys
+    #[arg(long)]
+    pub source_connection_id: String,
+    #[arg(long)]
+    pub account_id: String,
+    #[arg(long)]
+    pub folder_id: String,
+    #[arg(long)]
+    pub message_id: String,
+    #[arg(long)]
+    pub attachment_id: String,
+    /// Personal Lark service ID from nyxid keys
+    #[arg(long)]
+    pub destination_connection_id: String,
+    /// Exact Lark Drive folder token
+    #[arg(long)]
+    pub destination_folder_token: String,
+}
+
 #[derive(Subcommand)]
 // The `Add` variant has accreted a lot of flags as catalog adds have
 // gained capabilities (org targeting, OpenAPI spec URL, WS frame
@@ -1428,6 +1449,13 @@ pub enum ServicePreferenceCommands {
 // not load-bearing — accept the lint here.
 #[allow(clippy::large_enum_variant)]
 pub enum ServiceCommands {
+    /// Archive one Zoho Mail attachment in a Lark Drive folder after reviewing both resources
+    ArchiveZohoAttachment {
+        #[command(flatten)]
+        selection: ArchiveZohoSelection,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
     /// Set per-service agent order (enforced for NyxBot, advisory for other clients)
     Preference {
         #[command(subcommand)]
