@@ -253,7 +253,7 @@ pub fn remote_credential_integrity_verification_opt_out(user: &User) -> bool {
 /// permanently undeletable, because the soft-deleted row stays in
 /// the collection forever.
 ///
-/// **Cascaded** (deleted alongside the org user record): memberships,
+/// **Cascaded** (deleted alongside the org user record): assistant settings, memberships,
 /// invites, decided approval requests (approved/rejected/expired),
 /// expired/revoked approval grants, soft-deleted blocker tombstones
 /// (user services, legacy service connections, API keys, service

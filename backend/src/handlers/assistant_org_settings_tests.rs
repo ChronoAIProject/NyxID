@@ -93,6 +93,16 @@ async fn organization_limits_permissions_validation_flags_and_human_auth() {
         )
         .is_err()
     );
+    f.revoke(&f.member).await;
+    assert!(get(&f, &f.member).await.unwrap().0.organizations.is_empty());
+    assert_eq!(
+        put(&f, &f.member, &f.org, 12)
+            .await
+            .err()
+            .unwrap()
+            .status_code(),
+        StatusCode::NOT_FOUND
+    );
     f.state
         .db
         .collection::<bson::Document>(crate::models::user::COLLECTION_NAME)
@@ -107,10 +117,22 @@ async fn organization_limits_permissions_validation_flags_and_human_auth() {
             .status_code(),
         StatusCode::NOT_FOUND
     );
-    for kind in ["third_party", "api_key"] {
+    for kind in [
+        "third_party",
+        "api_key",
+        "delegated",
+        "relay",
+        "service_account",
+    ] {
         let mut auth = test_auth_user(&f.admin);
         if kind == "api_key" {
             auth.auth_method = AuthMethod::ApiKey;
+        } else if kind == "delegated" {
+            auth.auth_method = AuthMethod::Delegated;
+        } else if kind == "relay" {
+            auth.auth_method = AuthMethod::Relay;
+        } else if kind == "service_account" {
+            auth.auth_method = AuthMethod::ServiceAccount;
         } else {
             auth.oauth_client_id = Some("external".into());
         }
@@ -180,6 +202,18 @@ async fn organization_limits_write_defaults_audit_creation_independence_and_dele
         audit.count_documents(audit_filter.clone()).await.unwrap(),
         1
     );
+    let event = f
+        .state
+        .db
+        .collection::<crate::models::audit_log::AuditLog>(crate::models::audit_log::COLLECTION_NAME)
+        .find_one(audit_filter.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        event.event_data,
+        Some(json!({"org_id":f.org,"max_live_subagents":1,"previous_max_live_subagents":8}))
+    );
     put(&f, &f.admin, &f.org, 1).await.unwrap();
     assert_eq!(audit.count_documents(audit_filter).await.unwrap(), 1);
     let create = |name: &str, org: Option<&str>| {
@@ -202,6 +236,35 @@ async fn organization_limits_write_defaults_audit_creation_independence_and_dele
             .to_string()
             .contains("Agent Team already has 1 live specialists")
     );
+    let chat_row = crate::services::assistant_authority_tests::new_orchestrator(
+        &f.state,
+        &f.member,
+        "Build a team",
+    )
+    .await;
+    let chat = acks::for_key(
+        &f.state.db,
+        &f.member,
+        Some(&chat_row.credential_api_key_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (tool, error) = Box::pin(dispatch_specialists(
+        &f.state,
+        &chat,
+        "spawn_subagent",
+        &json!({"org":f.org,"name":"blocked-tool","description":"Help the team"}),
+        false,
+    ))
+    .await
+    .unwrap();
+    assert!(error);
+    assert_eq!(tool["error"], "limit_reached");
+    assert_eq!(tool["scope"], "organization");
+    assert_eq!(tool["limit"], 1);
+    assert_eq!(tool["live"], 1);
+    assert_eq!(tool["can_change_limit"], false);
     let (payload, _) = limit_reached(&f.state, &f.member, &f.org, 1, 1)
         .await
         .unwrap();
@@ -256,6 +319,38 @@ async fn organization_limits_write_defaults_audit_creation_independence_and_dele
         personal
             .to_string()
             .contains("You already have 0 live specialists.")
+    );
+    let personal_row = crate::services::assistant_authority_tests::new_orchestrator(
+        &f.state,
+        &f.admin,
+        "Build my team",
+    )
+    .await;
+    let personal_chat = acks::for_key(
+        &f.state.db,
+        &f.admin,
+        Some(&personal_row.credential_api_key_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (personal_tool, error) = Box::pin(dispatch_specialists(
+        &f.state,
+        &personal_chat,
+        "spawn_subagent",
+        &json!({"name":"blocked-personal-tool","description":"Help me"}),
+        false,
+    ))
+    .await
+    .unwrap();
+    assert!(error);
+    assert_eq!(personal_tool["scope"], "personal");
+    assert_eq!(personal_tool["live"], 0);
+    assert!(
+        personal_tool["settings_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/assistant?panel=nyxbot")
     );
     let personal = limit_reached(&f.state, &f.admin, &f.admin, 0, 0)
         .await
@@ -334,6 +429,75 @@ async fn organization_limits_write_defaults_audit_creation_independence_and_dele
             .await
             .unwrap()
             .is_none()
+    );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn organization_limits_listing_sorts_names_and_counts_only_live_specialists() {
+    let f = fixture("organization_limits_listing").await;
+    for name in ["beta", "ALPHA", "alpha"] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut org = crate::test_utils::test_user(&id, crate::models::user::UserType::Org);
+        org.display_name = Some(name.into());
+        org.slug = Some(format!("team-{id}"));
+        f.state
+            .db
+            .collection(crate::models::user::COLLECTION_NAME)
+            .insert_one(org)
+            .await
+            .unwrap();
+        f.state
+            .db
+            .collection(crate::models::org_membership::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_membership(
+                &id,
+                &f.admin,
+                crate::models::org_membership::OrgRole::Admin,
+                None,
+            ))
+            .await
+            .unwrap();
+    }
+    let collection = f
+        .state
+        .db
+        .collection::<AssistantAgent>(crate::models::assistant_agent::COLLECTION_NAME);
+    let mut extra = collection
+        .find_one(team::live_specialists_filter(&f.org))
+        .await
+        .unwrap()
+        .unwrap();
+    extra.id = uuid::Uuid::new_v4().to_string();
+    extra.name = "destroyed-helper".into();
+    extra.destroyed_at = Some(Utc::now());
+    collection.insert_one(&extra).await.unwrap();
+    extra.id = uuid::Uuid::new_v4().to_string();
+    extra.kind = crate::models::assistant_agent::AgentKind::Nyxbot;
+    extra.name = "NyxBot".into();
+    extra.destroyed_at = None;
+    collection.insert_one(&extra).await.unwrap();
+    let Json(response) = get(&f, &f.admin).await.unwrap();
+    assert_eq!(response.organizations.len(), 4);
+    assert!(response.organizations.windows(2).all(|pair| {
+        (pair[0].name.to_lowercase(), &pair[0].org_id)
+            <= (pair[1].name.to_lowercase(), &pair[1].org_id)
+    }));
+    assert_eq!(
+        response
+            .organizations
+            .iter()
+            .find(|o| o.org_id == f.org)
+            .unwrap()
+            .live_specialists,
+        1
+    );
+    assert!(
+        response
+            .organizations
+            .iter()
+            .filter(|o| o.org_id != f.org)
+            .all(|o| o.live_specialists == 0 && o.max_live_subagents == 8)
     );
     f.state.db.drop().await.unwrap();
 }

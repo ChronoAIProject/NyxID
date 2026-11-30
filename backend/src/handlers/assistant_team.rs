@@ -2027,7 +2027,7 @@ async fn dispatch_specialists(
             .await?
             {
                 Err(TeamRefusal::LimitReached { limit, live }) => (
-                    limit_reached(&state, owner, resource_owner, limit, live)
+                    limit_reached(state, owner, resource_owner, limit, live)
                         .await?
                         .0,
                     true,
