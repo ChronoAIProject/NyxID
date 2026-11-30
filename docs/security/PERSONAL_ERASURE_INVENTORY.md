@@ -234,10 +234,15 @@ per-effect reconciliation disclosure.
 ### Upgrade compatibility and repair cadence
 
 An in-flight job whose `local_inventory` checkpoint was completed by an older
-binary re-runs that domain when `local_inventory_revision` is below 5, before
-continuing to source cleanup. This binary stamps the current revision when its
-local-inventory checkpoint completes; its newly completed jobs need no repair
-scan.
+binary re-runs that domain when `local_inventory_revision` is below the
+effective current revision, before continuing to source cleanup. This binary
+stamps the current revision when its local-inventory checkpoint completes; its
+newly completed jobs need no repair scan.
+
+The effective revision adds one to the base local inventory revision for
+personal `zoho_lark_transfers` receipts. Completed jobs below that revision
+receive local inventory repair under their surviving admission barrier;
+removal of a receipt leaves the external Drive file with its owner.
 
 Each worker scans for old completed jobs immediately on process start. Finding
 a candidate keeps the one-second scan cadence; finding none pauses only this
@@ -885,7 +890,7 @@ exports still retain their query timeouts and report unavailable subsections.
 ## Crash diagnostics collections
 
 `client_error_reports` is owner-linked by `user_id` and is deleted by the local
-personal-erasure inventory. Revision 5 reopens revision-4 and earlier local
+personal-erasure inventory. The effective current revision reopens older local
 checkpoints, including completed jobs, to remove these reports. Admission uses
 the existing owner erasure barrier.
 `client_error_report_counters` contains only anonymous hourly platform/outcome

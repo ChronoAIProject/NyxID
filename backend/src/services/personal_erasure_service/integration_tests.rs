@@ -1305,7 +1305,7 @@ async fn stuck_source_cleanup_recovers_without_repair_or_replaying_completed_dom
     db.collection::<Document>(JOBS).insert_one(doc! {
         "_id":&id,"user_id":&owner,"requested_by":&owner,"owner_deletion_policy":bson::Bson::Null,
         "status":"pending","inventory_version":INVENTORY_VERSION,"domains":domains,
-        "local_inventory_revision":super::local::LOCAL_INVENTORY_REVISION,
+        "local_inventory_revision":super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION,
         "accepted_at":at,"updated_at":at,"completed_at":bson::Bson::Null,
         "lease_token":bson::Bson::Null,"lease_expires_at":bson::Bson::Null,"retry_at":bson::Bson::Null,
     }).await.unwrap();
@@ -1550,7 +1550,7 @@ async fn in_flight_old_inventory_reconciles_before_source_and_survives_legacy_wr
         assert_eq!(complete.status, ErasureStatus::Complete);
         assert_eq!(
             complete.local_inventory_revision,
-            super::local::LOCAL_INVENTORY_REVISION
+            super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION
         );
         assert_delivery_bystanders_unchanged(&db, &preserved).await;
         assert_eq!(
