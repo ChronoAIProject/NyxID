@@ -335,8 +335,8 @@ async fn group_task_inline_proposal_mounted_mcp_dedupes_responders_and_human_sta
 async fn group_task_inline_proposal_dismiss_and_foreign_or_service_decisions_create_no_work() {
     let (state, mut calls, server, group, input) = fixture().await;
     let bearer = token(&state, OWNER).await;
-    let source_id = owner_post(&state, &bearer, &group, &input, None).await;
-    let call = next_call(&state, &mut calls, "default NyxBot proposal").await;
+    let authority_source = owner_post(&state, &bearer, &group, &input, None).await;
+    let call = next_call(&state, &mut calls, "proposal authority baseline").await;
     let thread = call_thread(&state, &call).await;
     let key = state
         .db
@@ -351,6 +351,36 @@ async fn group_task_inline_proposal_dismiss_and_foreign_or_service_decisions_cre
     .await
     .unwrap()
     .unwrap();
+    assert!(tasks::proposal::visible(&state.db, &chat).await.unwrap());
+    assert_eq!(
+        thread
+            .active_turn
+            .as_ref()
+            .unwrap()
+            .group_task_source
+            .as_ref()
+            .unwrap()
+            .message_id,
+        authority_source
+    );
+    // Finish the actual upstream request before mutating its credential/Stop
+    // authority. A live worker may legitimately cancel on those mutations.
+    call.reply("Authority baseline checked; no task proposed.");
+    quiet(&state, &group.id).await;
+    let typed_threads = state.db.collection::<AssistantConversation>(CONVERSATIONS);
+    let settled = typed_threads
+        .find_one(doc! {"_id":&thread.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(settled.active_turn.is_none());
+    // Replay this actually admitted snapshot only as persisted selector input;
+    // no upstream request is in flight while the negative cases run.
+    typed_threads
+        .replace_one(doc! {"_id":&thread.id}, &thread)
+        .await
+        .unwrap();
+    assert!(tasks::proposal::visible(&state.db, &chat).await.unwrap());
     for changed in ["group", "turn", "key", "role", "guest"] {
         let mut forged = chat.clone();
         match changed {
@@ -375,6 +405,7 @@ async fn group_task_inline_proposal_dismiss_and_foreign_or_service_decisions_cre
         .db
         .collection::<crate::models::api_key::ApiKey>(crate::models::api_key::COLLECTION_NAME);
     typed_keys.insert_one(&key).await.unwrap();
+    assert!(tasks::proposal::visible(&state.db, &chat).await.unwrap());
     for fields in [
         doc! {"is_active":false},
         doc! {"expires_at":schedules::date(Utc::now()-Duration::seconds(1))},
@@ -387,6 +418,7 @@ async fn group_task_inline_proposal_dismiss_and_foreign_or_service_decisions_cre
             .replace_one(doc! {"_id":&key.id}, &key)
             .await
             .unwrap();
+        assert!(tasks::proposal::visible(&state.db, &chat).await.unwrap());
     }
     let threads = state.db.collection::<Document>(CONVERSATIONS);
     threads
@@ -397,13 +429,29 @@ async fn group_task_inline_proposal_dismiss_and_foreign_or_service_decisions_cre
         .await
         .unwrap();
     refused(&state, &chat, &input).await;
-    threads.update_one(doc! {"_id":&thread.id},doc! {"$set":{"credential_api_key_id":&chat.api_key_id,
+    threads
+        .update_one(
+            doc! {"_id":&thread.id},
+            doc! {"$set":{"credential_api_key_id":&chat.api_key_id}},
+        )
+        .await
+        .unwrap();
+    assert!(tasks::proposal::visible(&state.db, &chat).await.unwrap());
+    threads.update_one(doc! {"_id":&thread.id},doc! {"$set":{
         "thread_secret_fence":{"api_key_id":&chat.api_key_id,"min_state_version":chat.key_version+1}}}).await.unwrap();
     refused(&state, &chat, &input).await;
     threads
         .update_one(
             doc! {"_id":&thread.id},
-            doc! {"$unset":{"thread_secret_fence":""},"$set":{"active_turn.stop_requested":true}},
+            doc! {"$unset":{"thread_secret_fence":""}},
+        )
+        .await
+        .unwrap();
+    assert!(tasks::proposal::visible(&state.db, &chat).await.unwrap());
+    threads
+        .update_one(
+            doc! {"_id":&thread.id},
+            doc! {"$set":{"active_turn.stop_requested":true}},
         )
         .await
         .unwrap();
@@ -415,6 +463,40 @@ async fn group_task_inline_proposal_dismiss_and_foreign_or_service_decisions_cre
         )
         .await
         .unwrap();
+    assert!(tasks::proposal::visible(&state.db, &chat).await.unwrap());
+    typed_threads
+        .replace_one(doc! {"_id":&thread.id}, &settled)
+        .await
+        .unwrap();
+    refused(&state, &chat, &input).await;
+    assert!(
+        source(&state, &authority_source)
+            .await
+            .task_proposal
+            .is_none()
+    );
+
+    // Dismiss/foreign decisions use a new real bound turn, independent of the
+    // persisted authority snapshots and their transient invalid states.
+    let source_id = owner_post(&state, &bearer, &group, &input, None).await;
+    let call = next_call(&state, &mut calls, "default NyxBot proposal").await;
+    let thread = call_thread(&state, &call).await;
+    assert_ne!(
+        thread.active_turn.as_ref().unwrap().turn_id,
+        chat.turn_id.as_deref().unwrap()
+    );
+    assert_eq!(
+        thread
+            .active_turn
+            .as_ref()
+            .unwrap()
+            .group_task_source
+            .as_ref()
+            .unwrap()
+            .message_id,
+        source_id
+    );
+    refused(&state, &chat, &input).await;
     assert_eq!(
         thread.agent_id.as_deref(),
         Some(group.lead_agent_id.as_str())
