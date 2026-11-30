@@ -946,6 +946,19 @@ it("focuses the organization heading after a deep link renders", async () => {
   expect(heading).toHaveAttribute("tabindex", "-1");
   expect(heading).toHaveClass("outline-none");
 });
+it.each([
+  {live:0, hint:"0 stops new specialists."},
+  {live:3, hint:"0 stops new specialists. Existing ones are kept."},
+])("explains a zero organization cap with $live live specialists", async ({live,hint}) => {
+  organizationFixtures();
+  organizations[0]!.live_specialists=live;
+  renderPage();
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex"});
+  fireEvent.change(field,{target:{value:"0"}});
+  const message=screen.getByText(hint,{exact:true});
+  expect(message).toHaveAttribute("role","status");
+  expect(message).toBeVisible();
+});
 it("hides organization limits without memberships or the rollout flag", async () => {
   useAuthStore.getState().setUser({...useAuthStore.getState().user!,capabilities:{enabled_features:[FEATURE_FLAG.ORG_AGENTS]}});
   renderPage("tasks/organizations");

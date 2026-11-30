@@ -50,6 +50,7 @@
   ". NyxID keeps the transcript, never an audio recording. Use headphones if the assistant hears itself. Calls end after 30 minutes or 3 minutes without user speech. ": ". NyxID keeps the transcript, never an audio recording. Use headphones if the assistant hears itself. Calls end after 30 minutes or 3 minutes without user speech. ",
   ". Paid by": ". Paid by",
   ". Selection does not confirm connection health.": ". Selection does not confirm connection health.",
+  "0 stops new specialists.": "0 stops new specialists.",
   "0 stops new specialists. Existing ones are kept.": "0 stops new specialists. Existing ones are kept.",
   "; response headers were degraded.": "; response headers were degraded.",
   "; {{rate}} credits per reported {{metric}}": "; {{rate}} credits per reported {{metric}}",

@@ -110,10 +110,12 @@ function OrganizationLimitForm({ org, ceiling }: { readonly org: NyxBotOrgLimit;
                 <FormDescription>
                   {translateUi("Live specialists: {{live}} of {{limit}}", { live: org.live_specialists, limit: org.max_live_subagents })}
                 </FormDescription>
-                {Number.isFinite(value) && value < org.live_specialists && (
+                {Number.isFinite(value) && (value === 0 || value < org.live_specialists) && (
                   <p role="status" className="type-secondary text-warning">
                     {value === 0
-                      ? translateUi("0 stops new specialists. Existing ones are kept.")
+                      ? org.live_specialists > 0
+                        ? translateUi("0 stops new specialists. Existing ones are kept.")
+                        : translateUi("0 stops new specialists.")
                       : translateUi("Lower than the number already live ({{live}}). Existing specialists are kept; new ones can be created only after enough are destroyed.", { live: org.live_specialists })}
                   </p>
                 )}

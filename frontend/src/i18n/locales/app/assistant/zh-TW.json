@@ -50,6 +50,7 @@
   ". NyxID keeps the transcript, never an audio recording. Use headphones if the assistant hears itself. Calls end after 30 minutes or 3 minutes without user speech. ": "。NyxID 只保留逐字稿，不保留錄音。若助理聽見自己的聲音，請戴上耳機。通話會在 30 分鐘後，或你連續 3 分鐘未說話時結束。",
   ". Paid by": "。付款方：",
   ". Selection does not confirm connection health.": "。選取後仍需確認連線狀態。",
+  "0 stops new specialists.": "0 會停止建立新的專屬代理程式。",
   "0 stops new specialists. Existing ones are kept.": "0 會停止建立新的專屬代理程式。現有的專屬代理程式會保留。",
   "; response headers were degraded.": ";回應標頭已降級。",
   "; {{rate}} credits per reported {{metric}}": "；每回報一個 {{metric}} 計 {{rate}} 額度",
