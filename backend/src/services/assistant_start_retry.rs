@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)]
 //! Retries only proven pre-execution refusals, never ambiguous gateway timeouts.
 use crate::{
     errors::AppResult,

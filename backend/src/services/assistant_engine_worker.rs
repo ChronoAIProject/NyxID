@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)]
 //! Process identity and content-free panic containment for detached engine turns.
 use futures::FutureExt;
 use std::{

@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)]
 //! Shared NyxAgent streaming, continuation and durable settlement mechanics.
 //! HTTP adapters subscribe to events; execution owns its permit and persistence.
 use crate::models::assistant_agent::AssistantAgent;

@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)]
 //! A continuation consumes the existing logical turn, run and admission permit.
 use super::assistant_nyxagent::TurnError;
 use crate::errors::AppResult;
