@@ -5698,6 +5698,10 @@ Missing, deleted, and inaccessible entries keep their `id` and use
 `deleted: true` with a label numbered in list order (`#1`, `#2`, and so on).
 Use the `deleted` and `disabled` flags to render localized display labels.
 
+For a first-party human session, each item also includes the
+[`authorization` summary](#get-apiv1usersmeconsentsclient_idmachine-grant).
+The list evaluates all clients in the same snapshot as their base consents.
+
 **Auth:** Required
 
 **Response (200):**
@@ -5744,6 +5748,25 @@ client, or consent blocker, then evaluates the grant if the source passes.
 | Client | `client_missing`, `client_disabled`, `client_machine_scope_missing`, `client_proxy_scope_missing` |
 | Consent | `consent_missing`, `consent_expired`, `consent_revision_missing`, `consent_machine_scope_missing`, `consent_proxy_scope_missing` |
 | Grant | `grant_missing`, `grant_revoked`, `grant_expired`, `grant_stale`, `valid` |
+
+The additive `authorization` object is available under the same owner-history
+condition. Its `machine_reason` is the detailed `oauth_machine_status` above.
+Both the list and the detail report the same saved permission state.
+
+| `authorization.status` | First applicable reason | `required_action` |
+| --- | --- | --- |
+| `unavailable` | Owner unavailable, client missing or disabled | `null` |
+| `machine_unavailable` | The registration lacks Machine or REST proxy capability | `null` |
+| `reauthorization_required` | Missing, expired or unversioned consent | Reauthorize from the application |
+| `partially_authorized` | Live consent omits Machine or REST proxy scope | Reauthorize from the application for Machine access |
+| `machine_reauthorization_required` | Missing, revoked, expired or stale Machine grant | Reauthorize from the application for Machine access |
+| `authorized` | Valid source and grant | `null` |
+
+A recovery action has the shape `{"kind":"reauthorize","start":"from_application"}`.
+The application starts a fresh authorization code request with its callback,
+PKCE challenge, state and the required scopes. NyxID signs the consent request
+for the owner to review. A registered callback receives the result. The client
+registration supplies no sign-in launch URL.
 
 A stale grant has a security epoch or consent binding that differs from the
 live source. Proxy capability here means `proxy` or `proxy:*`. The status

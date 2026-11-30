@@ -20,6 +20,7 @@ import {
 import type { ChatMessage, ChatSessionState } from "@/lib/assistant/chat-types";
 import { messageTime } from "@/lib/assistant/message-time";
 import { describeToolActivity } from "@/lib/assistant/tool-activity-text";
+import { nyxAgentTurnActivitySchema } from "@/schemas/assistant-nyxagent";
 import { ReviewCardNavigation } from "./review-card-target";
 import { NyxBotHandoffContext } from "@/lib/assistant/nyxbot-handoff-context";
 
@@ -1029,6 +1030,25 @@ describe("turn status and action ledger", () => {
     expect(screen.getByLabelText("Failed")).toBeVisible();
     expect(screen.getByText(/The service responded with HTTP 404/)).toHaveTextContent("The assistant can continue after a failed step.");
   });
+  it("shows the Sheets diagnostic beside the failed read when a later read succeeds", () => {
+    const name = "api-google-sheets__sheets_get_spreadsheet";
+    const activity = nyxAgentTurnActivitySchema.parse({
+      id: "first", label: name, status: "error", started_at: "2026-11-25T00:00:00Z",
+      failure: { kind: "service_status", status: 400, provider_detail: "INVALID_ARGUMENT · Unable to parse range." },
+    });
+    render(<ChatMessageBubble message={{ ...BASE, toolCalls: [
+      { id: activity.id, name, status: "error", startedAt: 1, failure: activity.failure },
+      { id: "second", name, status: "done", startedAt: 2 },
+    ] }} />);
+    const actions = screen.getByRole("button", { name: /2 actions/ });
+    expect(actions).toHaveTextContent("Completed");
+    expect(screen.queryByLabelText("Turn failed")).toBeNull();
+    fireEvent.click(actions);
+    expect(screen.getByText(/HTTP 400/)).toHaveTextContent("INVALID_ARGUMENT · Unable to parse range.");
+    expect(screen.getByLabelText("Failed")).toBeVisible();
+    expect(screen.getByText(describeToolActivity(name, "done"))).toBeVisible();
+  });
+
   it.each(["complete", "error", "stopped"])("shows unknown details for legacy or turn-terminated steps in a %s turn", (status) => {
     render(<ChatMessageBubble message={{ ...BASE, status, toolCalls: [{ id: "legacy", name: "tool", status: "error", startedAt: 1 }] }} />);
     fireEvent.click(screen.getByRole("button", { name: /action/ }));
@@ -1856,4 +1876,16 @@ it.each([
   fireEvent.click(screen.getByRole("button", { name: /Turn details:/ }));
   expect(screen.getByText(label)).toBeVisible();
   expect(screen.getByText(recovery)).toBeVisible();
+});
+
+it("keeps a refused scope attempt and a subsequent successful save visible in the same turn", () => {
+  const name = "nyxid__set_agent_operations";
+  render(<ChatMessageBubble message={{ ...BASE, status: "complete", toolCalls: [
+    { id: "stale", name, status: "error", startedAt: 1, failure: { kind: "tool_error", reason: "scope_revision_changed" } },
+    { id: "saved", name, status: "done", startedAt: 2 },
+  ] }} />);
+  fireEvent.click(screen.getByRole("button", { name: /Turn details:/ }));
+  expect(screen.getByText(/Read its current revision before retrying/).closest("summary")).toHaveAttribute("data-tool-status", "error");
+  expect(screen.getAllByText(name)[1]?.closest("summary")).toHaveAttribute("data-tool-status", "done");
+  expect(screen.queryByText(/The tool reported an error/)).toBeNull();
 });

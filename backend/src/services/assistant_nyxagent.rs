@@ -3892,6 +3892,7 @@ pub(crate) async fn begin_owner_turn_in_session(
         )
     };
     row.active_turn = Some(ActiveTurn {
+        group_task_source: None,
         restart_offer: None,
         restart_eligibility: None,
         restart_admission: None,
@@ -4231,6 +4232,11 @@ pub(crate) async fn begin_owner_turn_in_session(
         _ => {}
     }
     super::assistant_wake_service::group::admit(db, &mut row, session).await?;
+    Box::pin(super::assistant_group_task::proposal::admit_source(
+        db, &mut row, session,
+    ))
+    .await?;
+    Box::pin(super::assistant_group_task::admit(db, &row, session)).await?;
     if row.group_id.is_some() {
         Box::pin(super::assistant_wake_service::publication::bind(
             db, &mut row, session,
@@ -7861,7 +7867,7 @@ pub async fn activity_finished_for_turn(
     turn_id: &str,
     activity_id: &str,
     ok: bool,
-    failure: Option<crate::models::assistant_conversation::ToolFailure>,
+    failure: Option<crate::models::assistant_conversation::ActivityFailure>,
 ) -> AppResult<()> {
     let recorded = db.collection::<bson::Document>(CONVERSATIONS)
         .find_one_and_update(

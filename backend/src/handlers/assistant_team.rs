@@ -1403,6 +1403,20 @@ pub(crate) async fn execute_tool(
         let reason = crate::errors::memory_write::MemoryWriteReason::MemoryUnauthorized;
         value["details"] = json!({"reason": reason, "category": reason.category()});
     }
+    if matches!(
+        tool_name,
+        "nyxid__set_agent_operations" | "nyxid__request_agent_operations"
+    ) && error
+        && value["error"] == "conflict"
+        && value["details"]["current_revision"].is_i64()
+    {
+        let mut read = json!({"subagent":args["subagent"],"service_id":args["service_id"]});
+        if let Some(org) = args.get("org") {
+            read["org"] = org.clone();
+        }
+        value["retry_tool"] = json!("nyxid__get_agent_operations");
+        value["retry_arguments"] = read;
+    }
     (value, error)
 }
 
@@ -1603,6 +1617,8 @@ async fn execute_authorized_tool_impl(
                 | "machine_capabilities"
                 | "request_agent_operations"
                 | "request_agent_skills"
+                | "record_group_task_receipt"
+                | "propose_group_task"
         ) {
             let class = acks::classify_owner_action(tool_name, args);
             let facts = if group_delegation || sharing_preview
@@ -1753,7 +1769,7 @@ async fn execute_authorized_tool_impl(
             "agent_id": chat.agent_id,
             "tool_name": tool_name,
             "outcome": if outcome.1 {"refused"} else {"success"},
-            "reason": if name == "remember" { outcome.0["details"]["reason"].clone() } else { Value::Null },
+            "reason": if matches!(name, "remember" | "set_agent_operations" | "request_agent_operations") { outcome.0["details"]["reason"].clone() } else { Value::Null },
             "note_chars": if name == "remember" { args["text"].as_str().map(|s| s.chars().count()) } else { None },
             "replace_requested": if name == "remember" { Some(args["replace_id"].is_string()) } else { None },
         })),
@@ -1773,11 +1789,36 @@ fn dispatch<'a>(
     delegation_approved: bool,
 ) -> futures::future::BoxFuture<'a, AppResult<(Value, bool)>> {
     match name {
+        "propose_group_task" => Box::pin(async move {
+            let input = serde_json::from_value(args.clone())
+                .map_err(|_| AppError::ValidationError("Invalid group task proposal".into()))?;
+            let proposal =
+                crate::services::assistant_group_task::proposal::propose(&state.db, chat, input)
+                    .await?;
+            Ok((
+                json!({"proposal_id":proposal.id,"status":proposal.status,"task_id":proposal.task_id,
+                "instructions":"The complete proposal is visible in this group. Wait for the owner to click Approve and start or Dismiss. Proposed work has not started; no task or deadline is scheduled while pending."}),
+                false,
+            ))
+        }),
         "list_notifications" => Box::pin(async move {
             Ok((
                 super::assistant_notifications::list_for_tool(state, &chat.user_id, args).await?,
                 false,
             ))
+        }),
+        "record_group_task_receipt" => Box::pin(async move {
+            let mut fields = args.as_object().cloned().unwrap_or_default();
+            let task_id = fields
+                .remove("task_id")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .ok_or_else(|| AppError::ValidationError("Use the exact task ID".into()))?;
+            let receipt = serde_json::from_value(Value::Object(fields))
+                .map_err(|_| AppError::ValidationError("Invalid group task receipt".into()))?;
+            let id =
+                crate::services::assistant_group_task::receipt(&state.db, chat, &task_id, receipt)
+                    .await?;
+            Ok((json!({"task_id": task_id, "receipt_message_id": id}), false))
         }),
         "task_status" => Box::pin(async move {
             Ok((
@@ -2264,9 +2305,8 @@ async fn dispatch_operation_scopes(
                     .iter()
                     .any(|field| payload.get(*field).is_some())
             {
-                return Err(AppError::ValidationError(
-                    "Use read_only with expected_revision and no explicit selection.".into(),
-                ));
+                return Err(crate::errors::operation_scope::ScopeReason::SelectionMixed
+                    .invalid("Use read_only with expected_revision and no explicit selection."));
             }
             let selection: crate::models::agent_operation_scope::OperationSelection =
                 serde_json::from_value(payload)
@@ -2285,7 +2325,10 @@ async fn dispatch_operation_scopes(
                     ));
                 }
                 if !acks::consume_action(db, chat, id, "nyxid__set_agent_operations", args).await? {
-                    return Ok((json!({"error":"acknowledgement_invalid"}), true));
+                    return Ok((
+                        json!({"error":"acknowledgement_invalid","instructions":"Use the approved card’s exact retry_arguments plus its unused acknowledgement_id."}),
+                        true,
+                    ));
                 }
                 true
             } else {
@@ -2376,11 +2419,10 @@ async fn dispatch_operation_scopes(
                         false,
                     )
                 }
-                Err(error)
-                    if error.is_forbidden()
-                        && !confirmed
-                        && webhook_gate.auto_allowed().is_none() =>
-                {
+                Err(AppError::OperationScope {
+                    reason: crate::errors::operation_scope::ScopeReason::Widening,
+                    ..
+                }) if !confirmed && webhook_gate.auto_allowed().is_none() => {
                     let digest = Box::pin(
                         crate::services::agent_operation_scope_service::preview_digest(
                             db, owner, &agent.id, service, edit,

@@ -49,6 +49,11 @@ The Agent lifecycle and older generic Sandbox command use different idempotency 
 
 Ordinary CMA REST/MCP admission and final dispatch bind the resolved catalog service ID and exact actual base URL to the catalog deployment. They allow stable differences between the connection's identity configuration and the catalog's identity configuration, including the three identity include flags. The request still uses the resolved connection's identity configuration, and applicable generic approval/execution checks continue to compare that connection with its live authority. The gateway pins the complete catalog fingerprint within each operation, and creation confirmation/recovery compare the persisted catalog snapshot with the live catalog. Native catalog-snapshot checks retain that complete fingerprint comparison. No identity defaults, production configuration or creation retry windows change.
 
+CMA classifies the once-decoded policy path and binds a parsed URL built from
+the actual admitted wire path and query. Immediately before the send, the guard
+compares the final request URL to that binding along with the method, body
+digest and applicable idempotency key. This also applies to read operations.
+
 Concrete and universal MCP calls retain the typed provider outcome through async submission tracking. `ProviderOutcomeUnknown` produces the existing `submission_uncertain` reason; a proven unreachable provider or pre-dispatch refusal retains `submission_failed`. The existing card renders uncertain submission as unconfirmed. This classification does not release a creation's slot, change its original key/body or authorize a new attempt.
 - `assistant_cma_agent_service` registers owner-authenticated observations and resolves exact local Agent references. It validates immutable parents/generations and exposes safe detail and Desktop capability projections. It does not choose, create, or delete an Agent itself.
 - `assistant_cma_tools` provides the native bridges. Its live grant/key/access-mode/input checks run at the actual gateway request boundary, including real paginated queries and attachment JSON.
@@ -199,6 +204,16 @@ Agent, response, turn sequence, revision, and approval identity where applicable
 The producer-owned execution boundary validates the full tagged control union.
 The controls snapshot does not invent pending approval IDs; approval identities
 come from bound Agent events.
+
+For answer deliverables, a specialist with the owner's CMA grant can select
+`GET /api/v1/agents/{id}/answers/{answer_id}/deliverables` and
+`GET /api/v1/agents/{id}/answers/{answer_id}/deliverables/{delivery_id}/download`
+from that document. Pass the completed answer's event ID as a parameter, such
+as `event:42`, and use the delivery ID returned by the list. In a live owner
+turn the file response becomes an encrypted attachment handle. A granted Drive
+media upload can consume the handle under its own operation and approval rules.
+Older replicas can refuse the colon-bearing request during a rolling upgrade.
+The operations use the existing grant, scope and attachment records.
 
 The three native tools are `nyxid__list_cma_resources`, `nyxid__cma_save_attachment`, and `nyxid__cma_guide`. Listing returns only created resources, preserves pagination and fresh creation-key behavior, and does not reserve/select resources. Attachment copying reads an original file from the current conversation, applies action policy and verifies the selected Agent. Its path is relative to CMA's `/home/` API root; it returns path, absolute_path, size and SHA256 without raw bytes. An identical existing file is idempotent; different content is not overwritten. These bridges exclude guests, shared/collaboration and organization contexts and require the live personal feature/grant authority.
 

@@ -2136,6 +2136,8 @@ fn deletion_diagnostic_projection_is_allowlisted_and_redacted() {
         evidence_digest: Some("private-evidence".into()),
         retry_count: 1,
         delete_retry: None,
+        create_refusal: None,
+        create_observation_until: None,
         next_attempt_at: None,
         deadline_at: None,
         created_at: now,
