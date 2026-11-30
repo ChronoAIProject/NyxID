@@ -214,7 +214,8 @@ async fn organization_limits_write_defaults_audit_creation_independence_and_dele
         event.event_data,
         Some(json!({"org_id":f.org,"max_live_subagents":1,"previous_max_live_subagents":8}))
     );
-    put(&f, &f.admin, &f.org, 1).await.unwrap();
+    let Json(unchanged) = put(&f, &f.admin, &f.org, 1).await.unwrap();
+    assert_eq!(unchanged.max_live_subagents, 1);
     assert_eq!(audit.count_documents(audit_filter).await.unwrap(), 1);
     let create = |name: &str, org: Option<&str>| {
         serde_json::from_value::<CreateAgentRequest>(
@@ -299,14 +300,17 @@ async fn organization_limits_write_defaults_audit_creation_independence_and_dele
     )
     .await
     .unwrap();
-    put(&f, &f.admin, &f.org, 2).await.unwrap();
-    Box::pin(create_agent(
+    let Json(raised) = put(&f, &f.admin, &f.org, 2).await.unwrap();
+    assert_eq!((raised.live_specialists, raised.max_live_subagents), (1, 2));
+    let (status, Json(next)) = Box::pin(create_agent(
         State(f.state.clone()),
         test_auth_user(&f.admin),
         Json(create("next", Some(&f.org))),
     ))
     .await
     .unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(next["name"], "next");
     let personal = Box::pin(create_agent(
         State(f.state.clone()),
         test_auth_user(&f.admin),
@@ -365,7 +369,11 @@ async fn organization_limits_write_defaults_audit_creation_independence_and_dele
         )
     );
     assert!(personal.get("organization").is_none());
-    put(&f, &f.admin, &f.org, 0).await.unwrap();
+    let Json(lowered) = put(&f, &f.admin, &f.org, 0).await.unwrap();
+    assert_eq!(
+        (lowered.live_specialists, lowered.max_live_subagents),
+        (2, 0)
+    );
     settings::update(
         &f.state.db,
         &f.admin,
@@ -376,13 +384,15 @@ async fn organization_limits_write_defaults_audit_creation_independence_and_dele
     )
     .await
     .unwrap();
-    Box::pin(create_agent(
+    let (status, Json(created)) = Box::pin(create_agent(
         State(f.state.clone()),
         test_auth_user(&f.admin),
         Json(create("personal", None)),
     ))
     .await
     .unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["name"], "personal");
     assert!(
         Box::pin(create_agent(
             State(f.state.clone()),
