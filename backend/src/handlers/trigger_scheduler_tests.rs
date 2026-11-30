@@ -1005,6 +1005,7 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
     assert!(key.allowed_platform_service_ids.is_empty());
     let chat = ChatAuthority {
         key_version: 0,
+        turn_usage: None,
         voice_parent_conversation_id: None,
         channel_guest: None,
         platform_model_context: None,
@@ -1048,6 +1049,7 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
     assert!(refused);
     let guest = ChatAuthority {
         key_version: 0,
+        turn_usage: None,
         voice_parent_conversation_id: None,
         channel_guest: None,
         platform_model_context: None,

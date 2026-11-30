@@ -7,6 +7,16 @@ use crate::models::service_billing::BillingMetric;
 
 pub const COLLECTION_NAME: &str = "usage_meter";
 
+/// Display dimensions captured from the authorized conversation at admission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TurnUsageIdentity {
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub agent_id: Option<String>,
+    pub run_id: Option<String>,
+    pub model_label: Option<String>,
+}
+
 pub const POOL_RECOVERY_COLLECTION_NAME: &str = "billing_pool_recovery";
 
 /// One bounded scan cursor, independent of request lifetimes and process restarts.
@@ -294,6 +304,11 @@ pub struct UsageMeterRow {
     pub actor_user_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_usage: Option<Box<TurnUsageIdentity>>,
+    /// Model explicitly named on a non-assistant inference request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model_label: Option<String>,
     /// Server-authenticated execution provenance. None means legacy, not external.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_source: Option<String>,

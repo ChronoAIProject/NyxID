@@ -115,6 +115,7 @@ mod tests {
     fn chat() -> ChatAuthority {
         ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,
