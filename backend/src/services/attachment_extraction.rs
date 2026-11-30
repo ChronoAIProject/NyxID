@@ -13,6 +13,7 @@ use tokio::{
 };
 
 mod ephemeral;
+mod pdf_forms;
 mod pdf_text;
 pub(crate) use ephemeral::extract_ephemeral;
 

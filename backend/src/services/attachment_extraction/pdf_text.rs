@@ -4,8 +4,21 @@ use lopdf::{Document, Encoding, Object, ObjectId, content::Content};
 use std::collections::BTreeMap;
 
 pub(super) fn page_text(document: &Document, page: u32, id: ObjectId) -> AppResult<String> {
-    let fonts = document.get_page_fonts(id).map_err(|_| malformed())?;
-    if fonts.values().all(|font| font.get(b"ToUnicode").is_err()) {
+    let content = document
+        .get_and_decode_page_content(id)
+        .map_err(|_| malformed())?;
+    let expanded = super::pdf_forms::expand(document, id, &content)?;
+    let fonts = if let Some(expanded) = &expanded {
+        expanded.fonts.clone()
+    } else {
+        document
+            .get_page_fonts(id)
+            .map_err(|_| malformed())?
+            .into_iter()
+            .map(|(name, font)| (name, font.clone()))
+            .collect()
+    };
+    if expanded.is_none() && fonts.values().all(|font| font.get(b"ToUnicode").is_err()) {
         return document.extract_text(&[page]).map_err(|_| malformed());
     }
     // A ToUnicode map describes extraction, while Encoding describes glyph
@@ -30,10 +43,14 @@ pub(super) fn page_text(document: &Document, page: u32, id: ObjectId) -> AppResu
         }
         encodings.insert(name.as_slice(), encoding);
     }
-    let content = document
-        .get_and_decode_page_content(id)
-        .map_err(|_| malformed())?;
-    collect(document, id, &content, &encodings)
+    collect(
+        document,
+        id,
+        expanded
+            .as_ref()
+            .map_or(&content, |expanded| &expanded.content),
+        &encodings,
+    )
 }
 
 #[derive(Default)]
@@ -74,13 +91,33 @@ fn collect(
     let mut output = Text::default();
     let mut current = None;
     let mut marked: Vec<MarkedText> = Vec::new();
-    let mut y = 0.0;
+    let mut position = [0.0, 0.0];
+    let mut transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut graphics = Vec::new();
     let mut last_y: Option<f32> = None;
     let mut next_line = false;
     for operation in &content.operations {
         let operands = &operation.operands;
         match operation.operator.as_str() {
-            "BT" => y = 0.0,
+            "BT" => position = [0.0, 0.0],
+            "q" => graphics.push((current, position, transform)),
+            "Q" => {
+                (current, position, transform) = graphics.pop().ok_or_else(malformed)?;
+            }
+            "cm" => {
+                let matrix = (0..6)
+                    .map(|index| number(operands.get(index)))
+                    .collect::<AppResult<Vec<_>>>()?;
+                let [a, b, c, d, e, f] = transform;
+                transform = [
+                    a * matrix[0] + c * matrix[1],
+                    b * matrix[0] + d * matrix[1],
+                    a * matrix[2] + c * matrix[3],
+                    b * matrix[2] + d * matrix[3],
+                    a * matrix[4] + c * matrix[5] + e,
+                    b * matrix[4] + d * matrix[5] + f,
+                ];
+            }
             "Tf" => {
                 let name = operands
                     .first()
@@ -89,8 +126,11 @@ fn collect(
                     .map_err(|_| malformed())?;
                 current = Some(encodings.get(name).ok_or_else(malformed)?);
             }
-            "Tm" => y = number(operands.get(5))?,
-            "Td" | "TD" => y += number(operands.get(1))?,
+            "Tm" => position = [number(operands.get(4))?, number(operands.get(5))?],
+            "Td" | "TD" => {
+                position[0] += number(operands.first())?;
+                position[1] += number(operands.get(1))?;
+            }
             "T*" => next_line = true,
             "BMC" | "BDC" => {
                 let replacement = if operation.operator == "BDC" {
@@ -131,6 +171,7 @@ fn collect(
                     }
                 }
                 if !text.value.is_empty() {
+                    let y = transform[1] * position[0] + transform[3] * position[1] + transform[5];
                     // ET ends a text object, which may contain only one glyph.
                     // Positioned runs at the same baseline belong to one line.
                     if next_line || last_y.is_some_and(|previous| (previous - y).abs() > 0.5) {

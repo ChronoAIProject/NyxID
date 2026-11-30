@@ -589,7 +589,18 @@ line; changes of baseline and text-line operators preserve line boundaries.
 TJ arrays do not add trailing spaces. Missing mappings, invalid Unicode, malformed
 marked content and nested TJ arrays fail extraction. Decoded characters are
 bounded during mapping, counting a UTF-16 surrogate pair as one character.
-Pages without ToUnicode maps use lopdf's ordinary text extraction.
+Invoked Form XObjects contribute text in drawing order, including nested Forms,
+with local resources or the invoking resources when a Form omits them. Font and
+named-property bindings follow that resource scope; Form matrices and graphics
+state are restored after each invocation. Reusing a Form through sibling aliases
+preserves each invocation. Active-path cycles fail extraction. Each page permits
+32 nested Forms, 1,000 Form invocations, 40 MiB of actual decoded Form bytes and
+1,000,000 flattened operators, alongside the document character limit. Form
+streams support raw content and a single FlateDecode filter without a predictor;
+other filters, malformed content and exhausted limits fail extraction rather
+than returning partial text. Raster-only Forms remain eligible for the existing
+OCR-required classification. Pages without ToUnicode maps or invoked Forms use
+lopdf's ordinary text extraction.
 
 Extraction runs off the async executor with `spawn_blocking`, a wall-clock
 limit and bounded concurrency. A separate worker process provides a killable
