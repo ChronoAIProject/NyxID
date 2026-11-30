@@ -1721,6 +1721,10 @@ fn extract_trusted_return_to(
 }
 
 #[cfg(test)]
+#[path = "social_auth/apple_cookie_tests.rs"]
+mod apple_cookie_tests;
+
+#[cfg(test)]
 fn is_trusted_return_to(frontend_url: &str, backend_url: &str, return_to: &str) -> bool {
     let frontend = frontend_url.trim_end_matches('/');
     let backend = backend_url.trim_end_matches('/');

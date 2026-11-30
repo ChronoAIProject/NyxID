@@ -20,6 +20,7 @@ use crate::{
     crypto::token::{generate_random_token, hash_token},
     errors::{AppError, AppResult},
     models::{
+        consent::{COLLECTION_NAME as CONSENTS, Consent, ProtectedConsentRef},
         oauth_client::COLLECTION_NAME as OAUTH_CLIENTS,
         session::{COLLECTION_NAME as SESSIONS, Session},
         user::COLLECTION_NAME as USERS,
@@ -27,12 +28,13 @@ use crate::{
     mw::auth::{AuthMethod, AuthUser},
 };
 
-const CLIENTS: &str = "browser_sso_clients";
+pub(crate) const CLIENTS: &str = "browser_sso_clients";
 pub(super) const CODES: &str = "browser_sso_codes";
 pub(crate) const GRANTS: &str = "browser_sso_grants";
 const USERINFO_PREFIX: &str = "nyx_sso_ui_";
 const TOKEN_TTL: i64 = 120;
 pub const STATUS_PATH: &str = "/oauth/browser-sso/status";
+pub const DISPLAY_NAME: &str = "NyxID staging";
 
 #[derive(Serialize, Deserialize)]
 pub struct Registration {
@@ -57,6 +59,8 @@ struct Code {
     generation: i64,
     challenge: String,
     nonce: String,
+    #[serde(default)]
+    protected_consent: Option<ProtectedConsentRef>,
     expires_at: bson::DateTime,
 }
 
@@ -69,6 +73,8 @@ struct Grant {
     source_session_id: String,
     user_id: String,
     generation: i64,
+    #[serde(default)]
+    protected_consent: Option<ProtectedConsentRef>,
     userinfo_hash: String,
     userinfo_expires_at: bson::DateTime,
     expires_at: bson::DateTime,
@@ -287,44 +293,127 @@ pub async fn issue_code(
     auth: &AuthUser,
     challenge: &str,
     nonce: &str,
+    consent: &ProtectedConsentRef,
 ) -> AppResult<String> {
     if auth.auth_method != AuthMethod::Session {
         return Err(denied());
     }
     let source_id = auth.session_id.ok_or_else(denied)?.to_string();
     let user_id = auth.user_id.to_string();
-    let user = state
-        .db
-        .collection::<Document>(USERS)
-        .find_one(active_person(&user_id))
+    super::transaction_service::run_db_only(
+        &state.db,
+        &(state, client, source_id, user_id, challenge, nonce, consent),
+        |tx, context| {
+            Box::pin(async move {
+                let (state, client, source_id, user_id, challenge, nonce, consent) = context;
+                super::erasure_admission::fence_in_session(&state.db, user_id, tx).await?;
+                fence_registration(&state.db, tx, client).await?;
+                fence_consent(&state.db, tx, user_id, &client.id, Some(consent)).await?;
+                let user = state
+                    .db
+                    .collection::<Document>(USERS)
+                    .find_one_and_update(
+                        active_person(user_id),
+                        doc! {"$inc": {"browser_sso_issuance_fence": 1_i64}},
+                    )
+                    .session(&mut *tx)
+                    .await?
+                    .ok_or_else(denied)?;
+                let source = state
+                    .db
+                    .collection::<Session>(SESSIONS)
+                    .find_one_and_update(
+                        source_filter(source_id, user_id),
+                        doc! {"$inc": {"browser_sso_issuance_fence": 1_i64}},
+                    )
+                    .session(&mut *tx)
+                    .await?
+                    .ok_or_else(denied)?;
+                require_assurance(&user, &source)?;
+                let code = generate_random_token();
+                state
+                    .db
+                    .collection::<Code>(CODES)
+                    .insert_one(Code {
+                        hash: hash_token(&code),
+                        client_id: client.id.clone(),
+                        client_revision: client.revision.clone(),
+                        redirect_uri: client.redirect_uri.clone(),
+                        source_session_id: source_id.clone(),
+                        user_id: user_id.clone(),
+                        generation: account_generation(&user)?,
+                        challenge: (*challenge).to_owned(),
+                        nonce: (*nonce).to_owned(),
+                        protected_consent: Some((*consent).clone()),
+                        expires_at: bson::DateTime::from_chrono(Utc::now() + Duration::minutes(2)),
+                    })
+                    .session(tx)
+                    .await?;
+                Ok(code)
+            })
+        },
+    )
+    .await
+}
+
+async fn fence_registration(
+    db: &Database,
+    tx: &mut mongodb::ClientSession,
+    client: &Registration,
+) -> AppResult<()> {
+    if clients(db)
+        .update_one(
+            doc! {"_id": &client.id, "revision": &client.revision, "active": true},
+            doc! {"$inc": {"issuance_fence": 1_i64}},
+        )
+        .session(tx)
         .await?
-        .ok_or_else(denied)?;
-    let source = state
-        .db
-        .collection::<Session>(SESSIONS)
-        .find_one(source_filter(&source_id, &user_id))
-        .await?
-        .ok_or_else(denied)?;
-    require_assurance(&user, &source)?;
-    let code = generate_random_token();
-    state
-        .db
-        .collection::<Code>(CODES)
-        .insert_one(Code {
-            hash: hash_token(&code),
-            client_id: client.id.clone(),
-            client_revision: client.revision.clone(),
-            redirect_uri: client.redirect_uri.clone(),
-            source_session_id: source_id,
-            user_id,
-            generation: account_generation(&user)?,
-            challenge: challenge.to_owned(),
-            nonce: nonce.to_owned(),
-            expires_at: bson::DateTime::from_chrono(Utc::now() + Duration::minutes(2)),
+        .matched_count
+        != 1
+    {
+        return Err(invalid_grant());
+    }
+    Ok(())
+}
+
+async fn fence_consent(
+    db: &Database,
+    tx: &mut mongodb::ClientSession,
+    user: &str,
+    client: &str,
+    reference: Option<&ProtectedConsentRef>,
+) -> AppResult<()> {
+    let reference = reference
+        .filter(|r| !r.consent_id.is_empty() && !r.consent_revision.is_empty())
+        .ok_or_else(invalid_grant)?;
+    let consent = db
+        .collection::<Consent>(CONSENTS)
+        .find_one(doc! {
+            "_id": &reference.consent_id, "user_id": user, "client_id": client,
+            "revision": &reference.consent_revision,
         })
-        .write_concern(WriteConcern::majority())
-        .await?;
-    Ok(code)
+        .session(&mut *tx)
+        .await?
+        .ok_or_else(invalid_grant)?;
+    if consent.expires_at.is_some_and(|t| t <= Utc::now())
+        || !consent.scopes.split_whitespace().any(|s| s == "openid")
+    {
+        return Err(invalid_grant());
+    }
+    if db
+        .collection::<Consent>(CONSENTS)
+        .update_one(
+            super::consent_service::version_filter(&consent),
+            doc! {"$set": {"issuance_fence": Uuid::new_v4().to_string()}},
+        )
+        .session(tx)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(invalid_grant());
+    }
+    Ok(())
 }
 
 pub async fn redeem(
@@ -344,113 +433,107 @@ pub async fn redeem(
     {
         return Err(invalid_grant());
     }
-    let mut tx = state.db.client().start_session().await?;
-    tx.start_transaction()
-        .write_concern(WriteConcern::majority())
-        .await?;
-    let result = async {
-        // All three fences are writes. Secret rotation, security revocation,
-        // and account security transitions conflict with a concurrent issue.
-        let changed = clients(&state.db)
-            .update_one(
-                doc! {"_id": id, "revision": &client.revision, "active": true},
-                doc! {"$inc": {"issuance_fence": 1_i64}},
-            )
-            .session(&mut tx)
-            .await?;
-        if changed.matched_count != 1 {
-            return Err(invalid_grant());
-        }
-        let code = state
+    super::transaction_service::run_db_only(
+        &state.db,
+        &(state, client, id, code, redirect, verifier),
+        |tx, context| {
+            Box::pin(async move {
+                let (state, client, id, code, redirect, verifier) = context;
+                // All three fences are writes. Secret rotation, security revocation,
+                // and account security transitions conflict with a concurrent issue.
+                fence_registration(&state.db, tx, client).await?;
+                let code = state
             .db
             .collection::<Code>(CODES)
             .find_one_and_delete(doc! {
-                "_id": hash_token(code), "client_id": id, "client_revision": &client.revision,
-                "redirect_uri": redirect, "challenge": pkce(verifier),
+                "_id": hash_token(code), "client_id": *id, "client_revision": &client.revision,
+                "redirect_uri": *redirect, "challenge": pkce(verifier),
                 "expires_at": {"$gt": bson::DateTime::now()},
             })
-            .session(&mut tx)
+            .session(&mut *tx)
             .await?
             .ok_or_else(invalid_grant)?;
-        let user = state
-            .db
-            .collection::<Document>(USERS)
-            .find_one_and_update(
-                active_person(&code.user_id),
-                doc! {"$inc": {"browser_sso_issuance_fence": 1_i64}},
-            )
-            .session(&mut tx)
-            .return_document(ReturnDocument::After)
-            .await?
-            .ok_or_else(invalid_grant)?;
-        let source = state
-            .db
-            .collection::<Session>(SESSIONS)
-            .find_one_and_update(
-                source_filter(&code.source_session_id, &code.user_id),
-                doc! {"$inc": {"browser_sso_issuance_fence": 1_i64}},
-            )
-            .session(&mut tx)
-            .await?
-            .ok_or_else(invalid_grant)?;
-        if account_generation(&user)? != code.generation {
-            return Err(invalid_grant());
-        }
-        require_assurance(&user, &source)?;
-        let subject = Uuid::parse_str(&code.user_id).map_err(|_| invalid_grant())?;
-        let access_token = format!("{USERINFO_PREFIX}{}", generate_random_token());
-        let federation_grant = generate_random_token();
-        let now = Utc::now();
-        let id_token = crate::crypto::jwt::generate_browser_sso_id_token(
-            &state.jwt_keys,
-            &state.config.jwt_issuer,
-            &subject,
-            id,
-            &code.nonce,
-            &access_token,
-            TOKEN_TTL,
-        )?;
-        state
-            .db
-            .collection::<Grant>(GRANTS)
-            .insert_one(Grant {
-                hash: hash_token(&federation_grant),
-                client_id: id.to_owned(),
-                client_revision: client.revision,
-                source_session_id: code.source_session_id,
-                user_id: code.user_id,
-                generation: code.generation,
-                userinfo_hash: hash_token(&access_token),
-                userinfo_expires_at: bson::DateTime::from_chrono(
-                    now + Duration::seconds(TOKEN_TTL),
-                ),
-                expires_at: bson::DateTime::from_chrono(
-                    now + Duration::seconds(super::token_service::SESSION_TTL_SECS + 600),
-                ),
-                revoked: false,
+                super::erasure_admission::fence_in_session(&state.db, &code.user_id, tx).await?;
+                fence_consent(
+                    &state.db,
+                    tx,
+                    &code.user_id,
+                    id,
+                    code.protected_consent.as_ref(),
+                )
+                .await?;
+                let user = state
+                    .db
+                    .collection::<Document>(USERS)
+                    .find_one_and_update(
+                        active_person(&code.user_id),
+                        doc! {"$inc": {"browser_sso_issuance_fence": 1_i64}},
+                    )
+                    .session(&mut *tx)
+                    .return_document(ReturnDocument::After)
+                    .await?
+                    .ok_or_else(invalid_grant)?;
+                let source = state
+                    .db
+                    .collection::<Session>(SESSIONS)
+                    .find_one_and_update(
+                        source_filter(&code.source_session_id, &code.user_id),
+                        doc! {"$inc": {"browser_sso_issuance_fence": 1_i64}},
+                    )
+                    .session(&mut *tx)
+                    .await?
+                    .ok_or_else(invalid_grant)?;
+                if account_generation(&user)? != code.generation {
+                    return Err(invalid_grant());
+                }
+                require_assurance(&user, &source)?;
+                let subject = Uuid::parse_str(&code.user_id).map_err(|_| invalid_grant())?;
+                let access_token = format!("{USERINFO_PREFIX}{}", generate_random_token());
+                let federation_grant = generate_random_token();
+                let now = Utc::now();
+                let id_token = crate::crypto::jwt::generate_browser_sso_id_token(
+                    &state.jwt_keys,
+                    &state.config.jwt_issuer,
+                    &subject,
+                    id,
+                    &code.nonce,
+                    &access_token,
+                    TOKEN_TTL,
+                )?;
+                state
+                    .db
+                    .collection::<Grant>(GRANTS)
+                    .insert_one(Grant {
+                        hash: hash_token(&federation_grant),
+                        client_id: (*id).to_owned(),
+                        client_revision: client.revision.clone(),
+                        source_session_id: code.source_session_id,
+                        user_id: code.user_id,
+                        generation: code.generation,
+                        protected_consent: code.protected_consent,
+                        userinfo_hash: hash_token(&access_token),
+                        userinfo_expires_at: bson::DateTime::from_chrono(
+                            now + Duration::seconds(TOKEN_TTL),
+                        ),
+                        expires_at: bson::DateTime::from_chrono(
+                            now + Duration::seconds(super::token_service::SESSION_TTL_SECS + 600),
+                        ),
+                        revoked: false,
+                    })
+                    .session(&mut *tx)
+                    .await?;
+                Ok(RestrictedTokens {
+                    access_token,
+                    token_type: "Bearer".into(),
+                    expires_in: TOKEN_TTL,
+                    id_token,
+                    scope: "openid".into(),
+                    federation_grant,
+                })
             })
-            .session(&mut tx)
-            .await?;
-        Ok(RestrictedTokens {
-            access_token,
-            token_type: "Bearer".into(),
-            expires_in: TOKEN_TTL,
-            id_token,
-            scope: "openid".into(),
-            federation_grant,
-        })
-    }
-    .await;
-    match result {
-        Ok(tokens) => {
-            super::transaction_service::commit(&mut tx).await?;
-            Ok(tokens)
-        }
-        Err(error) => {
-            tx.abort_transaction().await?;
-            Err(error)
-        }
-    }
+        },
+    )
+    .await
 }
 
 async fn grant_is_live(db: &Database, client: &Registration, grant: &Grant) -> AppResult<bool> {
@@ -459,6 +542,19 @@ async fn grant_is_live(db: &Database, client: &Registration, grant: &Grant) -> A
         || grant.expires_at <= bson::DateTime::now()
     {
         return Ok(false);
+    }
+    match super::consent_service::validate_protected_reference(
+        db,
+        &grant.user_id,
+        &grant.client_id,
+        "openid",
+        grant.protected_consent.as_ref(),
+    )
+    .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(AppError::Conflict(_)) => return Ok(false),
+        Err(error) => return Err(error),
     }
     let user = db
         .collection::<Document>(USERS)
@@ -530,6 +626,10 @@ pub async fn revoke_source(
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "browser_sso_provider_tests.rs"]
+mod regression_tests;
 
 #[cfg(test)]
 mod tests {

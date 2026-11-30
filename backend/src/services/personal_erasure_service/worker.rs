@@ -1695,7 +1695,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(5));
+        assert_eq!(
+            repaired.get_i32("local_inventory_revision"),
+            Ok(super::local::LOCAL_INVENTORY_REVISION as i32)
+        );
         assert!(!reconcile_completed_once(&state).await.unwrap());
         db.drop().await.unwrap();
     }

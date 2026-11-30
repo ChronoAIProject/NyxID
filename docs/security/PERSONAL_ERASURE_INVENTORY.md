@@ -16,8 +16,8 @@ reuse any existing index whose first key is the erasure owner predicate and
 add only the audited gaps below. The names are stable, so a rolling deploy
 can run old and new replicas against the same database. These indexes support
 bounded owner scans for account erasure and the pre-job orphan sweep; they do
-not change retention or ownership decisions. The manifest adds 17 indexes, comprising
-14 stream indexes, the group-message author index used for attribution
+not change retention or ownership decisions. The manifest includes the three Browser SSO owner indexes listed below,
+the stream indexes, the group-message author index used for attribution
 redaction, and the two specialist access-list indexes. The reply delivery index on `{user_id:1, inbound_message_id:1}` already covers owner erasure.
 
 Each row below is a real missing prefix on a collection that grows with
@@ -58,6 +58,9 @@ that collection has no such field. An already deployed extra index is left
 untouched.
 
 ```javascript
+db.browser_sso_codes.createIndex({"user_id": 1}, {name: "personal_erasure_owner_browser_sso_codes_user_id"});
+db.browser_sso_enrollments.createIndex({"user_id": 1}, {name: "personal_erasure_owner_browser_sso_enrollments_user_id"});
+db.browser_sso_grants.createIndex({"user_id": 1}, {name: "personal_erasure_owner_browser_sso_grants_user_id"});
 db.assistant_agents.createIndex({"org_maintainer_user_ids": 1}, {name: "personal_erasure_owner_assistant_agents_org_maintainer_user_ids"});
 db.assistant_agents.createIndex({"org_user_ids": 1}, {name: "personal_erasure_owner_assistant_agents_org_user_ids"});
 db.assistant_group_mention_notifications.createIndex({"user_id": 1}, {name: "personal_erasure_owner_assistant_group_mention_notifications_user_id"});
@@ -905,3 +908,24 @@ days. The census uses them to reconcile updates and deletes at its witnessed
 cut. The personal-data registry classifies them as retained erasure
 bookkeeping and excludes them from personal export. The generation and every
 staged partition share an `expires_at` TTL index.
+
+## Browser SSO data
+
+| Collection | Ownership and erasure | Export and retention |
+| --- | --- | --- |
+| `browser_auth_migrations` | Deployment cutover marker; no personal owner. Retained across erasure and restarts. | Excluded as deployment configuration. |
+| `browser_sso_clients` | Operator registration, callback, credential hash and revision; no personal owner. | Excluded as deployment configuration. |
+| `browser_sso_transactions` | Anonymous state before a person is identified. | Five-minute feature TTL; browser binding, nonce and PKCE verifier are excluded. |
+| `browser_sso_codes` | Exact issuer `user_id`; local inventory removes authorization proofs. | Two-minute TTL; excluded as credential material. |
+| `browser_sso_grants` | Exact issuer `user_id`; local inventory removes issued grants. | Absolute session lifetime plus ten minutes; safe security metadata only, excluding proof and UserInfo hashes. |
+| `browser_sso_enrollments` | Exact local `user_id`; local inventory permanently removes the issuer/subject identity link, including mappings left after a session expires. | Safe account identity metadata only; no TTL. |
+
+The three personal collections have awaited `user_id` prefix indexes through
+`personal_erasure_service::ensure_startup_indexes`. Enrollment creation, code
+issuance, redemption and local session/MFA issuance take the persistent personal
+write-admission fence in the same transaction as their writes. Erasure acceptance
+closes that fence permanently; a held writer cannot recreate rows after cleanup
+or source deletion. Enrollment removal conflicts with local session admission on
+the exact enrollment revision. Unrelated people and adjacent upstream subjects
+are retained. Local inventory revision 6 covers these stores, and the production
+source scan includes all six collections.

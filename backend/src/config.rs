@@ -1377,7 +1377,9 @@ impl AppConfig {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(3001),
             frontend_url: env::var("FRONTEND_URL")
-                .unwrap_or_else(|_| "http://localhost:3000".to_string()),
+                .unwrap_or_else(|_| "http://localhost:3000".to_string())
+                .trim_end_matches('/')
+                .to_owned(),
             cors_allowed_origins: env::var("CORS_ALLOWED_ORIGINS")
                 .unwrap_or_default()
                 .split(',')

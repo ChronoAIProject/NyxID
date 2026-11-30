@@ -37,6 +37,8 @@ The existing ordinary exchange generates both an API access token and a refresh 
 
 Public registration and client edits must never opt into or remove this restriction. Bind every code to this client, callback and policy at issue and redemption so a staged rollout cannot send it through the ordinary exchange. Keep production signing keys, session storage and MongoDB credentials exclusively in production. [Current code exchange](../../backend/src/services/oauth_service.rs) · [Token response and grants](../../backend/src/handlers/oauth.rs)
 
+Restricted codes and grants also retain the exact protected production consent revision approved by the person. Transactional issuance and redemption, live UserInfo/status checks, disconnect and regrant follow the [restricted issuer consent contract](../BROWSER_SSO_OPERATIONS.md#configure-the-restricted-issuer-client).
+
 ### 3. Bind the callback to the initiating browser
 
 Staging creates a short-lived server-side transaction with random state, nonce and PKCE verifier, bound to a short-lived staging transaction cookie using the `__Host-` prefix, `Path=/`, `HttpOnly`, `Secure`, `SameSite=Lax` and no `Domain`. Only the prefixed binding is accepted by the callback. Use an exact registered callback and a validated local destination after login. Consume the transaction once, atomically, and redeem the code on the backend with client authentication.

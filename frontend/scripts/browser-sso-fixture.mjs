@@ -40,6 +40,12 @@ function run(command, args, options = {}) {
 }
 const docker = (...args) => run("docker", [...dockerArgs, ...args]);
 const dockerHost = () => process.env.NYXID_SSO_DOCKER_HOST ?? "host.docker.internal";
+function databaseValue(env, expression) {
+  const target = new URL(env.DATABASE_URL);
+  target.hostname = dockerHost();
+  return JSON.parse(docker("run", "--rm", "mongo:8.0", "mongosh", target.href,
+    "--quiet", "--eval", `JSON.stringify(${expression})`));
+}
 
 function totp(secret) {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -153,7 +159,8 @@ function deployment(label, publicUrl, apiUrl, issuer, port, internal) {
   run("openssl", ["pkey", "-in", privateKey, "-pubout", "-out", publicKey]);
   return {
     ...cleanEnv, RUST_MIN_STACK: "8388608", PORT: String(port), INTERNAL_BIND_ADDR: `127.0.0.1:${internal}`, DATABASE_URL: db.href,
-    FRONTEND_URL: publicUrl, BASE_URL: apiUrl, JWT_ISSUER: issuer, JWT_PRIVATE_KEY_PATH: privateKey,
+    FRONTEND_URL: publicUrl + (process.env.NYXID_SSO_FRONTEND_TRAILING_SLASH === "true" ? "/" : ""),
+    BASE_URL: apiUrl, JWT_ISSUER: issuer, JWT_PRIVATE_KEY_PATH: privateKey,
     JWT_PUBLIC_KEY_PATH: publicKey, ENCRYPTION_KEY: randomBytes(32).toString("hex"),
     EMAIL_AUTH_ENABLED: "true", NYXID_ADMIN_SETUP_SECRET: randomBytes(32).toString("hex"),
     TRUSTED_PROXY_IPS: "127.0.0.1", POSTHOG_ENABLED: "false",
@@ -232,16 +239,33 @@ try {
 
   const clientId = randomUUID();
   const secret = password();
+  const provisionEnv = { SSO_PROVISION_CLIENT_SECRET: secret,
+    SSO_PROVISION_REDIRECT_URI: `${rpUrl}/api/v1/auth/browser-sso/callback` };
+  for (const [env, diagnostic] of [
+    [{ ...providerEnv, ...provisionEnv, SSO_RESTRICTED_CLIENT_ID: clientId }, "Browser SSO requires BROWSER_COOKIE_ISOLATION"],
+    [{ ...providerEnv, ...provisionEnv, SSO_RESTRICTED_CLIENT_ID: clientId, BROWSER_COOKIE_ISOLATION: "true", FRONTEND_URL: "http://invalid.example.test" },
+      "Browser cookie isolation requires an HTTPS FRONTEND_URL"],
+  ]) {
+    const rejected = spawnSync(backend, ["browser-sso-client"], { cwd: scratch, env, encoding: "utf8" });
+    assert.notEqual(rejected.status, 0, "Fresh DB SSO requires valid explicit cookie-isolation opt-in");
+    assert.ok(rejected.stderr?.includes(diagnostic), `Fresh configuration fails at the expected validation: ${diagnostic}`);
+    assert.equal(databaseValue(providerEnv, "db.browser_auth_migrations.countDocuments({})"), 0);
+    assert.equal(databaseValue(providerEnv, "db.encryption_key_lifecycle.countDocuments({'initializing.0':{$exists:true}})"), 0);
+  }
   Object.assign(providerEnv, { BROWSER_COOKIE_ISOLATION: "true", SSO_RESTRICTED_CLIENT_ID: clientId, BROWSER_LEGACY_COOKIE_DOMAINS: site });
   run(backend, ["browser-sso-client"], { env: { ...providerEnv, SSO_PROVISION_CLIENT_SECRET: secret,
     SSO_PROVISION_REDIRECT_URI: `${rpUrl}/api/v1/auth/browser-sso/callback` } });
+  assert.equal(databaseValue(providerEnv, "db.browser_auth_migrations.countDocuments({})"), 0,
+    "Provisioning prepares the client without activating browser cutover");
+  assert.equal(databaseValue(providerEnv, `db.sessions.countDocuments({token_hash:${JSON.stringify(createHash("sha256").update(legacyCookie).digest("hex"))}})`), 1,
+    "Provisioning preserves the live legacy browser digest");
   let provider = startBackend("provider", providerEnv);
   await healthy(providerPort, provider);
 
   Object.assign(rpEnv, { BROWSER_COOKIE_ISOLATION: "true", SSO_UPSTREAM_ISSUER: providerIssuer,
     SSO_UPSTREAM_BROWSER_ORIGIN: providerUrl, SSO_UPSTREAM_CA_FILE: ca,
     SSO_STATUS_MAX_AGE_SECS: "1", SSO_CLIENT_ID: clientId, SSO_CLIENT_SECRET: secret });
-  const rp = startBackend("rp", rpEnv);
+  let rp = startBackend("rp", rpEnv);
   await healthy(rpPort, rp);
   const admin = { email: `rp-admin-${id}@example.test`, password: password() };
   const rpAdminId = await setupAdmin(rpPort, rpHost, admin, rpEnv);
@@ -249,6 +273,19 @@ try {
   const rpId = (await (await api(rpPort, rpHost, "/api/v1/admin/users", "POST", { ...rpUser, role: "user" },
     { Authorization: `Bearer ${adminTokens.access_token}` })).json()).id;
   run(backend, ["browser-sso-enroll", "--subject", providerId, "--user", rpId], { env: rpEnv });
+  for (const env of [providerEnv, rpEnv]) {
+    assert.equal(databaseValue(env, "db.encryption_key_lifecycle.countDocuments({'initializing.0':{$exists:true}})"), 0);
+  }
+  // Full binary restarts retain configured roles while removing only the flag.
+  // Existing DB markers must resolve effective isolation before role validation.
+  await Promise.all([stopBackend(provider), stopBackend(rp)]);
+  const providerRestart = { ...providerEnv };
+  const rpRestart = { ...rpEnv };
+  delete providerRestart.BROWSER_COOKIE_ISOLATION;
+  delete rpRestart.BROWSER_COOKIE_ISOLATION;
+  provider = startBackend("provider", providerRestart);
+  rp = startBackend("rp", rpRestart);
+  await Promise.all([healthy(providerPort, provider), healthy(rpPort, rp)]);
 
   const createPerson = async (port, host, bearer, user, role = "user") =>
     (await (await api(port, host, "/api/v1/admin/users", "POST", { ...user, role },
@@ -272,13 +309,19 @@ try {
   run(backend, ["browser-sso-enroll", "--subject", mfaProviderId, "--user", mfaLocalId], { env: rpEnv });
 
   const controlKey = password();
+  const tenantClocks = new Map();
   async function control(req, res) {
     if (req.method !== "POST" || req.headers.authorization !== `Bearer ${controlKey}`) {
       return res.writeHead(403).end();
     }
     const url = new URL(req.url, "http://127.0.0.1");
     const session = url.searchParams.get("session");
-    if (url.pathname === "/expire-provider" || url.pathname === "/expire-rp" || url.pathname === "/delete-provider-session") {
+    if (url.pathname === "/advance-tenant-clock" || url.pathname === "/advance-second-tenant-clock") {
+      const origin = url.pathname === "/advance-tenant-clock" ? tenant : secondTenant;
+      const clock = tenantClocks.get(origin);
+      if (!clock) return res.writeHead(409).end();
+      clock.offset += 60 * 60 * 1000;
+    } else if (url.pathname === "/expire-provider" || url.pathname === "/expire-rp" || url.pathname === "/delete-provider-session") {
       if (!session || !/^[a-f0-9-]{36}$/.test(session)) return res.writeHead(400).end();
       const isRelyingParty = url.pathname === "/expire-rp";
       const target = new URL(isRelyingParty ? rpEnv.DATABASE_URL : providerEnv.DATABASE_URL);
@@ -329,7 +372,10 @@ try {
       scope: "openid", token_endpoint_auth_method: "none", grant_types: ["authorization_code"],
       response_types: ["code"],
     })).json();
+    const clock = { offset: 0 };
+    tenantClocks.set(tenantOrigin, clock);
     const tenantServer = createTenant({
+      now: () => Date.now() + clock.offset,
       origin: tenantOrigin, api: providerApi, authorization: authorize, clientId: registration.client_id,
       ca: readFileSync(ca), popupJs: sdk("tenant-popup.js"), servicesJs: sdk("services.js"), webhooksJs: sdk("webhooks.js"),
     }, sdk("index.js"));

@@ -11,7 +11,7 @@ use axum::{
 use mongodb::{
     Collection, Database,
     bson::{Document, doc},
-    options::{ReadConcern, WriteConcern},
+    options::WriteConcern,
 };
 use url::Url;
 
@@ -22,32 +22,73 @@ pub(crate) const SESSION_COOKIE: &str = "__Host-nyx_session";
 const SESSIONS: &str = crate::models::session::COLLECTION_NAME;
 const MIGRATION: &str = "browser-session-isolation-v1";
 
+/// Read-only effective configuration resolution, before lifecycle admission.
+pub async fn resolve_configuration(
+    db: &Database,
+    config: &mut AppConfig,
+) -> AppResult<Option<Document>> {
+    let db = crate::services::transaction_service::durable_database(db);
+    let marker = db
+        .collection::<Document>("browser_auth_migrations")
+        .find_one(doc! {"_id": MIGRATION})
+        .await?;
+    apply_marker(config, marker.as_ref())?;
+    // A missing flag is allowed only when the database supplies durable opt-in.
+    // Validate fresh opt-in before any marker or key initialization is written.
+    config.browser_sso.validate(config);
+    Ok(marker)
+}
+
+fn apply_marker(config: &mut AppConfig, marker: Option<&Document>) -> AppResult<()> {
+    if let Some(marker) = marker {
+        config.browser_sso.cutover_at = Some(*marker.get_datetime("cutover_at").map_err(|_| {
+            crate::errors::AppError::Internal("Invalid browser cutover marker".into())
+        })?);
+        config.browser_sso.isolated_cookies = true;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub async fn initialize(db: &Database, config: &mut AppConfig) -> AppResult<()> {
-    let migrations: Collection<Document> = db.collection_with_options(
-        "browser_auth_migrations",
-        mongodb::options::CollectionOptions::builder()
-            .write_concern(WriteConcern::majority())
-            .read_concern(ReadConcern::majority())
-            .build(),
-    );
-    if config.browser_sso.isolated_cookies {
-        migrations
-            .update_one(
+    let marker = resolve_configuration(db, config).await?;
+    initialize_resolved(db, config, marker).await
+}
+
+/// Serving startup only. Provisioning commands must never activate cutover.
+pub async fn initialize_resolved(
+    db: &Database,
+    config: &mut AppConfig,
+    mut marker: Option<Document>,
+) -> AppResult<()> {
+    let db = crate::services::transaction_service::durable_database(db);
+    let migrations: Collection<Document> = db.collection("browser_auth_migrations");
+    if !config.browser_sso.isolated_cookies {
+        // Activation by another process during startup must still be observed.
+        marker = migrations.find_one(doc! {"_id": MIGRATION}).await?;
+        apply_marker(config, marker.as_ref())?;
+        if marker.is_none() {
+            return Ok(());
+        }
+        config.browser_sso.validate(config);
+    }
+    if marker.is_none() {
+        marker = migrations
+            .find_one_and_update(
                 doc! {"_id": MIGRATION},
                 doc! {"$setOnInsert": {"cutover_at": bson::DateTime::now()}},
             )
             .upsert(true)
+            .return_document(mongodb::options::ReturnDocument::After)
             .await?;
     }
-    let Some(marker) = migrations.find_one(doc! {"_id": MIGRATION}).await? else {
-        return Ok(());
-    };
+    let marker = marker.ok_or_else(|| {
+        crate::errors::AppError::Internal("Missing browser cutover marker".into())
+    })?;
     let cutover = *marker
         .get_datetime("cutover_at")
         .map_err(|_| crate::errors::AppError::Internal("Invalid browser cutover marker".into()))?;
-    config.browser_sso.isolated_cookies = true;
     config.browser_sso.cutover_at = Some(cutover);
-    config.browser_sso.validate(config);
 
     if !marker.contains_key("retired_at") {
         // Preserve the session IDs and lifetimes used by programmatic JWTs.
@@ -464,6 +505,124 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn read_only_resolution_preserves_provisioning_and_rejects_bad_fresh_configuration() {
+        use futures::FutureExt;
+        use std::panic::AssertUnwindSafe;
+        let db = crate::test_utils::connect_test_database("browser_cookie_prepare")
+            .await
+            .unwrap();
+        let mut config = crate::test_utils::test_app_config();
+        config.frontend_url = "https://browser.example.test/".into();
+        config.base_url = "https://api.example.test".into();
+        config.jwt_issuer = "https://issuer.example.test".into();
+        config.browser_sso.isolated_cookies = true;
+        config.browser_sso.restricted_client_id = Some(uuid::Uuid::new_v4().to_string());
+        let legacy = crate::services::token_service::create_session(
+            &db,
+            &uuid::Uuid::new_v4().to_string(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let before = db
+            .collection::<Document>(SESSIONS)
+            .find_one(doc! {"_id": &legacy.session_id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            resolve_configuration(&db, &mut config)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.collection::<Document>("browser_auth_migrations")
+                .find_one(doc! {})
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.collection::<Document>(SESSIONS)
+                .find_one(doc! {"_id": &legacy.session_id})
+                .await
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        let valid = config.clone();
+        for case in 0..3 {
+            let mut bad = valid.clone();
+            match case {
+                0 => bad.browser_sso.isolated_cookies = false,
+                1 => bad.frontend_url = "http://browser.example.test".into(),
+                _ => bad.cookie_domain = Some(".example.test".into()),
+            }
+            assert!(
+                AssertUnwindSafe(resolve_configuration(&db, &mut bad))
+                    .catch_unwind()
+                    .await
+                    .is_err()
+            );
+            assert!(
+                db.collection::<Document>("browser_auth_migrations")
+                    .find_one(doc! {})
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn simultaneous_cutovers_share_the_committed_marker_and_restore_configured_roles() {
+        let db = crate::test_utils::connect_test_database("browser_cookie_race")
+            .await
+            .unwrap();
+        let mut first = crate::test_utils::test_app_config();
+        first.frontend_url = "https://browser.example.test/".into();
+        first.base_url = "https://api.example.test".into();
+        first.jwt_issuer = "https://issuer.example.test".into();
+        first.browser_sso.isolated_cookies = true;
+        first.browser_sso.restricted_client_id = Some(uuid::Uuid::new_v4().to_string());
+        let mut second = first.clone();
+        let a = resolve_configuration(&db, &mut first).await.unwrap();
+        let b = resolve_configuration(&db, &mut second).await.unwrap();
+        assert!(a.is_none() && b.is_none());
+        let (a, b) = tokio::join!(
+            initialize_resolved(&db, &mut first, a),
+            initialize_resolved(&db, &mut second, b)
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(first.browser_sso.cutover_at, second.browser_sso.cutover_at);
+        first.browser_sso.isolated_cookies = false;
+        first.browser_sso.cutover_at = None;
+        initialize(&db, &mut first).await.unwrap();
+        assert_eq!(first.browser_sso.cutover_at, second.browser_sso.cutover_at);
+        assert!(first.browser_sso.isolated_cookies);
+        // Repeat with a configured RP; its local user roles come from USERS.
+        first.browser_sso.restricted_client_id = None;
+        first.browser_sso.isolated_cookies = false;
+        first.browser_sso.upstream = Some(crate::config::browser_sso::Upstream {
+            issuer: "https://upstream.example.test".into(),
+            browser_origin: Url::parse("https://upstream.example.test").unwrap(),
+            client_id: uuid::Uuid::new_v4().to_string(),
+            client_secret: zeroize::Zeroizing::new(
+                "synthetic-client-secret-at-least-32-bytes".into(),
+            ),
+            status_max_age_secs: 300,
+            http: reqwest::Client::new(),
+        });
+        initialize(&db, &mut first).await.unwrap();
+        assert!(first.browser_sso.isolated_cookies);
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]

@@ -56,6 +56,74 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 }
 
 #[tokio::test]
+async fn concurrent_browser_sso_enrollment_and_real_erasure_leave_no_identity_orphan() {
+    use crate::config::browser_sso::Upstream;
+    use crate::services::browser_sso_rp;
+    let db = crate::test_utils::connect_test_database("erase_browser_sso_enrollment")
+        .await
+        .unwrap();
+    let owner = uuid::Uuid::new_v4();
+    let adjacent = uuid::Uuid::new_v4();
+    for id in [owner, adjacent] {
+        db.collection::<User>(USERS)
+            .insert_one(test_user(&id.to_string(), UserType::Person))
+            .await
+            .unwrap();
+    }
+    let mut state = test_app_state(db.clone());
+    state.config.browser_sso.upstream = Some(Upstream {
+        issuer: "https://synthetic-issuer.example.test".into(),
+        browser_origin: url::Url::parse("https://synthetic-issuer.example.test").unwrap(),
+        client_id: uuid::Uuid::new_v4().to_string(),
+        client_secret: zeroize::Zeroizing::new("synthetic-client-secret-at-least-32-bytes".into()),
+        status_max_age_secs: 300,
+        http: reqwest::Client::new(),
+    });
+    browser_sso_rp::initialize(&db, &state.config)
+        .await
+        .unwrap();
+    let subject = uuid::Uuid::new_v4();
+    let neighbor_subject = uuid::Uuid::new_v4();
+    browser_sso_rp::enroll(&db, &state.config, neighbor_subject, adjacent, false)
+        .await
+        .unwrap();
+    let adjacent_before = db
+        .collection::<Document>(browser_sso_rp::ENROLLMENTS)
+        .find_one(doc! {"user_id": adjacent.to_string()})
+        .await
+        .unwrap()
+        .unwrap();
+    let owner_id = owner.to_string();
+    let (_, deletion) = tokio::join!(
+        browser_sso_rp::enroll(&db, &state.config, subject, owner, false),
+        accept(&db, &owner_id, &owner_id, None),
+    );
+    deletion.unwrap();
+    until_source_removed(&state, &owner_id).await;
+    assert!(
+        db.collection::<Document>(browser_sso_rp::ENROLLMENTS)
+            .find_one(doc! {"user_id": &owner_id})
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        browser_sso_rp::enroll(&db, &state.config, subject, owner, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.collection::<Document>(browser_sso_rp::ENROLLMENTS)
+            .find_one(doc! {"user_id": adjacent.to_string()})
+            .await
+            .unwrap()
+            .unwrap(),
+        adjacent_before
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn p2_2_quick_access_is_erased_with_the_person_without_changing_a_bystander() {
     let (db, owner) = tests::fixture().await;
     let other = uuid::Uuid::new_v4().to_string();
@@ -1854,6 +1922,18 @@ async fn accepted_worker_erases_independent_multidomain_graph_and_retains_shared
     let mut removed = Vec::<(&str, bson::Bson)>::new();
     for (collection, mut row) in [
         (
+            "browser_sso_enrollments",
+            doc! {"_id":"cross-environment-enrollment","user_id":&owner,"issuer":"https://synthetic-issuer.test","subject":"synthetic-subject","revision":"synthetic-revision"},
+        ),
+        (
+            "browser_sso_codes",
+            doc! {"_id":"synthetic-code-hash","user_id":&owner,"source_session_id":"synthetic-source","expires_at":bson::DateTime::now()},
+        ),
+        (
+            "browser_sso_grants",
+            doc! {"_id":"synthetic-grant-hash","user_id":&owner,"source_session_id":"synthetic-source","revoked":false,"expires_at":bson::DateTime::now()},
+        ),
+        (
             "async_service_operation_artifacts",
             doc! {"_id":"pending-file","user_id":&owner,"conversation_id":"deleted-thread","data_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:vec![1,2,3]}},
         ),
@@ -2010,6 +2090,18 @@ async fn accepted_worker_erases_independent_multidomain_graph_and_retains_shared
         .unwrap();
     db.collection::<Document>("durable_operation_executions").insert_one(doc! {"_id":"never-dispatched","user_id":&owner,"grant_id":"durable-grant","status":"reserved","request_digest":"personal-request"}).await.unwrap();
     let retained = [
+        (
+            "browser_sso_enrollments",
+            doc! {"_id":"adjacent-enrollment","user_id":&other,"issuer":"https://synthetic-issuer.test","subject":"adjacent-subject","revision":"adjacent-revision"},
+        ),
+        (
+            "browser_sso_codes",
+            doc! {"_id":"adjacent-code-hash","user_id":&other},
+        ),
+        (
+            "browser_sso_grants",
+            doc! {"_id":"adjacent-grant-hash","user_id":&other},
+        ),
         (
             "consent_revocation_fences",
             doc! {"_id":format!("{other}:revoked-app"),"user_id":&other,"client_id":"revoked-app","revoked_at":bson::DateTime::now(),"version":uuid::Uuid::new_v4().to_string()},

@@ -31,8 +31,8 @@ use crate::{
 
 use super::{browser_sso_provider as provider, token_service};
 
-const TRANSACTIONS: &str = "browser_sso_transactions";
-const ENROLLMENTS: &str = "browser_sso_enrollments";
+pub(crate) const TRANSACTIONS: &str = "browser_sso_transactions";
+pub(crate) const ENROLLMENTS: &str = "browser_sso_enrollments";
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 pub const TRANSACTION_TTL: i64 = 300;
 pub const METHOD: &str = "browser_sso";
@@ -189,18 +189,20 @@ pub async fn enroll(
             Err(provider::denied())
         };
     }
-    let local = db
-        .collection::<User>(USERS)
-        .find_one(doc! {"_id": &user_id, "is_active": true})
-        .await?
-        .filter(|user| user.user_type.is_person())
-        .ok_or_else(provider::denied)?;
-    // A repeated enrollment of the same pair preserves the live generation.
-    // Moving an existing mapping requires deliberate removal followed by insert.
-    enrollments(db).update_one(doc! {"_id": &id, "user_id": &local.id}, doc! {
-        "$setOnInsert": {"issuer": &upstream.issuer, "subject": &subject, "revision": Uuid::new_v4().to_string()}
-    }).upsert(true).write_concern(WriteConcern::majority()).await?;
-    Ok(())
+    super::transaction_service::run_db_only(db, &(db, upstream, id, user_id, subject), |tx, context| Box::pin(async move {
+        let (db, upstream, id, user_id, subject) = context;
+        super::erasure_admission::fence_in_session(db, user_id, tx).await?;
+        if db.collection::<Document>(USERS).update_one(
+            provider::active_person(user_id), doc! {"$inc": {"browser_sso_issuance_fence": 1_i64}},
+        ).session(&mut *tx).await?.matched_count != 1 {
+            return Err(provider::denied());
+        }
+        // Repeating the same pair preserves its revision. Reassignment requires removal.
+        enrollments(db).update_one(doc! {"_id": id, "user_id": user_id}, doc! {
+            "$setOnInsert": {"issuer": &upstream.issuer, "subject": subject, "revision": Uuid::new_v4().to_string()}
+        }).upsert(true).session(tx).await?;
+        Ok(())
+    })).await
 }
 
 fn safe_destination(origin: &str, destination: Option<&str>) -> Option<String> {
@@ -420,6 +422,7 @@ pub async fn fence_local_admission(
     mfa_enabled: bool,
     binding: &Federation,
 ) -> AppResult<()> {
+    super::erasure_admission::fence_in_session(db, user, txn).await?;
     if enrollments(db)
         .update_one(
             enrollment_filter(binding, user),

@@ -8,7 +8,9 @@ const cookie = (req, name) => (req.headers.cookie ?? "").split(";").map((part) =
 
 export function createTenant(config, sdk) {
   const pending = new Map();
-  const sessions = new Set();
+  const sessions = new Map();
+  const now = config.now ?? Date.now;
+  const sessionTtlMs = config.sessionTtlMs ?? 60 * 60 * 1000;
   const callback = config.origin + "/callback";
   function token(form) {
     const body = new URLSearchParams(form).toString();
@@ -33,14 +35,25 @@ async function render() {
 }
 const attempt = document.body.dataset.attempt;
 if (attempt) notifyTenantLoginPopup(attempt);
-render();
 btn.onclick = () => {
+  fallback.hidden = true;
+  document.body.dataset.popupOutcome = "pending";
   const flow = openTenantLoginPopup("/start");
   if (flow.status === "blocked") {
+    document.body.dataset.popupOutcome = "blocked";
     fallback.hidden = false;
     fallback.onclick = flow.redirect;
-  } else flow.completion.then(render);
-};`;
+  } else {
+    btn.disabled = true;
+    flow.completion.then(async (outcome) => {
+      document.body.dataset.popupOutcome = outcome;
+      await render();
+      btn.disabled = false;
+    });
+  }
+};
+btn.disabled = false;
+render();`;
   return createServer(async (req, res) => {
     const url = new URL(req.url, config.origin);
     const receivedNyxCookie = (req.headers.cookie ?? "").split(";").some((part) =>
@@ -77,7 +90,7 @@ btn.onclick = () => {
           redirect_uri: callback, code_verifier: row.verifier, code: url.searchParams.get("code") });
         if (!accepted) return respond(401);
         const session = random();
-        sessions.add(session);
+        sessions.set(session, now() + sessionTtlMs);
         return respond(302, "", {
           Location: row.attempt ? "/?complete=" + row.attempt : "/",
           "Referrer-Policy": "no-referrer",
@@ -88,7 +101,13 @@ btn.onclick = () => {
         });
       }
       if (url.pathname === "/session") {
-        return respond(sessions.has(cookie(req, "__Host-tenant_session")) ? 204 : 401);
+        const session = cookie(req, "__Host-tenant_session");
+        const expires = sessions.get(session);
+        if (expires === undefined || expires <= now()) {
+          sessions.delete(session);
+          return respond(401);
+        }
+        return respond(204);
       }
       if (url.pathname === "/logout") {
         if (req.method !== "POST") return respond(405, "", { Allow: "POST" });
@@ -105,7 +124,7 @@ btn.onclick = () => {
       if (url.pathname === "/ui.js") return respond(200, ui, { "Content-Type": "text/javascript" });
       const attempt = url.searchParams.get("complete") ?? "";
       return respond(200, `<!doctype html><body data-attempt="${/^[a-f0-9-]{36}$/.test(attempt) ? attempt : ""}">
-        <main><button id="signin">Sign in with NyxID</button><button id="redirect" hidden>Continue in this tab</button>
+        <main><button id="signin" disabled>Sign in with NyxID</button><button id="redirect" hidden>Continue in this tab</button>
         <div id="status" role="status"></div></main><script type="module" src="/ui.js"></script></body>`,
       { "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer" });
     } catch {

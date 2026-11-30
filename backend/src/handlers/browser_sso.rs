@@ -6,7 +6,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
-use mongodb::options::WriteConcern;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -119,79 +118,79 @@ async fn finish(
     code: &str,
 ) -> AppResult<Response> {
     let (user, binding) = rp::exchange(state, row, code).await?;
-    let mut transaction = state.db.client().start_session().await?;
-    transaction
-        .start_transaction()
-        .write_concern(WriteConcern::majority())
-        .await?;
-    let result = async {
-        if user.mfa_enabled {
-            rp::fence_local_admission(&state.db, &mut transaction, &user.id, true, &binding)
+    // Discovery, code exchange and key retrieval happen once, outside retry.
+    // Only definite local DB aborts can replay local session/MFA issuance.
+    let ip = crate::mw::rate_limit::AuditIp::resolve(
+        headers,
+        Some(peer),
+        &state.config.trusted_proxy_ips,
+    )
+    .0;
+    let agent = super::auth::extract_user_agent(headers);
+    let response = crate::services::transaction_service::run_db_only(
+        &state.db,
+        &(state, &user, &binding, row, ip, agent),
+        |transaction, context| {
+            Box::pin(async move {
+                let (state, user, binding, row, ip, agent) = context;
+                if user.mfa_enabled {
+                    rp::fence_local_admission(&state.db, transaction, &user.id, true, binding)
+                        .await?;
+                    let secret = Zeroizing::new(generate_random_token());
+                    let pending = token_service::insert_mfa_pending_session_with_method(
+                        &state.db,
+                        &user.id,
+                        &token_service::mfa_challenge_hash(&secret, true),
+                        Some(rp::METHOD),
+                        Some(&mut *transaction),
+                    )
+                    .await?;
+                    rp::attach_binding(
+                        &state.db,
+                        crate::models::session::MFA_CHALLENGES,
+                        &pending,
+                        binding,
+                        transaction,
+                    )
+                    .await?;
+                    let destination = format!(
+                        "/login?mfa=required&return_to={}",
+                        urlencoding::encode(&row.destination)
+                    );
+                    let mut response = Redirect::to(&destination).into_response();
+                    append_set_cookie(
+                        response.headers_mut(),
+                        super::mfa::mfa_challenge_cookie(&secret, true, None),
+                    )?;
+                    return Ok(response);
+                }
+                let session = rp::create_session(
+                    state,
+                    &user.id,
+                    ip.as_deref(),
+                    agent.as_deref(),
+                    transaction,
+                    false,
+                    binding,
+                )
                 .await?;
-            let secret = Zeroizing::new(generate_random_token());
-            let pending = token_service::insert_mfa_pending_session_with_method(
-                &state.db,
-                &user.id,
-                &token_service::mfa_challenge_hash(&secret, true),
-                Some(rp::METHOD),
-                Some(&mut transaction),
-            )
-            .await?;
-            rp::attach_binding(
-                &state.db,
-                crate::models::session::MFA_CHALLENGES,
-                &pending,
-                &binding,
-                &mut transaction,
-            )
-            .await?;
-            let destination = format!(
-                "/login?mfa=required&return_to={}",
-                urlencoding::encode(&row.destination)
-            );
-            let mut response = Redirect::to(&destination).into_response();
-            append_set_cookie(
-                response.headers_mut(),
-                super::mfa::mfa_challenge_cookie(&secret, true, None),
-            )?;
-            return Ok(response);
-        }
-        let ip = crate::mw::rate_limit::AuditIp::resolve(
-            headers,
-            Some(peer),
-            &state.config.trusted_proxy_ips,
-        )
-        .0;
-        let agent = super::auth::extract_user_agent(headers);
-        let session = rp::create_session(
-            state,
-            &user.id,
-            ip.as_deref(),
-            agent.as_deref(),
-            &mut transaction,
-            false,
-            &binding,
-        )
-        .await?;
-        let mut response = Redirect::to(&row.destination).into_response();
-        apply_browser_session_cookies(response.headers_mut(), &session.session_token, true, None)?;
-        Ok(response)
-    }
-    .await;
-    match result {
-        Ok(response) => {
-            crate::services::transaction_service::commit(&mut transaction).await?;
-            tracing::info!(
-                mfa_required = user.mfa_enabled,
-                "Browser SSO first factor accepted"
-            );
-            Ok(response)
-        }
-        Err(error) => {
-            transaction.abort_transaction().await?;
-            Err(error)
-        }
-    }
+                let mut response = Redirect::to(&row.destination).into_response();
+                apply_browser_session_cookies(
+                    response.headers_mut(),
+                    &session.session_token,
+                    true,
+                    None,
+                )?;
+                Ok(response)
+            })
+        },
+    )
+    .await?;
+    tracing::info!(
+        mfa_required = user.mfa_enabled,
+        "Browser SSO first factor accepted"
+    );
+    Ok(response)
 }
 
 #[derive(Deserialize)]

@@ -77,7 +77,7 @@ list preserves existing behavior. Configure only domains you control; see
 
 | Variable | Default | Description |
 |---|---|---|
-| `BROWSER_COOKIE_ISOLATION` | `false` | Activate host-only browser cookies and permanently retire the old browser session namespace in this database. Requires HTTPS. |
+| `BROWSER_COOKIE_ISOLATION` | `false` | Opt in to host-only browser cookies on a fresh database. Serving startup persists the cutover; its durable marker keeps isolation active after this flag is removed. Requires HTTPS. |
 | `BROWSER_LEGACY_COOKIE_DOMAINS` | *(unset)* | Historical cookie domains on the browser host for expiration headers only. |
 | `SSO_RESTRICTED_CLIENT_ID` | *(unset)* | Activate an operator-provisioned restricted browser client on the issuer. |
 | `SSO_UPSTREAM_ISSUER` | *(unset)* | Exact HTTPS issuer for a relying-party deployment. |

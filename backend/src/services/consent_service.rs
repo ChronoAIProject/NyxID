@@ -991,7 +991,7 @@ pub async fn list_user_consent_displays(
     if !client_ids.is_empty() {
         let mut cursor = db
             .collection::<ClientName>(CLIENTS)
-            .find(doc! {"_id": {"$in": client_ids}})
+            .find(doc! {"_id": {"$in": &client_ids}})
             .projection(doc! {"_id": 1, "client_name": 1})
             .session(&mut session)
             .await?;
@@ -1000,6 +1000,27 @@ pub async fn list_user_consent_displays(
             .map_ok(|row| (row.id, row.client_name))
             .try_collect()
             .await?;
+        let missing_ids: Vec<_> = client_ids
+            .iter()
+            .filter(|id| !client_names.contains_key(**id))
+            .copied()
+            .collect();
+        if !missing_ids.is_empty() {
+            let mut cursor = db
+                .collection::<bson::Document>(super::browser_sso_provider::CLIENTS)
+                .find(doc! {"_id": {"$in": missing_ids}})
+                .projection(doc! {"_id": 1})
+                .session(&mut session)
+                .await?;
+            while let Some(row) = cursor.stream(&mut session).try_next().await? {
+                if let Ok(id) = row.get_str("_id") {
+                    client_names.insert(
+                        id.to_owned(),
+                        super::browser_sso_provider::DISPLAY_NAME.to_owned(),
+                    );
+                }
+            }
+        }
     }
 
     let service_ids: Vec<_> = consents

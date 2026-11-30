@@ -4,7 +4,7 @@ Each deployment issues a host-only `__Host-nyx_session` on its own HTTPS browser
 
 ## Prepare the browser origins
 
-Set `FRONTEND_URL` to the exact public HTTPS browser origin and keep `BASE_URL` and `JWT_ISSUER` set to the deployment's HTTPS API origin and issuer. The issuer must serve discovery at its advertised issuer URL. The frontend proxies `/api/`, `/oauth/`, discovery, and the verified node credential acceptance document and assets. Preserve the external authority, including any nondefault port. Overwrite forwarding headers at trusted ingress and audit any cookie rewriting there.
+Set `FRONTEND_URL` to the public HTTPS browser origin, with or without a trailing slash, and keep `BASE_URL` and `JWT_ISSUER` set to the deployment's HTTPS API origin and issuer. Browser sign-in, authorization, return and callback URLs use the same normalized origin. The issuer must serve discovery at its advertised issuer URL. The frontend proxies `/api/`, `/oauth/`, discovery, and the verified node credential acceptance document and assets. Preserve the external authority, including any nondefault port. Overwrite forwarding headers at trusted ingress and audit any cookie rewriting there.
 
 Register GitHub, Google, and Apple web callbacks on the browser origin. Retain the native API callbacks used by installed native clients. Apple web login requires the browser-origin POST callback and Secure transaction cookies with `SameSite=None`. Review cookie, query, Referer, and request-body redaction at the external ingress and analytics layers. The release canary should exercise the complete login, consent, callback, and return path on each browser origin.
 
@@ -17,7 +17,7 @@ Keep the relying party out of the issuer's credentialed CORS, CSRF, frontend ali
 3. On first activation the backend persists the cutover timestamp in `browser_auth_migrations` and replaces older session digests with a nonmatching value. The new browser hash namespace only accepts sessions created by isolated-cookie writers. Sign in again to receive a new cookie. Clearing an old cookie is browser cleanup. The durable marker and digest retirement enforce the cutoff on the server.
 4. In each environment, revoke any bearer or refresh tokens that could historically have been sent in a broadly scoped cookie. Determine the affected issuance cohorts from deployed versions and settings, including refresh tokens linked to sessions and sid-less refresh tokens. Revoke those cohorts through account/session security actions, and confirm older bearer tokens are unusable or past their maximum remaining lifetime. Notify affected users. Session digest retirement preserves the authority and expiry of unrelated CLI and mobile JWTs. Never reintroduce old writers against a cutover database.
 
-Browser cookie isolation remains enabled on a cutover database when the environment flag is removed. Keep the migration marker and all compatible browser routing in place during rollback. Loopback development uses the existing unprefixed cookie mode with an uncut database.
+Browser cookie isolation remains enabled on a cutover database when the environment flag is removed, including after a full process restart with a configured issuer or relying party. Startup reads the durable marker before validating the effective configuration. A fresh database requires explicit opt-in for either SSO role, and startup validates the HTTPS and cookie configuration before persisting a new marker. Keep the migration marker and all compatible browser routing in place during rollback. Loopback development uses the existing unprefixed cookie mode with an uncut database.
 
 ## Configure the restricted issuer client
 
@@ -28,6 +28,10 @@ nyxid-server browser-sso-client
 ```
 
 The runtime issuer only needs the client ID. Provisioning stores a secret hash in a dedicated registration collection. Running the same setup again preserves the registration revision. Changing the callback or credential invalidates existing codes and grants for that client. Regular app management and dynamic client registration use a separate collection. The restricted client can redeem an authorization code with PKCE S256 for subject-only OpenID Connect tokens. It cannot use refresh, token exchange, resources, or API scopes. The provider supports default, `none`, and `consent` prompts. The opaque access token is accepted only by the dedicated subject-only UserInfo path.
+
+The client and enrollment commands prepare configuration without activating cookie cutover or retiring browser sessions. They resolve and validate the effective cookie configuration before key lifecycle admission, and release their own initialization marker on either operation outcome. Activate cutover through serving startup only, after draining older browser writers.
+
+The approved production consent's exact protected identity and revision bind the code and resulting grant. Issuance and redemption transactionally fence the live consent, registration, person and source session; definite transaction conflicts use bounded retries, while uncertain commits retry only that commit. UserInfo and grant status require the same unexpired consent to retain `openid`. Disconnecting the staging entry in production's connected-app management revokes that consent. Regranting never revives old codes or grants, and legacy unbound records fail closed. Ordinary production logout or session expiry preserves the independent staging grant; consent expiry and revocation invalidate it within the relying party's bounded positive-status window.
 
 ## Configure the relying party
 
@@ -50,6 +54,8 @@ nyxid-server browser-sso-enroll --subject "$UPSTREAM_SUBJECT" --user "$STAGING_P
 ```
 
 Removal invalidates the enrolled identity immediately for staging requests. A later enrollment establishes a fresh binding. Upstream MFA does not satisfy local MFA. The pilot allows audited synchronous reads through federated sessions. Direct staging sign-in at `/login?direct=true&enable_email=true` supplies the ordinary staging session needed for other operations.
+
+Enrollment links, issuer codes and grants follow the [personal-erasure and export contract](security/PERSONAL_ERASURE_INVENTORY.md#browser-sso-data). Staging role and administrator decisions use the enrolled staging person only; upstream identity assertions supply no local roles.
 
 Normal logout and expiration affect only the local session. Issuer account disablement, administrative session revocation, and security revocation of an individual source device invalidate issued grants, including after source session cleanup. After the cache interval, the relying party requires fresh status and suspends affected access if the issuer is unreachable. The session retains its original absolute expiry and can resume on a valid status response.
 
@@ -75,4 +81,4 @@ NYXID_TEST_DATABASE_URL='mongodb://127.0.0.1:27017/?replicaSet=rs0' \
   node frontend/scripts/browser-sso-fixture.mjs
 ```
 
-Use `NYXID_SSO_DOCKER_CONTEXT` for an alternate local Docker context and `NYXID_CHROME_EXECUTABLE` for an installed Chrome. Set `NYXID_SSO_FIXTURE_SITE` to a second disposable `.test` site to repeat the configuration-portability run. The acceptance list also includes the deployed social applications, Apple POST callback, native clients, device approval, managed WhatsApp, and verified credential acceptance. Use isolated accounts and repeat the relevant provider-specific checks before each environment's cutover.
+Use `NYXID_SSO_DOCKER_CONTEXT` for an alternate local Docker context and `NYXID_CHROME_EXECUTABLE` for an installed Chrome. Set `NYXID_SSO_FIXTURE_SITE` to a second disposable `.test` site and `NYXID_SSO_FRONTEND_TRAILING_SLASH=true` to repeat the configuration-portability run with slash-terminated frontend configuration. The fixture verifies full binary restarts with the isolation flag removed, fresh-DB configuration refusal, provisioning without cutover, and automatic server-side tenant expiry while the other hosts retain their exact sessions. The test-only Apple callback regression uses a trusted local TLS provider and synthetic signed assertions through the full POST callback and session routes on two browser hosts. The acceptance list also includes the deployed social applications, native clients, device approval, managed WhatsApp, and verified credential acceptance. Use isolated accounts and repeat the relevant provider-specific checks before each environment's cutover.

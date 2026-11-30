@@ -163,6 +163,28 @@ async function signInTenant(page: Page, origin: string) {
   await expect(page.getByRole("status")).toHaveText("Signed in to tenant");
 }
 
+async function openTenantPopup(page: Page) {
+  await page.bringToFront();
+  const button = page.getByRole("button", { name: "Sign in with NyxID" });
+  await expect(button).toBeEnabled();
+  const evidence = async () => test.info().attach("tenant-popup-readiness", {
+    body: JSON.stringify(await page.evaluate(() => ({
+      origin: location.origin, path: location.pathname, visibility: document.visibilityState,
+      focused: document.hasFocus(), handlerAttached: typeof (document.querySelector("#signin") as HTMLButtonElement)?.onclick === "function",
+      disabled: (document.querySelector("#signin") as HTMLButtonElement)?.disabled,
+      outcome: document.body.dataset.popupOutcome ?? "ready",
+    }))), contentType: "application/json",
+  });
+  await evidence();
+  try {
+    const [popup] = await Promise.all([page.waitForEvent("popup"), button.click()]);
+    return popup;
+  } catch (error) {
+    await evidence();
+    throw error;
+  }
+}
+
 test("parent-domain cookie collision and independent direct logout on sibling hosts", async ({ page: prod, context }) => {
   const stage = await context.newPage();
   const legacyCookie = (value: string) => ({
@@ -415,23 +437,24 @@ test("tenant popup, redirect fallback, existing API URL, and cookie boundary", a
 
   await page.goto(f.tenant + "/");
   await expect(page.getByRole("status")).toHaveText("Signed out of tenant");
-  const cancelled = page.waitForEvent("popup");
-  await page.getByRole("button", { name: "Sign in with NyxID" }).click();
-  await (await cancelled).close();
+  await (await openTenantPopup(page)).close();
+  await expect(page.locator("body")).toHaveAttribute("data-popup-outcome", "cancelled");
+  await expect(page.getByRole("button", { name: "Sign in with NyxID" })).toBeEnabled();
   await expect(page.getByRole("status")).toHaveText("Signed out of tenant");
   expect(await page.evaluate(async () => (await fetch("/session")).headers.get("x-tenant-nyxid-cookie"))).toBe("false");
 
-  const opened = page.waitForEvent("popup");
-  await page.getByRole("button", { name: "Sign in with NyxID" }).click();
-  const popup = await opened;
+  const popup = await openTenantPopup(page);
   await consent(popup);
   await expect(page.getByRole("status")).toHaveText("Signed in to tenant");
   expect((await context.cookies(f.tenant)).some((cookie) => cookie.name === "__Host-tenant_session")).toBe(true);
   expect(await page.evaluate(async () => (await fetch("/session")).headers.get("x-tenant-nyxid-cookie"))).toBe("false");
 
   await page.goto(f.secondTenant + "/");
+  await page.bringToFront();
+  await expect(page.getByRole("button", { name: "Sign in with NyxID" })).toBeEnabled();
   await page.evaluate(() => { window.open = () => null; });
   await page.getByRole("button", { name: "Sign in with NyxID" }).click();
+  await expect(page.locator("body")).toHaveAttribute("data-popup-outcome", "blocked");
   await page.getByRole("button", { name: "Continue in this tab" }).click();
   await consent(page);
   await expect(page.getByRole("status")).toHaveText("Signed in to tenant");
@@ -493,11 +516,30 @@ test("tenant, production and staging sign-ins and logouts preserve the other app
   expect(await authenticatedCookie(tenantA)).toEqual(originalA);
   expect(await nyxSessions()).toEqual([originalProd, originalStage]);
 
+  // Only the fixture's server clock moves. Browser cookies and NyxID sessions
+  // keep their real absolute expiry; /session applies the tenant's own deadline.
+  await fixtureControl("advance-tenant-clock");
+  expect(await tenantA.evaluate(async () => (await fetch("/session")).status)).toBe(401);
+  await tenantA.reload();
+  await expect(tenantA.getByRole("status")).toHaveText("Signed out of tenant");
+  expect(await authenticatedCookie(tenantB)).toEqual(originalB);
+  expect(await nyxSessions()).toEqual([originalProd, originalStage]);
+  await signInTenant(tenantA, f.tenant);
+  const afterExpiryA = await authenticatedCookie(tenantA);
+  expect(afterExpiryA.digest).not.toBe(originalA.digest);
+  await fixtureControl("advance-second-tenant-clock");
+  expect(await tenantB.evaluate(async () => (await fetch("/session")).status)).toBe(401);
+  expect(await authenticatedCookie(tenantA)).toEqual(afterExpiryA);
+  expect(await nyxSessions()).toEqual([originalProd, originalStage]);
+  await signInTenant(tenantB, f.secondTenant);
+  const afterExpiryB = await authenticatedCookie(tenantB);
+  expect(afterExpiryB.digest).not.toBe(originalB.digest);
+
   expect(await tenantA.evaluate(async () => (await fetch("/logout", { method: "POST" })).status)).toBe(204);
   await tenantA.reload();
   await expect(tenantA.getByRole("status")).toHaveText("Signed out of tenant");
   expect((await context.cookies()).some((c) => c.name === tenantSessionCookie && c.domain === new URL(f.tenant).hostname)).toBe(false);
-  expect(await authenticatedCookie(tenantB)).toEqual(originalB);
+  expect(await authenticatedCookie(tenantB)).toEqual(afterExpiryB);
   expect(await nyxSessions()).toEqual([originalProd, originalStage]);
 
   await signInTenant(tenantA, f.tenant);

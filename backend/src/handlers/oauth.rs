@@ -804,7 +804,7 @@ pub async fn authorize(
             if is_browser_mode {
                 let error_url = format!(
                     "{}/error?code=invalid_request&message={}",
-                    state.config.frontend_url,
+                    state.config.frontend_url.trim_end_matches('/'),
                     urlencoding::encode(&rejection.body_text()),
                 );
                 return Ok(redirect_302(&error_url));
@@ -832,7 +832,7 @@ pub async fn authorize(
             let return_to = build_authorize_url(&state.config.frontend_url, &params);
             let login_url = format!(
                 "{}/login?return_to={}",
-                state.config.frontend_url,
+                state.config.frontend_url.trim_end_matches('/'),
                 urlencoding::encode(&return_to),
             );
             return Ok(redirect_302(&login_url));
@@ -997,14 +997,19 @@ async fn authorize_browser_sso(
             state,
             &user_id,
             params,
-            "NyxID staging",
+            browser_sso_provider::DISPLAY_NAME,
             "openid",
             &AppDefaultServiceHints::default(),
         )
         .await?;
         return Ok(redirect_302(&url));
     }
-    browser_sso_code_response(state, &auth, params, &client).await
+    let reference = consent_service::ensure_issuance_reference(
+        &state.db,
+        consent.as_ref().ok_or_else(browser_sso_provider::denied)?,
+    )
+    .await?;
+    browser_sso_code_response(state, &auth, params, &client, &reference).await
 }
 
 async fn browser_sso_code_response(
@@ -1012,6 +1017,7 @@ async fn browser_sso_code_response(
     auth: &AuthUser,
     params: &AuthorizeQuery,
     client: &browser_sso_provider::Registration,
+    consent: &crate::models::consent::ProtectedConsentRef,
 ) -> AppResult<Response> {
     let code = browser_sso_provider::issue_code(
         state,
@@ -1025,6 +1031,7 @@ async fn browser_sso_code_response(
             .nonce
             .as_deref()
             .ok_or_else(browser_sso_provider::denied)?,
+        consent,
     )
     .await?;
     Ok(redirect_302(&build_callback_url(params, &code)))
@@ -1165,7 +1172,7 @@ async fn authorize_decision_inner(
             let return_to = build_authorize_url(&state.config.frontend_url, &params);
             let login_url = format!(
                 "{}/login?return_to={}",
-                state.config.frontend_url,
+                state.config.frontend_url.trim_end_matches('/'),
                 urlencoding::encode(&return_to),
             );
             return Ok(redirect_302(&login_url));
@@ -1209,7 +1216,7 @@ async fn authorize_decision_inner(
                 "Invalid browser SSO consent decision".into(),
             ));
         }
-        consent_service::grant_consent_union_with_machine(
+        let consent = consent_service::grant_consent_union_with_machine(
             &state.db,
             &user_id_str,
             &params.client_id,
@@ -1221,7 +1228,8 @@ async fn authorize_decision_inner(
             params.consent_request_fence.clone(),
         )
         .await?;
-        return browser_sso_code_response(&state, &auth_user, &params, &client).await;
+        let reference = consent_service::protected_reference(&consent)?;
+        return browser_sso_code_response(&state, &auth_user, &params, &client, &reference).await;
     }
     let external_subject = validate_external_subject_params(
         params.external_subject_platform.as_deref(),
@@ -1489,7 +1497,7 @@ async fn authorize_inner(
                 let return_to = build_authorize_url(&state.config.frontend_url, params);
                 let login_url = format!(
                     "{}/login?return_to={}",
-                    state.config.frontend_url,
+                    state.config.frontend_url.trim_end_matches('/'),
                     urlencoding::encode(&return_to),
                 );
                 tracing::info!(
@@ -1924,6 +1932,7 @@ async fn resolve_pushed_authorize_params(
 /// Reconstruct the full authorize URL so it can be used as a `return_to` target
 /// after the user logs in on the frontend.
 fn build_authorize_url(base_url: &str, params: &AuthorizeQuery) -> String {
+    let base_url = base_url.trim_end_matches('/');
     if let Some(request_uri) = params.request_uri.as_deref() {
         return format!(
             "{}/oauth/authorize?client_id={}&request_uri={}",
@@ -2268,6 +2277,7 @@ fn build_consent_url(
     consent_request: Option<&str>,
     default_service_hints: &AppDefaultServiceHints,
 ) -> String {
+    let frontend_url = frontend_url.trim_end_matches('/');
     let mut url = format!(
         "{}/oauth-consent?response_type={}&client_id={}&client_name={}&redirect_uri={}",
         frontend_url,

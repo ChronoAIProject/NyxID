@@ -653,7 +653,6 @@ async fn server_run(cli: Cli) {
     let mut config = AppConfig::from_env();
     services::proxy_destination::validate_configuration()
         .expect("Invalid proxy destination configuration");
-    config.browser_sso.validate(&config);
     config.validate_ssh_runtime_config();
     config.validate_cluster_runtime_config();
     if config.trusted_proxy_ips.is_empty() {
@@ -672,6 +671,9 @@ async fn server_run(cli: Cli) {
     let db = db::create_connection(&config)
         .await
         .expect("Failed to connect to database");
+    let browser_cutover = mw::browser_cookies::resolve_configuration(&db, &mut config)
+        .await
+        .expect("Failed to resolve browser cookie configuration");
     #[cfg(all(test, unix))]
     startup_signal_tests::at_step("database_ready").await;
     if let Some(signals) = &startup_signals
@@ -710,9 +712,12 @@ async fn server_run(cli: Cli) {
     }
     match post_db_command.as_ref() {
         Some(Commands::BrowserSsoClient { disable }) => {
-            services::browser_sso_provider::provision(&db, &config, *disable)
+            let result = services::browser_sso_provider::provision(&db, &config, *disable).await;
+            initialization
+                .finish(&db)
                 .await
-                .expect("Could not provision browser SSO client");
+                .expect("Key lifecycle initialization fence changed");
+            result.expect("Could not provision browser SSO client");
             return;
         }
         Some(Commands::BrowserSsoEnroll {
@@ -720,17 +725,21 @@ async fn server_run(cli: Cli) {
             user,
             remove,
         }) => {
-            services::browser_sso_rp::initialize(&db, &config)
+            let result = async {
+                services::browser_sso_rp::initialize(&db, &config).await?;
+                services::browser_sso_rp::enroll(&db, &config, *subject, *user, *remove).await
+            }
+            .await;
+            initialization
+                .finish(&db)
                 .await
-                .expect("Could not initialize browser SSO enrollment indexes");
-            services::browser_sso_rp::enroll(&db, &config, *subject, *user, *remove)
-                .await
-                .expect("Could not change browser SSO enrollment");
+                .expect("Key lifecycle initialization fence changed");
+            result.expect("Could not change browser SSO enrollment");
             return;
         }
         _ => {}
     }
-    mw::browser_cookies::initialize(&db, &mut config)
+    mw::browser_cookies::initialize_resolved(&db, &mut config, browser_cutover)
         .await
         .expect("Failed to initialize browser cookie cutover");
     services::browser_sso_provider::initialize(&db, &config)
