@@ -3844,12 +3844,12 @@ async fn limit_reached(
     let url = page.url(&state.config.frontend_url);
     let message = if let Some(org) = &organization {
         format!(
-            "{} already has {limit} live specialists. An organization admin can raise the organization's limit in NyxBot settings, or destroy one.",
+            "{} has reached its limit of live specialists ({limit}). An organization admin can raise it in NyxBot settings, or destroy a specialist.",
             org["name"].as_str().unwrap_or(owner)
         )
     } else {
         format!(
-            "You already have {limit} live specialists. Destroy one, or raise your limit in NyxBot settings."
+            "You've reached your limit of live specialists ({limit}). Destroy a specialist, or raise your limit in NyxBot settings."
         )
     };
     let instructions = match (organization.is_some(), can_change) {

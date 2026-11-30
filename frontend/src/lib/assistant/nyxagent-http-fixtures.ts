@@ -938,8 +938,8 @@ export class NyxAgentHttpFixtures {
       return failure(
         409,
         org
-          ? `ChronoAI already has ${String(limit)} live specialists. An organization admin can raise the organization's limit in NyxBot settings, or destroy one.`
-          : `You already have ${String(limit)} live specialists. Destroy one, or raise your limit in NyxBot settings.`,
+          ? `ChronoAI has reached its limit of live specialists (${String(limit)}). An organization admin can raise it in NyxBot settings, or destroy a specialist.`
+          : `You've reached your limit of live specialists (${String(limit)}). Destroy a specialist, or raise your limit in NyxBot settings.`,
       );
     }
     const agent: AgentRecord = {

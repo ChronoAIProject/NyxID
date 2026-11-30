@@ -392,7 +392,7 @@ it("persists organization limits and applies them independently of personal capa
   expect((await call("PUT","/settings/organizations/org-0001",{max_live_subagents:1,access_mode:"autopilot"})).status).toBe(400);
   await call("PUT","/settings/organizations/org-0001",{max_live_subagents:0});
   const request = {org:"org-0001",name:"org-helper",description:"Organization helper"};
-  expect(await call("POST","/agents",request)).toMatchObject({status:409,body:{message:expect.stringContaining("ChronoAI already has 0 live specialists")}});
+  expect(await call("POST","/agents",request)).toMatchObject({status:409,body:{message:expect.stringContaining("ChronoAI has reached its limit of live specialists (0)")}});
   await call("PUT","/settings",{max_live_subagents:0});
   await call("PUT","/settings/organizations/org-0001",{max_live_subagents:1});
   expect((await call("POST","/agents",request)).status).toBe(201);

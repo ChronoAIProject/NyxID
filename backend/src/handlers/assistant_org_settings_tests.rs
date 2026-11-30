@@ -235,7 +235,7 @@ async fn organization_limits_write_defaults_audit_creation_independence_and_dele
     assert!(
         error
             .to_string()
-            .contains("Agent Team already has 1 live specialists")
+            .contains("Agent Team has reached its limit of live specialists (1)")
     );
     let chat_row = crate::services::assistant_authority_tests::new_orchestrator(
         &f.state,
@@ -322,7 +322,7 @@ async fn organization_limits_write_defaults_audit_creation_independence_and_dele
     assert!(
         personal
             .to_string()
-            .contains("You already have 0 live specialists.")
+            .contains("You've reached your limit of live specialists (0).")
     );
     let personal_row = crate::services::assistant_authority_tests::new_orchestrator(
         &f.state,
@@ -596,4 +596,19 @@ async fn organization_limits_atomic_audit_rollback_exact_previous_and_concurrent
 fn audit_cap_change(event: &bson::Document) -> (i64, i64) {
     let data: Value = bson::from_document(event.get_document("event_data").unwrap().clone()).unwrap();
     (data["previous_max_live_subagents"].as_i64().unwrap(), data["max_live_subagents"].as_i64().unwrap())
+}
+
+#[tokio::test]
+async fn organization_limits_refusal_copy_handles_zero_one_and_many() {
+    let f = fixture("organization_limits_plural_copy").await;
+    for limit in [0, 1, 2] {
+        let (personal, message) = limit_reached(&f.state, &f.admin, &f.admin, limit, 2).await.unwrap();
+        assert_eq!(message, format!("You've reached your limit of live specialists ({limit}). Destroy a specialist, or raise your limit in NyxBot settings."));
+        assert_eq!(personal["limit"], limit);
+        let (org, message) = limit_reached(&f.state, &f.member, &f.org, limit, 2).await.unwrap();
+        assert_eq!(message, format!("Agent Team has reached its limit of live specialists ({limit}). An organization admin can raise it in NyxBot settings, or destroy a specialist."));
+        assert_eq!(org["limit"], limit);
+        assert!(org["instructions"].as_str().unwrap().contains("organization Admin"));
+    }
+    f.state.db.drop().await.unwrap();
 }
