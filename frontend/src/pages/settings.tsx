@@ -651,7 +651,7 @@ function SecurityTab() {
               title={translateUi("Change password")}
               footer={
                 <>
-                  <p>{translateUi("Use 8–128 UTF-8 bytes. Existing sessions remain signed in.")}</p>
+                  <p>{translateUi("Use 8–128 UTF-8 bytes. Other sessions will be signed out.")}</p>
                   {passwordForm.formState.errors.root && (
                     <p role="alert" className="text-destructive">
                       {passwordForm.formState.errors.root.message}

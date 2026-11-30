@@ -193,25 +193,11 @@ async fn password_change_mounted_session_social_reset_invalidation_and_audit() {
             .await
             .is_err()
     );
-    // A same-as-current replacement succeeds, salts anew, and invalidates resets too.
-    let reset = auth_service::initiate_password_reset(&state.db, &user.email)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        change(&state, &token, &new_password, &new_password).await.0,
-        StatusCode::OK
-    );
-    assert!(
-        auth_service::reset_password(&state.db, &reset, &reset_password)
-            .await
-            .is_err()
-    );
-    for (credential, session_cookie) in [
-        (Some(token.as_str()), None),
-        (Some(other.access_token.as_str()), None),
-        (None, Some(cookie.as_str())),
-    ] {
+    // CASA 2.2.2: the browser session that changed the password stays signed
+    // in; the other completed login and its refresh token end.
+    for (credential, session_cookie) in
+        [(Some(token.as_str()), None), (None, Some(cookie.as_str()))]
+    {
         let (status, body) = request(
             &state,
             "GET",
@@ -227,37 +213,80 @@ async fn password_change_mounted_session_social_reset_invalidation_and_audit() {
         assert_eq!(body["social_provider"], "google");
         assert!(body.get("password_hash").is_none());
     }
-    token_service::refresh_tokens(
-        &state.db,
-        &state.config,
-        &state.jwt_keys,
-        &other.refresh_token,
+    let (status, body) = request(
+        &state,
+        "GET",
+        "/users/me",
+        Some(&other.access_token),
         None,
         None,
+        Value::Null,
     )
-    .await
-    .expect("other session refresh remains valid");
-    let mut audit = None;
-    for _ in 0..100 {
-        audit = state
-            .db
-            .collection::<crate::models::audit_log::AuditLog>(
-                crate::models::audit_log::COLLECTION_NAME,
-            )
-            .find_one(doc! {"event_type":"password_changed", "user_id": &user.id})
-            .await
-            .unwrap();
-        if audit.is_some() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    let audit = audit.expect("password change audit");
-    assert_eq!(
-        audit.event_data.unwrap(),
-        json!({"sessions_retained": true})
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(
+        token_service::refresh_tokens(
+            &state.db,
+            &state.config,
+            &state.jwt_keys,
+            &other.refresh_token,
+            None,
+            None,
+        )
+        .await
+        .is_err(),
+        "other session refresh must be revoked"
     );
-    assert_eq!(audit.ip_address.as_deref(), Some("127.0.0.1"));
+    // A same-as-current replacement succeeds, salts anew, and invalidates resets too.
+    // Without an identified current session, every session ends as on reset.
+    let reset = auth_service::initiate_password_reset(&state.db, &user.email)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        change(&state, &token, &new_password, &new_password).await.0,
+        StatusCode::OK
+    );
+    assert!(
+        auth_service::reset_password(&state.db, &reset, &reset_password)
+            .await
+            .is_err()
+    );
+    let (status, body) = request(
+        &state,
+        "GET",
+        "/users/me",
+        None,
+        Some(&cookie),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    for (retained, revoked) in [(true, 1), (false, 1)] {
+        let mut audit = None;
+        for _ in 0..100 {
+            audit = state
+                .db
+                .collection::<crate::models::audit_log::AuditLog>(
+                    crate::models::audit_log::COLLECTION_NAME,
+                )
+                .find_one(doc! {"event_type":"password_changed", "user_id": &user.id,
+                "event_data.current_session_retained": retained})
+                .await
+                .unwrap();
+            if audit.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let audit = audit.expect("password change audit");
+        assert_eq!(
+            audit.event_data.unwrap(),
+            json!({"current_session_retained": retained, "other_sessions_revoked": revoked})
+        );
+        assert_eq!(audit.ip_address.as_deref(), Some("127.0.0.1"));
+    }
 }
 
 #[tokio::test]
@@ -956,7 +985,7 @@ async fn password_change_reset_route_uses_server_byte_policy() {
 }
 
 #[tokio::test]
-async fn password_change_cancels_pending_proofs_but_retains_completed_mfa_sessions() {
+async fn password_change_cancels_pending_proofs_and_other_completed_mfa_sessions() {
     use crate::crypto::token::hash_token;
     use crate::models::{
         login_approval::{LoginApproval, LoginFlow},
@@ -1136,7 +1165,8 @@ async fn password_change_cancels_pending_proofs_but_retains_completed_mfa_sessio
             .await
             .is_err()
     );
-    for tokens in [current, other] {
+    // CASA 2.2.2: only the session that changed the password keeps authority.
+    for (tokens, retained) in [(current, true), (other, false)] {
         let (status, profile) = request(
             &state,
             "GET",
@@ -1147,9 +1177,7 @@ async fn password_change_cancels_pending_proofs_but_retains_completed_mfa_sessio
             Value::Null,
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{profile}");
-        assert_eq!(profile["id"], user.id);
-        token_service::refresh_tokens(
+        let refreshed = token_service::refresh_tokens(
             &state.db,
             &state.config,
             &state.jwt_keys,
@@ -1157,7 +1185,83 @@ async fn password_change_cancels_pending_proofs_but_retains_completed_mfa_sessio
             None,
             None,
         )
-        .await
-        .expect("completed MFA refresh authority retained");
+        .await;
+        if retained {
+            assert_eq!(status, StatusCode::OK, "{profile}");
+            assert_eq!(profile["id"], user.id);
+            refreshed.expect("current MFA session refresh authority retained");
+        } else {
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{profile}");
+            assert!(
+                refreshed.is_err(),
+                "other MFA session refresh must be revoked"
+            );
+        }
     }
+}
+
+#[tokio::test]
+async fn password_change_without_session_id_and_reset_end_fallback_mcp_sessions() {
+    let state = state("password_change_mcp_fallback").await;
+    let current_password = generate_random_token();
+    let new_password = generate_random_token();
+    let (user, token) = actor(&state, Some(&current_password), false).await;
+    let (stranger, _) = actor(&state, Some(&generate_random_token()), false).await;
+    let store = crate::models::mcp_session::McpSessionStore::with_db(state.db.clone());
+    let create = |owner: String, fallback: bool| {
+        let store = store.clone();
+        async move {
+            store
+                .create_with_parent_session(&owner, true, fallback, Some("login"))
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let live = |id: String| {
+        let store = store.clone();
+        async move { store.get_for_auth(&id).await.unwrap().is_some() }
+    };
+    let bearer = create(user.id.clone(), false).await;
+    let foreign = create(stranger.id.clone(), true).await;
+
+    // A legacy access token carries no session ID: every session ends, and
+    // the bearer-less fallback MCP authority derived from them goes too.
+    let own = create(user.id.clone(), true).await;
+    let (status, body) = change(&state, &token, &current_password, &new_password).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !live(own).await,
+        "fallback MCP session must end on password change"
+    );
+    assert!(
+        live(bearer.clone()).await,
+        "bearer-authorized MCP session is independent"
+    );
+    assert!(
+        live(foreign.clone()).await,
+        "another user's MCP session is untouched"
+    );
+
+    // Password reset shares the same revocation.
+    let own = create(user.id.clone(), true).await;
+    let reset = auth_service::initiate_password_reset(&state.db, &user.email)
+        .await
+        .unwrap()
+        .unwrap();
+    auth_service::reset_password(&state.db, &reset, &generate_random_token())
+        .await
+        .unwrap();
+    assert!(
+        !live(own).await,
+        "fallback MCP session must end on password reset"
+    );
+    assert!(
+        live(bearer).await,
+        "bearer-authorized MCP session is independent"
+    );
+    assert!(
+        live(foreign).await,
+        "another user's MCP session is untouched"
+    );
 }

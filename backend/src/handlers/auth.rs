@@ -1138,9 +1138,11 @@ pub async fn change_password(
     {
         return Err(AppError::RateLimited);
     }
-    auth_service::change_password(
+    let current_session_id = user.session_id.map(|id| id.to_string());
+    let other_sessions_revoked = auth_service::change_password(
         &state.db,
         &user_id,
+        current_session_id.as_deref(),
         body.current_password,
         body.new_password,
     )
@@ -1149,14 +1151,17 @@ pub async fn change_password(
         state.db.clone(),
         Some(user_id),
         "password_changed".into(),
-        Some(serde_json::json!({ "sessions_retained": true })),
+        Some(serde_json::json!({
+            "current_session_retained": current_session_id.is_some(),
+            "other_sessions_revoked": other_sessions_revoked,
+        })),
         Some(ip.to_string()),
         extract_user_agent(&headers),
         None,
         None,
     );
     Ok(Json(ResetPasswordResponse {
-        message: "Password changed successfully. Existing sessions remain signed in.".into(),
+        message: "Password changed successfully. Other sessions have been signed out.".into(),
     }))
 }
 

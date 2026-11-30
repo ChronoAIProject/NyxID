@@ -381,6 +381,8 @@ For token clients such as native mobile apps, send `client: "mobile"` or `client
 
 If the user has MFA enabled and no `mfa_code` is provided, returns a `403` with error code `2002` and a `session_token` for the MFA verification step.
 
+Password verification here, in login approvals and in MFA re-authentication shares one per-account failure budget: **50 failed attempts per fixed hour** per normalized (lowercased) email, stored in MongoDB and shared across replicas, so any rolling hour admits at most 100 failures. Each attempt reserves a slot before the account is read; a successful verification returns it. Unknown emails are budgeted the same way. When the budget is exhausted, every attempt for that email, including one with the correct password, returns `429` `rate_limited` (error code `1005`) with `Retry-After` until the window resets. This runs in addition to the per-IP request limits.
+
 **Auth:** None
 
 **Request Body:**
@@ -963,7 +965,7 @@ accounts, organization identities, and inactive accounts are rejected.
 
 ```json
 {
-  "message": "Password changed successfully. Existing sessions remain signed in."
+  "message": "Password changed successfully. Other sessions have been signed out."
 }
 ```
 
@@ -977,10 +979,15 @@ completion checks its still-current token and server-time expiry at the final
 write, so an obsolete reset cannot overwrite a completed change. A successful
 reset revokes all sessions and refresh authority transactionally.
 
-Completed browser, access-token, and refresh-token sessions remain valid after a
-voluntary change, including the caller's session. Use the session revocation endpoints separately
-when needed. Successful changes emit a metadata-only `password_changed` audit
-event with `sessions_retained: true`; passwords and hashes are never returned.
+The same transaction ends every other completed session for the account,
+together with their refresh tokens, session-less refresh tokens and
+session-fallback MCP sessions (CASA 2.2.2). The identified session that made the
+change (browser cookie, or an access token carrying its session ID) stays
+signed in. A legacy access token without a session ID cannot identify a session
+to keep, so all sessions and refresh authority end, as on reset. Successful
+changes emit a metadata-only `password_changed` audit event with
+`current_session_retained` and `other_sessions_revoked`; passwords and hashes
+are never returned.
 
 Dedicated shared limits are **20 attempts/IP/minute** and **5 attempts/account/minute**,
 resolved through configured trusted proxies. Attempts include successes and

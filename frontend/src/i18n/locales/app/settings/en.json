@@ -180,7 +180,7 @@
   "Unknown device": "Unknown device",
   "Update your personal information.": "Update your personal information.",
   "Usage analytics": "Usage analytics",
-  "Use 8–128 UTF-8 bytes. Existing sessions remain signed in.": "Use 8–128 UTF-8 bytes. Existing sessions remain signed in.",
+  "Use 8–128 UTF-8 bytes. Other sessions will be signed out.": "Use 8–128 UTF-8 bytes. Other sessions will be signed out.",
   "Used when the main sidebar is expanded.": "Used when the main sidebar is expanded.",
   "We couldn't create your data export. Please try again.": "We couldn't create your data export. Please try again.",
   "When your MCP client connects for the first time, NyxID will open an OAuth flow in your browser to authenticate. Once authenticated, the proxy exposes tools from all your connected services. Tool calls are forwarded to each service's API with your credentials injected automatically.": "When your MCP client connects for the first time, NyxID will open an OAuth flow in your browser to authenticate. Once authenticated, the proxy exposes tools from all your connected services. Tool calls are forwarded to each service's API with your credentials injected automatically.",
