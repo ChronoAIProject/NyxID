@@ -26,6 +26,7 @@ import {
 } from "@/hooks/use-machines";
 import { SINGLE_USER_WARNING } from "@/schemas/machines";
 import type { NodeInfo } from "@/types/nodes";
+import { machineCapabilityLabels, nodeCapabilities } from "@/lib/machine-capability-labels";
 import { Switch } from "@/components/ui/switch";
 import {
   Select,
@@ -258,14 +259,7 @@ export function MachineNodeOverview({ node }: { readonly node: NodeInfo }) {
         />
         <GroupedRow
           title={translateUi("Enabled capabilities")}
-          description={[
-            machine.shell && "Commands",
-            machine.files && "Files",
-            (machine.browser ?? machine.computer) && "Browser",
-            machine.computer && "Computer",
-          ]
-            .filter(Boolean)
-            .join(" · ")}
+          description={machineCapabilityLabels(nodeCapabilities(machine)).join(" · ")}
         />
         <GroupedRow
           title={translateUi("Sharing set per agent")}

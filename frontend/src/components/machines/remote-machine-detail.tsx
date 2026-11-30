@@ -28,7 +28,6 @@ import {
   Copy,
   Pause,
   Play,
-  RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -101,13 +100,6 @@ const actionReviewSchema = z.object({
     .refine(Boolean, "Review and acknowledge this action before continuing."),
 });
 type OwnerAction = "pause" | "resume" | "delete";
-const capabilityLabels = {
-  shell: "Commands",
-  files: "Files",
-  browser: "Browser",
-  computer: "Computer",
-} as const;
-
 function readable(value: string) {
   return value.replaceAll("_", " ");
 }
@@ -267,7 +259,7 @@ function RemoteMachineDetailView({
     ? notifications.data?.events.find(
         (event) =>
           event.notification &&
-          (!activeOperation || event.operation_id === activeOperation.id) &&
+          (!machine?.active_operation_id || event.operation_id === machine.active_operation_id) &&
           !(
             event.kind === "accepted" &&
             activeOperation &&
@@ -276,10 +268,13 @@ function RemoteMachineDetailView({
       )
     : undefined;
 
+  const attentionNotice = notice?.kind === "completed" ? undefined : notice;
+  const succeeded = activeOperation?.state === "succeeded";
+
   async function refreshProgress() {
     const results = await Promise.allSettled([
       query.refetch(),
-      operationQuery.refetch(),
+      ...(machine?.active_operation_id ? [operationQuery.refetch()] : []),
     ]);
     return results.every(
       (result) => result.status === "fulfilled" && !result.value?.error,
@@ -383,106 +378,65 @@ function RemoteMachineDetailView({
         tab={tab}
         onTabChange={setTab}
         onClose={onClose}
-        actions={
-          <div className="flex flex-wrap gap-2">
-            {canPause && (
-              <Button onClick={() => setReviewAction("pause")}>
-                <Pause className="size-3" />{translateUi("Pause machine")}</Button>
-            )}
-            {canResume && (
-              <Button
-                onClick={() =>
-                  freeSlot ? setReviewAction("resume") : setPaidResumeOpen(true)
-                }
-                disabled={!remoteAdmission}
-              >
-                <Play className="size-3" />
-                {freeSlot ? translateUi("Resume machine") : translateUi("Review quote to resume")}
-              </Button>
-            )}
-            <Button
-              size="icon"
-              aria-label={translateUi("Refresh machine")}
-              onClick={() => void refreshProgress()}
-              disabled={query.isFetching}
-            >
-              <RefreshCw className="size-3" />
-            </Button>
-          </div>
+        onRefresh={() => void refreshProgress()}
+        refreshing={query.isFetching || operationQuery.isFetching}
+        status={
+          <Badge variant={statusVariant(machine.resource_state)} className="capitalize">
+            {translateUi(readable(machine.resource_state))}
+          </Badge>
         }
-        badges={
-          <>
-            <Badge variant={statusVariant(machine.resource_state)}>
-              {readable(machine.resource_state)}
-            </Badge>
-            <div
-              role="group"
-              aria-label={translateUi("Enabled capability badges")}
-              className="flex flex-wrap gap-2"
-            >
-              {machine.capabilities?.length ? (
-                machine.capabilities.map((capability) => (
-                  <Badge key={capability} variant="secondary">
-                    {capabilityLabels[capability]}
-                  </Badge>
-                ))
-              ) : (
-                <Badge variant="secondary">{translateUi("Capabilities not reported")}</Badge>
-              )}
-            </div>
-            <Badge variant="secondary">{translateUi("Shared environment")}</Badge>
-          </>
-        }
-        notice={(title ||
-          notice ||
-          activeOperation ||
-          operationQuery.error ||
-          acceptancePending) && (
-          <section
-            aria-label={translateUi("Current attention")}
-            className="space-y-4 rounded-xl border border-border bg-card p-4"
-          >
-            {title && (
-              <div className="space-y-1">
-                <h3 className="type-card-title">{title}</h3>
-                <p className="text-14 text-muted-foreground">{attention}</p>
-              </div>
-            )}
-            {notice && (
-              <div className="space-y-1 text-14">
-                <p>{notice.message}</p>
-                <a
-                  className="break-all text-primary-text underline"
-                  href={`/assistant/machines?machine=${encodeURIComponent(machineId)}&operation=${encodeURIComponent(notice.operation_id)}`}
-                >{translateUi("View operation ")}{notice.operation_id}
-                </a>
-              </div>
-            )}
-            {acceptancePending && acceptedAction && (
-              <p role="status" className="text-14">
-                {translateUi(readable(acceptedAction))}{translateUi(" request accepted. Waiting for the resource and runtime result.")}</p>
-            )}
-            {activeOperation && (
-              <RemoteMachineOperationCard
-                key={activeOperation.id}
-                operation={activeOperation}
-                machine={machine}
-                accounting={accounting}
-                onRetryAccepted={() => void refreshProgress()}
-                onReview={refreshProgress}
-              />
-            )}
-            {operationQuery.error && (
-              <ErrorBanner
-                message={translateUi("Operation status unavailable. {{value1}}", { value1: operationQuery.error.message })}
-                onRetry={() => void operationQuery.refetch()}
-              />
-            )}
-          </section>
-        )}
+        capabilities={machine.capabilities}
+        sharing={<Badge variant="secondary">{translateUi("Shared environment")}</Badge>}
         panels={{
           overview: (
             <>
+              {(title ||
+                attentionNotice ||
+                (activeOperation && !succeeded) ||
+                operationQuery.error ||
+                acceptancePending) && (
+                <section
+                  aria-label={translateUi("Current attention")}
+                  className="space-y-4 rounded-xl border border-border bg-card p-4"
+                >
+                  {title && (
+                    <div className="space-y-1">
+                      <h3 className="type-card-title">{title}</h3>
+                      <p className="text-14 text-muted-foreground">{attention}</p>
+                    </div>
+                  )}
+                  {attentionNotice && (
+                    <div className="space-y-1 text-14">
+                      <p>{attentionNotice.message}</p>
+                      <a
+                        className="break-all text-primary-text underline"
+                        href={`/assistant/machines?machine=${encodeURIComponent(machineId)}&operation=${encodeURIComponent(attentionNotice.operation_id)}`}
+                      >{translateUi("View operation ")}{attentionNotice.operation_id}
+                      </a>
+                    </div>
+                  )}
+                  {acceptancePending && acceptedAction && (
+                    <p role="status" className="text-14">
+                      {translateUi(readable(acceptedAction))}{translateUi(" request accepted. Waiting for the resource and runtime result.")}</p>
+                  )}
+                  {activeOperation && !succeeded && (
+                    <RemoteMachineOperationCard
+                      key={activeOperation.id}
+                      operation={activeOperation}
+                      machine={machine}
+                      accounting={accounting}
+                      onRetryAccepted={() => void refreshProgress()}
+                      onReview={refreshProgress}
+                    />
+                  )}
+                  {operationQuery.error && (
+                    <ErrorBanner
+                      message={translateUi("Operation status unavailable. {{value1}}", { value1: operationQuery.error.message })}
+                      onRetry={() => void operationQuery.refetch()}
+                    />
+                  )}
+                </section>
+              )}
               <section
                 aria-label={translateUi("Independent machine status")}
                 className="grid min-w-0 gap-4 sm:grid-cols-3"
@@ -495,6 +449,21 @@ function RemoteMachineDetailView({
                       : translateUi("Execution unavailable")}
                   </p>
                   <p className="text-13 text-muted-foreground">{translateUi("Agent and external grants are checked separately.")}</p>
+                  {canPause && (
+                    <Button onClick={() => setReviewAction("pause")}>
+                      <Pause className="size-3" />{translateUi("Pause machine")}</Button>
+                  )}
+                  {canResume && (
+                    <Button
+                      onClick={() =>
+                        freeSlot ? setReviewAction("resume") : setPaidResumeOpen(true)
+                      }
+                      disabled={!remoteAdmission}
+                    >
+                      <Play className="size-3" />
+                      {freeSlot ? translateUi("Resume machine") : translateUi("Review quote to resume")}
+                    </Button>
+                  )}
                 </div>
                 <div className="min-w-0 space-y-1">
                   <p className="text-13 text-muted-foreground">{translateUi("Runtime billing")}</p>
@@ -604,6 +573,9 @@ function RemoteMachineDetailView({
           ),
           activity: (
             <>
+              {activeOperation && succeeded && (
+                <RemoteMachineOperationCard operation={activeOperation} machine={machine} accounting={accounting} />
+              )}
               {node?.machine && !closed && <MachineActivity nodeId={machineId} />}
               <DetailSection title={translateUi("Lifecycle events")}>
                 <div className="p-4">

@@ -270,12 +270,13 @@ for (const width of [1440, 320]) {
     });
     mock.listed = false;
     const panel = await show(page);
-    await expandOperation(panel);
     await expect(
       panel
         .getByText(/supplemental|follow.up.*cleanup|background.*cleanup/i)
         .first(),
     ).toBeVisible();
+    await selectTab(panel, "events");
+    await expandOperation(panel);
     await expect(
       panel.getByText("succeeded", { exact: true }).first(),
     ).toBeVisible();
@@ -784,6 +785,9 @@ for (const hosting of ["Managed by NyxID", "Personal connection"]) {
     await page.getByRole("article", { name: mock.machine.name! }).getByRole("button", { name: `Details for ${mock.machine.name}` }).click();
     const panel = detail(page);
     await expect(panel.getByText(hosting, { exact: true })).toBeVisible();
+    await expect(panel.getByRole("button", { name: "Refresh machine" })).toBeVisible();
+    const badges = panel.getByRole("group", { name: "Enabled capability badges" });
+    await expect(badges.getByText(connected ? "Browser" : "Commands", { exact: true })).toBeVisible();
     await selectTab(panel, "access");
     await panel.getByRole("combobox", { name: "Agent for machine access" }).click();
     await page.getByRole("option", { name: agent.display_name }).click();

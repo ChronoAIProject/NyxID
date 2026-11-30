@@ -477,7 +477,7 @@ it("deduplicates real notification events and preserves stable operation links",
   );
 });
 
-it("does not describe a completed live operation as still awaiting acceptance", () => {
+it("keeps a successful create and its completion event in Activity", async () => {
   Object.assign(fixture.machine, {
     resource_state: "ready",
     authorization_state: "active",
@@ -503,15 +503,13 @@ it("does not describe a completed live operation as still awaiting acceptance", 
     },
   ];
   render(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
-  const attention = within(
-    screen.getByRole("region", { name: "Current attention" }),
-  );
-  expect(
-    attention.getByText("Lifecycle operation completed"),
-  ).toBeInTheDocument();
-  expect(
-    attention.queryByText(/An accepted request is awaiting/),
-  ).not.toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "Current attention" })).not.toBeInTheDocument();
+  expect(screen.queryByText("Lifecycle operation completed")).not.toBeInTheDocument();
+  expect(screen.queryByText("Recovery code")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("tab", { name: "Activity" }));
+  const activity = within(screen.getByRole("tabpanel"));
+  expect(activity.getByText("Lifecycle operation completed")).toBeInTheDocument();
+  expect(activity.getByText("succeeded")).toBeInTheDocument();
 });
 
 it.each(["succeeded", "failed"] as const)(
@@ -542,15 +540,10 @@ it.each(["succeeded", "failed"] as const)(
       },
     ];
     render(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
-    const attention = within(
-      screen.getByRole("region", { name: "Current attention" }),
-    );
-    expect(
-      attention.queryByText("Lifecycle operation accepted"),
-    ).not.toBeInTheDocument();
-    expect(
-      attention.queryByText(/An accepted request is awaiting/),
-    ).not.toBeInTheDocument();
+    const overview = within(screen.getByRole("tabpanel"));
+    expect(overview.queryByText("Lifecycle operation accepted")).not.toBeInTheDocument();
+    expect(overview.queryByText(/An accepted request is awaiting/)).not.toBeInTheDocument();
+    if (state === "failed") expect(overview.getByText("failed")).toBeInTheDocument();
   },
 );
 

@@ -37,6 +37,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import type { NodeInfo } from "@/types/nodes";
+import { machineCapabilityLabels, nodeCapabilities } from "@/lib/machine-capability-labels";
 
 function MachineCard({ name, hosting, status, onOpen, actions, children }: {
   readonly name: string;
@@ -87,18 +88,24 @@ function connectionLabel(node: NodeInfo) {
   return node.owner.kind === "org" ? translateUi("Organization connection") : translateUi("Personal connection");
 }
 
-function ConnectedMachineDetail({ node, update, initialSection, onClose }: {
+function ConnectedMachineDetail({ node, update, initialSection, onClose, onRefresh, refreshing }: {
   readonly node: NodeInfo;
   readonly update?: MachineUpdateStatus;
   readonly initialSection?: MachineDetailSection;
   readonly onClose: () => void;
+  readonly onRefresh: () => void;
+  readonly refreshing: boolean;
 }) {
   const [tab, setTab] = useState<string>(initialSection ?? "overview");
   return (
     <MachineDetailLayout
       name={node.name}
       hosting={connectionLabel(node)}
-      badges={<NodeStatusBadge status={node.status} isConnected={node.is_connected} />}
+      status={<NodeStatusBadge status={node.status} isConnected={node.is_connected} />}
+      capabilities={node.machine ? nodeCapabilities(node.machine) : undefined}
+      sharing={<MachineSharingBadge />}
+      onRefresh={onRefresh}
+      refreshing={refreshing}
       tab={tab}
       onTabChange={setTab}
       onClose={onClose}
@@ -151,14 +158,7 @@ function SelfHostedMachineCard({
         {node.metadata?.agent_version && <span>v{node.metadata.agent_version}</span>}
       </div>
       <p className="text-14 text-muted-foreground">
-        {[
-          machine.shell && "Commands",
-          machine.files && "Files",
-          (machine.browser ?? machine.computer) && "Browser",
-          machine.computer && "Computer",
-        ]
-          .filter(Boolean)
-          .join(" · ")}{" "}
+        {machineCapabilityLabels(nodeCapabilities(machine)).join(" · ")}{" "}
         · {machine.os} / {machine.arch}
       </p>
       <p className="text-14 text-muted-foreground">
@@ -320,6 +320,8 @@ function MachinesContent() {
             <ConnectedMachineDetail
               key={`${userId}:${selected.id}:${search.section ?? ""}`}
               node={selected}
+              onRefresh={() => void nodes.refetch()}
+              refreshing={nodes.isFetching}
               initialSection={search.section}
               update={updates.data?.find((row) => row.node_id === selected.id)}
               onClose={closeMachine}
