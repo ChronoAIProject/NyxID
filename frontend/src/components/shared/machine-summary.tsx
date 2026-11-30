@@ -14,18 +14,18 @@ export function MachineSummary({ node }: { readonly node: NodeInfo }) {
       <div className="space-y-3 text-14">
         <p>
           {[
-            machine.shell && "Commands",
-            machine.files && "Files",
-            (machine.browser ?? machine.computer) && "Browser",
-                machine.computer && "Computer",
+            machine.shell && translateUi("Commands"),
+            machine.files && translateUi("Files"),
+            (machine.browser ?? machine.computer) && translateUi("Browser"),
+                machine.computer && translateUi("Computer"),
           ]
             .filter(Boolean)
             .join(" · ")}
         </p>
         <MachineIsolationBadge machine={machine} />
         <MachineIsolationDetails machine={machine} />
-        <p>{translateUi("Owner confirmation: ")}{node.machine_confirm ?? translateUi("none")}</p>
-        <Link to="/assistant/machines" className="text-primary-text underline">{translateUi("Manage in Assistant → Machines")}</Link>
+        <p>{translateUi("Owner confirmation: ")}{translateUi(node.machine_confirm === "all" ? "Confirm every operation" : node.machine_confirm === "changes" ? "Confirm changes" : node.machine_confirm === "none" ? "No confirmation" : "Not reported")}</p>
+        <Link to="/assistant/machines" search={{ machine: node.id }} className="text-primary-text underline">{translateUi("Manage in Assistant → Machines")}</Link>
       </div>
     </DetailSection>
   );

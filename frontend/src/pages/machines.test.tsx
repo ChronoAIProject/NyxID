@@ -329,3 +329,20 @@ it("hides hosted creation when OFF while existing hosted and self-hosted managem
     screen.getByText("Hosted details for hosted-machine"),
   ).toBeInTheDocument();
 });
+
+it("uses a disabled desktop button for a disconnected machine and keeps its name in the identity row", () => {
+  show();
+  const card = screen.getByText("Team VM").closest("article")!;
+  expect(within(card).getByRole("button", { name: "Watch / Take over desktop" })).toBeDisabled();
+  expect(within(card).queryByRole("link", { name: "Watch / Take over desktop" })).toBeNull();
+  expect(within(card).getByRole("heading", { name: "Team VM" }).parentElement).toHaveTextContent("Offline");
+  expect(within(card).getByRole("heading", { name: "Team VM" }).parentElement).not.toHaveTextContent("Sharing set per agent");
+});
+
+it("does not mistake a known self-hosted organization member node for a remote tombstone", () => {
+  state.machine = "member";
+  show();
+  expect(screen.getByText("This machine is available to you, but its settings require the owner or an organization admin.")).toHaveAttribute("role", "status");
+  expect(screen.queryByText("Hosted details for member")).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "Remote machine details" })).toBeNull();
+});
