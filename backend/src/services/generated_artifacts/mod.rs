@@ -35,7 +35,7 @@ pub(crate) mod storage;
 
 /// Stable instructions are added only for enabled owner readers. Flag-off text
 /// remains byte-for-byte baseline; admitted watches drain separately.
-pub const GUIDANCE: &str = "\nA completed cloud execution does not prove file delivery. Claim attached/downloadable only after NyxID materializes a private attachment. For an owner's request to recover saved Web cloud files, use nyx__artifact_delivery with an empty object: the server binds the saved result. Never choose result IDs, resubmit an execution, or request machine setup for that recovery.\n";
+pub const GUIDANCE: &str = "\nA completed cloud execution does not prove file delivery. Claim attached/downloadable only after NyxID materializes a private attachment. Never resubmit an execution just to recover its saved output. For an owner's request to recover saved Web SandboxExecute results, use nyx__artifact_delivery with an empty object: the server binds the saved result. Never choose result IDs or request machine setup for that recovery. For other producers, follow their own guidance to retrieve the original saved file when it is still available.\n";
 
 pub fn eligible(chat: &super::assistant_acknowledgement_service::ChatAuthority) -> bool {
     !chat.guest

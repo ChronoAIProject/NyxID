@@ -304,12 +304,22 @@ pub async fn require_available(db: &Database, filter: Document) -> AppResult<()>
     available_row(db, filter).await.map(|_| ())
 }
 pub async fn available_row(db: &Database, filter: Document) -> AppResult<Document> {
+    available_row_for_caller(db, filter, None).await
+}
+
+/// Private file scope is checked before expiry, including after payload cleanup.
+pub async fn available_row_for_caller(
+    db: &Database,
+    filter: Document,
+    bound_conversation: Option<&str>,
+) -> AppResult<Document> {
     let row = db
         .collection::<Document>(ATTACHMENTS)
         .find_one(filter.clone())
         .projection(projection())
         .await?;
     if let Some(row) = row {
+        require_file_scope(&row, bound_conversation, false)?;
         if Box::pin(expired(
             db,
             &row,
@@ -322,15 +332,27 @@ pub async fn available_row(db: &Database, filter: Document) -> AppResult<Documen
         }
         return Ok(row);
     }
-    if db
+    if let Some(row) = db
         .collection::<Document>(TOMBSTONES)
         .find_one(filter)
         .await?
-        .is_some()
     {
+        require_file_scope(&row, bound_conversation, true)?;
         return Err(AppError::AssistantAttachmentExpired);
     }
     Err(AppError::NotFound("Attachment not found".into()))
+}
+
+fn require_file_scope(row: &Document, bound: Option<&str>, tombstone: bool) -> AppResult<()> {
+    let private = row.get_bool("private_file").ok().unwrap_or_else(|| row.get_str("origin").ok() == Some("generated_artifact")
+        || (row.get_str("origin").ok() == Some("tool")
+            && (row.get_str("source").ok() == Some(super::assistant_tool_files::CMA_DOWNLOAD_SOURCE)
+                // Old tombstones did not preserve source; fail closed for another key.
+                || (tombstone && !row.contains_key("source")))));
+    if private && bound.is_some_and(|bound| row.get_str("conversation_id").ok() != Some(bound)) {
+        return Err(AppError::NotFound("Attachment not found".into()));
+    }
+    Ok(())
 }
 
 /// One bounded metadata batch for a transcript page; never load encrypted bodies.
@@ -464,6 +486,13 @@ async fn delete_root(db: &Database, session: &mut ClientSession, row: &Document)
                 tombstone.insert(key, value.clone());
             }
         }
+        tombstone.insert(
+            "private_file",
+            row.get_str("origin").ok() == Some("generated_artifact")
+                || (row.get_str("origin").ok() == Some("tool")
+                    && row.get_str("source").ok()
+                        == Some(super::assistant_tool_files::CMA_DOWNLOAD_SOURCE)),
+        );
         db.collection::<Document>(TOMBSTONES)
             .replace_one(doc! {"_id":id}, tombstone)
             .upsert(true)

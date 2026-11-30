@@ -652,6 +652,12 @@ mod tests {
             guide_result(),
             json!({"contract_version":1,"guide":include_str!("../../../docs/assistant/CMA_WORKER_GUIDE.md")})
         );
+        let text = guide_result().to_string();
+        let wire = json!({"content":[{"type":"text","text":text}],"isError":false});
+        assert!(
+            wire.to_string().len() <= 10_000,
+            "guide must survive the model result limit"
+        );
         assert!(super::super::assistant_account_tools::read_only(
             "cma_guide"
         ));

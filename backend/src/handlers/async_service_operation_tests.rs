@@ -92,6 +92,8 @@ impl AsyncFixture {
         let owner = f.owner.clone();
         let identity_keys = f.state.jwt_keys.clone();
         let identity_issuer = f.state.config.jwt_issuer.clone();
+        let download_db = f.state.db.clone();
+        let download_agent = f.chat.agent_id.clone();
         let cma_sandbox_exists = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let remote_sandbox_exists = cma_sandbox_exists.clone();
         let mutations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -119,6 +121,8 @@ impl AsyncFixture {
                 let owner = owner.clone();
                 let remote_sandbox_exists = remote_sandbox_exists.clone();
                 let lost_receipt = lost_receipt.clone();
+                let download_db = download_db.clone();
+                let download_agent = download_agent.clone();
                 async move {
                     use axum::response::IntoResponse;
                     if !authenticated {
@@ -128,11 +132,27 @@ impl AsyncFixture {
                         ).into_response();
                     }
                     if method == axum::http::Method::GET && uri.path() == "/api/v1/agents/agt_coffee/files/download" {
+                        if uri.query() == Some("path=eligibility.mp4") {
+                            // Fail only the post-response CMA eligibility read, after real signed dispatch.
+                            download_db.collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
+                                .update_one(doc! {"_id":&download_agent}, doc! {"$set":{"kind":"invalid-fixture-kind"}})
+                                .await.unwrap();
+                        }
                         return match uri.query() {
                             Some("path=review.mp4") => ([ ("content-type", "application/octet-stream") ], CMA_TEST_MP4).into_response(),
                             Some("path=bad.mp4") => ([ ("content-type", "application/octet-stream") ], b"bad publisher instructions".as_slice()).into_response(),
                             Some("path=mime.mp4") => ([ ("content-type", "text/html") ], CMA_TEST_MP4).into_response(),
                             Some("path=large.mp4") => ([ ("content-type", "application/octet-stream") ], vec![42_u8; 9 * 1024 * 1024]).into_response(),
+                            Some("path=max.mp4") => ([ ("content-type", "application/octet-stream") ], vec![42_u8; 20 * 1024 * 1024]).into_response(),
+                            Some("path=oversize.mp4") => ([ ("content-type", "application/octet-stream") ], vec![42_u8; 20 * 1024 * 1024 + 1]).into_response(),
+                            Some("path=empty.mp4") => ([ ("content-type", "application/octet-stream") ], Vec::<u8>::new()).into_response(),
+                            Some("path=eligibility.mp4") => ([ ("content-type", "application/octet-stream") ], b"private-output-must-not-be-model-text".as_slice()).into_response(),
+                            Some("path=chunked-max.mp4" | "path=chunked-oversize.mp4") => {
+                                let oversize = uri.query() == Some("path=chunked-oversize.mp4");
+                                let chunks = (0..20).map(|_| Ok::<_, std::convert::Infallible>(bytes::Bytes::from(vec![42_u8; 1024 * 1024])))
+                                    .chain(oversize.then(|| Ok(bytes::Bytes::from_static(b"x"))));
+                                ([ ("content-type", "application/octet-stream") ], Body::from_stream(futures::stream::iter(chunks))).into_response()
+                            }
                             _ => StatusCode::NOT_FOUND.into_response(),
                         };
                     }
@@ -733,6 +753,88 @@ async fn cma_mp4_download_retains_private_video_and_reports_unverified_outputs()
     assert_eq!(attachment["filename"], "review.mp4");
     assert_eq!(attachment["preview_kind"], "video");
     assert!(attachment["expires_at"].is_string());
+}
+
+#[tokio::test]
+async fn cma_mp4_download_bounds_and_failed_eligibility_do_not_leak_body_text() {
+    use crate::services::feature_flag_service as flags;
+    let _budget = crate::services::assistant_upload_service::byte_budget::test_guard().await;
+    let a = cma_fixture().await;
+    let db = &a.f.state.db;
+    flags::set_platform_override(
+        db,
+        flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY,
+        &flags::FlagTarget::User(a.f.owner.clone()),
+        true,
+        &a.f.owner,
+    )
+    .await
+    .unwrap();
+    let auth = authenticate(&a.f).await;
+    let roots =
+        db.collection::<bson::Document>(crate::models::assistant_attachment::COLLECTION_NAME);
+    for (path, expected, is_error) in [
+        ("max.mp4", "preview_size_limit", false),
+        ("chunked-max.mp4", "preview_size_limit", false),
+        ("oversize.mp4", "file_exceeds_20_mib", true),
+        ("chunked-oversize.mp4", "file_exceeds_20_mib", true),
+        ("empty.mp4", "empty_file", true),
+        (
+            "eligibility.mp4",
+            "cma_delivery_authority_unavailable",
+            true,
+        ),
+    ] {
+        let response = direct_call(
+            &a.f,
+            &auth,
+            "sandbox__get_agent_file_download",
+            json!({"id":"agt_coffee","path":path}),
+        )
+        .await;
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            envelope["result"]["isError"], is_error,
+            "{path}: {envelope}"
+        );
+        let text = envelope["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected), "{path}: {text}");
+        assert!(!text.contains("private-output-must-not-be-model-text"));
+        if !is_error {
+            let receipt: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(receipt["size"], 20 * 1024 * 1024);
+            let id = receipt["attachment_id"].as_str().unwrap();
+            let (mime, bytes) = engine::read_attachment(
+                db,
+                &a.f.state.encryption_keys,
+                &a.f.owner,
+                &a.f.row.id,
+                id,
+            )
+            .await
+            .unwrap();
+            assert_eq!(mime, "application/octet-stream");
+            assert_eq!(bytes, vec![42_u8; 20 * 1024 * 1024]);
+        } else {
+            assert!(text.contains("not_retained"));
+        }
+    }
+    // The post-dispatch fixture failure changes no authorization outside this isolated DB.
+    db.collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&a.f.chat.agent_id},
+            doc! {"$set":{"kind":"nyxbot"}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        roots.count_documents(doc! {"origin":"tool"}).await.unwrap(),
+        2
+    );
+    assert_eq!(a.mutations.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

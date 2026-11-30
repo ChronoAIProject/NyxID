@@ -291,6 +291,9 @@ const TASK_COMPLETION_PROMPT: &str = concat!(
     "tools when the needed operation or schema is missing. Use a known resource or source ",
     "ID directly. Read relevant skill guidance and only the references needed; reuse it ",
     "while current. Skills describe procedures, not proof that linked facts are current. ",
+    "Before refusing because no direct operation exists, search authorized skills and ",
+    "discover a suitable execution tool or worker unless current evidence already settles ",
+    "availability. Keep capability questions discovery-only; report the missing stage. ",
     "Prefer authoritative content retrieval, follow needed pagination, and stop once the ",
     "evidence supports the answer. Verify changeable facts; report missing, stale or ",
     "conflicting evidence. When a source returns a section index or result_query support, ",
@@ -7029,21 +7032,15 @@ pub async fn read_attachment_for_caller(
         AssistantAttachment, COLLECTION_NAME as ATTACHMENTS,
     };
     get(db, user_id, conversation_id).await?;
-    let metadata = Box::pin(super::assistant_upload_retention::available_row(
+    let metadata = Box::pin(super::assistant_upload_retention::available_row_for_caller(
         db,
         doc! {
             "_id":attachment_id,"user_id":user_id,"conversation_id":conversation_id,
         },
+        bound_conversation,
     ))
     .await?;
     let origin = metadata.get_str("origin").unwrap_or_default();
-    let private_file = origin == "generated_artifact"
-        || (origin == "tool"
-            && metadata.get_str("source").ok()
-                == Some(super::assistant_tool_files::CMA_DOWNLOAD_SOURCE));
-    if private_file && bound_conversation.is_some_and(|bound| bound != conversation_id) {
-        return Err(not_found());
-    }
     if origin == "generated_artifact" {
         return super::generated_artifacts::read(db, keys, user_id, conversation_id, attachment_id)
             .await

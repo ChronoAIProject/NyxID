@@ -1401,6 +1401,11 @@ exclusions. Inbound media and rollback completion gates remain defined in
 Both NyxBot and specialist base instructions favor the shortest sufficient
 authorized path to a completed answer. Reuse available tool schemas and current
 skill guidance; discover missing operations and read only relevant skill files.
+When a direct operation is absent and current evidence does not settle
+availability, search authorized skills and discover a suitable execution tool or
+worker before refusing. Capability questions remain discovery-only, and the
+agent reports the missing stage. This does not require extra lookups when
+existing evidence already answers the question.
 Known resource/source IDs bypass another search. Follow needed pagination and
 stop when the evidence answers the request. Changeable facts require current
 evidence, and missing or conflicting evidence must be reported. Provider-specific

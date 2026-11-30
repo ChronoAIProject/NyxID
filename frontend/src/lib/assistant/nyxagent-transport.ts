@@ -124,9 +124,10 @@ function images(
         previewKind: attachment.preview_kind ?? undefined,
         size: attachment.size,
         expiresAt: attachment.expires_at ?? undefined,
-      } : attachment.origin === "tool" && attachment.preview_kind === "video" ? {
+      } : attachment.origin === "tool" && (attachment.preview_kind === "video" || attachment.source === "cma") ? {
         filename: attachment.filename ?? undefined,
-        previewKind: attachment.preview_kind,
+        source: attachment.source ?? undefined,
+        previewKind: attachment.preview_kind ?? undefined,
         size: attachment.size,
         expiresAt: attachment.expires_at ?? undefined,
       } : {}),

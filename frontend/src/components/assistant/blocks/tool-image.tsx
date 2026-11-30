@@ -6,6 +6,7 @@ import { ImageOff } from "lucide-react";
 import { GeneratedAttachment } from "./generated-attachment";
 import { DocumentAttachment } from "./document-attachment";
 import { assistantHttp } from "@/lib/assistant/assistant-http";
+import { generatedAttachmentExpired } from "@/lib/assistant/attachment-errors";
 import type { ChatImage } from "@/lib/assistant/chat-types";
 
 /**
@@ -20,7 +21,7 @@ export function ToolImage({ image }: { readonly image: ChatImage }) {
     (image.origin === "tool" && image.previewKind === "video") ||
     (image.origin && !["tool", "user_upload"].includes(image.origin))
   ) return <GeneratedAttachment attachment={image} />;
-  if (image.expired) return <ExpiredAttachment />;
+  if (image.expired) return <ExpiredAttachment source={image.origin === "tool" ? image.source : undefined} />;
   return ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(image.contentType)
     ? <RasterAttachment image={image} />
     : <DocumentAttachment attachment={image} />;
@@ -98,7 +99,7 @@ function RasterAttachment({ image }: { readonly image: ChatImage }) {
   );
 }
 
-export function ExpiredAttachment() {
+export function ExpiredAttachment({ source }: { readonly source?: string } = {}) {
   useUiTranslation();
-  return <p role="status" className="rounded-lg border border-hairline px-3 py-2 text-13 text-muted-foreground">{translateUi("Attachment expired per retention policy. Upload it again to continue.")}</p>;
+  return <p role="status" className="rounded-lg border border-hairline px-3 py-2 text-13 text-muted-foreground">{source === "cma" ? generatedAttachmentExpired(source) : translateUi("Attachment expired per retention policy. Upload it again to continue.")}</p>;
 }

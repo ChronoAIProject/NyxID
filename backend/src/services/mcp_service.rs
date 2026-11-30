@@ -8041,12 +8041,16 @@ async fn execute_tool_resolved_inner(
                 )?;
                 Some((chat, name))
             });
-        let cma_mp4 = match cma_mp4 {
-            Some((chat, name)) if matches!(super::assistant_cma_tools::chat_eligible(db, chat).await, Ok(true)) => Some(name),
-            _ => None,
+        let (cma_mp4, cma_eligibility_failed) = match cma_mp4 {
+            Some((chat, name)) => match super::assistant_cma_tools::chat_eligible(db, chat).await {
+                Ok(true) => (Some(name), false),
+                Ok(false) => (None, false),
+                Err(_) => (None, true),
+            },
+            None => (None, false),
         };
         let file_chat = super::assistant_tool_files::eligible(assistant_chat.as_ref())
-            .filter(|_| exec_ctx.attachment_owner_key && super::assistant_tool_files::candidate(status,&response_mime));
+            .filter(|_| !cma_eligibility_failed && exec_ctx.attachment_owner_key && super::assistant_tool_files::candidate(status,&response_mime));
         let mut file_reservation = if file_chat.is_some()
             && !response.content_length().is_some_and(|size| size > super::attachment_extraction::MAX_BYTES as u64) {
             super::assistant_tool_files::reserve().await
@@ -8064,7 +8068,9 @@ async fn execute_tool_resolved_inner(
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.split(';').next().is_some_and(|mime|
                 mime.trim().eq_ignore_ascii_case("text/event-stream")));
-        let cma_download_failed = cma_mp4.as_ref().and_then(|_| {
+        let cma_download_failed = if cma_eligibility_failed {
+            Some((503, "cma_delivery_authority_unavailable"))
+        } else { cma_mp4.as_ref().and_then(|_| {
             if !(200..300).contains(&status) { Some((status, "cma_file_download_failed")) }
             else if status != 200 || super::content_type::normalize_content_type(&response_mime) != "application/octet-stream" {
                 Some((502, "cma_file_response_invalid"))
@@ -8072,7 +8078,7 @@ async fn execute_tool_resolved_inner(
                 Some((413, "file_exceeds_20_mib"))
             } else if file_reservation.is_none() { Some((503, "attachment_busy")) }
             else { None }
-        });
+        }) };
         let read = if let Some((receipt_status, reason)) = cma_download_failed {
             let usage = mcp_artifact_usage(&[], 0, request_len, &target.service, &path, status);
             Ok((ToolResponse::execution_receipt(receipt_status, super::assistant_tool_files::omitted(reason)), Some(usage)))

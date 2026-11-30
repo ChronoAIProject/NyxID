@@ -3,7 +3,8 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useEffect, useRef, useState } from "react";
 import { Download } from "lucide-react";
-import { attachmentFailure } from "@/lib/assistant/attachment-errors";
+import { attachmentFailure, generatedAttachmentExpired } from "@/lib/assistant/attachment-errors";
+import { useAttachmentExpiry } from "@/lib/assistant/use-attachment-expiry";
 import { acquireGeneratedAttachment } from "@/lib/assistant/generated-attachment-cache";
 import { Button } from "@/components/ui/button";
 import type { ChatImage } from "@/lib/assistant/chat-types";
@@ -40,29 +41,8 @@ export function GeneratedAttachment({
   const [decodeFailed, setDecodeFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [downloadRequested, setDownloadRequested] = useState(false);
-  const [locallyExpired, setLocallyExpired] = useState(() =>
-    Boolean(
-      attachment.expiresAt && Date.parse(attachment.expiresAt) <= Date.now(),
-    ),
-  );
+  const locallyExpired = useAttachmentExpiry(attachment.expiresAt);
   const expired = attachment.expired || locallyExpired;
-  useEffect(() => {
-    const deadline = Date.parse(attachment.expiresAt ?? "");
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    const checkExpiry = () => {
-      if (!Number.isFinite(deadline)) {
-        setLocallyExpired(false);
-        return;
-      }
-      const remaining = deadline - Date.now();
-      setLocallyExpired(remaining <= 0);
-      if (remaining > 0) {
-        timeout = setTimeout(checkExpiry, Math.min(remaining, 2_147_483_647));
-      }
-    };
-    timeout = setTimeout(checkExpiry, 0);
-    return () => clearTimeout(timeout);
-  }, [attachment.expiresAt]);
   const name = attachment.filename ?? "Generated file";
   const preview =
     ((attachment.origin === "generated_artifact" &&
@@ -98,7 +78,7 @@ export function GeneratedAttachment({
         }
       })
       .catch((failure: unknown) => {
-        if (active) setError(attachmentFailure(failure));
+        if (active) setError(attachmentFailure(failure, attachment.source));
       });
     return () => {
       active = false;
@@ -106,6 +86,7 @@ export function GeneratedAttachment({
     };
   }, [
     attachment.endpoint,
+    attachment.source,
     attachment.size,
     visible,
     expired,
@@ -129,7 +110,7 @@ export function GeneratedAttachment({
           : ""}
       </p>
       {expired ? (
-        <p role="status" className="text-12 text-muted-foreground">{translateUi("This generated file has expired. Ask for a new result to generate it again.")}</p>
+        <p role="status" className="text-12 text-muted-foreground">{generatedAttachmentExpired(attachment.source)}</p>
       ) : error ? (
         <div role="status" className="space-y-1 text-12 text-muted-foreground">
           <p>{error}</p>

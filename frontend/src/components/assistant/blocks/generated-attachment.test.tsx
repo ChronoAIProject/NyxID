@@ -4,6 +4,7 @@ import { GeneratedAttachment } from "./generated-attachment";
 import { ToolImage } from "./tool-image";
 import { assistantHttp } from "@/lib/assistant/assistant-http";
 import { clearGeneratedAttachmentCache } from "@/lib/assistant/generated-attachment-cache";
+import { ApiError } from "@/lib/api-client";
 vi.mock("@/lib/assistant/assistant-http", () => ({ assistantHttp: vi.fn() }));
 const file = {
   id: "movie",
@@ -69,6 +70,52 @@ it("does not fetch an expired file", () => {
   render(<GeneratedAttachment attachment={{ ...file, expired: true }} />);
   expect(screen.getByText(/has expired/)).toBeInTheDocument();
   expect(assistantHttp).not.toHaveBeenCalled();
+});
+
+it("asks for the saved CMA worker file when a video copy expired", () => {
+  render(<GeneratedAttachment attachment={{ ...file, source: "cma", expired: true }} />);
+  expect(screen.getByRole("status")).toHaveTextContent(/saved worker file/);
+  expect(screen.getByRole("status")).not.toHaveTextContent(/new result/);
+  expect(assistantHttp).not.toHaveBeenCalled();
+});
+
+it("uses the same CMA recovery copy when the private read returns HTTP 410", async () => {
+  const { ApiError } = await import("@/lib/api-client");
+  vi.mocked(assistantHttp).mockRejectedValue(new ApiError(410, {
+    error: "attachment_expired",
+    error_code: 12101,
+    message: "Attachment expired per retention policy.",
+  }));
+  render(<GeneratedAttachment attachment={{ ...file, source: "cma" }} />);
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/saved worker file/));
+});
+
+it.each(["video", "opaque"] as const)("recovers a %s CMA copy from history, local expiry and HTTP 410", async (kind) => {
+  for (const cause of ["history", "local", "http"] as const) {
+    if (cause === "http") vi.mocked(assistantHttp).mockRejectedValue(new ApiError(410, {
+      error: "attachment_expired", error_code: 12101, message: "Upload it again.",
+    }));
+    const view = render(<ToolImage image={{
+      ...file,
+      id: `${kind}-${cause}`,
+      endpoint: `/private/${kind}-${cause}`,
+      origin: "tool",
+      label: "movie.mp4",
+      source: "cma",
+      resultVersion: undefined,
+      previewKind: kind === "video" ? "video" : undefined,
+      contentType: kind === "video" ? "video/mp4" : "application/octet-stream",
+      expired: cause === "history",
+      expiresAt: cause === "local" ? "2000-01-01T00:00:00Z" : undefined,
+    }} />);
+    if (cause === "http") {
+      // The opaque path requests bytes only when the owner clicks Download.
+      if (kind === "opaque") fireEvent.click(screen.getByRole("button", { name: /movie.mp4/ }));
+    }
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("deliver the existing saved worker file again, if it is still available"));
+    expect(screen.getByRole("status")).not.toHaveTextContent(/Upload it again|generate it again|new result/);
+    view.unmount();
+  }
 });
 
 function observeVisibility() {

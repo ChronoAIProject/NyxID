@@ -222,6 +222,7 @@
   "Thinking": "思考中",
   "Thinking and permissions": "思考与权限",
   "Thinking mode": "思考模式",
+  "This CMA file copy has expired. Ask the agent to deliver the existing saved worker file again, if it is still available.": "此 CMA 文件副本已过期。如果保存的工作器文件仍然可用，请让智能体再次交付它。",
   "This agent's threads are read-only.": "此智能体的对话为只读。",
   "This chat has no saved transcript yet. You can keep chatting.": "此聊天尚无已保存的记录，你可以继续聊天。",
   "This conversation is read-only.": "此对话为只读。",
