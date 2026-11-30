@@ -10,7 +10,7 @@ use axum::{
 use url::Url;
 
 use crate::errors::AppError;
-use crate::mw::auth::{ACCESS_TOKEN_COOKIE_NAME, AuthMethod, SESSION_COOKIE_NAME};
+use crate::mw::auth::{ACCESS_TOKEN_COOKIE_NAME, AccessScheme, AuthMethod, SESSION_COOKIE_NAME};
 use crate::mw::browser_cookies::SESSION_COOKIE as ISOLATED_SESSION_COOKIE;
 use crate::{AppState, config::AppConfig};
 
@@ -169,6 +169,18 @@ pub async fn browser_csrf_middleware(
     }
 
     if upgrade {
+        // AuthUser resolves recognized Authorization schemes before cookies,
+        // and rejects invalid tokens without falling back to the cookie jar.
+        // Native WebSocket clients can carry incidental shared-storage cookies.
+        if request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(AccessScheme::parse)
+            .is_some_and(|(_, token)| !token.is_empty())
+        {
+            return Ok(next.run(request).await);
+        }
         let mut origins = request.headers().get_all(header::ORIGIN).iter();
         let allowed = trusted_browser_origins(&state.config);
         if !origins
@@ -273,6 +285,173 @@ pub(crate) fn check_websocket_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn explicit_authorization_upgrades_ignore_incidental_cookies_in_both_modes() {
+        use axum::{Router, http::StatusCode, middleware, routing::get};
+        use tower::ServiceExt;
+
+        for isolated in [false, true] {
+            let mut state = crate::test_utils::test_app_state_no_db().await;
+            state.config.browser_sso.isolated_cookies = isolated;
+            state.config.frontend_url = "https://browser.example.test".into();
+            let app = Router::new()
+                .route("/ws", get(|| async { StatusCode::NO_CONTENT }))
+                .layer(middleware::from_fn_with_state(
+                    state,
+                    browser_csrf_middleware,
+                ));
+            let cookie = if isolated {
+                "__Host-nyx_session=incidental-cookie"
+            } else {
+                "nyx_session=incidental-cookie"
+            };
+            for origin in [
+                None,
+                Some("https://tenant.example.test"),
+                Some("https://browser.example.test"),
+            ] {
+                for authorization in [
+                    None,
+                    Some("Bearer native-token"),
+                    Some("DPoP native-token"),
+                    Some("Basic ignored"),
+                    Some("Bearer "),
+                ] {
+                    let mut request = Request::builder()
+                        .uri("/ws")
+                        .header(header::UPGRADE, "websocket")
+                        .header(header::COOKIE, cookie)
+                        // X-API-Key follows cookies in AuthUser and must not
+                        // disable cookie-origin protection on its own.
+                        .header("x-api-key", "explicit-key");
+                    if let Some(origin) = origin {
+                        request = request.header(header::ORIGIN, origin);
+                    }
+                    if let Some(authorization) = authorization {
+                        request = request.header(header::AUTHORIZATION, authorization);
+                    }
+                    let response = app
+                        .clone()
+                        .oneshot(request.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    let explicit = matches!(
+                        authorization,
+                        Some("Bearer native-token" | "DPoP native-token")
+                    );
+                    assert_eq!(
+                        response.status(),
+                        if explicit || origin == Some("https://browser.example.test") {
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::FORBIDDEN
+                        },
+                        "isolated={isolated}, origin={origin:?}, authorization={authorization:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn authorization_upgrade_never_falls_back_to_incidental_session_cookie() {
+        use axum::{Router, http::StatusCode, middleware, routing::get};
+        use mongodb::bson::doc;
+        use tower::ServiceExt;
+
+        let db =
+            crate::test_utils::connect_transaction_test_database("csrf_native_cookie_jar").await;
+        let user = uuid::Uuid::new_v4().to_string();
+        db.collection::<crate::models::user::User>(crate::models::user::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_user(
+                &user,
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        for isolated in [false, true] {
+            let mut state = crate::test_utils::test_app_state(db.clone());
+            state.config.browser_sso.isolated_cookies = isolated;
+            state.config.frontend_url = "https://browser.example.test".into();
+            let tokens = crate::services::token_service::create_session_and_issue_tokens(
+                &db,
+                &state.config,
+                &state.jwt_keys,
+                &user,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let cookie_token = crate::crypto::token::generate_random_token();
+            db.collection::<mongodb::bson::Document>(crate::models::session::COLLECTION_NAME)
+                .update_one(doc! {"_id": &tokens.session_id}, doc! {"$set": {
+                    "token_hash": crate::services::token_service::browser_session_hash(&cookie_token, isolated)
+                }}).await.unwrap();
+            let cookie = format!(
+                "{}={cookie_token}",
+                if isolated {
+                    ISOLATED_SESSION_COOKIE
+                } else {
+                    SESSION_COOKIE_NAME
+                }
+            );
+            let bearer = format!("Bearer {}", tokens.access_token);
+            let app = Router::new()
+                .route(
+                    "/ws",
+                    get(|auth: crate::mw::auth::AuthUser| async move {
+                        if auth.auth_method == AuthMethod::AccessToken {
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::OK
+                        }
+                    }),
+                )
+                .with_state(state.clone())
+                .layer(middleware::from_fn_with_state(
+                    state,
+                    browser_csrf_middleware,
+                ));
+            for trusted_origin in [false, true] {
+                for authorization in [
+                    None,
+                    Some(bearer.as_str()),
+                    Some("Bearer invalid-token"),
+                    Some("Basic ignored"),
+                ] {
+                    let mut request = Request::builder()
+                        .uri("/ws")
+                        .header(header::UPGRADE, "websocket")
+                        .header(header::COOKIE, &cookie);
+                    if trusted_origin {
+                        request = request.header(header::ORIGIN, "https://browser.example.test");
+                    }
+                    if let Some(authorization) = authorization {
+                        request = request.header(header::AUTHORIZATION, authorization);
+                    }
+                    let response = app
+                        .clone()
+                        .oneshot(request.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    let expected = match authorization {
+                        Some("Bearer invalid-token") => StatusCode::UNAUTHORIZED,
+                        Some(value) if value == bearer => StatusCode::NO_CONTENT,
+                        _ if trusted_origin => StatusCode::OK,
+                        _ => StatusCode::FORBIDDEN,
+                    };
+                    assert_eq!(
+                        response.status(),
+                        expected,
+                        "isolated={isolated}, trusted_origin={trusted_origin}"
+                    );
+                }
+            }
+        }
+        db.drop().await.unwrap();
+    }
 
     #[tokio::test]
     async fn isolated_upgrades_and_continuation_forms_enforce_exact_browser_origin() {
