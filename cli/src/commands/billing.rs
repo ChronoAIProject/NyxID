@@ -229,6 +229,11 @@ async fn work_export(
 
 pub async fn run(command: BillingCommands) -> Result<()> {
     match command {
+        command @ (BillingCommands::TransferSources { .. }
+        | BillingCommands::Transfer { .. }
+        | BillingCommands::TransferShow { .. }
+        | BillingCommands::Transfers { .. }
+        | BillingCommands::FundingLink { .. }) => super::billing_funding::run(command).await,
         BillingCommands::Executions { command } => super::billing_executions::run(command).await,
         BillingCommands::Wallet {
             provision,

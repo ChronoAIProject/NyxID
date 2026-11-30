@@ -1056,6 +1056,7 @@ async fn specialist_platform_voice_funding_new_personal_grant_immediately_allows
         assert!(failed.provider_session_id.is_none());
 
         let grant = grants::issue_grants(&f.state.db, grants::IssueCreditGrantInput {
+            allow_org_transfer: false,
             amount: None,
             service_limits: Vec::new(),
             request_id: None,

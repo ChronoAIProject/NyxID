@@ -907,6 +907,9 @@ pub enum AppError {
     #[error("Billing is not configured: {0}")]
     BillingNotConfigured(String),
 
+    #[error("Credit transfer unavailable: {0}")]
+    CreditTransferUnsupported(String),
+
     #[error("Billing provider unavailable: {0}")]
     BillingProviderUnavailable(String),
 
@@ -989,6 +992,7 @@ impl AppError {
             Self::VoiceProviderUnavailable | Self::MonitoringUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
+            Self::CreditTransferUnsupported(_) => StatusCode::NOT_IMPLEMENTED,
             Self::ToolOperationNotPublished => StatusCode::NOT_FOUND,
             Self::AssistantTurnRequired => StatusCode::CONFLICT,
             Self::AssistantModelUnavailable => StatusCode::BAD_REQUEST,
@@ -1246,6 +1250,7 @@ impl AppError {
             Self::DiagnosticNotReady => 13302,
             Self::CrashReportingUnavailable => 13400,
             Self::CrashReportConsentRequired => 13401,
+            Self::CreditTransferUnsupported(_) => 13600,
             Self::ToolOperationNotPublished => 12700,
             Self::ManagedExecutionPending(_) => 12800,
             Self::ErasurePreparing => 12801,
@@ -1552,6 +1557,7 @@ impl AppError {
             Self::DiagnosticNotReady => "diagnostic_not_ready",
             Self::CrashReportingUnavailable => "crash_reporting_unavailable",
             Self::CrashReportConsentRequired => "crash_report_consent_required",
+            Self::CreditTransferUnsupported(_) => "credit_transfer_unsupported",
             Self::ToolOperationNotPublished => "tool_operation_not_published",
             Self::AssistantTurnRequired => "assistant_turn_required",
             Self::AssistantModelUnavailable => "model_unavailable",

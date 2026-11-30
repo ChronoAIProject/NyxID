@@ -15,6 +15,8 @@ async fn setup_at(now: DateTime<Utc>) -> (mongodb::Database, CreditSchedule, Dat
     let schedule = create_schedule(
         &db,
         CreateScheduleInput {
+            allow_org_transfer: false,
+
             amount_credits: 100,
             recurrence: ScheduleRecurrence::Monthly,
             timing: ScheduleTiming::Calendar,
