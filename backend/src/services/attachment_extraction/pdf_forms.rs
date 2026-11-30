@@ -5,6 +5,7 @@ use lopdf::{
     content::{Content, Operation},
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
     io::Read,
 };
@@ -219,8 +220,8 @@ impl<'a> Traversal<'a> {
                         return Err(malformed());
                     }
                     self.remaining_invocations -= 1;
-                    let bytes = decoded(stream, self.remaining_bytes)?;
-                    self.remaining_bytes -= bytes.len();
+                    let (bytes, charged) = decoded(stream, self.remaining_bytes)?;
+                    self.remaining_bytes -= charged;
                     let child = Content::decode(&bytes).map_err(|_| malformed())?;
                     let local = if let Ok(local) = stream.dict.get(b"Resources") {
                         let (_, local) =
@@ -256,7 +257,8 @@ impl<'a> Traversal<'a> {
     }
 }
 
-fn decoded(stream: &Stream, remaining: usize) -> AppResult<Vec<u8>> {
+fn decoded(stream: &Stream, mut remaining: usize) -> AppResult<(Vec<u8>, usize)> {
+    let initial_budget = remaining;
     let filters = if stream.dict.get(b"Filter").is_ok() {
         stream.filters().map_err(|_| malformed())?
     } else {
@@ -266,39 +268,264 @@ fn decoded(stream: &Stream, remaining: usize) -> AppResult<Vec<u8>> {
         if stream.content.len() > remaining {
             return Err(malformed());
         }
-        return Ok(stream.content.clone());
+        return Ok((stream.content.clone(), stream.content.len()));
     }
-    if filters != [b"FlateDecode".as_slice()] {
+    if !matches!(
+        filters.as_slice(),
+        [b"FlateDecode"] | [b"ASCII85Decode"] | [b"ASCII85Decode", b"FlateDecode"]
+    ) {
         return Err(malformed());
     }
-    if let Ok(params) = stream.dict.get(b"DecodeParms")
-        && !matches!(params, Object::Null)
-    {
-        let params = params.as_dict().map_err(|_| malformed())?;
-        if params
-            .get(b"Predictor")
-            .and_then(Object::as_i64)
-            .unwrap_or(1)
-            != 1
-        {
-            return Err(malformed());
+    if let Ok(params) = stream.dict.get(b"DecodeParms") {
+        let params = match params {
+            Object::Array(params) if params.len() == filters.len() => params.as_slice(),
+            Object::Null => &[],
+            Object::Dictionary(_) if filters.len() == 1 => std::slice::from_ref(params),
+            _ => return Err(malformed()),
+        };
+        for param in params {
+            if matches!(param, Object::Null) {
+                continue;
+            }
+            let param = param.as_dict().map_err(|_| malformed())?;
+            if let Ok(predictor) = param.get(b"Predictor")
+                && predictor.as_i64().map_err(|_| malformed())? != 1
+            {
+                return Err(malformed());
+            }
         }
     }
-    let mut bytes = Vec::new();
-    flate2::read::ZlibDecoder::new(stream.content.as_slice())
-        .take((remaining + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| malformed())?;
-    if bytes.len() > remaining {
+    let mut content = Cow::Borrowed(stream.content.as_slice());
+    for filter in filters {
+        let bytes = if filter == b"ASCII85Decode" {
+            ascii85(&content, remaining)?
+        } else {
+            let mut bytes = Vec::new();
+            flate2::read::ZlibDecoder::new(content.as_ref())
+                .take((remaining + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|_| malformed())?;
+            if bytes.len() > remaining {
+                return Err(malformed());
+            }
+            bytes
+        };
+        // Intermediate decoded bytes consume work budget too, so a filter
+        // chain cannot multiply expansion beyond the page's cumulative cap.
+        remaining -= bytes.len();
+        content = Cow::Owned(bytes);
+    }
+    Ok((content.into_owned(), initial_budget - remaining))
+}
+
+fn ascii85(bytes: &[u8], limit: usize) -> AppResult<Vec<u8>> {
+    let mut input = bytes
+        .iter()
+        .copied()
+        .filter(|byte| !matches!(byte, 0 | 9 | 10 | 12 | 13 | 32))
+        .peekable();
+    let mut prefix = input.clone();
+    if prefix.next() == Some(b'<') && prefix.next() == Some(b'~') {
+        input = prefix;
+    }
+    let mut output = Vec::new();
+    let mut group = [0u8; 5];
+    let mut count = 0;
+    loop {
+        let byte = input.next().ok_or_else(malformed)?;
+        match byte {
+            b'~' => {
+                if input.next() != Some(b'>') || input.next().is_some() || count == 1 {
+                    return Err(malformed());
+                }
+                if count > 1 {
+                    let length = count - 1;
+                    group[count..].fill(84);
+                    ascii85_group(&group, length, &mut output, limit)?;
+                }
+                return Ok(output);
+            }
+            b'z' if count == 0 => {
+                if limit - output.len() < 4 {
+                    return Err(malformed());
+                }
+                output.extend_from_slice(&[0; 4]);
+            }
+            b'!'..=b'u' => {
+                group[count] = byte - b'!';
+                count += 1;
+                if count == 5 {
+                    ascii85_group(&group, 4, &mut output, limit)?;
+                    count = 0;
+                }
+            }
+            _ => return Err(malformed()),
+        }
+    }
+}
+
+fn ascii85_group(
+    group: &[u8; 5],
+    length: usize,
+    output: &mut Vec<u8>,
+    limit: usize,
+) -> AppResult<()> {
+    if limit - output.len() < length {
         return Err(malformed());
     }
-    Ok(bytes)
+    let mut value = 0u32;
+    for digit in group {
+        value = value
+            .checked_mul(85)
+            .and_then(|value| value.checked_add(u32::from(*digit)))
+            .ok_or_else(malformed)?;
+    }
+    output.extend_from_slice(&value.to_be_bytes()[..length]);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lopdf::dictionary;
+
+    fn encode_ascii85(bytes: &[u8]) -> Vec<u8> {
+        let mut output = Vec::new();
+        for chunk in bytes.chunks(4) {
+            let mut padded = [0; 4];
+            padded[..chunk.len()].copy_from_slice(chunk);
+            let mut value = u32::from_be_bytes(padded);
+            if value == 0 && chunk.len() == 4 {
+                output.push(b'z');
+                continue;
+            }
+            let mut group = [0; 5];
+            for digit in group.iter_mut().rev() {
+                *digit = (value % 85) as u8 + b'!';
+                value /= 85;
+            }
+            output.extend_from_slice(&group[..chunk.len() + 1]);
+        }
+        output.extend_from_slice(b"~>");
+        output
+    }
+
+    #[tokio::test]
+    async fn direct_ascii85_and_ascii85_flate_forms_preserve_mixed_text() {
+        use std::io::Write;
+        for compressed in [false, true] {
+            let (mut document, _, form_id) = fixture(true);
+            if compressed {
+                let stream = form(&mut document, form_id);
+                let mut encoder =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(&stream.content).unwrap();
+                stream.set_content(encoder.finish().unwrap());
+            }
+            let stream = form(&mut document, form_id);
+            let encoded = encode_ascii85(&stream.content);
+            stream.set_content(encoded);
+            stream.dict.set(
+                "Filter",
+                if compressed {
+                    Object::Array(vec![
+                        Object::Name(b"ASCII85Decode".to_vec()),
+                        Object::Name(b"FlateDecode".to_vec()),
+                    ])
+                } else {
+                    Object::Name(b"ASCII85Decode".to_vec())
+                },
+            );
+            if compressed {
+                stream
+                    .dict
+                    .set("DecodeParms", vec![Object::Null, Object::Null]);
+            }
+            let mut bytes = Vec::new();
+            document.save_to(&mut bytes).unwrap();
+            let result = super::super::extract_ephemeral(bytes, "pdf".into(), 1, 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                result.text,
+                "Synthetic heading\nSynthetic project responsibilities\n\n"
+            );
+        }
+    }
+
+    #[test]
+    fn ascii85_groups_eod_malformed_data_and_expansion_are_bounded() {
+        for length in 0..=17 {
+            let bytes = vec![73; length];
+            let encoded = encode_ascii85(&bytes);
+            assert_eq!(ascii85(&encoded, length).unwrap(), bytes);
+            if length > 0 {
+                assert!(ascii85(&encoded, length - 1).is_err());
+            }
+        }
+        assert_eq!(ascii85(b"<~ z \n z ~>", 8).unwrap(), vec![0; 8]);
+        assert!(ascii85(b"zzz~>", 11).is_err());
+        // Python base64.a85encode vectors, including a legal initial '<'
+        // and high-end partial groups of one, two and three input bytes.
+        for (encoded, bytes) in [
+            (b"<)cgr~>".as_slice(), vec![0x54; 4]),
+            (b"rr~>", vec![0xff]),
+            (b"s8N~>", vec![0xff; 2]),
+            (b"s8W*~>", vec![0xff; 3]),
+            (b"s8W-!~>", vec![0xff; 4]),
+        ] {
+            assert_eq!(ascii85(encoded, bytes.len()).unwrap(), bytes);
+        }
+        for malformed in [
+            b"z".as_slice(),
+            b"!~>",
+            b"!z~>",
+            b"uuuuu~>",
+            b"!!!!v~>",
+            b"!!!!!~>trailing",
+            b"!!!!!~",
+        ] {
+            assert!(ascii85(malformed, 100).is_err());
+        }
+        let mut stream = Stream::new(
+            dictionary! {"Filter"=>vec![Object::Name(b"ASCII85Decode".to_vec()),Object::Name(b"FlateDecode".to_vec())]},
+            vec![],
+        );
+        let mut compressed = Stream::new(dictionary! {}, vec![b'a'; 512]);
+        compressed.compress().unwrap();
+        stream.set_content(encode_ascii85(&compressed.content));
+        let required = compressed.content.len() + 512;
+        let (bytes, charged) = decoded(&stream, required).unwrap();
+        assert_eq!(bytes, vec![b'a'; 512]);
+        assert_eq!(charged, required);
+        assert!(decoded(&stream, required - 1).is_err());
+        assert!(decoded(&stream, compressed.content.len() - 1).is_err());
+        for params in [
+            Object::Array(vec![Object::Null, Object::Null]),
+            Object::Array(vec![
+                Object::Null,
+                Object::Dictionary(dictionary! {"Predictor"=>1}),
+            ]),
+        ] {
+            stream.dict.set("DecodeParms", params);
+            assert_eq!(decoded(&stream, required).unwrap().0, vec![b'a'; 512]);
+        }
+        for params in [
+            Object::Array(vec![Object::Null]),
+            Object::Array(vec![Object::Null, Object::Integer(1)]),
+            Object::Array(vec![
+                Object::Null,
+                Object::Dictionary(dictionary! {"Predictor"=>12}),
+            ]),
+            Object::Array(vec![
+                Object::Null,
+                Object::Dictionary(dictionary! {"Predictor"=>"wrong"}),
+            ]),
+        ] {
+            stream.dict.set("DecodeParms", params);
+            assert!(decoded(&stream, required).is_err());
+        }
+    }
 
     fn fixture(heading: bool) -> (Document, ObjectId, ObjectId) {
         let mut document = Document::with_version("1.7");
@@ -478,7 +705,9 @@ mod tests {
                 form(&mut document, form_id).compress().unwrap();
             }
             assert_eq!(
-                decoded(form(&mut document, form_id), bytes.len()).unwrap(),
+                decoded(form(&mut document, form_id), bytes.len())
+                    .unwrap()
+                    .0,
                 bytes
             );
             assert!(decoded(form(&mut document, form_id), bytes.len() - 1).is_err());

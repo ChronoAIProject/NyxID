@@ -596,8 +596,9 @@ state are restored after each invocation. Reusing a Form through sibling aliases
 preserves each invocation. Active-path cycles fail extraction. Each page permits
 32 nested Forms, 1,000 Form invocations, 40 MiB of actual decoded Form bytes and
 1,000,000 flattened operators, alongside the document character limit. Form
-streams support raw content and a single FlateDecode filter without a predictor;
-other filters, malformed content and exhausted limits fail extraction rather
+streams support raw content, ASCII85Decode, FlateDecode, and ASCII85Decode followed
+by FlateDecode, without predictors. Each decoding stage consumes the cumulative
+byte budget, including intermediate output. Other filters, malformed content and exhausted limits fail extraction rather
 than returning partial text. Raster-only Forms remain eligible for the existing
 OCR-required classification. Pages without ToUnicode maps or invoked Forms use
 lopdf's ordinary text extraction.
