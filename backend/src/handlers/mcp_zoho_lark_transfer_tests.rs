@@ -749,14 +749,26 @@ async fn deny_archive_upload_all(f: &Fixture, connection: &str) {
             service_name: "Synthetic Lark".into(),
             approval_required: true,
             approval_mode: ApprovalMode::PerRequest,
-            rules: vec![ApprovalRule {
-                mandatory_review: false,
-                methods: vec!["POST".into()],
-                resource_pattern: "*/upload_all".into(),
-                verbs: vec![],
-                effect: ApprovalEffect::Deny,
-                mode: ApprovalMode::PerRequest,
-            }],
+            // Granular rules auto-allow unmatched operations. Keep the
+            // preparation POST gated when installing the final-upload deny.
+            rules: vec![
+                ApprovalRule {
+                    mandatory_review: false,
+                    methods: vec!["POST".into()],
+                    resource_pattern: "/drive/v1/files/upload_prepare".into(),
+                    verbs: vec![],
+                    effect: ApprovalEffect::RequireApproval,
+                    mode: ApprovalMode::PerRequest,
+                },
+                ApprovalRule {
+                    mandatory_review: false,
+                    methods: vec!["POST".into()],
+                    resource_pattern: "/drive/v1/files/upload_all".into(),
+                    verbs: vec![],
+                    effect: ApprovalEffect::Deny,
+                    mode: ApprovalMode::PerRequest,
+                },
+            ],
             default_effect: None,
             created_at: now,
             updated_at: now,
@@ -858,7 +870,11 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
                     } => pending,
                 }
             }).await.expect("bounded synthetic pending approval");
-            assert!(pending.get_str("resource").unwrap().ends_with(leg));
+            assert_eq!(
+                pending.get_str("resource").unwrap(),
+                format!("/drive/v1/files/{leg}"),
+                "{case}/{leg}"
+            );
             assert_eq!(pending.get_str("http_method").unwrap(), "POST");
             assert_eq!(pending.get_str("approval_mode").unwrap(), "per_request");
             assert_eq!(vendor.uploads.lock().unwrap().len(), writes);
@@ -874,6 +890,24 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
             );
             if leg == "upload_all" && case == "late_policy_deny" {
                 deny_archive_upload_all(&f, &selection.destination_connection_id).await;
+                let operation = crate::services::operation_descriptor::build_http_descriptor(
+                    pending.get_str("http_method").unwrap(),
+                    pending.get_str("resource").unwrap(),
+                    None,
+                );
+                assert!(
+                    crate::services::approval_service::evaluate_deny_only(
+                        &f.state.db,
+                        &f.owner,
+                        &f.owner,
+                        pending.get_str("service_id").unwrap(),
+                        &operation,
+                        false,
+                    )
+                    .await
+                    .unwrap(),
+                    "the installed deny must match the actual pending upload"
+                );
             }
             let id = pending.get_str("_id").unwrap();
             if leg == "upload_all" && case == "timeout" {
@@ -928,12 +962,19 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
                 .await
                 .unwrap();
             let refusal: Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(refusal.get("error").is_some() || refusal["result"]["isError"] == true);
             let row = transfers
                 .find_one(doc! {"_id":&before.id})
                 .await
                 .unwrap()
                 .unwrap();
+            assert!(
+                refusal.get("error").is_some() || refusal["result"]["isError"] == true,
+                "{case}: {refusal}; state={:?}, attempt_present={}, token_present={}, uploads_before={writes}, uploads_after={}",
+                row.state,
+                row.attempt.is_some(),
+                row.file_token.is_some(),
+                vendor.uploads.lock().unwrap().len(),
+            );
             assert_eq!(row.state, TransferState::Reviewed);
             assert!(row.attempt.is_none() && row.file_token.is_none());
             assert_ne!(row.confirmation, before.confirmation);
