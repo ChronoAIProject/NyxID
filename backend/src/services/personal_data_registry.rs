@@ -660,6 +660,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "assistant_group_requests stores the person-owned assistant group requests record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
+        collection: "assistant_group_tasks",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "assistant_group_tasks holds the personal group owner's task contract, due date and delivery receipts; user_id scopes the export and the complete record is removed during personal erasure.",
+    },
+    Entry {
         collection: "assistant_group_transfers",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::Retained(RetainedCategory::SharedAttribution),
@@ -4995,6 +5003,24 @@ mod tests {
         let db =
             crate::test_utils::connect_transaction_test_database("privacy_startup_indexes").await;
         crate::db::ensure_indexes(&db).await.unwrap();
+        // A prior local task-proposal draft has an owner-first pending-only
+        // index. Keep it while still installing broad owner/export coverage.
+        db.collection::<bson::Document>("assistant_group_messages")
+            .create_index(
+                mongodb::IndexModel::builder()
+                    .keys(bson::doc! {"user_id":1,"group_id":1,"seq":-1})
+                    .options(
+                        mongodb::options::IndexOptions::builder()
+                            .name("group_task_pending_proposals".to_owned())
+                            .partial_filter_expression(
+                                bson::doc! {"task_proposal.status":"pending"},
+                            )
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await
+            .unwrap();
         crate::services::personal_erasure_service::ensure_startup_indexes(&db)
             .await
             .unwrap_or_else(|error| panic!("startup indexes: {error}"));
@@ -5004,6 +5030,17 @@ mod tests {
             .unwrap_or_else(|error| panic!("startup indexes second run: {error}"));
         assert_owner_prefix_coverage(&db).await;
         export_index_coverage::assert_export_prefix_coverage(&db).await;
+        let messages = index_snapshot(&db).await;
+        for name in [
+            "group_task_pending_proposals",
+            "group_task_pending_proposals_by_group",
+        ] {
+            assert!(
+                messages["assistant_group_messages"]
+                    .iter()
+                    .any(|index| { index.get_str("name") == Ok(name) })
+            );
+        }
     }
 
     #[tokio::test]

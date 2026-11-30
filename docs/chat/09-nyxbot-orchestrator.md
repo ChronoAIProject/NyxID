@@ -519,7 +519,9 @@ Deleting a
 group deletes its transcript and member threads; purging an agent removes it
 from its groups. HTTP: `/assistant/nyxagent/groups[/{id}[/messages]]`; NyxBot
 tools: `create_group`, `list_groups`, `post_to_group`, `update_group`,
-`delete_group`.
+`delete_group`. In a personal group, the owner can also create a task with
+explicit delivery receipts, independent review and a single scheduled deadline
+check. See [One-time deadline for a personal group task](../NYXBOT_SCHEDULES.md#one-time-deadline-for-a-personal-group-task).
 
 ## 11. Lifecycle
 

@@ -251,6 +251,8 @@ pub(crate) async fn publish(
     );
     completeness.truncated |= source.is_some_and(|info| info.truncated);
     let message = GroupMessage {
+        owner_task_source: false,
+        task_proposal: None,
         collaboration: None,
         activities: Vec::new(),
         org_group: true,

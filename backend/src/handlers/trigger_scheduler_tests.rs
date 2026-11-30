@@ -1,4 +1,6 @@
 use super::*;
+#[path = "trigger_group_task_route_tests.rs"]
+mod group_task_routes;
 #[path = "trigger_model_scope_tests.rs"]
 mod model_scope_tests;
 #[path = "trigger_notification_tests.rs"]
@@ -2982,6 +2984,16 @@ async fn nyxagent_route_group_rejects_developer_apps_and_accepts_first_party_cli
             "POST",
             "/api/v1/assistant/nyxagent/agents",
             json!({ "name": "untrusted", "description": "No authority" }),
+        ),
+        (
+            "GET",
+            "/api/v1/assistant/nyxagent/groups/nyxg-fixture/tasks",
+            Value::Null,
+        ),
+        (
+            "PATCH",
+            "/api/v1/assistant/nyxagent/groups/nyxg-fixture/tasks/example",
+            json!({ "action": "complete" }),
         ),
     ] {
         for scheme in ["Bearer", "DPoP"] {
