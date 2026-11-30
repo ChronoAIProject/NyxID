@@ -9,6 +9,9 @@ use axum::{
 };
 use tower::ServiceExt;
 
+#[path = "trigger_group_task_proposal_tests.rs"]
+mod proposal_tests;
+
 const DELIVERABLE: &str = "Synthetic release checklist";
 const CRITERIA: &str =
     "Integrate the source, rollout and rollback checks into one final checklist.";
