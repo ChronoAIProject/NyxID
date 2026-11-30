@@ -2604,3 +2604,49 @@ mod allocation_policy_tests;
 
 #[cfg(test)]
 mod plan_writers_tests;
+
+/// Snapshot only identifiers exposed by the owner's thread history.
+pub(crate) fn turn_usage_identity(
+    row: &crate::models::assistant_conversation::AssistantConversation,
+) -> Option<Box<crate::models::usage_meter::TurnUsageIdentity>> {
+    let turn = row.active_turn.as_ref()?;
+    if super::channel_guest_access::is_hosted_conversation(&row.id)
+        || row.meta_grant.is_some()
+        || row.guest_model_setup
+        || row.group_id.is_some()
+        || row.collaboration.is_some()
+        || row.platform_thread.is_some()
+        || turn.channel_guest.is_some()
+        || row
+            .channel
+            .as_ref()
+            .is_some_and(|channel| channel.org_execution.is_some())
+    {
+        return None;
+    }
+    let model_label = match row.model.as_str() {
+        "nyxagent/chat" => Some("Default model".into()),
+        model if super::assistant_nyxagent::valid_legacy_model(model) => {
+            model.strip_prefix("nyxagent/").map(str::to_owned)
+        }
+        model if super::assistant_platform_model::valid_id(model) => Some(model.into()),
+        _ => None,
+    };
+    Some(Box::new(crate::models::usage_meter::TurnUsageIdentity {
+        conversation_id: row
+            .voice_parent_conversation_id
+            .as_ref()
+            .unwrap_or(&row.id)
+            .clone(),
+        turn_id: turn.turn_id.clone(),
+        agent_id: row.agent_id.clone(),
+        run_id: turn
+            .automation_work
+            .as_ref()
+            .map(|work| work.run_id.clone())
+            .or_else(|| turn.trigger_run_id.clone()),
+        model_label,
+    }))
+}
+
+pub mod work_export;

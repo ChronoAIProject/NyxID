@@ -1365,6 +1365,7 @@ fn chat_authority(row: &AssistantConversation, agent_id: &str) -> acks::ChatAuth
     let turn = row.active_turn.as_ref().expect("live turn");
     acks::ChatAuthority {
         key_version: 0,
+        turn_usage: None,
         voice_parent_conversation_id: None,
         channel_guest: None,
         platform_model_context: None,

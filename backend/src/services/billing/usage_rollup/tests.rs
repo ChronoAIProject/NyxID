@@ -417,6 +417,7 @@ async fn metering_rows_get_retention_only_when_counted() {
                 job_id: None,
                 period: Some("all".into()),
                 bucket: None,
+                ..Default::default()
             }),
         )
     };

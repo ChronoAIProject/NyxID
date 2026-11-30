@@ -229,6 +229,23 @@ enabling the flag; old servers reject the additive notification settings.
   (started, completed, failed, skipped with reason), thread ID and duration. It
   is metadata only, bounded per trigger and TTL-expired (e.g. 90 days).
 
+### Export a week of completed work
+
+`nyxid billing work-export --from 2026-11-16T00:00:00Z` writes a JSON array
+to standard output. An optional `--to` sets an earlier exclusive end. The
+default end is seven days after the start. The first-party account owner reads
+`GET /api/v1/billing/work-export?from=…&to=…` with the same window.
+
+Each row has a terminal date, specialist agent ID when known, source
+(`chat` or `schedule`), work ID and success flag. The export deduplicates
+settled turn copies, omits automation child turns and counts a scheduled run
+once at completion. Skipped and failed runs have `success: false`. A stored
+execution outcome takes precedence over later notification delivery. Only
+retained metadata is available. The endpoint returns 500 rows per page in
+source and ID order. When `has_more` is true, pass the last row's `source` and
+`id` as `after_source` and `after_id`. The CLI reads every page. Message text,
+instructions, tool arguments and delivery content stay out of the export.
+
 ### S5. NyxBot sets it up (a breeze)
 
 - **Tools (NyxBot-only team tools):**

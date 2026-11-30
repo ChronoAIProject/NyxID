@@ -12606,6 +12606,7 @@ mod skill_authoring_discovery_tests {
         auth.api_key_id = Some("chat-key".into());
         auth.chat = Some(ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,

@@ -118,6 +118,7 @@ pub(crate) async fn cancel(state: &AppState, row: &AssistantConversation) {
                         ),
                     ),
                     Some(SERVER_TURN_POLICY),
+                    None,
                 )
                 .await
             }
@@ -181,7 +182,7 @@ pub(crate) async fn cancel(state: &AppState, row: &AssistantConversation) {
         {
             manager_egress(state)
         } else {
-            http_egress(state.clone(), auth.clone())
+            turn_http_egress(row, state.clone(), auth.clone())
         };
         crate::services::assistant_nyxagent_runtime::cancel_background(
             state,

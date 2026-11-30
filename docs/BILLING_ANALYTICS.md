@@ -620,6 +620,40 @@ newly captured free usage into a summary without attribution. Those summaries
 remain uncovered and excluded by the scoped report; a recent meter timestamp
 alone does not establish coverage.
 
+## Account usage by turn, day, conversation, specialist and schedule
+
+An account holder can read their own usage at `GET /api/v1/billing/usage`. An
+explicit organization `owner_id` uses the existing billing administrator check.
+The billing route family excludes delegated credentials, including delegates
+with `account:read`.
+
+For a schedule's daily cost, request `group_by=day,trigger` and select its
+`trigger_id` in `groups`. The CLI accepts the same dimensions and RFC3339 dates.
+
+```sh
+nyxid billing usage --from 2026-11-16T00:00:00Z --to 2026-11-23T00:00:00Z --group-by day,trigger
+nyxid billing usage --period 7d --group-by turn
+```
+
+Explicit windows include the start and exclude the end, and span up to 31 days.
+`group_by` accepts any combination of `day` (UTC), `conversation`, `agent`
+(or `specialist`), `trigger` and `turn`. The response preserves billing rows
+and totals and adds one summary per distinct combination. A null dimension
+accounts for usage whose identity is unknown. The retained dimensions are the
+billing owner's visible conversation, turn, agent, scheduled run relationship
+and chosen label. Private execution threads and another person's conversation
+are excluded from attribution. The meter stores the run ID and the report
+resolves the trigger through the owner's retained run. Permanent rollups keep
+their existing dimensions. No admin key, agent or route dimension is added.
+
+Raw rows carry `conversation_id` and `model_label`. A NyxBot label comes from
+the thread selection at admission, including **Default model**, **research**
+and **channel**. Direct inference can show a caller-selected model. Legacy
+pricing keys and provider-reported identifiers are private inputs to this
+owner view. Legacy meters and permanent summaries without selection evidence
+show a null label. Old writers can produce unattributed rows during rollout.
+The request-time snapshot requires no transcript search or historical backfill.
+
 ## Weekly NyxBot real work
 
 Usage → NyxBot adds a weekly merchant measure to
