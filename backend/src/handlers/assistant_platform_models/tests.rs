@@ -1479,6 +1479,7 @@ async fn discovery_degrades_for_unready_and_unknown_fleets_without_authorizing_e
         state.clone(),
         Arc::new(execution::Runtime::mocked(&server.uri())),
     );
+    crate::services::security_readiness_service::stop_test_replica(&state.db).await;
     let replicas = state
         .db
         .collection::<Document>(crate::models::security_replica::COLLECTION_NAME);

@@ -8900,6 +8900,7 @@ mod policy_durability_tests {
             .await
             .unwrap()
             .unwrap();
+        crate::services::security_readiness_service::stop_test_replica(&state.db).await;
         state
             .db
             .collection::<Document>(crate::models::security_replica::COLLECTION_NAME)

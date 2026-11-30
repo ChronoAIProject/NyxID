@@ -628,6 +628,7 @@ async fn shared_transports_stop_policy_behavior_and_readiness_fence_every_effect
     transport::revalidate(&f.f.state.db, &binding)
         .await
         .unwrap();
+    crate::services::security_readiness_service::stop_test_replica(&f.f.state.db).await;
     f.f.state
         .db
         .collection::<Document>("security_replicas")
@@ -1601,6 +1602,7 @@ async fn shared_transports_readiness_refuses_new_entries_preserves_foreground() 
     .await
     .unwrap()
     .unwrap();
+    crate::services::security_readiness_service::stop_test_replica(&f.f.state.db).await;
     f.f.state
         .db
         .collection::<Document>("security_replicas")
@@ -1843,6 +1845,7 @@ async fn shared_transports_security_stream_readiness_rechecked_at_egress() {
             )
             .routed(None);
         guard.revalidate().await.unwrap();
+        crate::services::security_readiness_service::stop_test_replica(&f.f.state.db).await;
         f.f.state
             .db
             .collection::<Document>("security_replicas")
