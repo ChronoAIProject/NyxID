@@ -3160,7 +3160,9 @@ async fn insert_pending_personal_stop(
         completed: false,
         claim_id: None,
         lease_expires_at: None,
-        retry_at: now,
+        // The claim compares against MongoDB's $$NOW; a host-clock timestamp
+        // can be slightly ahead. This fixture must be immediately claimable.
+        retry_at: chrono::DateTime::UNIX_EPOCH,
         created_at: now,
     };
     db.collection::<PlatformPersonalStopEffect>(STOP_EFFECTS)
