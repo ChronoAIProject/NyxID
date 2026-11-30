@@ -220,7 +220,7 @@ export function useUpdateNyxBotSettings() {
         current ? {...current, limits:settings} : current);
       void queryClient.invalidateQueries({ queryKey: ["agent-skills", userId] });
       void queryClient.invalidateQueries({ queryKey: ["attached-skill-preview", userId] });
-      return queryClient.invalidateQueries({queryKey:nyxBotQueryKeys.agents(userId)});
+      void queryClient.invalidateQueries({queryKey:nyxBotQueryKeys.agents(userId)});
     },
   });
 }

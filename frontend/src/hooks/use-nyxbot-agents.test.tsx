@@ -3,7 +3,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
-import { nyxBotQueryKeys, useConnectNyxBotChannel, useRetryNyxBotChannelGateway, useCreateNyxBotAgent, useNyxBotAgents, useNyxAgentModels, useUpdateAgentAvatar } from "./use-nyxbot-agents";
+import { nyxBotQueryKeys, useConnectNyxBotChannel, useRetryNyxBotChannelGateway, useCreateNyxBotAgent, useNyxBotAgents, useNyxAgentModels, useUpdateAgentAvatar, useUpdateNyxBotSettings } from "./use-nyxbot-agents";
+import { nyxAgentSettingsSchema, type NyxAgentSettings } from "@/schemas/assistant-nyxagent";
 import { useNyxAgentLive } from "./use-nyxagent-live";
 import { resetNyxAgentLiveForTests } from "@/lib/assistant/nyxagent-live";
 import { defaultAvatar } from "@/lib/assistant/agent-avatar-model";
@@ -77,6 +78,30 @@ it("keeps archive truncation metadata from the roster response", async () => {
   const view = renderHook(useNyxBotAgents, { wrapper });
   await waitFor(() => expect(view.result.current.data?.destroyed_truncated).toBe(true));
   view.unmount();
+});
+
+it("finishes a personal settings save and publishes capacity while the agents refetch is pending", async () => {
+  rosterFixture();
+  const view=renderHook(() => ({agents:useNyxBotAgents(),update:useUpdateNyxBotSettings()}),{wrapper});
+  await waitFor(() => expect(view.result.current.agents.isSuccess).toBe(true));
+  const saved=nyxAgentSettingsSchema.parse({...view.result.current.agents.data!.limits,max_live_subagents:12});
+  const refreshed={...view.result.current.agents.data!,limits:saved};
+  vi.spyOn(nyxBotApi,"updateSettings").mockResolvedValue(saved);
+  let finishRefetch!: (value:typeof refreshed) => void;
+  const refetch=vi.spyOn(nyxBotApi,"agents").mockImplementationOnce(() => new Promise(resolve => {finishRefetch=resolve;}));
+  let saving!: Promise<NyxAgentSettings>;
+  act(() => {saving=view.result.current.update.mutateAsync({max_live_subagents:12});});
+  try {
+    await waitFor(() => expect(refetch).toHaveBeenCalledOnce());
+    await waitFor(() => expect(view.result.current.update.isSuccess).toBe(true));
+    expect(view.result.current.agents.isFetching).toBe(true);
+    expect(view.result.current.agents.data?.limits.max_live_subagents).toBe(12);
+    expect(client.getQueryData(nyxBotQueryKeys.settings("owner"))).toEqual(saved);
+    await expect(saving).resolves.toEqual(saved);
+  } finally {
+    await act(async () => {finishRefetch(refreshed);await saving;});
+    view.unmount();
+  }
 });
 
 it("discovers a tool-created specialist through its empty-home live event", async () => {
