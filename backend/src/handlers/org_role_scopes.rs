@@ -316,9 +316,10 @@ mod tests {
             )
         };
         // While unrestricted, the admin scopes its own (inherited) Admin role.
-        set("admin", Some(vec![held.clone()]))
+        let Json(scoped) = set("admin", Some(vec![held.clone()]))
             .await
             .expect("unrestricted admin may scope the admin role");
+        assert_eq!(scoped.allowed_service_ids, Some(vec![held.clone()]));
 
         // Now scoped: no widening of another role, of itself, or by clearing.
         for (role, ids) in [
@@ -350,9 +351,10 @@ mod tests {
         );
 
         // Delegating inside its own scope still works.
-        set("member", Some(vec![held.clone()]))
+        let Json(member) = set("member", Some(vec![held.clone()]))
             .await
             .expect("subset delegation");
+        assert_eq!(member.allowed_service_ids, Some(vec![held.clone()]));
         let stored = org_role_scope_service::get_scope(&state.db, &org_id, OrgRole::Admin)
             .await
             .unwrap()
