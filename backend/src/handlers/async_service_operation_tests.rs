@@ -57,6 +57,8 @@ struct AsyncFixture {
     cma_gate: Arc<tokio::sync::Semaphore>,
     drop_receipt: Arc<std::sync::atomic::AtomicBool>,
     cma_retire_keys: Arc<std::sync::Mutex<Vec<String>>>,
+    cma_download_pending: Arc<std::sync::atomic::AtomicBool>,
+    cma_download_body_gate: Arc<tokio::sync::Semaphore>,
 }
 impl Drop for AsyncFixture {
     fn drop(&mut self) {
@@ -94,6 +96,10 @@ impl AsyncFixture {
         let identity_issuer = f.state.config.jwt_issuer.clone();
         let download_db = f.state.db.clone();
         let download_agent = f.chat.agent_id.clone();
+        let cma_download_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let download_pending = cma_download_pending.clone();
+        let cma_download_body_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let download_body_gate = cma_download_body_gate.clone();
         let cma_sandbox_exists = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let remote_sandbox_exists = cma_sandbox_exists.clone();
         let mutations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -123,6 +129,8 @@ impl AsyncFixture {
                 let lost_receipt = lost_receipt.clone();
                 let download_db = download_db.clone();
                 let download_agent = download_agent.clone();
+                let download_pending = download_pending.clone();
+                let download_body_gate = download_body_gate.clone();
                 async move {
                     use axum::response::IntoResponse;
                     if !authenticated {
@@ -147,6 +155,24 @@ impl AsyncFixture {
                             Some("path=oversize.mp4") => ([ ("content-type", "application/octet-stream") ], vec![42_u8; 20 * 1024 * 1024 + 1]).into_response(),
                             Some("path=empty.mp4") => ([ ("content-type", "application/octet-stream") ], Vec::<u8>::new()).into_response(),
                             Some("path=eligibility.mp4") => ([ ("content-type", "application/octet-stream") ], b"private-output-must-not-be-model-text".as_slice()).into_response(),
+                            Some("path=post-read-error.mp4" | "path=post-read-denied.mp4") => {
+                                let lookup_error = uri.query() == Some("path=post-read-error.mp4");
+                                download_pending.store(true, Ordering::SeqCst);
+                                ([ ("content-type", "application/octet-stream") ], Body::from_stream(futures::stream::once(async move {
+                                    // Headers arrive first. The observed pre-read eligibility result
+                                    // releases this body, so only the post-read lookup sees the change.
+                                    tokio::time::timeout(std::time::Duration::from_secs(10), download_body_gate.acquire())
+                                        .await.expect("pre-read eligibility must complete").unwrap().forget();
+                                    let changed = if lookup_error {
+                                        doc! {"kind":"invalid-fixture-kind"}
+                                    } else {
+                                        doc! {"destroyed_at":bson::DateTime::now()}
+                                    };
+                                    download_db.collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
+                                        .update_one(doc! {"_id":&download_agent}, doc! {"$set":changed}).await.unwrap();
+                                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(CMA_TEST_MP4))
+                                }))).into_response()
+                            }
                             Some("path=chunked-max.mp4" | "path=chunked-oversize.mp4") => {
                                 let oversize = uri.query() == Some("path=chunked-oversize.mp4");
                                 let chunks = (0..20).map(|_| Ok::<_, std::convert::Infallible>(bytes::Bytes::from(vec![42_u8; 1024 * 1024])))
@@ -312,6 +338,8 @@ impl AsyncFixture {
             cma_gate,
             drop_receipt,
             cma_retire_keys,
+            cma_download_pending,
+            cma_download_body_gate,
         }
     }
     async fn submit(&self) -> AsyncServiceOperation {
@@ -802,6 +830,9 @@ async fn cma_mp4_download_bounds_and_failed_eligibility_do_not_leak_body_text() 
         );
         let text = envelope["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains(expected), "{path}: {text}");
+        if path == "eligibility.mp4" {
+            assert!(text.starts_with("Error (503): "), "{text}");
+        }
         assert!(!text.contains("private-output-must-not-be-model-text"));
         if !is_error {
             let receipt: Value = serde_json::from_str(text).unwrap();
@@ -835,6 +866,113 @@ async fn cma_mp4_download_bounds_and_failed_eligibility_do_not_leak_body_text() 
         2
     );
     assert_eq!(a.mutations.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn cma_mp4_post_read_eligibility_failure_is_sanitized_and_never_retained() {
+    use crate::services::feature_flag_service as flags;
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    let _budget = crate::services::assistant_upload_service::byte_budget::test_guard().await;
+    let mut a = cma_fixture().await;
+    let original = a.f.state.db.clone();
+    flags::set_platform_override(
+        &original,
+        flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY,
+        &flags::FlagTarget::User(a.f.owner.clone()),
+        true,
+        &a.f.owner,
+    )
+    .await
+    .unwrap();
+    let namespace = format!(
+        "{}.{}",
+        original.name(),
+        crate::models::assistant_agent::COLLECTION_NAME
+    );
+    let agent_id = a.f.chat.agent_id.clone();
+    let pending = a.cma_download_pending.clone();
+    let gate = a.cma_download_body_gate.clone();
+    let observed = crate::test_utils::connect_transaction_test_database_with_command_handler(
+        "cma_post_read_eligibility",
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Succeeded(event) = event
+                && event.command_name == "find"
+                && event.reply.get_document("cursor").is_ok_and(|cursor| {
+                    cursor.get_str("ns").ok() == Some(namespace.as_str())
+                        && cursor.get_array("firstBatch").is_ok_and(|rows| {
+                            rows.iter().any(|row| {
+                                row.as_document().is_some_and(|row| {
+                                    row.get_str("_id").ok() == Some(agent_id.as_str())
+                                })
+                            })
+                        })
+                })
+                && pending.swap(false, Ordering::SeqCst)
+            {
+                gate.add_permits(1);
+            }
+        }),
+    )
+    .await;
+    a.f.state.db = observed.client().database(original.name());
+    let auth = authenticate(&a.f).await;
+    for (path, status) in [("post-read-error.mp4", 503), ("post-read-denied.mp4", 403)] {
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            direct_call(
+                &a.f,
+                &auth,
+                "sandbox__get_agent_file_download",
+                json!({"id":"agt_coffee","path":path}),
+            ),
+        )
+        .await
+        .expect("signed download must finish");
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(envelope["result"]["isError"], true, "{envelope}");
+        let text = envelope["result"]["content"][0]["text"].as_str().unwrap();
+        let prefix = format!("Error ({status}): ");
+        let receipt: Value = serde_json::from_str(text.strip_prefix(&prefix).expect(text)).unwrap();
+        assert_eq!(
+            receipt,
+            json!({"attachment":null,"status":"not_retained","reason":"cma_delivery_authority_unavailable"})
+        );
+        assert!(!a.cma_download_pending.load(Ordering::SeqCst));
+        assert_eq!(
+            original
+                .collection::<bson::Document>(crate::models::assistant_attachment::COLLECTION_NAME)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            0
+        );
+        let thread = engine::get(&original, &a.f.owner, &a.f.row.id)
+            .await
+            .unwrap();
+        assert!(thread.active_turn.unwrap().attachments.is_empty());
+        original
+            .collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&a.f.chat.agent_id},
+                doc! {"$set":{"kind":"nyxbot","destroyed_at":bson::Bson::Null}},
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        a.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with("/files/download"))
+            .count(),
+        2
+    );
+    assert_eq!(a.mutations.load(Ordering::SeqCst), 0);
+    observed.drop().await.unwrap();
 }
 
 #[tokio::test]

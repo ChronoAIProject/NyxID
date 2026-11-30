@@ -114,8 +114,49 @@ it.each(["video", "opaque"] as const)("recovers a %s CMA copy from history, loca
     }
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("deliver the existing saved worker file again, if it is still available"));
     expect(screen.getByRole("status")).not.toHaveTextContent(/Upload it again|generate it again|new result/);
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
     view.unmount();
   }
+});
+
+it.each([
+  ["video", 410, 1000],
+  ["video", 400, 12101],
+  ["opaque", 410, 1000],
+  ["opaque", 400, 12101],
+] as const)("makes %s CMA expiry terminal for HTTP %s / code %s", async (kind, status, code) => {
+  vi.mocked(assistantHttp).mockRejectedValue(new ApiError(status, {
+    error: "attachment_expired", error_code: code, message: "Upload it again.",
+  }));
+  render(<ToolImage image={{
+    ...file, origin: "tool", source: "cma", label: "movie.mp4",
+    previewKind: kind === "video" ? "video" : undefined,
+    contentType: kind === "video" ? "video/mp4" : "application/octet-stream",
+  }} />);
+  if (kind === "opaque") fireEvent.click(screen.getByRole("button", { name: /movie.mp4/ }));
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/saved worker file/));
+  expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  expect(assistantHttp).toHaveBeenCalledTimes(1);
+});
+
+it.each(["video", "opaque"] as const)("can retry a transient %s CMA read failure", async (kind) => {
+  vi.mocked(assistantHttp).mockRejectedValueOnce(new ApiError(503, {
+    error: "temporarily_unavailable", error_code: 1002, message: "Temporarily unavailable.",
+  }));
+  const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  render(<ToolImage image={{
+    ...file, origin: "tool", source: "cma", label: "movie.mp4",
+    previewKind: kind === "video" ? "video" : undefined,
+    contentType: kind === "video" ? "video/mp4" : "application/octet-stream",
+  }} />);
+  if (kind === "opaque") fireEvent.click(screen.getByRole("button", { name: /movie.mp4/ }));
+  await waitFor(() => expect(screen.getByRole("status")).not.toHaveTextContent(/Loading|Downloading/));
+  expect(screen.getByRole("status")).not.toHaveTextContent(/saved worker file/);
+  fireEvent.click(screen.getByRole("button", { name: kind === "video" ? "Load attachment again" : /movie.mp4/ }));
+  if (kind === "video") await screen.findByLabelText("Preview movie.mp4");
+  else await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
+  expect(assistantHttp).toHaveBeenCalledTimes(2);
 });
 
 function observeVisibility() {

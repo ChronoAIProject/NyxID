@@ -97,11 +97,10 @@ pub(crate) async fn retain_cma_mp4(
         (bytes, reservation, "preview_busy")
     };
 
-    if !matches!(
-        super::assistant_cma_tools::chat_eligible(db, chat).await,
-        Ok(true)
-    ) {
-        return (403, omitted("cma_delivery_authority_unavailable"));
+    match super::assistant_cma_tools::chat_eligible(db, chat).await {
+        Ok(true) => {}
+        Ok(false) => return (403, omitted("cma_delivery_authority_unavailable")),
+        Err(_) => return (503, omitted("cma_delivery_authority_unavailable")),
     }
     let mime = if readiness == "video" {
         "video/mp4"

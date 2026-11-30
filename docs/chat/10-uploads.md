@@ -170,6 +170,9 @@ An eligibility lookup failure returns a sanitized 503 attachment receipt before
 acquiring a byte reservation or reading the body; it does not use the ordinary
 file/text fallback. The 20 MiB ceiling applies to actual bytes for responses
 without a declared length as well, and an empty response is not retained.
+After reading and validating bytes, retention rechecks eligibility. A denied
+check returns 403; a failed lookup returns a retryable 503. Both use
+`cma_delivery_authority_unavailable` without retaining or exposing file bytes.
 NyxID validates files up to 8 MiB with the bounded Sandbox video parser. Supported
 AVC profiles play in the Web video card. Larger files and files without a confirmed
 preview remain downloadable as opaque files. File bytes stay out of model results,
@@ -182,7 +185,9 @@ when the tool-file policy sets one. The server marks these attachments with
 distinguish CMA recovery from ordinary tool-file recovery. An inline or opaque
 CMA card whose local deadline, persisted history marker or authorized GET has
 expired tells the owner to ask the agent for the existing saved worker file when
-it is still available. An opaque card that is still readable keeps the ordinary
+it is still available. HTTP 410 and error code 12101 are terminal for that copy
+and hide retry controls for its expired endpoint; transient failures remain
+retryable. An opaque card that is still readable keeps the ordinary
 download control. A CMA GET from a different bound conversation returns not
 found before expiry is evaluated,
 including after the payload has been purged; an authorized expired read returns

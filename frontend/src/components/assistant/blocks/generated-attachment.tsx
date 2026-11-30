@@ -3,6 +3,7 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useEffect, useRef, useState } from "react";
 import { Download } from "lucide-react";
+import { ApiError } from "@/lib/api-client";
 import { attachmentFailure, generatedAttachmentExpired } from "@/lib/assistant/attachment-errors";
 import { useAttachmentExpiry } from "@/lib/assistant/use-attachment-expiry";
 import { acquireGeneratedAttachment } from "@/lib/assistant/generated-attachment-cache";
@@ -41,8 +42,9 @@ export function GeneratedAttachment({
   const [decodeFailed, setDecodeFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [downloadRequested, setDownloadRequested] = useState(false);
+  const [serverExpired, setServerExpired] = useState(false);
   const locallyExpired = useAttachmentExpiry(attachment.expiresAt);
-  const expired = attachment.expired || locallyExpired;
+  const expired = attachment.expired || locallyExpired || serverExpired;
   const name = attachment.filename ?? "Generated file";
   const preview =
     ((attachment.origin === "generated_artifact" &&
@@ -78,7 +80,12 @@ export function GeneratedAttachment({
         }
       })
       .catch((failure: unknown) => {
-        if (active) setError(attachmentFailure(failure, attachment.source));
+        if (!active) return;
+        if (failure instanceof ApiError && (failure.status === 410 || failure.errorCode === 12101)) {
+          setServerExpired(true);
+        } else {
+          setError(attachmentFailure(failure, attachment.source));
+        }
       });
     return () => {
       active = false;
