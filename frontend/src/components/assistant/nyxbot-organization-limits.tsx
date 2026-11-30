@@ -13,6 +13,7 @@ import {
 import { GroupedFormActions } from "@/components/ui/grouped-form";
 import { describeChanges } from "@/lib/grouped-form-changes";
 import { ErrorBanner } from "@/components/shared/error-banner";
+import { FieldHelp, Label } from "@/components/ui/label";
 
 export function OrganizationAgentsSection({ section }: { readonly section?: string }) {
   useUiTranslation();
@@ -62,13 +63,13 @@ export function OrganizationAgentsSection({ section }: { readonly section?: stri
         ) : (
           <GroupedRow key={org.org_id}>
             <div className="min-w-0 flex-1">
-              <p className="type-row-title">{org.name}</p>
-              <p className="type-secondary text-text-tertiary">
+              <Label asChild><p>{org.name}</p></Label>
+              <FieldHelp as="p">
                 {translateUi("Live specialists: {{live}} of {{limit}}", { live: org.live_specialists, limit: org.max_live_subagents })}
-              </p>
-              <p className="type-secondary text-text-tertiary">{translateUi("Only organization admins can change this.")}</p>
+              </FieldHelp>
+              <FieldHelp as="p">{translateUi("Only organization admins can change this.")}</FieldHelp>
             </div>
-            <span>{org.max_live_subagents}</span>
+            <span className="min-h-input w-20 py-1 text-right type-input">{org.max_live_subagents}</span>
           </GroupedRow>
         ))}
       </GroupedList>

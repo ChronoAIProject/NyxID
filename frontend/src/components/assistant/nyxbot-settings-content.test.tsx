@@ -908,6 +908,13 @@ it("edits only the changed organization's limit through the shared save bar and 
   expect(screen.queryByRole("spinbutton",{name:"Member team"})).not.toBeInTheDocument();
   expect(screen.getByText("Only organization admins can change this.")).toBeVisible();
   expect(screen.getByText("Live specialists: 3 of 8")).toBeVisible();
+  const memberTitle = screen.getByText("Member team");
+  expect(memberTitle).toHaveClass("type-field-label", "text-muted-foreground");
+  expect(screen.getByText("Live specialists: 3 of 8")).toHaveClass("type-secondary", "text-muted-foreground");
+  const memberRow = memberTitle.closest("[data-grouped-row]")!;
+  const memberValue = within(memberRow as HTMLElement).getByText("8", { exact: true });
+  expect(memberValue).toHaveClass("w-20", "text-right", "type-input");
+  expect(field).toHaveClass("w-20", "text-right", "type-input");
   fireEvent.change(field,{target:{value:"12"}});
   await user.click(screen.getByRole("button",{name:"Save changes"}));
   await confirmChanges();
