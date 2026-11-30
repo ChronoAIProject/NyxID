@@ -301,7 +301,7 @@ fn decoded(stream: &Stream, mut remaining: usize) -> AppResult<(Vec<u8>, usize)>
             ascii85(&content, remaining)?
         } else {
             let mut bytes = Vec::new();
-            flate2::read::ZlibDecoder::new(content.as_ref())
+            flate2::read::ZlibDecoder::<&[u8]>::new(content.as_ref())
                 .take((remaining + 1) as u64)
                 .read_to_end(&mut bytes)
                 .map_err(|_| malformed())?;
