@@ -3,6 +3,11 @@ use crate::services::assistant_group_task as tasks;
 use crate::services::assistant_group_task::{
     DeadlineDisposition, TaskAction, TaskStatus, TerminalActor,
 };
+use axum::{
+    body::{Body, to_bytes},
+    http::Request,
+};
+use tower::ServiceExt;
 
 const DELIVERABLE: &str = "Synthetic release checklist";
 const CRITERIA: &str =
@@ -79,10 +84,15 @@ async fn call_thread(state: &AppState, call: &PendingResponse) -> AssistantConve
 }
 
 async fn tool(state: &AppState, thread: &AssistantConversation, args: Value) -> (Value, bool) {
-    let chat = crate::services::assistant_acknowledgement_service::for_key(
-        &state.db,
-        OWNER,
-        Some(&thread.credential_api_key_id),
+    let key = state
+        .db
+        .collection::<crate::models::api_key::ApiKey>(crate::models::api_key::COLLECTION_NAME)
+        .find_one(doc! {"_id": &thread.credential_api_key_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let chat = crate::services::assistant_acknowledgement_service::chat_for_authenticated_key(
+        &state.db, &key, None,
     )
     .await
     .unwrap()
@@ -94,6 +104,84 @@ async fn tool(state: &AppState, thread: &AssistantConversation, args: Value) -> 
         &args,
     )
     .await
+}
+
+async fn mounted_call(
+    state: &AppState,
+    thread: &AssistantConversation,
+    name: &str,
+    args: Value,
+) -> (Value, bool) {
+    let credential = crate::services::assistant_agent_credential_service::load_for_conversation(
+        &state.db,
+        &state.encryption_keys,
+        OWNER,
+        &thread.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (_, private) = crate::routes::build_router_with_state(state.clone());
+    let response = private
+        .with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("x-api-key", credential.raw_key.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": name, "arguments": args}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(body.get("error").is_none(), "{body}");
+    let error = body["result"]["isError"].as_bool().unwrap();
+    let text = body["result"]["content"][0]["text"].as_str().unwrap();
+    (
+        serde_json::from_str(text).unwrap_or_else(|_| json!({"text": text})),
+        error,
+    )
+}
+
+async fn mounted_tools_list(state: &AppState, thread: &AssistantConversation) -> Value {
+    let credential = crate::services::assistant_agent_credential_service::load_for_conversation(
+        &state.db,
+        &state.encryption_keys,
+        OWNER,
+        &thread.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (_, private) = crate::routes::build_router_with_state(state.clone());
+    let response = private
+        .with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("x-api-key", credential.raw_key.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(body.get("error").is_none(), "{body}");
+    body["result"].clone()
 }
 
 async fn quiet(state: &AppState, group: &str) {
@@ -232,6 +320,386 @@ async fn group_task_reviews_three_explicit_receipts_and_early_completion_cancels
     assert_eq!(job_count(&state, &task.id).await, 0);
     assert_eq!(tick(&state).await.unwrap(), 0);
     assert!(calls.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn group_task_receipt_retries_and_rework_are_truthful_over_mounted_mcp() {
+    let (state, mut calls, server, group, mut input) = fixture().await;
+    input.assignee_agent_ids.truncate(1);
+    let task = tasks::create(&state.db, OWNER, &group.id, input.clone())
+        .await
+        .unwrap();
+
+    let assignment = next_call(&state, &mut calls, "mounted assignment").await;
+    let assignment_thread = call_thread(&state, &assignment).await;
+    let listed = mounted_tools_list(&state, &assignment_thread).await;
+    assert!(
+        listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["name"] == "nyxid__record_group_task_receipt" })
+    );
+    let first = json!({"task_id": task.id, "action":"deliver", "text":"first delivery"});
+    let (searched, error) = mounted_call(
+        &state,
+        &assignment_thread,
+        "nyx__search_tools",
+        json!({"query":"record_group_task_receipt"}),
+    )
+    .await;
+    assert!(!error, "{searched}");
+    assert!(
+        searched["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "nyxid__record_group_task_receipt")
+    );
+    let (recorded, error) = mounted_call(
+        &state,
+        &assignment_thread,
+        "nyxid__record_group_task_receipt",
+        first.clone(),
+    )
+    .await;
+    assert!(!error, "{recorded}");
+    let first_id = recorded["receipt_message_id"].as_str().unwrap().to_owned();
+    let (changed, error) = mounted_call(
+        &state,
+        &assignment_thread,
+        "nyxid__record_group_task_receipt",
+        json!({"task_id": task.id, "action":"deliver", "text":"changed delivery"}),
+    )
+    .await;
+    assert!(error, "changed receipt unexpectedly succeeded: {changed}");
+    let (replayed, error) = mounted_call(
+        &state,
+        &assignment_thread,
+        "nyx__call_tool",
+        json!({"tool_name":"nyxid__record_group_task_receipt", "arguments_json": first.to_string()}),
+    )
+    .await;
+    assert!(!error, "{replayed}");
+    assert_eq!(replayed["receipt_message_id"], first_id);
+    assignment.reply("delivery complete");
+
+    let review = next_call(&state, &mut calls, "mounted first review").await;
+    let reviewer_thread = call_thread(&state, &review).await;
+    let listed = mounted_tools_list(&state, &reviewer_thread).await;
+    assert!(
+        listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["name"] == "nyxid__record_group_task_receipt" })
+    );
+    let receipt_ids = vec![first_id.clone()];
+    let changes = json!({"task_id": task.id, "action":"request_changes", "receipt_ids": receipt_ids, "text":"Please correct the source check."});
+    let (requested, error) = mounted_call(
+        &state,
+        &reviewer_thread,
+        "nyxid__record_group_task_receipt",
+        changes.clone(),
+    )
+    .await;
+    assert!(!error, "{requested}");
+    let review_id = requested["receipt_message_id"].as_str().unwrap().to_owned();
+    let changed_state = tasks::get(&state.db, OWNER, &group.id, &task.id)
+        .await
+        .unwrap();
+    assert_eq!(changed_state.status, TaskStatus::ChangesRequested);
+    assert!(
+        changed_state
+            .assignees
+            .iter()
+            .all(|a| a.binding.is_none() && a.delivery_message_id.is_none())
+    );
+    let (stale_text, error) = mounted_call(
+        &state,
+        &reviewer_thread,
+        "nyxid__record_group_task_receipt",
+        json!({"task_id": task.id, "action":"request_changes", "receipt_ids":[first_id.clone()], "text":"different review"}),
+    )
+    .await;
+    assert!(error, "changed review unexpectedly succeeded: {stale_text}");
+    let (replayed, error) = mounted_call(
+        &state,
+        &reviewer_thread,
+        "nyxid__record_group_task_receipt",
+        changes,
+    )
+    .await;
+    assert!(!error, "{replayed}");
+    assert_eq!(replayed["receipt_message_id"], review_id);
+    review.reply("changes requested");
+
+    let rework = next_call(&state, &mut calls, "mounted rework assignment").await;
+    let rework_thread = call_thread(&state, &rework).await;
+    let (second, error) = mounted_call(
+        &state,
+        &rework_thread,
+        "nyxid__record_group_task_receipt",
+        json!({"task_id": task.id, "action":"deliver", "text":"corrected delivery"}),
+    )
+    .await;
+    assert!(!error, "{second}");
+    let second_id = second["receipt_message_id"].as_str().unwrap().to_owned();
+    rework.reply("corrected delivery complete");
+
+    let final_review = next_call(&state, &mut calls, "mounted final review").await;
+    let final_reviewer = call_thread(&state, &final_review).await;
+    let (stale, error) = mounted_call(
+        &state,
+        &final_reviewer,
+        "nyxid__record_group_task_receipt",
+        json!({"task_id": task.id, "action":"approve", "receipt_ids":[first_id], "text":"stale approval"}),
+    )
+    .await;
+    assert!(error, "stale receipt IDs unexpectedly succeeded: {stale}");
+    let approved_args = json!({"task_id": task.id, "action":"approve", "receipt_ids":[second_id], "text":"approved corrected delivery"});
+    let (approved, error) = mounted_call(
+        &state,
+        &final_reviewer,
+        "nyxid__record_group_task_receipt",
+        approved_args.clone(),
+    )
+    .await;
+    assert!(!error, "{approved}");
+    let approved_id = approved["receipt_message_id"].as_str().unwrap().to_owned();
+    let (searched, error) = mounted_call(
+        &state,
+        &final_reviewer,
+        "nyx__search_tools",
+        json!({"query":"record_group_task_receipt"}),
+    )
+    .await;
+    assert!(!error, "{searched}");
+    assert!(
+        searched["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "nyxid__record_group_task_receipt")
+    );
+    let listed = mounted_tools_list(&state, &final_reviewer).await;
+    assert!(
+        listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["name"] == "nyxid__record_group_task_receipt" })
+    );
+    let (approval_replay, error) = mounted_call(
+        &state,
+        &final_reviewer,
+        "nyxid__record_group_task_receipt",
+        approved_args,
+    )
+    .await;
+    assert!(!error, "{approval_replay}");
+    assert_eq!(approval_replay["receipt_message_id"], approved_id);
+    let (approval_changed, error) = mounted_call(
+        &state,
+        &final_reviewer,
+        "nyxid__record_group_task_receipt",
+        json!({"task_id": task.id, "action":"approve", "receipt_ids":[second_id], "text":"changed approval"}),
+    )
+    .await;
+    assert!(
+        error,
+        "changed approval unexpectedly succeeded: {approval_changed}"
+    );
+    final_review.reply("approved");
+    quiet(&state, &group.id).await;
+    let done = tasks::get(&state.db, OWNER, &group.id, &task.id)
+        .await
+        .unwrap();
+    assert_eq!(done.status, TaskStatus::Completed);
+    assert_eq!(
+        state
+            .db
+            .collection::<Document>(crate::models::assistant_group::MESSAGES_COLLECTION_NAME)
+            .count_documents(doc! {"request_id": &task.id, "group_id": &group.id})
+            .await
+            .unwrap(),
+        5
+    );
+    assert_eq!(job_count(&state, &task.id).await, 0);
+    let audits: Vec<Document> = state
+        .db
+        .collection::<Document>(crate::models::audit_log::COLLECTION_NAME)
+        .find(doc! {"event_type":"group_task_receipt_recorded", "event_data.task_id": &task.id})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(audits.len(), 4);
+    for audit in &audits {
+        assert!(!audit.to_string().contains("corrected delivery"));
+        assert!(!audit.to_string().contains("request_digest"));
+    }
+    let public = serde_json::to_value(crate::handlers::assistant_group_tasks::TaskResponse::from(
+        done,
+    ))
+    .unwrap();
+    assert!(public.get("committed_receipts").is_none());
+    assert!(public.get("review_binding").is_none());
+    assert!(public["assignees"][0].get("binding").is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn group_task_committed_retry_rechecks_live_authority_and_hides_private_metadata() {
+    use crate::services::assistant_acknowledgement_service as acks;
+    let (state, mut calls, server, group, mut input) = fixture().await;
+    input.assignee_agent_ids.truncate(1);
+    let task = tasks::create(&state.db, OWNER, &group.id, input)
+        .await
+        .unwrap();
+    let assignment = next_call(&state, &mut calls, "receipt authority").await;
+    let row = call_thread(&state, &assignment).await;
+    let keys = state
+        .db
+        .collection::<crate::models::api_key::ApiKey>(crate::models::api_key::COLLECTION_NAME);
+    let key = keys
+        .find_one(doc! {"_id": &row.credential_api_key_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let chat = acks::chat_for_authenticated_key(&state.db, &key, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let delivered = || tasks::Receipt::Deliver {
+        text: "authority-bound delivery".into(),
+    };
+    let id = tasks::receipt(&state.db, &chat, &task.id, delivered())
+        .await
+        .unwrap();
+    assert!(tasks::receipt_tool_visible(&state.db, &chat).await.unwrap());
+    for invalid in ["key", "turn", "role", "owner", "group", "guest"] {
+        let mut changed = chat.clone();
+        match invalid {
+            "key" => changed.api_key_id = Uuid::new_v4().to_string(),
+            "turn" => changed.turn_id = Some(Uuid::new_v4().to_string()),
+            "role" => changed.role = crate::models::assistant_conversation::AgentRole::Orchestrator,
+            "owner" => changed.user_id = Uuid::new_v4().to_string(),
+            "group" => changed.execution_group_id = Some(Uuid::new_v4().to_string()),
+            "guest" => changed.guest = true,
+            _ => unreachable!(),
+        }
+        assert!(
+            tasks::receipt(&state.db, &changed, &task.id, delivered())
+                .await
+                .is_err(),
+            "{invalid}"
+        );
+        assert!(
+            !tasks::receipt_tool_visible(&state.db, &changed)
+                .await
+                .unwrap(),
+            "{invalid}"
+        );
+    }
+    // A missing/disabled/expired key cannot appear live through the legacy
+    // version-zero fallback, even when a cached ChatAuthority still has it.
+    let mut legacy = chat.clone();
+    legacy.key_version = 0;
+    let raw_keys = state
+        .db
+        .collection::<Document>(crate::models::api_key::COLLECTION_NAME);
+    raw_keys.delete_one(doc! {"_id": &key.id}).await.unwrap();
+    assert!(
+        !tasks::receipt_tool_visible(&state.db, &legacy)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tasks::receipt(&state.db, &chat, &task.id, delivered())
+            .await
+            .is_err()
+    );
+    keys.insert_one(&key).await.unwrap();
+    for fields in [
+        doc! {"is_active":false},
+        doc! {"expires_at":bson::DateTime::from_chrono(Utc::now()-Duration::seconds(1))},
+    ] {
+        raw_keys
+            .update_one(doc! {"_id": &key.id}, doc! {"$set":fields})
+            .await
+            .unwrap();
+        assert!(
+            !tasks::receipt_tool_visible(&state.db, &legacy)
+                .await
+                .unwrap()
+        );
+        assert!(
+            tasks::receipt(&state.db, &chat, &task.id, delivered())
+                .await
+                .is_err()
+        );
+        keys.replace_one(doc! {"_id": &key.id}, &key).await.unwrap();
+    }
+    let group_rows = state
+        .db
+        .collection::<Document>(crate::models::assistant_group::COLLECTION_NAME);
+    group_rows
+        .update_one(
+            doc! {"_id": &group.id},
+            doc! {"$pull":{"member_agent_ids": &chat.agent_id}},
+        )
+        .await
+        .unwrap();
+    assert!(!tasks::receipt_tool_visible(&state.db, &chat).await.unwrap());
+    assert!(
+        tasks::receipt(&state.db, &chat, &task.id, delivered())
+            .await
+            .is_err()
+    );
+    group_rows
+        .update_one(
+            doc! {"_id": &group.id},
+            doc! {"$push":{"member_agent_ids": &chat.agent_id}},
+        )
+        .await
+        .unwrap();
+    let threads = state.db.collection::<Document>(CONVERSATIONS);
+    threads
+        .update_one(
+            doc! {"_id": &row.id},
+            doc! {"$set":{"active_turn.stop_requested":true}},
+        )
+        .await
+        .unwrap();
+    assert!(!tasks::receipt_tool_visible(&state.db, &chat).await.unwrap());
+    assert!(
+        tasks::receipt(&state.db, &chat, &task.id, delivered())
+            .await
+            .is_err()
+    );
+    threads
+        .update_one(
+            doc! {"_id": &row.id},
+            doc! {"$set":{"active_turn.stop_requested":false}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tasks::receipt(&state.db, &chat, &task.id, delivered())
+            .await
+            .unwrap(),
+        id
+    );
+    assignment.reply("submitted");
+    quiet(&state, &group.id).await;
+    assert!(
+        tasks::receipt(&state.db, &chat, &task.id, delivered())
+            .await
+            .is_err()
+    );
     server.abort();
 }
 

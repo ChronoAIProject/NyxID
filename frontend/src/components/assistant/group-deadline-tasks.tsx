@@ -142,7 +142,7 @@ export function GroupDeadlineTasks({ group, eligibleMembers, onClose }: { group:
     <DialogContent>
       <DialogHeader>
         <DialogTitle>{t("Group tasks")}</DialogTitle>
-        <DialogDescription>{t("Assign deliverables, choose a reviewer and schedule one deadline check.")}</DialogDescription>
+        <DialogDescription>{t("Use Create group task to schedule a deadline mentioned in chat. Each task gets one deadline check.")}</DialogDescription>
       </DialogHeader>
       {query.error && <p role="alert">{translateErrorMessage(query.error.message)}</p>}
       {query.isLoading && <p>{t("Loading…")}</p>}

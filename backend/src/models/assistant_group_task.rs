@@ -58,6 +58,17 @@ pub struct TurnBinding {
     pub turn_id: String,
 }
 
+/// Immutable identity of a committed call. Text remains in the group message;
+/// this bounded task-local metadata permits an exact retry after bindings clear.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CommittedReceipt {
+    pub agent_id: String,
+    pub api_key_id: String,
+    pub binding: TurnBinding,
+    pub request_digest: String,
+    pub message_id: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct GroupTask {
     #[serde(rename = "_id")]
@@ -92,4 +103,6 @@ pub struct GroupTask {
     pub(crate) handoffs_used: i32,
     pub(crate) deadline_revision: i32,
     pub(crate) review_binding: Option<TurnBinding>,
+    #[serde(default)]
+    pub(crate) committed_receipts: Vec<CommittedReceipt>,
 }

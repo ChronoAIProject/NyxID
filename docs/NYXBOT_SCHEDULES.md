@@ -826,6 +826,20 @@ returns a conflict. `GET` lists open tasks and recent history. On
 role and group. Task creation, transitions, handoffs and wake outcomes have
 metadata-only audit events. Group deletion removes the task and queued work.
 
+Receipt calls are immutable within their initiating turn. An exact retry returns
+the committed group message ID, including after approval closes the task or a
+change request clears its working bindings. Changing the action, text or ordered
+delivery IDs conflicts; a later turn cannot reuse the earlier turn's receipt.
+Every retry requires the same live, unstopped bound agent turn in the owner's
+account and its credential, the agent's current group membership and its exact
+role. A completed receipt creates
+one group message, transition and transition audit. Its task-local replay
+metadata contains IDs and a request digest only; it shares the task's deletion
+and expiry and is excluded from public task responses and account export.
+The native receipt tool is discoverable through MCP list and search only for
+the bound assignment/review turn or that still-live turn's committed retry.
+Direct calls and `nyx__call_tool` apply the same receipt authority checks.
+
 ### Verify a scheduled group run
 
 1. Use an admin or operator session to read

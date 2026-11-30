@@ -811,6 +811,18 @@
           "delivery_message_id": "fixture-receipt"
         }
       ],
+      "committed_receipts": [
+        {
+          "agent_id": "fixture-specialist",
+          "api_key_id": "fixture-key",
+          "binding": {
+            "thread_id": "fixture-thread",
+            "turn_id": "fixture-turn"
+          },
+          "request_digest": "fixture-digest",
+          "message_id": "fixture-receipt"
+        }
+      ],
       "deliverables": [
         "fixture deliverable"
       ],

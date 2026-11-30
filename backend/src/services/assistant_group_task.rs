@@ -15,7 +15,7 @@ use crate::{
         assistant_agent::{self, AgentKind, AssistantAgent},
         assistant_conversation::{self, AssistantConversation},
         assistant_group::{self, AssistantGroup, GroupMessage},
-        assistant_group_task::{COLLECTION_NAME, TurnBinding},
+        assistant_group_task::{COLLECTION_NAME, CommittedReceipt, TurnBinding},
     },
 };
 
@@ -489,6 +489,7 @@ pub async fn create(
                         handoffs_used: 0,
                         deadline_revision: 1,
                         review_binding: None,
+                        committed_receipts: Vec::new(),
                     };
                     let announcement = format!(
                         "Group task {} · due {} ({})\nDeliverables: {}\nCompletion criteria: {}",
@@ -678,7 +679,7 @@ pub async fn update(
         .map_err(transactions::map_transaction_error)
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Receipt {
     Deliver {
@@ -710,6 +711,28 @@ fn bound(
     })
 }
 
+fn receipt_thread_filter(
+    chat: &super::assistant_acknowledgement_service::ChatAuthority,
+    group: &str,
+    turn_id: &str,
+    now: DateTime<Utc>,
+) -> Document {
+    doc! {
+        "_id": &chat.conversation_id, "user_id": &chat.user_id, "group_id": group,
+        "agent_id": &chat.agent_id, "credential_api_key_id": &chat.api_key_id,
+        "role": bson::to_bson(&chat.role).expect("agent role"),
+        "agent_owner_id": null, "shared_agent_thread": {"$ne": true}, "collaboration": null,
+        "guest_turn": {"$ne": true}, "stopped_window": null,
+        "$or": [
+            {"thread_secret_fence": null},
+            {"thread_secret_fence.api_key_id": {"$ne": &chat.api_key_id}},
+            {"thread_secret_fence.min_state_version": {"$lte": chat.key_version}},
+        ],
+        "active_turn.turn_id": turn_id, "active_turn.stop_requested": {"$ne": true},
+        "active_turn.started_at": {"$gt": date(now - Duration::seconds(super::assistant_nyxagent::ACTIVE_TURN_TTL_SECS))},
+    }
+}
+
 pub(crate) async fn receipt(
     db: &Database,
     chat: &super::assistant_acknowledgement_service::ChatAuthority,
@@ -719,7 +742,9 @@ pub(crate) async fn receipt(
     let turn_id = chat
         .turn_id
         .as_deref()
-        .filter(|_| chat.turn_live && !chat.turn_stopped && !chat.guest)
+        .filter(|_| {
+            chat.turn_live && !chat.turn_stopped && !chat.guest && !chat.collaboration_thread
+        })
         .ok_or_else(receipt_refusal)?;
     let task_id = Uuid::parse_str(task_id)
         .map_err(|_| bad("Use the exact task ID"))?
@@ -734,34 +759,71 @@ pub(crate) async fn receipt(
             "A receipt needs 1 to 3200 characters of group-visible text",
         ));
     }
-    db.client().start_session().await?.start_transaction().and_run((db, chat, task_id.as_str(), turn_id, text.as_str(), &receipt), |session, context| Box::pin(async move {
-            let &(db, chat, task_id, turn_id, text, receipt) = &*context;
+    let digest = super::assistant_continuation::canonical_digest(&json!(receipt));
+    db.client().start_session().await?.start_transaction().and_run((db, chat, task_id.as_str(), turn_id, text.as_str(), &receipt, digest.as_str()), |session, context| Box::pin(async move {
+            let &(db, chat, task_id, turn_id, text, receipt, digest) = &*context;
         transactions::transaction_result(async {
             let task = db.collection::<GroupTask>(COLLECTION_NAME)
                 .find_one(doc! {"_id": task_id, "user_id": &chat.user_id})
                 .session(&mut *session).await?.ok_or_else(not_found)?;
             let group = group_in_session(db, &chat.user_id, &task.group_id, session).await?;
             let agent = group_agent(db, &group, &chat.agent_id, session).await?;
+            let role = if agent.is_nyxbot() {
+                crate::models::assistant_conversation::AgentRole::Orchestrator
+            } else {
+                crate::models::assistant_conversation::AgentRole::Subagent
+            };
+            if chat.role != role || chat.execution_group_id.as_deref() != Some(&task.group_id) {
+                return Err(receipt_refusal());
+            }
             // The thread write serializes against key rotation, Stop and settlement.
             let now = now_ms();
             let thread = db.collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
-                .update_one(doc! {
-                    "_id": &chat.conversation_id, "user_id": &chat.user_id, "group_id": &task.group_id,
-                    "agent_id": &chat.agent_id, "credential_api_key_id": &chat.api_key_id,
-                    "active_turn.turn_id": turn_id, "active_turn.stop_requested": {"$ne": true},
-                    "active_turn.started_at": {"$gt": date(now - Duration::seconds(super::assistant_nyxagent::ACTIVE_TURN_TTL_SECS))},
-                }, doc! {"$inc": {"group_task_receipt_fence": 1_i64}})
+                .update_one(receipt_thread_filter(chat, &task.group_id, turn_id, now),
+                    doc! {"$inc": {"group_task_receipt_fence": 1_i64}})
                 .session(&mut *session).await?;
             if thread.matched_count != 1 {
                 return Err(receipt_refusal());
             }
+            let key = db.collection::<Document>(crate::models::api_key::COLLECTION_NAME)
+                .find_one(doc! {"_id": &chat.api_key_id, "user_id": &chat.user_id, "is_active": true,
+                    "$or": [{"expires_at": null}, {"expires_at": {"$gt": date(now)}}]})
+                .session(&mut *session).await?;
+            let key_version = key.as_ref().and_then(|key| key.get_i64("state_version").ok()).unwrap_or(0);
+            if key.is_none() || key_version != chat.key_version {
+                return Err(receipt_refusal());
+            }
             super::erasure_admission::fence_in_session(db, &task.user_id, session).await?;
             let mut task = task;
+            // Check committed calls only after all current authority fences. A
+            // retry acknowledges the exact effect even after review clears the
+            // working binding or closes the task; it never creates another post.
+            if let Some(committed) = task.committed_receipts.iter().find(|committed| {
+                committed.agent_id == chat.agent_id && bound(Some(&committed.binding), chat, turn_id)
+            }) {
+                if committed.api_key_id != chat.api_key_id {
+                    return Err(receipt_refusal());
+                }
+                if committed.request_digest != digest {
+                    return Err(conflict("This task turn already recorded a different receipt"));
+                }
+                return Ok(committed.message_id.clone());
+            }
             let receipt_id = match receipt {
                 Receipt::Deliver { .. } => {
                     let index = task.assignees.iter().position(|assignment| assignment.agent_id == chat.agent_id &&
                         bound(assignment.binding.as_ref(), chat, turn_id)).ok_or_else(receipt_refusal)?;
                     if let Some(id) = &task.assignees[index].delivery_message_id {
+                        // Legacy delivery slots have no committed-call digest.
+                        // Only an exact, still-bound message can be acknowledged.
+                        let previous = db.collection::<GroupMessage>(assistant_group::MESSAGES_COLLECTION_NAME)
+                            .find_one(doc! {"_id": id, "user_id": &task.user_id,
+                                "group_id": &task.group_id, "request_id": &task.id,
+                                "agent_id": &chat.agent_id})
+                            .session(&mut *session).await?.ok_or_else(receipt_refusal)?;
+                        if previous.text != text {
+                            return Err(conflict("This task turn already recorded a different receipt"));
+                        }
                         return Ok(id.clone());
                     }
                     if task.status.terminal() {
@@ -816,6 +878,13 @@ pub(crate) async fn receipt(
                     id
                 }
             };
+            task.committed_receipts.push(CommittedReceipt {
+                agent_id: chat.agent_id.clone(),
+                api_key_id: chat.api_key_id.clone(),
+                binding: TurnBinding { thread_id: chat.conversation_id.clone(), turn_id: turn_id.into() },
+                request_digest: digest.into(),
+                message_id: receipt_id.clone(),
+            });
             task.updated_at = now;
             save(db, &task, session).await?;
             audit(db, &task, "group_task_receipt_recorded", Some(&agent.id), session).await?;
@@ -1049,12 +1118,69 @@ pub(crate) async fn receipt_tool_visible(
         return Ok(false);
     };
     let binding = doc! {"thread_id": &chat.conversation_id, "turn_id": turn_id};
-    Ok(db.collection::<Document>(COLLECTION_NAME).find_one(doc! {
-        "user_id": &chat.user_id, "group_id": group, "$or": [
+    // Ordinary group discovery needs only this indexed task lookup. Live
+    // membership/thread checks apply only when a bound task actually exists.
+    if db.collection::<Document>(COLLECTION_NAME).find_one(doc! {
+        "user_id": &chat.user_id, "group_id": group,
+        "$or": [
             {"assignees": {"$elemMatch": {"agent_id": &chat.agent_id, "binding": binding.clone()}}},
-            {"reviewer_agent_id": &chat.agent_id, "review_binding": binding},
+            {"reviewer_agent_id": &chat.agent_id, "review_binding": binding.clone()},
+            {"committed_receipts": {"$elemMatch": {
+                "agent_id": &chat.agent_id, "api_key_id": &chat.api_key_id, "binding": binding,
+            }}},
         ],
-    }).projection(doc! {"_id": 1}).await?.is_some())
+    }).projection(doc! {"_id": 1}).await?.is_none() {
+        return Ok(false);
+    }
+    let expected_kind = if chat.is_orchestrator() {
+        AgentKind::Nyxbot
+    } else {
+        AgentKind::Specialist
+    };
+    if db
+        .collection::<AssistantAgent>(assistant_agent::COLLECTION_NAME)
+        .find_one(doc! {
+            "_id": &chat.agent_id,
+            "user_id": &chat.user_id,
+            "kind": bson::to_bson(&expected_kind).expect("agent kind"),
+            "destroyed_at": null,
+        })
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    if db
+        .collection::<AssistantGroup>(assistant_group::COLLECTION_NAME)
+        .find_one(doc! {
+            "_id": group,
+            "user_id": &chat.user_id,
+            "collaboration": null,
+            "member_agent_ids": &chat.agent_id,
+        })
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    if db
+        .collection::<Document>(assistant_conversation::COLLECTION_NAME)
+        .find_one(receipt_thread_filter(chat, group, turn_id, now_ms()))
+        .projection(doc! {"_id": 1})
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let key = db
+        .collection::<Document>(crate::models::api_key::COLLECTION_NAME)
+        .find_one(
+            doc! {"_id": &chat.api_key_id, "user_id": &chat.user_id, "is_active": true,
+            "$or": [{"expires_at": null}, {"expires_at": {"$gt": date(now_ms())}}]},
+        )
+        .projection(doc! {"_id": 1, "state_version": 1})
+        .await?;
+    Ok(key.is_some_and(|key| key.get_i64("state_version").unwrap_or(0) == chat.key_version))
 }
 
 fn record_deadline(task: &mut GroupTask, disposition: DeadlineDisposition, now: DateTime<Utc>) {
