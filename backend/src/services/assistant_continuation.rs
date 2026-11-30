@@ -29,6 +29,9 @@ pub(crate) fn native_activity_names() -> &'static std::collections::HashSet<Stri
                 .chain(std::iter::once(
                     &crate::services::assistant_group_task::RECEIPT_TOOL,
                 ))
+                .chain(std::iter::once(
+                    &crate::services::assistant_group_task::proposal::TOOL,
+                ))
             {
                 names.insert(format!("nyxid__{name}"));
             }

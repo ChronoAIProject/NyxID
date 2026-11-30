@@ -1,4 +1,4 @@
-import type { CreateGroupTask, UpdateGroupTask } from "@/schemas/group-task";
+import type { CreateGroupTask, UpdateGroupTask, DecideGroupTaskProposal } from "@/schemas/group-task";
 import { useCallback, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
@@ -90,17 +90,18 @@ export function useNyxBotGroupMessages(groupId: string | undefined) {
     queryKey: key,
     queryFn: async () => {
       const previous = queryClient.getQueryData<AssistantGroupMessages>(key);
-      const page = await nyxBotApi.groupMessages(groupId!);
+      const proposalSourceIds = previous?.messages.filter((message) => message.task_proposal?.status === "pending").map((message) => message.id).slice(0, 12);
+      const page = await nyxBotApi.groupMessages(groupId!, undefined, proposalSourceIds);
       queryClient.setQueryData<AssistantGroup[]>(listKey, (groups) =>
         patchGroupList(groups, page.group),
       );
-      if (!previous) return page;
+      if (!previous) return { ...page, messages: mergeMessages(page.messages, page.task_proposal_messages ?? []) };
       // Keep older pages that were loaded; the newest page replaces its range.
       const oldest = page.messages[0]?.seq ?? Number.POSITIVE_INFINITY;
       const kept = previous.messages.filter((message) => message.seq < oldest);
       return {
         ...page,
-        messages: mergeMessages(kept, page.messages),
+        messages: mergeMessages(mergeMessages(kept, page.messages), page.task_proposal_messages ?? []),
         before_seq: kept.length ? previous.before_seq : page.before_seq,
       };
     },
@@ -218,6 +219,23 @@ export function useNyxBotGroupTasks(groupId: string) {
 
 export function useCreateGroupTask(groupId: string) {
   return useGroupsMutation((body: CreateGroupTask) => nyxBotApi.createGroupTask(groupId, body));
+}
+
+export function useDecideGroupTaskProposal(groupId: string, sourceMessageId: string) {
+  const userId = useAuthStore((state) => state.user?.id);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: DecideGroupTaskProposal) => nyxBotApi.decideGroupTaskProposal(groupId, sourceMessageId, body),
+    onSuccess: (proposal) => {
+      queryClient.setQueryData<AssistantGroupMessages>(nyxBotGroupKeys.messages(userId, groupId), (current) => current && ({
+        ...current,
+        messages: current.messages.map((message) => message.id === sourceMessageId ? { ...message, task_proposal: proposal } : message),
+      }));
+    },
+    onSettled: async () => {
+      await queryClient.invalidateQueries({ queryKey: nyxBotGroupKeys.all(userId) });
+    },
+  });
 }
 
 export function useUpdateGroupTask(groupId: string, taskId: string) {

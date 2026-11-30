@@ -1,4 +1,5 @@
 import { historyEnum, isolateHistoryItems } from "./assistant-history-compat";
+import { groupTaskProposalSchema } from "./group-task";
 import { discordIntakeSchema } from "./channel-bot-health";
 import { executionProposalSchema } from "./execution-proposal";
 import { collaborationGroupSchema, collaborationDecisionSchema } from "./collaboration-group";
@@ -989,6 +990,7 @@ export type AssistantGroup = z.infer<typeof assistantGroupSchema>;
 export const assistantGroupListSchema = z.object({ groups: z.array(assistantGroupSchema) });
 
 export const assistantGroupMessageSchema = z.object({
+  task_proposal: groupTaskProposalSchema.optional().catch(undefined),
   requester_user_id: z.string().optional(),
   execution_mode: z.enum(["owner", "org_member", "shared", "guest"]).optional(),
   feedback: z.object({ vote: z.enum(["up", "down"]), comment: z.string().nullable().optional(), updated_at: z.string().optional() }).nullable().optional(),
@@ -1029,6 +1031,7 @@ export const assistantGroupPendingActionSchema = z.object({
 export type AssistantGroupPendingAction = z.infer<typeof assistantGroupPendingActionSchema>;
 
 export const assistantGroupMessagesSchema = z.object({
+  task_proposal_messages: z.array(assistantGroupMessageSchema).optional(),
   collaboration_decisions: z.array(collaborationDecisionSchema).optional(),
   group: assistantGroupSchema,
   pending_actions: z.array(assistantGroupPendingActionSchema).default([]),

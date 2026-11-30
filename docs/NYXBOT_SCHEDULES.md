@@ -783,6 +783,43 @@ NyxBot can review when it belongs to the group. The owner's NyxBot coordinates
 the deadline check. The group UI displays dates in the task's recorded time
 zone. A date in an ordinary chat message schedules nothing.
 
+The owner can also explicitly request a reviewed deadline task in the personal
+group chat. A live owned group agent answers through the normal message routing
+and uses `nyxid__propose_group_task` when the request supplies the complete
+deliverables, completion criteria, named assignees, a different reviewer and an
+unambiguous deadline with its IANA timezone. The agent resolves current owned
+group member IDs and asks narrowly in chat for genuinely missing or ambiguous
+details; it never guesses people, permissions or ambiguous wall-clock times.
+The model's ordinary reply cannot create an executable proposal.
+
+The typed proposal is persisted on the original first-party owner message and
+shown directly in the same transcript with all assignee/reviewer names, the
+complete deliverables and criteria, and the absolute deadline in its zone.
+**Approve and start** and **Dismiss** are immediately visible. The proposal's
+UUID is derived from the owner, group and source message; all responders and
+retries share that identity. Its contract is immutable: equal proposals return
+the stored one, and changed input conflicts. Admission captures the exact
+first-party human message supplied to that agent turn. Shared/org agents,
+other groups, agent posts, service keys, events and arbitrary transcript text
+cannot supply this authority. Current turn/key/role/group membership checks run
+again when the native tool writes the proposal. A plain date or timer mention
+does not enroll work.
+
+Only the authenticated first-party human owner can decide through
+`POST /api/v1/assistant/nyxagent/groups/{id}/task-proposals/{source}/decision`,
+with the exact `proposal_id`, `intent_digest` and `action` (`approve` or
+`dismiss`). Approval revalidates the personal group, live owned agents, their
+current group membership, distinct roles and future deadline, then commits the
+decision, task, announcement and scheduler jobs together using the same task
+creation transaction as the form. Retries and concurrent decisions cannot
+create a second task. The turn that proposed it may have settled; no active
+model is needed to approve or start the scheduled work. Before approval and
+after dismissal there is no task, deadline job or task-assignment turn. A
+dismissed proposal cannot be approved later. A stale proposal remains visible
+but approval fails without effects; the owner can dismiss it and request a new
+proposal. Proposals survive reload and inherit the source transcript's group
+deletion and account erasure. Audits contain IDs and decision status only.
+
 The task ID links the original group announcement, individual deliveries,
 review and deadline. Each assignee has an explicit receipt slot. A regular
 reply leaves that slot open even if the reply says the work is complete.

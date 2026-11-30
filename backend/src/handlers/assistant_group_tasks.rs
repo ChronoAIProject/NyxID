@@ -21,6 +21,69 @@ pub struct AssigneeResponse {
 }
 
 #[derive(Serialize)]
+pub struct ProposalMemberResponse {
+    id: String,
+    name: String,
+}
+
+#[derive(Serialize)]
+pub struct ProposalResponse {
+    can_approve: bool,
+    unavailable_reason: Option<&'static str>,
+    id: String,
+    intent_digest: String,
+    assignees: Vec<ProposalMemberResponse>,
+    reviewer: ProposalMemberResponse,
+    deliverables: Vec<String>,
+    completion_criteria: String,
+    due_at: DateTime<Utc>,
+    timezone: String,
+    status: String,
+    task_id: Option<String>,
+    created_at: DateTime<Utc>,
+    decided_at: Option<DateTime<Utc>>,
+}
+
+impl From<crate::models::assistant_group_task::TaskProposal> for ProposalResponse {
+    fn from(proposal: crate::models::assistant_group_task::TaskProposal) -> Self {
+        let member =
+            |member: crate::models::assistant_group_task::ProposalMember| ProposalMemberResponse {
+                id: member.id,
+                name: member.name,
+            };
+        let deadline_passed = proposal.contract.due_at <= Utc::now();
+        Self {
+            can_approve: proposal.status == "pending" && !deadline_passed,
+            unavailable_reason: (proposal.status == "pending" && deadline_passed)
+                .then_some("deadline_passed"),
+            id: proposal.id,
+            intent_digest: proposal.intent_digest,
+            assignees: proposal.assignees.into_iter().map(member).collect(),
+            reviewer: member(proposal.reviewer),
+            deliverables: proposal.contract.deliverables,
+            completion_criteria: proposal.contract.completion_criteria,
+            due_at: proposal.contract.due_at,
+            timezone: proposal.contract.timezone,
+            status: proposal.status,
+            task_id: proposal.task_id,
+            created_at: proposal.created_at,
+            decided_at: proposal.decided_at,
+        }
+    }
+}
+
+pub async fn decide_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((group, source)): Path<(String, String)>,
+    Json(input): Json<tasks::proposal::Decision>,
+) -> AppResult<Json<ProposalResponse>> {
+    let owner = owner(&state, &auth).await?;
+    let proposal = tasks::proposal::decide(&state.db, &owner, &group, &source, input).await?;
+    Ok(Json(proposal.into()))
+}
+
+#[derive(Serialize)]
 pub struct TaskResponse {
     id: String,
     group_id: String,

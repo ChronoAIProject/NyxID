@@ -1604,6 +1604,7 @@ async fn execute_authorized_tool_impl(
                 | "request_agent_operations"
                 | "request_agent_skills"
                 | "record_group_task_receipt"
+                | "propose_group_task"
         ) {
             let class = acks::classify_owner_action(tool_name, args);
             let facts = if group_delegation || sharing_preview
@@ -1774,6 +1775,18 @@ fn dispatch<'a>(
     delegation_approved: bool,
 ) -> futures::future::BoxFuture<'a, AppResult<(Value, bool)>> {
     match name {
+        "propose_group_task" => Box::pin(async move {
+            let input = serde_json::from_value(args.clone())
+                .map_err(|_| AppError::ValidationError("Invalid group task proposal".into()))?;
+            let proposal =
+                crate::services::assistant_group_task::proposal::propose(&state.db, chat, input)
+                    .await?;
+            Ok((
+                json!({"proposal_id":proposal.id,"status":proposal.status,"task_id":proposal.task_id,
+                "instructions":"The complete proposal is visible in this group. Wait for the owner to click Approve and start or Dismiss. Proposed work has not started; no task or deadline is scheduled while pending."}),
+                false,
+            ))
+        }),
         "list_notifications" => Box::pin(async move {
             Ok((
                 super::assistant_notifications::list_for_tool(state, &chat.user_id, args).await?,

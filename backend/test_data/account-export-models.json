@@ -755,6 +755,25 @@
   ],
   "assistant_group_messages": [
     {
+      "owner_task_source": true,
+      "task_proposal": {
+        "id": "fixture-proposal",
+        "intent_digest": "private-deduplication-digest",
+        "contract": {
+          "assignee_agent_ids": ["fixture-assignee"],
+          "reviewer_agent_id": "fixture-reviewer",
+          "deliverables": ["Complete deliverable"],
+          "completion_criteria": "Independent review",
+          "due_at": {"$date": {"$numberLong": "1700000000000"}},
+          "timezone": "UTC"
+        },
+        "assignees": [{"id": "fixture-assignee", "name": "Writer"}],
+        "reviewer": {"id": "fixture-reviewer", "name": "Reviewer"},
+        "status": "approved",
+        "task_id": "fixture-task",
+        "created_at": {"$date": {"$numberLong": "1700000000000"}},
+        "decided_at": {"$date": {"$numberLong": "1700000000000"}}
+      },
       "author_user_id": "fixture-value",
       "_id": "fixture-value",
       "group_id": "fixture-value",

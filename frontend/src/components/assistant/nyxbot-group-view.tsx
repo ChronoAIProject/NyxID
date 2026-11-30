@@ -39,6 +39,7 @@ import { MessageCopyAction } from "./message-copy-action";
 import { MessageTime } from "@/components/assistant/message-time";
 import { AgentDetailsSheet } from "@/components/assistant/nyxbot-agent-details";
 import { GroupDeadlineTasks } from "./group-deadline-tasks";
+import { GroupTaskProposalCard } from "./group-task-proposal";
 import { GroupSettingsDialog } from "@/components/assistant/nyxbot-group-forms";
 import { AccessModeSwitcher } from "@/components/assistant/nyxbot-access-controls";
 import { Button } from "@/components/ui/button";
@@ -206,6 +207,7 @@ export function GroupMessageRow({
             />
           ))}
         </UserMessageBubble>
+        {message.task_proposal && <GroupTaskProposalCard groupId={groupId} sourceMessageId={message.id} proposal={message.task_proposal} />}
         <div className="flex max-w-full flex-wrap items-center gap-1"><MessageCopyAction text={projection.copyText} /><MessageTime value={message.created_at} reveal /></div>
       </div>
     );

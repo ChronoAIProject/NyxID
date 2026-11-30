@@ -1,5 +1,28 @@
 import { z } from "zod";
 
+export const groupTaskProposalSchema = z.object({
+  can_approve: z.boolean(),
+  unavailable_reason: z.enum(["deadline_passed"]).nullable(),
+  id: z.string(),
+  intent_digest: z.string(),
+  assignees: z.array(z.object({ id: z.string(), name: z.string() })).min(1),
+  reviewer: z.object({ id: z.string(), name: z.string() }),
+  deliverables: z.array(z.string()).min(1),
+  completion_criteria: z.string(),
+  due_at: z.string().datetime({ offset: true }),
+  timezone: z.string(),
+  status: z.enum(["pending", "approved", "dismissed"]),
+  task_id: z.string().nullable(),
+  created_at: z.string(),
+  decided_at: z.string().nullable(),
+});
+export type GroupTaskProposal = z.infer<typeof groupTaskProposalSchema>;
+export interface DecideGroupTaskProposal {
+  proposal_id: string;
+  intent_digest: string;
+  action: "approve" | "dismiss";
+}
+
 export const groupTaskSchema = z.object({
   id: z.string(),
   group_id: z.string(),

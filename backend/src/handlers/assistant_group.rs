@@ -78,6 +78,8 @@ pub struct GroupAgentRef {
 #[derive(Serialize)]
 pub struct GroupMessageResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    task_proposal: Option<super::assistant_group_tasks::ProposalResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     requester_user_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     execution_mode: Option<crate::models::assistant_group_collaboration::Lane>,
@@ -116,6 +118,7 @@ pub(crate) fn message_response(
         }
     });
     GroupMessageResponse {
+        task_proposal: row.task_proposal.map(Into::into),
         requester_user_id:row.collaboration.as_ref().and_then(|b|b.original_requester_id.clone()),
         execution_mode:row.collaboration.as_ref().and_then(|b|b.execution.as_ref().map(|a|a.lane)),
         feedback: None,
@@ -534,7 +537,12 @@ async fn run_member_with_work(
     #[cfg(test)]
     crate::services::durable_wake_tests::after("member_prepared").await;
     let limit = team_pool_limit(state, owner).await + 1;
-    let attempt = start_server_turn(state, owner, start, Pool::Team { owner, limit });
+    let attempt = crate::services::assistant_group_task::proposal::with_source_window(
+        since,
+        newest,
+        start.text.clone(),
+        start_server_turn(state, owner, start, Pool::Team { owner, limit }),
+    );
     let org_revision = if work.is_none() && agent.user_id != owner {
         Some(crate::models::org_membership::MemberUse {
             eligibility_revision: group
@@ -924,6 +932,11 @@ async fn post_with_uploads(
         None => confirm_in_group(state, owner, &group, text).await?,
         Some(_) => None,
     };
+    let ordinary_default = explicit.is_none()
+        && mentioned.is_empty()
+        && group.last_recipient_ids.is_empty()
+        && author.is_none()
+        && crate::services::assistant_group_task::proposal::is_owner_post();
     let mut addressed = match (&confirmed, explicit) {
         // A confirmation answers one card: its member plus anyone it names.
         (Some(_), _) => mentioned,
@@ -947,6 +960,11 @@ async fn post_with_uploads(
     }
     if addressed.is_empty() && author.is_none() && available_ids.contains(&group.lead_agent_id) {
         addressed.push(group.lead_agent_id.clone());
+    }
+    if addressed.is_empty() && ordinary_default {
+        if let Some(id) = available_ids.first() {
+            addressed.push(id.clone());
+        }
     }
     let message = match follower.filter(|_| !addressed.is_empty()) {
         Some(follower) => {
@@ -1443,6 +1461,7 @@ pub(crate) async fn update_personal(
 
 #[derive(Deserialize, Default)]
 pub struct MessagesQuery {
+    pub proposal_source_ids: Option<String>,
     #[serde(default)]
     limit: Option<i64>,
     #[serde(default)]
@@ -1483,6 +1502,35 @@ pub async fn list_messages(
     Box::pin(crate::services::machine_activity_service::refresh_group_jobs(&state.db, &mut rows))
         .await?;
     let agents = team::agents(&state.db, &group_owner, true).await?;
+    let proposal_sources: Vec<String> = query
+        .proposal_source_ids
+        .as_deref()
+        .filter(|ids| !ids.is_empty())
+        .map(|ids| ids.split(',').map(str::to_owned).collect())
+        .unwrap_or_default();
+    if proposal_sources.len() > 12
+        || proposal_sources
+            .iter()
+            .any(|id| uuid::Uuid::parse_str(id).is_err())
+    {
+        return Err(AppError::ValidationError(
+            "Read at most twelve exact task proposal source IDs".into(),
+        ));
+    }
+    let task_proposal_messages: Vec<_> = if access.org.is_none() && query.before_seq.is_none() {
+        crate::services::assistant_group_task::proposal::transcript_updates(
+            &state.db,
+            &owner,
+            &id,
+            &proposal_sources,
+        )
+        .await?
+        .into_iter()
+        .map(|row| message_response(row, &agents))
+        .collect()
+    } else {
+        Vec::new()
+    };
     let pending_actions = if access.org.is_some() {
         org_pending_actions(&state, &access).await?
     } else {
@@ -1534,6 +1582,7 @@ pub async fn list_messages(
         "group": group_response_for(&state, access).await?,
         "pending_actions": pending_actions,
         "messages": messages,
+        "task_proposal_messages": task_proposal_messages,
         "before_seq": before_seq,
     })))
 }
@@ -1576,15 +1625,19 @@ pub async fn post_message(
             ),
         ));
     }
-    let (message, addressed) = post_with_uploads(
-        &state,
-        &owner,
-        &id,
-        &body.text,
-        None,
-        &body.attachment_ids,
-        body.recipient_agent_ids.as_deref(),
-        None,
+    let human = super::login_client_context::require_first_party_human(&auth).is_ok();
+    let (message, addressed) = crate::services::assistant_group_task::proposal::owner_post(
+        human,
+        post_with_uploads(
+            &state,
+            &owner,
+            &id,
+            &body.text,
+            None,
+            &body.attachment_ids,
+            body.recipient_agent_ids.as_deref(),
+            None,
+        ),
     )
     .await?;
     let agents = team::agents(&state.db, &message.user_id, true).await?;

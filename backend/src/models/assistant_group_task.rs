@@ -3,6 +3,46 @@ use serde::{Deserialize, Serialize};
 
 pub const COLLECTION_NAME: &str = "assistant_group_tasks";
 
+/// The human reviews this complete, immutable contract in the group transcript.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProposalContract {
+    pub assignee_agent_ids: Vec<String>,
+    pub reviewer_agent_id: String,
+    pub deliverables: Vec<String>,
+    pub completion_criteria: String,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub due_at: DateTime<Utc>,
+    pub timezone: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProposalMember {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskProposal {
+    pub id: String,
+    pub intent_digest: String,
+    pub contract: ProposalContract,
+    pub assignees: Vec<ProposalMember>,
+    pub reviewer: ProposalMember,
+    pub status: String,
+    pub task_id: Option<String>,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub created_at: DateTime<Utc>,
+    #[serde(default, with = "crate::models::bson_datetime::optional")]
+    pub decided_at: Option<DateTime<Utc>>,
+}
+
+/// Admission captures the exact first-party owner message, never agent prose.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProposalSource {
+    pub message_id: String,
+    pub seq: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {

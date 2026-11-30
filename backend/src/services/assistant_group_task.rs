@@ -23,6 +23,9 @@ pub use crate::models::assistant_group_task::{
     Assignment, DeadlineDisposition, GroupTask, TaskStatus, TerminalActor,
 };
 
+#[path = "assistant_group_task/proposal.rs"]
+pub(crate) mod proposal;
+
 pub const JOB_KIND: &str = "group_task";
 pub const RECEIPT_TOOL: &str = "record_group_task_receipt";
 pub const RECEIPT_TEXT_LIMIT: usize = 3200;
@@ -77,6 +80,19 @@ fn work_filter(owner: &str, group: &str) -> Document {
 }
 
 pub async fn indexes(db: &Database) -> mongodb::error::Result<()> {
+    db.collection::<GroupMessage>(assistant_group::MESSAGES_COLLECTION_NAME)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"user_id":1,"group_id":1,"seq":-1})
+                .options(
+                    IndexOptions::builder()
+                        .name("group_task_pending_proposals".to_owned())
+                        .partial_filter_expression(doc! {"task_proposal.status":"pending"})
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
     db.collection::<GroupTask>(COLLECTION_NAME)
         .create_indexes([
             IndexModel::builder()
@@ -344,6 +360,8 @@ async fn post(
     ).return_document(mongodb::options::ReturnDocument::After).session(&mut *session)
         .await?.ok_or_else(not_found)?;
     let message = GroupMessage {
+        owner_task_source: false,
+        task_proposal: None,
         id: Uuid::new_v4().to_string(),
         group_id: task.group_id.clone(),
         user_id: task.user_id.clone(),
@@ -387,6 +405,44 @@ pub async fn create(
         format!("group-task:{owner}:{group_id}").as_bytes(),
     )
     .to_string();
+    validate_contract(&input)?;
+    personal(super::assistant_group_service::get(db, owner, group_id).await?)?;
+    valid_timezone(&input.timezone)?;
+    let digest = super::assistant_continuation::canonical_digest(&json!(input));
+    let coordinator = super::assistant_team_service::ensure_nyxbot(db, owner).await?;
+    db.client()
+        .start_session()
+        .await?
+        .start_transaction()
+        .and_run(
+            (db, owner, group_id, &task_id, &input, &digest, &coordinator),
+            |session, context| {
+                Box::pin(async move {
+                    let &(db, owner, group_id, task_id, input, digest, coordinator) = &*context;
+                    transactions::transaction_result(
+                        async {
+                            create_in_session(
+                                db,
+                                owner,
+                                group_id,
+                                task_id,
+                                input,
+                                digest,
+                                coordinator,
+                                session,
+                            )
+                            .await
+                        }
+                        .await,
+                    )
+                })
+            },
+        )
+        .await
+        .map_err(transactions::map_transaction_error)
+}
+
+fn validate_contract(input: &CreateTask) -> AppResult<()> {
     if input.assignee_agent_ids.is_empty()
         || input.assignee_agent_ids.len() >= assistant_group::MAX_MEMBERS
         || input
@@ -405,141 +461,133 @@ pub async fn create(
             "Choose distinct assignees and a different reviewer, and specify deliverables and completion criteria",
         ));
     }
-    personal(super::assistant_group_service::get(db, owner, group_id).await?)?;
     valid_timezone(&input.timezone)?;
-    let digest = super::assistant_continuation::canonical_digest(&json!(input));
-    let coordinator = super::assistant_team_service::ensure_nyxbot(db, owner).await?;
-    db.client()
-        .start_session()
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_in_session(
+    db: &Database,
+    owner: &str,
+    group_id: &str,
+    task_id: &str,
+    input: &CreateTask,
+    digest: &str,
+    coordinator: &AssistantAgent,
+    session: &mut ClientSession,
+) -> AppResult<GroupTask> {
+    super::erasure_admission::fence_in_session(db, owner, session).await?;
+    let group = group_in_session(db, owner, group_id, session).await?;
+    if let Some(existing) = db
+        .collection::<GroupTask>(COLLECTION_NAME)
+        .find_one(filter(owner, group_id, task_id))
+        .session(&mut *session)
         .await?
-        .start_transaction()
-        .and_run(
-            (db, owner, group_id, &task_id, &input, &digest, &coordinator),
-            |session, context| {
-                Box::pin(async move {
-                    let &(db, owner, group_id, task_id, input, digest, coordinator) = &*context;
-                    transactions::transaction_result(
-                async {
-                    super::erasure_admission::fence_in_session(db, owner, session).await?;
-                    let group = group_in_session(db, owner, group_id, session).await?;
-                    if let Some(existing) = db
-                        .collection::<GroupTask>(COLLECTION_NAME)
-                        .find_one(filter(owner, group_id, task_id))
-                        .session(&mut *session)
-                        .await?
-                    {
-                        if existing.create_digest.as_str() != digest.as_str() {
-                            return Err(conflict(
-                                "This request_id belongs to a different group task",
-                            ));
-                        }
-                        return Ok(existing);
-                    }
-                    valid_deadline(input.due_at)?;
-                    if db
-                        .collection::<GroupTask>(COLLECTION_NAME)
-                        .count_documents(doc! {
-                            "user_id": owner, "group_id": group_id, "expires_at": null,
-                        })
-                        .session(&mut *session)
-                        .await?
-                        >= MAX_OPEN
-                    {
-                        return Err(conflict("This group has reached its open task limit"));
-                    }
-                    for id in input
-                        .assignee_agent_ids
-                        .iter()
-                        .chain(std::iter::once(&input.reviewer_agent_id))
-                    {
-                        let agent = group_agent(db, &group, id, session).await?;
-                        if id != &input.reviewer_agent_id && agent.kind != AgentKind::Specialist {
-                            return Err(bad("Choose specialists for assignments"));
-                        }
-                    }
-                    let now = now_ms();
-                    let mut task = GroupTask {
-                        id: task_id.clone(),
-                        user_id: owner.into(),
-                        group_id: group_id.into(),
-                        coordinator_agent_id: coordinator.id.clone(),
-                        assignees: input
-                            .assignee_agent_ids
-                            .iter()
-                            .cloned()
-                            .map(Assignment::new)
-                            .collect(),
-                        reviewer_agent_id: input.reviewer_agent_id.clone(),
-                        deliverables: input.deliverables.clone(),
-                        completion_criteria: input.completion_criteria.clone(),
-                        due_at: input.due_at,
-                        timezone: input.timezone.clone(),
-                        status: TaskStatus::Assigned,
-                        created_at: now,
-                        updated_at: now,
-                        source_message_id: String::new(),
-                        review_message_id: None,
-                        deadline_checked_at: None,
-                        deadline_disposition: None,
-                        terminal_actor: None,
-                        terminal_message_id: None,
-                        expires_at: None,
-                        create_digest: digest.clone(),
-                        round: 1,
-                        handoffs_used: 0,
-                        deadline_revision: 1,
-                        review_binding: None,
-                        committed_receipts: Vec::new(),
-                    };
-                    let announcement = format!(
-                        "Group task {} · due {} ({})\nDeliverables: {}\nCompletion criteria: {}",
-                        task.id,
-                        task.due_at.to_rfc3339(),
-                        task.timezone,
-                        task.deliverables.join(" · "),
-                        task.completion_criteria
-                    );
-                    task.source_message_id = post(
-                        db,
-                        &task,
-                        None,
-                        &announcement,
-                        input.assignee_agent_ids.clone(),
-                        session,
-                    )
-                    .await?;
-                    db.collection::<GroupTask>(COLLECTION_NAME)
-                        .insert_one(&task)
-                        .session(&mut *session)
-                        .await?;
-                    for assignment in &task.assignees {
-                        queue(
-                            db,
-                            &task,
-                            JobRole::Assignment,
-                            &assignment.agent_id,
-                            session,
-                        )
-                        .await?;
-                    }
-                    queue(
-                        db,
-                        &task,
-                        JobRole::Deadline,
-                        &task.coordinator_agent_id,
-                        session,
-                    )
-                    .await?;
-                    audit(db, &task, "group_task_created", None, session).await?;
-                    Ok(task)
-                }
-                .await,
-            )
-                })
-            },
+    {
+        if existing.create_digest.as_str() != digest {
+            return Err(conflict(
+                "This request_id belongs to a different group task",
+            ));
+        }
+        return Ok(existing);
+    }
+    valid_deadline(input.due_at)?;
+    if db
+        .collection::<GroupTask>(COLLECTION_NAME)
+        .count_documents(doc! {
+            "user_id": owner, "group_id": group_id, "expires_at": null,
+        })
+        .session(&mut *session)
+        .await?
+        >= MAX_OPEN
+    {
+        return Err(conflict("This group has reached its open task limit"));
+    }
+    for id in input
+        .assignee_agent_ids
+        .iter()
+        .chain(std::iter::once(&input.reviewer_agent_id))
+    {
+        let agent = group_agent(db, &group, id, session).await?;
+        if id != &input.reviewer_agent_id && agent.kind != AgentKind::Specialist {
+            return Err(bad("Choose specialists for assignments"));
+        }
+    }
+    let now = now_ms();
+    let mut task = GroupTask {
+        id: task_id.to_owned(),
+        user_id: owner.into(),
+        group_id: group_id.into(),
+        coordinator_agent_id: coordinator.id.clone(),
+        assignees: input
+            .assignee_agent_ids
+            .iter()
+            .cloned()
+            .map(Assignment::new)
+            .collect(),
+        reviewer_agent_id: input.reviewer_agent_id.clone(),
+        deliverables: input.deliverables.clone(),
+        completion_criteria: input.completion_criteria.clone(),
+        due_at: input.due_at,
+        timezone: input.timezone.clone(),
+        status: TaskStatus::Assigned,
+        created_at: now,
+        updated_at: now,
+        source_message_id: String::new(),
+        review_message_id: None,
+        deadline_checked_at: None,
+        deadline_disposition: None,
+        terminal_actor: None,
+        terminal_message_id: None,
+        expires_at: None,
+        create_digest: digest.to_owned(),
+        round: 1,
+        handoffs_used: 0,
+        deadline_revision: 1,
+        review_binding: None,
+        committed_receipts: Vec::new(),
+    };
+    let announcement = format!(
+        "Group task {} · due {} ({})\nDeliverables: {}\nCompletion criteria: {}",
+        task.id,
+        task.due_at.to_rfc3339(),
+        task.timezone,
+        task.deliverables.join(" · "),
+        task.completion_criteria
+    );
+    task.source_message_id = post(
+        db,
+        &task,
+        None,
+        &announcement,
+        input.assignee_agent_ids.clone(),
+        session,
+    )
+    .await?;
+    db.collection::<GroupTask>(COLLECTION_NAME)
+        .insert_one(&task)
+        .session(&mut *session)
+        .await?;
+    for assignment in &task.assignees {
+        queue(
+            db,
+            &task,
+            JobRole::Assignment,
+            &assignment.agent_id,
+            session,
         )
-        .await
-        .map_err(transactions::map_transaction_error)
+        .await?;
+    }
+    queue(
+        db,
+        &task,
+        JobRole::Deadline,
+        &task.coordinator_agent_id,
+        session,
+    )
+    .await?;
+    audit(db, &task, "group_task_created", None, session).await?;
+    Ok(task)
 }
 
 pub async fn list(db: &Database, owner: &str, group: &str) -> AppResult<Vec<GroupTask>> {
