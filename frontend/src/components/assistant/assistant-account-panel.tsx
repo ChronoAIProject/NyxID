@@ -1,12 +1,14 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
+import { OverlayLayer } from "@/components/ui/overlay-layer";
+import { OverlayLayerContext } from "@/lib/overlay-layer";
 import { CompactChrome } from "@/components/ui/compact-title";
 import {
   GroupedDialog,
   GroupedDialogContent,
 } from "@/components/ui/grouped-dialog";
 import { DialogFocusReturnContext } from "@/components/ui/dialog-focus-return";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useContext, useEffect, useState } from "react";
 import {
   Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
@@ -30,6 +32,7 @@ const panels: Record<Exclude<AccountPanel, "notifications">, { title: string; de
 export function AssistantAccountPanel() {
   useUiTranslation();
   const { current, close, opener } = useAccountPanel();
+  const parentLayer = useContext(OverlayLayerContext);
   const user = useAuthStore((s) => s.user);
   const loading = useAuthStore((s) => s.isLoading);
   const authenticated = useAuthStore((s) => s.isAuthenticated);
@@ -56,6 +59,9 @@ export function AssistantAccountPanel() {
       </Suspense>
     );
   }
+  const sourceDialog = opener()?.closest<HTMLElement>('[role="dialog"]');
+  const sourceLayer = Number.parseInt(sourceDialog?.style.zIndex ?? "", 10);
+  const panelBase = Number.isFinite(sourceLayer) ? Math.max(parentLayer, sourceLayer) : parentLayer;
   const panel = panels[current.panel];
   const grouped = current.panel !== "billing";
   const PanelDialog = grouped ? GroupedDialog : Dialog;
@@ -63,6 +69,7 @@ export function AssistantAccountPanel() {
   const PanelContent =
     grouped ? GroupedDialogContent : DialogContent;
   return (
+    <OverlayLayer layer={panelBase}>
     <PanelDialog
       open
       onOpenChange={(open) => { if (!open) void close(); }}
@@ -89,5 +96,6 @@ export function AssistantAccountPanel() {
         </PanelBody>
       </PanelContent>
     </PanelDialog>
+    </OverlayLayer>
   );
 }

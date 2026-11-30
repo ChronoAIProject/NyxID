@@ -22,6 +22,7 @@ vi.mock("@/hooks/use-saved-logins", () => ({ useSavedLogins: () => ({ data: [{ i
 
 const openLimitPanel = vi.fn();
 vi.mock("@/hooks/use-account-panel", () => ({useAccountPanel:() => ({open:openLimitPanel})}));
+let listedAgents: Record<string,unknown>[] = [];
 let personalLimit = 8;
 let orgLimit: {org_id:string;name:string;slug:string;role:"admin"|"member";can_edit:boolean;live_specialists:number;max_live_subagents:number} | undefined;
 let orgEnabled = false;
@@ -66,6 +67,7 @@ beforeEach(() => {
   posts = [];
   orgEnabled = false;
   personalLimit = 8;
+  listedAgents = [];
   orgLimit = undefined;
   openLimitPanel.mockClear();
   respond = () =>
@@ -78,7 +80,7 @@ beforeEach(() => {
       return respond();
     }
     if (endpoint === "/assistant/nyxagent/settings/organizations") return new Response(JSON.stringify({organizations:orgLimit ? [orgLimit] : [],max_live_subagents_limit:32}));
-    return new Response(JSON.stringify({ agents: [], limits: {skip_destructive_confirmation:false,max_live_subagents:personalLimit,max_concurrent_subagent_turns:3,max_live_subagents_limit:32,max_concurrent_subagent_turns_limit:8} }));
+    return new Response(JSON.stringify({ agents: listedAgents, limits: {skip_destructive_confirmation:false,max_live_subagents:personalLimit,max_concurrent_subagent_turns:3,max_live_subagents_limit:32,max_concurrent_subagent_turns_limit:8} }));
   };
 });
 
@@ -285,8 +287,8 @@ it.each([true,false])("prevents organization creation at capacity and offers the
   expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
   if (admin) {
     await user.click(screen.getByRole("button",{name:"Change limit"}));
-    expect(onClose).toHaveBeenCalledOnce();
-    expect(openLimitPanel).toHaveBeenCalledWith("nyxbot",{panelTab:"tasks/organizations"});
+    expect(onClose).not.toHaveBeenCalled();
+    expect(openLimitPanel).toHaveBeenCalledWith("nyxbot",{panelTab:"tasks/organizations"},expect.any(HTMLElement));
   } else {
     expect(screen.getByText("Ask an organization admin to raise it.")).toBeVisible();
     expect(screen.queryByRole("button",{name:"Change limit"})).not.toBeInTheDocument();
@@ -301,7 +303,22 @@ it("prevents personal creation at capacity and opens personal NyxBot settings", 
   await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
   expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
   await user.click(screen.getByRole("button",{name:"Change limit"}));
-  expect(onClose).toHaveBeenCalledOnce();
-  expect(openLimitPanel).toHaveBeenCalledWith("nyxbot",{});
+  expect(onClose).not.toHaveBeenCalled();
+  expect(openLimitPanel).toHaveBeenCalledWith("nyxbot",{},expect.any(HTMLElement));
   expect(posts).toEqual([]);
+});
+
+it("excludes shared, organization and destroyed specialists from personal capacity",async () => {
+  personalLimit=1;
+  const base={kind:"specialist",name:"helper",description:"Helper",created_by:"user",status:"idle",services:[],account_read:false,pending_requests:[],last_reply:null,home_conversation_id:null,memory_count:0,created_at:"2026-09-28T00:00:00Z",last_active_at:"2026-09-28T00:00:00Z",destroyed_at:null,pending_acknowledgements:0,channels:[]};
+  listedAgents=[
+    {...base,id:"shared",share_role:"user",owner_kind:"person"},
+    {...base,id:"org",owner_kind:"org",owner_id:"org-team"},
+    {...base,id:"destroyed",status:"destroyed",destroyed_at:"2026-09-28T00:00:00Z"},
+  ];
+  const {user}=renderDialog();
+  expect(await screen.findByText("0 of 1 live specialists")).toBeVisible();
+  await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
+  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
+  expect(screen.getByRole("button",{name:"Create agent"})).toBeEnabled();
 });

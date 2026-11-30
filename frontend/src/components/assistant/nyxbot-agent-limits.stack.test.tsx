@@ -1,0 +1,112 @@
+import {act,cleanup,fireEvent,render,screen,waitFor,within} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import {QueryClient,QueryClientProvider} from "@tanstack/react-query";
+import {createMemoryHistory,createRootRoute,createRoute,createRouter,RouterProvider} from "@tanstack/react-router";
+import {afterEach,beforeEach,expect,it,vi} from "vitest";
+import {OverlayLayer} from "@/components/ui/overlay-layer";
+import {ASSISTANT_OVERLAY_BASE} from "@/lib/overlay-layer";
+import {withAccountPanelSearch} from "@/lib/assistant/account-panel-search";
+import {FEATURE_FLAG} from "@/lib/feature-flags";
+import {useAuthStore} from "@/stores/auth-store";
+import {confirmChanges} from "@/test-helpers/confirm-changes";
+import {NewAgentDialog} from "./nyxbot-agent-forms";
+import {AssistantAccountPanel} from "./assistant-account-panel";
+
+vi.mock("@/hooks/use-orgs",() => ({
+  useOrgs:() => ({data:[{id:"org-team",slug:"team",display_name:"Team",your_role:"admin"}]}),
+  useOrg:() => ({data:undefined}),
+}));
+vi.mock("@/hooks/use-agent-grant-services",() => ({useAgentGrantServices:() => ({data:[],isPending:false})}));
+vi.mock("@/hooks/use-platform-models",() => ({usePlatformModels:() => ({data:{pages:[]}})}));
+vi.mock("./machine-grant-picker",() => ({MachineGrantPicker:() => null}));
+vi.mock("./automation-preferences",() => ({AutomationPreferences:() => null}));
+vi.mock("./notification-preferences",() => ({NotificationPreferences:() => null}));
+vi.mock("./platform-personal-bindings",() => ({PlatformPersonalBindings:() => null}));
+vi.mock("./nyxbot-channels",() => ({ChannelBotsManager:() => null}));
+
+let client:QueryClient;
+let personalLimit:number;
+let orgLimit:number;
+let writes:string[];
+const json=(body:unknown) => new Response(JSON.stringify(body),{headers:{"content-type":"application/json"}});
+const settings=() => ({skip_destructive_confirmation:false,max_live_subagents:personalLimit,max_concurrent_subagent_turns:3,max_live_subagents_limit:32,max_concurrent_subagent_turns_limit:8});
+const org=() => ({org_id:"org-team",name:"Team",slug:"team",role:"admin",can_edit:true,live_specialists:0,max_live_subagents:orgLimit});
+beforeEach(() => {
+  personalLimit=0;
+  orgLimit=0;
+  writes=[];
+  client=new QueryClient({defaultOptions:{queries:{retry:false}}});
+  useAuthStore.getState().setUser({id:"owner",email:"owner@example.com",display_name:"Owner",avatar_url:null,email_verified:true,mfa_enabled:false,is_admin:false,is_active:true,created_at:"2026-09-28T00:00:00Z",capabilities:{enabled_features:[FEATURE_FLAG.NYXAGENT_ENGINE,FEATURE_FLAG.ORG_AGENTS]}});
+  useAuthStore.setState({isLoading:false});
+  globalThis.__nyxidAssistantHttpMock=({endpoint,init}) => {
+    if (endpoint.startsWith("/assistant/nyxagent/agents")) return json({agents:[],limits:settings()});
+    if (endpoint === "/assistant/nyxagent/settings/organizations") return json({organizations:[org()],max_live_subagents_limit:32});
+    if (endpoint === "/assistant/nyxagent/settings/organizations/org-team" && init.method === "PUT") {
+      orgLimit=JSON.parse(String(init.body)).max_live_subagents;
+      writes.push(endpoint);
+      return json(org());
+    }
+    if (endpoint === "/assistant/nyxagent/settings") {
+      if (init.method === "PUT") {
+        personalLimit=JSON.parse(String(init.body)).max_live_subagents;
+        writes.push(endpoint);
+      }
+      return json(settings());
+    }
+    return json({});
+  };
+});
+afterEach(() => {
+  cleanup();
+  client.clear();
+  globalThis.__nyxidAssistantHttpMock=undefined;
+  useAuthStore.getState().setUser(null);
+});
+
+it.each(["personal","org"] as const)("keeps the %s creation draft under a focused settings panel and refreshes capacity",async (owner) => {
+  const close=vi.fn();
+  const root=createRootRoute();
+  const route=createRoute({getParentRoute:() => root,path:"/assistant",validateSearch:withAccountPanelSearch(() => ({})),component:function View() {
+    return <OverlayLayer layer={ASSISTANT_OVERLAY_BASE}><NewAgentDialog owner={owner} onClose={close} onCreated={vi.fn()}/><AssistantAccountPanel/></OverlayLayer>;
+  }});
+  const router=createRouter({routeTree:root.addChildren([route]),history:createMemoryHistory({initialEntries:["/assistant"]})});
+  render(<QueryClientProvider client={client}><RouterProvider router={router}/></QueryClientProvider>);
+  await act(() => router.load());
+  const user=userEvent.setup();
+  const creation=await screen.findByRole("dialog",{name:"New agent"});
+  const name=within(creation).getByRole("textbox",{name:"Name"});
+  const role=within(creation).getByRole("textbox",{name:"Role"});
+  await user.type(name,"researcher");
+  await user.type(role,"Research public issues");
+  const change=await within(creation).findByRole("button",{name:"Change limit"});
+  expect(within(creation).getByRole("button",{name:"Create agent"})).toBeDisabled();
+  await user.click(change);
+  let panel=await screen.findByRole("dialog",{name:"NyxBot settings"});
+  expect(screen.queryByRole("dialog",{name:"Discard unsaved changes?"})).not.toBeInTheDocument();
+  expect(Number(panel.style.zIndex)).toBeGreaterThan(Number(creation.style.zIndex));
+  await waitFor(() => expect(panel.contains(document.activeElement)).toBe(true));
+  await user.tab();
+  expect(panel.contains(document.activeElement)).toBe(true);
+  expect(router.state.location.search).toMatchObject(owner === "org" ? {panel:"nyxbot",panelTab:"tasks/organizations"} : {panel:"nyxbot"});
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(panel).not.toBeInTheDocument());
+  await waitFor(() => expect(change).toHaveFocus());
+  expect(name).toHaveValue("researcher");
+  expect(role).toHaveValue("Research public issues");
+  expect(close).not.toHaveBeenCalled();
+
+  await user.click(change);
+  panel=await screen.findByRole("dialog",{name:"NyxBot settings"});
+  const limit=await within(panel).findByRole("spinbutton",{name:owner === "org" ? "Team" : "Live specialists"});
+  fireEvent.change(limit,{target:{value:"1"}});
+  await user.click(within(panel).getByRole("button",{name:"Save changes"}));
+  await confirmChanges();
+  await waitFor(() => expect(writes).toEqual([owner === "org" ? "/assistant/nyxagent/settings/organizations/org-team" : "/assistant/nyxagent/settings"]));
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(panel).not.toBeInTheDocument());
+  await waitFor(() => expect(change).toHaveFocus());
+  expect(name).toHaveValue("researcher");
+  expect(role).toHaveValue("Research public issues");
+  expect(within(creation).getByRole("button",{name:"Create agent"})).toBeEnabled();
+  expect(close).not.toHaveBeenCalled();
+});

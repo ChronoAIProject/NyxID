@@ -9,9 +9,11 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 export function GroupedDraftBoundary({
   children,
   navigation = false,
+  retainedSearchKeys,
 }: {
   readonly children: ReactNode;
   readonly navigation?: boolean;
+  readonly retainedSearchKeys?: readonly string[];
 }) {
   useUiTranslation();
   const [entries, setEntries] = useState<ReadonlyMap<string, GroupedDraft>>(new Map());
@@ -66,7 +68,7 @@ export function GroupedDraftBoundary({
     <GroupedDraftContext.Provider
       value={{ entries, register, remove, confirmDiscard, pending, finish }}
     >
-      {navigation && <GroupedDraftNavigation active />}
+      {navigation && <GroupedDraftNavigation active retainedSearchKeys={retainedSearchKeys} />}
       {children}
     </GroupedDraftContext.Provider>
   );
@@ -92,7 +94,10 @@ export function GroupedDraftDialog() {
   </Dialog>;
 }
 
-export function GroupedDraftNavigation({ active }: { readonly active: boolean }) {
+export function GroupedDraftNavigation({ active, retainedSearchKeys }: {
+  readonly active: boolean;
+  readonly retainedSearchKeys?: readonly string[];
+}) {
   const router = useRouter({ warn: false });
   const guard = useGroupedDraftGuard();
   const confirm = guard?.confirmDiscard;
@@ -116,10 +121,25 @@ export function GroupedDraftNavigation({ active }: { readonly active: boolean })
           (currentLocation.pathname === "/settings" && current.get("tab") !== next.get("tab")) ||
           (current.get("panel") === "settings" && next.get("panel") === "settings")
         );
-        return sameDrawer || sameSettings ? false : !(await confirm());
+        // An explicitly retained overlay changes only its own search keys;
+        // the editing surface and its dirty draft stay mounted underneath.
+        const retainedOnly = currentLocation.pathname === nextLocation.pathname &&
+          retainedSearchKeys?.some((key) => JSON.stringify(current.getAll(key)) !== JSON.stringify(next.getAll(key))) &&
+          (() => {
+            const currentView = new URLSearchParams(current);
+            const nextView = new URLSearchParams(next);
+            for (const key of retainedSearchKeys) {
+              currentView.delete(key);
+              nextView.delete(key);
+            }
+            currentView.sort();
+            nextView.sort();
+            return currentView.toString() === nextView.toString();
+          })();
+        return sameDrawer || sameSettings || retainedOnly ? false : !(await confirm());
       },
       enableBeforeUnload: () => dirty,
     });
-  }, [active, router, confirm, dirty]);
+  }, [active, router, confirm, dirty, retainedSearchKeys]);
   return null;
 }

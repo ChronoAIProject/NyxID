@@ -58,6 +58,7 @@ import { MachineGrantPicker } from "./machine-grant-picker";
 import { useAgentGrantServices } from "@/hooks/use-agent-grant-services";
 import { useCreateNyxBotAgent, useNyxBotAgents, useNyxBotOrgLimits } from "@/hooks/use-nyxbot-agents";
 import { useAuthStore } from "@/stores/auth-store";
+import { ACCOUNT_PANEL_KEYS } from "@/lib/assistant/account-panel-search";
 import { useAccountPanel } from "@/hooks/use-account-panel";
 import {
   ASSISTANT_AGENT_DISPLAY_NAME_MAX,
@@ -270,11 +271,11 @@ function AgentOwnerPicker({
   );
 }
 
-function ChangeLimitAction({organization,onClose}: {readonly organization:boolean;readonly onClose:()=>void}) {
+function ChangeLimitAction({organization,onOpen}: {readonly organization:boolean;readonly onOpen:()=>void}) {
   const panel = useAccountPanel();
-  return <Button type="button" variant="ghost" onClick={() => {
-    onClose();
-    void panel.open("nyxbot", organization ? {panelTab:"tasks/organizations"} : {});
+  return <Button type="button" variant="ghost" onClick={(event) => {
+    onOpen();
+    void panel.open("nyxbot", organization ? {panelTab:"tasks/organizations"} : {}, event.currentTarget);
   }}>{translateUi("Change limit")}</Button>;
 }
 
@@ -309,11 +310,12 @@ export function NewAgentDialog({
     },
   });
   const [error, setError] = useState<string>();
+  const [limitSettingsVisited, setLimitSettingsVisited] = useState(false);
   const org = form.watch("org");
   const agents = useNyxBotAgents();
   const orgLimits = useNyxBotOrgLimits(orgAgentsEnabled);
   const selectedLimit = orgLimits.data?.organizations.find((entry) => entry.org_id === org);
-  const personalLive = agents.data?.agents.filter((agent) => agent.kind === "specialist" && !agent.destroyed_at && agent.owner_kind !== "org" && (!agent.owner_id || agent.owner_id === actorId)).length;
+  const personalLive = agents.data?.agents.filter((agent) => agent.kind === "specialist" && !agent.destroyed_at && !agent.share_role && agent.owner_kind !== "org" && (!agent.owner_id || agent.owner_id === actorId)).length;
   const live = org ? selectedLimit?.live_specialists : personalLive;
   const limit = org ? selectedLimit?.max_live_subagents : agents.data?.limits.max_live_subagents;
   const atLimit = live !== undefined && limit !== undefined && live >= limit;
@@ -340,6 +342,7 @@ export function NewAgentDialog({
   return (
     <GroupedDialog
       open
+      retainedSearchKeys={ACCOUNT_PANEL_KEYS}
       onOpenChange={(open) => {
         if (!open && !create.isPending) onClose();
       }}
@@ -371,12 +374,14 @@ export function NewAgentDialog({
               )}
               {live !== undefined && limit !== undefined && <GroupedList title={translateUi("Live specialists")}>
                 <GroupedRow title={translateUi("{{live}} of {{limit}} live specialists", {live,limit})} />
-                {atLimit && <GroupedFooter><div role="alert" className="space-y-1 text-warning">
-                  <p>{translateUi("The live-specialist limit has been reached. Reuse or destroy a specialist, or raise the limit.")}</p>
-                  {org && !selectedLimit?.can_edit
-                    ? <p>{translateUi("Ask an organization admin to raise it.")}</p>
-                    : <ChangeLimitAction organization={Boolean(org)} onClose={() => {flushSync(() => form.reset());onClose();}} />}
-                </div></GroupedFooter>}
+                {(atLimit || limitSettingsVisited) && <GroupedFooter>
+                  <div className="space-y-1">
+                    {atLimit && <p role="alert" className="text-warning">{translateUi("The live-specialist limit has been reached. Reuse or destroy a specialist, or raise the limit.")}</p>}
+                    {org && !selectedLimit?.can_edit
+                      ? atLimit && <p>{translateUi("Ask an organization admin to raise it.")}</p>
+                      : <ChangeLimitAction organization={Boolean(org)} onOpen={() => setLimitSettingsVisited(true)} />}
+                  </div>
+                </GroupedFooter>}
               </GroupedList>}
               <GroupedList title={translateUi("Profile")}>
                 <FormField

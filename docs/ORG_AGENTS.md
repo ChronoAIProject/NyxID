@@ -42,7 +42,10 @@ or open settings; Members ask an organization Admin. The canonical deep link is
 Organization agents heading when it renders. The group loads independently of
 personal preferences, and Enter in either settings form opens the change review.
 Creation dialogs show capacity and
-settings actions, and workspace search exposes the same destination.
+open settings above their retained drafts. The settings panel owns focus and
+Escape while open; closing it restores the Change limit action. Saved caps
+refresh creation capacity without losing the typed profile or grants. Workspace
+search exposes the same destination.
 
 ## Member access and governance
 
