@@ -1058,6 +1058,9 @@ pub struct AssistantConversation {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct InstructionBinding {
+    /// Initial instructions plus accepted text inputs in this live session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_input_chars: Option<u32>,
     pub session_id: String,
     pub fingerprint: String,
     /// None when adopting a legacy session whose initial context had no marker.

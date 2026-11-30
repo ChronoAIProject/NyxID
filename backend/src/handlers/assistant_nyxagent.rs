@@ -1440,6 +1440,7 @@ pub struct ContextResponse {
     pub conversation_id: String,
     pub agent_id: Option<String>,
     pub binding_state: &'static str,
+    pub session_input_chars: Option<u32>,
     pub reset_reason: Option<String>,
     pub reset_at: Option<DateTime<Utc>>,
     pub active_turn_id: Option<String>,
@@ -1495,6 +1496,14 @@ impl From<engine::CheckpointSummary> for ContextResponse {
             conversation_id: summary.conversation.id,
             agent_id: summary.conversation.agent_id,
             binding_state: summary.binding_state,
+            session_input_chars: match summary.conversation.nyxagent_session_id.as_ref() {
+                None => Some(0),
+                Some(session) => summary
+                    .conversation
+                    .nyxagent_instruction_binding
+                    .filter(|binding| &binding.session_id == session)
+                    .and_then(|binding| binding.session_input_chars),
+            },
             reset_reason: summary.conversation.context_reset_reason,
             reset_at: summary.conversation.context_reset_at,
             pending_actions: summary.pending_actions,

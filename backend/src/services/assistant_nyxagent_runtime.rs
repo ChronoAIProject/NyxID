@@ -2709,7 +2709,13 @@ async fn execute_turn_inner(
             .await
             .map_err(|_| TurnError::internal("channel_retry_attachment_unavailable", "prepare"))?;
         }
+        let request_chars = super::assistant_instruction_context::session_input_chars(
+            context.binding.session_input_chars,
+            &request_body,
+        );
         let saved_input = if turn.restart_admission.is_some() {
+            let mut accepted_binding = context.binding.clone();
+            accepted_binding.session_input_chars = request_chars;
             request_body["background"] = json!(true);
             Some(
                 subscriber::seal(
@@ -2718,7 +2724,7 @@ async fn execute_turn_inner(
                     &request_key,
                     &request_body,
                     &completed,
-                    &context.binding,
+                    &accepted_binding,
                     Some(subscriber::FollowUp::capture(
                         &continuations,
                         tool_images,
@@ -3146,6 +3152,7 @@ async fn execute_turn_inner(
         channel_retry_body = None;
         attempt.wait_ended = Some(Utc::now());
         attempt.log("accepted");
+        context.binding.session_input_chars = request_chars;
         acknowledgement.accepted();
         crate::services::assistant_turn_observability::accepted(&state.db, row)
             .await
@@ -3280,7 +3287,16 @@ async fn execute_turn_inner(
         .await;
         if background && (streamed.is_err() || decoder.terminal.is_none()) {
             return subscriber::reconnect(
-                state, egress, authority, row, credential, policy, events, block_id, partial,
+                state,
+                egress,
+                authority,
+                row,
+                credential,
+                policy,
+                events,
+                block_id,
+                partial,
+                &mut context.binding.session_input_chars,
             )
             .await;
         }
