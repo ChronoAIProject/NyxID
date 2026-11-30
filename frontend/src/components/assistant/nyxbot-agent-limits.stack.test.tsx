@@ -12,8 +12,9 @@ import {confirmChanges} from "@/test-helpers/confirm-changes";
 import {NewAgentDialog} from "./nyxbot-agent-forms";
 import {AssistantAccountPanel} from "./assistant-account-panel";
 
+let hasOrganizations=true;
 vi.mock("@/hooks/use-orgs",() => ({
-  useOrgs:() => ({data:[{id:"org-team",slug:"team",display_name:"Team",your_role:"admin"}]}),
+  useOrgs:() => ({data:hasOrganizations ? [{id:"org-team",slug:"team",display_name:"Team",your_role:"admin"}] : []}),
   useOrg:() => ({data:undefined}),
 }));
 vi.mock("@/hooks/use-agent-grant-services",() => ({useAgentGrantServices:() => ({data:[],isPending:false})}));
@@ -32,6 +33,7 @@ const json=(body:unknown) => new Response(JSON.stringify(body),{headers:{"conten
 const settings=() => ({skip_destructive_confirmation:false,max_live_subagents:personalLimit,max_concurrent_subagent_turns:3,max_live_subagents_limit:32,max_concurrent_subagent_turns_limit:8});
 const org=() => ({org_id:"org-team",name:"Team",slug:"team",role:"admin",can_edit:true,live_specialists:0,max_live_subagents:orgLimit});
 beforeEach(() => {
+  hasOrganizations=true;
   personalLimit=0;
   orgLimit=0;
   writes=[];
@@ -40,7 +42,7 @@ beforeEach(() => {
   useAuthStore.setState({isLoading:false});
   globalThis.__nyxidAssistantHttpMock=({endpoint,init}) => {
     if (endpoint.startsWith("/assistant/nyxagent/agents")) return json({agents:[],limits:settings()});
-    if (endpoint === "/assistant/nyxagent/settings/organizations") return json({organizations:[org()],max_live_subagents_limit:32});
+    if (endpoint === "/assistant/nyxagent/settings/organizations") return json({organizations:hasOrganizations ? [org()] : [],max_live_subagents_limit:32});
     if (endpoint === "/assistant/nyxagent/settings/organizations/org-team" && init.method === "PUT") {
       orgLimit=JSON.parse(String(init.body)).max_live_subagents;
       writes.push(endpoint);
@@ -63,7 +65,14 @@ afterEach(() => {
   useAuthStore.getState().setUser(null);
 });
 
-it.each(["personal","org"] as const)("keeps the %s creation draft under a focused settings panel and refreshes capacity",async (owner) => {
+it.each([
+  {owner:"personal",orgFeature:false,hasOrgs:false},
+  {owner:"personal",orgFeature:true,hasOrgs:false},
+  {owner:"personal",orgFeature:true,hasOrgs:true},
+  {owner:"org",orgFeature:true,hasOrgs:true},
+] as const)("keeps the $owner draft and generic panel description (flag=$orgFeature, organizations=$hasOrgs)",async ({owner,orgFeature,hasOrgs}) => {
+  hasOrganizations=hasOrgs;
+  if (!orgFeature) useAuthStore.getState().setUser({...useAuthStore.getState().user!,capabilities:{enabled_features:[FEATURE_FLAG.NYXAGENT_ENGINE]}});
   const close=vi.fn();
   const root=createRootRoute();
   const route=createRoute({getParentRoute:() => root,path:"/assistant",validateSearch:withAccountPanelSearch(() => ({})),component:function View() {
@@ -84,6 +93,8 @@ it.each(["personal","org"] as const)("keeps the %s creation draft under a focuse
   let panel=await screen.findByRole("dialog",{name:"NyxBot settings"});
   expect(screen.queryByRole("dialog",{name:"Discard unsaved changes?"})).not.toBeInTheDocument();
   expect(Number(panel.style.zIndex)).toBeGreaterThan(Number(creation.style.zIndex));
+  expect(panel).toHaveTextContent("NyxBot runs with full access to your connected services and account; specialists use only what you or NyxBot grant them. These settings apply to all of your agents.");
+  if (!orgFeature || !hasOrgs) expect(within(panel).queryByRole("heading",{name:"Organization agents"})).not.toBeInTheDocument();
   await waitFor(() => expect(panel.contains(document.activeElement)).toBe(true));
   await user.tab();
   expect(panel.contains(document.activeElement)).toBe(true);

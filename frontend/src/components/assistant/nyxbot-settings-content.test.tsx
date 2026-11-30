@@ -907,7 +907,7 @@ it("edits only the changed organization's limit through the shared save bar and 
   const field = await screen.findByRole("spinbutton", {name:"Metacortex"});
   expect(screen.queryByRole("spinbutton",{name:"Member team"})).not.toBeInTheDocument();
   expect(screen.getByText("Only organization admins can change this.")).toBeVisible();
-  expect(screen.getByText("3 of 8 live specialists")).toBeVisible();
+  expect(screen.getByText("Live specialists: 3 of 8")).toBeVisible();
   fireEvent.change(field,{target:{value:"12"}});
   await user.click(screen.getByRole("button",{name:"Save changes"}));
   await confirmChanges();
@@ -919,7 +919,10 @@ it("warns below the live count and validates the organization ceiling", async ()
   const user = renderPage();
   const field = await screen.findByRole("spinbutton",{name:"Metacortex"});
   fireEvent.change(field,{target:{value:"4"}});
-  expect(screen.getByText("Existing specialists are kept; new ones can't be created until fewer than 4 are live.")).toBeVisible();
+  expect(screen.getByText("Lower than the number already live (8). Existing specialists are kept; new ones can be created only after enough are destroyed.")).toBeVisible();
+  fireEvent.change(field,{target:{value:"0"}});
+  expect(screen.getByText("0 stops new specialists. Existing ones are kept.")).toBeVisible();
+  expect(screen.queryByText(/fewer than 0/)).not.toBeInTheDocument();
   fireEvent.change(field,{target:{value:"33"}});
   await user.click(screen.getByRole("button",{name:"Save changes"}));
   await confirmChanges();
@@ -980,4 +983,16 @@ it.each(["pending","error"] as const)("keeps organization forms available while 
   await user.keyboard("{Enter}");
   expect(await screen.findByRole("dialog",{name:"Review changes"})).toBeVisible();
   expect(writes).toEqual([]);
+});
+
+it("uses plural-safe zero and one counters and keeps the personal range",async () => {
+  organizationFixtures();
+  organizations[0]!.live_specialists=1;
+  organizations[0]!.max_live_subagents=1;
+  organizations[1]!.live_specialists=0;
+  organizations[1]!.max_live_subagents=0;
+  renderPage();
+  expect(await screen.findByText("Live specialists: 1 of 1")).toBeVisible();
+  expect(screen.getByText("Live specialists: 0 of 0")).toBeVisible();
+  expect(screen.getByText("0–32 · Your personal specialists. 0 stops new ones.")).toBeVisible();
 });

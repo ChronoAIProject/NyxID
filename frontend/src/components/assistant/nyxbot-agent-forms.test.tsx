@@ -281,7 +281,7 @@ it.each([true,false])("prevents organization creation at capacity and offers the
   orgEnabled = true;
   orgLimit = {org_id:"org-team",name:"Team",slug:"team",role:admin ? "admin" : "member",can_edit:admin,live_specialists:8,max_live_subagents:8};
   const {user,onClose} = renderDialog("org");
-  expect(await screen.findByText("8 of 8 live specialists")).toBeVisible();
+  expect(await screen.findByText("Live specialists: 8 of 8")).toBeVisible();
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
   await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
   expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
@@ -298,7 +298,7 @@ it.each([true,false])("prevents organization creation at capacity and offers the
 it("prevents personal creation at capacity and opens personal NyxBot settings", async () => {
   personalLimit = 0;
   const {user,onClose} = renderDialog();
-  expect(await screen.findByText("0 of 0 live specialists")).toBeVisible();
+  expect(await screen.findByText("Live specialists: 0 of 0")).toBeVisible();
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
   await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
   expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
@@ -317,7 +317,7 @@ it("excludes shared, organization and destroyed specialists from personal capaci
     {...base,id:"destroyed",status:"destroyed",destroyed_at:"2026-09-28T00:00:00Z"},
   ];
   const {user}=renderDialog();
-  expect(await screen.findByText("0 of 1 live specialists")).toBeVisible();
+  expect(await screen.findByText("Live specialists: 0 of 1")).toBeVisible();
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
   await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
   expect(screen.getByRole("button",{name:"Create agent"})).toBeEnabled();

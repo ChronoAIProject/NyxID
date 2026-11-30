@@ -64,7 +64,7 @@ export function OrganizationAgentsSection({ section }: { readonly section?: stri
             <div className="min-w-0 flex-1">
               <p className="type-row-title">{org.name}</p>
               <p className="type-secondary text-text-tertiary">
-                {translateUi("{{live}} of {{limit}} live specialists", { live: org.live_specialists, limit: org.max_live_subagents })}
+                {translateUi("Live specialists: {{live}} of {{limit}}", { live: org.live_specialists, limit: org.max_live_subagents })}
               </p>
               <p className="type-secondary text-text-tertiary">{translateUi("Only organization admins can change this.")}</p>
             </div>
@@ -106,11 +106,13 @@ function OrganizationLimitForm({ org, ceiling }: { readonly org: NyxBotOrgLimit;
               <div className="min-w-0 flex-1">
                 <FormLabel>{org.name}</FormLabel>
                 <FormDescription>
-                  {translateUi("{{live}} of {{limit}} live specialists", { live: org.live_specialists, limit: org.max_live_subagents })}
+                  {translateUi("Live specialists: {{live}} of {{limit}}", { live: org.live_specialists, limit: org.max_live_subagents })}
                 </FormDescription>
                 {Number.isFinite(value) && value < org.live_specialists && (
                   <p role="status" className="type-secondary text-warning">
-                    {translateUi("Existing specialists are kept; new ones can't be created until fewer than {{limit}} are live.", { limit: value })}
+                    {value === 0
+                      ? translateUi("0 stops new specialists. Existing ones are kept.")
+                      : translateUi("Lower than the number already live ({{live}}). Existing specialists are kept; new ones can be created only after enough are destroyed.", { live: org.live_specialists })}
                   </p>
                 )}
               </div>

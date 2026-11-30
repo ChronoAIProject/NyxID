@@ -244,7 +244,7 @@ function SettingsForm({ settings }: { readonly settings: NyxAgentSettings }) {
                 label: SETTINGS_LABELS.max_live_subagents,
                 min: 0,
                 max: settings.max_live_subagents_limit,
-                description: translateUi("For your personal specialists. 0 stops new specialists."),
+                description: translateUi("0–{{limit}} · Your personal specialists. 0 stops new ones.", { limit: settings.max_live_subagents_limit }),
               },
               {
                 name: "max_concurrent_subagent_turns",

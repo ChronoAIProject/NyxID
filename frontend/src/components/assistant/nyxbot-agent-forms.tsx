@@ -373,7 +373,7 @@ export function NewAgentDialog({
                 </GroupedList>
               )}
               {live !== undefined && limit !== undefined && <GroupedList title={translateUi("Live specialists")}>
-                <GroupedRow title={translateUi("{{live}} of {{limit}} live specialists", {live,limit})} />
+                <GroupedRow title={translateUi("Live specialists: {{live}} of {{limit}}", {live,limit})} />
                 {(atLimit || limitSettingsVisited) && <GroupedFooter>
                   <div className="space-y-1">
                     {atLimit && <p role="alert" className="text-warning">{translateUi("The live-specialist limit has been reached. Reuse or destroy a specialist, or raise the limit.")}</p>}
