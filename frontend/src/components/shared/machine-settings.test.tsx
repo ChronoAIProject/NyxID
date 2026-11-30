@@ -12,7 +12,7 @@ import type { NodeInfo } from "@/types/nodes";
 const save = vi.hoisted(() => vi.fn());
 const grant = vi.hoisted(() => vi.fn());
 vi.mock("@tanstack/react-router", () => ({
-  Link: ({ children, to, search }: { children: React.ReactNode; to: string; search?: { agent?: string; details?: string } }) => <a href={`${to}${search?.agent ? `?agent=${search.agent}${search.details ? `&details=${search.details}` : ""}` : ""}`}>{children}</a>,
+  Link: ({ children, to, search }: { children: React.ReactNode; to: string; search?: { agent?: string; details?: string; machine?: string } }) => <a href={`${to}${search?.agent ? `?agent=${search.agent}${search.details ? `&details=${search.details}` : ""}${search.machine ? `&machine=${search.machine}` : ""}` : ""}`}>{children}</a>,
 }));
 vi.mock("@/hooks/use-machines", () => ({
   useVerifiedUpdaterImage: () => ({
@@ -26,11 +26,13 @@ vi.mock("@/hooks/use-machines", () => ({
   useMachineSettings: () => ({ mutateAsync: save }),
   useMachineUpdatePolicy: () => ({ mutateAsync: vi.fn() }),
 }));
+const { agentRows } = vi.hoisted(() => ({ agentRows: { current: undefined as Record<string, unknown>[] | undefined, error: null as Error | null, refetch: vi.fn() } }));
 vi.mock("@/hooks/use-nyxbot-agents", () => ({
   useSetNyxBotAgentGrants: () => ({ mutateAsync: grant }),
   useNyxBotAgents: () => ({
+    error: agentRows.error, refetch: agentRows.refetch,
     data: {
-      agents: [
+      agents: agentRows.current ?? [
         {
           id: "specialist",
           name: "Coder",
@@ -46,6 +48,8 @@ vi.mock("@/hooks/use-nyxbot-agents", () => ({
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  agentRows.current = undefined;
+  agentRows.error = null;
 });
 const node = {
   id: "node",
@@ -162,7 +166,7 @@ it("changes one machine grant while preserving the specialist services and other
 
 it("makes missing selection recoverable from the machine settings link", () => {
   render(<MachineSettings node={node} canManage />);
-  expect(screen.getByRole("link", { name: "Review Coder separation" })).toHaveAttribute("href", "/assistant?agent=specialist&details=grants");
+  expect(screen.getByRole("link", { name: "Review Coder separation" })).toHaveAttribute("href", "/assistant?agent=specialist&details=grants&machine=node");
   expect(screen.getByText(/New assignments need a recorded choice and confirmed support/)).toBeInTheDocument();
   expect(screen.getByText(/may read node tokens, signing secrets and stored credentials/)).toBeInTheDocument();
 });
@@ -199,4 +203,43 @@ it("keeps a failed grant dirty after settings save, and retries only that grant"
   await waitFor(() => expect(screen.queryByRole("region", { name: "Unsaved changes" })).not.toBeInTheDocument());
   expect(save).toHaveBeenCalledTimes(1);
   expect(grant).toHaveBeenCalledTimes(2);
+});
+
+it("offers only maintainable specialists with a compatible owner for machine assignment", () => {
+  agentRows.current = [
+    { id: "personal", name: "Personal coder", kind: "specialist", status: "idle", services: [], account_read: false },
+    { id: "shared", name: "Shared coder", kind: "specialist", share_role: "manager", services: [], account_read: false },
+    { id: "reader", name: "Read only coder", kind: "specialist", can_maintain: false, services: [], account_read: false },
+    { id: "org", name: "Organization coder", kind: "specialist", owner_kind: "org", owner_id: "team", services: [], account_read: false },
+  ];
+  render(<MachineSettings node={node} canManage />);
+  expect(screen.getByRole("checkbox", { name: "Personal coder" })).toBeInTheDocument();
+  for (const name of ["Shared coder", "Read only coder", "Organization coder"]) expect(screen.queryByRole("checkbox", { name })).toBeNull();
+});
+
+it("refreshes pristine settings and retains a dirty confirmation choice", async () => {
+  const view = render(<MachineSettings node={node} canManage />);
+  const confirmation = screen.getByRole("combobox", { name: "Owner confirmation" });
+  view.rerender(<MachineSettings node={{ ...node, machine_confirm: "all" }} canManage />);
+  await waitFor(() => expect(confirmation).toHaveTextContent("Confirm every operation"));
+  const user = (await import("@testing-library/user-event")).default.setup();
+  await user.click(confirmation);
+  await user.click(screen.getByRole("option", { name: "Confirm changes" }));
+  view.rerender(<MachineSettings node={{ ...node, machine_confirm: "none" }} canManage />);
+  expect(confirmation).toHaveTextContent("Confirm changes");
+});
+
+it("shows one agent read error with a retry action", () => {
+  agentRows.error = new Error("Unavailable");
+  render(<MachineSettings node={node} canManage />);
+  expect(screen.getAllByText("Agent assignments could not be loaded.")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(agentRows.refetch).toHaveBeenCalledOnce();
+});
+it("distinguishes ineligible specialists from an empty agent roster", () => {
+  agentRows.current = [{ id: "shared", name: "Shared colleague", kind: "specialist", status: "idle", share_role: "user" }];
+  render(<MachineSettings node={node} canManage />);
+  expect(screen.getByText("No eligible specialists for this machine")).toBeVisible();
+  expect(screen.queryByText("No specialists yet")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Create a specialist" })).toBeNull();
 });
