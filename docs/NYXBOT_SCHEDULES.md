@@ -393,9 +393,11 @@ The list retains one denormalized last-outcome snapshot on each trigger so it
 needs no per-row history queries; that status snapshot lasts until a later run
 or trigger deletion. The paged run-history collection itself has the 90-day TTL.
 
-Each replica ticks once per second, selects at most 100 jobs, and processes at
-most 16 concurrently. Work discovery is one covered index query over `at` and
-`_id`. A CAS moves the job 30 seconds forward and assigns a random fence. Schedule
+Each replica ticks once per second and processes up to 16 jobs concurrently.
+One MongoDB aggregation selects up to 100 ordinary jobs by `at` and up to 32
+group-task jobs by `group_task_at`. Each queue selects its oldest due jobs first,
+with `_id` breaking ties. Workers predating group tasks discover only jobs with
+`at`. A CAS moves the job 30 seconds forward and assigns a random fence. Schedule
 advancement, the UUID-v5 occurrence row and its work item commit together. Turn
 admission validates the current fence, authored trigger revision, owner, overlap
 and run budget inside `begin_turn`'s existing transaction. Run and conversation
@@ -591,9 +593,10 @@ Historical record (2026-10-15 run): 27 scheduler tests passed in 64.28 seconds
 and five cron-computation tests in 0.73 seconds. The scheduler suite includes admission-deadline and failure-notification regressions
 in addition to these measurements.
 
-The explain test asserts `PROJECTION_COVERED → IXSCAN`, index
-`trigger_work_due {at:1,_id:1}`, `totalDocsExamined = 0`, and
-`totalKeysExamined = 1` for the one-due fixture. Discovery never scans trigger
+The explain test runs the discovery pipeline with one job due in each queue.
+The ordinary branch uses `trigger_work_due {at:1,_id:1}` and the group-task
+branch uses `trigger_group_task_due {group_task_at:1,_id:1}`. Each branch
+examines one index key and zero documents. Discovery never scans trigger
 records. The mutating CAS fetches the selected job by `_id`; a write itself
 cannot be a covered read. Idle ticks issue exactly one query. Active work costs
 a bounded set of queries/transaction writes per due occurrence, independent of
