@@ -2237,6 +2237,40 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         );
 
     let billing_routes = Router::new()
+        .route(
+            "/funding-links",
+            get(handlers::billing_funding_links::list)
+                .post(handlers::billing_funding_links::create),
+        )
+        .route(
+            "/funding-links/{id}",
+            put(handlers::billing_funding_links::update),
+        )
+        .route(
+            "/funding-links/{id}/attach",
+            post(handlers::billing_funding_links::attach),
+        )
+        .route(
+            "/funding-links/{id}/pause",
+            post(handlers::billing_funding_links::pause),
+        )
+        .route(
+            "/funding-links/{id}/resume",
+            post(handlers::billing_funding_links::resume),
+        )
+        .route(
+            "/funding-links/{id}/disconnect",
+            post(handlers::billing_funding_links::disconnect),
+        )
+        .route(
+            "/transfers/sources",
+            get(handlers::billing_transfers::sources),
+        )
+        .route(
+            "/transfers",
+            get(handlers::billing_transfers::list).post(handlers::billing_transfers::create),
+        )
+        .route("/transfers/{id}", get(handlers::billing_transfers::detail))
         .route("/executions", get(handlers::managed_executions::list))
         .route("/executions/{id}", get(handlers::managed_executions::get))
         .route("/usage", get(handlers::billing::get_usage))

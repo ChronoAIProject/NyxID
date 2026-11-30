@@ -2719,6 +2719,30 @@ async fn notification_feed_is_erased_for_exact_person_and_blocks_completion_if_l
             .unwrap()
             .is_some()
     );
+    let retained_transfers =
+        db.collection::<Document>(crate::models::billing_credit_transfer::COLLECTION_NAME);
+    let rows=(0..40).map(|i|doc! {"_id":format!("erase-note-{i}"),"actor_user_id":&owner,"source_owner_id":&owner,
+        "destination_owner_id":"org","note":"personal text","status":"completed","amount":crate::models::credits::Credits::from_whole(1),
+        "idempotency_key":format!("erase-{i}")}).collect::<Vec<_>>();
+    retained_transfers.insert_many(rows).await.unwrap();
+    assert!(!local::source(&db, &job).await.unwrap());
+    assert_eq!(
+        retained_transfers
+            .count_documents(doc! {"source_owner_id":&owner,"note":{"$ne":null}})
+            .await
+            .unwrap(),
+        8
+    );
+    assert!(!local::source(&db, &job).await.unwrap());
+    assert_eq!(
+        retained_transfers
+            .count_documents(doc! {"source_owner_id":&owner,"note":null})
+            .await
+            .unwrap(),
+        40
+    );
+    assert!(local::source(&db, &job).await.unwrap());
+    assert_eq!(retained_transfers.count_documents(doc! {"source_owner_id":&owner,"amount":crate::models::credits::Credits::from_whole(1)}).await.unwrap(),40);
     let leftover = crate::test_utils::seed_notification_purge_probe(&db, &owner, doc! {}).await;
     assert!(!local::source(&db, &job).await.unwrap());
     db.collection::<Document>("assistant_notifications")

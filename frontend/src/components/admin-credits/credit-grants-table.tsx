@@ -100,6 +100,7 @@ export function CreditGrantsTable({
                       {billingTargetLabel(grant)}
                     </div>
                   ) : null}
+                  {grant.transfer_source_grant_id && <div className="type-secondary text-muted-foreground">{translateUi("Transferred from a personal grant")}</div>}
                   {!grant.recipient_billing_enabled ? <RolloutWarning /> : null}
                 </TableCell>
                 <TableCell>
@@ -141,7 +142,7 @@ export function CreditGrantsTable({
                       title={translateUi("Reclaim remaining credits")}
                       aria-label={translateUi("Reclaim remaining credits")}
                       disabled={
-                        grant.status !== "active" ||
+                        (grant.status !== "active" && !(grant.status === "consumed" && (grant.active_transferred_children_count ?? 0) > 0)) ||
                         Boolean(grant.revoke_requested_at) ||
                         (!allocationPolicies &&
                           hasCredits(
@@ -279,7 +280,7 @@ function AllocationAmounts({ grant }: { readonly grant: AdminCreditGrant }) {
       : decimalCredits(
           parseCredits(amount) -
             parseCredits(remaining) -
-            parseCredits(terminal),
+            parseCredits(terminal) - parseCredits(grant.transferred_out ?? "0"),
         );
   return (
     <dl className="min-w-0 whitespace-normal space-y-1 text-14 tabular-nums">
@@ -288,6 +289,7 @@ function AllocationAmounts({ grant }: { readonly grant: AdminCreditGrant }) {
         ["Used", used],
         ["Remaining", remaining],
         ["Held", held],
+        ...(hasCredits(grant.transferred_out) ? [[translateUi("Transferred out"), grant.transferred_out]] : []),
         ...(grant.reclaimed && parseCredits(grant.reclaimed) > 0n
           ? [["Reclaimed", grant.reclaimed]]
           : []),

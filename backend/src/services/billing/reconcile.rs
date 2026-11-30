@@ -422,6 +422,13 @@ impl BillingReconciler {
         if !continue_reconcile() {
             return Ok(stats);
         }
+        report.record(
+            "org_funding",
+            super::funding_links::reconcile(&self.db, self.lago.as_deref(), Utc::now()).await,
+        );
+        if !continue_reconcile() {
+            return Ok(stats);
+        }
         if let Some(settlement) = report.record(
             "settlement_recovery",
             reservation::recover_retryable_settlements(&self.db).await,
@@ -434,6 +441,13 @@ impl BillingReconciler {
         let Some(lago) = &self.lago else {
             return Ok(stats);
         };
+        if !continue_reconcile() {
+            return Ok(stats);
+        }
+        report.record(
+            "wallet_transfer_recovery",
+            super::transfers::wallet::recover(&self.db, lago.as_ref(), Utc::now()).await,
+        );
 
         if !continue_reconcile() {
             return Ok(stats);

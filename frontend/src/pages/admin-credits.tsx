@@ -86,6 +86,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 const GRANT_DEFAULTS: IssueGrantForm = {
+  allow_org_transfer:false,
   amount_credits: 100,
   target_kind: "all_users",
   target_user_ids: [],
@@ -107,6 +108,7 @@ const ALLOWANCE_DEFAULTS: AllowanceForm = {
 };
 
 const SCHEDULE_DEFAULTS: ScheduleForm = {
+  allow_org_transfer:false,
   amount_credits: 100,
   recurrence: "monthly",
   expiry: { kind: "end_of_period" },
@@ -201,6 +203,7 @@ export function AdminCreditsPage() {
     scheduleForm.reset(
       schedule
         ? {
+            allow_org_transfer:schedule.allow_org_transfer ?? false,
             amount_credits: schedule.amount_credits,
             amount: exactScheduleEdit(schedule)
               ? (schedule.amount ??
@@ -256,6 +259,7 @@ export function AdminCreditsPage() {
   }
   function scheduleProjection(row: CreditSchedule) {
     return {
+      allow_org_transfer:row.allow_org_transfer ?? false,
       ...(!exactScheduleEdit(row)
         ? { amount_credits: row.amount_credits }
         : {}),
@@ -392,6 +396,7 @@ export function AdminCreditsPage() {
       const serviceRefs = value.all_services ? [] : value.service_refs;
       if (editingSchedule) {
         const normalize = (data: ScheduleForm) => ({
+          allow_org_transfer:data.allow_org_transfer ?? false,
           ...(data.amount === undefined
             ? { amount_credits: data.amount_credits }
             : {}),

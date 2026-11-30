@@ -56,6 +56,11 @@ const AI_ASSISTANT_FLAG: FeatureFlagDef = FeatureFlagDef {
 /// the billing surface, even when `BILLING_ENABLED` and Lago are configured.
 /// Off by default so charging can be piloted on a staff-selected org cohort.
 pub const BILLING_FLAG_KEY: &str = "experimental:billing";
+const ORG_CREDIT_FUNDING_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: super::billing::transfers::FLAG,
+    description: "Enable personal-to-organization credit contributions and linked funding.",
+    default_enabled: false,
+};
 
 #[cfg(not(test))]
 const BILLING_FLAG: FeatureFlagDef = FeatureFlagDef {
@@ -619,6 +624,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     VOICE_GROK_PLATFORM_FLAG,
     AI_ASSISTANT_FLAG,
     BILLING_FLAG,
+    ORG_CREDIT_FUNDING_FLAG,
     CMA_SANDBOX_BILLING_FLAG,
     CMA_SANDBOX_RATE_SYNC_FLAG,
     REMOTE_MACHINES_FLAG,
@@ -704,6 +710,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     VOICE_GROK_PLATFORM_FLAG,
     AI_ASSISTANT_FLAG,
     BILLING_FLAG_TEST,
+    ORG_CREDIT_FUNDING_FLAG,
     CMA_SANDBOX_BILLING_FLAG,
     CMA_SANDBOX_RATE_SYNC_FLAG,
     REMOTE_MACHINES_FLAG,
@@ -3754,6 +3761,7 @@ mod tests {
                 "assistant:voice-grok-platform",
                 "experimental:ai-assistant",
                 "experimental:billing",
+                "experimental:org-credit-funding",
                 "experimental:cma-sandbox-billing",
                 "experimental:cma-sandbox-rate-sync",
                 "experimental:remote-machines",

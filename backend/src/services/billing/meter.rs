@@ -2712,6 +2712,8 @@ mod tests {
                 reserved_credits: crate::models::credits::Credits::from_whole(0),
                 pending_lago_debits: crate::models::credits::Credits::from_whole(0),
                 pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+                pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+                active_wallet_transfer: None,
                 has_payment_instrument: false,
                 overdraft_cap_credits: crate::models::credits::Credits::from_whole(
                     overdraft_cap_credits,

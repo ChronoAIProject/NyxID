@@ -123,6 +123,8 @@ async fn check_expiry_after_period_read() {
 
 fn input(target_kind: BillingTargetKind, timing: ScheduleTiming) -> CreateScheduleInput {
     CreateScheduleInput {
+        allow_org_transfer: false,
+
         amount_credits: 20,
         recurrence: ScheduleRecurrence::Monthly,
         timing,

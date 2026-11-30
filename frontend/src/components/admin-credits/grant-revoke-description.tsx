@@ -19,7 +19,7 @@ export function GrantRevokeDescription({
         )}{" "}{translateUi("for")}{" "}
         {grant.recipient_display_name ||
           grant.recipient_email ||
-          translateUi("this recipient")}{translateUi("? Held requests finish first; only the final unused remainder is reclaimed. Other allocations and purchased credits are unaffected. This cannot be undone.")}</span>
+          translateUi("this recipient")}{translateUi("? Held requests finish first; only the final unused remainder is reclaimed. Transferred child grants are included. Other allocations and purchased credits are unaffected. This cannot be undone.")}</span>
       <span className="block break-all text-13">{translateUi("Allocation ")}{grant.id}{translateUi(" · created")}{" "}
         {new Date(grant.created_at).toLocaleString(getFormattingLocale())}
       </span>
