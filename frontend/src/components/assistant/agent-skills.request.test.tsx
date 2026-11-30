@@ -219,8 +219,8 @@ it("tests a pin only on request and shows what the agent reads", async () => {
   await show();
   await screen.findByText("Research guide", { selector: "[data-grouped-footer] > p" });
   expect(calls("GET", `${api}/skills/skill-id/preview`)).toHaveLength(0);
-  await user.click(screen.getByRole("button", { name: "Test research" }));
-  expect(await screen.findByText("Test passed: the agent reads research 1.0.0 (1,000 bytes).")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Check access to research" }));
+  expect(await screen.findByText("Package readable: the agent reads research 1.0.0 (1,000 bytes).")).toBeVisible();
   expect(screen.getByLabelText("research SKILL.md excerpt")).toHaveTextContent("# Research Step one");
   expect(calls("GET", `${api}/skills/skill-id/preview`)).toHaveLength(1);
 });
@@ -232,11 +232,11 @@ it("reports a disabled pin and a failed test", async () => {
     failure(409, "conflict", "Ornn now serves different content for this pinned version; reattach the skill"),
   ];
   await show();
-  await user.click(await screen.findByRole("button", { name: "Test research" }));
+  await user.click(await screen.findByRole("button", { name: "Check access to research" }));
   expect(await screen.findByText("research 1.0.0 is disabled, so the agent does not read it. Enable it to use it again.")).toBeVisible();
   // A second click on the same pin runs the test again.
-  await user.click(screen.getByRole("button", { name: "Test research" }));
-  expect(await screen.findByText("Test failed: Ornn now serves different content for this pinned version; reattach the skill")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Check access to research" }));
+  expect(await screen.findByText("Could not read skill: Ornn now serves different content for this pinned version; reattach the skill")).toBeVisible();
   expect(calls("GET", `${api}/skills/skill-id/preview`)).toHaveLength(2);
 });
 
@@ -272,7 +272,7 @@ it("edits an attached skill through an authored improve draft", async () => {
   await waitFor(() => expect(calls("POST", `${api}/skills/skill-id/improve`)).toHaveLength(1));
   expect(calls("POST", `${api}/skills/skill-id/improve`)[0]![1]).toMatchObject({ body: "{}" });
   const form = await screen.findByRole("form", { name: "Edit skill draft" });
-  expect(screen.getByText(/publish the draft from its confirmation card in NyxBot's home thread/)).toBeVisible();
+  expect(screen.getByText("Saving updates the draft. Authored drafts are published only from their confirmation card in the conversation.")).toBeVisible();
   expect(screen.getByRole("link", { name: "Open the confirmation card" })).toHaveAttribute("href", "/assistant?c=home-thread");
   const markdown = within(form).getByRole("textbox", { name: "Skill draft" });
   await user.type(markdown, "\nStep two");
@@ -298,7 +298,7 @@ it("hides Edit while agent learning is off", async () => {
   await show();
   await screen.findByText("Research guide", { selector: "[data-grouped-footer] > p" });
   expect(screen.queryByRole("button", { name: "Edit research" })).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Test research" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Check access to research" })).toBeVisible();
 });
 
 it("surfaces a refused pin change", async () => {

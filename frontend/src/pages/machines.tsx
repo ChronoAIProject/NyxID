@@ -62,28 +62,30 @@ function MachineCard({
   const machine = node.machine!;
   return (
     <article className="space-y-3 rounded-xl border border-border/50 bg-card p-4">
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex items-center gap-2">
         <Monitor className="h-4 w-4 text-text-tertiary" />
         <h3 data-machine-card-title="" className={`min-w-0 flex-1 truncate ${TEXT_STYLES.cardTitle}`}>
           {node.name}
         </h3>
+        <NodeStatusBadge status={node.status} isConnected={node.is_connected} />
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
         {update?.update_available ? (
-          <Badge variant="warning">{translateUi("Update available (")}{update.target_version})
+          <Badge variant="warning">{translateUi("Update available ({{version}})", { version: update.target_version })}
           </Badge>
         ) : null}
         <span className="text-13 text-muted-foreground">
           v{node.metadata?.agent_version ?? translateUi("unknown")}
         </span>
-        <NodeStatusBadge status={node.status} isConnected={node.is_connected} />
         <MachineIsolationBadge machine={machine} />
         <MachineSharingBadge />
       </div>
       <p className="text-14 text-muted-foreground">
         {[
-          machine.shell && "Commands",
-          machine.files && "Files",
-          (machine.browser ?? machine.computer) && "Browser",
-          machine.computer && "Computer",
+          machine.shell && translateUi("Commands"),
+          machine.files && translateUi("Files"),
+          (machine.browser ?? machine.computer) && translateUi("Browser"),
+          machine.computer && translateUi("Computer"),
         ]
           .filter(Boolean)
           .join(" · ")}{" "}
@@ -98,13 +100,12 @@ function MachineCard({
       </p>
       <div className="flex flex-wrap gap-2">
         {machine.computer || machine.browser ? (
-          <Button asChild disabled={!node.is_connected}>
+          node.is_connected ? <Button asChild>
             <Link
               to="/assistant/machines/$nodeId/desktop"
               params={{ nodeId: node.id }}
-              disabled={!node.is_connected}
             >{translateUi("Watch / Take over desktop")}</Link>
-          </Button>
+          </Button> : <Button disabled>{translateUi("Watch / Take over desktop")}</Button>
         ) : null}
         <Button onClick={onActivity}>
           <History />{translateUi("Activity")}</Button>
@@ -159,6 +160,7 @@ function MachinesContent() {
         (node.owner.kind === "org" && adminOrgs.has(node.owner.id))),
   );
   const selected = machines.find((node) => node.id === selectedId);
+  const knownSelfHosted = (nodes.data ?? []).some(node => node.id === selectedId && node.machine && node.metadata?.provisioning_source !== "remote_machine" && !hostedIds.has(node.id));
   const selectedRemote = hostedMachines.find(
     (machine) => machine.node_id === selectedId,
   );
@@ -169,6 +171,7 @@ function MachinesContent() {
     (selectedId &&
     selectedId === search.machine &&
     !selected &&
+    !knownSelfHosted &&
     !nodes.isPending
       ? selectedId
       : undefined);
@@ -245,13 +248,12 @@ function MachinesContent() {
             )}
           </section>
           <h3 className="type-card-title">{translateUi("Self-hosted machines")}</h3>
+          {knownSelfHosted && !selected ? <p role="status" className="type-secondary text-text-tertiary">{translateUi("This machine is available to you, but its settings require the owner or an organization admin.")}</p> : null}
           {nodes.isPending || orgs.isPending ? (
             <p role="status">{translateUi("Loading machines…")}</p>
           ) : null}
           {nodes.error || orgs.error ? (
-            <p role="alert" className="text-14 text-destructive">{translateUi("Could not load machines.")}{" "}
-              {nodes.error?.message ?? orgs.error?.message}
-            </p>
+            <ErrorBanner message={translateUi("Could not load machines.")} onRetry={() => { void nodes.refetch(); void orgs.refetch(); }} />
           ) : null}
           {!nodes.isPending &&
           !orgs.isPending &&
@@ -266,7 +268,7 @@ function MachinesContent() {
                 key={node.id}
                 node={node}
                 update={updates.data?.find((row) => row.node_id === node.id)}
-                onSettings={() => setSelectedId(node.id)}
+                onSettings={() => { setSelectedId(node.id); void navigate({ to: "/assistant/machines", search: { tab: search.tab, machine: node.id } }); }}
                 onActivity={() => setActivityId(node.id)}
               />
             ))}
@@ -286,7 +288,7 @@ function MachinesContent() {
         }}
       >
         <SheetContent className="w-full overflow-y-auto sm:max-w-3xl">
-          <SheetHeader className="pr-8">
+          <SheetHeader className="sr-only">
             <SheetTitle>{translateUi("Remote machine details")}</SheetTitle>
             <SheetDescription>{translateUi("Lifecycle, access, work history and billing for this machine.")}</SheetDescription>
           </SheetHeader>
@@ -300,6 +302,7 @@ function MachinesContent() {
                 setSelectedId(undefined);
                 void navigate({ to: "/assistant/machines", search: {} });
               }}
+              inSheet
               initialMachine={selectedRemote}
               node={
                 nodes.error
@@ -334,7 +337,7 @@ function MachinesContent() {
       <Sheet
         open={Boolean(selected)}
         onOpenChange={(open) => {
-          if (!open) setSelectedId(undefined);
+          if (!open) { setSelectedId(undefined); void navigate({ to: "/assistant/machines", search: { tab: search.tab } }); }
         }}
       >
         <SheetContent className="flex w-full min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-lg">
@@ -365,7 +368,7 @@ function RemoteMachineList({
 }) {
   useUiTranslation();
   const label = (value: string) =>
-    value.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
+    translateUi(value.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase()));
   const state = (machine: RemoteMachine) => (
     <div className="flex flex-wrap gap-2">
       <Badge
@@ -396,8 +399,7 @@ function RemoteMachineList({
               {machine.name ?? machine.sandbox_name}
             </h4>
             {state(machine)}
-            <p className="text-13 text-muted-foreground">{translateUi("Generation ")}{machine.runtime_generation} ·{" "}
-              {machine.profile.workspace_gib}{translateUi(" GiB workspace")}</p>
+            <p className="text-13 text-muted-foreground">{translateUi("Generation {{value1}}", { value1: machine.runtime_generation })} · {translateUi("{{value1}} GiB workspace", { value1: machine.profile.workspace_gib })}</p>
             <Button onClick={() => onOpen(machine.node_id)}>{translateUi("View details")}</Button>
           </article>
         ))}
@@ -426,10 +428,10 @@ function RemoteMachineList({
                   </div>
                 </TableCell>
                 <TableCell>{state(machine)}</TableCell>
-                <TableCell>{translateUi("Generation ")}{machine.runtime_generation}
+                <TableCell>{translateUi("Generation {{value1}}", { value1: machine.runtime_generation })}
                   <br />
                   <span className="text-13 text-muted-foreground">
-                    {machine.profile.workspace_gib}{translateUi(" GiB workspace")}</span>
+                    {translateUi("{{value1}} GiB workspace", { value1: machine.profile.workspace_gib })}</span>
                 </TableCell>
                 <TableCell>
                   <Button

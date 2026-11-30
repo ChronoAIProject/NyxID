@@ -22,6 +22,11 @@ use wiremock::{
 };
 
 const PERSON: &str = "00000000-0000-4000-8000-000000000001";
+
+async fn cleanup(state: &AppState) {
+    crate::services::security_readiness_service::stop_test_replica(&state.db).await;
+    test_utils::drop_test_database(&state.db).await;
+}
 fn capabilities() -> Value {
     json!({"platform_models":{"protocol":adapter::PROTOCOL,"version":1,"text":true,
         "function_tools":true,"image_input":true,"streaming":true,"compaction":true}})
@@ -241,7 +246,7 @@ async fn exact_thread_key_requires_paired_bridge_and_bills_only_the_actor() {
             .unwrap(),
         0
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 #[tokio::test]
 async fn twenty_duplicate_occurrences_make_one_provider_attempt() {
@@ -274,7 +279,7 @@ async fn twenty_duplicate_occurrences_make_one_provider_attempt() {
             .unwrap(),
         1
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 #[tokio::test]
 async fn stopped_turn_wrong_key_and_revoked_entitlement_make_no_provider_calls() {
@@ -380,7 +385,7 @@ async fn stopped_turn_wrong_key_and_revoked_entitlement_make_no_provider_calls()
             .unwrap(),
         0
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 #[tokio::test]
 async fn guests_and_unready_replicas_refuse_platform_admission() {
@@ -453,7 +458,7 @@ async fn guests_and_unready_replicas_refuse_platform_admission() {
             .await
             .is_ok()
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 #[test]
 fn bridge_capabilities_are_closed_and_image_bounds_only_narrow() {
@@ -589,7 +594,7 @@ async fn runtime_contract_bridge_uses_exact_thread_key_and_public_manifest() {
             .is_none()
     );
     task.abort();
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -789,7 +794,7 @@ async fn org_shared_and_collaboration_specialists_keep_original_person_and_live_
             .status()
             .is_success()
         );
-        state.db.drop().await.unwrap();
+        cleanup(&state).await;
     }
 }
 
@@ -954,7 +959,7 @@ async fn image_input_requires_this_turn_read_and_live_retention() {
         Err(AppError::AssistantAttachmentExpired)
     ));
     assert!(!app.oneshot(send()).await.unwrap().status().is_success());
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -1067,7 +1072,7 @@ async fn discovery_selection_and_model_grants_share_live_public_entitlements() {
         summary[0].services.is_empty(),
         "deleted models cannot expose internal offering slugs"
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -1150,7 +1155,7 @@ async fn lost_provider_result_never_reopens_an_occurrence_and_narrowed_scopes_re
             .unwrap(),
         0
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -1230,7 +1235,7 @@ async fn invocation_selection_rechecks_entitlements_and_cancellation_fences_call
         1,
         "denied admission must roll back its invocation"
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -1320,7 +1325,7 @@ async fn existing_personal_approval_and_explicit_deny_are_not_bypassed() {
             .unwrap(),
         0
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -1392,7 +1397,7 @@ async fn runtime_without_image_capable_bridge_settles_before_any_inference() {
             .unwrap(),
         0
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -1545,7 +1550,7 @@ async fn discovery_degrades_for_unready_and_unknown_fleets_without_authorizing_e
             .unwrap(),
         0
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -1610,5 +1615,5 @@ async fn repeated_platform_model_authority_uses_the_live_calling_key() {
             }
         }
     }
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }

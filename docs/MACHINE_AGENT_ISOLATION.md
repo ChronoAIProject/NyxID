@@ -105,6 +105,19 @@ only, with affirmative warning acknowledgement; automatic/required contexts are
 refused. Revalidation of an existing external grant retains its existing policy
 and live source, ACL, and capability checks.
 
+
+The grouped Agent details editor exposes machine-local saved-login scope: legacy
+inheritance, explicit none, or selected eligible logins. Separated assignments
+require an explicit list and disclose browser-profile reset and sign-out when it
+changes. A specialist's list stays within its agent grants; organization agents
+cannot choose personal logins. Browser-off state does not prevent removal of a
+revoked login. Owner-card requests retain the server's existing inherited-to-empty
+snapshot behavior and explain it before submission; the UI links directly to the
+returned conversation/card. Mode requests and capability saves remain separate.
+Machine settings deep-links identify both agent and node and preserve the existing
+maintenance boundary. See [the machine UX contract](MACHINE_NODES.md#shared-machines-action-cards-and-activity)
+for draft, refresh, assignment and navigation behavior.
+
 Upgrade and drain every server replica before relying on W9.4 for new grants;
 older replicas do not enforce the new recorded-intent contract. Publish the
 matching frontend and CLI/container versions together. An old node that reports

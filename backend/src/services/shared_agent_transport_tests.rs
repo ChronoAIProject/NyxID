@@ -155,9 +155,14 @@ async fn migration_shared_once_survives_global_enrollment_and_is_still_one_use()
             0
         );
     }
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 impl TransportFixture {
+    async fn cleanup(&self) {
+        crate::services::security_readiness_service::stop_test_replica(&self.f.state.db).await;
+        crate::test_utils::drop_test_database(&self.f.state.db).await;
+    }
+
     async fn catalog_credential_fields(&self, value: &[u8]) -> Document {
         let keys = &self.f.state.encryption_keys;
         let row = self
@@ -562,7 +567,7 @@ async fn shared_transports_durable_bindings_preserve_payer_consent_and_live_revo
                     .is_err(),
                 "revoked {name}"
             );
-            f.f.state.db.drop().await.unwrap();
+            f.cleanup().await;
         }
     }
 }
@@ -652,7 +657,7 @@ async fn shared_transports_stop_policy_behavior_and_readiness_fence_every_effect
             .await
             .is_err()
     );
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -690,7 +695,7 @@ async fn shared_transports_discovery_keeps_machine_and_account_authority_exclude
             assert_eq!(value["error"], "shared_agent_scope");
         }
     }
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1032,7 +1037,7 @@ async fn shared_transports_async_mcp_survives_settlement_and_two_replica_polling
                 .await;
         }
         upstream.verify().await;
-        f.f.state.db.drop().await.unwrap();
+        f.cleanup().await;
     }
 }
 
@@ -1143,7 +1148,7 @@ async fn shared_transports_voice_once_is_one_session_and_revocation_stops_refres
     session::refresh(&f.f.state.db, &always).await.unwrap();
     f.revoke().await;
     assert!(session::refresh(&f.f.state.db, &always).await.is_err());
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 async fn proxy_server(f: &TransportFixture) -> (String, tokio::task::JoinHandle<()>) {
@@ -1310,7 +1315,7 @@ async fn shared_transports_websocket_rechecks_before_frames_and_settles_actor() 
     .unwrap();
     server.abort();
     upstream_task.abort();
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1415,7 +1420,7 @@ async fn shared_transports_pool_exact_member_no_silent_failover() {
             .is_err()
         );
         upstream.verify().await;
-        f.f.state.db.drop().await.unwrap();
+        f.cleanup().await;
     }
 }
 
@@ -1491,7 +1496,7 @@ async fn shared_transports_connect_fixed_origin_stops_before_next_buffer() {
     f.assert_audit("proxy_connect_closed", false).await;
     server.abort();
     upstream.abort();
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1575,7 +1580,7 @@ async fn shared_transports_platform_grants_are_recipient_scoped_and_live() {
             .await
             .is_err()
     );
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1668,7 +1673,7 @@ async fn shared_transports_readiness_refuses_new_entries_preserves_foreground() 
             .await
             .is_err()
     );
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1765,7 +1770,7 @@ async fn shared_transports_opaque_streams_cannot_bypass_operation_policies() {
     );
     assert!(upstream.received_requests().await.unwrap().is_empty());
     server.abort();
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1802,7 +1807,7 @@ async fn shared_transports_security_streams_require_complete_shared_context() {
         }
     }
     task.abort();
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1852,7 +1857,7 @@ async fn shared_transports_security_stream_readiness_rechecked_at_egress() {
             "{method}: no dispatch after transport readiness lost"
         );
     }
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 #[tokio::test]
 async fn shared_transports_security_native_llm_streams_refuse_before_resolution() {
@@ -1879,7 +1884,7 @@ async fn shared_transports_security_native_llm_streams_refuse_before_resolution(
             "native LLM streams must fail before provider resolution"
         );
     }
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1931,7 +1936,7 @@ async fn shared_transports_security_valid_uuid_stream_and_node_refusal() {
     );
     server.abort();
     task.abort();
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1991,7 +1996,7 @@ async fn shared_transports_security_master_acl_is_bound_to_exact_connection_owne
             );
         }
     }
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -2045,7 +2050,7 @@ async fn shared_transports_security_mcp_cannot_upgrade_without_http_stream_admis
     .await;
     assert_eq!(result["result"]["isError"], true);
     assert!(upstream.received_requests().await.unwrap().is_empty());
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -2138,7 +2143,7 @@ async fn execution_permission_covers_shared_actor_connection_without_consent_or_
             .unwrap(),
         0
     );
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -2284,5 +2289,5 @@ async fn shared_stream_voice_and_owner_floor_filter_unrelated_key_rules() {
     )
     .await
     .unwrap();
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
