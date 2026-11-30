@@ -1132,9 +1132,10 @@
       "get": {
         "operationId": "bitable_attachment_read",
         "summary": "Extract text from a Base record attachment",
+        "description": "Download and extract untrusted text from a Base record attachment using the selected user connection. This read does not modify records or files. Supply file_token when the field has multiple files. PDF page numbers are physical pages. For DOCX and TXT, page selects a logical text chunk. Use chunk for long PDF pages. All indexes start at 1. Each continuation checks current record contents and permissions. The operation returns one text slice without retaining an extracted file.",
         "x-aevatar-tool": {
           "name": "bitable_attachment_read",
-          "description": "Read untrusted text from a Base record attachment using the selected user connection. Supply file_token when the field has multiple files. PDF page numbers are physical pages. For DOCX and TXT, page selects a logical text chunk. Use chunk for long PDF pages. All indexes start at 1.",
+          "description": "Download and extract untrusted text from a Base record attachment using the selected user connection. This read does not modify records or files. Supply file_token when the field has multiple files. PDF page numbers are physical pages. For DOCX and TXT, page selects a logical text chunk. Use chunk for long PDF pages. All indexes start at 1.",
           "readOnly": true,
           "destructive": false,
           "requiresApproval": false
@@ -1189,9 +1190,9 @@
             "name": "page",
             "in": "query",
             "required": false,
+            "description": "One-based page index; defaults to 1.",
             "schema": {
               "type": "integer",
-              "minimum": 1,
               "default": 1
             }
           },
@@ -1199,9 +1200,9 @@
             "name": "chunk",
             "in": "query",
             "required": false,
+            "description": "One-based chunk index within the page; defaults to 1.",
             "schema": {
               "type": "integer",
-              "minimum": 1,
               "default": 1
             }
           }
@@ -1241,26 +1242,26 @@
                     },
                     "page": {
                       "type": "integer",
-                      "minimum": 1
+                      "description": "One-based page index."
                     },
                     "total_pages": {
                       "type": "integer",
-                      "minimum": 1
+                      "description": "Number of pages, at least one."
                     },
                     "chunk": {
                       "type": "integer",
-                      "minimum": 1
+                      "description": "One-based chunk index within the page."
                     },
                     "total_chunks": {
                       "type": "integer",
-                      "minimum": 1
+                      "description": "Number of chunks in the page, at least one."
                     },
                     "has_more": {
                       "type": "boolean"
                     },
                     "ocr_used": {
                       "type": "boolean",
-                      "const": false
+                      "enum": [false]
                     }
                   }
                 }

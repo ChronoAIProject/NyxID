@@ -521,15 +521,22 @@ connected account can read a Base document during a live turn, including a
 scheduled invocation. Select the reader's endpoint ID in the specialist's
 operation scope. Path input limits can restrict the Base, table, record and
 field. The connection's current Lark permissions also apply to each read.
+The operation downloads and extracts text without modifying records or files.
 
 Give the tool `app_token`, `table_id`, `record_id` and `field_id`. Omit
 `file_token` for a single attachment. For multiple attachments, supply the
 token of one file in that field. NyxID reads the field schema and record on
-each call, verifies attachment field type and membership, then uses the
+each call, rechecks the stable field ID, name and attachment type after reading
+the record, verifies file membership, then uses the
 selected file's media token and provider permission context to download it
 through the same connection. NyxID accepts a bounded `bitablePerm` object
 from the provider's official media URL or the attachment's `extra` metadata.
-If both carry a permission context, they must agree. A caller supplies fixed
+The permission context's `tableId` must match the selected table. A context
+containing `attachments` must include the selected field ID, record ID and
+file token; a context with only `tableId` and `rev` is also accepted. If both
+sources carry a permission context, they must agree. Ordinary reads can omit
+the context. An intervening field rename returns `FIELD_CHANGED` before media
+download; retry with the current field ID. A caller supplies fixed
 resource identifiers. The download uses the official host and path with
 redirects disabled.
 
@@ -543,6 +550,10 @@ has the same character bound. A painted PDF page without readable text
 returns `OCR_REQUIRED`. Empty documents and blank pages return `NO_TEXT_FOUND`.
 Malformed documents return `TEXT_EXTRACTION_FAILED`. Out-of-range page and
 chunk requests return `PAGE_OUT_OF_RANGE`.
+Provider errors for invalid or missing Base, table, record and field IDs map
+to `BASE_NOT_FOUND`, `TABLE_NOT_FOUND`, `RECORD_NOT_FOUND` and `FIELD_NOT_FOUND`.
+HTTP 429 responses, including non-JSON gateway responses, and Lark's
+`1254290` code return `LARK_RATE_LIMITED`.
 
 Reads accept up to 20 MiB and 200 PDF pages, with at most one million
 extracted characters. The [document worker](chat/10-uploads.md#documents-and-untrusted-content)

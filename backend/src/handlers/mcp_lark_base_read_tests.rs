@@ -1,4 +1,4 @@
-//! The reader uses one scoped OAuth connection for all three provider reads.
+//! The reader uses one scoped OAuth connection for guarded field/record/media reads.
 use super::*;
 use futures::TryStreamExt;
 use wiremock::matchers::header;
@@ -130,6 +130,286 @@ async fn mount_base(u: &BaseFixture, tokens: &[&str], record_delay: std::time::D
         )
         .mount(&u.server)
         .await;
+}
+
+async fn mount_document(u: &BaseFixture, file: Value, bytes: &[u8], mime: &str) {
+    Mock::given(method("GET"))
+        .and(path(FIELD_PATH))
+        .and(header("authorization", "Bearer owner-oauth-test-token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"code":0,"data":{
+                "has_more":false,"items":[{"field_id":"fld2586","field_name":"Resume","type":17}]
+            }})),
+        )
+        .mount(&u.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(RECORD_PATH))
+        .and(header("authorization", "Bearer owner-oauth-test-token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"code":0,"data":{
+                "record":{"record_id":"rec2586","fields":{"Resume":[file.clone()]}}
+            }})),
+        )
+        .mount(&u.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(download_path(file["file_token"].as_str().unwrap())))
+        .and(header("authorization", "Bearer owner-oauth-test-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(bytes, mime))
+        .mount(&u.server)
+        .await;
+}
+
+fn text_file() -> Value {
+    json!({"name":PRIVATE_FILENAME,"file_token":"fileBound2586","type":"text/plain","size":FILE_TEXT.len()})
+}
+
+#[tokio::test]
+async fn reader_discovery_hides_ungranted_operation_and_labels_granted_reader_read_only() {
+    let u = reader_fixture().await;
+    let auth = authenticate(&u.f).await;
+    let list = rpc(&u.f, &auth, "tools/list", None).await;
+    assert!(list["result"]["tools"].is_array(), "{list}");
+    assert!(
+        !list
+            .to_string()
+            .contains("receipts__bitable_attachment_read")
+    );
+    grant_reader(&u).await;
+    let auth = authenticate(&u.f).await;
+    let list = rpc(&u.f, &auth, "tools/list", None).await;
+    let reader = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "receipts__bitable_attachment_read")
+        .unwrap_or_else(|| panic!("reader missing from discovery: {list}"));
+    assert_eq!(reader["annotations"]["readOnlyHint"], true);
+    assert_eq!(reader["annotations"]["destructiveHint"], false);
+    assert!(
+        reader["description"]
+            .as_str()
+            .unwrap()
+            .contains("does not modify records or files")
+    );
+    for index in ["page", "chunk"] {
+        let mut args = selectors();
+        args[index] = json!(0);
+        let reply = named_call(&u, &auth, false, OP, args).await;
+        assert_error(&reply);
+        assert!(text(&reply).contains("INVALID_ARGUMENTS"), "{reply}");
+    }
+    assert!(requests(&u).await.is_empty());
+    cleanup(u).await;
+}
+
+#[tokio::test]
+async fn reader_checks_permission_table_and_cell_before_media_and_accepts_ordinary_reads() {
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = reader_fixture().await;
+    grant_reader(&u).await;
+    let auth = authenticate(&u.f).await;
+    for (context, accepted) in [
+        (None, true),
+        (Some(json!({"tableId":"tbl2586","rev":32})), true),
+        (
+            Some(
+                json!({"tableId":"tbl2586","attachments":{"fld2586":{"rec2586":["fileBound2586"]}}}),
+            ),
+            true,
+        ),
+        (Some(json!({"tableId":"tblOther","rev":32})), false),
+        (
+            Some(
+                json!({"tableId":"tbl2586","attachments":{"fldOther":{"rec2586":["fileBound2586"]}}}),
+            ),
+            false,
+        ),
+        (
+            Some(
+                json!({"tableId":"tbl2586","attachments":{"fld2586":{"recOther":["fileBound2586"]}}}),
+            ),
+            false,
+        ),
+        (
+            Some(json!({"tableId":"tbl2586","attachments":{"fld2586":{"rec2586":["fileOther"]}}})),
+            false,
+        ),
+    ] {
+        u.server.reset().await;
+        let mut file = text_file();
+        let extra = context.map(|context| json!({"bitablePerm":context}));
+        if let Some(extra) = &extra {
+            file["extra"] = extra.clone();
+        }
+        mount_document(&u, file, FILE_TEXT.as_bytes(), "text/plain").await;
+        let reply = named_call(&u, &auth, false, OP, selectors()).await;
+        let requests = requests(&u).await;
+        let media: Vec<_> = requests
+            .iter()
+            .filter(|r| r.url.path().contains("/medias/"))
+            .collect();
+        if accepted {
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            assert_eq!(payload(&reply)["text"], FILE_TEXT);
+            assert_eq!(media.len(), 1);
+            let actual = media[0]
+                .url
+                .query_pairs()
+                .find(|(key, _)| key == "extra")
+                .map(|(_, value)| serde_json::from_str::<Value>(&value).unwrap());
+            assert_eq!(actual, extra);
+        } else {
+            assert_error(&reply);
+            assert!(text(&reply).contains("LARK_INVALID_RESPONSE"), "{reply}");
+            assert!(media.is_empty());
+        }
+    }
+    cleanup(u).await;
+}
+
+#[tokio::test]
+async fn reader_detects_field_rename_reassignment_and_type_change_before_media() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = reader_fixture().await;
+    grant_reader(&u).await;
+    let auth = authenticate(&u.f).await;
+    for (after, expected) in [
+        (
+            json!([{"field_id":"fld2586","field_name":"Renamed","type":17},
+            {"field_id":"fldOther","field_name":"Resume","type":17}]),
+            "FIELD_CHANGED",
+        ),
+        (
+            json!([{"field_id":"fldOther","field_name":"Resume","type":17}]),
+            "FIELD_NOT_FOUND",
+        ),
+        (
+            json!([{"field_id":"fld2586","field_name":"Resume","type":1}]),
+            "FIELD_NOT_ATTACHMENT",
+        ),
+    ] {
+        u.server.reset().await;
+        mount_document(&u, text_file(), FILE_TEXT.as_bytes(), "text/plain").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        Mock::given(path(FIELD_PATH))
+            .respond_with(move |_request: &wiremock::Request| {
+                let items = if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json!([{"field_id":"fld2586","field_name":"Resume","type":17}])
+                } else {
+                    after.clone()
+                };
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"code":0,"data":{"has_more":false,"items":items}}))
+            })
+            .with_priority(1)
+            .mount(&u.server)
+            .await;
+        let reply = named_call(&u, &auth, false, OP, selectors()).await;
+        assert_error(&reply);
+        assert!(text(&reply).contains(expected), "{reply}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            requests(&u)
+                .await
+                .iter()
+                .all(|r| !r.url.path().contains("/medias/"))
+        );
+    }
+    cleanup(u).await;
+}
+
+#[tokio::test]
+async fn reader_classifies_non_json_metadata_429_and_provider_rate_limit_code() {
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = reader_fixture().await;
+    grant_reader(&u).await;
+    let auth = authenticate(&u.f).await;
+    for request_path in [FIELD_PATH, RECORD_PATH] {
+        for non_json in [true, false] {
+            u.server.reset().await;
+            mount_document(&u, text_file(), FILE_TEXT.as_bytes(), "text/plain").await;
+            let response = if non_json {
+                ResponseTemplate::new(429).set_body_string("private gateway rate-limit detail")
+            } else {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"code":1254290,"msg":"private provider detail"}))
+            };
+            Mock::given(path(request_path))
+                .respond_with(response)
+                .with_priority(1)
+                .mount(&u.server)
+                .await;
+            let reply = named_call(&u, &auth, false, OP, selectors()).await;
+            assert_error(&reply);
+            assert!(text(&reply).contains("LARK_RATE_LIMITED"), "{reply}");
+            assert!(!text(&reply).contains("private"));
+            assert!(
+                requests(&u)
+                    .await
+                    .iter()
+                    .all(|r| !r.url.path().contains("/medias/"))
+            );
+        }
+    }
+    cleanup(u).await;
+}
+
+#[tokio::test]
+async fn reader_mcp_to_mock_three_page_pdf_preserves_order_without_a_file_token() {
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = reader_fixture().await;
+    grant_reader(&u).await;
+    let auth = authenticate(&u.f).await;
+    let paragraphs = [
+        "Synthetic project overview",
+        "Responsibilities in Rust",
+        "Ordered final experience",
+    ];
+    let bytes = crate::services::attachment_extraction::pdf_fixture(&paragraphs.map(Some), 0);
+    let file = json!({"name":"synthetic-experience.pdf","file_token":"filePdf2586","type":"application/pdf","size":bytes.len()});
+    mount_document(&u, file, &bytes, "application/pdf").await;
+    let mut actual = Vec::new();
+    for (index, expected) in paragraphs.iter().enumerate() {
+        let mut args = selectors();
+        if index > 0 {
+            args["page"] = json!(index + 1);
+        }
+        let started = std::time::Instant::now();
+        let reply = named_call(&u, &auth, index == 1, OP, args).await;
+        let elapsed = started.elapsed();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "MCP-to-mock page read took {elapsed:?}"
+        );
+        eprintln!("synthetic 3-page PDF, MCP page {}: {elapsed:?}", index + 1);
+        let value = payload(&reply);
+        let text = value["text"].as_str().unwrap().trim();
+        assert_eq!(text, *expected);
+        actual.push(text.to_owned());
+        assert_eq!(value["page"], index + 1);
+        assert_eq!(value["total_pages"], 3);
+        assert_eq!(value["total_chunks"], 1);
+        assert_eq!(value["has_more"], index < 2);
+        assert_eq!(value["ocr_used"], false);
+    }
+    assert_eq!(actual, paragraphs);
+    assert_eq!(
+        requests(&u)
+            .await
+            .iter()
+            .filter(|r| r.url.path().contains("/medias/"))
+            .count(),
+        3
+    );
+    cleanup(u).await;
 }
 
 #[tokio::test]

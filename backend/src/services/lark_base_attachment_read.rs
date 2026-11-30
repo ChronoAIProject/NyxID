@@ -536,7 +536,7 @@ impl Transport<'_> {
     ) -> AppResult<Value> {
         let response = self.get(effect, path, query).await?;
         let status = response.status().as_u16();
-        if matches!(status, 401 | 403) {
+        if matches!(status, 401 | 403 | 429) {
             provider_error(status, None, "RECORD_NOT_FOUND")?;
             return Err(provider_invalid());
         }
@@ -560,12 +560,14 @@ fn provider_error(status: u16, code: Option<i64>, missing: &str) -> AppResult<()
             "LARK_FORBIDDEN",
             "Lark denied the selected user connection access.",
         ),
-        (_, Some(1254004 | 1254040)) => ("BASE_NOT_FOUND", "Lark could not find the Base."),
-        (_, Some(1254041)) => ("TABLE_NOT_FOUND", "Lark could not find the table."),
-        (_, Some(1254043)) => ("RECORD_NOT_FOUND", "Lark could not find the record."),
-        (_, Some(1254045)) => ("FIELD_NOT_FOUND", "Lark could not find the field."),
+        (_, Some(1254003 | 1254040)) => ("BASE_NOT_FOUND", "Lark could not find the Base."),
+        (_, Some(1254004 | 1254041)) => ("TABLE_NOT_FOUND", "Lark could not find the table."),
+        (_, Some(1254006 | 1254043)) => ("RECORD_NOT_FOUND", "Lark could not find the record."),
+        (_, Some(1254009 | 1254044 | 1254045)) => {
+            ("FIELD_NOT_FOUND", "Lark could not find the field.")
+        }
         (404, _) => (missing, "The requested Lark resource is unavailable."),
-        (429, _) => (
+        (429, _) | (_, Some(1254290)) => (
             "LARK_RATE_LIMITED",
             "Lark rate limited the selected connection.",
         ),
@@ -673,6 +675,8 @@ fn extra_query(
     download_path: &str,
     file_url: Option<&str>,
     record_extra: Option<&Value>,
+    args: &Arguments,
+    file_token: &str,
 ) -> AppResult<Option<String>> {
     let url_context = url_permission(base, download_path, file_url)?;
     let record_context = match record_extra {
@@ -683,6 +687,23 @@ fn extra_query(
         }
         _ => return Err(provider_invalid()),
     };
+    for context in [&url_context, &record_context].into_iter().flatten() {
+        if context["tableId"].as_str() != Some(args.table_id.as_str()) {
+            return Err(provider_invalid());
+        }
+        if let Some(attachments) = context.get("attachments") {
+            let files = attachments
+                .get(args.field_id.as_str())
+                .and_then(|field| field.get(args.record_id.as_str()))
+                .and_then(Value::as_array)
+                .ok_or_else(provider_invalid)?;
+            if !files.iter().all(Value::is_string)
+                || !files.iter().any(|value| value.as_str() == Some(file_token))
+            {
+                return Err(provider_invalid());
+            }
+        }
+    }
     if let (Some(url), Some(record)) = (&url_context, &record_context)
         && url != record
     {
@@ -853,6 +874,14 @@ pub(crate) async fn execute(
     let name = resolve_field(transport, &effect, &table, &args.field_id).await?;
     let record_path = format!("{table}/records/{}", args.record_id);
     let record = transport.metadata(&effect, &record_path, None).await?;
+    // Record fields are keyed by display name. Recheck the stable field ID
+    // after the record read before trusting the name-to-cell association.
+    if resolve_field(transport, &effect, &table, &args.field_id).await? != name {
+        return Err(invalid(
+            "FIELD_CHANGED",
+            "The attachment field changed during this read. Retry with its current field ID.",
+        ));
+    }
     let file = choose_file(&record["record"], args, &name)?;
     let file_token = file["file_token"]
         .as_str()
@@ -872,6 +901,8 @@ pub(crate) async fn execute(
         &download_path,
         file["url"].as_str(),
         file.get("extra"),
+        args,
+        file_token,
     )?;
     drop(record);
     let response = transport
@@ -924,18 +955,30 @@ pub(crate) async fn execute(
 mod tests {
     use super::*;
 
+    fn permission_args() -> Arguments {
+        serde_json::from_value(json!({
+            "app_token":"appFixture","table_id":"fixture",
+            "record_id":"recFixture","field_id":"fldFixture"
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn record_bound_permission_context_rejects_redirect_origins_and_other_tokens() {
         let base = "https://open.larksuite.com/open-apis";
         let path = "/drive/v1/medias/fileSelected/download";
-        let extra = json!({"bitablePerm":{"tableId":"fixture","revision":2}});
+        let args = permission_args();
+        let extra = json!({"bitablePerm":{"tableId":"fixture","rev":2}});
         let query = query_pair("extra", &extra.to_string());
         let official = format!("{base}{path}?{query}");
         assert_eq!(
-            extra_query(base, path, Some(&official), None).unwrap(),
+            extra_query(base, path, Some(&official), None, &args, "fileSelected").unwrap(),
             Some(query.clone())
         );
-        assert_eq!(extra_query(base, path, None, None).unwrap(), None);
+        assert_eq!(
+            extra_query(base, path, None, None, &args, "fileSelected").unwrap(),
+            None
+        );
         for url in [
             official.replace("open.larksuite.com", "files.invalid"),
             official.replace("fileSelected", "fileOther"),
@@ -944,7 +987,8 @@ mod tests {
             format!("{official}#private"),
             format!("{base}{path}?extra=%7B%22other%22%3Atrue%7D"),
         ] {
-            let error = extra_query(base, path, Some(&url), None).unwrap_err();
+            let error =
+                extra_query(base, path, Some(&url), None, &args, "fileSelected").unwrap_err();
             let text = error.to_string();
             assert!(text.contains("LARK_INVALID_RESPONSE"));
             assert!(!text.contains("fileSelected"));
@@ -956,17 +1000,26 @@ mod tests {
     fn provider_record_extra_supports_object_or_encoded_json_and_must_agree_with_url() {
         let base = "https://open.feishu.cn/open-apis";
         let path = "/drive/v1/medias/fileSelected/download";
-        let record = json!({"bitablePerm":{"tableId":"fixture","revision":2}});
+        let args = permission_args();
+        let record = json!({"bitablePerm":{"tableId":"fixture","rev":2}});
         let encoded_record = Value::String(record.to_string());
         let query = query_pair("extra", &record.to_string());
         let official = format!("{base}{path}?{query}");
         for extra in [&record, &encoded_record] {
             assert_eq!(
-                extra_query(base, path, None, Some(extra)).unwrap(),
+                extra_query(base, path, None, Some(extra), &args, "fileSelected").unwrap(),
                 Some(query.clone())
             );
             assert_eq!(
-                extra_query(base, path, Some(&official), Some(extra)).unwrap(),
+                extra_query(
+                    base,
+                    path,
+                    Some(&official),
+                    Some(extra),
+                    &args,
+                    "fileSelected"
+                )
+                .unwrap(),
                 Some(query.clone())
             );
         }
@@ -976,8 +1029,81 @@ mod tests {
             json!({"bitablePerm":{"oversized":"x".repeat(EXTRA_LIMIT)}}),
             json!("x".repeat(EXTRA_LIMIT + 1)),
         ] {
-            assert!(extra_query(base, path, Some(&official), Some(&invalid)).is_err());
+            assert!(
+                extra_query(
+                    base,
+                    path,
+                    Some(&official),
+                    Some(&invalid),
+                    &args,
+                    "fileSelected"
+                )
+                .is_err()
+            );
         }
+    }
+
+    #[test]
+    fn permission_context_binds_the_selected_table_field_record_and_file() {
+        let base = "https://open.larksuite.com/open-apis";
+        let path = "/drive/v1/medias/fileSelected/download";
+        let args = permission_args();
+        let valid = json!({"bitablePerm":{"tableId":"fixture","attachments":{
+            "fldFixture":{"recFixture":["fileSelected"]}
+        }}});
+        let expected = query_pair("extra", &valid.to_string());
+        assert_eq!(
+            extra_query(base, path, None, Some(&valid), &args, "fileSelected").unwrap(),
+            Some(expected)
+        );
+        for context in [
+            json!({"tableId":"otherTable"}),
+            json!({"rev":2}),
+            json!({"tableId":"fixture","attachments":null}),
+            json!({"tableId":"fixture","attachments":{"otherField":{"recFixture":["fileSelected"]}}}),
+            json!({"tableId":"fixture","attachments":{"fldFixture":{"otherRecord":["fileSelected"]}}}),
+            json!({"tableId":"fixture","attachments":{"fldFixture":{"recFixture":["otherFile"]}}}),
+            json!({"tableId":"fixture","attachments":{"fldFixture":{"recFixture":"fileSelected"}}}),
+            json!({"tableId":"fixture","attachments":{"fldFixture":{"recFixture":["fileSelected",null]}}}),
+        ] {
+            let extra = json!({"bitablePerm":context});
+            let url = format!("{base}{path}?{}", query_pair("extra", &extra.to_string()));
+            for (url, record) in [
+                (Some(url.as_str()), None),
+                (None, Some(&extra)),
+                (Some(url.as_str()), Some(&extra)),
+            ] {
+                let error =
+                    extra_query(base, path, url, record, &args, "fileSelected").unwrap_err();
+                assert!(error.to_string().contains("LARK_INVALID_RESPONSE"));
+                assert!(!error.to_string().contains("otherFile"));
+            }
+        }
+    }
+
+    #[test]
+    fn official_base_error_codes_keep_resource_and_rate_limit_classification() {
+        for (code, expected) in [
+            (1254003, "BASE_NOT_FOUND"),
+            (1254040, "BASE_NOT_FOUND"),
+            (1254004, "TABLE_NOT_FOUND"),
+            (1254041, "TABLE_NOT_FOUND"),
+            (1254006, "RECORD_NOT_FOUND"),
+            (1254043, "RECORD_NOT_FOUND"),
+            (1254009, "FIELD_NOT_FOUND"),
+            (1254044, "FIELD_NOT_FOUND"),
+            (1254045, "FIELD_NOT_FOUND"),
+            (1254290, "LARK_RATE_LIMITED"),
+        ] {
+            let error = provider_error(200, Some(code), "RECORD_NOT_FOUND").unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert!(
+            provider_error(429, None, "RECORD_NOT_FOUND")
+                .unwrap_err()
+                .to_string()
+                .contains("LARK_RATE_LIMITED")
+        );
     }
 
     #[test]
