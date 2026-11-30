@@ -1028,6 +1028,16 @@ async fn group_task_refuses_removed_member_without_dispatch() {
 #[tokio::test]
 async fn group_task_review_worker_passes_all_seven_maximum_multiline_receipts() {
     let (state, mut calls, server, group, mut input) = fixture_with_assignees(7).await;
+    // This fixture verifies complete prompt bodies, independently of the
+    // default three-turn pool's 20-second admission retry.
+    let mut settings = crate::models::assistant_settings::AssistantSettings::defaults(OWNER);
+    settings.max_concurrent_subagent_turns = 7;
+    state
+        .db
+        .collection(crate::models::assistant_settings::COLLECTION_NAME)
+        .insert_one(settings)
+        .await
+        .unwrap();
     input.deliverables = (0..8)
         .map(|index| format!("{index}{}", "D".repeat(399)))
         .collect();
