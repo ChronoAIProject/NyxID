@@ -94,6 +94,7 @@ fn proxy_error_telemetry_fields(err: &AppError) -> (u16, u32) {
         AppError::WsProxyDownstream(_) => (502, 8005),
         AppError::ClientDisconnected => (499, 8012),
         AppError::WorkspaceDestinationsNotActivated => (503, 12300),
+        AppError::LarkTransferUnavailable => (503, 13500),
         AppError::ApiKeyScopeForbidden(_) => (403, 9000),
         AppError::ApiKeyScopeInactive => (403, 9001),
         AppError::ApiKeyScopeNotFound(_) => (404, 9002),
@@ -109,7 +110,10 @@ fn proxy_error_telemetry_fields(err: &AppError) -> (u16, u32) {
 /// Build metadata for admission after all response borrows have ended.
 /// The resolved service slug must never be a route UUID.
 fn proxy_error_event(resolved_slug: &str, err: &AppError) -> Option<TelemetryEvent> {
-    if matches!(err, AppError::WorkspaceDestinationsNotActivated) {
+    if matches!(
+        err,
+        AppError::WorkspaceDestinationsNotActivated | AppError::LarkTransferUnavailable
+    ) {
         return None;
     }
     let (status, error_code) = proxy_error_telemetry_fields(err);
@@ -8252,6 +8256,14 @@ async fn execute_resolved_proxy_inner<'a>(
                     if is_pool_attempt || nyxagent_admission {
                         return Err(encode_pool_attempt_error(error));
                     }
+                    if !had_dispatched_failure
+                        && exact_transfer
+                            .as_ref()
+                            .is_some_and(|request| request.is_upload_all())
+                        && matches!(&error, proxy_service::ForwardRequestError::Transport(error) if error.is_connect())
+                    {
+                        return Err(AppError::LarkTransferUnavailable);
+                    }
                     return Err(error.into_app_error());
                 }
                 Err(_) => {
@@ -12294,6 +12306,18 @@ mod tests {
         assert_eq!(
             proxy_error_telemetry_fields(&AppError::NodeNotFound("x".into())),
             (404, 8000)
+        );
+    }
+
+    #[test]
+    fn lark_transfer_unavailable_is_excluded_from_internal_proxy_faults() {
+        use crate::errors::AppError;
+
+        let error = AppError::LarkTransferUnavailable;
+        assert_eq!(super::proxy_error_telemetry_fields(&error), (503, 13500));
+        assert!(super::proxy_error_event("api-lark", &error).is_none());
+        assert!(
+            super::proxy_error_event("api-lark", &AppError::Internal("synthetic".into())).is_some()
         );
     }
 

@@ -287,7 +287,13 @@ node retains its existing local TLS trust and proxy configuration. Metadata
 reads, upload preparation and ordinary proxy clients keep their existing
 transport policies. Only a direct first-hop transport error classified as a
 connect failure proves that no upload body was sent and releases the
-confirmation. Other transport failures, timeouts without that proof,
+confirmation. REST returns HTTP 503 with `error: "lark_transfer_unavailable"`,
+`error_code: 13500` and the fixed message "Lark Drive is temporarily unavailable.
+No file was uploaded. Review the transfer again before retrying." NyxBot returns
+a tool error with the same key and message; a fresh identical selection can
+obtain a new owner card. This temporary provider refusal contains no host, IP
+or transport detail and is excluded from internal proxy-fault accounting.
+Other transport failures, timeouts without that proof,
 disconnects after the body and uncertain provider responses keep the write
 fence. Node transport errors retain their existing conservative classification.
 

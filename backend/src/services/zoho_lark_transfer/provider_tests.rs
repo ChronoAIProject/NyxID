@@ -677,7 +677,7 @@ fn check_zoho_credential(vendor: &Vendor, headers: &HeaderMap) {
     assert_eq!(headers["authorization"], expected);
 }
 
-fn vendor_router(vendor: Arc<Vendor>) -> Router {
+pub(crate) fn vendor_router(vendor: Arc<Vendor>) -> Router {
     Router::new()
         .route("/api/accounts/1/folders/{folder}/messages/3/attachmentinfo", get(
             |State(vendor): State<Arc<Vendor>>, headers: HeaderMap| async move {
@@ -1900,8 +1900,15 @@ async fn direct_upload_connect_refusal_recovers_but_post_body_disconnect_stays_u
     .await
     .unwrap();
     assert!(reached.load(Ordering::SeqCst));
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_ne!(refusal["status"], "uncertain");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        refusal,
+        json!({
+            "error":"lark_transfer_unavailable",
+            "error_code":13500,
+            "message":"Lark Drive is temporarily unavailable. No file was uploaded. Review the transfer again before retrying."
+        })
+    );
     assert!(vendor.uploads.lock().unwrap().is_empty());
     let unsent = super::super::owned(&db, &owner, review["id"].as_str().unwrap())
         .await

@@ -993,3 +993,99 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
     server.abort();
     f.state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn zoho_lark_transfer_mounted_connect_refusal_is_actionable_and_allows_fresh_owner_card() {
+    use crate::models::{
+        user_endpoint::{self, UserEndpoint},
+        user_service::{self, UserService},
+        zoho_lark_transfer::{self, Transfer, TransferState},
+    };
+    let _budget = crate::services::assistant_upload_service::byte_budget::test_guard().await;
+    let f = Box::pin(orchestrator_fixture("zoho_lark_connect_refusal_card")).await;
+    crate::db::ensure_zoho_lark_transfer_indexes(&f.state.db)
+        .await
+        .unwrap();
+    let (selection, vendor, server) = vendors::mcp_fixture(&f.state, &f.owner).await;
+    let connection = f
+        .state
+        .db
+        .collection::<UserService>(user_service::COLLECTION_NAME)
+        .find_one(doc! {"_id":&selection.destination_connection_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let endpoint = f
+        .state
+        .db
+        .collection::<UserEndpoint>(user_endpoint::COLLECTION_NAME)
+        .find_one(doc! {"_id":&connection.endpoint_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let url = url::Url::parse(&endpoint.url).unwrap();
+    let args = json!({"selection":selection});
+    let approved = mounted_owner_allow_archive(&f, args.clone()).await;
+    let old_card = approved["acknowledgement_id"].clone();
+    let transfers = f
+        .state
+        .db
+        .collection::<Transfer>(zoho_lark_transfer::COLLECTION_NAME);
+    let before = transfers
+        .find_one(doc! {"user_id":&f.owner})
+        .await
+        .unwrap()
+        .unwrap();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        vendors::at_upload_guard(
+            Box::pin(async move {
+                server.abort();
+                assert!(server.await.unwrap_err().is_cancelled());
+            }),
+            mounted_archive_call(&f, approved),
+        ),
+    )
+    .await
+    .unwrap();
+    // MCP retains its ordinary tool-error envelope; the payload is the same
+    // sanitized provider refusal shown by REST, with no uncertain receipt.
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let refusal = result(response, true).await;
+    assert_eq!(
+        refusal,
+        json!({
+            "error":"lark_transfer_unavailable",
+            "message":"Lark Drive is temporarily unavailable. No file was uploaded. Review the transfer again before retrying."
+        })
+    );
+    let unsent = transfers
+        .find_one(doc! {"_id":&before.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unsent.state, TransferState::Reviewed);
+    assert!(unsent.attempt.is_none() && unsent.file_token.is_none());
+    assert_ne!(unsent.confirmation, before.confirmation);
+    assert!(vendor.uploads.lock().unwrap().is_empty());
+    assert_eq!(vendor.downloads.load(Ordering::SeqCst), 1);
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", url.port().unwrap()))
+        .await
+        .unwrap();
+    let mock = vendors::vendor_router(vendor.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let fresh = result(mounted_archive_call(&f, args).await, true).await;
+    assert_eq!(fresh["error"], "acknowledgement_required");
+    assert_ne!(fresh["acknowledgement_id"], old_card);
+    let cards = acks::history(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap();
+    assert!(cards.iter().any(
+        |card| card.id == fresh["acknowledgement_id"].as_str().unwrap() && card.status == "pending"
+    ));
+    assert!(vendor.uploads.lock().unwrap().is_empty());
+    assert_eq!(vendor.downloads.load(Ordering::SeqCst), 1);
+    server.abort();
+    f.state.db.drop().await.unwrap();
+}
