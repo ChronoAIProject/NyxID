@@ -36,6 +36,60 @@ async function saveAgentDetails(page: Page) {
   await expect(sheet.getByRole("region", { name: "Unsaved changes" })).toHaveCount(0);
 }
 
+test("organization limit deep links focus the group and retain an at-cap creation draft", async ({ page }) => {
+  await openAssistant(page, { faults: { nyxagentEnabled: true } });
+  await page.evaluate(async () => {
+    const { authStore, router } = window.__nyxApp!;
+    const user = authStore.getState().user!;
+    authStore.getState().setUser({ ...user, capabilities: {
+      ...user.capabilities!,
+      enabled_features: [...user.capabilities!.enabled_features, "assistant:org-agents"],
+    } });
+    const client = window.__nyxQueryClient!;
+    client.setQueryDefaults(["orgs"], { staleTime: Infinity });
+    client.setQueryData(["orgs", "list"], [{ id: "org-0001", slug: "chronoai", display_name: "ChronoAI", your_role: "admin" }]);
+    await router.navigate({ to: "/assistant", search: { mock: 1, panel: "nyxbot", panelTab: "tasks/organizations" } });
+  });
+  const panel = page.getByRole("dialog", { name: "NyxBot settings", exact: true });
+  const heading = panel.getByRole("heading", { name: "Organization agents", exact: true });
+  await expect(heading).toBeFocused();
+  const limit = panel.getByRole("spinbutton", { name: "ChronoAI", exact: true });
+  await limit.fill("0");
+  await panel.getByRole("button", { name: "Save changes", exact: true }).click();
+  const review = page.getByRole("dialog", { name: "Review changes", exact: true });
+  await expect(review).toContainText("ChronoAI");
+  await review.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect(review).toHaveCount(0);
+  await expect(panel.getByText("Live specialists: 0 of 0", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Create new agent", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Organization agent", exact: true }).click();
+  const creation = page.getByRole("dialog", { name: "New agent", exact: true });
+  const name = creation.getByRole("textbox", { name: "Name", exact: true });
+  const role = creation.getByRole("textbox", { name: "Role", exact: true });
+  await name.fill("org-researcher");
+  await role.fill("Research public issues");
+  await expect(creation.getByText("Live specialists: 0 of 0", { exact: true })).toBeVisible();
+  await expect(creation.getByRole("button", { name: "Create agent", exact: true })).toBeDisabled();
+  const change = creation.getByRole("button", { name: "Change limit", exact: true });
+  await change.click();
+  await expect(heading).toBeFocused();
+  await expect(limit).toHaveValue("0");
+  const layers = await page.locator('[role="dialog"]').evaluateAll(elements => elements.map(element => ({
+    name: element.getAttribute("aria-labelledby")?.split(" ").map(id => document.getElementById(id)?.textContent).join(" "),
+    layer: Number(getComputedStyle(element).zIndex),
+  })));
+  expect(layers.find(layer => layer.name === "NyxBot settings")!.layer).toBeGreaterThan(layers.find(layer => layer.name === "New agent")!.layer);
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(change).toBeFocused();
+  await expect(name).toHaveValue("org-researcher");
+  await expect(role).toHaveValue("Research public issues");
+  await expect(creation.getByRole("button", { name: "Create agent", exact: true })).toBeDisabled();
+});
+
 test("the home composer starts a NyxBot thread: durable reload, connect link, rename and delete", async ({
   page,
 }) => {
