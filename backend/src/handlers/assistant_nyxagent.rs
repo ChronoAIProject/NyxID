@@ -2285,6 +2285,7 @@ async fn proxy(
         turn_id,
         None,
         policy,
+        None,
     )
     .await
 }
@@ -2324,6 +2325,7 @@ async fn proxy_raw(
     turn_id: Option<&str>,
     destination: Option<crate::services::platform_manager_contract::NyxAgentDestination>,
     policy: Option<BillingRoutePolicy>,
+    turn_usage: Option<&crate::models::usage_meter::TurnUsageIdentity>,
 ) -> AppResult<Response> {
     let service =
         assistant_service::resolve_admin_service_by_slug(&state.db, engine::SERVICE_SLUG).await?;
@@ -2378,6 +2380,9 @@ async fn proxy_raw(
     if let Some(policy) = policy {
         request.extensions_mut().insert(policy);
     }
+    if let Some(identity) = turn_usage {
+        request.extensions_mut().insert(identity.clone());
+    }
     if let Some(proof) = platform_model {
         request.extensions_mut().insert(proof);
     }
@@ -2413,13 +2418,31 @@ async fn proxy_raw(
 struct HttpNyxAgentEgress {
     state: AppState,
     auth: AuthUser,
+    turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
 }
 
+#[cfg(test)]
 pub(crate) fn http_egress(
     state: AppState,
     auth: AuthUser,
 ) -> std::sync::Arc<dyn crate::services::platform_manager_contract::NyxAgentEgress> {
-    std::sync::Arc::new(HttpNyxAgentEgress { state, auth })
+    std::sync::Arc::new(HttpNyxAgentEgress {
+        state,
+        auth,
+        turn_usage: None,
+    })
+}
+
+pub(crate) fn turn_http_egress(
+    row: &AssistantConversation,
+    state: AppState,
+    auth: AuthUser,
+) -> std::sync::Arc<dyn crate::services::platform_manager_contract::NyxAgentEgress> {
+    std::sync::Arc::new(HttpNyxAgentEgress {
+        state,
+        auth,
+        turn_usage: crate::services::billing::turn_usage_identity(row),
+    })
 }
 
 #[async_trait::async_trait]
@@ -2649,6 +2672,7 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
                         .then_some(request.idempotency_key.as_str()),
                     request.destination,
                     request.billing_policy,
+                    self.turn_usage.as_deref().filter(|id| id.turn_id == *turn),
                 )
                 .await
             },
@@ -2871,6 +2895,7 @@ pub(super) async fn restart_metadata(
                     None,
                     Some(destination),
                     policy,
+                    None,
                 )
                 .await
             },
@@ -3050,7 +3075,7 @@ pub(crate) async fn run_turn(
     {
         manager_egress(&state)
     } else {
-        http_egress(state.clone(), auth.clone())
+        turn_http_egress(&row, state.clone(), auth.clone())
     };
     let settled = crate::services::assistant_nyxagent_runtime::run_owner_turn(
         state.clone(),
@@ -3119,7 +3144,7 @@ async fn execute_turn(
     partial: &mut String,
     instruction_context: &mut Option<crate::services::assistant_instruction_context::Prepared>,
 ) -> Result<engine::TurnResult, TurnError> {
-    let egress = http_egress(state.clone(), auth.clone());
+    let egress = turn_http_egress(row, state.clone(), auth.clone());
     let context = crate::services::assistant_nyxagent_runtime::owner_context(row)
         .map_err(|_| TurnError::new("assistant_unavailable"))?;
     crate::services::assistant_nyxagent_runtime::execute_owner_turn(

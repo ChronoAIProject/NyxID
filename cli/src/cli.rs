@@ -2308,8 +2308,31 @@ pub enum BillingCommands {
     /// Show billing usage and estimated cost
     Usage {
         /// Usage period
-        #[arg(long, value_enum, default_value = "30d")]
+        #[arg(long, value_enum, conflicts_with = "from")]
         period: Option<BillingUsagePeriodArg>,
+        /// Inclusive RFC3339 start
+        #[arg(long, requires = "to")]
+        from: Option<String>,
+        /// Exclusive RFC3339 end (maximum window of 31 days)
+        #[arg(long, requires = "from")]
+        to: Option<String>,
+        /// Comma-separated day, conversation, agent, trigger or turn
+        #[arg(long)]
+        group_by: Option<String>,
+        /// Organization billing owner (requires org admin)
+        #[arg(long)]
+        owner_id: Option<String>,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Export completed chat turns and scheduled run outcomes as JSON
+    WorkExport {
+        /// Inclusive RFC3339 start
+        #[arg(long)]
+        from: chrono::DateTime<chrono::Utc>,
+        /// Exclusive RFC3339 end (defaults to seven days after the start)
+        #[arg(long)]
+        to: Option<chrono::DateTime<chrono::Utc>>,
         #[command(flatten)]
         auth: AuthArgs,
     },
