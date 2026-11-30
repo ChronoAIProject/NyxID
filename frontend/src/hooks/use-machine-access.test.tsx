@@ -86,3 +86,22 @@ it("binds a legacy owner-card request to the account that reviewed the warning",
   expect(read).not.toHaveBeenCalled();
   unmount();
 });
+
+it("publishes the parsed authoritative revision even when subsequent reads are unavailable", async () => {
+  const { useSetMachineAccess } = await import("./use-machine-access");
+  const { nyxBotQueryKeys } = await import("./use-nyxbot-agents");
+  const wrapper = ({ children }: PropsWithChildren) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+  read.mockResolvedValue([{ ...machine, revision: 4, capabilities: { ...off, files: true } }]);
+  const { result } = renderHook(() => useSetMachineAccess("agent"), { wrapper });
+  await act(async () => {
+    const updated = await result.current.mutateAsync({ node: "node", selection: { expected_revision: 3, capabilities: { ...off, files: true }, saved_login_ids: null } });
+    expect(updated[0]?.revision).toBe(4);
+  });
+  expect(client.getQueryData([...nyxBotQueryKeys.agents("owner"), "agent", "machine-access"])).toEqual([expect.objectContaining({ revision: 4 })]);
+});
+it("validates the owner-card handoff response", async () => {
+  read.mockResolvedValue({ status: "pending", acknowledgement_id: "11111111-1111-4111-8111-111111111111", conversation_id: "conv-1", message: "Requested" });
+  const wrapper = ({ children }: PropsWithChildren) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+  const { result } = renderHook(() => useRequestMachineContext("agent"), { wrapper });
+  await act(async () => { expect(await result.current.mutateAsync({ node: "node", selection: { mode: "shared_legacy", expected_revision: 3, capabilities: off, saved_login_ids: [] } })).toMatchObject({ conversation_id: "conv-1" }); });
+});

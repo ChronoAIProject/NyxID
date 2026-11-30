@@ -1,6 +1,8 @@
+import { isEligibleMachineSpecialist } from "@/lib/machine-agent-eligibility";
+import { useAuthStore } from "@/stores/auth-store";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { Label } from "@/components/ui/label";
+import { Label, FieldHelp } from "@/components/ui/label";
 import { useRemoteMachineAdmission } from "@/hooks/use-remote-machine-admission";
 import { RemoteMachineCreate } from "@/components/machines/remote-machine-create";
 import { MachineSeparationSupport } from "@/components/shared/machine-isolation";
@@ -150,6 +152,12 @@ function MachineSetupContent() {
   const updater = useVerifiedUpdaterImage();
   const where = form.watch("where");
   const capabilities = form.watch("capabilities");
+  const ownerId = form.watch("owner_id");
+  const actorId = useAuthStore(state => state.user?.id);
+  const selectedSpecialist = form.watch("grant_to");
+  useEffect(() => {
+    if (selectedSpecialist && agents.data && !agents.data.agents.some(agent => agent.id === selectedSpecialist && isEligibleMachineSpecialist(agent, ownerId, actorId))) form.setValue("grant_to", null);
+  }, [selectedSpecialist, ownerId, actorId, agents.data, form]);
   const locked =
     issuing ||
     Boolean(command) ||
@@ -300,7 +308,7 @@ function MachineSetupContent() {
                     <p>{translateUi("On Linux, provision distinct OS users by running the generated setup command with sudo and --separate-users. Separation also needs a managed browser; enable Browser only if you want to grant that capability. The command preserves your selected capabilities.")}</p>
                   )}
                   {form.watch("separation") === "shared_legacy" && (
-                    <p className="text-warning">{SHARED_LEGACY_WARNING}</p>
+                    <p className="text-warning">{translateUi(SHARED_LEGACY_WARNING)}</p>
                   )}
                 </>
               }
@@ -344,16 +352,16 @@ function MachineSetupContent() {
                 (capability) => (
                   <GroupedRow key={capability} asChild>
                     <Label>
-                      <span className="flex-1">{labels[capability]}</span>
+                      <span className="flex-1">{translateUi(labels[capability])}{capability === "computer" && !capabilities.includes("browser") ? <FieldHelp className="block">{translateUi("Enable Browser first")}</FieldHelp> : null}</span>
                       <Checkbox
-                        disabled={locked}
+                        disabled={locked || (capability === "computer" && !capabilities.includes("browser"))}
                         checked={capabilities.includes(capability)}
                         onCheckedChange={(checked) =>
                           form.setValue(
                             "capabilities",
                             checked
                               ? [...capabilities, capability]
-                              : capabilities.filter((c) => c !== capability),
+                              : capabilities.filter((c) => c !== capability && !(capability === "browser" && c === "computer")),
                           )
                         }
                       />
@@ -389,12 +397,11 @@ function MachineSetupContent() {
                         {agents.data?.agents
                           .filter(
                             (agent) =>
-                              agent.kind !== "nyxbot" &&
-                              agent.status !== "destroyed",
+                              isEligibleMachineSpecialist(agent, ownerId, actorId),
                           )
                           .map((agent) => (
                             <SelectItem key={agent.id} value={agent.id}>
-                              {agent.name}
+                              {agent.display_name ?? agent.name}
                             </SelectItem>
                           ))}
                       </SelectContent>
@@ -416,7 +423,7 @@ function MachineSetupContent() {
                     (capabilities.includes("computer") ||
                       capabilities.includes("browser")) && (
                       <p>
-                        {SINGLE_USER_WARNING}{translateUi(" Saved-login typing starts off; allow it later in Nodes settings. Setup asks once for administrator access to install browser policies. On macOS, also allow Screen Recording and Accessibility.")}</p>
+                        {translateUi(SINGLE_USER_WARNING)}{translateUi(" Saved-login typing starts off; allow it later in Machine settings. Setup asks once for administrator access to install browser policies. On macOS, also allow Screen Recording and Accessibility.")}</p>
                     )}
                 </>
               }
@@ -546,7 +553,7 @@ function MachinePairContent() {
       </form>
       {details ? (
         <div className="space-y-6">
-          <GroupedList title={translateUi("Machine")} footer={MACHINE_SAFETY}>
+          <GroupedList title={translateUi("Machine")} footer={translateUi(MACHINE_SAFETY)}>
             <GroupedRow title={translateUi("Hostname")} accessory={details.hostname} />
             <GroupedRow title={translateUi("Operating system")} accessory={details.os} />
             <GroupedRow title={translateUi("IP address")} accessory={details.ip} />
@@ -587,8 +594,7 @@ function MachinePairContent() {
             ) : (
               <GroupedRow>
                 <p role="status">
-                  {states[status.data?.status ?? decision.data.status] ??
-                    translateUi("Waiting for the machine…")}
+                  {translateUi(states[status.data?.status ?? decision.data.status] ?? "Waiting for the machine…")}
                 </p>
               </GroupedRow>
             )}
@@ -631,7 +637,7 @@ function SetupSafety() {
       title={translateUi("Before you start")}
       footer={
         <>
-          <p>{SINGLE_USER_SHELL_WARNING}</p>
+          <p>{translateUi(SINGLE_USER_SHELL_WARNING)}</p>
           <p>{translateUi("The Docker command downloads NyxID’s seccomp profile and passes --security-opt seccomp to enable Chromium’s user-namespace sandbox. It grants no additional container capabilities.")}</p>
           <p>{translateUi("The image is pinned to this server’s release. After a server upgrade, recreate the container with the matching image and the same identity and workspace volumes to keep this machine connected.")}</p>
         </>
@@ -639,7 +645,7 @@ function SetupSafety() {
     >
       <GroupedRow title={translateUi("Review machine access")} />
       <GroupedFooter>
-        <p className="text-warning">{MACHINE_SAFETY}</p>
+        <p className="text-warning">{translateUi(MACHINE_SAFETY)}</p>
       </GroupedFooter>
     </GroupedList>
   );
@@ -662,7 +668,7 @@ function SetupProgress({ setup }: { readonly setup: MachineSetup }) {
         </>
       }
     >
-      <GroupedRow title={states[setup.status] ?? translateUi("Waiting for setup…")} />
+      <GroupedRow title={translateUi(states[setup.status] ?? "Waiting for setup…")} />
       {setup.status === "selection_required" && (
         <GroupedRow asChild interactive>
           <Link to="/assistant/machines">{translateUi("Review machine separation")}</Link>
@@ -680,7 +686,7 @@ function SetupProgress({ setup }: { readonly setup: MachineSetup }) {
         {setup.conversation_id ? (
           <Link to="/assistant" search={{ c: setup.conversation_id }}>{translateUi("Back to NyxBot")}</Link>
         ) : (
-          <Link to="/nodes">{translateUi("View nodes")}</Link>
+          <Link to="/assistant/machines">{translateUi("View machines")}</Link>
         )}
       </GroupedRow>
     </GroupedList>
