@@ -9,9 +9,12 @@ use crate::{
     crypto::aes::EncryptionKeys,
     errors::{AppError, AppResult},
     models::{
-        agent_operation_scope::OperationScopes, api_key::ApiKey,
-        downstream_service::DownstreamService, service_endpoint::PublicationState,
-        user_api_key::UserApiKey, user_endpoint::UserEndpoint,
+        agent_operation_scope::OperationScopes,
+        api_key::ApiKey,
+        downstream_service::DownstreamService,
+        service_endpoint::{ExecutionKind, PublicationState, ServiceEndpoint},
+        user_api_key::UserApiKey,
+        user_endpoint::UserEndpoint,
     },
 };
 
@@ -131,6 +134,64 @@ pub(crate) fn trusted(catalog: Option<&DownstreamService>, endpoint: &McpToolEnd
                         ..Default::default()
                     })
         })
+}
+
+/// A normal catalog add persists its default hosted spec URL. Only that
+/// exact compiled member can rebind the reader; other mounted specs retain
+/// their ordinary discovery behavior and cannot author this capability.
+pub(crate) fn catalog_spec_binding(catalog: &DownstreamService, mounted: Option<&str>) -> bool {
+    let Some(mounted) = mounted else {
+        return true;
+    };
+    if catalog.openapi_spec_url.as_deref() != Some(mounted) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(mounted) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && super::catalog_spec_registry::spec_path_for_slug(&catalog.slug).as_deref()
+            == Some(url.path())
+}
+
+pub(crate) fn append_catalog_operation<'a>(
+    published: &mut Vec<McpToolEndpoint>,
+    rows: &[&'a ServiceEndpoint],
+    catalog: Option<&DownstreamService>,
+    mounted: Option<&str>,
+) -> Option<&'a ServiceEndpoint> {
+    let catalog = catalog.filter(|catalog| {
+        catalog.is_active
+            && catalog.created_by == "system"
+            && !catalog.tools_manager_created
+            && official_base(&catalog.slug, &catalog.base_url)
+            && catalog_spec_binding(catalog, mounted)
+    })?;
+    // Parsed descriptors never supply the managed endpoint identity. Replace
+    // only this reader with its genuine published row and durable generation.
+    published.retain(|endpoint| !candidate(endpoint));
+    let mut matching = rows.iter().copied().filter(|row| row.name == OPERATION);
+    let row = matching.next()?;
+    if matching.next().is_some()
+        || !row.is_active
+        || row.service_id != catalog.id
+        || row.publication != PublicationState::Published
+        || row.operation_generation <= 0
+        || row.execution != ExecutionKind::HttpOperation
+    {
+        return None;
+    }
+    let mut endpoint = mcp_service::service_endpoints_to_mcp(&[row]).pop()?;
+    if !trusted(Some(catalog), &endpoint) {
+        return None;
+    }
+    endpoint.attachment_input = Some(Projection::BaseAttachmentRead);
+    published.push(endpoint);
+    Some(row)
 }
 
 fn eligible_chat(chat: Option<&ChatAuthority>) -> Option<&ChatAuthority> {
@@ -338,7 +399,7 @@ async fn live_contract(
         .find_one(doc! {"_id":&connection.endpoint_id,"user_id":effective_owner_id})
         .await?
         .filter(|row| {
-            row.openapi_spec_url.is_none()
+            catalog_spec_binding(&catalog, row.openapi_spec_url.as_deref())
                 && row.url.trim_end_matches('/') == catalog.base_url.trim_end_matches('/')
         })
         .ok_or_else(forbidden)?;
@@ -954,6 +1015,104 @@ pub(crate) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_compiled_member_rebinds_only_the_genuine_published_reader() {
+        for slug in ["api-lark", "api-feishu"] {
+            let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
+            catalog.slug = slug.into();
+            catalog.created_by = "system".into();
+            catalog.base_url = format!("{}/open-apis", origin(slug).unwrap());
+            let url = format!(
+                "https://nyxid.test{}",
+                super::super::catalog_spec_registry::spec_path_for_slug(slug).unwrap()
+            );
+            catalog.openapi_spec_url = Some(url.clone());
+            assert!(catalog_spec_binding(&catalog, None));
+            assert!(catalog_spec_binding(&catalog, Some(&url)));
+            for invalid in [
+                url.replace("nyxid.test", "other.invalid"),
+                url.replace("/lark/", "/lark-bot/"),
+                format!("{url}?changed=1"),
+            ] {
+                if invalid != url {
+                    assert!(!catalog_spec_binding(&catalog, Some(&invalid)));
+                }
+            }
+            let spec = super::super::catalog_spec_registry::spec_for_slug(slug).unwrap();
+            let input =
+                super::super::catalog_spec_sync::destination_endpoint_inputs(&catalog, &spec)
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.name == OPERATION)
+                    .unwrap();
+            let row = super::super::service_endpoint_service::endpoint_from_input(
+                &catalog.id,
+                input,
+                PublicationState::Published,
+            );
+            let mut forged = mcp_service::service_endpoints_to_mcp(&[&row])
+                .pop()
+                .unwrap();
+            forged.endpoint_id = "fabricated-from-mounted-spec".into();
+            forged.attachment_input = Some(Projection::Refused);
+            let ordinary = McpToolEndpoint {
+                name: "ordinary_mounted_read".into(),
+                method: "GET".into(),
+                path: "/ordinary".into(),
+                ..Default::default()
+            };
+            let mut endpoints = vec![ordinary.clone(), forged.clone()];
+            assert!(
+                append_catalog_operation(&mut endpoints, &[&row], Some(&catalog), Some(&url))
+                    .is_some()
+            );
+            assert_eq!(endpoints.len(), 2);
+            assert_eq!(endpoints[0].name, ordinary.name);
+            assert_eq!(endpoints[1].endpoint_id, row.id);
+            assert_eq!(
+                endpoints[1].attachment_input,
+                Some(Projection::BaseAttachmentRead)
+            );
+            let mut withdrawn = vec![ordinary.clone(), forged.clone()];
+            assert!(
+                append_catalog_operation(&mut withdrawn, &[], Some(&catalog), Some(&url)).is_none()
+            );
+            assert_eq!(withdrawn.len(), 1);
+            for invalid in [
+                {
+                    let mut row = row.clone();
+                    row.operation_generation = 0;
+                    row
+                },
+                {
+                    let mut row = row.clone();
+                    row.publication = PublicationState::Paused;
+                    row
+                },
+                {
+                    let mut row = row.clone();
+                    row.method = "POST".into();
+                    row
+                },
+            ] {
+                let mut endpoints = vec![forged.clone()];
+                assert!(
+                    append_catalog_operation(
+                        &mut endpoints,
+                        &[&invalid],
+                        Some(&catalog),
+                        Some(&url)
+                    )
+                    .is_none()
+                );
+                assert!(endpoints.is_empty());
+            }
+            let other = "https://nyxid.test/api/v1/catalog-specs/lark-bot/openapi.json";
+            catalog.openapi_spec_url = Some(other.into());
+            assert!(!catalog_spec_binding(&catalog, Some(other)));
+        }
+    }
 
     fn permission_args() -> Arguments {
         serde_json::from_value(json!({

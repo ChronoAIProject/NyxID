@@ -1882,6 +1882,26 @@ async fn load_user_tools_with_grants(
                 catalog_policy.map(|catalog| catalog.slug.as_str()),
             );
             published.durable_metadata.extend(metadata);
+            let reader_rows: Vec<_> = eps_by_svc
+                .get(catalog_id)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|row| row.name == super::lark_base_attachment_read::OPERATION)
+                .collect();
+            if let Some(row) = super::lark_base_attachment_read::append_catalog_operation(
+                &mut published.endpoints,
+                &reader_rows,
+                catalog_policy,
+                user_spec_url,
+            ) {
+                published
+                    .durable_metadata
+                    .extend(service_endpoint_durable_metadata(
+                        &[row],
+                        catalog_policy.map(|catalog| catalog.slug.as_str()),
+                    ));
+            }
         }
         if let Some(catalog) = catalog_policy {
             mark_catalog_operations(&mut published, &catalog.slug);

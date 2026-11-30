@@ -86,6 +86,295 @@ async fn grant_reader(u: &BaseFixture) {
         .unwrap();
 }
 
+async fn provisioned_reader_fixture() -> BaseFixture {
+    use axum::{Json, extract::State};
+    let mut u = reader_fixture().await;
+    let db = &u.f.state.db;
+    let hosted = "https://nyxid.test/api/v1/catalog-specs/lark/openapi.json";
+    u.catalog.openapi_spec_url = Some(hosted.into());
+    db.collection::<bson::Document>(downstream_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&u.catalog.id},
+            doc! {"$set":{"openapi_spec_url":hosted}},
+        )
+        .await
+        .unwrap();
+    // Leave the original fixture connection separate; the new specialist can
+    // access only the connection created by the public unified-key handler.
+    db.collection::<bson::Document>("user_services")
+        .update_one(
+            doc! {"_id":&u.instance},
+            doc! {"$set":{"slug":"legacy-fixture"}},
+        )
+        .await
+        .unwrap();
+    let request = serde_json::from_value(json!({
+        "service_slug":"api-lark","slug":"receipts","label":"Disposable BYO Lark",
+        "oauth_client_id":"synthetic-client","oauth_client_secret":"synthetic-secret"
+    }))
+    .unwrap();
+    let Json(created) = crate::handlers::keys::create_key(
+        State(u.f.state.clone()),
+        crate::test_utils::test_auth_user(&u.f.owner),
+        crate::telemetry::TelemetryContext::default(),
+        Json(request),
+    )
+    .await
+    .unwrap();
+    let created = serde_json::to_value(created).unwrap();
+    assert_eq!(created["openapi_spec_url"], hosted);
+    assert_eq!(created["status"], "pending_auth");
+    u.instance = created["id"].as_str().unwrap().to_owned();
+    let connection_id = created["connection_id"].as_str().unwrap();
+    // Complete the same connection-bound writer used by the OAuth callback.
+    // Tokens and client values are synthetic and never leave the local mock.
+    crate::services::user_api_key_service::write_oauth_tokens_to_key(
+        db,
+        &u.f.state.encryption_keys,
+        connection_id,
+        "owner-oauth-test-token",
+        None,
+        Some("contact:user.base:readonly offline_access bitable:app:readonly"),
+        Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (agent, home) = crate::services::assistant_team_service::create_specialist(
+        db,
+        &u.f.state.encryption_keys,
+        &u.f.owner,
+        crate::services::assistant_team_service::CreateRequest {
+            machines: None,
+            logins: None,
+            name: "onboarding-reader".into(),
+            description: "Read disposable synthetic documents".into(),
+            display_name: None,
+            persona: None,
+            voice_instructions: None,
+            targets: crate::services::assistant_team_service::GrantTargets {
+                service_ids: vec![u.instance.clone()],
+                ..Default::default()
+            },
+            account_read: false,
+            specialty: None,
+            created_by: "user",
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    flag(
+        &u.f,
+        crate::services::feature_flag_service::AGENT_OPERATION_SCOPES_FLAG_KEY,
+        true,
+    )
+    .await;
+    let request: crate::services::assistant_nyxagent::TurnRequest = serde_json::from_value(
+        json!({"conversation_id":home.id,"text":"Read only the disposable fixture"}),
+    )
+    .unwrap();
+    u.f.row = crate::services::assistant_nyxagent::begin_turn(
+        db,
+        &u.f.owner,
+        &request,
+        &u.f.state.encryption_keys,
+    )
+    .await
+    .unwrap();
+    assert_eq!(u.f.row.agent_id, Some(agent.id));
+    u.f.chat = crate::services::assistant_acknowledgement_service::for_key(
+        db,
+        &u.f.owner,
+        Some(&u.f.row.credential_api_key_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    u
+}
+
+async fn author_reader_grant(u: &BaseFixture) {
+    use axum::{
+        Json,
+        extract::{Path, State},
+    };
+    let agent = u.f.row.agent_id.as_ref().unwrap();
+    let Json(options) = crate::handlers::assistant_team::agent_operations(
+        State(u.f.state.clone()),
+        crate::test_utils::test_auth_user(&u.f.owner),
+        Path(agent.clone()),
+    )
+    .await
+    .unwrap();
+    let options = serde_json::to_value(options).unwrap();
+    let service = options
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|service| service["service_id"] == u.instance)
+        .unwrap();
+    let operation = service["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|operation| operation["endpoint_id"] == u.endpoint.id)
+        .unwrap();
+    assert_eq!(operation["read_only"], true);
+    let selection=serde_json::from_value(json!({
+        "expected_revision":service["revision"],"all_operations":false,"endpoint_ids":[u.endpoint.id],"rules":[],
+        "inputs":{u.endpoint.id.clone():{"path":{"table_id":{"type":"exact","value":"tbl2586"}}}}
+    })).unwrap();
+    crate::handlers::assistant_team::set_agent_operations(
+        State(u.f.state.clone()),
+        crate::test_utils::test_auth_user(&u.f.owner),
+        Path((agent.clone(), u.instance.clone())),
+        Json(selection),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn normal_byo_oauth_inherited_spec_supports_grant_discovery_and_direct_read() {
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = provisioned_reader_fixture().await;
+    mount_base(&u, &["fileFirst2586"], std::time::Duration::ZERO).await;
+    let auth = authenticate(&u.f).await;
+    let list = rpc(&u.f, &auth, "tools/list", None).await;
+    assert!(
+        !list
+            .to_string()
+            .contains("receipts__bitable_attachment_read")
+    );
+    author_reader_grant(&u).await;
+    let auth = authenticate(&u.f).await;
+    let list = rpc(&u.f, &auth, "tools/list", None).await;
+    assert!(
+        list.to_string()
+            .contains("receipts__bitable_attachment_read"),
+        "{list}"
+    );
+    let catalog = mcp_service::load_operation_catalog(
+        &u.f.state.db,
+        u.f.state.node_ws_manager.as_ref(),
+        &auth.user_id,
+        mcp_node_scope(&auth),
+        mcp_service_scope(&auth),
+    )
+    .await
+    .unwrap();
+    let service = catalog
+        .services
+        .iter()
+        .find(|service| service.service_id == u.instance)
+        .unwrap();
+    let reader = service
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.name == OP)
+        .unwrap();
+    assert_eq!(reader.endpoint_id, u.endpoint.id);
+    assert_eq!(
+        mcp_service::producer_operation_generation(service, reader),
+        Some(u.endpoint.operation_generation)
+    );
+    for meta in [false, true] {
+        let reply = named_call(&u, &auth, meta, OP, selectors()).await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert_eq!(payload(&reply)["text"], FILE_TEXT);
+    }
+    cleanup(u).await;
+}
+
+#[tokio::test]
+async fn inherited_reader_rejects_custom_other_hosted_mounts_withdrawal_and_wrong_oauth_principal()
+{
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = provisioned_reader_fixture().await;
+    author_reader_grant(&u).await;
+    let auth = authenticate(&u.f).await;
+    let db = &u.f.state.db;
+    let service = db
+        .collection::<bson::Document>("user_services")
+        .find_one(doc! {"_id":&u.instance})
+        .await
+        .unwrap()
+        .unwrap();
+    let endpoint_id = service.get_str("endpoint_id").unwrap();
+    let key_id = service.get_str("api_key_id").unwrap();
+    let endpoints = db.collection::<bson::Document>("user_endpoints");
+    for mount in [
+        "https://custom.invalid/spec.json",
+        "https://nyxid.test/api/v1/catalog-specs/lark-bot/openapi.json",
+        "https://other.invalid/api/v1/catalog-specs/lark/openapi.json",
+        "https://nyxid.test/api/v1/catalog-specs/lark/openapi.json?edited=true",
+    ] {
+        endpoints
+            .update_one(
+                doc! {"_id":endpoint_id},
+                doc! {"$set":{"openapi_spec_url":mount}},
+            )
+            .await
+            .unwrap();
+        let list = rpc(&u.f, &auth, "tools/list", None).await;
+        assert!(
+            !list
+                .to_string()
+                .contains("receipts__bitable_attachment_read"),
+            "{list}"
+        );
+        for meta in [false, true] {
+            assert_error(&named_call(&u, &auth, meta, OP, selectors()).await);
+        }
+        assert!(requests(&u).await.is_empty());
+    }
+    endpoints
+        .update_one(
+            doc! {"_id":endpoint_id},
+            doc! {"$set":{"openapi_spec_url":u.catalog.openapi_spec_url.as_deref().unwrap()}},
+        )
+        .await
+        .unwrap();
+    let rows = db.collection::<bson::Document>(service_endpoint::COLLECTION_NAME);
+    rows.update_one(
+        doc! {"_id":&u.endpoint.id},
+        doc! {"$set":{"publication":"paused"}},
+    )
+    .await
+    .unwrap();
+    let list = rpc(&u.f, &auth, "tools/list", None).await;
+    assert!(
+        !list
+            .to_string()
+            .contains("receipts__bitable_attachment_read")
+    );
+    assert_error(&named_call(&u, &auth, false, OP, selectors()).await);
+    rows.update_one(
+        doc! {"_id":&u.endpoint.id},
+        doc! {"$set":{"publication":"published"}},
+    )
+    .await
+    .unwrap();
+    db.collection::<bson::Document>("user_api_keys")
+        .update_one(
+            doc! {"_id":key_id},
+            doc! {"$set":{"provider_config_id":Uuid::new_v4().to_string()}},
+        )
+        .await
+        .unwrap();
+    let list = rpc(&u.f, &auth, "tools/list", None).await;
+    assert!(
+        !list
+            .to_string()
+            .contains("receipts__bitable_attachment_read")
+    );
+    assert_error(&named_call(&u, &auth, false, OP, selectors()).await);
+    assert!(requests(&u).await.is_empty());
+    cleanup(u).await;
+}
+
 fn download_path(token: &str) -> String {
     format!("/open-apis/drive/v1/medias/{token}/download")
 }

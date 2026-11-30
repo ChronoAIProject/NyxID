@@ -522,6 +522,14 @@ scheduled invocation. Select the reader's endpoint ID in the specialist's
 operation scope. Path input limits can restrict the Base, table, record and
 field. The connection's current Lark permissions also apply to each read.
 The operation downloads and extracts text without modifying records or files.
+Normal BYO OAuth onboarding retains the catalog's hosted OpenAPI URL. The
+reader binds to the genuine published stored operation and its durable ID and
+generation when that URL exactly matches the catalog's compiled Lark or Feishu
+member. Existing connections with no mounted spec also use the stored reader.
+Custom mounts, another hosted member, changed contracts and withdrawn operations
+cannot provide this managed capability; other mounted operations keep their
+ordinary discovery behavior. Every read rechecks the binding and the selected
+OAuth credential's owner and provider.
 
 Give the tool `app_token`, `table_id`, `record_id` and `field_id`. Omit
 `file_token` for a single attachment. For multiple attachments, supply the
