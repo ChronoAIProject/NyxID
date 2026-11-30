@@ -667,6 +667,37 @@ async fn group_task_committed_retry_rechecks_live_authority_and_hides_private_me
         .await
         .unwrap();
     let threads = state.db.collection::<Document>(CONVERSATIONS);
+    // Rotation replaces the persisted credential identity; a cached chat
+    // cannot replay even while the old key row still exists and is active.
+    threads
+        .update_one(
+            doc! {"_id": &row.id},
+            doc! {"$set":{"credential_api_key_id": Uuid::new_v4().to_string()}},
+        )
+        .await
+        .unwrap();
+    assert!(!tasks::receipt_tool_visible(&state.db, &chat).await.unwrap());
+    assert!(
+        tasks::receipt(&state.db, &chat, &task.id, delivered())
+            .await
+            .is_err()
+    );
+    threads.update_one(doc! {"_id": &row.id},
+        doc! {"$set":{"credential_api_key_id": &row.credential_api_key_id,
+            "thread_secret_fence":{"api_key_id": &chat.api_key_id,"min_state_version":chat.key_version+1}}}).await.unwrap();
+    assert!(!tasks::receipt_tool_visible(&state.db, &chat).await.unwrap());
+    assert!(
+        tasks::receipt(&state.db, &chat, &task.id, delivered())
+            .await
+            .is_err()
+    );
+    threads
+        .update_one(
+            doc! {"_id": &row.id},
+            doc! {"$unset":{"thread_secret_fence":""}},
+        )
+        .await
+        .unwrap();
     threads
         .update_one(
             doc! {"_id": &row.id},
