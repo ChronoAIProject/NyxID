@@ -78,14 +78,20 @@ async fn organization_limits_permissions_validation_flags_and_human_auth() {
         );
     }
     for value in [-1, 33] {
-        assert_eq!(
-            put(&f, &f.admin, &f.org, value)
-                .await
-                .err()
-                .unwrap()
-                .status_code(),
-            StatusCode::BAD_REQUEST
-        );
+        let org_error = put(&f, &f.admin, &f.org, value).await.err().unwrap();
+        let personal_error = settings::update(
+            &f.state.db,
+            &f.admin,
+            settings::Update {
+                max_live_subagents: Some(value),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(org_error.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(org_error.to_string(), personal_error.to_string());
     }
     assert!(
         serde_json::from_value::<OrganizationLimitRequest>(
@@ -581,10 +587,7 @@ async fn organization_limits_atomic_audit_rollback_exact_previous_and_concurrent
         .try_collect()
         .await
         .unwrap();
-    let mut edges: Vec<_> = events
-        .iter()
-        .map(audit_cap_change)
-        .collect();
+    let mut edges: Vec<_> = events.iter().map(audit_cap_change).collect();
     edges.sort_unstable();
     assert!(
         edges == vec![(5, 7), (7, 9), (9, 11)] || edges == vec![(5, 7), (7, 11), (11, 9)],
@@ -594,21 +597,44 @@ async fn organization_limits_atomic_audit_rollback_exact_previous_and_concurrent
 }
 
 fn audit_cap_change(event: &bson::Document) -> (i64, i64) {
-    let data: Value = bson::from_document(event.get_document("event_data").unwrap().clone()).unwrap();
-    (data["previous_max_live_subagents"].as_i64().unwrap(), data["max_live_subagents"].as_i64().unwrap())
+    let data: Value =
+        bson::from_document(event.get_document("event_data").unwrap().clone()).unwrap();
+    (
+        data["previous_max_live_subagents"].as_i64().unwrap(),
+        data["max_live_subagents"].as_i64().unwrap(),
+    )
 }
 
 #[tokio::test]
 async fn organization_limits_refusal_copy_handles_zero_one_and_many() {
     let f = fixture("organization_limits_plural_copy").await;
     for limit in [0, 1, 2] {
-        let (personal, message) = limit_reached(&f.state, &f.admin, &f.admin, limit, 2).await.unwrap();
-        assert_eq!(message, format!("You've reached your limit of live specialists ({limit}). Destroy a specialist, or raise your limit in NyxBot settings."));
+        let (personal, message) = limit_reached(&f.state, &f.admin, &f.admin, limit, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            message,
+            format!(
+                "You've reached your limit of live specialists ({limit}). Destroy a specialist, or raise your limit in NyxBot settings."
+            )
+        );
         assert_eq!(personal["limit"], limit);
-        let (org, message) = limit_reached(&f.state, &f.member, &f.org, limit, 2).await.unwrap();
-        assert_eq!(message, format!("Agent Team has reached its limit of live specialists ({limit}). An organization admin can raise it in NyxBot settings, or destroy a specialist."));
+        let (org, message) = limit_reached(&f.state, &f.member, &f.org, limit, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            message,
+            format!(
+                "Agent Team has reached its limit of live specialists ({limit}). An organization admin can raise it in NyxBot settings, or destroy a specialist."
+            )
+        );
         assert_eq!(org["limit"], limit);
-        assert!(org["instructions"].as_str().unwrap().contains("organization Admin"));
+        assert!(
+            org["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("organization Admin")
+        );
     }
     f.state.db.drop().await.unwrap();
 }
