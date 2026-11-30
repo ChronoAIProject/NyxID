@@ -12,6 +12,7 @@ import Markdown, {
   MarkdownIt,
   renderRules,
   type RenderRules,
+  type RenderFunction,
 } from "react-native-markdown-display";
 import * as WebBrowser from "expo-web-browser";
 import { useTheme } from "../../theme/ThemeContext";
@@ -65,6 +66,22 @@ function openLink(url: string) {
   const safe = safeAssistantLinkUrl(url);
   if (safe) void WebBrowser.openBrowserAsync(safe).catch(() => undefined);
   return false;
+}
+
+// The library assigns a fresh key to every node on each parse. Keep sibling
+// identity across streaming updates. A change of node type still remounts it.
+function replyRenderRules(overrides: RenderRules): RenderRules {
+  const rules: RenderRules = {};
+  for (const [type, render] of Object.entries({
+    ...renderRules,
+    ...overrides,
+  })) {
+    if (!render) continue;
+    const stableRule: RenderFunction = (node, ...args) =>
+      render({ ...node, key: `${type}-${node.index ?? 0}` }, ...args);
+    rules[type] = stableRule;
+  }
+  return rules;
 }
 
 /** Stable message bodies avoid reparsing earlier replies on every composer edit. */
@@ -157,8 +174,8 @@ export const AssistantMarkdownBody = memo(function AssistantMarkdownBody({
     [colors],
   );
 
-  const rules: RenderRules = useMemo(
-    () => ({
+  const rules = useMemo(() => {
+    const overrides: RenderRules = {
       ...assistantSelectableMarkdown,
       body: (node, children, _parents, styles) => {
         // Each connector link gets one button under the block that names it.
@@ -185,10 +202,7 @@ export const AssistantMarkdownBody = memo(function AssistantMarkdownBody({
                 connect.push(link);
               }
               return (
-                <View
-                  key={node.children[index]?.key ?? index}
-                  style={{ marginTop: gap }}
-                >
+                <View key={`${type}-${index}`} style={{ marginTop: gap }}>
                   {child}
                   {connect.map(({ href, label }) => (
                     <AssistantConnectButton
@@ -454,10 +468,9 @@ export const AssistantMarkdownBody = memo(function AssistantMarkdownBody({
         <Text
           key={node.key}
           accessibilityRole="link"
-          accessibilityLabel={t(
-            "Back to footnote {{details}} reference",
-            { details: node.attributes["data-number"] },
-          )}
+          accessibilityLabel={t("Back to footnote {{details}} reference", {
+            details: node.attributes["data-number"],
+          })}
           onPress={() => openHref(node.attributes.href)}
           style={{ color: colors.primaryOnTint, fontSize: 12 }}
         >
@@ -465,9 +478,9 @@ export const AssistantMarkdownBody = memo(function AssistantMarkdownBody({
           ↩
         </Text>
       ),
-    }),
-    [markdownStyle, colors, openHref, t],
-  );
+    };
+    return replyRenderRules(overrides);
+  }, [markdownStyle, colors, openHref, t]);
   return (
     <Markdown
       markdownit={markdown}
