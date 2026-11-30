@@ -2,6 +2,8 @@ import {cleanup,render,screen} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {QueryClient,QueryClientProvider} from "@tanstack/react-query";
 import {afterEach,expect,it,vi} from "vitest";
+import {appI18n} from "@/i18n/instance";
+import zh from "@/i18n/locales/app/assistant/zh-CN.json";
 import {FEATURE_FLAG} from "@/lib/feature-flags";
 import {AssistantSearchDialog} from "./assistant-search";
 
@@ -32,4 +34,20 @@ it("hides organization limits while the flag is off",() => {
   render(<QueryClientProvider client={client}><AssistantSearchDialog open onOpenChange={vi.fn()}/></QueryClientProvider>);
   expect(screen.queryByRole("option",{name:"Organization agent limits"})).not.toBeInTheDocument();
   client.clear();
+});
+
+it("translates the organization limits entry in Chinese",async () => {
+  appI18n.addResourceBundle("zh-CN","app",zh,true,true);
+  await appI18n.changeLanguage("zh-CN");
+  const client=new QueryClient();
+  try {
+    render(<QueryClientProvider client={client}><AssistantSearchDialog open onOpenChange={vi.fn()}/></QueryClientProvider>);
+    await userEvent.setup().type(screen.getByRole("combobox"),"specialists");
+    expect(screen.getByRole("option",{name:"组织助手上限"})).toBeVisible();
+    expect(screen.queryByRole("option",{name:"Organization agent limits"})).not.toBeInTheDocument();
+  } finally {
+    cleanup();
+    client.clear();
+    await appI18n.changeLanguage("en");
+  }
 });

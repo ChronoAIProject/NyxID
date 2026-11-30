@@ -214,7 +214,7 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
       ? [{ id: "nyxbot", label: "NyxBot settings", icon: Settings2, keywords: ["access mode", "channels", "bots"], run: () => panel("nyxbot") }]
       : []),
     ...(nyxagentEnabled && orgAgentsEnabled
-      ? [{id:"organization-agent-limits",label:"Organization agent limits",icon:Settings2,keywords:["organization","specialists","limit","live specialists"],run:() => panel("nyxbot",{panelTab:"tasks/organizations"})}]
+      ? [{id:"organization-agent-limits",label:translateUi("Organization agent limits"),icon:Settings2,keywords:["organization","specialists","limit","live specialists"],run:() => panel("nyxbot",{panelTab:"tasks/organizations"})}]
       : []),
     ...(billingAvailable
       ? [
