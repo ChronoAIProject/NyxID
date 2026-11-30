@@ -5,6 +5,8 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAuthStore } from "@/stores/auth-store";
+import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
+import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
 import { NewAgentDialog } from "./nyxbot-agent-forms";
 
 vi.mock("@/hooks/use-agent-grant-services", () => ({
@@ -87,6 +89,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   client.clear();
+  vi.restoreAllMocks();
   globalThis.__nyxidAssistantHttpMock = undefined;
   useAuthStore.getState().setUser(null);
 });
@@ -323,4 +326,77 @@ it("excludes shared, organization and destroyed specialists from personal capaci
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
   await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
   expect(screen.getByRole("button",{name:"Create agent"})).toBeEnabled();
+});
+
+it.each([
+  {change:"a lowered cap",cachedLive:1,cachedCap:2,live:1,cap:1,atCap:true},
+  {change:"a raised cap",cachedLive:1,cachedCap:1,live:1,cap:2,atCap:false},
+  {change:"a specialist destroyed elsewhere",cachedLive:2,cachedCap:2,live:1,cap:2,atCap:false},
+])("refreshes cached organization capacity after $change",async ({cachedLive,cachedCap,live,cap,atCap}) => {
+  client.setDefaultOptions({queries:{retry:false,staleTime:60_000}});
+  orgEnabled=true;
+  orgLimit={org_id:"org-team",name:"Team",slug:"team",role:"admin",can_edit:true,live_specialists:live,max_live_subagents:cap};
+  client.setQueryData(nyxBotQueryKeys.orgLimits("owner"),{
+    organizations:[{...orgLimit,live_specialists:cachedLive,max_live_subagents:cachedCap}],max_live_subagents_limit:32,
+  });
+  const read=vi.spyOn(nyxBotApi,"organizationLimits");
+  const {user}=renderDialog("org");
+  await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
+  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
+  expect(await screen.findByText(`Live specialists: ${live} of ${cap}`)).toBeVisible();
+  expect(read).toHaveBeenCalledOnce();
+  const create=screen.getByRole("button",{name:"Create agent"});
+  if (atCap) expect(create).toBeDisabled();
+  else expect(create).toBeEnabled();
+});
+
+it.each([
+  {cachedCap:2,cap:0,atCap:true},
+  {cachedCap:0,cap:2,atCap:false},
+])("refetches personal capacity on opening despite a fresh cache ($cachedCap to $cap)",async ({cachedCap,cap,atCap}) => {
+  client.setDefaultOptions({queries:{retry:false,staleTime:60_000}});
+  personalLimit=cap;
+  client.setQueryData(nyxBotQueryKeys.agents("owner"),{agents:[],limits:{
+    skip_destructive_confirmation:false,max_live_subagents:cachedCap,max_concurrent_subagent_turns:3,
+    max_live_subagents_limit:32,max_concurrent_subagent_turns_limit:8,
+  }});
+  const read=vi.spyOn(nyxBotApi,"agents");
+  const {user}=renderDialog();
+  await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
+  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
+  expect(await screen.findByText(`Live specialists: 0 of ${cap}`)).toBeVisible();
+  expect(read).toHaveBeenCalledOnce();
+  const create=screen.getByRole("button",{name:"Create agent"});
+  if (atCap) expect(create).toBeDisabled();
+  else expect(create).toBeEnabled();
+});
+
+it.each(["personal","org"] as const)("refreshes both capacity queries after a 409 create refusal (%s)",async (owner) => {
+  client.setDefaultOptions({queries:{retry:false,staleTime:60_000}});
+  personalLimit=1;
+  orgEnabled=true;
+  orgLimit={org_id:"org-team",name:"Team",slug:"team",role:"admin",can_edit:true,live_specialists:0,max_live_subagents:1};
+  const refusal="The specialist limit was reached before this request completed.";
+  respond=() => {
+    personalLimit=0;
+    orgLimit={...orgLimit!,live_specialists:1};
+    return new Response(JSON.stringify({error:"conflict",error_code:1004,message:refusal}),{status:409});
+  };
+  const invalidate=vi.spyOn(client,"invalidateQueries");
+  const {user,onCreated,onClose}=renderDialog(owner);
+  await screen.findByText("Live specialists: 0 of 1");
+  await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
+  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
+  await user.click(screen.getByRole("button",{name:"Create agent"}));
+  expect(await screen.findByText(refusal)).toBeVisible();
+  expect(screen.getByText("The live-specialist limit has been reached. Reuse or destroy a specialist, or raise the limit.")).toBeVisible();
+  expect(screen.getByText(owner === "org" ? "Live specialists: 1 of 1" : "Live specialists: 0 of 0")).toBeVisible();
+  expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
+  expect(invalidate).toHaveBeenCalledWith({queryKey:nyxBotQueryKeys.agents("owner")});
+  expect(invalidate).toHaveBeenCalledWith({queryKey:nyxBotQueryKeys.orgLimits("owner")});
+  expect(client.getQueryData(nyxBotQueryKeys.agents("owner"))).toMatchObject({limits:{max_live_subagents:0}});
+  expect(client.getQueryData(nyxBotQueryKeys.orgLimits("owner"))).toMatchObject({organizations:[{live_specialists:1}]});
+  expect(posts).toHaveLength(1);
+  expect(onCreated).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
 });

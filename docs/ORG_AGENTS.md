@@ -41,8 +41,12 @@ or open settings; Members ask an organization Admin. The canonical deep link is
 `nyxid__settings_link` area `organization_agent_limits`. The web panel focuses the
 Organization agents heading when it renders. The group loads independently of
 personal preferences. Creation dialogs show capacity and offer a settings action
-at the cap; Members are told to ask an organization Admin. Dialog and panel
-behavior follows the [grouped form rules](../DESIGN.md#grouped-lists-assistant-forms).
+at the cap; Members are told to ask an organization Admin. Organization capacity
+refetches when the section or creation dialog mounts and on window focus. Opening
+creation also refreshes personal capacity; a failed creation refreshes both.
+Refreshed organization caps update pristine settings fields and preserve dirty
+drafts. Dialog and panel behavior follows the
+[grouped form rules](../DESIGN.md#grouped-lists-assistant-forms).
 Workspace search exposes the same destination.
 
 ## Member access and governance

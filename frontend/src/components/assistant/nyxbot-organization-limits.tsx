@@ -86,6 +86,11 @@ function OrganizationLimitForm({ org, ceiling }: { readonly org: NyxBotOrgLimit;
     defaultValues: { max_live_subagents: org.max_live_subagents },
   });
   const value = form.watch("max_live_subagents");
+  const { reset } = form;
+  const dirty = form.formState.isDirty;
+  useEffect(() => {
+    if (!dirty) reset({ max_live_subagents: org.max_live_subagents });
+  }, [dirty, org.max_live_subagents, reset]);
   async function save(values: { max_live_subagents: number }) {
     setError(undefined);
     try {

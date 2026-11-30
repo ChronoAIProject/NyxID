@@ -24,6 +24,7 @@ import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
 import { nyxAgentSettingsSchema } from "@/schemas/assistant-nyxagent";
 import { NyxBotSettingsContent } from "./nyxbot-settings-content";
 import { loadPersonalBindings } from "@/lib/platform-personal";
+import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
 
 vi.mock("@/lib/platform-personal", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/platform-personal")>()),
@@ -291,6 +292,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   client.clear();
+  vi.restoreAllMocks();
   globalThis.__nyxidAssistantHttpMock = undefined;
   useAuthStore.getState().setUser(null);
 });
@@ -1019,4 +1021,41 @@ it("uses plural-safe zero and one counters and keeps the personal range",async (
   expect(await screen.findByText("Live specialists: 1 of 1")).toBeVisible();
   expect(screen.getByText("Live specialists: 0 of 0")).toBeVisible();
   expect(screen.getByText("0–32 · Your personal specialists. 0 stops new ones.")).toBeVisible();
+});
+
+it("refetches cached organization capacity on mounting settings and updates pristine fields",async () => {
+  organizationFixtures();
+  client.setDefaultOptions({queries:{retry:false,staleTime:60_000}});
+  organizations[0]={...organizations[0]!,live_specialists:1,max_live_subagents:1};
+  const fresh={organizations,max_live_subagents_limit:32};
+  client.setQueryData(nyxBotQueryKeys.orgLimits("owner"),{...fresh,organizations:organizations.map(org =>
+    org.org_id === "org-admin" ? {...org,max_live_subagents:2} : org)});
+  const read=vi.spyOn(nyxBotApi,"organizationLimits");
+  renderPage();
+  expect(await screen.findByText("Live specialists: 1 of 1")).toBeVisible();
+  await waitFor(() => expect(screen.getByRole("spinbutton",{name:"Metacortex"})).toHaveValue(1));
+  expect(read).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("button",{name:"Save changes"})).not.toBeInTheDocument();
+});
+
+it("preserves a dirty organization draft during capacity refresh and discards to the fresh cap",async () => {
+  organizationFixtures();
+  client.setDefaultOptions({queries:{retry:false,staleTime:60_000}});
+  organizations[0]={...organizations[0]!,live_specialists:1,max_live_subagents:1};
+  const fresh={organizations,max_live_subagents_limit:32};
+  client.setQueryData(nyxBotQueryKeys.orgLimits("owner"),{...fresh,organizations:organizations.map(org =>
+    org.org_id === "org-admin" ? {...org,max_live_subagents:2} : org)});
+  let finish!: (value:typeof fresh) => void;
+  const read=vi.spyOn(nyxBotApi,"organizationLimits").mockImplementationOnce(() => new Promise(resolve => {finish=resolve;}));
+  const user=renderPage();
+  const field=screen.getByRole("spinbutton",{name:"Metacortex"});
+  expect(field).toHaveValue(2);
+  fireEvent.change(field,{target:{value:"4"}});
+  await waitFor(() => expect(read).toHaveBeenCalledOnce());
+  await act(async () => {finish(fresh);});
+  expect(await screen.findByText("Live specialists: 1 of 1")).toBeVisible();
+  expect(field).toHaveValue(4);
+  await user.click(screen.getByRole("button",{name:"Discard"}));
+  await waitFor(() => expect(field).toHaveValue(1));
+  expect(writes).toEqual([]);
 });

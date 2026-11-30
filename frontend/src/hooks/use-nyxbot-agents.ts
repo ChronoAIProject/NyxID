@@ -66,7 +66,7 @@ export function nyxBotOf(agents: readonly AssistantAgent[] | undefined) {
 }
 
 /** NyxBot and every specialist, destroyed ones included (the UI filters). */
-export function useNyxBotAgents(enabled = true) {
+export function useNyxBotAgents(enabled = true, options: { readonly refetchOnMount?: "always" } = {}) {
   const userId = useAuthStore((state) => state.user?.id);
   const live = useNyxAgentLiveConnected();
   return useQuery({
@@ -74,6 +74,7 @@ export function useNyxBotAgents(enabled = true) {
     queryFn: () => nyxBotApi.agents(true),
     enabled: enabled && Boolean(userId),
     retry: false,
+    ...options,
     refetchInterval: (query) => livePollInterval(agentsPollInterval(query.state.data), live),
   });
 }
@@ -439,7 +440,7 @@ export function usePreviewOrgChannel() {
 export function useNyxBotOrgLimits(enabled: boolean) {
   const userId = useAuthStore((s) => s.user?.id);
   return useQuery({queryKey:nyxBotQueryKeys.orgLimits(userId), queryFn:nyxBotApi.organizationLimits,
-    enabled:enabled && Boolean(userId), retry:false});
+    enabled:enabled && Boolean(userId), retry:false, staleTime:0, refetchOnMount:"always"});
 }
 export function useUpdateNyxBotOrgLimit() {
   const userId = useAuthStore((s) => s.user?.id);

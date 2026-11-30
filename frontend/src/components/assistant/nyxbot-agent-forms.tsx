@@ -312,7 +312,7 @@ export function NewAgentDialog({
   const [error, setError] = useState<string>();
   const [limitSettingsVisited, setLimitSettingsVisited] = useState(false);
   const org = form.watch("org");
-  const agents = useNyxBotAgents();
+  const agents = useNyxBotAgents(true, { refetchOnMount: "always" });
   const orgLimits = useNyxBotOrgLimits(orgAgentsEnabled);
   const selectedLimit = orgLimits.data?.organizations.find((entry) => entry.org_id === org);
   const personalLive = agents.data?.agents.filter((agent) => agent.kind === "specialist" && !agent.destroyed_at && !agent.share_role && agent.owner_kind !== "org" && (!agent.owner_id || agent.owner_id === actorId)).length;
