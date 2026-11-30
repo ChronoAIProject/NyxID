@@ -37,12 +37,7 @@ pub(crate) async fn tick(state: &AppState) -> AppResult<usize> {
     let Some(_pass) = state.shutdown.background() else {
         return Ok(0);
     };
-    let now = Utc::now();
-    let (mut due, group_tasks) = tokio::try_join!(
-        schedules::due(&state.db, now),
-        schedules::due_group_tasks(&state.db, now),
-    )?;
-    due.extend(group_tasks);
+    let due = schedules::due(&state.db, Utc::now()).await?;
     let count = due.len();
     crate::services::job_health::checkpoint(true);
     // Bounded concurrency lets a slow recipient use its own lease without
