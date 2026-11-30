@@ -7,11 +7,234 @@ use axum::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+async fn scrape(jobs: &Arc<Jobs>, runtime: &Runtime) -> String {
+    let response = metrics::router(jobs.clone(), runtime.clone())
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    String::from_utf8(
+        to_bytes(response.into_body(), 16384)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+fn sample(text: &str, name: &str) -> f64 {
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} ")))
+        .unwrap_or_else(|| panic!("missing sample {name}"))
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
+    let mut config = test_app_config();
+    config.channel_poll_interval_secs = 0;
+    config.chain_verify_interval_secs = 3600;
+    let jobs = Arc::new(Jobs::new(&config));
+    let runtime = Runtime::default();
+    let initial = scrape(&jobs, &runtime).await;
+    assert_eq!(
+        initial
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .count(),
+        46
+    );
+    assert_eq!(sample(&initial, "nyxid_draining"), 0.0);
+    for (job, status) in jobs.snapshot() {
+        assert_eq!(
+            sample(&initial, &format!("nyxid_job_enabled{{job=\"{job}\"}}")),
+            f64::from(job != "channel_polls")
+        );
+        for state in ["starting", "live", "failed", "stale", "disabled"] {
+            assert_eq!(
+                sample(
+                    &initial,
+                    &format!("nyxid_job_state{{job=\"{job}\",state=\"{state}\"}}")
+                ),
+                f64::from(state == status.status)
+            );
+        }
+        for metric in ["heartbeat", "last_success", "last_failure"] {
+            assert_eq!(
+                sample(
+                    &initial,
+                    &format!("nyxid_job_{metric}_timestamp_seconds{{job=\"{job}\"}}")
+                ),
+                0.0
+            );
+        }
+    }
+    jobs.turn_sweep.finish(false);
+    jobs.channel_polls.finish(true);
+    let reset = Arc::new(Jobs::new(&config));
+    assert_eq!(scrape(&reset, &runtime).await, initial);
+    assert_eq!(
+        sample(
+            &scrape(&jobs, &runtime).await,
+            "nyxid_job_heartbeat_timestamp_seconds{job=\"channel_polls\"}"
+        ),
+        0.0
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn metrics_match_json_preserve_between_scrape_failure_and_never_refresh_a_stopped_replica() {
+    let config = test_app_config();
+    let jobs = Arc::new(Jobs::new(&config));
+    let other = Arc::new(Jobs::new(&config));
+    let runtime = Runtime::default();
+    scrape(&jobs, &runtime).await;
+    jobs.turn_sweep.finish(false);
+    let failed = scrape(&jobs, &runtime).await;
+    assert_eq!(
+        sample(
+            &failed,
+            "nyxid_job_state{job=\"turn_sweep\",state=\"failed\"}"
+        ),
+        1.0
+    );
+    jobs.turn_sweep.finish(true);
+    // This entire failure/recovery also happened between the other replica's scrapes.
+    other.turn_sweep.finish(false);
+    other.turn_sweep.finish(true);
+    let recovered = scrape(&jobs, &runtime).await;
+    let failure = sample(
+        &recovered,
+        "nyxid_job_last_failure_timestamp_seconds{job=\"turn_sweep\"}",
+    );
+    assert!(failure > 0.0);
+    assert_eq!(
+        failure,
+        sample(
+            &failed,
+            "nyxid_job_last_failure_timestamp_seconds{job=\"turn_sweep\"}"
+        )
+    );
+    assert_eq!(
+        sample(
+            &recovered,
+            "nyxid_job_state{job=\"turn_sweep\",state=\"failed\"}"
+        ),
+        0.0
+    );
+    assert!(
+        sample(
+            &scrape(&other, &runtime).await,
+            "nyxid_job_last_failure_timestamp_seconds{job=\"turn_sweep\"}"
+        ) > 0.0
+    );
+    for _ in 0..6 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        other.turn_sweep.finish(true);
+        let text = scrape(&jobs, &runtime).await;
+        for (job, status) in jobs.snapshot() {
+            for state in ["starting", "live", "failed", "stale", "disabled"] {
+                assert_eq!(
+                    sample(
+                        &text,
+                        &format!("nyxid_job_state{{job=\"{job}\",state=\"{state}\"}}")
+                    ),
+                    f64::from(state == status.status)
+                );
+            }
+        }
+        assert_eq!(
+            sample(
+                &text,
+                "nyxid_job_heartbeat_timestamp_seconds{job=\"turn_sweep\"}"
+            ),
+            sample(
+                &recovered,
+                "nyxid_job_heartbeat_timestamp_seconds{job=\"turn_sweep\"}"
+            )
+        );
+    }
+    assert_eq!(
+        sample(
+            &scrape(&jobs, &runtime).await,
+            "nyxid_job_state{job=\"turn_sweep\",state=\"stale\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        sample(
+            &scrape(&other, &runtime).await,
+            "nyxid_job_state{job=\"turn_sweep\",state=\"live\"}"
+        ),
+        1.0
+    );
+    runtime.begin_drain();
+    let drained = scrape(&jobs, &runtime).await;
+    assert_eq!(sample(&drained, "nyxid_draining"), 1.0);
+    assert_eq!(
+        sample(
+            &drained,
+            "nyxid_job_state{job=\"turn_sweep\",state=\"stale\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        sample(&scrape(&other, &Runtime::default()).await, "nyxid_draining"),
+        0.0
+    );
+}
+
+#[tokio::test]
+async fn metrics_listener_has_no_internal_or_public_routes() {
+    let jobs = Arc::new(Jobs::new(&test_app_config()));
+    let runtime = Runtime::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = metrics::Listener::serve(listener, jobs, runtime.clone());
+    let client = reqwest::Client::new();
+    for path in [
+        "/",
+        "/health",
+        "/ready",
+        "/internal/v1/health/jobs",
+        "/internal/v1/nodes",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    runtime.begin_drain();
+    let response = client
+        .get(format!("http://{addr}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        sample(&response.text().await.unwrap(), "nyxid_draining"),
+        1.0
+    );
+    drop(server);
+    tokio::task::yield_now().await;
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn stopped_worker_goes_stale_even_while_scraped_and_another_replica_runs() {
     let mut config = test_app_config();
     config.chain_verify_interval_secs = 3600;
-    let jobs = Jobs::new(&config);
+    let jobs = Arc::new(Jobs::new(&config));
     let other_replica = Jobs::new(&config);
     let worker = jobs.chain_verify.clone();
     let task = tokio::spawn(async move {
@@ -31,6 +254,13 @@ async fn stopped_worker_goes_stale_even_while_scraped_and_another_replica_runs()
         let status = jobs.chain_verify.status();
         assert_eq!(status.status, "live");
         assert_eq!(status.last_success_at, Some(last_success));
+        assert_eq!(
+            sample(
+                &scrape(&jobs, &Runtime::default()).await,
+                "nyxid_job_state{job=\"chain_verify\",state=\"live\"}"
+            ),
+            1.0
+        );
     }
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
@@ -156,17 +386,15 @@ async fn internal_response_has_only_fixed_metadata_and_reports_unstarted_disable
 async fn worker_health_is_absent_from_the_public_listener() {
     let state = crate::test_utils::test_app_state_no_db().await;
     let (public, private) = crate::routes::build_router_with_state(state.clone());
-    let response = public
-        .merge(private)
-        .with_state(state)
-        .oneshot(
-            Request::get("/internal/v1/health/jobs")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let app = public.merge(private).with_state(state);
+    for path in ["/internal/v1/health/jobs", "/metrics"] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 }
 
 #[tokio::test]
@@ -218,4 +446,57 @@ async fn intentionally_bounded_delivery_wait_remains_live_and_keeps_its_deadline
     tokio::time::advance(HEARTBEAT).await;
     assert!(task.await.unwrap().is_err());
     assert_eq!(job.status().status, "failed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn metrics_lease_contender_does_not_claim_a_successful_billing_pass() {
+    let jobs = Arc::new(Jobs::new(&test_app_config()));
+    jobs.billing_reconcile.progress();
+    jobs.billing_reconcile
+        .observe(async {
+            skipped();
+            Ok::<_, ()>(())
+        })
+        .await
+        .unwrap();
+    let text = scrape(&jobs, &Runtime::default()).await;
+    assert_eq!(
+        sample(
+            &text,
+            "nyxid_job_state{job=\"billing_reconcile\",state=\"live\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        sample(
+            &text,
+            "nyxid_job_last_success_timestamp_seconds{job=\"billing_reconcile\"}"
+        ),
+        0.0
+    );
+}
+
+#[test]
+fn metrics_config_rejects_invalid_addresses() {
+    for address in ["", "localhost:9091", "9091", "0.0.0.0:65536"] {
+        let mut config = test_app_config();
+        config.metrics_bind_addr = address.to_owned();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || config.validate_metrics_config()
+            ))
+            .is_err(),
+            "{address}"
+        );
+    }
+    for address in [
+        "127.0.0.1:9091",
+        "0.0.0.0:9091",
+        "[::1]:9091",
+        "127.0.0.1:0",
+    ] {
+        let mut config = test_app_config();
+        config.metrics_bind_addr = address.to_owned();
+        config.validate_metrics_config();
+    }
 }

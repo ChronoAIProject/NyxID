@@ -678,8 +678,8 @@ the start audit's time bound and are cancelled before finish; they cannot keep
 work non-idle or extend cleanup. The last successful checkpoint bounds how far
 a killed drain got, though an audit failure can also explain a missing checkpoint.
 
-After both listeners bind, `backend_process_started` records the generation,
-build, bind time, and the latest other generation and heartbeat observed under
+After the public, internal and private metrics listeners bind,
+`backend_process_started` records the generation, build, bind time, and the latest other generation and heartbeat observed under
 the same instance name (if any), through the chained audit path; its background
 lookup is bounded to one second and the entire attempt to three seconds, without
 holding up serving. `previous_lookup` distinguishes `found`, `none`, and
@@ -690,7 +690,8 @@ unobserved exit (including a crash or kill); a missing audit or a crash before
 listener binding can leave no start record, so one start alone does not prove a
 routing fault. Drain start, progress and finish records include `recent_traffic`:
 at most twelve five-second buckets with UTC boundaries and aggregate `received`
-and `responded` counts across both listeners, including probes and errors.
+and `responded` counts across the public and internal listeners, including probes
+and errors. Private metrics scrapes are excluded from this work/traffic accounting.
 `responded` counts middleware response-header completion, not body completion or
 confirmed client delivery; the newest bucket is partial and concurrent snapshots
 are approximate. Counting uses fixed process-local atomics and no request data or
@@ -1096,6 +1097,24 @@ server {
 ```
 
 ---
+
+## Private background-worker metrics
+
+Every backend process starts a separate `/metrics` listener at
+`METRICS_BIND_ADDR` (default `127.0.0.1:9091`). Kubernetes deployments must set
+`0.0.0.0:9091` and opt the backend service into chrono-cd Pod metrics discovery
+with `metrics: {port: 9091, path: /metrics}`. Only the monitoring namespace may
+reach this unauthenticated port. Do not expose it through the public Service,
+NodePort, LoadBalancer, ingress, HTTPRoute or NyxID's service proxy, and do not
+open the replica-dispatch listener for scraping. Verify all matching
+NetworkPolicies because their allow rules are additive.
+
+The stored chrono-cd app spec and effective collector config are external to
+this repository. Deployment and monitoring owners must complete the two-replica
+staging/network/rollout validation before claiming platform acceptance. See
+[worker monitoring](SERVICE_MONITORING.md#background-worker-health) for the
+metric contract, deployment snippet, queries, actual-configuration evidence and
+remaining #2279 notification drill.
 
 ## TLS and Certificates
 

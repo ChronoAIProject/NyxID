@@ -386,6 +386,7 @@ async fn actual_server_process(scenario: ProcessDrain) {
         .env("AUDIT_CHAIN_HMAC_KEY", "02".repeat(32))
         .env("BILLING_LEDGER_HMAC_KEY", "03".repeat(32))
         .env("INTERNAL_BIND_ADDR", internal.to_string())
+        .env("METRICS_BIND_ADDR", "127.0.0.1:0")
         .env("INTERNAL_ADVERTISE_URL", format!("http://{internal}"))
         .env("INSTANCE_NAME", "drain-process-test")
         .env("NO_COLOR", "1")

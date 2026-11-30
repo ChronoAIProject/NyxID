@@ -141,6 +141,7 @@ async fn check_step(step: &str, second: bool, args: Option<&str>) {
         .env("CHAIN_VERIFY_INTERVAL_SECS", "3600")
         .env("PORT", "0")
         .env("INTERNAL_BIND_ADDR", "127.0.0.1:0")
+        .env("METRICS_BIND_ADDR", "127.0.0.1:0")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("ALL_PROXY", "http://127.0.0.1:1")

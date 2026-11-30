@@ -166,6 +166,17 @@ logged) without appearing as a readiness blocker.
 See [Remote Machine deployment](../deploy/remote-machine/README.md) for the
 matching approved-runtime ConfigMap values.
 
+## Private worker metrics
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `METRICS_BIND_ADDR` | `127.0.0.1:9091` | Always-enabled, independent Prometheus listener serving only `/metrics`. Numeric IP:port required (IPv6 in brackets); empty/malformed config and bind failures abort startup. Use `0.0.0.0:9091` in Kubernetes with monitoring-namespace-only NetworkPolicy. No HTTP authentication. Never publish this port through a public Service, ingress, HTTPRoute or NyxID proxy. Port 0 is supported for isolated tests; production discovery must use a fixed port matching Pod annotations. |
+
+Scrapes read only process-local worker observations and never affect business
+readiness. See [worker monitoring](SERVICE_MONITORING.md#background-worker-health)
+for the six metric families, restart/drain semantics, Pod discovery and rollout
+acceptance, including the required external collector/deployment changes.
+
 ## Cluster coordination
 
 NyxID uses MongoDB for shared ownership, leases, replay checks, rate windows,

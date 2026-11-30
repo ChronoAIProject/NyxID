@@ -1,4 +1,6 @@
 //! Process-local health of the scheduled workers on this replica.
+pub(crate) mod metrics;
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::{

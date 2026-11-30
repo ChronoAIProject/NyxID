@@ -350,33 +350,191 @@ paths, handles and tokens are never written to audit or telemetry.
 
 ## Background worker health
 
-chrono-probe can read `GET /internal/v1/health/jobs` on each NyxID replica's
-private `INTERNAL_BIND_ADDR` listener (loopback by default). Grant the monitor
-network access to this route through private networking or a path-restricted
-authenticated proxy. Keep dispatch credentials inside NyxID. Discover targets
-per replica so a healthy worker on one replica cannot mask a stopped peer.
+Each NyxID process exports its five worker observations through a dedicated
+private `GET /metrics` listener. The platform collector discovers and scrapes
+**each Pod IP**, writes to VictoriaMetrics, and supplies vmalert/Alertmanager.
+chrono-probe continues blackbox `/health`, readiness and credential-proxy checks;
+it does not discover NyxID Pods or translate the internal JSON response.
+Independent MongoDB, NyxAgent and CMA checks remain necessary. Public health,
+readiness and dependency-readiness semantics are unchanged; a metrics failure
+never changes business readiness.
 
-HTTP 200 with JSON and `Cache-Control: no-store` reports `draining` and a
-`jobs` object keyed by `turn_sweep`, `schedules`, `channel_polls`,
-`billing_reconcile`, and `chain_verify`. Each entry contains:
+### Listener and metric contract
 
-| Field | Meaning |
-| --- | --- |
-| `status` | `starting` until the first heartbeat, `live` for fresh evidence, `failed` for a failed pass or substep, `stale` after 60 seconds without worker evidence, or `disabled` for a zero configured interval. |
-| `heartbeat_at` | UTC time of the latest worker observation. Scheduled waits pulse every 15 seconds. Active work uses progress checkpoints. An intentional, deadline-bounded delivery wait can pulse until its existing timeout. |
-| `last_success_at` | Latest completed successful pass, including a successful empty scan. Billing lease contention leaves this timestamp alone. |
-| `last_failure_at` | Latest observed failure, retained across recovery so a short failure is visible between scrapes. |
+`METRICS_BIND_ADDR` defaults to `127.0.0.1:9091` and is enabled on every server
+process. Set `0.0.0.0:9091` in Kubernetes so another Pod can scrape it. It accepts
+only a numeric IP and port; empty/malformed values fail startup, as does a bind
+failure. Port 0 is supported for isolated tests; discovery requires a fixed port.
+This listener serves only `/metrics`, never dispatch or business routes.
+The public and internal routers do not expose `/metrics`. Responses use
+`text/plain; version=0.0.4; charset=utf-8` and `Cache-Control: no-store`.
 
-Times are RFC 3339 or null until observed. The server measures staleness with a
-monotonic clock. All five entries live in process memory. Reads perform no I/O
-and never advance a timestamp. A restart starts a new observation history.
-A failure describes the worker or a substep. The response contains no account,
-bot, run, provider error or message details.
+There is no HTTP authentication. Keep the port private and restrict ingress to
+the collector's monitoring namespace using NetworkPolicy. Never add it to a
+public Service, LoadBalancer, NodePort, HTTPRoute, ingress or NyxID proxy service.
+Do not open `INTERNAL_BIND_ADDR` to monitoring: that listener also hosts sensitive
+replica-dispatch routes. Runtime listener errors are logged; alert on scrape
+failure/no data independently. Metrics stay available during intentional drain
+and are closed when the server scope exits, within the existing shutdown budget.
+Scrapes are not admitted work and cannot delay worker drain.
 
-Scrape every 10 seconds with a three-second timeout. Check the body as well as
-HTTP availability. Page on failed, stale, missing expected signals, or a new
-failure timestamp since the previous scrape. Suppress an intentional drain
-only for the terminating replica. Classify old-version 404s by trusted
-deployment inventory during a rolling upgrade. Continue independent API,
-MongoDB primary, NyxAgent, and CMA checks throughout the rollout. See
-[the public health and readiness contract](HEALTH_READINESS.md).
+| Gauge | Labels | Meaning |
+| --- | --- | --- |
+| `nyxid_job_enabled` | `job` | 1 when configured enabled, otherwise 0. Disabled series are present, not absent. |
+| `nyxid_job_state` | `job,state` | One-hot state: `starting`, `live`, `failed`, `stale`, `disabled`. All five states are always exported; old states become 0. |
+| `nyxid_job_heartbeat_timestamp_seconds` | `job` | Last real worker observation, Unix seconds. |
+| `nyxid_job_last_success_timestamp_seconds` | `job` | Last completed successful pass, including an empty scan. |
+| `nyxid_job_last_failure_timestamp_seconds` | `job` | Last failure, retained after recovery. |
+| `nyxid_draining` | none | 1 only while this process intentionally drains. |
+
+The fixed job names are `turn_sweep`, `schedules`, `channel_polls`,
+`billing_reconcile`, `chain_verify`. These are 46 samples per process. No owner,
+user/run ID, URL, token, error text or request ID is a label. The collector adds
+Pod/environment identity. Unobserved timestamps are **0**, never scrape time.
+Restart resets process-local observations: enabled jobs start as `starting`,
+disabled ones as `disabled`, and all timestamps reset to 0.
+
+JSON and metrics use the same `Jobs::snapshot()` and monotonic 60-second stale
+rule. Scrapes only read memory: no MongoDB, downstream calls, tasks or timestamp
+updates. Scheduled waits emit genuine worker heartbeats every 15 seconds;
+active passes require real progress checkpoints. Intentional deadline-bounded
+waits retain their original deadlines. Heartbeat does not mean a successful pass.
+A billing lease contender can stay live without advancing success. Failed
+substeps and chain-verification failures remain failures until recovery; a
+subsequent scrape cannot recover them or conceal a stopped worker. Drain does
+not rewrite job state and cannot suppress a different replica's alert.
+
+`GET /internal/v1/health/jobs` remains on `INTERNAL_BIND_ADDR` for manual
+troubleshooting with its unchanged JSON contract: `draining`, `jobs`, and per-job
+`status`, `heartbeat_at`, `last_success_at`, `last_failure_at`. Times there are
+RFC 3339 or null. It is not the primary collection chain.
+
+### Platform discovery and access
+
+For a chrono-cd-managed NyxID backend, merge this into the **existing** backend
+service spec (preserve all its other fields):
+
+```json
+{
+  "env": {"METRICS_BIND_ADDR": "0.0.0.0:9091"},
+  "metrics": {"port": 9091, "path": "/metrics"}
+}
+```
+
+chrono-cd renders a private container port, monitoring-namespace ingress rule,
+and the following **Pod template** metadata. Do not add the metrics label to
+the Deployment's immutable selector:
+
+```yaml
+labels:
+  chrono-cd.chrono-ai.fun/metrics: "true"
+annotations:
+  chrono-cd.chrono-ai.fun/metrics-port: "9091"
+  chrono-cd.chrono-ai.fun/metrics-path: /metrics
+```
+
+The renderer is owned by ChronoAIProject/chrono-cd:
+`internal/render/workload.go` (`Deployment`, `ServiceNetworkPolicy`),
+`internal/render/render.go` (discovery keys), `docs/protocol/api.md` (app spec),
+and `deploy/k8s/configmap.yaml` (`CHRONO_CD_MONITORING_NAMESPACE`, default
+`monitoring`). NetworkPolicies are additive: inspect every policy selecting
+these Pods to ensure no broader ingress rule opens 9091.
+
+The effective NyxID production/staging app spec and platform vmagent scrape
+configuration are **external deployment state**, not manifests in this repository.
+The NyxID deployment owner must update the stored backend spec; the platform
+monitoring owner must verify namespace selection, NetworkPolicy/CNI enforcement
+and scrape settings under the rollout tracked by #2279 (and chrono-probe#23).
+The checked-in chrono-cd protocol currently describes **20-second** scrapes;
+that is not evidence of the effective cluster configuration. Configure 10–15
+seconds and timeout at most 3 seconds, saving the actual vmagent config and
+active-target response as evidence. Annotation presence alone is insufficient.
+
+Use Kubernetes Pod discovery with one target per `PodIP:9091`, preserving
+`cluster`, `namespace`, `pod`, `instance`, environment and service identity.
+Deduplicate overlapping discovery jobs by target identity; do not collapse
+separate Pods into a load-balanced business URL or one series. Relabel only the
+named metrics container port, otherwise one Pod with several declared ports
+can be scraped repeatedly after address rewriting.
+
+### Queries and missing-data rules
+
+Examples below assume the collector assigns `service="nyxid"`. Adapt the
+selector to the actual verified labels and retain `cluster, namespace, pod,
+instance` through recording rules. These example thresholds are not installed
+alert routes. With a 15-second scrape and evaluation, `for: 15s` on failed/stale
+leaves notification time within #2279's two-minute budget (stale already waits
+60 seconds); verify the real end-to-end delay in a drill.
+
+Current failed/stale, suppressed only for the same draining replica:
+
+```promql
+(nyxid_job_state{service="nyxid",state=~"failed|stale"} == 1)
+  and on(cluster, namespace, pod, instance, job) (nyxid_job_enabled == 1)
+  and on(cluster, namespace, pod, instance) (nyxid_draining == 0)
+```
+
+A failure recovered between scrapes remains visible for two minutes. Do not
+alert permanently just because a historical failure timestamp is nonzero:
+
+```promql
+(nyxid_job_last_failure_timestamp_seconds{service="nyxid"} > 0)
+  and (time() - nyxid_job_last_failure_timestamp_seconds{service="nyxid"} < 120)
+  and on(cluster, namespace, pod, instance, job) (nyxid_job_enabled == 1)
+  and on(cluster, namespace, pod, instance) (nyxid_draining == 0)
+```
+
+Scrape failure is `up{service="nyxid"} == 0`. Missing job series on an otherwise
+scraped target can be checked for **each fixed job**, using `turn_sweep` here:
+
+```promql
+(up{service="nyxid"} == 1)
+  unless on(cluster, namespace, pod, instance)
+    nyxid_job_enabled{service="nyxid",job="turn_sweep"}
+```
+
+`job` is the application worker name on these metrics. Prometheus also uses
+`job` for its scrape config: configure `honor_labels: true` for this dedicated
+scrape job (or explicitly normalize `exported_job` in collection/recording rules).
+Do not accidentally select a scrape-job label instead of the five worker names.
+Use `service` for selecting NyxID targets.
+
+A completely vanished target is not represented by `up == 0` indefinitely.
+Join an independent, trusted Deployment/Pod inventory with active-target and
+metric presence, comparing **expected Pod identities** and replica counts.
+For example, after adding the same cluster/namespace/service labels to a
+kube-state-metrics Pod inventory:
+
+```promql
+(kube_pod_status_phase{service="nyxid",phase="Running"} == 1)
+  unless on(cluster, namespace, pod) up{service="nyxid"}
+```
+
+Also compare Deployment desired/available counts to that inventory: the query
+alone cannot detect a missing Pod which was never created. Check the complete
+five-job and five-state contract per expected target, not just any one series.
+Use the authoritative terminating/deletion inventory to retire a draining old
+Pod only after its replacement is observed; missing `nyxid_draining` is not 0.
+Old-version 404s/missing series during rollout are incomplete coverage, never
+healthy. Disabled is an explicit present series; absent is missing data.
+
+### Rollout evidence still required
+
+This source change does not claim staging or production collection acceptance.
+Before closing platform integration under #2279, the deployment and monitoring
+owners must save all of the following in that tracking issue:
+
+1. Effective NyxID app spec, rendered Pod metadata/container ports, Deployment
+   selector, public Service/route port lists, all matching NetworkPolicies,
+   actual production/staging namespaces and effective collector configuration.
+2. At least two staging replicas with distinct Pod/instance targets and 46
+   samples each; prove one scrape per Pod and retention of identity labels.
+3. Requests from the monitoring namespace succeed on 9091; an unrelated
+   namespace is denied; public `/metrics` is 404 and no public route forwards
+   9091. Use an actual CNI-enforced test, not YAML inspection alone.
+4. During rollout, new targets appear and removed/old-version targets are
+   accounted for against Deployment/Pod inventory. Save queries for a stopped
+   worker beside a healthy peer, recent recovered failure, disabled job, drain,
+   scrape failure, disappeared target and a missing critical job series.
+5. The failure-to-human drill and Alertmanager route/receiver evidence remain
+   #2279's responsibility. This PR does not establish two-minute notification.
