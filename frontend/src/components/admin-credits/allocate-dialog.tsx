@@ -46,6 +46,7 @@ import { ServiceLimitsEditor } from "./service-limits-editor";
 import { rolloutWarningMessage } from "./credit-grant-visibility";
 
 const defaults: AllocationForm = {
+  allow_org_transfer:false,
   amount: "",
   recurrence: "one_time",
   expiry: { kind: "end_of_period" },
@@ -393,6 +394,30 @@ export function AllocateDialog({
                     ) : null}
                   </>
                 )}
+                <FormField
+                  control={form.control}
+                  name="allow_org_transfer"
+                  render={({ field }) => (
+                    <FormItem className="flex items-center justify-between">
+                      <FormLabel>
+                        {translateUi(
+                          "Allow personal credits to be contributed to organizations",
+                        )}
+                      </FormLabel>
+                      <FormControl>
+                        <Switch
+                          checked={
+                            value.target_kind === "selected_users" &&
+                            (field.value ?? false)
+                          }
+                          disabled={value.target_kind !== "selected_users"}
+                          onCheckedChange={field.onChange}
+                        />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
                 <FormField
                   control={form.control}
                   name="all_services"

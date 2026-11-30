@@ -664,6 +664,18 @@ async fn server_run(cli: Cli) {
     {
         return;
     }
+    let admission = services::key_lifecycle::admit_startup(&db, &config)
+        .await
+        .expect("Key lifecycle startup admission failed");
+    if let Some(signals) = &startup_signals
+        && signals.stop_requested("ring_admitted").await
+    {
+        return;
+    }
+    let initialization =
+        services::key_lifecycle::retirement::Initialization::begin(&db, admission.as_ref())
+            .await
+            .expect("Key lifecycle initialization fence unavailable");
     db::initialize(&db)
         .await
         .expect("Failed to initialize database");
@@ -675,6 +687,10 @@ async fn server_run(cli: Cli) {
         keys.export_new(path)
             .expect("Failed to export existing HMAC keyset");
         tracing::info!("Existing HMAC domain keys exported to a restricted file");
+        initialization
+            .finish(&db)
+            .await
+            .expect("Key lifecycle initialization fence changed");
         return;
     }
     services::platform_help_service::ensure(&db)
@@ -721,6 +737,10 @@ async fn server_run(cli: Cli) {
             .await
             .expect("Failed to backfill platform role memberships");
         run_promote_admin(&db, &email).await;
+        initialization
+            .finish(&db)
+            .await
+            .expect("Key lifecycle initialization fence changed");
         return;
     }
     if let Some(Commands::TelemetryErasure(args)) = post_db_command {
@@ -728,6 +748,10 @@ async fn server_run(cli: Cli) {
             eprintln!("Erasure reconciliation failed: {error}");
             std::process::exit(1);
         }
+        initialization
+            .finish(&db)
+            .await
+            .expect("Key lifecycle initialization fence changed");
         return;
     }
     if let Some(Commands::CleanupOrphans(args)) = post_db_command {
@@ -735,6 +759,10 @@ async fn server_run(cli: Cli) {
             eprintln!("Cleanup failed: {error}");
             std::process::exit(1);
         }
+        initialization
+            .finish(&db)
+            .await
+            .expect("Key lifecycle initialization fence changed");
         return;
     }
 
@@ -1044,11 +1072,12 @@ async fn server_run(cli: Cli) {
     services::personal_erasure_service::ensure_startup_indexes(&db)
         .await
         .expect("late startup indexes failed");
-    let readiness_runtime = services::security_readiness_service::Runtime::new(
+    let mut readiness_runtime = services::security_readiness_service::Runtime::new(
         (*replica_identity).clone(),
         config.security_rollout.clone(),
         services::proxy_service::actor_addressed_policy_required(),
     );
+    readiness_runtime.retirement_cohort = admission.and_then(|a| a.cohort);
     services::security_readiness_service::initialize(readiness_runtime.clone());
     services::security_readiness_service::observe_with_automation(
         &db,
@@ -1057,6 +1086,10 @@ async fn server_run(cli: Cli) {
     )
     .await
     .expect("security replica observation failed");
+    initialization
+        .finish(&db)
+        .await
+        .expect("Key lifecycle initialization fence changed");
     let readiness_db = db.clone();
     let automation_enabled = config.automation_continuation_v2_enabled;
     services::shutdown::process().spawn_worker(async move {
@@ -1681,12 +1714,36 @@ async fn server_run(cli: Cli) {
                 break;
             }
             if let Err(error) =
+                services::platform_entry_receipts::cleanup_expired(&platform_cleanup_state.db, 128)
+                    .await
+            {
+                tracing::warn!(%error, "Native entry receipt cleanup failed");
+            }
+            if services::shutdown::process().is_draining() {
+                break;
+            }
+            if let Err(error) =
                 services::platform_setup_service::expire(&platform_cleanup_state.db).await
             {
                 tracing::warn!(
                     error_code = error.error_code(),
                     "Platform setup expiry sweep failed"
                 );
+            }
+        }
+    });
+
+    let migration_db = services::transaction_service::durable_database(&state.db);
+    services::shutdown::process().spawn_worker(async move {
+        let mut after = None;
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while let Some(_work) = services::shutdown::process().tick(&mut interval).await {
+            if services::mcp_session_storage::migrate_batch(&migration_db, &mut after)
+                .await
+                .is_err()
+            {
+                tracing::warn!("MCP session storage migration will retry");
             }
         }
     });
@@ -1783,6 +1840,42 @@ async fn server_run(cli: Cli) {
                 .await
                 {
                     tracing::warn!("OAuth refresh sweep error: {e}");
+                }
+            }
+        });
+    }
+
+    {
+        let meta_state = state.clone();
+        services::shutdown::process().spawn_worker(async move {
+            let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let Some(_work) = services::shutdown::process().tick(&mut ticks).await else {
+                    break;
+                };
+                if let Err(error) = services::channel_meta_service::sweep(&meta_state).await {
+                    tracing::warn!(
+                        error_code = error.error_code(),
+                        "Meta inbox lifecycle reconciliation deferred"
+                    );
+                }
+            }
+        });
+    }
+
+    {
+        let db = state.db.clone();
+        services::shutdown::process().spawn_worker(async move {
+            let mut ticks = tokio::time::interval(std::time::Duration::from_secs(30));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            while let Some(_work) = services::shutdown::process().tick(&mut ticks).await {
+                if let Err(error) = services::channel_bot_service::sweep_guest_retirement(&db).await
+                {
+                    tracing::warn!(
+                        error_code = error.error_code(),
+                        "Channel guest retirement reconciliation deferred"
+                    );
                 }
             }
         });
@@ -2533,6 +2626,7 @@ fn private_cors(allowed_origins: std::collections::HashSet<axum::http::HeaderVal
             "X-API-Key".parse().unwrap(),
             "X-NyxID-Client".parse().unwrap(),
             "X-NyxID-Client-Version".parse().unwrap(),
+            "X-NyxID-Chat-Capabilities".parse().unwrap(),
             "X-NyxID-Analytics".parse().unwrap(),
             "X-NyxID-Analytics-Account".parse().unwrap(),
             "DNT".parse().unwrap(),
@@ -3300,7 +3394,7 @@ mod tests {
                         .header("Access-Control-Request-Method", "PUT")
                         .header(
                             "Access-Control-Request-Headers",
-                            "content-type,x-nyxid-analytics,x-nyxid-analytics-account,dnt",
+                            "content-type,x-nyxid-analytics,x-nyxid-analytics-account,dnt,x-nyxid-chat-capabilities",
                         )
                         .body(axum::body::Body::empty())
                         .unwrap(),
@@ -3324,6 +3418,7 @@ mod tests {
                 assert!(allowed.contains("x-nyxid-analytics"));
                 assert!(allowed.contains("x-nyxid-analytics-account"));
                 assert!(allowed.contains("dnt"));
+                assert!(allowed.contains("x-nyxid-chat-capabilities"));
             } else {
                 assert!(
                     !response

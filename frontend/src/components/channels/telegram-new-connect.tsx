@@ -11,10 +11,12 @@ import { TelegramNew } from "./telegram-new";
 export function TelegramNewConnect({
   label,
   orgId,
+  expectedOwnerId,
   form,
   fullPage = false,
   stayInPlace = false,
   returnTo,
+  initialRequestId,
   onConnected,
   renderFields,
 }: ChannelBotConnectProps) {
@@ -25,12 +27,14 @@ export function TelegramNewConnect({
   const actor = useAuthStore((state) => state.user?.id);
   const [localRequest, setLocalRequest] = useState<{ actor: string | undefined; id: string | undefined }>();
   const localRequestId = localRequest && localRequest.actor === actor ? localRequest.id : undefined;
-  const requestId = localRequestId ?? (stayInPlace ? undefined : link ? link.telegramRequestId : search.request_id);
+  const requestId = localRequest && localRequest.actor === actor
+    ? localRequest.id
+    : initialRequestId ?? (link ? link.telegramRequestId : stayInPlace ? undefined : search.request_id);
   const configuration = useTelegramNewConfiguration(requestId, false);
   const pending = useIsMutating({ mutationKey: ["telegram-new", actor] }) > 0;
   const saved = configuration.data?.request;
   const request =
-    saved && !["cancelled", "expired"].includes(saved.status)
+    saved && (!expectedOwnerId || saved.owner_user_id === expectedOwnerId) && !["cancelled", "expired"].includes(saved.status)
       ? saved
       : undefined;
   const savedOrgId =
@@ -124,11 +128,12 @@ export function TelegramNewConnect({
           : undefined,
       })}
       <TelegramNew
-        key={actor}
+        key={`${actor}:${expectedOwnerId ?? "any"}`}
         fullPage={fullPage}
         stayInPlace={stayInPlace}
         label={label}
         orgId={orgId}
+        expectedOwnerId={expectedOwnerId}
         requestId={requestId}
         onStarted={saveRequest}
         onCancelled={() => saveRequest()}

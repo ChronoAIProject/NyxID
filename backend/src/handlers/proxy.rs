@@ -34,6 +34,7 @@ use crate::models::service_billing::{BillingMetric, PlatformUsage, ResaleUsage};
 use crate::models::usage_meter::CredentialClass;
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 use crate::mw::auth::{AuthMethod, AuthUser};
+use crate::services::assistant_service_execution::HttpEgressGuard;
 use crate::services::node_ws_manager::{
     NodeProxyFailure, NodeProxyRequest, ProxyResponseType, StreamChunk,
 };
@@ -45,6 +46,7 @@ use crate::services::{
     ws_frame_injector,
 };
 use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
+use crate::turn_trace::{GuestServiceFailure, Stage};
 
 #[path = "proxy_ingress.rs"]
 pub(crate) mod ingress;
@@ -69,6 +71,9 @@ fn proxy_error_telemetry_fields(err: &AppError) -> (u16, u32) {
         AppError::RateLimited => (429, 1005),
         AppError::ServiceConcurrencyLimited => (429, 12600),
         AppError::Internal(_) => (500, 1006),
+        AppError::PoolAttemptTransport(
+            crate::errors::PoolAttemptTransportKind::ResolutionUnavailable,
+        ) => (err.status_code().as_u16(), err.error_code()),
         AppError::DatabaseError(_) => (500, 1007),
         AppError::ValidationError(_) => (400, 1008),
         AppError::NodeNotFound(_) => (404, 8000),
@@ -85,9 +90,11 @@ fn proxy_error_telemetry_fields(err: &AppError) -> (u16, u32) {
         AppError::DurableOperationOutcomeUncertain => (409, 9016),
         AppError::NodeCredentialMissing(_) => (502, 8004),
         AppError::NodeHttpSignatureUnsupported => (502, 8013),
+        AppError::NodeCredentialDestinationMismatch => (403, 8014),
         AppError::WsProxyDownstream(_) => (502, 8005),
         AppError::ClientDisconnected => (499, 8012),
         AppError::WorkspaceDestinationsNotActivated => (503, 12300),
+        AppError::LarkTransferUnavailable => (503, 13500),
         AppError::ApiKeyScopeForbidden(_) => (403, 9000),
         AppError::ApiKeyScopeInactive => (403, 9001),
         AppError::ApiKeyScopeNotFound(_) => (404, 9002),
@@ -103,7 +110,10 @@ fn proxy_error_telemetry_fields(err: &AppError) -> (u16, u32) {
 /// Build metadata for admission after all response borrows have ended.
 /// The resolved service slug must never be a route UUID.
 fn proxy_error_event(resolved_slug: &str, err: &AppError) -> Option<TelemetryEvent> {
-    if matches!(err, AppError::WorkspaceDestinationsNotActivated) {
+    if matches!(
+        err,
+        AppError::WorkspaceDestinationsNotActivated | AppError::LarkTransferUnavailable
+    ) {
         return None;
     }
     let (status, error_code) = proxy_error_telemetry_fields(err);
@@ -521,6 +531,112 @@ struct PreResolved {
     /// auto-connected. This suppresses only the implicit global approval
     /// fallback; explicit per-service policies remain in force.
     is_auto_connected: bool,
+}
+
+/// Exact server-admitted skill package. The ordinary HTTP path still owns
+/// catalog restrictions, approval decisions, concurrency and billing.
+pub(super) async fn channel_guest_skill_download(
+    state: &AppState,
+    mut service: crate::models::downstream_service::DownstreamService,
+    permit: crate::services::channel_guest_access::skills::Permit,
+) -> AppResult<Response> {
+    use crate::services::channel_guest_access::skills;
+    permit.revalidate(&state.db).await?;
+    if service.slug != "ornn-api" || service.service_type != "http" || service.inference.is_some() {
+        return Err(AppError::Forbidden(
+            "Ornn package service unavailable".into(),
+        ));
+    }
+    let key = crate::services::key_service::get_api_key(
+        &state.db,
+        &permit.chat.user_id,
+        &permit.chat.api_key_id,
+    )
+    .await?;
+    let mut auth = Box::pin(crate::mw::auth::api_key_auth_user(
+        &state.db, &key, None, None, None,
+    ))
+    .await?;
+    let live = auth
+        .assistant_chat
+        .take()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    if live.channel_guest.as_ref() != Some(&permit.turn) || live.turn_id != permit.chat.turn_id {
+        return Err(AppError::AssistantTurnRequired);
+    }
+    // Only this exact server-owned catalog route is projected. The verified
+    // chat remains on the permit for live policy, payer and turn checks.
+    auth.allow_all_services = false;
+    auth.allowed_service_ids = vec![service.id.clone()];
+    auth.allow_all_nodes = false;
+    auth.allowed_node_ids.clear();
+    auth.org_agent_access = None;
+    auth.assistant_agent_owner_id = None;
+    auth.execution_permission = None;
+    auth.execution_enrolled = false;
+    auth.approval_owner_user_id = Some(permit.maintainer.clone());
+    auth.assistant_operation_scopes = permit.operation_scopes.clone();
+    auth.assistant_turn_fence = Some(Box::new(permit.chat.turn_fence()));
+    let service_id = service.id.clone();
+    let path = permit.path();
+    permit.check_scope(&service_id)?;
+    let mut request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v1/proxy/{service_id}{path}"))
+        .body(Body::empty())
+        .map_err(|_| AppError::BadRequest("Invalid pinned package path".into()))?;
+    // Server-side preloads can carry only the conversation's version floor.
+    // Bind the capability to the key version verified during reauthentication.
+    let capability = skills::issue(state, &permit, &service, live.key_version)?;
+    let owner = permit.owner.clone();
+    let billing_owner = permit
+        .chat
+        .org_agent_access
+        .as_ref()
+        .and_then(|access| access.channel())
+        .and_then(|channel| channel.guest_payer())
+        .map_or_else(
+            || permit.chat.user_id.clone(),
+            |payer| payer.org_id().to_owned(),
+        );
+    request.extensions_mut().insert(permit);
+    request
+        .extensions_mut()
+        .insert(super::assistant_nyxagent::SERVER_TURN_POLICY);
+    // Use only the configured Ornn origin. Instance and alternate destination
+    // routing, plus any provider credential transforms, have separate authority.
+    service.destination_targets.clear();
+    service.token_exchange_config = None;
+    service.platform_key = None;
+    service.credential_encrypted.clear();
+    let target = super::public_proxy::public_proxy_target(service);
+    Box::pin(execute_proxy_inner(
+        state,
+        &auth,
+        &service_id,
+        &path,
+        request,
+        Some(PreResolved {
+            target,
+            catalog_service_slug: Some("ornn-api".into()),
+            node_id: None,
+            user_service_id: None,
+            has_server_credential: false,
+            master_credential: false,
+            require_identity_assertion: false,
+            credential_source: None,
+            effective_owner_id: owner,
+            billing_owner_id: Some(billing_owner),
+            is_auto_connected: false,
+        }),
+        TargetMode::CallerAddressed,
+        vec![(
+            skills::CAPABILITY_HEADER.into(),
+            capability.as_str().to_owned(),
+        )],
+        &mut String::new(),
+    ))
+    .await
 }
 
 /// Return the persisted owner of an exact UserService for a shared turn.
@@ -1522,7 +1638,8 @@ fn pool_attempt_evidence(
         crate::errors::PoolAttemptTransportKind::NodeAfterDispatch => {
             crate::services::pool_failover::AttemptEvidence::NodeTransportAfterDispatch
         }
-        crate::errors::PoolAttemptTransportKind::AfterDispatch => {
+        crate::errors::PoolAttemptTransportKind::AfterDispatch
+        | crate::errors::PoolAttemptTransportKind::ResolutionUnavailable => {
             crate::services::pool_failover::AttemptEvidence::TransportAfterDispatch
         }
     })
@@ -1730,6 +1847,13 @@ async fn proxy_request_through_pool(
     resolved_slug: &mut String,
     pool: crate::models::service_pool::ServicePool,
 ) -> AppResult<Response> {
+    if auth_user
+        .assistant_chat
+        .as_deref()
+        .is_some_and(|chat| chat.channel_guest.is_some())
+    {
+        return Err(crate::services::channel_guest_access::policy::denied());
+    }
     if request.method() == Method::CONNECT || is_ws_upgrade_request(&request) {
         return Err(AppError::BadRequest(
             "service pool failover does not support WebSocket or CONNECT requests".to_string(),
@@ -2472,6 +2596,12 @@ async fn proxy_request_by_selected_member(
     };
     if let Some(mut resolved) = resolved {
         let mut request = request;
+        if let Some(transfer) = request
+            .extensions()
+            .get::<crate::services::zoho_lark_transfer::provider::ExactRequest>(
+        ) {
+            transfer.verify_resolution(&resolved)?;
+        }
         if let Some(exact) = exact {
             let pool_id = exact.selection.pool_id.clone();
             resolved.pool_selection = Some(exact.selection);
@@ -2555,6 +2685,24 @@ async fn proxy_request_by_selected_member(
 
 // Construct and box each dispatch future outside the routing poll frame.
 // This also avoids reserving unused pool/legacy futures during exact selection.
+pub(crate) fn proxy_request_by_slug_boxed<'a>(
+    state: &'a AppState,
+    auth_user: &'a AuthUser,
+    slug: &'a str,
+    path: &'a str,
+    request: Request<Body>,
+    resolved_slug: &'a mut String,
+) -> futures::future::BoxFuture<'a, AppResult<Response>> {
+    Box::pin(proxy_request_by_slug_inner(
+        state,
+        auth_user,
+        slug,
+        path,
+        request,
+        resolved_slug,
+    ))
+}
+
 pub(crate) async fn proxy_request_by_slug_inner(
     state: &AppState,
     auth_user: &AuthUser,
@@ -3147,6 +3295,7 @@ async fn build_pre_resolved_node_route(
     user_id: &str,
     service_id: &str,
     explicit_node_id: Option<&str>,
+    allow_fallback: bool,
 ) -> AppResult<Option<node_routing_service::NodeRoute>> {
     let Some(explicit_node_id) = explicit_node_id else {
         return Ok(None);
@@ -3164,16 +3313,20 @@ async fn build_pre_resolved_node_route(
     )
     .await?;
 
-    let fallback_node_ids: Vec<String> = node_routing_service::list_dispatchable_binding_node_ids(
-        &state.db,
-        user_id,
-        service_id,
-        state.node_ws_manager.as_ref(),
-    )
-    .await?
-    .into_iter()
-    .filter(|node_id| node_id != explicit_node_id)
-    .collect();
+    let fallback_node_ids: Vec<String> = if allow_fallback {
+        node_routing_service::list_dispatchable_binding_node_ids(
+            &state.db,
+            user_id,
+            service_id,
+            state.node_ws_manager.as_ref(),
+        )
+        .await?
+        .into_iter()
+        .filter(|node_id| node_id != explicit_node_id)
+        .collect()
+    } else {
+        Vec::new()
+    };
 
     if !primary_dispatchable && fallback_node_ids.is_empty() {
         primary_dispatchable = crate::services::node_dispatch::NodeHandover::wait_recent_release(
@@ -3344,6 +3497,13 @@ async fn preflight_proxy_deny_before_resolution(
     .await?;
 
     if denied {
+        if auth_user
+            .assistant_chat
+            .as_deref()
+            .is_some_and(|chat| chat.is_org_channel_guest())
+        {
+            GuestServiceFailure::ApprovalDenied.record(Stage::Proxy, Some(403));
+        }
         crate::services::assistant_model_observer::denied_before_resolution(
             state,
             auth_user,
@@ -3623,18 +3783,33 @@ async fn resolve_proxy_execution_inner(
         effective_owner_for_approval = Some(pre.effective_owner_id.clone());
         effective_billing_owner_id = pre.billing_owner_id;
         is_auto_connected_for_approval = pre.is_auto_connected;
+        let transfer = request
+            .extensions()
+            .get::<crate::services::zoho_lark_transfer::provider::ExactRequest>();
         // New UserService path: target already resolved.
         // Use the resolved service's effective owner (the org's user_id
         // for org-routed calls, the actor for personal) when looking up
         // the node fallback list, so the failover candidates reflect
         // the org's bindings rather than just the actor's personal ones.
-        let mut node_route = build_pre_resolved_node_route(
-            state,
-            &pre.effective_owner_id,
-            service_id,
-            pre.node_id.as_deref(),
-        )
-        .await?;
+        let mut node_route = if request
+            .extensions()
+            .get::<crate::services::channel_guest_access::skills::Permit>()
+            .is_some()
+        {
+            None
+        } else {
+            build_pre_resolved_node_route(
+                state,
+                &pre.effective_owner_id,
+                service_id,
+                pre.node_id.as_deref(),
+                transfer.is_none(),
+            )
+            .await?
+        };
+        if let Some(transfer) = transfer {
+            transfer.pin_node_route(node_route.as_mut())?;
+        }
 
         if crate::services::credential_verification::checking() && node_route.is_some() {
             return Err(AppError::Conflict(
@@ -4174,6 +4349,10 @@ async fn execute_resolved_proxy_inner<'a>(
     >,
 ) -> AppResult<ProxyExecutionPhase<'a>> {
     let permission_ingress = request.extensions().get::<PermissionIngress>().cloned();
+    let exact_transfer = request
+        .extensions()
+        .get::<crate::services::zoho_lark_transfer::provider::ExactRequest>()
+        .cloned();
     let invocation_diagnostic_target = request
         .extensions()
         .get::<super::invocation_diagnostics::Target>()
@@ -4182,10 +4361,18 @@ async fn execute_resolved_proxy_inner<'a>(
         .extensions()
         .get::<super::invocation_diagnostics::DiagnosticProbe>()
         .is_some();
+    let publication_dispatch = request
+        .extensions()
+        .get::<crate::services::agent_skill_service::PublicationDispatch>()
+        .cloned();
     let ornn_preflight = request
         .extensions()
         .get::<super::agent_skills::OrnnSkillPreflight>()
         .is_some();
+    let channel_guest_skill = request
+        .extensions()
+        .get::<crate::services::channel_guest_access::skills::Permit>()
+        .cloned();
     let permission_bound =
         auth_user.api_key_purpose == crate::models::api_key::ApiKeyPurpose::PermissionBound;
     let model_request = request
@@ -4281,10 +4468,11 @@ async fn execute_resolved_proxy_inner<'a>(
         crate::services::assistant_service_execution::HttpProjection::for_machine(
             machine_ingress.as_ref(),
         );
+    assistant_projection.archive_leg = exact_transfer.is_some();
     assistant_projection.skill_read = request
         .extensions()
         .get::<super::agent_skills::OrnnSkillRead>()
-        .is_some();
+        .cloned();
     if machine_git {
         let git = machine_ingress
             .as_ref()
@@ -4556,7 +4744,10 @@ async fn execute_resolved_proxy_inner<'a>(
             &billing_resolution_user_id,
             billing_resource_owner_id,
             credential_class,
-            auth_user.org_agent_access.as_deref(),
+            channel_guest_skill
+                .as_ref()
+                .and_then(|permit| permit.chat.org_agent_access.as_deref())
+                .or(auth_user.org_agent_access.as_deref()),
         )
         .await
         .inspect_err(|error| request_audit.admission_error(error))?;
@@ -4618,7 +4809,12 @@ async fn execute_resolved_proxy_inner<'a>(
     {
         billing_ctx = billing_ctx.with_platform_model_orchestration(proof);
     }
-    billing_ctx = billing_ctx.with_assistant_payer(auth_user.assistant_chat.as_deref());
+    billing_ctx = billing_ctx.with_assistant_payer(
+        channel_guest_skill
+            .as_ref()
+            .map(|permit| &permit.chat)
+            .or(auth_user.assistant_chat.as_deref()),
+    );
     billing_ctx = billing_ctx.with_assistant_provenance(
         auth_user.assistant_turn_fence.is_some(),
         nyxagent_admission,
@@ -4629,6 +4825,14 @@ async fn execute_resolved_proxy_inner<'a>(
             is_ws_candidate,
         ),
     );
+    if let Some(identity) = request
+        .extensions()
+        .get::<crate::models::usage_meter::TurnUsageIdentity>()
+        && billing_ctx.billing_owner_id == auth_user.user_id.to_string()
+    {
+        billing_ctx.turn_usage = Some(Box::new(identity.clone()));
+        billing_ctx = billing_ctx.with_assistant_provenance(false, true, false);
+    }
     // Only the signed gateway handler can install this extension. Ordinary
     // request headers/body cannot author Machine billing identity.
     billing_ctx.machine_usage = request
@@ -4656,7 +4860,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 .await
                 .inspect_err(|error| request_audit.admission_error(error))?
         };
-    let billing_ctx = billing_ctx.with_operation(priced_operation.as_deref());
+    let mut billing_ctx = billing_ctx.with_operation(priced_operation.as_deref());
 
     // === Request Decomposition ===
     // Extract method, query, headers BEFORE body consumption.
@@ -4671,6 +4875,9 @@ async fn execute_resolved_proxy_inner<'a>(
         .query()
         .map(strip_internal_query_params)
         .filter(|q| !q.is_empty());
+    if let Some(transfer) = &exact_transfer {
+        transfer.verify_target(&target, &method, path, query.as_deref())?;
+    }
     let mut all_headers = request.headers().clone();
     let durable_grant_id = single_system_header(
         &all_headers,
@@ -4785,6 +4992,10 @@ async fn execute_resolved_proxy_inner<'a>(
         .assistant_chat
         .as_deref()
         .is_some_and(|chat| chat.guest || chat.confirmation_policy.is_some());
+    let org_channel_guest = auth_user
+        .assistant_chat
+        .as_deref()
+        .is_some_and(|chat| chat.is_org_channel_guest());
     if operation_scoped {
         crate::services::agent_operation_scope_service::validate_target(&target, method.as_str())?;
     }
@@ -4796,6 +5007,9 @@ async fn execute_resolved_proxy_inner<'a>(
             &body_bytes,
         )
     {
+        if org_channel_guest {
+            GuestServiceFailure::GuestOperationDenied.record(Stage::Proxy, Some(403));
+        }
         return Err(AppError::ApiKeyScopeForbidden(
             "Operation scopes, guest and webhook calls forbid method overrides".into(),
         ));
@@ -4804,6 +5018,63 @@ async fn execute_resolved_proxy_inner<'a>(
         Some(crate::services::proxy_authorization::CanonicalPath::from_mcp_built(path)?)
     } else {
         crate::services::proxy_authorization::CanonicalPath::from_mcp_built(path).ok()
+    };
+    use crate::services::channel_guest_access::{guest_tools, policy as guest_data_policy};
+    let channel_guest_chat = auth_user
+        .assistant_chat
+        .as_deref()
+        .filter(|chat| chat.channel_guest.is_some());
+    let mut channel_guest_sheets = if let Some(chat) = channel_guest_chat {
+        let model_transport = !is_ws_candidate
+            && !shared_connect
+            && !is_pool_attempt
+            && node_route.is_none()
+            && target.service.inference.is_some()
+            && guest_tools::stateless_model_request(
+                &method,
+                path,
+                query.as_deref(),
+                &all_headers,
+                &body_bytes,
+            );
+        if channel_guest_skill.is_some() || model_transport {
+            None
+        } else {
+            if is_ws_candidate
+                || shared_connect
+                || streaming_body.is_some()
+                || is_pool_attempt
+                || pool_authority.is_some()
+                || node_route.is_some()
+                || !has_server_credential
+                || permission_ingress.is_some()
+                || durable_grant_id.is_some()
+                || durable_operation_id.is_some()
+            {
+                return Err(guest_data_policy::denied());
+            }
+            let content_type = single_system_header(&all_headers, "content-type")?;
+            let authorized = Box::pin(guest_tools::authorize_sheets(
+                &state.db,
+                chat,
+                guest_tools::SheetsRequest {
+                    catalog_slug: catalog_service_slug.as_deref(),
+                    connection_id: resolved_user_service_id.as_deref(),
+                    target: &target,
+                    method: &method,
+                    path: operation_path
+                        .as_ref()
+                        .ok_or_else(guest_data_policy::denied)?,
+                    query: query.as_deref(),
+                    body: &body_bytes,
+                    content_type: content_type.as_deref(),
+                },
+            ))
+            .await?;
+            Some(authorized)
+        }
+    } else {
+        None
     };
     if let (true, Some(canonical)) = (operation_scoped, operation_path.as_ref()) {
         // Check the bytes that will be sent: the stream-usage normalization
@@ -4827,39 +5098,53 @@ async fn execute_resolved_proxy_inner<'a>(
             all_headers
                 .get(axum::http::header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok()),
-        )?;
-    }
-    let operation_guest = box_proxy_future(|| {
-        crate::services::agent_operation_scope_service::check_non_mcp_context(
-            &state.db,
-            auth_user,
-            operation_scoped,
-            operation_scope_id,
-            operation_catalog_id,
-            method.as_str(),
-            operation_path.as_ref(),
-            crate::services::agent_operation_scope_service::GuestHttpContext {
-                catalog_slug: catalog_service_slug.as_deref(),
-                query: query.as_deref(),
-                websocket: is_ws_candidate,
-                // The webhook floor runs before assistant selection/consent.
-                // Give it the same closed inference classification; a bare POST
-                // without a catalog endpoint row is otherwise treated as a write.
-                // This changes only that floor, never grants or guest authority.
-                stateless_model: auth_user.assistant_chat.as_deref().is_some_and(|chat| {
-                    chat.confirmation_policy.is_some() && !chat.guest && chat.turn_live
-                }) && !is_ws_candidate
-                    && method == Method::POST
-                    && target.service.inference.is_some()
-                    && serde_json::from_slice(&body_bytes).is_ok_and(|body| {
-                        crate::services::assistant_service_execution::stateless_inference(
-                            path, &body,
-                        )
-                    }),
-            },
         )
-    })
-    .await?;
+        .inspect_err(|error| {
+            if org_channel_guest && matches!(error, AppError::ApiKeyScopeForbidden(_)) {
+                GuestServiceFailure::GuestOperationDenied.record(Stage::Proxy, Some(403));
+            }
+        })?;
+    }
+    let operation_guest = if channel_guest_skill.is_some() {
+        true
+    } else {
+        box_proxy_future(|| {
+            crate::services::agent_operation_scope_service::check_non_mcp_context(
+                &state.db,
+                auth_user,
+                operation_scoped,
+                operation_scope_id,
+                operation_catalog_id,
+                method.as_str(),
+                operation_path.as_ref(),
+                crate::services::agent_operation_scope_service::GuestHttpContext {
+                    catalog_slug: catalog_service_slug.as_deref(),
+                    query: query.as_deref(),
+                    websocket: is_ws_candidate,
+                    // The webhook floor runs before assistant selection/consent.
+                    // Give it the same closed inference classification; a bare POST
+                    // without a catalog endpoint row is otherwise treated as a write.
+                    // This changes only that floor, never grants or guest authority.
+                    stateless_model: auth_user.assistant_chat.as_deref().is_some_and(|chat| {
+                        chat.confirmation_policy.is_some() && !chat.guest && chat.turn_live
+                    }) && !is_ws_candidate
+                        && method == Method::POST
+                        && target.service.inference.is_some()
+                        && serde_json::from_slice(&body_bytes).is_ok_and(|body| {
+                            crate::services::assistant_service_execution::stateless_inference(
+                                path, &body,
+                            )
+                        }),
+                },
+            )
+        })
+        .await
+        .inspect_err(|error| {
+            if org_channel_guest && matches!(error, AppError::ApiKeyScopeForbidden(_)) {
+                GuestServiceFailure::GuestOperationDenied.record(Stage::Proxy, Some(403));
+            }
+        })?
+    };
 
     if operation_guest {
         crate::services::agent_operation_scope_service::validate_target(&target, method.as_str())?;
@@ -4880,7 +5165,7 @@ async fn execute_resolved_proxy_inner<'a>(
     let mut operation = operation_descriptor::build_http_descriptor(
         &method_str,
         path,
-        if body_bytes.is_empty() {
+        if exact_transfer.is_some() || body_bytes.is_empty() {
             None
         } else {
             Some(body_bytes.as_ref())
@@ -4978,6 +5263,7 @@ async fn execute_resolved_proxy_inner<'a>(
         // invocation. It must never author or dispatch a new execution
         // permission proposal before the legacy approval guard below runs.
         && !invocation_diagnostic_probe
+        && channel_guest_sheets.is_none()
         && !is_ws_candidate
         && !shared_connect
         && streaming_body.is_none()
@@ -5148,22 +5434,39 @@ async fn execute_resolved_proxy_inner<'a>(
         .as_deref()
         .unwrap_or(&approval_owner_user_id);
     let approval_requester_id = auth_user.approval_requester_id();
-    let (approval_outcome, approval_auto) = box_proxy_future(|| {
-        crate::services::execution_permission_dispatch::approval(
-            auth_user.execution_permission.as_ref(),
-            &state.db,
-            &approval_owner_user_id,
-            service_owner_for_approval,
-            service_id,
-            &operation,
-            auth_user.approval_requester_type(),
-            &approval_requester_id,
-            auth_user.auth_method == crate::mw::auth::AuthMethod::Session,
-            is_auto_connected_for_approval,
-            auth_user.assistant_chat.as_deref(),
+    let (approval_outcome, approval_auto) = if let Some(permit) = &channel_guest_skill {
+        (
+            crate::services::approval_service::evaluate_channel_skill_read(
+                &state.db,
+                &permit.maintainer,
+                &permit.owner,
+                service_id,
+                &operation,
+                &permit.turn.bot_id,
+                permit.all_requests_approved,
+            )
+            .await?,
+            None,
         )
-    })
-    .await?;
+    } else {
+        box_proxy_future(|| {
+            crate::services::execution_permission_dispatch::approval(
+                auth_user.execution_permission.as_ref(),
+                &state.db,
+                &approval_owner_user_id,
+                service_owner_for_approval,
+                service_id,
+                resolved_user_service_id.as_deref(),
+                &operation,
+                auth_user.approval_requester_type(),
+                &approval_requester_id,
+                auth_user.auth_method == crate::mw::auth::AuthMethod::Session,
+                is_auto_connected_for_approval,
+                auth_user.assistant_chat.as_deref(),
+            )
+        })
+        .await?
+    };
 
     let approval_outcome = crate::services::execution_permission_dispatch::approval_outcome(
         auth_user.execution_permission.as_ref(),
@@ -5181,9 +5484,28 @@ async fn execute_resolved_proxy_inner<'a>(
         );
 
     crate::services::agent_operation_scope_service::check_guest_approval(
-        operation_guest,
+        (operation_guest || channel_guest_sheets.is_some()) && channel_guest_skill.is_none(),
         &approval_outcome,
-    )?;
+    )
+    .inspect_err(|_| {
+        if org_channel_guest {
+            let reason = if matches!(approval_outcome, approval_service::ApprovalOutcome::Denied) {
+                GuestServiceFailure::ApprovalDenied
+            } else {
+                GuestServiceFailure::ApprovalRequired
+            };
+            reason.record(Stage::Proxy, Some(403));
+        }
+    })?;
+    if let Some(authorized) = &mut channel_guest_sheets {
+        authorized.approval = Some(guest_tools::SheetsApproval {
+            actor: approval_owner_user_id.clone(),
+            owner: service_owner_for_approval.to_owned(),
+            catalog: service_id.to_owned(),
+            descriptor: operation.clone(),
+            auto_connected: is_auto_connected_for_approval,
+        });
+    }
     let durable_candidate = scheduled_api_key_id.is_some();
     let enforce_approval = match &approval_outcome {
         approval_service::ApprovalOutcome::Allowed { required } => {
@@ -5243,6 +5565,12 @@ async fn execute_resolved_proxy_inner<'a>(
                 "Diagnostic probe skipped: approval required".to_string(),
             ));
         }
+        approval_service::ApprovalOutcome::NeedsApproval(_) if channel_guest_skill.is_some() => {
+            request_audit.denied(403);
+            return Err(AppError::Forbidden(
+                "The attached skill read requires approval".into(),
+            ));
+        }
         approval_service::ApprovalOutcome::NeedsApproval(pending) => {
             request_audit.model_approval_required();
             crate::services::assistant_model_observer::before_approval_request(None)
@@ -5265,6 +5593,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 &operation,
                 pending.resolution.grant_scope.clone(),
             );
+            request_operation.org_policy = pending.resolution.policy_stamp();
             request_operation.assistant_group =
                 crate::services::org_group_service::approval_binding(
                     &state.db,
@@ -5519,6 +5848,19 @@ async fn execute_resolved_proxy_inner<'a>(
     };
     let caller_bearer = caller_token.filter(|_| forward_bearer);
 
+    if let Some(prepared) = pool_accounting
+        .as_ref()
+        .and_then(|ctx| ctx.prepared_chat.as_ref())
+    {
+        billing_ctx.set_requested_model(prepared.requested_model.as_deref());
+    } else if is_ws {
+        let model = url::form_urlencoded::parse(caller_uri.query().unwrap_or_default().as_bytes())
+            .find(|(name, _)| name == "model")
+            .map(|(_, value)| value);
+        billing_ctx.set_requested_model(model.as_deref());
+    } else {
+        billing_ctx.capture_requested_model(&body_bytes);
+    }
     let body = if body_bytes.is_empty() {
         None
     } else {
@@ -5583,6 +5925,11 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     };
 
+    if exact_transfer.is_some() && !delegated.is_empty() {
+        return Err(AppError::Forbidden(
+            "Attachment transfers require the exact selected connection credentials".into(),
+        ));
+    }
     proxy_service::validate_ifttt_delegation(&target, &delegated)?;
 
     // Build identity headers before the node/direct split so both proxy paths
@@ -5729,7 +6076,8 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     }
 
-    let capture_usage = should_capture_llm_usage(&target.service, platform_metric);
+    let capture_usage =
+        exact_transfer.is_none() && should_capture_llm_usage(&target.service, platform_metric);
     let read_usage = capture_usage || model_request.is_some();
     let mut has_operation_headers = !extra_outbound_headers.is_empty();
     if read_usage && !is_pool_attempt && !is_ws && !shared_connect {
@@ -5781,6 +6129,11 @@ async fn execute_resolved_proxy_inner<'a>(
 
     let mut billing_ctx = billing_ctx.with_request_body(body.as_deref());
     billing_ctx.pool_attempt = pool_accounting.as_ref().map(|ctx| ctx.metadata.clone());
+    if let Some(dispatch) = &publication_dispatch {
+        // Admission and approval have finished. Fence the owner, invocation and
+        // exact lease before reserving funds or handing the ZIP to a transport.
+        dispatch.begin().await?;
+    }
     if crate::services::telnyx_platform_service::contract(&target.service).is_some() {
         // Scheduled writes require a separate durable-grant lifecycle. Reject
         // unsupported execution surfaces before either billing or dispatch.
@@ -5811,6 +6164,9 @@ async fn execute_resolved_proxy_inner<'a>(
                 ),
             )?;
         destination_audit.dispatch();
+        if let Some(dispatch) = &publication_dispatch {
+            dispatch.transport_attempt(true);
+        }
         let managed = crate::services::telnyx_platform_service::execute(
             &state.db,
             state.billing.clone(),
@@ -6171,7 +6527,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     &extra_outbound_headers,
                 )?;
                 // Build base node request (will be cloned for failover retries)
-                let node_request = NodeProxyRequest {
+                let mut node_request = NodeProxyRequest {
                     target_id: target.target_id.clone(),
                     request_id: uuid::Uuid::new_v4().to_string(),
                     service_id: service_id.to_string(),
@@ -6183,6 +6539,9 @@ async fn execute_resolved_proxy_inner<'a>(
                     headers: (prepared.headers),
                     body: body.as_ref().map(|b| b.to_vec()),
                 };
+                if let Some(transfer) = &exact_transfer {
+                    transfer.pin_node_request(&mut node_request)?;
+                }
 
                 // Try primary node, then fallbacks
                 let all_node_ids: Vec<&str> = std::iter::once(node_route.node_id.as_str())
@@ -6246,7 +6605,7 @@ async fn execute_resolved_proxy_inner<'a>(
                         None
                     };
 
-                    if target.target_id.is_some()
+                    if node_request.target_id.is_some()
                         && let Err(error) = state
                             .node_ws_manager
                             .require_http_signature_v2(node_id, signing_secret.is_some())
@@ -6340,8 +6699,8 @@ async fn execute_resolved_proxy_inner<'a>(
                         )
                         .await?;
                     }
-                    if let Some(guard) =
-                        crate::services::assistant_service_execution::HttpEgressGuard::for_proxy(
+                    let guard = HttpEgressGuard::with_skill_read(
+                        HttpEgressGuard::for_proxy(
                             assistant_decision.admission.as_ref(),
                             machine_ingress.as_ref(),
                             &state.db,
@@ -6350,15 +6709,34 @@ async fn execute_resolved_proxy_inner<'a>(
                             method.as_str(),
                             path,
                         )
-                        .or_else(|| crate::services::assistant_service_execution::HttpEgressGuard::model_observation_only(model_request.as_ref()))
-                        .map(|guard| {
-                            guard
-                                .observed(model_request.as_ref())
-                                .projected(&assistant_projection)
-                                .routed(Some(node_route))
-                        })
+                        .or_else(|| {
+                            HttpEgressGuard::model_observation_only(model_request.as_ref())
+                        }),
+                        &state.db,
+                        auth_user,
+                        &assistant_projection,
+                        resolved_user_service_id.as_deref(),
+                        method.as_str(),
+                        path,
+                    )
+                    .map(|guard| {
+                        guard
+                            .observed(model_request.as_ref())
+                            .projected(&assistant_projection)
+                            .routed(Some(node_route))
+                    });
+                    let transfer_guard = HttpEgressGuard::with_zoho_lark_transfer(
+                        guard,
+                        exact_transfer.as_ref(),
+                        state,
+                        auth_user,
+                    );
+                    if let Some(guard) = &transfer_guard
                         && let Err(error) = guard.revalidate().await
                     {
+                        if !had_dispatched_failure && let Some(transfer) = &exact_transfer {
+                            transfer.reject_before_dispatch();
+                        }
                         if let Some(reservation) = durable_reservation.as_ref() {
                             durable_operation_grant_service::mark_send_rejected(
                                 &state.db,
@@ -6376,7 +6754,8 @@ async fn execute_resolved_proxy_inner<'a>(
                             .await?;
                         return Err(error);
                     }
-                    let single_node_dispatch = durable_reservation.is_some()
+                    let single_node_dispatch = exact_transfer.is_some()
+                        || durable_reservation.is_some()
                         || target
                             .execution_permission
                             .as_ref()
@@ -6439,6 +6818,9 @@ async fn execute_resolved_proxy_inner<'a>(
                             return Err(error);
                         }
                     }
+                    if let Some(dispatch) = &publication_dispatch {
+                        dispatch.transport_attempt(true);
+                    }
                     let result = if let Some(upload) = streaming_body.take() {
                         let headers = std::mem::take(&mut attempt_request.headers);
                         let mut parameters = crate::crypto::secret_json::SecretJson(
@@ -6483,14 +6865,52 @@ async fn execute_resolved_proxy_inner<'a>(
                     } else {
                         state
                             .node_dispatch
-                            .send_proxy_request_classified(
+                            .send_proxy_request_classified_guarded(
                                 node_id,
                                 attempt_request,
                                 signing_secret.as_ref().map(|secret| secret.as_slice()),
                                 billing_egress_permit,
+                                transfer_guard.as_ref(),
                             )
                             .await
                     };
+                    if let Err(failure) = &result
+                        && !failure.dispatched
+                        && !had_dispatched_failure
+                        && let Some(transfer) = &exact_transfer
+                    {
+                        transfer.reject_before_dispatch();
+                    }
+                    if let (Some(dispatch), Err(failure)) = (&publication_dispatch, &result)
+                        && !failure.dispatched
+                        && !had_dispatched_failure
+                    {
+                        dispatch.transport_attempt(false);
+                    }
+                    if matches!(&result, Err(failure) if matches!(failure.error, AppError::NodeCredentialDestinationMismatch))
+                    {
+                        destination_audit.denied();
+                        if let Some(permit) = &target.execution_permission {
+                            permit.node_not_sent().await?;
+                        }
+                        if let Some(reservation) = &durable_reservation {
+                            durable_operation_grant_service::mark_pre_dispatch_rejected(
+                                &state.db,
+                                reservation,
+                                "node credential destination refused",
+                            )
+                            .await;
+                        }
+                        state
+                            .billing
+                            .reject_before_send(
+                                &metered,
+                                "node_credential_destination_mismatch",
+                                had_dispatched_failure,
+                            )
+                            .await?;
+                        return Err(AppError::NodeCredentialDestinationMismatch);
+                    }
                     if let Err(failure) = &result
                         && !failure.dispatched
                         && !matches!(failure.error, AppError::NodeCredentialMissing(_))
@@ -6959,7 +7379,10 @@ async fn execute_resolved_proxy_inner<'a>(
                                     err
                                 });
                             }
-                            if stream_upload || !should_retry_node_failure(&method, dispatched) {
+                            if exact_transfer.is_some()
+                                || stream_upload
+                                || !should_retry_node_failure(&method, dispatched)
+                            {
                                 emit_preheader_diagnostics(
                                     exchange_started_at,
                                     target_admission_ms,
@@ -7207,6 +7630,9 @@ async fn execute_resolved_proxy_inner<'a>(
             // Convert axum HeaderMap to reqwest HeaderMap
             let mut reqwest_headers = reqwest::header::HeaderMap::new();
             for (name, value) in all_headers.iter() {
+                if channel_guest_sheets.is_some() && *name != axum::http::header::CONTENT_TYPE {
+                    continue;
+                }
                 if let Ok(reqwest_name) =
                     reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes())
                     && let Ok(reqwest_value) =
@@ -7341,8 +7767,8 @@ async fn execute_resolved_proxy_inner<'a>(
                     durable_operation_grant_service::mark_dispatched(&state.db, reservation, None)
                         .await?;
                 }
-                if let Some(guard) =
-                    crate::services::assistant_service_execution::HttpEgressGuard::for_proxy(
+                let guard = HttpEgressGuard::with_skill_read(
+                    HttpEgressGuard::for_proxy(
                         assistant_decision.admission.as_ref(),
                         machine_ingress.as_ref(),
                         &state.db,
@@ -7351,13 +7777,23 @@ async fn execute_resolved_proxy_inner<'a>(
                         method.as_str(),
                         path,
                     )
-                    .or_else(|| crate::services::assistant_service_execution::HttpEgressGuard::model_observation_only(model_request.as_ref()))
-                        .map(|guard| {
-                        guard
-                            .observed(model_request.as_ref())
-                            .projected(&assistant_projection)
-                            .routed(node_route.as_ref())
-                    })
+                    .or_else(|| HttpEgressGuard::model_observation_only(model_request.as_ref())),
+                    &state.db,
+                    auth_user,
+                    &assistant_projection,
+                    resolved_user_service_id.as_deref(),
+                    method.as_str(),
+                    path,
+                )
+                .map(|guard| {
+                    guard
+                        .observed(model_request.as_ref())
+                        .projected(&assistant_projection)
+                        .routed(node_route.as_ref())
+                });
+                let guard =
+                    HttpEgressGuard::with_channel_guest(guard, &state.db, channel_guest_chat, None);
+                if let Some(guard) = guard
                     && let Err(error) = guard.revalidate().await
                 {
                     if let Some(reservation) = durable_reservation.as_ref() {
@@ -7376,6 +7812,9 @@ async fn execute_resolved_proxy_inner<'a>(
                 }
                 mark_pool_attempt_dispatched(pool_dispatch_state.as_ref());
                 destination_audit.dispatch();
+                if let Some(dispatch) = &publication_dispatch {
+                    dispatch.transport_attempt(true);
+                }
                 let response_result = until_client_disconnect(
                     &downstream_cancellation,
                     box_proxy_future(|| {
@@ -7492,6 +7931,25 @@ async fn execute_resolved_proxy_inner<'a>(
                 return observe_model_response(model_request, path, response).await;
             }
 
+            if let Some(permit) = &channel_guest_skill {
+                let result = async {
+                    permit.revalidate(&state.db).await?;
+                    crate::services::channel_guest_access::skills::revalidate_catalog(
+                        &state.db,
+                        &target.service,
+                    )
+                    .await?;
+                    permit.require_approved(&state.db, service_id).await
+                }
+                .await;
+                if let Err(error) = result {
+                    state
+                        .billing
+                        .reject_before_send(&metered, "assistant_authority_changed", false)
+                        .await?;
+                    return Err(error);
+                }
+            }
             // Reuse the shared reqwest::Client from AppState for connection pooling.
             if resolved_user_service_id.is_none()
                 && let Some(job) = machine_ingress.as_ref().and_then(|i| i.assistant_job_id())
@@ -7560,6 +8018,12 @@ async fn execute_resolved_proxy_inner<'a>(
                     path,
                     query.as_deref(),
                     assistant_decision.admission.is_some()
+                        && (assistant_projection.skill_read.is_none()
+                            || auth_user.assistant_chat.as_ref().is_some_and(|chat| {
+                                !chat.guest
+                                    && chat.is_orchestrator()
+                                    && chat.org_agent_access.is_none()
+                            }))
                         && node_route.is_none()
                         && !is_ws
                         && streaming_body.is_none()
@@ -7602,8 +8066,8 @@ async fn execute_resolved_proxy_inner<'a>(
             destination_audit.dispatch();
             let target_admission_ms = elapsed_ms(exchange_started_at);
             let downstream_started_at = std::time::Instant::now();
-            let egress_guard =
-                crate::services::assistant_service_execution::HttpEgressGuard::for_proxy(
+            let egress_guard = HttpEgressGuard::with_skill_read(
+                HttpEgressGuard::for_proxy(
                     assistant_decision.admission.as_ref(),
                     machine_ingress.as_ref(),
                     &state.db,
@@ -7612,13 +8076,32 @@ async fn execute_resolved_proxy_inner<'a>(
                     method.as_str(),
                     path,
                 )
-                .or_else(|| crate::services::assistant_service_execution::HttpEgressGuard::model_observation_only(model_request.as_ref()))
-                        .map(|guard| {
-                    guard
-                        .observed(model_request.as_ref())
-                        .projected(&assistant_projection)
-                        .routed(node_route.as_ref())
-                });
+                .or_else(|| HttpEgressGuard::model_observation_only(model_request.as_ref())),
+                &state.db,
+                auth_user,
+                &assistant_projection,
+                resolved_user_service_id.as_deref(),
+                method.as_str(),
+                path,
+            )
+            .map(|guard| {
+                guard
+                    .observed(model_request.as_ref())
+                    .projected(&assistant_projection)
+                    .routed(node_route.as_ref())
+            });
+            let egress_guard = HttpEgressGuard::with_channel_guest(
+                egress_guard,
+                &state.db,
+                channel_guest_chat,
+                channel_guest_sheets.as_ref(),
+            );
+            let egress_guard = HttpEgressGuard::with_zoho_lark_transfer(
+                egress_guard,
+                exact_transfer.as_ref(),
+                state,
+                auth_user,
+            );
             if shared_connect {
                 require_shared_stream_guard(auth_user, egress_guard.as_ref())?;
             }
@@ -7627,13 +8110,20 @@ async fn execute_resolved_proxy_inner<'a>(
                 resource_owner_id: service_owner_for_approval,
                 user_service_id: resolved_user_service_id.as_deref(),
             };
+            if let Some(dispatch) = &publication_dispatch {
+                dispatch.transport_attempt(true);
+            }
             let downstream_result = until_client_disconnect(
                 &downstream_cancellation,
                 box_proxy_future(|| {
                     proxy_service::forward_request_with_resource_proof(
-                        if crate::services::credential_verification::checking()
+                        if exact_transfer.is_some()
+                            || publication_dispatch.is_some()
+                            || crate::services::credential_verification::checking()
+                            || channel_guest_skill.is_some()
                             || is_pool_attempt
                             || operation_scoped
+                            || assistant_projection.skill_read.is_some()
                             || operation_guest
                             || permission_ingress.is_some()
                             || target.service.offering_kind
@@ -7668,6 +8158,36 @@ async fn execute_resolved_proxy_inner<'a>(
                 }),
             )
             .await;
+            if !had_dispatched_failure
+                && (matches!(
+                    &downstream_result,
+                    Ok(Err(
+                        proxy_service::ForwardRequestError::PreDispatchRejected(_)
+                    ))
+                ) || matches!(
+                    &downstream_result,
+                    Ok(Err(proxy_service::ForwardRequestError::Transport(error))) if error.is_connect()
+                ))
+                && let Some(transfer) = exact_transfer
+                    .as_ref()
+                    .filter(|request| request.is_upload_all())
+            {
+                // Fixed transfers use one fresh client, no redirects/retries
+                // and no pool fallback. Only a first-hop connect failure proves
+                // that this direct request could not have sent its body.
+                transfer.reject_before_dispatch();
+            }
+            if let (Some(dispatch), Ok(Err(error))) = (&publication_dispatch, &downstream_result)
+                && !had_dispatched_failure
+                && (matches!(
+                    error,
+                    proxy_service::ForwardRequestError::PreDispatchRejected(_)
+                ) || matches!(error, proxy_service::ForwardRequestError::Transport(e) if e.is_connect()))
+            {
+                // Reviewed uploads return redirects. A connect failure here
+                // cannot follow an earlier successful same-origin hop.
+                dispatch.transport_attempt(false);
+            }
             let downstream_result = match upload_meter.as_ref().filter(|meter| meter.exceeded()) {
                 Some(meter) => Ok(Err(proxy_service::ForwardRequestError::from(meter.error()))),
                 None => downstream_result,
@@ -7691,6 +8211,13 @@ async fn execute_resolved_proxy_inner<'a>(
             }
             let downstream_response = match downstream_result {
                 Ok(Ok(response)) => {
+                    if org_channel_guest
+                        && (response.status().is_client_error()
+                            || response.status().is_server_error())
+                    {
+                        GuestServiceFailure::DownstreamHttpError
+                            .record(Stage::Proxy, Some(response.status().as_u16()));
+                    }
                     if let Some(model) = &model_request {
                         model.received_headers(response.status().as_u16());
                     }
@@ -7709,6 +8236,18 @@ async fn execute_resolved_proxy_inner<'a>(
                             had_dispatched_failure,
                         )
                         .await?;
+                    if matches!(
+                        error,
+                        AppError::PoolAttemptTransport(
+                            crate::errors::PoolAttemptTransportKind::ResolutionUnavailable
+                        )
+                    ) && !had_dispatched_failure
+                        && (is_pool_attempt || nyxagent_admission)
+                    {
+                        return Err(AppError::PoolAttemptTransport(
+                            crate::errors::PoolAttemptTransportKind::Connect,
+                        ));
+                    }
                     return Err(error);
                 }
                 Ok(Err(error)) => {
@@ -7737,6 +8276,14 @@ async fn execute_resolved_proxy_inner<'a>(
                     }
                     if is_pool_attempt || nyxagent_admission {
                         return Err(encode_pool_attempt_error(error));
+                    }
+                    if !had_dispatched_failure
+                        && exact_transfer
+                            .as_ref()
+                            .is_some_and(|request| request.is_upload_all())
+                        && matches!(&error, proxy_service::ForwardRequestError::Transport(error) if error.is_connect())
+                    {
+                        return Err(AppError::LarkTransferUnavailable);
                     }
                     return Err(error.into_app_error());
                 }
@@ -7826,7 +8373,8 @@ async fn execute_resolved_proxy_inner<'a>(
                 .is_some_and(crate::mw::security_headers::is_sse_media_type);
             let bounded_admission_body = nyxagent_admission && matches!(status.as_u16(), 409 | 503);
             let should_stream = !bounded_admission_body
-                && (machine_ingress.is_some()
+                && (exact_transfer.is_some()
+                    || machine_ingress.is_some()
                     || should_stream_response(&downstream_response, status, is_sse));
             let exchange_diagnostics = ProxyExchangeDiagnostics::new(
                 exchange_started_at,
@@ -8496,8 +9044,10 @@ pub(crate) fn build_downstream_ws_request(
 
 /// Connect to a downstream WebSocket, injecting credentials and identity
 /// headers into the upgrade request.
+#[allow(clippy::too_many_arguments)]
 async fn connect_downstream_ws(
     url: &str,
+    path: &str,
     target: &proxy_service::ProxyTarget,
     delegated: &[delegation_service::DelegatedCredential],
     identity_headers: &[(String, String)],
@@ -8517,19 +9067,18 @@ async fn connect_downstream_ws(
     let mut ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
     ws_config.max_message_size = Some(WS_PASSTHROUGH_MAX_MESSAGE_SIZE);
     ws_config.max_frame_size = Some(WS_PASSTHROUGH_MAX_MESSAGE_SIZE);
-    let (ws_stream, response) = tokio::time::timeout(
-        std::time::Duration::from_secs(WS_PASSTHROUGH_CONNECT_TIMEOUT_SECS),
-        async {
-            let destination = target.direct_destination(url).await?;
-            let stream = destination
-                .connect()
-                .await
-                .map_err(|_| AppError::Internal("Downstream WS connection failed".into()))?;
-            tokio_tungstenite::client_async_tls_with_config(request, stream, Some(ws_config), None)
-                .await
-                .map_err(|_| AppError::Internal("Downstream WS handshake failed".into()))
-        },
-    )
+    let deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_secs(WS_PASSTHROUGH_CONNECT_TIMEOUT_SECS);
+    let destination = target.direct_destination(url, path).await?;
+    let (ws_stream, response) = tokio::time::timeout_at(deadline, async {
+        let stream = destination
+            .connect()
+            .await
+            .map_err(|_| AppError::Internal("Downstream WS connection failed".into()))?;
+        tokio_tungstenite::client_async_tls_with_config(request, stream, Some(ws_config), None)
+            .await
+            .map_err(|_| AppError::Internal("Downstream WS handshake failed".into()))
+    })
     .await
     .map_err(|_| AppError::Internal("Downstream WS connection timed out".to_string()))??;
 
@@ -9096,6 +9645,7 @@ async fn handle_ws_passthrough(
     }
     let downstream = connect_downstream_ws(
         &downstream_url,
+        path,
         target,
         delegated,
         identity_headers,
@@ -11336,7 +11886,8 @@ mod tests {
             BillingIngress::Proxy,
         )
         .unwrap();
-        let result = super::connect_downstream_ws(url, &target, &[], &[], &[], None, permit).await;
+        let result =
+            super::connect_downstream_ws(url, "/", &target, &[], &[], &[], None, permit).await;
         assert!(matches!(
             result,
             Err(crate::errors::AppError::ValidationError(_))
@@ -11391,6 +11942,7 @@ mod tests {
 
         let connection = super::connect_downstream_ws(
             &format!("ws://{addr}/v1/convai/conversation"),
+            "v1/convai/conversation",
             &target,
             &[],
             &[],
@@ -11775,6 +12327,18 @@ mod tests {
         assert_eq!(
             proxy_error_telemetry_fields(&AppError::NodeNotFound("x".into())),
             (404, 8000)
+        );
+    }
+
+    #[test]
+    fn lark_transfer_unavailable_is_excluded_from_internal_proxy_faults() {
+        use crate::errors::AppError;
+
+        let error = AppError::LarkTransferUnavailable;
+        assert_eq!(super::proxy_error_telemetry_fields(&error), (503, 13500));
+        assert!(super::proxy_error_event("api-lark", &error).is_none());
+        assert!(
+            super::proxy_error_event("api-lark", &AppError::Internal("synthetic".into())).is_some()
         );
     }
 
@@ -12666,7 +13230,10 @@ mod tests {
 }
 
 #[cfg(test)]
-mod proxy_resolution_integration_tests {
+pub(crate) mod proxy_resolution_integration_tests {
+    use crate::handlers::credential_record_fixtures::{
+        KeySecret, proxy_node_signing_secret, set_catalog_credential,
+    };
     mod location_tests {
         use super::*;
         include!("proxy_location_tests.rs");
@@ -12852,10 +13419,7 @@ mod proxy_resolution_integration_tests {
                     ..Default::default()
                 }],
             });
-        service.credential_encrypted = encryption_keys
-            .encrypt(b"test-master-credential")
-            .await
-            .expect("encrypt test credential");
+        set_catalog_credential(&encryption_keys, &mut service, b"test-master-credential").await;
         db.collection::<crate::models::downstream_service::DownstreamService>(
             crate::models::downstream_service::COLLECTION_NAME,
         )
@@ -12997,7 +13561,7 @@ mod proxy_resolution_integration_tests {
     ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
         let credentials =
             nyxid_node_proxy_test::no_auth_credentials(service_slug, target_url).unwrap();
-        start_node_executor_with_credentials(state, node, credentials, 1).await
+        start_node_executor_with_credentials(state, node, credentials, 1, None).await
     }
 
     async fn connect_test_node_socket(
@@ -13063,14 +13627,18 @@ mod proxy_resolution_integration_tests {
         (socket, ws_server)
     }
 
+    pub(crate) type NodeTestHttpClientBuilder =
+        std::sync::Arc<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>;
+
     async fn start_node_executor_with_credentials(
         state: AppState,
         node: &Node,
         credentials: nyxid_node_proxy_test::CredentialStore,
         request_count: usize,
+        target_client_builder: Option<NodeTestHttpClientBuilder>,
     ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
         let (socket, ws_server) = connect_test_node_socket(state, node).await;
-        let signing_secret = "11".repeat(32);
+        let signing_secret = proxy_node_signing_secret();
         let executor = tokio::spawn(async move {
             let (mut ws_sink, mut ws_stream) = socket.split();
             let replay_guard = tokio::sync::Mutex::new(ReplayGuard::new());
@@ -13091,7 +13659,7 @@ mod proxy_resolution_integration_tests {
                 }
 
                 let (tx, mut rx) = mpsc::channel(8);
-                nyxid_node_proxy_test::proxy_executor::execute_proxy_request(
+                let execute = nyxid_node_proxy_test::proxy_executor::execute_proxy_request(
                     &request,
                     &credentials,
                     Some(&signing_secret),
@@ -13100,8 +13668,14 @@ mod proxy_resolution_integration_tests {
                     &tx,
                     false,
                     &http_client,
-                )
-                .await;
+                );
+                if let Some(builder) = &target_client_builder {
+                    nyxid_node_proxy_test::proxy_executor::TARGET_HTTP_CLIENT_BUILDER
+                        .scope(builder.clone(), execute)
+                        .await;
+                } else {
+                    execute.await;
+                }
                 drop(tx);
 
                 while let Some(response) = rx.recv().await {
@@ -13126,6 +13700,61 @@ mod proxy_resolution_integration_tests {
         });
 
         (executor, ws_server)
+    }
+
+    pub(crate) async fn start_transfer_test_node(
+        state: &AppState,
+        owner: &str,
+        destination: &str,
+        client_builder: NodeTestHttpClientBuilder,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let credentials = nyxid_node_proxy_test::bearer_credentials(
+            "api-lark",
+            destination,
+            "synthetic-node-credential",
+        )
+        .unwrap();
+        start_transfer_test_node_with_credentials(state, owner, credentials, 4, client_builder)
+            .await
+    }
+
+    pub(crate) async fn start_transfer_test_node_with_credentials(
+        state: &AppState,
+        owner: &str,
+        credentials: nyxid_node_proxy_test::CredentialStore,
+        request_count: usize,
+        client_builder: NodeTestHttpClientBuilder,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let node = insert_online_node(
+            state,
+            owner,
+            &format!("Transfer fixture node {}", Uuid::new_v4()),
+        )
+        .await;
+        let (executor, server) = start_node_executor_with_credentials(
+            state.clone(),
+            &node,
+            credentials,
+            request_count,
+            Some(client_builder),
+        )
+        .await;
+        state.node_ws_manager.record_capabilities(
+            &node.id,
+            &crate::services::node_ws_manager::NodeCapabilitiesMsg {
+                http_signature_v2: true,
+                ..Default::default()
+            },
+        );
+        (node.id, executor, server)
     }
 
     fn proxy_request(uri: &str) -> Request<Body> {
@@ -13315,6 +13944,7 @@ mod proxy_resolution_integration_tests {
     fn approval_config(owner_user_id: &str, service_id: &str) -> ServiceApprovalConfig {
         let now = Utc::now();
         ServiceApprovalConfig {
+            approvers: Default::default(),
             id: Uuid::new_v4().to_string(),
             user_id: owner_user_id.to_string(),
             service_id: service_id.to_string(),
@@ -13383,49 +14013,51 @@ mod proxy_resolution_integration_tests {
         owner_user_id: &str,
         access_token: &[u8],
     ) -> String {
-        let credential_key = state
-            .encryption_keys
-            .encrypt(br#"{"type":"service_account","private_key":"redacted"}"#)
-            .await
-            .expect("encrypt service-account JSON");
-        let access_token = state
-            .encryption_keys
-            .encrypt(access_token)
-            .await
-            .expect("encrypt cached GCP access token");
         let api_key_id = Uuid::new_v4().to_string();
         let now = Utc::now();
+        let mut key = UserApiKey {
+            secret_context_versions: Default::default(),
+            oauth_app_observation: None,
+            credential_source: None,
+            id: api_key_id.clone(),
+            user_id: owner_user_id.to_string(),
+            label: "Org GCP SA".to_string(),
+            credential_type: "gcp_service_account".to_string(),
+            credential_encrypted: None,
+            access_token_encrypted: None,
+            refresh_token_encrypted: None,
+            token_scopes: Some("https://www.googleapis.com/auth/cloud-platform".to_string()),
+            expires_at: Some(now + chrono::Duration::hours(1)),
+            provider_config_id: None,
+            connection_id: None,
+            oauth_attempt_nonce: None,
+            user_oauth_client_id_encrypted: None,
+            user_oauth_client_secret_encrypted: None,
+            status: "active".to_string(),
+            last_used_at: None,
+            last_authorized_at: None,
+            error_message: None,
+            source: Some("user_created".to_string()),
+            source_id: None,
+            created_at: now,
+            updated_at: now,
+            credential_epoch: 1,
+        };
+        let keys = &state.encryption_keys;
+        KeySecret::Credential
+            .set(
+                keys,
+                &mut key,
+                br#"{"type":"service_account","private_key":"redacted"}"#,
+            )
+            .await;
+        KeySecret::AccessToken
+            .set(keys, &mut key, access_token)
+            .await;
         state
             .db
             .collection::<UserApiKey>(USER_API_KEYS)
-            .insert_one(UserApiKey {
-                secret_context_versions: Default::default(),
-                oauth_app_observation: None,
-                credential_source: None,
-                id: api_key_id.clone(),
-                user_id: owner_user_id.to_string(),
-                label: "Org GCP SA".to_string(),
-                credential_type: "gcp_service_account".to_string(),
-                credential_encrypted: Some(credential_key),
-                access_token_encrypted: Some(access_token),
-                refresh_token_encrypted: None,
-                token_scopes: Some("https://www.googleapis.com/auth/cloud-platform".to_string()),
-                expires_at: Some(now + chrono::Duration::hours(1)),
-                provider_config_id: None,
-                connection_id: None,
-                oauth_attempt_nonce: None,
-                user_oauth_client_id_encrypted: None,
-                user_oauth_client_secret_encrypted: None,
-                status: "active".to_string(),
-                last_used_at: None,
-                last_authorized_at: None,
-                error_message: None,
-                source: Some("user_created".to_string()),
-                source_id: None,
-                created_at: now,
-                updated_at: now,
-                credential_epoch: 1,
-            })
+            .insert_one(&key)
             .await
             .expect("insert org GCP SA key");
         api_key_id
@@ -13689,6 +14321,7 @@ mod proxy_resolution_integration_tests {
             &super::resolved_user_service_owner(&access_token_auth(&owner), &owner, &resolved),
             &resolved.target.service.id,
             resolved.node_id.as_deref(),
+            true,
         )
         .await
         .unwrap();
@@ -13743,11 +14376,7 @@ mod proxy_resolution_integration_tests {
         catalog.requires_user_credential = false;
         catalog.visibility = "public".into();
         catalog.auth_method = "bearer".into();
-        catalog.credential_encrypted = state
-            .encryption_keys
-            .encrypt(b"operator-secret")
-            .await
-            .unwrap();
+        set_catalog_credential(&state.encryption_keys, &mut catalog, b"operator-secret").await;
         db.collection::<DownstreamService>(CATALOG)
             .insert_one(&catalog)
             .await
@@ -13791,15 +14420,25 @@ mod proxy_resolution_integration_tests {
         db.drop().await.unwrap();
     }
 
-    async fn insert_online_node(state: &AppState, owner_user_id: &str, name: &str) -> Node {
-        let raw_signing_secret = "11".repeat(32);
-        let signing_secret_encrypted = state
-            .encryption_keys
-            .encrypt(raw_signing_secret.as_bytes())
-            .await
-            .expect("encrypt node signing secret");
-        let now = Utc::now();
+    pub(crate) async fn insert_online_node(
+        state: &AppState,
+        owner_user_id: &str,
+        name: &str,
+    ) -> Node {
+        let raw_signing_secret = proxy_node_signing_secret();
         let node_id = Uuid::new_v4().to_string();
+        let keys = &state.encryption_keys;
+        let signing_secret_encrypted = crate::crypto::record_field::encrypt(
+            keys,
+            NODES,
+            &node_id,
+            owner_user_id,
+            "signing_secret_encrypted",
+            raw_signing_secret.as_bytes(),
+        )
+        .await
+        .expect("encrypt node signing secret");
+        let now = Utc::now();
         let node = Node {
             machine: None,
             machine_confirm: Default::default(),
@@ -13810,7 +14449,7 @@ mod proxy_resolution_integration_tests {
             name: name.to_string(),
             status: NodeStatus::Online,
             signing_secret_encrypted: Some(signing_secret_encrypted),
-            signing_secret_context_version: None,
+            signing_secret_context_version: keys.contextual_record_writes().then_some(3),
             signing_secret_hash: hash_token(&raw_signing_secret),
             last_heartbeat_at: Some(now),
             connected_at: Some(now),
@@ -14851,6 +15490,7 @@ mod proxy_resolution_integration_tests {
                 &owner,
                 &service.id,
                 Some(&primary.id),
+                true,
             )
             .await
             .unwrap()
@@ -18129,6 +18769,7 @@ mod nyxagent_admission_tests {
 #[cfg(test)]
 mod nyxbot_readiness_tests {
     use super::*;
+    use crate::handlers::credential_record_fixtures::set_catalog_credential;
     use crate::models::downstream_service::{COLLECTION_NAME as SERVICES, DownstreamService};
     use crate::services::assistant_nyxagent as engine;
     use axum::http::Method;
@@ -18187,12 +18828,7 @@ mod nyxbot_readiness_tests {
         model.service_category = "internal".into();
         model.visibility = "public".into();
         model.platform_key = None;
-        model.credential_encrypted = f
-            .state
-            .encryption_keys
-            .encrypt(b"operator-secret")
-            .await
-            .unwrap();
+        set_catalog_credential(&f.state.encryption_keys, &mut model, b"operator-secret").await;
         model.inference = Some(
             serde_json::from_value(
                 serde_json::json!({"wire_protocol":"openai_responses","model_list":true}),

@@ -231,13 +231,9 @@ impl Fixture {
         bot.insert("_id", &row.channel_bot_id);
         bot.insert("user_id", row.bot_owner_id.as_deref().unwrap_or(OWNER));
         bot.insert("platform_bot_id", "ou_bot");
-        bot.insert(
-            "bot_token_encrypted",
-            bson::Binary {
-                subtype: bson::spec::BinarySubtype::Generic,
-                bytes: state.encryption_keys.encrypt(b"app:secret").await.unwrap(),
-            },
-        );
+        BotSecret::Token
+            .set_document(&state.encryption_keys, &mut bot, b"app:secret")
+            .await;
         state
             .db
             .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
@@ -849,7 +845,7 @@ async fn nyxbot_followed_thread_images_use_native_components_before_direct_or_ga
         }
         let mut attachments = Vec::new();
         for _ in 0..2 {
-            let attachment = AssistantAttachment {
+            let mut attachment = AssistantAttachment {
                 artifact: Default::default(),
                 secret_context_versions: Default::default(),
                 id: Uuid::new_v4().to_string(),
@@ -860,9 +856,10 @@ async fn nyxbot_followed_thread_images_use_native_components_before_direct_or_ga
                 content_type: "image/png".into(),
                 size: 6,
                 chunks: 0,
-                data_encrypted: f.state.encryption_keys.encrypt(b"pixels").await.unwrap(),
+                data_encrypted: Vec::new(),
                 created_at: Utc::now(),
             };
+            set_image_data(&f.state.encryption_keys, &mut attachment, b"pixels").await;
             f.state
                 .db
                 .collection::<AssistantAttachment>(
@@ -926,6 +923,19 @@ async fn nyxbot_followed_thread_images_use_native_components_before_direct_or_ga
             }),
         )
         .await;
+        deliver_to(&f.state, &row, &origin, "event result", None).await;
+        let duplicate = f
+            .state
+            .db
+            .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME)
+            .count_documents(doc! {
+                "event_type":"nyxbot_channel_supplemental_delivery",
+                "event_data.turn_id":&turn_id,
+                "event_data.reason":"already_claimed",
+            })
+            .await
+            .unwrap();
+        assert_eq!(duplicate, 1);
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
         let requests = f.platform.received_requests().await.unwrap();
         let replies: Vec<_> = requests
@@ -1121,6 +1131,94 @@ async fn external_bot_mention_in_followed_thread_is_a_guest_and_spends_the_paren
             .guest
     );
     assert_eq!(f.calls.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn hosted_guest_follow_keeps_the_ordinary_child_and_binds_the_original_source() {
+    use crate::services::channel_guest_access as guest;
+
+    let f = Box::pin(Fixture::new("hosted_guest_follow")).await;
+    let (owner, owner_id) = f
+        .input("Open this thread", ThreadAddress::Mention, false, true)
+        .await;
+    assert!(
+        f.send(&owner, &owner_id)
+            .await
+            .contains("Here is your answer")
+    );
+    let child = f.children().await.remove(0);
+    let ordinary = child.conversation_id.as_deref().unwrap();
+    settle(&f.state, ordinary).await;
+
+    crate::services::security_readiness_service::ready_test_replica(&f.state.db).await;
+    guest_runtime_tests::enable_guest_test_bot(&f.state, &f.row.channel_bot_id).await;
+    let (mut body, event_id) = f
+        .input("Guest question", ThreadAddress::Mention, false, true)
+        .await;
+    body["event_context"]["activity"]["actor"]["id"] = json!("ou_visitor");
+    f.state
+        .db
+        .collection::<ChannelMessage>(MESSAGES)
+        .update_one(
+            doc! {"_id": &event_id},
+            doc! {"$set": {"sender_platform_id": "ou_visitor"}},
+        )
+        .await
+        .unwrap();
+    let answer = f.send(&body, &event_id).await;
+    assert!(answer.contains("Here is your answer"), "{answer}");
+    assert!(answer.contains("\"thread_reply\":true"), "{answer}");
+
+    let rows = f.children().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, child.id);
+    assert_eq!(rows[0].conversation_id.as_deref(), Some(ordinary));
+    let guest = channel_conversations(&f.state, &f.row.id)
+        .await
+        .into_iter()
+        .find(|row| guest::is_hosted_conversation(&row.id))
+        .expect("hosted followed conversation");
+    assert!(guest.guest_turn);
+    let turn = crate::services::channel_guest_access::admitted_turn(
+        &f.state.db,
+        &f.row.channel_bot_id,
+        &f.row.id,
+        &f.row.platform,
+        &f.state
+            .db
+            .collection::<NyxbotEvent>(EVENTS)
+            .find_one(doc! {"channel_id":&f.row.id,"event_id":&event_id})
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // This personal follow fixture has no provider identity evidence. Its
+    // event-scoped actor still retains the authorized original-source read path.
+    assert_eq!(turn.actor.assurance, guest::GuestAssurance::Unverified);
+    assert!(turn.matches_sender("ou_visitor"));
+    let mut wrong_event = turn.clone();
+    wrong_event.source_event_id = "different-event".into();
+    assert!(!wrong_event.matches_sender("ou_visitor"));
+    let mut wrong_actor = turn.clone();
+    wrong_actor.actor.id = "different-actor".into();
+    assert!(!wrong_actor.matches_sender("ou_visitor"));
+    let origin = guest.channel.as_ref().unwrap();
+    let authorized = follow::validate_delivery(&f.state.db, OWNER, origin, &guest.id)
+        .await
+        .unwrap();
+    assert_eq!(authorized.id, child.id);
+    assert_eq!(authorized.agent_id, guest.agent_id);
+    let mut wrong_source = origin.clone();
+    wrong_source.thread.as_mut().unwrap().source_message_id = owner_id;
+    assert!(
+        follow::validate_delivery(&f.state.db, OWNER, &wrong_source, &guest.id)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -1597,6 +1695,7 @@ async fn org_member_group_dm_group(linking_admin: bool) {
         OWNER,
         &f.row,
         serde_json::from_value(json!({"enabled":false})).unwrap(),
+        None,
     )
     .await
     .unwrap();
@@ -2358,7 +2457,8 @@ async fn delayed_source_identity(newer_message: bool) {
                 OWNER,
                 &conversation,
                 work,
-                None
+                None,
+                false
             )
             .await
             .unwrap()

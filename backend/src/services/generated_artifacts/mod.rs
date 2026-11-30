@@ -29,13 +29,13 @@ use mongodb::{
 };
 use uuid::Uuid;
 pub mod acquisition;
-mod mp4;
+pub(crate) mod mp4;
 pub mod sandbox;
 pub(crate) mod storage;
 
 /// Stable instructions are added only for enabled owner readers. Flag-off text
 /// remains byte-for-byte baseline; admitted watches drain separately.
-pub const GUIDANCE: &str = "\nA completed cloud execution does not prove file delivery. Claim attached/downloadable only after NyxID materializes a private attachment. For an owner's request to recover saved Web cloud files, use nyx__artifact_delivery with an empty object: the server binds the saved result. Never choose result IDs, resubmit an execution, or request machine setup for that recovery.\n";
+pub const GUIDANCE: &str = "\nA completed cloud execution does not prove file delivery. Claim attached/downloadable only after NyxID materializes a private attachment. Never resubmit an execution just to recover its saved output. For an owner's request to recover saved Web SandboxExecute results, use nyx__artifact_delivery with an empty object: the server binds the saved result. Never choose result IDs or request machine setup for that recovery. For other producers, follow their own guidance to retrieve the original saved file when it is still available.\n";
 
 pub fn eligible(chat: &super::assistant_acknowledgement_service::ChatAuthority) -> bool {
     !chat.guest
@@ -233,7 +233,7 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
     Ok(())
 }
 pub const PREPARE_BUDGET: &str = "generated_artifact_budget_required";
-fn context_path(row: &PendingArtifact) -> [&str; 11] {
+pub(crate) fn context_path(row: &PendingArtifact) -> [&str; 11] {
     [
         "data_encrypted",
         "conversation",
@@ -360,6 +360,8 @@ pub async fn persist(
             if manifest.expires_at <= Utc::now() || current.deadline <= Utc::now() {return Err(AppError::AssistantAttachmentExpired);}
             // Conversation write conflicts with owner deletion and cancellation.
             if database.collection::<Document>(CONVERSATIONS).update_one(doc!{"_id":&watch.conversation_id,"user_id":&watch.user_id},doc!{"$inc":{"async_operation_generation":1}}).session(&mut *session).await?.matched_count != 1 {return Err(missing());}
+            super::channel_meta_service::scopes::fence_assistant_turn(&database,session,
+                &watch.user_id,&watch.conversation_id,&watch.turn_id).await?;
             let mut committed_manifest = current.artifact_result.clone().unwrap_or_else(|| manifest.clone());
             if current.artifact_result.is_some() {
                 let existing = pending_rows_in_session(&database, session, &current, &committed_manifest, false).await?;
@@ -758,6 +760,22 @@ async fn materialize(
     if !admitted(w) {
         return Err(invalid());
     }
+    super::channel_meta_service::scopes::fence_assistant_turn(
+        db,
+        session,
+        &w.user_id,
+        &w.conversation_id,
+        &w.turn_id,
+    )
+    .await?;
+    super::channel_meta_service::scopes::fence_assistant_turn(
+        db,
+        session,
+        &w.user_id,
+        &w.conversation_id,
+        turn_id,
+    )
+    .await?;
     if !matches!(
         w.reason.as_deref(),
         Some("completed" | "operation_failed" | "result_expired")
@@ -1038,6 +1056,14 @@ pub async fn associate_in_session(
     if !admitted(&w) {
         return Err(invalid());
     }
+    super::channel_meta_service::scopes::fence_assistant_turn(
+        db,
+        session,
+        &w.user_id,
+        &w.conversation_id,
+        &w.turn_id,
+    )
+    .await?;
     let Some(manifest) = &w.artifact_result else {
         return Ok(());
     };

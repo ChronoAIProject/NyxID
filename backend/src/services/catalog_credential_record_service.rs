@@ -42,6 +42,19 @@ pub(crate) async fn encrypt(
     }
     crate::crypto::record_field::encrypt(keys, COLLECTION_NAME, id, owner, FIELD, plaintext).await
 }
+/// Older catalog writers stored encrypted empty bytes for an absent credential.
+pub(crate) async fn empty_credential(
+    keys: &EncryptionKeys,
+    id: &str,
+    owner: &str,
+) -> AppResult<Vec<u8>> {
+    if keys.contextual_record_writes() {
+        Ok(Vec::new())
+    } else {
+        crate::crypto::record_field::encrypt(keys, COLLECTION_NAME, id, owner, FIELD, b"").await
+    }
+}
+
 pub(crate) fn initial_versions(
     keys: &EncryptionKeys,
     material: bool,
@@ -165,6 +178,7 @@ pub(crate) async fn migrate_snapshot(
 mod tests {
     use super::*;
     use crate::models::downstream_service::test_helpers::dummy_service;
+    use crate::services::credential_record_service::fixtures;
 
     #[tokio::test]
     async fn catalog_master_readiness_preserves_staging_and_current_noop() {
@@ -273,7 +287,7 @@ mod tests {
         let keys = crate::test_utils::test_encryption_keys();
         let mut row = dummy_service();
         row.id = uuid::Uuid::new_v4().to_string();
-        row.credential_encrypted = keys.encrypt(b"").await.unwrap();
+        row.credential_encrypted = fixtures::historical::empty();
         let source = bson::to_document(&row).unwrap();
         db.collection::<Document>(COLLECTION_NAME)
             .insert_one(&source)

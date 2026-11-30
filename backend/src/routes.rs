@@ -679,7 +679,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/social/continue",
             get(handlers::social_auth::continue_signup),
         )
-        .route("/social/{provider}", get(handlers::social_auth::authorize))
+        .route(
+            "/social/{provider}",
+            get(handlers::social_auth::authorize).post(handlers::social_auth::register),
+        )
         .route(
             "/social/apple/callback",
             post(handlers::social_auth::apple_callback),
@@ -960,6 +963,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/callback",
             get(handlers::user_tokens::generic_oauth_callback)
                 .post(handlers::user_tokens::generic_oauth_callback_post),
+        )
+        .route(
+            "/callback/continuation/{id}",
+            post(handlers::user_tokens::preview_connector_continuation),
+        )
+        .route(
+            "/callback/continuation/{id}/confirm",
+            post(handlers::user_tokens::confirm_connector_continuation),
         )
         .route(
             "/{provider_id}/services",
@@ -1248,6 +1259,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .patch(handlers::admin_feature_flags::patch_feature_flag_metadata),
         )
         .route(
+            "/feature-flags/nyxbot-guest-audience/pilot",
+            get(handlers::admin_feature_flags::get_channel_guest_pilot)
+                .put(handlers::admin_feature_flags::set_channel_guest_pilot),
+        )
+        .route(
             "/feature-flags/{flag_key}/history",
             get(handlers::admin_feature_flags::list_feature_flag_history),
         )
@@ -1476,6 +1492,22 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/usage", get(handlers::admin_usage::get_usage))
         .route(
+            "/assistant/system-skills",
+            get(handlers::assistant_system_skills::get).put(handlers::assistant_system_skills::set),
+        )
+        .route(
+            "/assistant/system-skills/search",
+            get(handlers::assistant_system_skills::search),
+        )
+        .route(
+            "/assistant/system-skills/{id}/versions",
+            get(handlers::assistant_system_skills::versions),
+        )
+        .route(
+            "/assistant/system-skills/{id}/versions/{version}/preview",
+            get(handlers::assistant_system_skills::preview),
+        )
+        .route(
             "/assistant/profile-routes",
             get(handlers::assistant_team::get_profile_routes)
                 .put(handlers::assistant_team::put_profile_routes),
@@ -1503,6 +1535,48 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/usage/workspace",
             get(handlers::admin_usage::get_workspace).put(handlers::admin_usage::save_workspace),
+        )
+        .route(
+            "/encrypted-records/censuses",
+            post(handlers::admin_encrypted_census::start),
+        )
+        .route(
+            "/encrypted-records/censuses/{id}/advance",
+            post(handlers::admin_encrypted_census::advance),
+        )
+        .route(
+            "/encrypted-records/censuses/{id}",
+            get(handlers::admin_encrypted_census::status),
+        )
+        .route(
+            "/encrypted-records/censuses/{id}/families",
+            get(handlers::admin_encrypted_census::families),
+        )
+        .route(
+            "/encrypted-records/censuses/{id}/findings",
+            get(handlers::admin_encrypted_census::findings),
+        )
+        .route("/key-lifecycle", get(handlers::admin_key_lifecycle::status))
+        .route(
+            "/key-lifecycle/retirement",
+            get(handlers::admin_key_lifecycle::evaluate_retirement)
+                .post(handlers::admin_key_lifecycle::advance_retirement),
+        )
+        .route(
+            "/key-lifecycle/rotation",
+            post(handlers::admin_key_lifecycle::rotate),
+        )
+        .route(
+            "/key-lifecycle/enroll",
+            post(handlers::admin_key_lifecycle::enroll),
+        )
+        .route(
+            "/key-lifecycle/dependencies",
+            get(handlers::admin_key_lifecycle::dependencies),
+        )
+        .route(
+            "/key-lifecycle/evidence",
+            get(handlers::admin_key_lifecycle::history).post(handlers::admin_key_lifecycle::append),
         )
         .route("/audit-log/verify", get(handlers::admin::verify_audit_log))
         .route(
@@ -1676,6 +1750,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::admin_cma_sandbox_reservations::resolve),
         )
         .route(
+            "/cma-sandbox-reservations/{id}/release-empty-inventory",
+            post(handlers::admin_cma_sandbox_reservations::release_empty_inventory),
+        )
+        .route(
+            "/channel-platforms/{platform}/delivery",
+            axum::routing::put(handlers::channel_meta::platform_delivery),
+        )
+        .route(
             "/platform-credentials",
             get(handlers::admin_platform_credentials::list),
         )
@@ -1824,6 +1906,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .delete(handlers::approvals::delete_service_config),
         )
         .route(
+            "/service-configs/{service_id}/approvers",
+            get(handlers::approvals::get_org_approvers).put(handlers::approvals::put_org_approvers),
+        )
+        .route(
             "/service-configs/{service_id}/authorization",
             get(handlers::approvals::get_service_config_authorization),
         );
@@ -1942,6 +2028,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/user-services",
             get(handlers::user_services_handler::list_user_services),
+        )
+        .route(
+            "/user-services/consent-disclosure",
+            post(handlers::oauth_consent_disclosure::read),
         )
         .route("/endpoints", get(handlers::user_endpoints::list_endpoints))
         .route(
@@ -2147,9 +2237,45 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         );
 
     let billing_routes = Router::new()
+        .route(
+            "/funding-links",
+            get(handlers::billing_funding_links::list)
+                .post(handlers::billing_funding_links::create),
+        )
+        .route(
+            "/funding-links/{id}",
+            put(handlers::billing_funding_links::update),
+        )
+        .route(
+            "/funding-links/{id}/attach",
+            post(handlers::billing_funding_links::attach),
+        )
+        .route(
+            "/funding-links/{id}/pause",
+            post(handlers::billing_funding_links::pause),
+        )
+        .route(
+            "/funding-links/{id}/resume",
+            post(handlers::billing_funding_links::resume),
+        )
+        .route(
+            "/funding-links/{id}/disconnect",
+            post(handlers::billing_funding_links::disconnect),
+        )
+        .route(
+            "/transfers/sources",
+            get(handlers::billing_transfers::sources),
+        )
+        .route(
+            "/transfers",
+            get(handlers::billing_transfers::list).post(handlers::billing_transfers::create),
+        )
+        .route("/transfers/{id}", get(handlers::billing_transfers::detail))
         .route("/executions", get(handlers::managed_executions::list))
         .route("/executions/{id}", get(handlers::managed_executions::get))
         .route("/usage", get(handlers::billing::get_usage))
+        .route("/usage/turns", get(handlers::billing::get_turn_usage))
+        .route("/work-export", get(handlers::billing::work_export::export))
         .route(
             "/wallet",
             get(handlers::billing::get_wallet).post(handlers::billing::provision_wallet),
@@ -2174,6 +2300,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     // Direct-owner read access; service accounts remain rejected as before.
     let org_read_routes = Router::new()
         .route("/", get(handlers::agent_skills::org_membership_lookup))
+        .route(
+            "/ornn-channel-skill",
+            get(handlers::agent_skills::guest_skill_lookup),
+        )
         .route("/{org_id}", get(handlers::orgs::get_org))
         .route(
             "/{org_id}/authorization",
@@ -2194,6 +2324,20 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     // bearer nonces, so their GET must not move to the metadata router.
     let org_routes = Router::new()
         .route("/", post(handlers::orgs::create_org))
+        .route("/me/invitations", get(handlers::orgs::pending_invitations))
+        .route(
+            "/me/invitations/{id}/accept",
+            post(handlers::orgs::accept_invitation),
+        )
+        .route(
+            "/me/invitations/{id}/decline",
+            post(handlers::orgs::decline_invitation),
+        )
+        .route("/{org_id}/leave", post(handlers::orgs::leave_org))
+        .route(
+            "/{org_id}/email-invites",
+            post(handlers::orgs::invite_by_email),
+        )
         .route("/join/{nonce}", post(handlers::orgs::redeem_invite))
         .route(
             "/{org_id}",
@@ -2251,6 +2395,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
 
     let channel_bot_routes = Router::new()
         .route(
+            "/{id}/guest-skills",
+            get(handlers::agent_skills::get_guest_skills)
+                .put(handlers::agent_skills::set_guest_skills),
+        )
+        .route(
             "/{id}/native-whatsapp/relay-verify-token",
             post(handlers::channel_whatsapp_native::rollback::replace),
         )
@@ -2274,6 +2423,30 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/{id}/verify", post(handlers::channel_bots::verify_bot))
         .route("/{id}/health", get(handlers::channel_bots::health))
+        .route(
+            "/{id}/guest-setup",
+            get(handlers::channel_guest_setup::get).put(handlers::channel_guest_setup::preference),
+        )
+        .route(
+            "/{id}/guest-setup/staging",
+            get(handlers::channel_guest_setup::staging),
+        )
+        .route(
+            "/{id}/guest-setup/prepare",
+            post(handlers::channel_guest_setup::prepare),
+        )
+        .route(
+            "/{id}/guest-setup/draft",
+            put(handlers::channel_guest_setup::save_draft),
+        )
+        .route(
+            "/{id}/guest-setup/preview",
+            post(handlers::channel_guest_setup::preview),
+        )
+        .route(
+            "/{id}/guest-setup/apply",
+            post(handlers::channel_guest_setup::apply),
+        )
         .route(
             "/{id}/resubscribe",
             post(handlers::channel_bots::resubscribe),
@@ -2306,6 +2479,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         );
 
     let channel_relay_routes = Router::new()
+        .route(
+            "/guest-tools",
+            post(handlers::channel_relay::guest_tools).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route(
             "/conversations/{id}/activity-capability",
             put(handlers::channel_activities::declare_callback),
@@ -2862,6 +3039,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::assistant_nyxagent::list),
         )
         .route(
+            "/nyxagent/agents/{id}/guest-conversations",
+            get(handlers::org_specialist_channels::guest_conversations),
+        )
+        .route(
+            "/nyxagent/guest-conversations/{id}",
+            get(handlers::org_specialist_channels::guest_history),
+        )
+        .route(
             "/nyxagent/conversations/{id}",
             get(handlers::assistant_nyxagent::history).patch(handlers::assistant_nyxagent::rename),
         )
@@ -2913,10 +3098,19 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::assistant_team::list_agents).post(handlers::assistant_team::create_agent),
         )
         .route(
+            "/nyxagent/agents/activity",
+            get(handlers::assistant_team::list_agent_activity),
+        )
+        .route(
             "/nyxagent/agents/{id}",
             get(handlers::assistant_team::get_agent)
                 .patch(handlers::assistant_team::update_agent)
                 .delete(handlers::assistant_team::delete_agent),
+        )
+        .route(
+            "/nyxagent/agents/{id}/org-access",
+            get(handlers::assistant_team::get_org_access)
+                .put(handlers::assistant_team::put_org_access),
         )
         .route(
             "/nyxagent/skills/catalog",
@@ -2948,6 +3142,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/nyxagent/agents/{id}/shared-memory",
             get(handlers::assistant_sharing::memory)
                 .put(handlers::assistant_sharing::update_memory),
+        )
+        .route(
+            "/nyxagent/agents/{id}/system-skills/{skill_id}",
+            put(handlers::assistant_system_skills::toggle),
         )
         .route(
             "/nyxagent/agents/{id}/skills",
@@ -3116,6 +3314,20 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::assistant_group::get_group)
                 .patch(handlers::assistant_group::update_group)
                 .delete(handlers::assistant_group::delete_group),
+        )
+        .route(
+            "/nyxagent/groups/{id}/task-proposals/{source}/decision",
+            post(handlers::assistant_group_tasks::decide_proposal),
+        )
+        .route(
+            "/nyxagent/groups/{id}/tasks",
+            get(handlers::assistant_group_tasks::list)
+                .post(handlers::assistant_group_tasks::create),
+        )
+        .route(
+            "/nyxagent/groups/{id}/tasks/{task}",
+            get(handlers::assistant_group_tasks::get)
+                .patch(handlers::assistant_group_tasks::update),
         )
         .route(
             "/nyxagent/groups/{id}/messages",
@@ -3297,6 +3509,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     // Routes that BLOCK service account tokens (human-only endpoints)
     let api_v1_human_only = Router::new()
         .route(
+            "/zoho-lark-transfers/review",
+            post(handlers::zoho_lark_transfer::review).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/zoho-lark-transfers/{id}/confirm",
+            post(handlers::zoho_lark_transfer::confirm).layer(DefaultBodyLimit::max(128)),
+        )
+        .route(
             "/triggers/{id}/runs/{run_id}/cancel",
             post(handlers::triggers::cancel_run),
         )
@@ -3423,6 +3643,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/remote-machine-operations/{operation_id}",
             get(handlers::remote_machine::operation),
+        )
+        .route(
+            "/remote-machine-operations/{operation_id}/retry-create",
+            post(handlers::remote_machine::retry_create),
+        )
+        .route(
+            "/remote-machine-operations/{operation_id}/cancel-create",
+            post(handlers::remote_machine::cancel_create),
         )
         .route(
             "/remote-machine-operations/{operation_id}/retry-delete",
@@ -3655,6 +3883,30 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::channel_bots::telegram_bot_profile),
         )
         .route(
+            "/channel-bots/{id}/delivery",
+            post(handlers::channel_meta::bot_delivery),
+        )
+        .route(
+            "/channel-bots/{id}/customer-setup",
+            post(handlers::channel_meta::customer_setup),
+        )
+        .route(
+            "/channel-bots/meta/{platform}/start",
+            post(handlers::channel_meta::start),
+        )
+        .route(
+            "/channel-bots/meta/{platform}/exchange",
+            post(handlers::channel_meta::exchange),
+        )
+        .route(
+            "/channel-bots/meta-sessions/{id}",
+            get(handlers::channel_meta::progress),
+        )
+        .route(
+            "/channel-bots/meta-sessions/{id}/finish",
+            post(handlers::channel_meta::finish),
+        )
+        .route(
             "/channel-bots/managed-onboarding/{platform}",
             get(handlers::channel_managed::bootstrap),
         )
@@ -3827,6 +4079,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
 
     let ownership_routes = Router::new()
         .route(
+            "/ownership/incoming",
+            get(handlers::admin_ownership::incoming),
+        )
+        .route(
+            "/ownership/incoming/{invitation_id}/accept",
+            post(handlers::admin_ownership::accept),
+        )
+        .route(
             "/ownership/{kind}/{id}/authorization",
             get(handlers::admin_ownership::authorization),
         )
@@ -3945,6 +4205,9 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::channel_webhooks::channel_subscription)
                 .post(handlers::channel_webhooks::channel_webhook_with_runtime),
         )
+        .route("/api/v1/webhooks/channel/{platform}/deauthorize", post(handlers::channel_meta::deauthorize).layer(axum::extract::DefaultBodyLimit::max(20*1024)))
+        .route("/api/v1/webhooks/channel/{platform}/data-deletion", post(handlers::channel_meta::data_deletion).layer(axum::extract::DefaultBodyLimit::max(20*1024)))
+        .route("/api/v1/webhooks/channel/{platform}/deletions/{id}", get(handlers::channel_meta::deletion_status))
         .route(
             "/api/v1/webhooks/channel/{platform}/platform",
             get(handlers::channel_webhooks::platform_subscription)

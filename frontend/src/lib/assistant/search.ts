@@ -7,7 +7,7 @@ import { isSkillSetupId } from "./skill-template-handoff";
  * it and the page reads with it, so the two cannot drift into disagreeing
  * about what a draft is.
  *
- * - `c`     addresses a conversation.
+ * - `c`     addresses a conversation, or a server-linked `nyxg-*` group (read as `g`).
  * - `draft` is the pre-provision "New chat" state. The button paints an
  *   empty thread under `?draft` immediately, then swaps in `?c=<id>` once
  *   the actor lands (see AssistantPage.createNewChat).
@@ -45,6 +45,8 @@ export interface AssistantSearch extends AccountPanelSearch {
   readonly details?: AgentDetailsTab;
   /** Focus one connection in the agent Channels tab. */
   readonly connection?: string;
+  /** Reveal a machine capability editor in Access. */
+  readonly machine?: string;
   readonly g?: string;
   readonly mock?: 1;
   readonly skill?: SkillTemplate["slug"];
@@ -59,7 +61,10 @@ function agentDetailsTab(value: unknown): AgentDetailsTab | undefined {
 function parseChatSearch(
   search: Record<string, unknown>,
 ): Omit<AssistantSearch, keyof AccountPanelSearch> {
-  const hasOtherTarget = ["c", "draft", "agent", "g", "card", "proposal", "details", "connection", "panel"]
+  const linkedGroup = search.draft !== true && search.draft !== "true" &&
+    typeof search.c === "string" && /^nyxg-[a-fA-F0-9]{32}$/.test(search.c) ? search.c : undefined;
+  const group = typeof search.g === "string" && search.g ? search.g : linkedGroup;
+  const hasOtherTarget = ["c", "draft", "agent", "g", "machine", "card", "proposal", "details", "connection", "panel"]
     .some((key) => search[key] !== undefined);
   const template = hasOtherTarget ? undefined : findSkillTemplate(search.skill);
   const launchedTemplate = typeof search.c === "string" && /^nyxa-[0-9a-f]{32}$/.test(search.c)
@@ -68,7 +73,7 @@ function parseChatSearch(
     ...(launchedTemplate ? { template: launchedTemplate.slug } : {}),
     ...(template ? { skill: template.slug } : {}),
     ...(template && isSkillSetupId(search.skillSetup) ? { skillSetup: search.skillSetup } : {}),
-    ...(typeof search.c === "string" ? { c: search.c } : {}),
+    ...(typeof search.c === "string" && !linkedGroup ? { c: search.c } : {}),
     ...(typeof search.card === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(search.card)
       ? { card: search.card }
       : {}),
@@ -85,7 +90,9 @@ function parseChatSearch(
       : {}),
     ...(search.details === "channels" && typeof search.connection === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(search.connection)
       ? { connection: search.connection } : {}),
-    ...(typeof search.g === "string" && search.g ? { g: search.g } : {}),
+    ...(search.details === "grants" && typeof search.machine === "string" && search.machine
+      ? { machine: search.machine } : {}),
+    ...(group ? { g: group } : {}),
     ...(search.mock === 1 || search.mock === "1"
       ? { mock: 1 as const }
       : {}),

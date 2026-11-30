@@ -111,6 +111,14 @@ struct ActivityDecisionResponse {
 }
 
 #[derive(Serialize)]
+struct MemoryRecoveryResponse {
+    failed_activity_id: String,
+    part: u8,
+    total: u8,
+    committed: bool,
+}
+
+#[derive(Serialize)]
 pub struct ActivityResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<ActivityDecisionResponse>,
@@ -121,7 +129,9 @@ pub struct ActivityResponse {
     started_at: DateTime<Utc>,
     ended_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    failure: Option<crate::models::assistant_conversation::ToolFailure>,
+    failure: Option<crate::models::assistant_conversation::ActivityFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_recovery: Option<MemoryRecoveryResponse>,
 }
 impl From<crate::models::assistant_conversation::TurnActivity> for ActivityResponse {
     fn from(row: crate::models::assistant_conversation::TurnActivity) -> Self {
@@ -138,6 +148,15 @@ impl From<crate::models::assistant_conversation::TurnActivity> for ActivityRespo
             started_at: row.started_at,
             ended_at: row.ended_at,
             failure: row.failure,
+            memory_recovery: row
+                .memory_recovery
+                .filter(|part| !part.unlinked)
+                .map(|part| MemoryRecoveryResponse {
+                    failed_activity_id: part.failed_activity_id,
+                    part: part.part,
+                    total: part.total,
+                    committed: part.committed,
+                }),
         }
     }
 }
@@ -200,12 +219,15 @@ pub(crate) async fn mark_expired_attachments(
     attachments: Vec<&mut AttachmentResponse>,
 ) -> AppResult<()> {
     let ids = attachments.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
-    let expired = Box::pin(crate::services::assistant_upload_retention::expired_ids(
-        db, user, &ids,
-    ))
+    let availability = Box::pin(
+        crate::services::assistant_upload_retention::transcript_availability(db, user, &ids),
+    )
     .await?;
     for attachment in attachments {
-        attachment.expired = expired.contains(&attachment.id);
+        attachment.expired = availability.expired.contains(&attachment.id);
+        if let Some(expiry) = availability.cma_expiry.get(&attachment.id) {
+            attachment.expires_at = Some(*expiry);
+        }
     }
     Ok(())
 }
@@ -294,6 +316,7 @@ pub struct AgentRefResponse {
     pub kind: crate::models::assistant_agent::AgentKind,
     pub name: String,
     pub display_name: Option<String>,
+    pub avatar: Option<crate::services::assistant_avatar_service::AvatarView>,
     /// Destroyed agents' threads are read-only.
     pub destroyed: bool,
 }
@@ -330,6 +353,8 @@ pub struct ConversationResponse {
     context_reset_at: Option<DateTime<Utc>>,
     context_reset_reason: Option<String>,
     role: crate::models::assistant_conversation::AgentRole,
+    /// Presentation eligibility only; never an execution or permission grant.
+    handoff_eligible: bool,
     /// The agent this thread belongs to; `None` only when it could not be
     /// resolved (legacy rows resolve to the owner's NyxBot).
     agent: Option<AgentRefResponse>,
@@ -378,6 +403,7 @@ impl ConversationResponse {
                 kind: agent.kind,
                 name: agent.name.clone(),
                 display_name: agent.display_name.clone(),
+                avatar: crate::services::assistant_avatar_service::view(agent.avatar.as_ref()),
                 destroyed: agent.destroyed_at.is_some(),
             })
             .or(self.agent);
@@ -447,6 +473,7 @@ impl From<AssistantConversation> for ConversationResponse {
                 .collect(),
         });
         Self {
+            handoff_eligible: engine::handoff_thread_eligible(&row),
             platform_thread: row
                 .platform_thread
                 .as_ref()
@@ -470,6 +497,7 @@ impl From<AssistantConversation> for ConversationResponse {
                 kind: crate::models::assistant_agent::AgentKind::Specialist,
                 name: "Shared agent".into(),
                 display_name: None,
+                avatar: None,
                 destroyed: false,
             }),
             pending_events: row.pending_events.len(),
@@ -558,7 +586,18 @@ pub struct ChannelDeliveryResponse {
 }
 
 #[derive(Serialize)]
+struct ChannelBotNoticeResponse {
+    kind: String,
+    platform: String,
+    bot_label: Option<String>,
+    bot_username: Option<String>,
+    agent: Option<String>,
+}
+
+#[derive(Serialize)]
 pub struct TurnMetadataResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    channel_bot_notices: Vec<Option<ChannelBotNoticeResponse>>,
     failure_reason: Option<TurnFailureReasonResponse>,
     channel_delivery: Option<ChannelDeliveryResponse>,
     attempts: Option<u32>,
@@ -795,6 +834,19 @@ impl From<AssistantMessage> for MessageResponse {
             upstream_error_code: row.upstream_error_code,
             error_detail: row.error_detail.map(ErrorDetailResponse::from),
             turn_metadata: row.turn_metadata.map(|data| TurnMetadataResponse {
+                channel_bot_notices: data
+                    .channel_bot_notices
+                    .into_iter()
+                    .map(|notice| {
+                        notice.map(|n| ChannelBotNoticeResponse {
+                            kind: n.kind,
+                            platform: n.platform,
+                            bot_label: n.bot_label,
+                            bot_username: n.bot_username,
+                            agent: n.agent,
+                        })
+                    })
+                    .collect(),
                 failure_reason: data.failure_reason.map(|reason| TurnFailureReasonResponse {
                     model_route: reason.model_route.map(|d| ModelRouteDiagnosticResponse {
                         reason: d.reason,
@@ -967,7 +1019,7 @@ pub struct HistoryQuery {
     limit: Option<i64>,
     before_seq: Option<i64>,
 }
-fn limit(value: Option<i64>) -> AppResult<i64> {
+pub(super) fn limit(value: Option<i64>) -> AppResult<i64> {
     let value = value.unwrap_or(50);
     if !(1..=100).contains(&value) {
         return Err(AppError::BadRequest(
@@ -1403,6 +1455,7 @@ pub struct ContextResponse {
     pub conversation_id: String,
     pub agent_id: Option<String>,
     pub binding_state: &'static str,
+    pub session_input_chars: Option<u32>,
     pub reset_reason: Option<String>,
     pub reset_at: Option<DateTime<Utc>>,
     pub active_turn_id: Option<String>,
@@ -1458,6 +1511,14 @@ impl From<engine::CheckpointSummary> for ContextResponse {
             conversation_id: summary.conversation.id,
             agent_id: summary.conversation.agent_id,
             binding_state: summary.binding_state,
+            session_input_chars: match summary.conversation.nyxagent_session_id.as_ref() {
+                None => Some(0),
+                Some(session) => summary
+                    .conversation
+                    .nyxagent_instruction_binding
+                    .filter(|binding| &binding.session_id == session)
+                    .and_then(|binding| binding.session_input_chars),
+            },
             reset_reason: summary.conversation.context_reset_reason,
             reset_at: summary.conversation.context_reset_at,
             pending_actions: summary.pending_actions,
@@ -1499,6 +1560,7 @@ pub async fn attachment(
 ) -> AppResult<Response> {
     let user_id = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user_id).await?;
+    engine::require_public_conversation(&id)?;
     auth.ensure_live_assistant_turn(&state.db, "assistant.attachment")
         .await?;
     if Uuid::parse_str(&attachment_id).is_err() {
@@ -1593,7 +1655,7 @@ pub async fn artifact_delivery(
             "Artifact recovery requires an empty body".into(),
         ));
     }
-    let row = engine::get(&state.db, &user, &id).await?;
+    let row = engine::get_public(&state.db, &user, &id).await?;
     if row.active_turn.is_some() {
         return Err(AppError::AssistantTurnActive);
     }
@@ -1648,7 +1710,11 @@ pub struct AcknowledgementResponse {
 impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
     for AcknowledgementResponse
 {
-    fn from(row: crate::models::assistant_acknowledgement::AssistantAcknowledgement) -> Self {
+    fn from(mut row: crate::models::assistant_acknowledgement::AssistantAcknowledgement) -> Self {
+        let mandatory = acknowledgements::mandatory_confirmation(&row);
+        if let Some(confirmation) = &mut row.confirmation {
+            confirmation.mandatory = mandatory;
+        }
         let status = acknowledgements::presentation_status(&row).to_owned();
         Self {
             review_path: crate::services::assistant_links::AssistantPage::ReviewCard { conversation: &row.conversation_id, card: &row.id }.path(),
@@ -1697,13 +1763,33 @@ pub async fn decide_acknowledgement(
     Path((id, ack_id)): Path<(String, String)>,
     Json(body): Json<AcknowledgementDecision>,
 ) -> AppResult<Json<AcknowledgementResponse>> {
+    engine::require_public_conversation(&id)?;
     let user = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user).await?;
-    if let Some(card) = state.db.collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
-        .find_one(doc! {"_id":&ack_id,"user_id":&user,"conversation_id":&id,"authored_skill":{"$ne":bson::Bson::Null}}).await? {
-        super::login_client_context::require_first_party_human(&auth)?;
-        let card = Box::pin(super::assistant_agent_learning::decide_authored_with_scope(&state, &auth, card, matches!(body.decision, Decision::Allow), body.accept_reduced_scope)).await?;
-        return Ok(Json(card.into()));
+    if let Some(card) = state
+        .db
+        .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+        )
+        .find_one(doc! {"_id":&ack_id,"user_id":&user,"conversation_id":&id})
+        .await?
+    {
+        if card.authored_skill.is_some()
+            || acknowledgements::mandatory_confirmation(&card).is_some()
+        {
+            super::login_client_context::require_first_party_human(&auth)?;
+        }
+        if card.authored_skill.is_some() {
+            let card = Box::pin(super::assistant_agent_learning::decide_authored_with_scope(
+                &state,
+                &auth,
+                card,
+                matches!(body.decision, Decision::Allow),
+                body.accept_reduced_scope,
+            ))
+            .await?;
+            return Ok(Json(card.into()));
+        }
     }
     let row = acknowledgements::decide(
         &state.db,
@@ -1779,6 +1865,7 @@ pub async fn change_model(
     let artifacts_enabled = features.iter().any(|key| {
         key == crate::services::feature_flag_service::ASSISTANT_GENERATED_ARTIFACTS_FLAG_KEY
     });
+    engine::require_public_conversation(&id)?;
     require_available_model(&state, &auth, &body.model).await?;
     let (before, row) = engine::change_model(&state.db, &owner, &id, &body.model).await?;
     engine::audit_model_change(
@@ -1834,7 +1921,7 @@ pub async fn stop(
 ) -> AppResult<StatusCode> {
     let user_id = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user_id).await?;
-    let target = engine::get(&state.db, &user_id, &id).await?;
+    let target = engine::get_public(&state.db, &user_id, &id).await?;
     use crate::models::assistant_conversation::GallerySkillState;
     let target = if target
         .gallery_skill
@@ -1844,7 +1931,7 @@ pub async fn stop(
         if crate::services::assistant_skill_templates::cancel_queued(&state.db, &target).await? {
             return Ok(StatusCode::NO_CONTENT);
         }
-        engine::get(&state.db, &user_id, &id).await?
+        engine::get_public(&state.db, &user_id, &id).await?
     } else {
         target
     };
@@ -1901,7 +1988,7 @@ pub async fn delete(
 ) -> AppResult<StatusCode> {
     let user_id = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user_id).await?;
-    let target = engine::get(&state.db, &user_id, &id).await?;
+    let target = engine::get_public(&state.db, &user_id, &id).await?;
     // Preserve the existing voice live-slot rule before recording a stop. The
     // delete service repeats this check in its transaction for race safety.
     if state
@@ -2223,6 +2310,7 @@ async fn proxy(
         turn_id,
         None,
         policy,
+        None,
     )
     .await
 }
@@ -2262,6 +2350,7 @@ async fn proxy_raw(
     turn_id: Option<&str>,
     destination: Option<crate::services::platform_manager_contract::NyxAgentDestination>,
     policy: Option<BillingRoutePolicy>,
+    turn_usage: Option<&crate::models::usage_meter::TurnUsageIdentity>,
 ) -> AppResult<Response> {
     let service =
         assistant_service::resolve_admin_service_by_slug(&state.db, engine::SERVICE_SLUG).await?;
@@ -2316,6 +2405,9 @@ async fn proxy_raw(
     if let Some(policy) = policy {
         request.extensions_mut().insert(policy);
     }
+    if let Some(identity) = turn_usage {
+        request.extensions_mut().insert(identity.clone());
+    }
     if let Some(proof) = platform_model {
         request.extensions_mut().insert(proof);
     }
@@ -2351,13 +2443,31 @@ async fn proxy_raw(
 struct HttpNyxAgentEgress {
     state: AppState,
     auth: AuthUser,
+    turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
 }
 
+#[cfg(test)]
 pub(crate) fn http_egress(
     state: AppState,
     auth: AuthUser,
 ) -> std::sync::Arc<dyn crate::services::platform_manager_contract::NyxAgentEgress> {
-    std::sync::Arc::new(HttpNyxAgentEgress { state, auth })
+    std::sync::Arc::new(HttpNyxAgentEgress {
+        state,
+        auth,
+        turn_usage: None,
+    })
+}
+
+pub(crate) fn turn_http_egress(
+    row: &AssistantConversation,
+    state: AppState,
+    auth: AuthUser,
+) -> std::sync::Arc<dyn crate::services::platform_manager_contract::NyxAgentEgress> {
+    std::sync::Arc::new(HttpNyxAgentEgress {
+        state,
+        auth,
+        turn_usage: crate::services::billing::turn_usage_identity(row),
+    })
 }
 
 #[async_trait::async_trait]
@@ -2587,6 +2697,7 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
                         .then_some(request.idempotency_key.as_str()),
                     request.destination,
                     request.billing_policy,
+                    self.turn_usage.as_deref().filter(|id| id.turn_id == *turn),
                 )
                 .await
             },
@@ -2611,7 +2722,9 @@ pub async fn turns(
     }
     // Ownership is checked before provisioning or touching a credential.
     let org_access = if let Some(id) = &input.conversation_id {
-        engine::get_authorized(&state.db, &user_id, id).await?.1
+        engine::get_public_authorized(&state.db, &user_id, id)
+            .await?
+            .1
     } else {
         None
     };
@@ -2623,6 +2736,18 @@ pub async fn turns(
     start.org_access = org_access;
     if super::login_client_context::require_first_party_human(&auth).is_ok() {
         start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
+        if parts
+            .headers
+            .get("x-nyxid-chat-capabilities")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim() == "nyxbot-handoff-v1")
+            })
+        {
+            start.note = Some(engine::HANDOFF_UI_NOTE.into());
+        }
         start.title_language = parts
             .headers
             .get("accept-language")
@@ -2795,6 +2920,7 @@ pub(super) async fn restart_metadata(
                     None,
                     Some(destination),
                     policy,
+                    None,
                 )
                 .await
             },
@@ -2974,7 +3100,7 @@ pub(crate) async fn run_turn(
     {
         manager_egress(&state)
     } else {
-        http_egress(state.clone(), auth.clone())
+        turn_http_egress(&row, state.clone(), auth.clone())
     };
     let settled = crate::services::assistant_nyxagent_runtime::run_owner_turn(
         state.clone(),
@@ -3043,7 +3169,7 @@ async fn execute_turn(
     partial: &mut String,
     instruction_context: &mut Option<crate::services::assistant_instruction_context::Prepared>,
 ) -> Result<engine::TurnResult, TurnError> {
-    let egress = http_egress(state.clone(), auth.clone());
+    let egress = turn_http_egress(row, state.clone(), auth.clone());
     let context = crate::services::assistant_nyxagent_runtime::owner_context(row)
         .map_err(|_| TurnError::new("assistant_unavailable"))?;
     crate::services::assistant_nyxagent_runtime::execute_owner_turn(

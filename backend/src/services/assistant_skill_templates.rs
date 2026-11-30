@@ -181,9 +181,10 @@ pub(crate) async fn verify_opening_pin(
     agent: &AssistantAgent,
     skill: &str,
 ) -> AppResult<()> {
-    if !TEMPLATES
-        .values()
-        .any(|template| template.skill_id == skill)
+    if !TEMPLATES.contains_key(skill)
+        && !TEMPLATES
+            .values()
+            .any(|template| template.skill_id == skill)
         && !agent.skills.iter().any(|pin| {
             pin.name == skill
                 && TEMPLATES

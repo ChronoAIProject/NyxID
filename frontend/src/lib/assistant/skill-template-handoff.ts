@@ -1,4 +1,14 @@
-import { findSkillTemplate, type SkillTemplate } from "./skill-templates";
+import packages from "../../../../shared/nyxbot-skill-templates.json";
+
+type SkillTemplateSlug = keyof typeof packages;
+
+function isSkillTemplateSlug(value: unknown): value is SkillTemplateSlug {
+  return typeof value === "string" && Object.hasOwn(packages, value);
+}
+
+function asSkillTemplateSlug(value: unknown): SkillTemplateSlug | undefined {
+  return isSkillTemplateSlug(value) ? value : undefined;
+}
 
 const STORAGE_KEY = "nyxid:skill-template-setup";
 const LAUNCH_KEY = "nyxid:skill-template-launch";
@@ -7,7 +17,7 @@ const COOKIE_PREFIX = "nyxid_skill_setup_";
 const LIFETIME_SECONDS = 30 * 60;
 
 export interface SkillSetupSearch {
-  readonly skill: SkillTemplate["slug"];
+  readonly skill: SkillTemplateSlug;
   readonly skillSetup: string;
 }
 
@@ -43,7 +53,7 @@ function readPending(): PendingSetup | undefined {
   try {
     const entry = JSON.parse(sessionStorage.getItem(STORAGE_KEY) ?? "null") as Partial<PendingSetup> | null;
     if (!entry || !isSkillSetupId(entry.skillSetup)) return;
-    const skill = findSkillTemplate(entry.skill)?.slug;
+    const skill = asSkillTemplateSlug(entry.skill);
     const cookie = `${cookieName(entry.skillSetup)}=${skill}`;
     if (!skill || typeof entry.expiresAt !== "number" || entry.expiresAt <= Date.now()) {
       clearPendingSkillSetup();
@@ -74,7 +84,7 @@ export function clearPendingSkillSetup() {
   }
 }
 
-export function createSkillSetup(skill: SkillTemplate["slug"], owner?: string): SkillSetupSearch {
+export function createSkillSetup(skill: SkillTemplateSlug, owner?: string): SkillSetupSearch {
   clearPendingSkillSetup();
   const skillSetup = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
   try {
@@ -92,7 +102,7 @@ export function skillSetupReturn(value: string | undefined): SkillSetupSearch | 
   if (!value) return;
   try {
     const target = new URL(value, location.origin);
-    const skill = findSkillTemplate(target.searchParams.get("skill"))?.slug;
+    const skill = asSkillTemplateSlug(target.searchParams.get("skill"));
     const skillSetup = target.searchParams.get("skillSetup");
     if (target.origin === location.origin && target.pathname === "/assistant" && !target.hash &&
       Array.from(target.searchParams).length === 2 && skill && isSkillSetupId(skillSetup)) {

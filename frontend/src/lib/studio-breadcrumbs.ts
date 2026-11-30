@@ -64,6 +64,7 @@ const TAB_SECTIONS: Readonly<Record<string, TabSection>> = {
     profile: "Profile",
     security: "Security",
     sessions: "Sessions",
+    notifications: "Notifications",
     mcp: "MCP",
     display: "Display",
     privacy: "Privacy",
@@ -129,7 +130,6 @@ const PAGE_LABELS: Record<string, string> = {
   get "/settings"() { return translateUi("Account Settings"); },
   get "/settings/consents"() { return translateUi("Access & Authorizations"); },
   get "/devices/onboard"() { return translateUi("Device Onboard"); },
-  get "/approvals/settings"() { return translateUi("Notification Settings"); },
   get "/approvals/history"() { return translateUi("Approval History"); },
   get "/approvals/grants"() { return translateUi("Active Grants"); },
   get "/developer/apps"() { return translateUi("Developer Apps"); },
@@ -159,6 +159,7 @@ const PAGE_LABELS: Record<string, string> = {
   get "/admin/upload-retention"() { return translateUi("Upload retention"); },
   get "/admin/nodes"() { return translateUi("Nodes"); },
   get "/admin/ownership"() { return translateUi("Ownership transfers"); },
+  get "/admin/assistant/system-skills"() { return translateUi("Built-in skills"); },
 };
 
 const DETAIL_LABELS: Record<string, string> = {

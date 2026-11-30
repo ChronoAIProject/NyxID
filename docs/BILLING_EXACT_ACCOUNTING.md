@@ -182,6 +182,19 @@ retry either observes the entire committed split or recomputes both together.
 A worker that outlives its claim returns the committed wallet share together
 with its committed Lago quantity, never its stale computed share.
 
+### Owner usage windows and exact group totals
+
+Owner usage groups sum the same exact credit values as the billing rows.
+`credits` is the known subtotal and `unpriced_rows` counts detail rows with an
+unknown price. Model requests, input, cached input, output and tool calls use
+the primary platform event. Every settled component, resale and orchestration
+row still contributes its own charge. The raw owner and creation-time index
+bounds explicit reads. New detailed requests accept up to 10,000 grouped raw
+rows and return a range error above the cap. Historical explicit windows read full UTC hours from permanent totals and
+partial boundary hours from retained meters. When part of a boundary hour has
+expired, the server requests an hour-aligned boundary. A permanent row has no turn
+or schedule association. The existing relative periods remain available.
+
 ### Allocation-local service ceilings and reclaim
 
 An allocation remains one `CreditGrant` and one journal account. Optional disjoint `service_limits` contain server-resolved catalog IDs, compatibility slugs, a stable key, and exact `limit`, `consumed`, and `reserved` Decimal128 credit counters. A shared total of 10,000 with Twitter up to 500 and OpenAI+Anthropic up to 300 does not earmark 800 credits: unspecified eligible services may use the shared total. Other allocations and purchased credits fund excess independently. Canonical IDs take precedence over slugs; a historical user-connection ID is not treated as a catalog identity. Missing policy fields mean uncapped, not pending reclaim.
@@ -899,3 +912,72 @@ retention and are never discarded while unsettled. Every executing replica must
 support the typed lane before exposure is enabled; its observed-support
 readiness converges automatically without roster/drain declarations. Independent
 billing migration and rollback requirements above remain unchanged.
+support the typed lane before exposure is enabled; use the existing security
+readiness roster and drain controls, not a new environment variable.
+
+## Organization credit funding
+
+Personal account holders who actively belong to an organization may contribute
+eligible unheld credits. Grant transfers use a single MongoDB majority
+transaction for both grant accounts, the receipt, the exact journal posting,
+and account checkpoints. Issuers explicitly opt in through
+`allow_org_transfer`, with a legacy default of false. Organization-member
+grants may only fund one of the issuing target organizations. Recurring grants
+freeze the policy at period creation. Full transfers of grants with service
+ceilings rebase remaining rule capacity, preserving exhausted rules. Original
+expiration and issuer reclaim cascade to transferred children, including when
+the parent has no remaining balance.
+
+Purchased transfers require the versioned Lago atomic wallet transfer and
+targeted expiry extension. An unavailable or unsupported atomic capability
+returns HTTP 501, `credit_transfer_unsupported` (code `13600`).
+The immutable operation is held in both NyxID
+wallets before dispatch. Source availability subtracts the transfer hold.
+Completion posts a balanced wallet-to-wallet journal movement and preserves
+each purchase fragment's settlement date. Provider snapshots are fenced while
+transfer locks are present and refreshed after completion. Received purchased
+funds remain wallet-funded for usage taxation. The provider rejects a
+wallet-wide expiry, untraceable purchase histories, and fractional amounts
+that cannot round-trip through the cent boundary.
+
+A linked personal funding policy records donor consent and organization
+administrator acceptance. Automatic replenishment contributes through the
+same financial operations, bounded by exact per-contribution, lifetime and
+optional UTC period limits. Consent changes require renewed acceptance.
+Membership or account authority loss closes future contributions.
+
+See [the provider extension runbook](../integrations/lago-wallet-transfer/README.md)
+and [the implementation contract](plans/org-credit-funding.md).
+
+Multiple members may propose linked funding. Each donor may have one non-revoked link for an organization, and each organization may have only one active or paused sponsor. Administrators must disconnect that sponsor before accepting another donor.
+
+### Organization credit contributions in Billing
+
+An org administrator selects the organization in **Billing & Usage** (including
+the Assistant billing panel) to inspect its wallet, available funding and
+incoming contribution receipts. **Add credits** offers the existing hosted
+payment checkout, a transfer from eligible personal credits, and linked
+funding when organization credit funding is enabled. Existing hosted card and
+crypto payment paths retain their ordinary checkout behavior.
+
+Members can use **Contribute credits** and **Link my credits** on the
+organization detail page. They can review their own receipts and funding offers
+without access to the organization’s financial history or other donors’ offers.
+Viewers have neither contribution entry. An administrator must accept a member
+offer at its current consent revision before any automatic contributions can
+occur. Personal Billing shows outgoing receipts and linked organizations.
+
+The main feature is default-off (`experimental:org-credit-funding`). Purchased
+wallet credits require the pinned atomic extension deployed to Lago, and
+`LAGO_WALLET_TRANSFER_CAPABILITY=v1`. The service otherwise refuses purchased
+transfers and wallet-backed sponsorship. Transferable issuer grants require
+explicit issuer opt-in and serving readiness. Completed contributions belong
+to the organization.
+
+CLI users can inspect eligible sources with
+`nyxid billing transfer-sources --org <org>`, contribute via
+`nyxid billing transfer --to-org <org> --source grant --grant-id <id> --amount <exact>`,
+and list personal or authorized organization receipts with
+`nyxid billing transfers`. Funding offers are managed under
+`nyxid billing funding-link`; the acceptance command requires the donor's
+current consent revision.

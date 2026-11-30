@@ -285,27 +285,36 @@ async fn gateway_local_refusals_keep_local_truth_and_received_403_is_gateway_rej
     ] {
         let f = fixture(&format!("gateway_local_refusal_{reason}")).await;
         settled(&f, false).await;
-        let target = f
-            .state
-            .encryption_keys
-            .encrypt(b"cmaeg1.rt.original")
-            .await
-            .unwrap();
+        let target = event_record::seal(
+            &f.state.encryption_keys,
+            &f.event.id,
+            &f.event.user_id,
+            &[event_record::TARGET, &f.event.channel_id],
+            b"cmaeg1.rt.original",
+        )
+        .await
+        .unwrap();
         patch(&f, doc! {
             "delivery.state":"pending",
             "delivery.target_ciphertext":bson::Binary {subtype:bson::spec::BinarySubtype::Generic, bytes:target},
+            "delivery.target_context_version": event_record::version(&f.state.encryption_keys).map(i32::from),
             "delivery.target_expires_at":bson::DateTime::from_chrono(Utc::now()+ChronoDuration::hours(1)),
             "dispatch_identity":bson::to_bson(&dispatch_identity::admission(&f.channel.id,"original-post")).unwrap(),
         }).await;
         match reason {
             "no_agent_key" => {
                 f.state.db.collection::<bson::Document>(CHANNELS).update_one(doc! {"_id":&f.channel.id},
-                    doc! {"$set":{"agent_key_ciphertext":bson::Bson::Null}}).await.unwrap();
+                    doc! {
+                        "$set":{"agent_key_ciphertext":bson::Bson::Null},
+                        "$unset":{channel_key::VERSION_PATH:""},
+                    }).await.unwrap();
             }
             "target_expired" => patch(&f, doc! {"delivery.target_expires_at":bson::DateTime::from_chrono(Utc::now()-ChronoDuration::minutes(1))}).await,
             "target_expiry_missing" => patch(&f, doc! {"delivery.target_expires_at":bson::Bson::Null}).await,
             "legacy_event_expired" => patch(&f, doc! {
-                "delivery.target_ciphertext":bson::Bson::Null,"delivery.target_expires_at":bson::Bson::Null,
+                "delivery.target_ciphertext":bson::Bson::Null,
+                "delivery.target_context_version":bson::Bson::Null,
+                "delivery.target_expires_at":bson::Bson::Null,
                 "created_at":bson::DateTime::from_chrono(Utc::now()-ChronoDuration::minutes(30)),
             }).await,
             "received_403" => {
@@ -887,7 +896,7 @@ async fn gateway_reply_stored_get_events_and_repeated_post_are_empty_completed_c
         recovery::metadata(&request["metadata"]).unwrap(),
     );
     payload.finish(Some("Useful answer"), true);
-    let stored = GatewayResponse {
+    let mut stored = GatewayResponse {
         id: Uuid::new_v4().to_string(),
         response_id: id.clone(),
         user_id: OWNER.into(),
@@ -900,10 +909,15 @@ async fn gateway_reply_stored_get_events_and_repeated_post_are_empty_completed_c
         terminal: true,
         answer_delivery: None,
         revision: 1,
-        payload_ciphertext: payload.seal(&f.state.encryption_keys).await.unwrap(),
+        payload_context_version: None,
+        payload_ciphertext: Vec::new(),
         created_at: Utc::now(),
         expires_at: Utc::now() + ChronoDuration::hours(1),
     };
+    recovery::storage::install(&f.state.encryption_keys, &mut stored, &payload)
+        .await
+        .unwrap();
+    assert_eq!(stored.payload_context_version, Some(3));
     f.state
         .db
         .collection::<GatewayResponse>(RESPONSES)
@@ -1157,13 +1171,15 @@ async fn gateway_reply_target_mint_race_uses_only_committed_target() {
         .await
         .unwrap()
         .unwrap();
-    let d = event.delivery.unwrap();
-    let target_bytes = f
-        .state
-        .encryption_keys
-        .decrypt(d.target_ciphertext.as_ref().unwrap())
-        .await
-        .unwrap();
+    let d = event.delivery.as_ref().unwrap();
+    let target_bytes = event_record::delivery_target(
+        &f.state.encryption_keys,
+        &event,
+        d,
+        d.target_ciphertext.as_ref().unwrap(),
+    )
+    .await
+    .unwrap();
     let target = std::str::from_utf8(&target_bytes).unwrap();
     assert_eq!(status(&f).await, "unknown");
     let first = sends(&f).await;

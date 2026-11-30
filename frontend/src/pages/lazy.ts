@@ -6,6 +6,9 @@ export const NyxbotOnboardingPage = lazy(() =>
   })),
 );
 
+export const ActivityPage = lazy(() =>
+  import("@/pages/activity").then((m) => ({ default: m.ActivityPage })),
+);
 export const LandingPage = lazy(() =>
   import("@/pages/landing").then((m) => ({ default: m.LandingPage })),
 );
@@ -210,11 +213,6 @@ export const DataDeletionPage = lazy(() =>
     default: m.DataDeletionPage,
   })),
 );
-export const NotificationSettingsPage = lazy(() =>
-  import("@/pages/notification-settings").then((m) => ({
-    default: m.NotificationSettingsPage,
-  })),
-);
 export const ApprovalHistoryPage = lazy(() =>
   import("@/pages/approval-history").then((m) => ({
     default: m.ApprovalHistoryPage,
@@ -330,15 +328,17 @@ export const OrgDeveloperAppDetailPage = lazy(() =>
 export const OrgJoinPage = lazy(() =>
   import("@/pages/org-join").then((m) => ({ default: m.OrgJoinPage })),
 );
-export const BlogIndexPage = lazy(() =>
+/** @deprecated Prototype article tools are restricted to development. */
+export const BlogIndexPage = import.meta.env.DEV ? lazy(() =>
   import("@/pages/blog-index").then((m) => ({ default: m.BlogIndexPage })),
-);
+) : () => null;
 export const BlogDetailPage = lazy(() =>
   import("@/pages/blog-detail").then((m) => ({ default: m.BlogDetailPage })),
 );
-export const BlogPreviewPage = lazy(() =>
+/** @deprecated Prototype article tools are restricted to development. */
+export const BlogPreviewPage = import.meta.env.DEV ? lazy(() =>
   import("@/pages/blog-preview").then((m) => ({ default: m.BlogPreviewPage })),
-);
+) : () => null;
 export const DesignSystemPage = lazy(() =>
   import("@/pages/design-system").then((m) => ({
     default: m.DesignSystemPage,

@@ -274,6 +274,7 @@ impl ProxyTarget {
     pub(crate) async fn direct_destination(
         &self,
         url: &str,
+        path: &str,
     ) -> AppResult<super::proxy_destination::Destination> {
         super::proxy_destination::Destination::for_request(
             self.approved_private_base(),
@@ -281,16 +282,16 @@ impl ProxyTarget {
             url,
         )
         .await
-        .inspect_err(|_| self.log_destination_refusal())
-    }
-
-    fn log_destination_refusal(&self) {
-        tracing::warn!(service_id=%self.service.id, "Direct proxy destination refused");
+        .inspect_err(|failure| failure.log(&self.service, "GET", path, false))
+        .map_err(AppError::from)
     }
 
     fn http_clients(
         &self,
         url: &reqwest::Url,
+        method: &str,
+        path: &str,
+        redirect: bool,
     ) -> AppResult<Arc<super::proxy_destination::http::Clients>> {
         super::proxy_destination::http::for_url(
             self.approved_private_base(),
@@ -298,7 +299,8 @@ impl ProxyTarget {
             url,
             false,
         )
-        .inspect_err(|_| self.log_destination_refusal())
+        .inspect_err(|failure| failure.log(&self.service, method, path, redirect))
+        .map_err(AppError::from)
     }
 
     pub(crate) fn require_credential_materialized(&self) -> AppResult<()> {
@@ -4833,6 +4835,7 @@ async fn return_or_follow_same_origin(
     target: &ProxyTarget,
     mut client: Client,
     mut request: reqwest::Request,
+    path: &str,
     egress_guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
 ) -> Result<reqwest::Response, ForwardRequestError> {
     use reqwest::header::{
@@ -4841,10 +4844,14 @@ async fn return_or_follow_same_origin(
     let mut followed = Vec::new();
     let mut response = loop {
         let replay = request.try_clone();
+        let method = request.method().clone();
         let response = client.execute(request).await.map_err(|error| {
-            if !followed.is_empty() && super::proxy_destination::http::refused_connection(&error) {
-                target.log_destination_refusal();
-                ForwardRequestError::Application(super::proxy_destination::refused())
+            if !followed.is_empty()
+                && let Some(failure) = super::proxy_destination::http::connection_failure(&error)
+            {
+                // The first request already reached the provider.
+                failure.log(&target.service, method.as_str(), path, true);
+                ForwardRequestError::Application(failure.into())
             } else {
                 ForwardRequestError::from(error)
             }
@@ -4889,7 +4896,9 @@ async fn return_or_follow_same_origin(
                 next.headers_mut().remove(name);
             }
         }
-        client = target.http_clients(next.url())?.ordinary()?;
+        client = target
+            .http_clients(next.url(), next.method().as_str(), path, true)?
+            .ordinary()?;
         if let Some(guard) = egress_guard {
             Box::pin(guard.revalidate()).await?;
         }
@@ -4901,6 +4910,18 @@ async fn return_or_follow_same_origin(
             .insert(FollowedLocations(followed));
     }
     Ok(response)
+}
+
+async fn begin_fixed_transfer_dispatch(
+    guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
+) -> Result<(), ForwardRequestError> {
+    if let Some(guard) = guard {
+        guard
+            .begin_zoho_lark_dispatch()
+            .await
+            .map_err(ForwardRequestError::PreDispatchRejected)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4925,6 +4946,12 @@ async fn forward_request_with_egress_guard_inner(
     dispatch_caller: Option<&super::service_dispatch_registry::DispatchCaller<'_>>,
     catalog_route: Option<&super::lark_attachment_tool::routing::BotRoute>,
 ) -> Result<reqwest::Response, ForwardRequestError> {
+    let fixed_upload = egress_guard.is_some_and(|guard| guard.is_zoho_lark_upload());
+    let redirects = if fixed_upload {
+        Redirects::Return
+    } else {
+        redirects
+    };
     let mut operation = crate::turn_trace::Operation::start(
         crate::turn_trace::TurnContext::current(),
         crate::turn_trace::Stage::ProxyHeaders,
@@ -4997,9 +5024,15 @@ async fn forward_request_with_egress_guard_inner(
         None => SecretText::concat(&[base, "/", wire_path]),
     };
 
-    let url = reqwest::Url::parse(&url).map_err(|_| ForwardRequestError::PreDispatchRejected(super::proxy_destination::refused()))?;
-    let clients = target.http_clients(&url).map_err(ForwardRequestError::PreDispatchRejected)?;
-    let client = if super::credential_verification::checking() {
+    let url = reqwest::Url::parse(&url).map_err(|_| {
+        let failure = super::proxy_destination::Failure::UrlShape;
+        failure.log(&target.service, method.as_str(), path, false);
+        ForwardRequestError::PreDispatchRejected(failure.into())
+    })?;
+    let clients = target.http_clients(&url, method.as_str(), path, false).map_err(ForwardRequestError::PreDispatchRejected)?;
+    let client = if fixed_upload {
+        clients.single_attempt()?
+    } else if super::credential_verification::checking() {
         clients.verification()?
     } else {
         clients.ordinary()?
@@ -5277,9 +5310,16 @@ async fn forward_request_with_egress_guard_inner(
             let token = token_exchange_cache.get_or_fetch(&cache_key, || async {
                 let exchange_url = provider_token_exchange_service::resolve_endpoint(&exchange_config.endpoint, &target.base_url);
                 let url = reqwest::Url::parse(&exchange_url).map_err(|_| super::proxy_destination::refused())?;
-                let client = target.http_clients(&url)?.ordinary()?;
+                let client = target.http_clients(&url, "POST", "/{token_exchange}", false)?.ordinary()?;
                 provider_token_exchange_service::fetch_exchange_token(&client, &target.base_url, exchange_config, &credential_map).await
-            }).await?;
+            }).await.map_err(|error| {
+                if matches!(error, AppError::PoolAttemptTransport(crate::errors::PoolAttemptTransportKind::ResolutionUnavailable)) {
+                    super::proxy_destination::Failure::ResolutionUnavailable.log(&target.service, "POST", "/{token_exchange}", false);
+                    ForwardRequestError::PreDispatchRejected(error)
+                } else {
+                    ForwardRequestError::Application(error)
+                }
+            })?;
             request = provider_token_exchange_service::apply_injection(
                 request,
                 &exchange_config.injection,
@@ -5361,7 +5401,21 @@ async fn forward_request_with_egress_guard_inner(
             .await
             .map_err(ForwardRequestError::PreDispatchRejected)?;
     }
-    let response = if let Some(guard) = dispatch_guard {
+    let response = if let Some(guard) = egress_guard.filter(|guard| guard.has_guest_data()) {
+        if dispatch_guard.is_some() || resource_proof.is_some()
+            || target.execution_permission.is_some() || target.execution_request.is_some()
+        {
+            return Err(ForwardRequestError::PreDispatchRejected(
+                super::channel_guest_access::policy::denied(),
+            ));
+        }
+        let request = request.build()?;
+        guard.authorize_guest_request(&request)
+            .await
+            .map_err(ForwardRequestError::PreDispatchRejected)?;
+        begin_fixed_transfer_dispatch(egress_guard).await?;
+        client.execute(request).await?
+    } else if let Some(guard) = dispatch_guard {
         let mut request = request.build()?;
         if let Some(proof) = resource_proof {
             proof
@@ -5382,6 +5436,7 @@ async fn forward_request_with_egress_guard_inner(
         if let Some(context) = &target.execution_request {
             context.native_dispatched();
         }
+        begin_fixed_transfer_dispatch(egress_guard).await?;
         let result = client.execute(request).await;
         if let Some(permit) = &target.execution_permission {
             permit
@@ -5409,6 +5464,7 @@ async fn forward_request_with_egress_guard_inner(
         if let Some(context) = &target.execution_request {
             context.native_dispatched();
         }
+        begin_fixed_transfer_dispatch(egress_guard).await?;
         let result = client.execute(request).await;
         if let Some(permit) = &target.execution_permission {
             permit
@@ -5429,6 +5485,7 @@ async fn forward_request_with_egress_guard_inner(
             if let Some(context) = &target.execution_request {
                 context.native_dispatched();
             }
+            begin_fixed_transfer_dispatch(egress_guard).await?;
             client.execute(request).await.map_err(ForwardRequestError::from)
         } else {
             let request = request.build()?;
@@ -5440,8 +5497,11 @@ async fn forward_request_with_egress_guard_inner(
                 && target.service.offering_kind != crate::models::downstream_service::OfferingKind::Tool
                 && !super::telegram_new_api::original_bot_api_request(request.url())
             {
-                return_or_follow_same_origin(target, client, request, egress_guard).await
-            } else { client.execute(request).await.map_err(ForwardRequestError::from) }
+                return_or_follow_same_origin(target, client, request, path, egress_guard).await
+            } else {
+                begin_fixed_transfer_dispatch(egress_guard).await?;
+                client.execute(request).await.map_err(ForwardRequestError::from)
+            }
         };
         if let Some(permit) = &target.execution_permission {
             permit
@@ -5468,17 +5528,19 @@ async fn forward_request_with_egress_guard_inner(
     Ok(response)
 
     }).await;
-    let result = match result {
-        Err(ForwardRequestError::Transport(error))
-            if super::proxy_destination::http::refused_connection(&error) =>
+    let result = result.map_err(|error| {
+        if let ForwardRequestError::Transport(transport) = &error
+            && let Some(failure) = super::proxy_destination::http::connection_failure(transport)
         {
-            target.log_destination_refusal();
-            Err(ForwardRequestError::PreDispatchRejected(
-                super::proxy_destination::refused(),
-            ))
+            failure.log(&target.service, method.as_str(), path, false);
+            if failure == super::proxy_destination::Failure::ResolutionUnavailable {
+                super::credential_verification::record("not_verified", "check_unavailable");
+            }
+            ForwardRequestError::PreDispatchRejected(failure.into())
+        } else {
+            error
         }
-        result => result,
-    };
+    });
     if let Err(ForwardRequestError::Transport(error)) = &result {
         super::credential_verification::record(
             "not_verified",
@@ -5586,6 +5648,7 @@ pub(crate) async fn read_connection_authority(
 
 #[cfg(test)]
 mod tests {
+    use crate::services::credential_record_service::fixtures;
     mod pooled_http {
         include!("proxy_pool_tests.rs");
     }
@@ -5997,6 +6060,7 @@ mod tests {
             connection_webhook_url: None,
             connection_webhook_secret_encrypted: None,
             connection_webhook_key_id: None,
+            secret_context_versions: Default::default(),
             connection_webhook_enabled: false,
             created_by: Some(actor_id.clone()),
             created_at: now,
@@ -6282,10 +6346,14 @@ mod tests {
         service.inject_delegation_token = true;
         service.visibility = "public".to_string();
         service.provider_config_id = None;
-        service.credential_encrypted = test_encryption_keys()
-            .encrypt(b"catalog-secret")
-            .await
-            .expect("encrypt catalog credential");
+        service.credential_encrypted = crate::services::catalog_credential_record_service::encrypt(
+            &fixtures::staged_keys(),
+            &service.id,
+            crate::services::catalog_credential_record_service::owner(&service).unwrap(),
+            b"catalog-secret",
+        )
+        .await
+        .unwrap();
 
         db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
             .insert_one(&service)
@@ -7740,7 +7808,13 @@ mod tests {
             ))
             .await
             .unwrap();
-        let encrypted = keys.encrypt(override_secret.as_bytes()).await.unwrap();
+        let encrypted = fixtures::key(
+            &override_credential_id,
+            &user_id,
+            "credential_encrypted",
+            override_secret.as_bytes(),
+        )
+        .await;
         db.collection::<UserApiKey>(USER_API_KEYS)
             .insert_one(UserApiKey {
                 secret_context_versions: Default::default(),

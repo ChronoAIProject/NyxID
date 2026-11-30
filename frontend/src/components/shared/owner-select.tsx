@@ -112,7 +112,7 @@ export function OwnerSelect({
               aria-label={translateUi("Search owners")}
               placeholder={
                 ownerType === "person"
-                  ? translateUi("Search people or enter exact email…")
+                  ? translateUi("Search people or enter an account ID…")
                   : translateUi("Search organizations or enter ID…")
               }
               className="h-10 w-full bg-transparent text-14 outline-none placeholder:text-muted-foreground"

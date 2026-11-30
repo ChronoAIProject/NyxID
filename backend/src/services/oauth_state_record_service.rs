@@ -1,6 +1,7 @@
 //! Encoded OAuth-state fields share one trusted identity across live reads,
 //! migration and readiness. Legacy hex remains encrypted during reader staging;
 //! contextual fields carry an explicit prefix and never fall back after failure.
+use crate::crypto::record_field;
 use crate::{
     crypto::aes::{EncryptionKeys, RecordContext},
     errors::{AppError, AppResult},
@@ -9,7 +10,7 @@ use crate::{
 use bson::{Document, doc};
 use zeroize::Zeroizing;
 
-const PREFIX: &str = "v3:";
+pub(super) const PREFIX: &str = "v3:";
 const FIELDS: &[&str] = &[
     "code_verifier",
     "device_code_encrypted",
@@ -18,7 +19,7 @@ const FIELDS: &[&str] = &[
 fn invalid() -> AppError {
     AppError::Internal("OAuth state field authentication or encoding is invalid".into())
 }
-fn path<'a>(state: &'a OAuthState, field: &'a str) -> [&'a str; 11] {
+pub(super) fn path<'a>(state: &'a OAuthState, field: &'a str) -> [&'a str; 11] {
     [
         field,
         "initiator",
@@ -41,7 +42,10 @@ fn path<'a>(state: &'a OAuthState, field: &'a str) -> [&'a str; 11] {
         state.connection_id.as_deref().unwrap_or("absent"),
     ]
 }
-fn context<'a>(state: &'a OAuthState, path: &'a [&'a str]) -> AppResult<RecordContext<'a>> {
+pub(super) fn context<'a>(
+    state: &'a OAuthState,
+    path: &'a [&'a str],
+) -> AppResult<RecordContext<'a>> {
     if !path.first().is_some_and(|field| FIELDS.contains(field)) {
         return Err(invalid());
     }
@@ -62,22 +66,19 @@ pub(crate) async fn encrypt(
 ) -> AppResult<String> {
     validate(plaintext)?;
     let path = path(state, field);
+    if !FIELDS.contains(&field) {
+        return Err(invalid());
+    }
+    let bytes =
+        record_field::encrypt_with_context(keys, plaintext, || context(state, &path)).await?;
+    let encoded = hex::encode(bytes);
     if keys.contextual_record_writes() {
-        Ok(format!(
-            "{PREFIX}{}",
-            hex::encode(
-                keys.encrypt_record(plaintext, &context(state, &path)?)
-                    .await?
-            )
-        ))
+        Ok(format!("{PREFIX}{encoded}"))
     } else {
-        if !FIELDS.contains(&field) {
-            return Err(invalid());
-        }
-        Ok(hex::encode(keys.encrypt(plaintext).await?))
+        Ok(encoded)
     }
 }
-fn validate(bytes: &[u8]) -> AppResult<()> {
+pub(super) fn validate(bytes: &[u8]) -> AppResult<()> {
     if bytes.is_empty() || std::str::from_utf8(bytes).is_err() {
         return Err(invalid());
     }
@@ -90,17 +91,20 @@ pub(crate) async fn decrypt(
     encoded: &str,
 ) -> AppResult<Zeroizing<String>> {
     let path = path(state, field);
-    let bytes = if let Some(value) = encoded.strip_prefix(PREFIX) {
-        let ciphertext = hex::decode(value).map_err(|_| invalid())?;
-        keys.decrypt_record(&ciphertext, &context(state, &path)?)
-            .await?
-    } else {
-        if !FIELDS.contains(&field) || !keys.allow_legacy_record_reads() {
-            return Err(invalid());
-        }
-        let ciphertext = hex::decode(encoded).map_err(|_| invalid())?;
-        keys.decrypt(&ciphertext).await?
+    let (version, value) = match encoded.strip_prefix(PREFIX) {
+        Some(value) => (Some(3), value),
+        None if FIELDS.contains(&field) && keys.allow_legacy_record_reads() => (None, encoded),
+        None => return Err(invalid()),
     };
+    let ciphertext = hex::decode(value).map_err(|_| invalid())?;
+    let bytes = record_field::decrypt_with_context(
+        keys,
+        &ciphertext,
+        version,
+        || context(state, &path),
+        invalid,
+    )
+    .await?;
     validate(&bytes)?;
     Ok(Zeroizing::new(
         std::str::from_utf8(&bytes)

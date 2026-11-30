@@ -2,7 +2,56 @@
 
 Last verified against Aevatar console commit `e7ba2e6eb` (2026-08-25).
 
+## Agent details
+
+Agent details retains Overview, Access, Skills, Memory and Channels in the existing grouped drawer. Available controls follow live ownership, sharing role, maintainer rights, lifecycle and feature flags.
+
+| Tab | Organization |
+| --- | --- |
+| Overview | Ownership and saved approval source; Profile with identity, model and working Instructions; Tone and style; Call instructions; authorized avatar, governance, sharing, automations and lifecycle controls. |
+| Access | Approval behavior first, followed by service grants, guest operations, machines, saved logins, account connections and optional Device voice. Organization members without maintenance rights can read their allowed grants; shared users manage their own connection consent. |
+| Skills | Attached and built-in skills, Find skills, preload settings, history and learning proposals. Skill access checks verify package readability. |
+| Memory | Personal or organization notes, or role-appropriate private and published team memory for shared agents. |
+| Channels | Eligible connections, registration, owner verification, audience, per-chat posting, diagnostics and the agent-wide Channel progress reply draft. When Channels is unavailable, the progress editor appears in Overview. |
+
+Instructions, approval override and channel progress retain independent drafts across tabs, nested pages and search. Review changes shows each changed section and translated field/value labels while preserving user content. Save changes reports partial success independently; Discard resets remaining drafts to saved values. The visible pinned summary names changed sections. Cross-links and search share the same draft guards, reveal path and focus handling; the readable Access target also exists for organization non-maintainers.
+
+
+Machine assignments link to the nested workspace/capability editor; machine rows
+show assignment, mode, enabled tools and pending updates. `details=grants` accepts
+`machine=<node>` to reveal that editor. Machine and channel-connection targets
+survive latest-conversation adoption when an agent link opens from a fresh page.
+Machine-local saved-logins controls show
+inherited, none and explicit choices, with specialist-grant and organization
+boundaries and separated-browser reset disclosure. Capability drafts survive
+refresh failures and external revision changes. Revisions with unchanged machine
+permissions and authority retain drafts and adopt the new revision; changed
+permissions require explicit recovery. The initial machine link is consumed once,
+so returning to Access after Back does not reopen it. A blocked draft names its machine
+and provides inline refresh/reload. Saves adopt the server-accepted values and
+revision. Owner mode requests link to the returned approval card and retain their
+independent owner approval path. See [Machine nodes](../MACHINE_NODES.md#shared-machines-action-cards-and-activity)
+for the governing machine contract.
+
+The expanded Agent details avatar is 44px; compact chrome uses 32px. Selected
+service, machine and login checkmarks inherit the row text color. Read-only
+explanations scroll with tab content. Machine cards separate identity/connection
+from metadata, and hosted detail sheets present one visible header with scrolling
+tabs that reveal the selected section.
+
+Connection, verification, audience, memory Forget/Delete and skill actions report their immediate outcomes separately. They are not undone by discarding staged forms. Adding or editing a memory note uses its registered Review changes / Save changes form. Learning is analysis of eligible conversations, and may yield a private proposal or none. A publication request can immediately publish and attach under the approving chat’s Full access mode; otherwise the server returns its confirmation card. Threshold editing is available only while learning is enabled, accepts integers 1–50 and displays the server-accepted value after saving.
+
+Register a bot inside Agent details keeps the selected agent and retained drafts. Continue returns to Available bots; registration, connection and messaging-account verification remain separate steps. An organization specialist locks the registration owner. Managed Telegram setup resumes only requests for that owner; unrelated saved requests can be managed separately and cannot change the contextual scope or complete this registration. Choosing another platform remains available.
+
+Search uses translated static labels, full or compact accessible prompts and breadcrumbs, including the Agent memory label. User-provided names, note text and skill titles remain verbatim. Section help caches only its finite static reverse lookup and refreshes when language or catalogs change.
+
 The assistant page presents one continuous transcript, an anchored composer, and a conversation sidebar. Network and stream states change the same surface in place; loading, thinking, streaming, terminal, and recovery states do not replace the application shell.
+
+The sidebar creation menu opens modal agent and crew dialogs without retaining
+a separate background pointer lock after they close. Keyboard focus enters the
+dialog’s first control. Cancel or Escape returns focus to its Create opener in
+the expanded sidebar, compact rail or mobile drawer. Successful creation leaves
+focus to the destination instead of restoring the opener during navigation.
 
 The NyxBot sidebar lists visible personal and organization specialists, with
 their activity and pending-request indicators. This roster is account-wide;
@@ -60,6 +109,32 @@ thread list and conversation share the existing content surface, with
 neutral selection highlights. Smaller screens keep threads
 inside the agent drawer; collapsed desktop navigation retains its chat popovers.
 
+The thread panel header shows Channels followed by compact platform-logo and
+count capsules below the agent identity and thread total. Only external channels
+appear; a list of app-only conversations has no channel summary. Logos have
+channel-name/count hover labels and accessible names. Compact conversation rows
+keep the title and external channel logo on one line, preserving the logo while
+the title truncates. Expanded rows place date/message count (or a draft) on the
+left and the external channel logo/name on the right. Ordinary app conversations
+have no source label, logo, or header badge. Linked bots and platform-managed
+personal chats use their saved platform, and search includes those channel names.
+The external channel badge remains visible in both the expanded conversation
+header and its compact pill.
+Thread rows use the same horizontal inset on both sides. The options menu
+overlays the right edge and fades the content beneath it when shown; it reserves
+no additional space. Personal conversations contain private app and platform-managed
+personal chats, grouped by date. Connected bot chats contain conversations from
+linked bots, grouped by their source chat. Both sections explain this distinction
+in a short caption. Source-group headers explicitly say Source chat above the
+external chat name and bot metadata, distinguishing the expandable container from
+the indented saved conversations inside it.
+
+For organization specialists, eligible admins see retained guest conversations
+under the existing Connected bot chats source groups. A guest conversation
+opens a read-only transcript with guest messages, retained replies, and
+available outcome codes. Source chat identity keeps conversations from the
+same shared chat together.
+
 In individual NyxBot and specialist threads, scrolling beyond 160px collapses
 the agent row into a compact pill at the upper right, with icon buttons for
 Working context and Details. Taller thread notices raise that threshold to
@@ -114,6 +189,82 @@ Direct surface. Typed query and turn ownership live in
 `frontend/src/hooks/use-assistant-direct.ts`. Visible transcript contracts live
 in `chat-message.tsx`, `chat-composer.tsx`, `assistant-sidebar.tsx`, and the
 card components.
+
+## Specialist setup handoffs
+
+A specialist in a direct user turn can offer a `nyxbot-handoff` fenced JSON
+artifact when account setup requires NyxBot, including creating an Agent Key,
+setting up a channel bot, or connecting a service. Version 1 contains exactly
+`version: 1`, `title` (1–120 characters), and `task` (1–4000 characters).
+The task must stand alone, include only relevant user-supplied context, and
+exclude credentials, private memory, and unrelated history.
+
+Only the first top-level artifact in a completed assistant reply with
+`origin: user`, no `via`, and server `handoff_eligible: true` renders an active
+**Continue with NyxBot** card. Thread eligibility is defined in the
+[engine's conversation DTO contract](08-nyxagent-engine.md#browser-routes).
+Other replies render the artifact as inert code. Active cards also require an available,
+non-destroyed specialist and a loaded personal NyxBot roster. Voice-grouped
+replies use their grouped content renderer and remain inert.
+The entire proposed task is visible and the CTA says it will be sent as the
+person's message. Known credential patterns (NyxID, bearer, Telegram, OpenAI,
+GitHub, Slack, JWT and PEM, among others) are refused. This screening does not
+replace the rule that secrets belong in setup forms.
+
+Rendering or restoring history starts no work. Clicking starts an ordinary
+user turn with the owner's live NyxBot agent ID and no model override, then
+opens the new conversation in the same app. The specialist's authority is not
+inherited. NyxBot's profile, access mode, live checks and approvals apply.
+If navigation changes while admission is pending, adoption does not undo it.
+
+A bounded browser receipt stores only a payload hash and outcome, keyed by
+actor, source conversation and message. It survives reload, navigation and
+virtualized row remounts; returning to the source card opens the existing
+NyxBot thread. Unknown admitted outcomes remain non-replayable. Web Locks
+serialize duplicate clicks across tabs where available. Receipts are local to
+this browser (at most 200); they are not a server-wide or cross-device
+exactly-once guarantee.
+
+The browser advertises support through the engine's
+[current-turn capability contract](08-nyxagent-engine.md#session-instructions-and-per-turn-context).
+Active handoff rendering is a browser feature; native mobile/CLI history renders
+browser artifacts as inert fenced text.
+
+## Platform setup and navigation over chat
+
+| Journey | In-app surface | Completion |
+| --- | --- | --- |
+| Service connector link | Existing connection dialog | Existing server watch resumes the chat |
+| Hosted channel-bot link | Existing token-bound bot setup in a dialog | Existing server watch resumes the chat |
+| Fresh direct channel setup | Existing bot setup dialog | Explicit finish verifies metadata and sends a continuation to the source chat |
+| Telegram request recovery | Existing bot setup dialog, retaining the exact request ID | Plain Back to chat; existing server watch or app webhook owns completion |
+| Agent Key creation | Existing key form and one-time result dialog | Explicit Back to chat verifies the resource ID and sends a continuation to the source chat |
+| Agent details / Access | Existing sheet over the selected chat | Existing permission controls |
+| Automations, Machines, Saved logins and canonical Studio management links | Existing route within the same app | Existing page controls; Back returns to chat |
+
+The shared platform completion contract accepts only a resource kind and UUID.
+It reads the resource back through the authenticated API before sending a
+user continuation to the captured source conversation. The actor and identity
+revision are fenced across the read and send; changing the viewed thread does
+not retarget the result. Raw API keys, webhook secrets, credentials and arbitrary
+form values are never included. A rejected continuation preserves the one-time
+result for retry, without creating the resource again. Hosted connector/bot
+flows keep their server watches and do not add a second client continuation.
+Request recovery is not bound to the chat in which its link was opened, so it
+never synthesizes a continuation into that chat.
+
+Same-origin links are classified through an explicit allowlist. Modified clicks
+retain browser behavior. External, credentialed, fragmented and unsupported
+queries are excluded. Bot dialogs inherit app theme and accessibility settings.
+Hosted bot dialogs block Escape/outside dismissal. The Agent Key one-time
+result blocks these gestures when it has a source-chat continuation. Hosted bot
+embedding follows the
+[bot-link contract](../CHANNEL_BOT_RELAY.md#bot-link-implementation-and-compatibility).
+Telegram and other provider authorization steps use their external flow.
+
+Advanced Studio links use their existing full app pages. The supported journeys
+above use the shared setup/completion path; other account-management operations
+retain their existing controls.
 
 ## Conversation selection
 

@@ -42,6 +42,7 @@ fn width(service: &Value) -> usize {
 
 fn slice(service: &Value, start: usize, count: usize) -> Value {
     let mut result = service.clone();
+    result["expected_revision"] = service["revision"].clone();
     for field in ["operations", "endpoint_ids", "rules"] {
         result[field] = Value::Array(
             service[field]

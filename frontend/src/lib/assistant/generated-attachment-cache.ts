@@ -135,13 +135,16 @@ export function acquireGeneratedAttachment(
   const lease = entry;
   const expiry = Date.parse(expiresAt ?? "");
   if (Number.isFinite(expiry)) {
-    lease.timer = setTimeout(
-      () => {
+    const checkExpiry = () => {
+      const remaining = expiry - Date.now();
+      if (remaining <= 0) {
         remove(lease);
         pump();
-      },
-      Math.min(Math.max(0, expiry - Date.now()), 2_147_483_647),
-    );
+      } else {
+        lease.timer = setTimeout(checkExpiry, Math.min(remaining, 2_147_483_647));
+      }
+    };
+    lease.timer = setTimeout(checkExpiry, Math.min(Math.max(0, expiry - Date.now()), 2_147_483_647));
   }
   pump();
   let released = false;

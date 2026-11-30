@@ -170,6 +170,12 @@ never grants permissions, approves actions or changes the access mode. Nothing
 is stored on the agent; the outline is read from the hash-verified package each
 time, and no audit or log entry contains outline text.
 
+Ordinary file and dependency reads use the separate
+[source fingerprint contract](AGENT_SKILLS.md#packages-and-disclosure), including
+when outlines are disabled. Carry the root file listing's `source_fingerprint`
+across files and dependencies; `outline_fingerprint` binds only rendered outline
+pages and cannot establish complete package coverage.
+
 ## Capability skills and skillsets
 
 Write reusable skills at three levels, none of them tied to a business:
@@ -218,7 +224,7 @@ Continuing records the visitor's intent to start the skill and builds a
 same-origin return URL at `/assistant?skill=<template-slug>&skillSetup=<id>`.
 A host-only cookie and a same-tab session record must agree. Both expire
 after 30 minutes and are cleared before launch. A plain SSO landing on
-`/` or `/assistant` can recover the same-tab selection after the visitor
+`/`, `/zh`, or `/assistant` can recover the same-tab selection after the visitor
 starts a provider from the NyxID sign-in form. Other return destinations
 retain precedence. A shared deep link opens the preview with an explicit
 **Start skill** action.

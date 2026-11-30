@@ -1,4 +1,6 @@
+import { solutionStartHref } from "./features/website-a/auth-links";
 import { validateCliAuthUrl } from "@/pages/cli-auth.helpers";
+import { ChannelMetaCallbackPage } from "@/pages/channel-meta-callback";
 import { PlatformModelsPage } from "@/pages/platform-models";
 import { AdminPlatformModelsPage, AdminPlatformModelDetailPage } from "@/pages/admin-platform-models";
 import { CmaSessionProvider } from "@/components/assistant/cma-session-provider";
@@ -9,6 +11,7 @@ import { PersonalLinkPage } from "@/pages/platform-personal-link";
 import { onboardingSearch } from "@/schemas/platform-onboarding";
 import { ToolsPage } from "@/pages/tools";
 import { AdminToolsPage } from "@/pages/admin-tools";
+import { AdminAssistantSystemSkillsPage } from "@/pages/admin-assistant-system-skills";
 import { parseAutomationSearch } from "@/lib/automation-search";
 import {
   parseMachinesSearch,
@@ -17,6 +20,7 @@ import {
   parseMachineDesktopSearch,
 } from "@/lib/machine-search";
 import { ChannelConnectLinkPage } from "@/pages/channel-connect-link";
+import { ConnectorContinuationPage } from "@/pages/connector-continuation";
 import { AdminOwnershipPage } from "@/pages/admin-ownership";
 import { normalizeAdminUsageSearch } from "@/schemas/admin-usage";
 import { preserveTelegramClaimForLogin } from "@/lib/telegram-claim-handoff";
@@ -79,6 +83,7 @@ import {
   LandingPage,
   TestingPage,
   SkillTemplateWelcomePage,
+  ActivityPage,
   NyxbotOnboardingPage,
   AiSetupPage,
   LoginPage,
@@ -119,7 +124,6 @@ import {
   PrivacyPage,
   TermsPage,
   DataDeletionPage,
-  NotificationSettingsPage,
   ApprovalHistoryPage,
   ApprovalGrantsPage,
   NodesPage,
@@ -160,9 +164,7 @@ import {
   OrgServiceAccountDetailPage,
   OrgDeveloperAppDetailPage,
   OrgJoinPage,
-  BlogIndexPage,
   BlogDetailPage,
-  BlogPreviewPage,
   DesignSystemPage,
   DocsIndexPage,
   DocsPage,
@@ -229,6 +231,12 @@ const loginRoute = createRoute({
       : {}),
   }),
   component: LoginPage,
+});
+
+const activityRoute = createRoute({
+  path: "/activity",
+  getParentRoute: () => rootRoute,
+  component: ActivityPage,
 });
 
 const nyxbotOnboardingRoute = createRoute({
@@ -305,6 +313,12 @@ const oauthLaunchingRoute = createRoute({
   component: OAuthLaunchingPage,
 });
 
+const connectorContinuationRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/connector-continuation/$id",
+  component: ConnectorContinuationPage,
+});
+
 export const oauthCompleteRoute = createRoute({
   path: "/oauth-complete",
   getParentRoute: () => rootRoute,
@@ -329,6 +343,69 @@ const termsRoute = createRoute({
   component: TermsPage,
 });
 
+const website0Route = createRoute({
+  path: "/nyxbot",
+  getParentRoute: () => rootRoute,
+  component: LandingPage,
+});
+
+const website1Route = createRoute({
+  path: "/solutions",
+  getParentRoute: () => rootRoute,
+  component: LandingPage,
+});
+
+const website2Route = createRoute({
+  path: "/solutions/$slug",
+  getParentRoute: () => rootRoute,
+  component: LandingPage,
+});
+
+const website3Route = createRoute({
+  path: "/how-it-works",
+  getParentRoute: () => rootRoute,
+  component: LandingPage,
+});
+
+const website4Route = createRoute({
+  path: "/security",
+  getParentRoute: () => rootRoute,
+  component: LandingPage,
+});
+
+const website5Route = createRoute({
+  path: "/agents",
+  getParentRoute: () => rootRoute,
+  component: LandingPage,
+});
+
+const website6Route = createRoute({
+  path: "/integrations",
+  getParentRoute: () => rootRoute,
+  component: LandingPage,
+});
+
+const website7Route = createRoute({
+  path: "/pricing",
+  getParentRoute: () => rootRoute,
+  component: LandingPage,
+});
+
+const website8Route = createRoute({
+  path: "/contact",
+  getParentRoute: () => rootRoute,
+  component: LandingPage,
+});
+
+const legacyStartRoute = createRoute({
+  path: "/start",
+  getParentRoute: () => rootRoute,
+  beforeLoad: () => {
+    window.location.replace(solutionStartHref(window.location.search));
+  },
+  component: () => null,
+});
+
 const dataDeletionRoute = createRoute({
   path: "/data-deletion",
   getParentRoute: () => rootRoute,
@@ -338,7 +415,7 @@ const dataDeletionRoute = createRoute({
 const blogIndexRoute = createRoute({
   path: "/blog",
   getParentRoute: () => rootRoute,
-  component: BlogIndexPage,
+  component: LandingPage,
 });
 
 const blogDetailRoute = createRoute({
@@ -350,7 +427,7 @@ const blogDetailRoute = createRoute({
 const blogPreviewRoute = createRoute({
   path: "/preview/$id",
   getParentRoute: () => rootRoute,
-  component: BlogPreviewPage,
+  component: AppNotFound,
 });
 
 const docsIndexRoute = createRoute({
@@ -848,7 +925,9 @@ const designSystemRoute = createRoute({
 const notificationSettingsRoute = createRoute({
   path: "/approvals/settings",
   getParentRoute: () => dashboardLayout,
-  component: NotificationSettingsPage,
+  beforeLoad: () => {
+    throw redirect({ to: "/settings", search: { tab: "notifications" }, replace: true });
+  },
 });
 
 const approvalHistoryRoute = createRoute({
@@ -1028,6 +1107,12 @@ export const channelBotSetupRoute = createRoute({
   beforeLoad: standaloneAuthBeforeLoad,
   validateSearch: parseChannelBotSetupPageSearch,
   component: ChannelBotSetupPage,
+});
+
+const channelMetaCallbackRoute = createRoute({
+  path: "/channel-bots/meta-callback/$platform",
+  getParentRoute: () => rootRoute,
+  component: ChannelMetaCallbackPage,
 });
 
 const channelBotDetailRoute = createRoute({
@@ -1303,6 +1388,18 @@ const adminPlatformCredentialsRoute = createRoute({
   component: AdminPlatformCredentialsPage,
 });
 
+const adminAssistantSystemSkillsRoute = createRoute({
+  path: "assistant/system-skills",
+  getParentRoute: () => adminLayout,
+  beforeLoad: () => {
+    const { user, isLoading } = useAuthStore.getState();
+    if (!isLoading && !canAdminWrite(user)) {
+      throw redirect({ to: "/dashboard" });
+    }
+  },
+  component: AdminAssistantSystemSkillsPage,
+});
+
 const adminUploadRetentionRoute = createRoute({
   path: "upload-retention",
   getParentRoute: () => adminLayout,
@@ -1326,12 +1423,24 @@ const routeTree = rootRoute.addChildren([
   platformPersonalLinkRoute,
   landingRoute,
   testingRoute.addChildren([skillTemplateWelcomeRoute]),
+  legacyStartRoute,
+  website0Route,
+  website1Route,
+  website2Route,
+  website3Route,
+  website4Route,
+  website5Route,
+  website6Route,
+  website7Route,
+  website8Route,
+  activityRoute,
   nyxbotOnboardingRoute,
   authLayout.addChildren([loginRoute, registerRoute]),
   oauthConsentRoute,
   ...(oauthConsentPreviewRoute ? [oauthConsentPreviewRoute] : []),
   oauthLaunchingRoute,
   oauthCompleteRoute,
+  connectorContinuationRoute,
   oauthErrorRoute,
   privacyRoute,
   termsRoute,
@@ -1347,6 +1456,7 @@ const routeTree = rootRoute.addChildren([
   loginCodeRoute,
   loginAgentKeyRoute,
   channelBotSetupRoute,
+  channelMetaCallbackRoute,
   connectLinkRoute,
   channelConnectLinkRoute,
   connectLinkReturnRoute,
@@ -1441,6 +1551,7 @@ const routeTree = rootRoute.addChildren([
       adminInviteCodesRoute,
       adminFeatureFlagsRoute,
       adminUploadRetentionRoute,
+      adminAssistantSystemSkillsRoute,
       adminPlatformBotsRoute,
       adminPlatformCredentialsRoute,
     ]),

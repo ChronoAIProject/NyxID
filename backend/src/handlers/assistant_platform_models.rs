@@ -206,10 +206,12 @@ pub(crate) async fn execute(
         Some(&approval_owner),
         false,
         false,
+        None,
     )
     .await?;
     execution::Authority::check(&access, &plan).await?;
     let context = execution::Context {
+        assistant_chat: live.assistant_chat.as_deref(),
         db: &state.db,
         keys: &state.encryption_keys,
         billing: &state.billing,
@@ -245,6 +247,7 @@ pub(crate) async fn execute(
     let worker_cancel = cancel.clone();
     crate::services::shutdown::process().spawn_cleanup(async move {
         let context = execution::Context {
+            assistant_chat: live.assistant_chat.as_deref(),
             db: &state.db,
             keys: &state.encryption_keys,
             billing: &state.billing,
@@ -318,7 +321,7 @@ pub async fn list(
         ));
     }
     let agent = if let Some(id) = &query.conversation_id {
-        let row = crate::services::assistant_nyxagent::get(&state.db, &person, id).await?;
+        let row = crate::services::assistant_nyxagent::get_public(&state.db, &person, id).await?;
         if row.guest_turn {
             return Ok(empty());
         }

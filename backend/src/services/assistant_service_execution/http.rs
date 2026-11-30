@@ -4,12 +4,13 @@ use super::*;
 /// target and its fresh authoritative resolution. Never constructed from input.
 pub struct HttpProjection {
     pub apply_agent_override: bool,
+    pub(crate) archive_leg: bool,
     pub(crate) destructive: bool,
     pub replace_headers: bool,
     pub base_url: Option<String>,
     pub extra_headers: Vec<(String, String)>,
-    /// Server-only marker for an exact attached Ornn package read.
-    pub(crate) skill_read: bool,
+    /// Server-only binding for an enabled attached or effective built-in package.
+    pub(crate) skill_read: Option<crate::services::agent_skill_service::OrnnSkillRead>,
     /// Purpose-limited Ornn org membership callback, never a user bearer.
     pub(crate) org_skill_lookup: bool,
     pub(crate) machine_git: Option<crate::models::downstream_service::GitHttp>,
@@ -18,11 +19,12 @@ impl Default for HttpProjection {
     fn default() -> Self {
         Self {
             apply_agent_override: true,
+            archive_leg: false,
             destructive: false,
             replace_headers: false,
             base_url: None,
             extra_headers: Vec::new(),
-            skill_read: false,
+            skill_read: None,
             org_skill_lookup: false,
             machine_git: None,
         }
@@ -126,7 +128,8 @@ pub(super) async fn verify_resolved_projected_inner(
     projection: &HttpProjection,
     model: bool,
 ) -> AppResult<()> {
-    resolve_projected(
+    // Keep the large resolution state off the proxy caller's debug stack.
+    Box::pin(resolve_projected(
         db,
         keys,
         chat,
@@ -137,7 +140,7 @@ pub(super) async fn verify_resolved_projected_inner(
         projection,
         !actual.credential_deferred,
         model,
-    )
+    ))
     .await
     .map(|_| ())
 }
@@ -155,6 +158,11 @@ async fn resolve_projected(
     materialize: bool,
     model: bool,
 ) -> AppResult<crate::services::proxy_service::ProxyTarget> {
+    if let Some(binding) = &projection.skill_read {
+        binding
+            .revalidate(db, &chat.user_id, Some(chat), Some(id), method, path)
+            .await?;
+    }
     let before = connection_binding(db, id, &chat.api_key_id).await?;
     let mut fresh = if materialize {
         crate::services::proxy_service::resolve_proxy_target_by_user_service_id(
@@ -328,6 +336,23 @@ async fn check_http_projected_inner(
     headers: &axum::http::HeaderMap,
     projection: &HttpProjection,
 ) -> AppResult<Decision> {
+    if let Some(binding) = &projection.skill_read {
+        if query.is_some() || !body.is_empty() || pool.is_some() {
+            return Err(AppError::SkillRead(
+                crate::errors::skill_read::SkillReadReason::SkillNotBound,
+            ));
+        }
+        binding
+            .revalidate(
+                &state.db,
+                &auth.user_id.to_string(),
+                auth.assistant_chat.as_deref(),
+                id,
+                method,
+                path,
+            )
+            .await?;
+    }
     if auth
         .org_agent_access
         .as_ref()
@@ -642,7 +667,7 @@ async fn check_http_projected_inner(
             crate::services::assistant_nyxagent::identifier(&target.service.slug)
         )
     };
-    let mut decision = check(
+    let mut decision = Box::pin(check_inner(
         &state.db,
         &state.node_ws_manager,
         chat,
@@ -664,9 +689,11 @@ async fn check_http_projected_inner(
                 .get("content-type")
                 .and_then(|value| value.to_str().ok()),
         )),
-    )
+        false,
+        projection.archive_leg,
+    ))
     .await?;
-    if projection.skill_read
+    if projection.skill_read.is_some()
         && let Some(admission) = decision.admission.as_mut()
     {
         admission.bound_skill_read = true;
@@ -763,7 +790,7 @@ impl Admission {
             return Ok(());
         }
         self.revalidate(db, &self.connection, Some(target)).await?;
-        let fresh = resolve_projected(
+        let fresh = Box::pin(resolve_projected(
             db,
             keys,
             &self.chat,
@@ -774,7 +801,7 @@ impl Admission {
             projection,
             true,
             self.operation_identity["kind"] == "raw_inference" && !is_shared_chat(&self.chat),
-        )
+        ))
         .await?;
         self.revalidate(db, &self.connection, Some(target)).await?;
         target.credential = fresh.credential;

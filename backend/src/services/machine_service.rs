@@ -29,8 +29,17 @@ pub async fn settle_watch(
     text: String,
     error: Option<&str>,
 ) -> AppResult<bool> {
-    use super::api_key_mutation_service as transactions;
     let event = super::nyxbot_watch_service::watch_event(watch, kind, text);
+    settle_watch_event(db, watch, event, error).await
+}
+
+pub async fn settle_watch_event(
+    db: &Database,
+    watch: &crate::models::nyxbot_channel::NyxbotWatch,
+    event: crate::models::assistant_conversation::AgentEvent,
+    error: Option<&str>,
+) -> AppResult<bool> {
+    use super::api_key_mutation_service as transactions;
     let mut session = db.client().start_session().await?;
     let db = db.clone();
     let watch = watch.clone();

@@ -54,7 +54,7 @@ describe("skill template links", () => {
     expect(parseAssistantSearch({ skill: [skill, skill] })).toEqual({});
   });
 
-  it.each(["c", "draft", "agent", "g", "card", "proposal", "details", "connection", "panel"])(
+  it.each(["c", "draft", "agent", "g", "machine", "card", "proposal", "details", "connection", "panel"])(
     "ignores a template when the %s selector is present",
     (key) => {
       expect(parseAssistantSearch({ skill, [key]: "somewhere-else" }).skill).toBeUndefined();

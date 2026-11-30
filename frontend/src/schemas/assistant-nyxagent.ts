@@ -1,13 +1,17 @@
 import { historyEnum, isolateHistoryItems } from "./assistant-history-compat";
+import { groupTaskProposalSchema } from "./group-task";
 import { discordIntakeSchema } from "./channel-bot-health";
 import { executionProposalSchema } from "./execution-proposal";
 import { collaborationGroupSchema, collaborationDecisionSchema } from "./collaboration-group";
 import { platformThreadSchema, platformTurnOriginSchema } from "./platform-personal";
+import { agentAvatarFieldSchema } from "./agent-avatar";
+import type { AvatarConfig } from "@/lib/assistant/agent-avatar-model";
 import { DEFAULT_SCHEDULE_MINIMUM_MINUTES } from "@/lib/automation-limits";
 import { z } from "zod";
 import { machineReceiptSchema } from "./machine-activity";
 import { cmaOperationSchema } from "./cma-operation";
 import { notificationSettingsSchema } from "./assistant-notifications";
+import { ROSTER_ACTIVITY_STATES } from "../../../shared/agent-avatars/activity";
 
 const conversationId = z.string().regex(/^nyxa-[a-f0-9]{32}$/);
 
@@ -22,7 +26,18 @@ export const nyxAgentTurnActivitySchema = z.object({
   status: historyEnum(["running", "completed", "error"]),
   started_at: z.string(),
   ended_at: z.string().nullable().default(null),
-  failure: z.object({ reason: z.string().max(64).nullish().transform((value) => value ?? undefined).optional(), kind: z.string(), status: z.number().int().nullish().transform((value) => value ?? undefined).optional() }).nullish(),
+  failure: z.object({
+    kind: z.string(),
+    reason: z.string().max(64).nullish().transform((value) => value ?? undefined).optional(),
+    status: z.number().int().nullish().transform((value) => value ?? undefined).optional(),
+    provider_detail: z.string().max(160).optional().catch(undefined),
+  }).nullish(),
+  memory_recovery: z.object({
+    failed_activity_id: z.uuid(),
+    part: z.number().int().min(1).max(10),
+    total: z.number().int().min(1).max(10),
+    committed: z.boolean().default(false),
+  }).refine(({ part, total }) => part <= total).nullish().catch(undefined),
 });
 export type NyxAgentTurnActivity = z.infer<typeof nyxAgentTurnActivitySchema>;
 
@@ -72,6 +87,8 @@ export const nyxAgentConversationAgentSchema = z.object({
   id: z.string(),
   kind: historyEnum(["nyxbot", "specialist"]),
   name: z.string(),
+  display_name: z.string().nullable().optional(),
+  avatar: agentAvatarFieldSchema,
   /** A destroyed agent's threads are read-only. */
   destroyed: z.boolean().default(false),
 });
@@ -93,6 +110,8 @@ export const nyxAgentChannelOriginSchema = z.object({
 });
 export type NyxAgentChannelOrigin = z.infer<typeof nyxAgentChannelOriginSchema>;
 export const nyxAgentConversationSchema = z.object({
+  /** Server-authored privacy boundary for the specialist handoff UI. */
+  handoff_eligible: z.boolean().optional(),
   id: conversationId,
   title: z.string(),
   platform_thread: platformThreadSchema.nullish(),
@@ -176,7 +195,17 @@ const nyxAgentFailureReasonSchema = z.object({
   nyxid_error_code: z.number().int().nullish(),
 });
 export type NyxAgentFailureReason = z.infer<typeof nyxAgentFailureReasonSchema>;
+const channelBotNoticeSchema = z.object({
+  kind: z.string(),
+  platform: z.string(),
+  bot_label: z.string().nullish(),
+  bot_username: z.string().nullish(),
+  agent: z.string().nullish(),
+});
+export type ChannelBotNotice = z.infer<typeof channelBotNoticeSchema>;
+
 const turnMetadataSchema = z.object({
+  channel_bot_notices: z.array(channelBotNoticeSchema.nullable().catch(null)).optional(),
   attempts: z.number().int().nonnegative().nullish(),
   capacity_wait_ms: z.number().nonnegative().nullish(),
   failure_reason: nyxAgentFailureReasonSchema.nullish(),
@@ -244,6 +273,12 @@ export type NyxAgentAccessMode = z.infer<typeof nyxAgentAccessModeSchema>;
 
 /** Why an action card was raised: its risk, the access mode that asked, and which policy. */
 export const nyxAgentActionConfirmationSchema = z.object({
+  mandatory: z.literal("zoho_lark_archive").nullish().catch(undefined),
+  image_publication: z.object({
+    draft_id: z.string().uuid(), company: z.string(), company_url: z.string().url().nullish(), caption: z.string(),
+    attachment_id: z.string().uuid(), conversation_id: z.string(),
+    content_type: z.enum(["image/png", "image/jpeg"]), label: z.string(),
+  }).nullish(),
   risk: z.enum(["read", "change", "sensitive", "destructive"]),
   access_mode: nyxAgentAccessModeSchema.nullish(),
   reason: z.enum(["access_mode", "webhook", "policy", "approval", "org_connection", "delegation"]).catch("access_mode"),
@@ -440,6 +475,7 @@ export const nyxAgentSettingsSchema = z.object({
   specialist_access_requests: z.enum(["denied", "routed_to_nyxbot"]).default("denied"),
   /** Additive: per-kind push switches for the Notifications feed; absent on older servers. */
   notifications: notificationSettingsSchema.optional(),
+  system_skills_for_specialists: z.enum(["default", "override"]).optional(),
 });
 export type NyxAgentSettings = z.infer<typeof nyxAgentSettingsSchema>;
 export type NyxAgentSettingsUpdate = Partial<
@@ -459,6 +495,7 @@ export type NyxAgentSettingsUpdate = Partial<
     | "max_group_handoffs_per_hour"
     | "specialist_access_requests"
     | "notifications"
+    | "system_skills_for_specialists"
   >
 >;
 
@@ -483,6 +520,7 @@ export function nyxAgentSettingsFormSchema(limits: {
     max_group_handoffs: whole(0, limits.max_group_handoffs_limit),
     max_group_handoffs_per_hour: whole(0, limits.max_group_handoffs_per_hour_limit),
     specialist_access_requests: z.enum(["denied", "routed_to_nyxbot"]),
+    system_skills_for_specialists: z.enum(["default", "override"]),
   });
 }
 export type NyxAgentSettingsForm = z.infer<ReturnType<typeof nyxAgentSettingsFormSchema>>;
@@ -511,11 +549,15 @@ export const ASSISTANT_AGENT_PERSONA_MAX = 2000;
 export const ASSISTANT_AGENT_VOICE_INSTRUCTIONS_MAX = 2000;
 
 export const guestReadinessSchema = z.object({
-  status: z.enum(["ready", "setting_up", "not_ready"]),
+  status: z.enum(["ready", "pending", "setting_up", "not_ready"]),
   reason: z.string().nullish(),
   fix: z.string().nullish(),
 });
 export type GuestReadiness = z.infer<typeof guestReadinessSchema>;
+export function isGuestSetupPending(readiness: { status: string; reason?: string | null }) {
+  return readiness.status === "pending" ||
+    (readiness.status === "not_ready" && readiness.reason === "profile_unknown");
+}
 export const agentConfigurationSchema = z.object({
   instructions_present: z.boolean(),
   persona_present: z.boolean(),
@@ -532,6 +574,25 @@ export const guestReadinessSettingsSchema = guestReadinessSchema.extend({
 });
 
 
+const agentThreadActivitySchema = z.object({
+  conversation_id: z.string(),
+  state: z.enum(ROSTER_ACTIVITY_STATES),
+});
+
+const agentThreadActivitiesSchema = z.array(z.unknown()).transform((items) =>
+  items.flatMap((item) => {
+    const result = agentThreadActivitySchema.safeParse(item);
+    return result.success ? [result.data] : [];
+  }),
+);
+
+export const assistantAgentActivitySchema = z.object({
+  agents: z.array(z.object({
+    agent_id: z.string(),
+    threads: agentThreadActivitiesSchema,
+  })),
+});
+
 export const assistantAgentSchema = z.object({
   guest_readiness: guestReadinessSchema.nullish(),
   share_role: z.enum(["manager", "user"]).nullable().optional(),
@@ -541,12 +602,15 @@ export const assistantAgentSchema = z.object({
   org_role: z.enum(["admin", "member", "viewer"]).nullable().optional(),
   can_maintain: z.boolean().optional(),
   can_use: z.boolean().optional(),
+  can_govern: z.boolean().optional(),
   id: z.string(),
   kind: assistantAgentKindSchema,
   /** The @handle (fixed "NyxBot" for NyxBot). */
   name: z.string(),
   /** A friendly name the user chose ("Luna"); shown instead of the handle. */
   display_name: z.string().nullable().default(null),
+  /** The chosen avatar; absent derives the default from the agent id. */
+  avatar: agentAvatarFieldSchema,
   /** Personality and tone the user asked for; style only, never authority. */
   persona: z.string().nullable().default(null),
   voice_instructions: z.string().nullable().optional(),
@@ -558,6 +622,7 @@ export const assistantAgentSchema = z.object({
   specialty: z.string().nullable().default(null),
   created_by: z.enum(["user", "nyxbot"]).catch("user"),
   status: assistantAgentStatusSchema,
+  activity: agentThreadActivitiesSchema.optional().catch(undefined),
   /** Granted service slugs (specialists). */
   services: z.array(z.string()).default([]),
   machines: z.array(z.string()).optional(),
@@ -716,6 +781,8 @@ export type AssistantAgentUpdate = {
   model?: string;
   access_mode_override?: NyxAgentAccessMode | null;
   channel_checking_notice?: boolean;
+  /** An object sets the avatar; null clears it back to the derived default. */
+  avatar?: AvatarConfig | null;
 };
 export type AssistantAgentProfile = {
   name: string;
@@ -826,6 +893,7 @@ export const nyxAgentChannelConnectSchema = z.object({
 export type NyxAgentChannelConnect = z.infer<typeof nyxAgentChannelConnectSchema>;
 /** A chat a channel bot is in: a private chat, group, channel or topic. */
 export const nyxAgentChannelChatSchema = z.object({
+  guest_conversation_id: z.string().optional(),
   can_manage: z.boolean().optional(),
   guest_readiness: guestReadinessSchema.nullish(),
   parent_chat_id: z.string().nullable().optional(),
@@ -897,6 +965,7 @@ export const assistantGroupMemberSchema = z.object({
   mention_handle: z.string().optional(),
   name: z.string(),
   display_name: z.string().nullable().optional(),
+  avatar: agentAvatarFieldSchema,
   kind: assistantAgentKindSchema,
   destroyed: z.boolean().default(false),
   unavailable: z.boolean().optional(),
@@ -931,6 +1000,7 @@ export type AssistantGroup = z.infer<typeof assistantGroupSchema>;
 export const assistantGroupListSchema = z.object({ groups: z.array(assistantGroupSchema) });
 
 export const assistantGroupMessageSchema = z.object({
+  task_proposal: groupTaskProposalSchema.optional().catch(undefined),
   requester_user_id: z.string().optional(),
   execution_mode: z.enum(["owner", "org_member", "shared", "guest"]).optional(),
   feedback: z.object({ vote: z.enum(["up", "down"]), comment: z.string().nullable().optional(), updated_at: z.string().optional() }).nullable().optional(),
@@ -943,7 +1013,7 @@ export const assistantGroupMessageSchema = z.object({
   role: z.enum(["user", "agent", "notice"]),
   /** The speaking agent, set on `agent` messages. */
   agent: z
-    .object({ id: z.string(), name: z.string(), display_name: z.string().nullable().optional(), kind: assistantAgentKindSchema })
+    .object({ id: z.string(), name: z.string(), display_name: z.string().nullable().optional(), avatar: agentAvatarFieldSchema, kind: assistantAgentKindSchema })
     .nullable()
     .default(null),
   text: z.string(),
@@ -971,6 +1041,7 @@ export const assistantGroupPendingActionSchema = z.object({
 export type AssistantGroupPendingAction = z.infer<typeof assistantGroupPendingActionSchema>;
 
 export const assistantGroupMessagesSchema = z.object({
+  task_proposal_messages: z.array(assistantGroupMessageSchema).optional(),
   collaboration_decisions: z.array(collaborationDecisionSchema).optional(),
   group: assistantGroupSchema,
   pending_actions: z.array(assistantGroupPendingActionSchema).default([]),

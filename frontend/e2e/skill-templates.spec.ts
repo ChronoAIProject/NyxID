@@ -131,6 +131,14 @@ async function fixture(page: Page, options: {
       return ok({ social_providers: ["google"], invite_code_required: true, email_auth_enabled: false });
     }
     if (path === "/auth/social/google") {
+      if (request.method() === "POST") {
+        const body = request.postDataJSON();
+        expect(body.invite_code).toBe("TEST-1234");
+        expect(body.return_to).toContain("/assistant?");
+        const authorization = new URL(url);
+        authorization.search = new URLSearchParams(body).toString();
+        return ok({ authorization_url: authorization.href });
+      }
       socialRequests.push(url);
       if (options.pauseAtProvider) {
         return route.fulfill({ contentType: "text/html", body: "<h1>Provider sign-in</h1>" });
@@ -167,6 +175,7 @@ async function fixture(page: Page, options: {
       return ok({ agents: [agent], limits });
     }
     if (path === "/assistant/nyxagent/settings") return ok(limits);
+    if (path === "/assistant/nyxagent/agents/activity") return ok({ agents: [] });
     if (path === `/assistant/nyxagent/agents/${agentId}/skills`) {
       if (request.method() === "PUT") writes.push(request.postDataJSON());
       return ok({ revision, skills, metadata: {} });
@@ -340,7 +349,9 @@ test("returning from an abandoned provider clears the fallback before a later se
 
 for (const [label, path, callbackPath] of [
   ["Create an account", "/register", undefined],
+  ["Create an account", "/register", "/"],
   ["Log in", "/login", "/"],
+  ["Log in", "/login", "/zh"],
   ["Log in", "/login", "/assistant"],
 ] as const) {
   test(`a guest can ${label.toLowerCase()} and open the private chat via ${callbackPath ?? "the explicit return"}`, async ({ page }) => {

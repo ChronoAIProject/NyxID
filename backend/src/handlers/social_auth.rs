@@ -13,15 +13,16 @@ use crate::crypto::token::{constant_time_eq, generate_random_token, hash_token};
 use crate::errors::{AppError, AppResult};
 use crate::handlers::auth::{
     apply_browser_session_cookies, build_cookie_with_same_site, clear_cookie,
-    clear_cookie_with_same_site, extract_email_domain, extract_ip, extract_referrer_domain,
-    extract_user_agent,
+    clear_cookie_with_same_site, extract_email_domain, extract_referrer_domain, extract_user_agent,
 };
+use crate::mw::rate_limit::AuditIp;
 use crate::services::mobile_social_service as mobile;
-use crate::services::{
-    audit_service, feature_flag_service, invite_code_service, social_auth_service, token_service,
-};
+use crate::services::{audit_service, invite_code_service, social_auth_service, token_service};
 use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event, hash_short_id};
-use social_auth_service::SocialProfile;
+use social_auth_service::{
+    SocialProfile, SocialProvider,
+    invite::{self, SignupInvite},
+};
 
 const SOCIAL_STATE_COOKIE: &str = "nyx_social_state";
 const SOCIAL_CLIENT_COOKIE: &str = "nyx_social_client";
@@ -29,12 +30,13 @@ const SOCIAL_REDIRECT_COOKIE: &str = "nyx_social_redirect";
 const SOCIAL_RETURN_TO_COOKIE: &str = "nyx_social_return_to";
 const SOCIAL_CLIENT_MOBILE: &str = "mobile";
 const SOCIAL_NONCE_COOKIE: &str = "nyx_social_nonce";
+const SOCIAL_WEB_STATE_PREFIX: &str = "web1_";
 const SOCIAL_INVITE_COOKIE: &str = "nyx_social_invite";
 const SOCIAL_STATE_MAX_AGE: i64 = mobile::FLOW_SECONDS;
 const COOKIE_SAMESITE_LAX: &str = "Lax";
 const COOKIE_SAMESITE_NONE: &str = "None";
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct AuthorizeQuery {
     pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
@@ -65,15 +67,67 @@ pub async fn authorize(
             "Use the mobile-code endpoint for code delivery".into(),
         ));
     }
+    if query.client.as_deref() == Some(SOCIAL_CLIENT_MOBILE) {
+        let uri = query
+            .redirect_uri
+            .as_deref()
+            .filter(|uri| is_supported_mobile_redirect_uri(uri, &state.config))
+            .ok_or_else(|| {
+                AppError::ValidationError("redirect_uri is not allowed for mobile auth".into())
+            })?;
+        return Ok(retired_mobile_redirect(&state, uri));
+    }
     start_social(
         state,
         callback_origin,
         provider_name,
         query,
         request_headers,
-        None,
+        SocialStart::Browser,
     )
     .await
+    .and_then(authorization_redirect)
+}
+
+#[derive(Deserialize)]
+pub struct RegisterSocial {
+    invite_code: String,
+    return_to: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct RegisterRedirect {
+    authorization_url: String,
+}
+
+crate::errors::redacted_debug!(RegisterSocial, RegisterRedirect);
+
+pub async fn register(
+    State(state): State<AppState>,
+    callback_origin: Option<Extension<crate::mw::cookie_domain::SocialCallbackOrigin>>,
+    Path(provider_name): Path<String>,
+    request_headers: HeaderMap,
+    axum::Json(body): axum::Json<RegisterSocial>,
+) -> AppResult<(HeaderMap, axum::Json<RegisterRedirect>)> {
+    let query = AuthorizeQuery {
+        invite_code: Some(body.invite_code),
+        return_to: body.return_to,
+        ..Default::default()
+    };
+    let (mut headers, authorization_url) = start_social(
+        state,
+        callback_origin,
+        provider_name,
+        query,
+        request_headers,
+        SocialStart::Registration,
+    )
+    .await?;
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok((headers, axum::Json(RegisterRedirect { authorization_url })))
 }
 
 pub async fn authorize_mobile_code(
@@ -98,9 +152,16 @@ pub async fn authorize_mobile_code(
         provider_name,
         query,
         request_headers,
-        Some(challenge),
+        SocialStart::MobileCode(challenge),
     )
     .await
+    .and_then(authorization_redirect)
+}
+
+enum SocialStart {
+    Browser,
+    Registration,
+    MobileCode(String),
 }
 
 async fn start_social(
@@ -109,8 +170,8 @@ async fn start_social(
     provider_name: String,
     query: AuthorizeQuery,
     request_headers: HeaderMap,
-    challenge: Option<String>,
-) -> AppResult<(StatusCode, HeaderMap, ())> {
+    start: SocialStart,
+) -> AppResult<(HeaderMap, String)> {
     let provider = social_auth_service::SocialProvider::parse(&provider_name).ok_or_else(|| {
         AppError::SocialAuthFailed(format!("Unsupported provider: {provider_name}"))
     })?;
@@ -129,6 +190,11 @@ async fn start_social(
 
     let is_mobile_client = query.client.as_deref() == Some(SOCIAL_CLIENT_MOBILE);
 
+    let entered_invite = query
+        .invite_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty());
     let csrf_token = if let Some(id) = query.approval_id.as_deref() {
         if is_mobile_client {
             return Err(AppError::ValidationError(
@@ -140,6 +206,10 @@ async fn start_social(
         let token = format!("approval:{id}:{}", generate_random_token());
         crate::services::login_approval_service::bind_social(&state.db, &approval, &token).await?;
         token
+    } else if !is_mobile_client && entered_invite.is_some() {
+        format!("{}{}", invite::STATE_PREFIX, generate_random_token())
+    } else if !is_mobile_client {
+        format!("{SOCIAL_WEB_STATE_PREFIX}{}", generate_random_token())
     } else {
         generate_random_token()
     };
@@ -181,7 +251,7 @@ async fn start_social(
         &state.config,
         origin,
     )?;
-    if let Some(uri) = mobile_return {
+    if let (Some(uri), SocialStart::MobileCode(challenge)) = (mobile_return, &start) {
         mobile::start(
             &state.db,
             &state_token,
@@ -189,7 +259,20 @@ async fn start_social(
             social_auth_service::configured_callback_base(&state.config, origin),
             uri,
             nonce_token.as_deref(),
-            challenge.as_deref(),
+            Some(challenge),
+        )
+        .await?;
+    }
+
+    if state_token.starts_with(invite::STATE_PREFIX)
+        && let Some(code) = entered_invite
+    {
+        invite::start(
+            &state.db,
+            &state_token,
+            provider,
+            social_auth_service::configured_callback_base(&state.config, origin),
+            code,
         )
         .await?;
     }
@@ -248,20 +331,13 @@ async fn start_social(
         same_site,
     )?;
 
-    // Persist invite code in a short-lived cookie so the callback can
-    // validate it when creating a new user via SSO.
-    let trimmed_invite = query
-        .invite_code
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_uppercase());
-    if let Some(ref code) = trimmed_invite {
+    // GET clients can still land on a released callback during a rolling upgrade.
+    if let Some(code) = entered_invite.filter(|_| !matches!(start, SocialStart::Registration)) {
         headers.append(
             header::SET_COOKIE,
             build_cookie_with_same_site(
                 SOCIAL_INVITE_COOKIE,
-                &urlencoding::encode(code),
+                &urlencoding::encode(&invite_code_service::normalize_code(code)),
                 SOCIAL_STATE_MAX_AGE,
                 "/api/v1/auth/social",
                 secure,
@@ -286,6 +362,12 @@ async fn start_social(
         }
     }
 
+    Ok((headers, authorization_url))
+}
+
+fn authorization_redirect(
+    (mut headers, authorization_url): (HeaderMap, String),
+) -> AppResult<RedirectReply> {
     headers.insert(
         header::LOCATION,
         authorization_url
@@ -393,6 +475,16 @@ pub async fn callback(
         ));
     }
 
+    let signup_invite = callback_invite(
+        &state,
+        &headers,
+        state_param,
+        provider,
+        callback_origin.as_ref(),
+    )
+    .await
+    .map_err(|key| redirect_with_error(&redirect_target, key, secure, domain))?;
+
     // Exchange code for access token
     let access_token = social_auth_service::exchange_code(
         provider,
@@ -415,91 +507,22 @@ pub async fn callback(
             .await
             .map_err(|e| {
                 tracing::warn!(error = %e, "Social auth profile fetch failed");
-                redirect_with_error(&redirect_target, "social_auth_profile", secure, domain)
+                redirect_with_error(&redirect_target, profile_error_key(&e), secure, domain)
             })?;
     let profile = fetched.profile;
 
-    // Read the invite code from the cookie set at SSO initiation. When the
-    // flag is enabled, reserve a valid code so concurrent requests cannot
-    // take the new-user slot.
-    let invite_code_raw = extract_cookie_value(&headers, SOCIAL_INVITE_COOKIE);
-    let invite_code = invite_code_raw
-        .as_deref()
-        .and_then(|c| urlencoding::decode(c).ok())
-        .map(|c| c.into_owned())
-        .filter(|c| !c.is_empty());
-
-    let invite_required = feature_flag_service::invitation_code_required(&state.db)
+    let outcome = invite::resolve_user(&state.db, &profile, signup_invite)
         .await
         .map_err(|e| {
-            tracing::error!(error = %e, "Invitation-code flag resolution failed");
-            redirect_with_error(&redirect_target, "social_auth_exchange", secure, domain)
+            let key = signup_error_key(&e);
+            tracing::warn!(reason = key, "Social sign-in failed");
+            redirect_with_error(&redirect_target, key, secure, domain)
         })?;
-    let (allow_new_users, reserved_invite, already_redeemed) = if invite_required {
-        match invite_code.as_deref() {
-            Some(code) => {
-                match invite_code_service::reserve_invite_code(&state.db, code, &profile.email)
-                    .await
-                {
-                    Ok(invite_id) => (true, Some(invite_id), false),
-                    // The email already consumed a slot. Set allow_new_users=false
-                    // so find_or_create_user rejects new signups, but existing
-                    // users still log in (find_or_create_user returns Ok for them).
-                    Err(AppError::InviteCodeAlreadyRedeemed) => (false, None, true),
-                    Err(_) => (false, None, false),
-                }
-            }
-            None => (false, None, false),
-        }
-    } else {
-        (true, None, false)
-    };
+    let user = outcome.user;
+    let was_newly_created = outcome.was_newly_created;
+    let reserved_invite_id = user.invite_code_id.as_deref().filter(|_| was_newly_created);
 
-    let create_outcome = social_auth_service::find_or_create_user_with_invite(
-        &state.db,
-        &profile,
-        allow_new_users,
-        reserved_invite.as_ref(),
-    )
-    .await
-    .map_err(|e| {
-        tracing::warn!(error = %e, "Social auth find_or_create_user failed");
-        // Release the reserved invite code on failure so it is not stuck.
-        if let Some(ref iid) = reserved_invite {
-            let db = state.db.clone();
-            let iid = iid.clone();
-            crate::services::shutdown::process().spawn_cleanup(async move {
-                let _ = invite_code_service::release_reservation(&db, &iid).await;
-            });
-        }
-        let error_key = match &e {
-            AppError::SocialAuthConflict => "social_auth_conflict",
-            AppError::SocialAuthNoEmail => "social_auth_no_email",
-            AppError::SocialAuthDeactivated => "social_auth_deactivated",
-            // Surface invite_code_already_redeemed when registration was
-            // blocked because this email already consumed a slot. Existing
-            // users never reach this arm (find_or_create_user returns Ok for them).
-            AppError::SocialAuthRegistrationClosed if already_redeemed => {
-                "invite_code_already_redeemed"
-            }
-            AppError::SocialAuthRegistrationClosed => "social_auth_registration_closed",
-            _ => "social_auth_exchange",
-        };
-        redirect_with_error(&redirect_target, error_key, secure, domain)
-    })?;
-    let user = create_outcome.user;
-    let was_newly_created = create_outcome.was_newly_created;
-
-    // Returning logins did not create an account and must not consume capacity.
-    if !was_newly_created && let Some(ref reservation) = reserved_invite {
-        invite_code_service::release_reservation(&state.db, reservation).await;
-    }
-    let reserved_invite_id = reserved_invite
-        .as_ref()
-        .filter(|_| was_newly_created)
-        .map(|r| r.invite_code_id.as_str());
-
-    let ip = extract_ip(&headers, Some(peer));
+    let ip = AuditIp::resolve(&headers, Some(peer), &state.config.trusted_proxy_ips).0;
     let ua = extract_user_agent(&headers);
 
     // Pre-auth path — derive telemetry surface from `redirect_target`
@@ -694,6 +717,16 @@ pub async fn apple_callback(
         ));
     }
 
+    let signup_invite = callback_invite(
+        &state,
+        &headers,
+        state_param,
+        SocialProvider::Apple,
+        callback_origin.as_ref(),
+    )
+    .await
+    .map_err(|key| redirect_with_error(&redirect_target, key, secure, domain))?;
+
     // Exchange code for id_token (Apple returns id_token, not access_token)
     let id_token = social_auth_service::exchange_code(
         social_auth_service::SocialProvider::Apple,
@@ -761,79 +794,18 @@ pub async fn apple_callback(
         };
     }
 
-    // Read invite code from the cookie set at SSO initiation (same as
-    // Google/GitHub callback). Reserve it so the slot cannot be stolen.
-    let invite_code_raw = extract_cookie_value(&headers, SOCIAL_INVITE_COOKIE);
-    let invite_code = invite_code_raw
-        .as_deref()
-        .and_then(|c| urlencoding::decode(c).ok())
-        .map(|c| c.into_owned())
-        .filter(|c| !c.is_empty());
-
-    let invite_required = feature_flag_service::invitation_code_required(&state.db)
+    let outcome = invite::resolve_user(&state.db, &profile, signup_invite)
         .await
         .map_err(|e| {
-            tracing::error!(error = %e, "Invitation-code flag resolution failed");
-            redirect_with_error(&redirect_target, "social_auth_exchange", secure, domain)
+            let key = signup_error_key(&e);
+            tracing::warn!(reason = key, "Social sign-in failed");
+            redirect_with_error(&redirect_target, key, secure, domain)
         })?;
-    let (allow_new_users, reserved_invite, already_redeemed) = if invite_required {
-        match invite_code.as_deref() {
-            Some(code) => {
-                match invite_code_service::reserve_invite_code(&state.db, code, &profile.email)
-                    .await
-                {
-                    Ok(invite_id) => (true, Some(invite_id), false),
-                    Err(AppError::InviteCodeAlreadyRedeemed) => (false, None, true),
-                    Err(_) => (false, None, false),
-                }
-            }
-            None => (false, None, false),
-        }
-    } else {
-        (true, None, false)
-    };
+    let user = outcome.user;
+    let was_newly_created = outcome.was_newly_created;
+    let reserved_invite_id = user.invite_code_id.as_deref().filter(|_| was_newly_created);
 
-    let create_outcome = social_auth_service::find_or_create_user_with_invite(
-        &state.db,
-        &profile,
-        allow_new_users,
-        reserved_invite.as_ref(),
-    )
-    .await
-    .map_err(|e| {
-        // Release the reserved invite code on failure.
-        if let Some(ref iid) = reserved_invite {
-            let db = state.db.clone();
-            let iid = iid.clone();
-            crate::services::shutdown::process().spawn_cleanup(async move {
-                let _ = invite_code_service::release_reservation(&db, &iid).await;
-            });
-        }
-        let error_key = match &e {
-            AppError::SocialAuthConflict => "social_auth_conflict",
-            AppError::SocialAuthNoEmail => "social_auth_no_email",
-            AppError::SocialAuthDeactivated => "social_auth_deactivated",
-            AppError::SocialAuthRegistrationClosed if already_redeemed => {
-                "invite_code_already_redeemed"
-            }
-            AppError::SocialAuthRegistrationClosed => "social_auth_registration_closed",
-            _ => "social_auth_exchange",
-        };
-        redirect_with_error(&redirect_target, error_key, secure, domain)
-    })?;
-    let user = create_outcome.user;
-    let was_newly_created = create_outcome.was_newly_created;
-
-    // Returning logins did not create an account and must not consume capacity.
-    if !was_newly_created && let Some(ref reservation) = reserved_invite {
-        invite_code_service::release_reservation(&state.db, reservation).await;
-    }
-    let reserved_invite_id = reserved_invite
-        .as_ref()
-        .filter(|_| was_newly_created)
-        .map(|r| r.invite_code_id.as_str());
-
-    let ip = extract_ip(&headers, Some(peer));
+    let ip = AuditIp::resolve(&headers, Some(peer), &state.config.trusted_proxy_ips).0;
     let ua = extract_user_agent(&headers);
 
     // Pre-auth path — derive surface from `redirect_target` rather than
@@ -957,6 +929,13 @@ async fn finish_social_sign_in(
     } = input;
     let secure = state.config.use_secure_cookies();
     let domain = state.config.cookie_domain();
+    if let SocialRedirectTarget::Mobile {
+        redirect_uri,
+        code_challenge: None,
+    } = redirect_target
+    {
+        return Err(retired_mobile_redirect(state, redirect_uri));
+    }
     let mobile_exempt = user.mfa_enabled
         && matches!(redirect_target, SocialRedirectTarget::Mobile { .. })
         && !crate::services::feature_flag_service::mobile_mfa_required(&state.db, &user.id)
@@ -1011,15 +990,7 @@ async fn finish_social_sign_in(
             )
             .await;
 
-            build_web_auth_redirect(
-                &session,
-                redirect_target,
-                provider,
-                &user.id,
-                signup_has_name,
-                secure,
-                domain,
-            )
+            build_web_auth_redirect(&session, redirect_target, signup_has_name, secure, domain)
         }
         SocialRedirectTarget::Mobile {
             redirect_uri,
@@ -1029,53 +1000,31 @@ async fn finish_social_sign_in(
                 tracing::error!(error = ?e, "Social auth session creation failed");
                 redirect_with_error(redirect_target, "social_auth_exchange", secure, domain)
             };
-            let (session_id, location) = if let Some(challenge) = code_challenge {
-                let prepared = token_service::prepare_mobile_social_tokens(
-                    &state.db,
-                    &state.config,
-                    &state.jwt_keys,
-                    &user.id,
-                    ip.as_deref(),
-                    ua.as_deref(),
-                    mobile_exempt,
-                )
-                .await
-                .map_err(failed)?;
-                let session_id = prepared.tokens.session_id.clone();
-                let code = mobile::issue_code(
-                    &state.db,
-                    &state.encryption_keys,
-                    prepared,
-                    &user.id,
-                    challenge,
-                )
-                .await
-                .map_err(failed)?;
-                (
-                    session_id,
-                    format!("{redirect_uri}?status=success&provider={provider}&code={code}"),
-                )
-            } else {
-                let tokens = token_service::create_mobile_social_tokens(
-                    &state.db,
-                    &state.config,
-                    &state.jwt_keys,
-                    &user.id,
-                    ip.as_deref(),
-                    ua.as_deref(),
-                    mobile_exempt,
-                )
-                .await
-                .map_err(failed)?;
-                let location = build_success_redirect_url(
-                    redirect_target,
-                    provider,
-                    &user.id,
-                    Some(&tokens),
-                    signup_has_name,
-                );
-                (tokens.session_id, location)
+            let Some(challenge) = code_challenge else {
+                return Err(retired_mobile_redirect(state, redirect_uri));
             };
+            let prepared = token_service::prepare_mobile_social_tokens(
+                &state.db,
+                &state.config,
+                &state.jwt_keys,
+                &user.id,
+                ip.as_deref(),
+                ua.as_deref(),
+                mobile_exempt,
+            )
+            .await
+            .map_err(failed)?;
+            let session_id = prepared.tokens.session_id.clone();
+            let code = mobile::issue_code(
+                &state.db,
+                &state.encryption_keys,
+                prepared,
+                &user.id,
+                challenge,
+            )
+            .await
+            .map_err(failed)?;
+            let location = format!("{redirect_uri}?status=success&provider={provider}&code={code}");
 
             audit_service::log_async(
                 state.db.clone(),
@@ -1156,8 +1105,6 @@ fn append_social_cleanup_cookies(
 fn build_web_auth_redirect(
     session: &token_service::IssuedSession,
     target: &SocialRedirectTarget,
-    provider: &str,
-    user_id: &str,
     signup_has_name: Option<bool>,
     secure: bool,
     domain: Option<&str>,
@@ -1168,7 +1115,8 @@ fn build_web_auth_redirect(
         .map_err(|_| redirect_with_error(target, "social_auth_exchange", secure, domain))?;
     append_social_cleanup_cookies(&mut headers, target, secure, domain)?;
 
-    let redirect_url = build_success_redirect_url(target, provider, user_id, None, signup_has_name);
+    let redirect_url = build_web_success_redirect_url(target, signup_has_name)
+        .ok_or_else(|| redirect_with_error(target, "social_auth_exchange", secure, domain))?;
     headers.insert(
         header::LOCATION,
         redirect_url
@@ -1356,13 +1304,10 @@ pub async fn continue_signup(
     Ok(axum::response::Redirect::to(&query.return_to))
 }
 
-fn build_success_redirect_url(
+fn build_web_success_redirect_url(
     target: &SocialRedirectTarget,
-    provider: &str,
-    user_id: &str,
-    tokens: Option<&token_service::IssuedTokens>,
     signup_has_name: Option<bool>,
-) -> String {
+) -> Option<String> {
     // The release image builds with Rust 1.93, which has no `if let` match guards.
     if let (
         SocialRedirectTarget::Web {
@@ -1389,30 +1334,17 @@ fn build_success_redirect_url(
                 location.push_str(&urlencoding::encode(&resume));
             }
         }
-        return location;
+        return Some(location);
     }
     match target {
         SocialRedirectTarget::Web {
             frontend_url,
             return_to,
-        } => match return_to {
+        } => Some(match return_to {
             Some(url) => url.clone(),
             None => frontend_url.trim_end_matches('/').to_string() + "/",
-        },
-        SocialRedirectTarget::Mobile { redirect_uri, .. } => {
-            let tokens = tokens.expect("mobile redirect requires issued tokens");
-            let joiner = if redirect_uri.contains('?') { "&" } else { "?" };
-            format!(
-                "{}{}status=success&provider={}&user_id={}&access_token={}&refresh_token={}&expires_in={}",
-                redirect_uri,
-                joiner,
-                urlencoding::encode(provider),
-                urlencoding::encode(user_id),
-                urlencoding::encode(&tokens.access_token),
-                urlencoding::encode(&tokens.refresh_token),
-                tokens.access_expires_in
-            )
-        }
+        }),
+        SocialRedirectTarget::Mobile { .. } => None,
     }
 }
 
@@ -1490,6 +1422,18 @@ fn redirect_with_error(
 
 type RedirectReply = (StatusCode, HeaderMap, ());
 
+fn retired_mobile_redirect(app: &AppState, redirect_uri: &str) -> RedirectReply {
+    redirect_with_error(
+        &SocialRedirectTarget::Mobile {
+            redirect_uri: redirect_uri.to_owned(),
+            code_challenge: None,
+        },
+        "social_auth_update_required",
+        app.config.use_secure_cookies(),
+        app.config.cookie_domain(),
+    )
+}
+
 async fn callback_target(
     app: &AppState,
     headers: &HeaderMap,
@@ -1513,7 +1457,7 @@ async fn callback_target(
         // Older starts have no durable receipt. The installed app recognizes
         // the retry error at its fixed login destination.
         if raw.contains(".m.") {
-            return Err(fixed_error("social_auth_csrf"));
+            return Err(retired_mobile_redirect(app, SOCIAL_CALLBACK));
         }
         return Ok((resolve_redirect_target(headers, &app.config), None));
     };
@@ -1534,6 +1478,9 @@ async fn callback_target(
         .map_err(|_| fixed_error("social_auth_exchange"))?
         .filter(|flow| is_supported_mobile_redirect_uri(&flow.redirect_uri, &app.config))
         .ok_or_else(|| fixed_error("social_auth_csrf"))?;
+    if flow.code_challenge.is_none() {
+        return Err(retired_mobile_redirect(app, &flow.redirect_uri));
+    }
     Ok((
         SocialRedirectTarget::Mobile {
             redirect_uri: flow.redirect_uri,
@@ -1563,6 +1510,53 @@ pub async fn redeem_mobile_code(
     )
     .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(delivery)))
+}
+
+fn profile_error_key(error: &AppError) -> &'static str {
+    match error {
+        AppError::SocialAuthNoEmail => "social_auth_no_email",
+        _ => "social_auth_profile",
+    }
+}
+
+fn signup_error_key(error: &AppError) -> &str {
+    match error {
+        AppError::SocialAuthConflict
+        | AppError::SocialAuthDeactivated
+        | AppError::SocialAuthRegistrationClosed
+        | AppError::InviteCodeInvalid
+        | AppError::InviteCodeDeactivated
+        | AppError::InviteCodeAlreadyRedeemed
+        | AppError::InviteCodeExhausted => error.error_key(),
+        _ => "social_auth_exchange",
+    }
+}
+
+async fn callback_invite(
+    state: &AppState,
+    headers: &HeaderMap,
+    token: &str,
+    provider: SocialProvider,
+    origin: Option<&Extension<crate::mw::cookie_domain::SocialCallbackOrigin>>,
+) -> Result<SignupInvite, &'static str> {
+    if token.starts_with(invite::STATE_PREFIX) {
+        let base = social_auth_service::configured_callback_base(
+            &state.config,
+            origin.map(|Extension(origin)| origin.0.as_str()),
+        );
+        return invite::consume(&state.db, token, provider, base)
+            .await
+            .map_err(|_| "social_auth_exchange")?
+            .ok_or("social_auth_csrf");
+    }
+    if token.starts_with(SOCIAL_WEB_STATE_PREFIX) {
+        return Ok(SignupInvite::None);
+    }
+    // In-flight starts from a released replica and native clients use the original cookie.
+    Ok(extract_cookie_value(headers, SOCIAL_INVITE_COOKIE)
+        .and_then(|c| urlencoding::decode(&c).ok().map(|v| v.into_owned()))
+        .filter(|code| !code.is_empty())
+        .map_or(SignupInvite::None, SignupInvite::LegacyCode))
 }
 
 fn state_matches_cookie_hash(state_param: &str, cookie_hash: Option<&str>) -> bool {
@@ -1716,14 +1710,13 @@ fn is_trusted_return_to(frontend_url: &str, backend_url: &str, return_to: &str) 
 
 /// Extract a cookie value by name from the request headers.
 ///
-/// Reads only the first `Cookie` header. Per RFC 6265 section 5.4, the user
-/// agent SHOULD send all cookies in a single header. Multiple `Cookie` headers
-/// are non-standard and not handled here; this is an accepted limitation.
+/// HTTP/2 can split cookies across several fields (RFC 9113, section 8.2.3).
 pub(crate) fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
-        .get("cookie")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|cookie_header| {
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|cookie_header| {
             cookie_header.split(';').find_map(|pair| {
                 let pair = pair.trim();
                 let (key, value) = pair.split_once('=')?;
@@ -1758,8 +1751,7 @@ mod tests {
                 return_to: return_to.map(str::to_owned),
             };
             for (has_name, mode) in [(true, "provider"), (false, "empty")] {
-                let signup =
-                    build_success_redirect_url(&target, "github", "user", None, Some(has_name));
+                let signup = build_web_success_redirect_url(&target, Some(has_name)).unwrap();
                 let url = url::Url::parse(&signup).unwrap();
                 assert_eq!(
                     url.origin().ascii_serialization(),
@@ -1782,7 +1774,7 @@ mod tests {
                 assert_eq!(query.next(), None);
             }
             assert_eq!(
-                build_success_redirect_url(&target, "github", "user", None, None),
+                build_web_success_redirect_url(&target, None).unwrap(),
                 return_to.unwrap_or(frontend)
             );
         }
@@ -1815,6 +1807,7 @@ mod tests {
         use crate::services::billing::schedules::eligibility::tests::{
             assert_login_credits, login_test_schedule,
         };
+        use crate::services::oauth_flow::{generate_code_challenge, generate_code_verifier};
         let db =
             crate::test_utils::connect_transaction_test_database("social_credit_loading").await;
         let state = crate::test_utils::test_app_state(db.clone());
@@ -1827,7 +1820,8 @@ mod tests {
             },
             SocialRedirectTarget::Mobile {
                 redirect_uri: "nyxid://auth/social/callback".into(),
-                code_challenge: None,
+                // #3017 requires an S256 challenge for mobile social code delivery.
+                code_challenge: Some(generate_code_challenge(&generate_code_verifier())),
             },
         ] {
             let id = uuid::Uuid::new_v4().to_string();
@@ -1940,9 +1934,12 @@ mod tests {
             .insert_one(&user)
             .await
             .unwrap();
+        let verifier = "v".repeat(43);
         let mobile = SocialRedirectTarget::Mobile {
             redirect_uri: "nyxid://auth/social/callback".into(),
-            code_challenge: None,
+            code_challenge: Some(crate::services::oauth_flow::generate_code_challenge(
+                &verifier,
+            )),
         };
         let web = SocialRedirectTarget::Web {
             frontend_url: "https://app.example.com".into(),
@@ -1968,7 +1965,14 @@ mod tests {
                 url.query_pairs()
                     .any(|(k, v)| k == "status" && v == "success")
             );
-            assert!(url.query_pairs().any(|(k, _)| k == "access_token"));
+            let code = url.query_pairs().find(|(key, _)| key == "code").unwrap().1;
+            assert!(
+                !url.query_pairs()
+                    .any(|(key, _)| key == "access_token" || key == "refresh_token")
+            );
+            mobile::redeem(&state.db, &state.encryption_keys, &code, &verifier)
+                .await
+                .unwrap();
             let (_, headers, _) = finish_social_sign_in(SocialSignIn {
                 state: &state,
                 user: &user,
@@ -2408,6 +2412,17 @@ mod tests {
     }
 
     #[test]
+    fn social_invite_survives_split_cookie_fields() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "nyx_social_state=state".parse().unwrap());
+        headers.append(header::COOKIE, "nyx_social_invite=invite".parse().unwrap());
+        assert_eq!(
+            extract_cookie_value(&headers, SOCIAL_INVITE_COOKIE).as_deref(),
+            Some("invite")
+        );
+    }
+
+    #[test]
     fn extract_cookie_value_parses_cookie_header() {
         let mut h = HeaderMap::new();
         h.insert("cookie", "a=1; b=2; c=3".parse().unwrap());
@@ -2423,5 +2438,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod invite_tests;
 #[cfg(test)]
 mod mobile_flow_tests;

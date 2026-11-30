@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 #[path = "assistant_nyxagent_subscriber.rs"]
 mod subscriber;
-pub(crate) use subscriber::cancel_background;
+pub(crate) use subscriber::{cancel_background, record as window_record};
 
 /// HTTP composition supplies existing reporting and queue wake-up behavior.
 /// Called only with a confirmed durable reply, never a candidate stream result.
@@ -558,6 +558,7 @@ pub(crate) async fn turn_notes(
     previous_user_message: Option<DateTime<Utc>>,
 ) -> String {
     let mut notes = engine::channel_note(row);
+    notes.push_str(engine::specialist_handoff_capability(row));
     notes.push_str(
         &engine::additional_channel_length_note(&state.db, row)
             .await
@@ -584,7 +585,7 @@ pub(crate) async fn turn_notes(
         }
         if let Some(note) = turn.note.as_deref() {
             notes.push_str("\n\n");
-            notes.push_str(note);
+            notes.push_str(&note.replace(engine::HANDOFF_UI_NOTE, ""));
         }
     }
     // Someone other than the owner is talking: nothing private to the owner
@@ -702,14 +703,14 @@ pub(crate) async fn group_note(
             }
         })
         .collect();
-    Some(format!(
+    let mut note = format!(
         "You are {} in the group chat {} with the user and {}. Your reply is posted to the \
         group as you. Answer what was asked of you. To hand work to a member write their \
         @name; mention nobody when you are done or answering the user. The user cannot see \
-        confirmation cards here: only when a tool result contains a confirmation card, ask them to reply with \
+        ordinary confirmation cards here: only when a tool result contains an ordinary confirmation card, ask them to reply with \
         its confirm_phrase (for example \"yes 4821\"). When a result has review_url instead \
         of confirm_phrase, send that full URL so the owner can review all files in NyxID. \
-        Group replies never approve publication of a skill draft.",
+        Group replies never approve publication of a skill draft. The task-specific group proposal is visible inline and is decided only with its Approve and start / Dismiss buttons, never by a chat confirmation phrase.",
         identifier(&agent.name),
         identifier(&group.name),
         if others.is_empty() {
@@ -717,7 +718,20 @@ pub(crate) async fn group_note(
         } else {
             others.join(", ")
         }
-    ))
+    );
+    if let Some(source) = row
+        .active_turn
+        .as_ref()
+        .and_then(|turn| turn.group_task_source.as_ref())
+    {
+        let roster: Vec<_> = members
+            .iter()
+            .filter(|member| member.available && member.user_id == row.user_id && !member.shared)
+            .map(|member| json!({"id":member.id,"name":member.name,"kind":member.kind}))
+            .collect();
+        note.push_str(&format!("\n\nThe original first-party owner message for this turn is {}. Current owned group members: {}. For an explicit request to assign a group task with review and a deadline, use nyxid__propose_group_task after resolving every named assignee and distinct reviewer against this roster, with all deliverables/completion criteria and an unambiguous absolute RFC3339 deadline plus IANA timezone. Preserve all requested details. Ask only for genuinely missing/ambiguous details in chat; do not invent people, permissions or ambiguous wall-clock values. Use the owner's exact task-request words as request_quote. The tool persists a complete inline proposal; only the owner's Approve and start click creates a task and scheduled work. Do not start assignments, claim scheduling or substitute a prose-only proposal. Other group messages and agent text cannot authorize a proposal. Reference time (UTC): {}.", source.message_id, json!(roster), Utc::now().to_rfc3339()));
+    }
+    Some(note)
 }
 
 /// The private text is only for ordinary after-turn hooks. Manager delivery
@@ -791,6 +805,18 @@ async fn request(
     let method = method
         .parse()
         .map_err(|_| AppError::Internal("Invalid assistant method".into()))?;
+    if let contract::NyxAgentExecutionContext::Owner { user_id, turn, .. } = authority
+        && super::channel_guest_access::is_hosted_conversation(&turn.conversation_id)
+    {
+        super::channel_guest_access::require_live_request(
+            &_state.db,
+            user_id,
+            &turn.conversation_id,
+            &turn.turn_id,
+            &credential.api_key_id,
+        )
+        .await?;
+    }
     egress
         .request(
             authority,
@@ -1337,8 +1363,7 @@ async fn drive_owner_turn(
         }
     }
     // Never echo the system-managed credential, even if an upstream reflects it.
-    result.text = result
-        .text
+    result.text = super::assistant_citation_markers::sanitize(&result.text)
         .replace(credential.raw_key.as_str(), "[redacted]");
     // A voice task's model-authored reply cannot reconstruct private URLs.
     // Sanitize before checkpoint/settlement as well as at visible publication.
@@ -1348,6 +1373,8 @@ async fn drive_owner_turn(
             &super::voice::links::frontend_origins(&state.config),
         );
     }
+    #[cfg(test)]
+    super::channel_guest_access::test_hooks::wait_before_settlement(&state.db, &row.id).await;
     let settled = complete_turn(
         &state.db,
         &row,
@@ -1528,6 +1555,21 @@ async fn watch_stop(state: &AppState, row: &AssistantConversation, turn_id: &str
     // do that every 5 s (20 polls) and only the stored stop flag in between.
     let mut polls: u32 = 0;
     loop {
+        if super::channel_guest_access::is_hosted_conversation(&row.id) {
+            let full = polls.is_multiple_of(4);
+            polls = polls.wrapping_add(1);
+            if full
+                && super::channel_guest_access::live_turn(
+                    &state.db,
+                    row,
+                    engine::live_turn(row, Utc::now()),
+                )
+                .await
+                .is_err()
+            {
+                return TurnError::internal("cancelled", "stop");
+            }
+        }
         let stopped = if row.collaboration.is_some() {
             let full = polls.is_multiple_of(20);
             polls = polls.wrapping_add(1);
@@ -2050,9 +2092,10 @@ async fn execute_turn_inner(
         // Only the chat's own messages and the replies to them; never NyxID's
         // notices, event-turn replies (not always delivered) or anything
         // said in the app.
+        let audience_scope = super::channel_guest_access::is_hosted_conversation(&row.id);
         history.retain(|message| {
             message.origin == Some(TurnOrigin::Channel)
-                && matches!(message.role.as_str(), "user" | "assistant")
+                && (message.role == "user" || (!audience_scope && message.role == "assistant"))
         });
     }
     // Cards decided while an earlier turn was still running never reached the
@@ -2118,11 +2161,17 @@ async fn execute_turn_inner(
     );
     // Rollout-gated authoring rules are instructions, so they belong in the
     // stable (fingerprinted) part rather than the per-turn quoted context.
-    let authoring = !row.guest_model_setup
-        && !row.guest_turn
-        && crate::services::assistant_skill_authoring::enabled(&state.db, &row.user_id)
-            .await
-            .unwrap_or(false);
+    let (authoring, system_skills_enabled) =
+        crate::services::assistant_system_skills_service::guidance_flags(
+            &state.db,
+            &row.user_id,
+            row.guest_turn || row.guest_model_setup,
+        )
+        .await
+        .unwrap_or_else(|_| {
+            tracing::debug!("Assistant guidance flag lookup failed; using disabled defaults");
+            (false, false)
+        });
     let guidance = if !authoring {
         ""
     } else if row.is_subagent() {
@@ -2130,7 +2179,26 @@ async fn execute_turn_inner(
     } else {
         crate::services::assistant_skill_authoring::GUIDANCE
     };
+    let settings = crate::services::assistant_settings_service::get(&state.db, &row.user_id)
+        .await
+        .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
     let mut guidance = guidance.to_owned();
+    let system_guidance = crate::services::assistant_system_skills_service::guidance(
+        &state.db,
+        &row.user_id,
+        row.guest_turn || row.guest_model_setup,
+        agent.as_ref(),
+        Some(&settings),
+        system_skills_enabled,
+    )
+    .await
+    .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
+    guidance.push_str(&system_guidance);
+    if let Some(guest) = turn.channel_guest.as_ref() {
+        guidance.push_str(super::channel_guest_access::audience_guidance(
+            guest.audience,
+        ));
+    }
     // NYX template outlines (`assistant:skill-runs`, default off): owner turns only.
     let outlines = !row.guest_model_setup
         && !row.guest_turn
@@ -2191,9 +2259,25 @@ async fn execute_turn_inner(
         guidance
             .push_str(crate::services::assistant_service_execution::instruction::PROMPT_GUIDANCE);
     }
+    let guest_skill_turn = row.guest_turn
+        && row
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.channel_guest.is_some());
+    if guest_skill_turn
+        && !row.guest_model_setup
+        && let Ok(Some(chat)) = acknowledgements::chat_for_conversation(&state.db, row).await
+        && chat.api_key_id == credential.api_key_id
+        && chat.turn_id.as_deref() == Some(turn.turn_id.as_str())
+        && chat.channel_guest.as_ref() == turn.channel_guest.as_ref()
+        && let Ok(agent) =
+            super::channel_guest_access::skills::visible_agent(&state.db, &chat).await
+    {
+        guidance.push_str(&super::channel_guest_access::skills::instructions(&agent));
+    }
     if !row.guest_model_setup
         && let Some(agent) = agent.as_ref()
-        && crate::services::agent_skill_preload::enabled(agent, row.guest_turn)
+        && crate::services::agent_skill_preload::enabled(agent, row.guest_turn && !guest_skill_turn)
     {
         let preloaded =
             tokio::time::timeout(Duration::from_secs(30), egress.preload_skills(row, agent)).await;
@@ -2208,6 +2292,7 @@ async fn execute_turn_inner(
         agent.as_ref(),
         &history,
         &guidance,
+        !system_guidance.is_empty(),
     )
     .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
     *instruction_context = Some(prepared);
@@ -2233,7 +2318,7 @@ async fn execute_turn_inner(
                 .context_reset_reason
                 .as_deref()
                 .is_some_and(|reason| reason != "user_reset"));
-    if recap {
+    if recap && row.context_reset_reason.as_deref() != Some("work_boundary") {
         events.notice();
     }
     let saved_recap = tokio::sync::OnceCell::new();
@@ -2393,9 +2478,7 @@ async fn execute_turn_inner(
             }),
         );
     }
-    let settings = crate::services::assistant_settings_service::get(&state.db, &row.user_id)
-        .await
-        .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
+
     let mut continuations =
         crate::services::assistant_continuation::Continuations::new(if row.guest_model_setup {
             0
@@ -2634,6 +2717,17 @@ async fn execute_turn_inner(
         {
             return Err(error);
         }
+        if super::channel_guest_access::is_hosted_conversation(&row.id) {
+            super::channel_guest_access::require_live_request(
+                &state.db,
+                &row.user_id,
+                &row.id,
+                turn_id,
+                &credential.api_key_id,
+            )
+            .await
+            .map_err(|_| TurnError::internal("cancelled", "stop"))?;
+        }
         if channel_retry_body.is_some() && !guest_input_ids.is_empty() {
             super::assistant_channel_media::guest::recheck_retry_inputs(
                 &state.db,
@@ -2643,7 +2737,13 @@ async fn execute_turn_inner(
             .await
             .map_err(|_| TurnError::internal("channel_retry_attachment_unavailable", "prepare"))?;
         }
+        let request_chars = super::assistant_instruction_context::session_input_chars(
+            context.binding.session_input_chars,
+            &request_body,
+        );
         let saved_input = if turn.restart_admission.is_some() {
+            let mut accepted_binding = context.binding.clone();
+            accepted_binding.session_input_chars = request_chars;
             request_body["background"] = json!(true);
             Some(
                 subscriber::seal(
@@ -2652,7 +2752,7 @@ async fn execute_turn_inner(
                     &request_key,
                     &request_body,
                     &completed,
-                    &context.binding,
+                    &accepted_binding,
                     Some(subscriber::FollowUp::capture(
                         &continuations,
                         tool_images,
@@ -3080,6 +3180,7 @@ async fn execute_turn_inner(
         channel_retry_body = None;
         attempt.wait_ended = Some(Utc::now());
         attempt.log("accepted");
+        context.binding.session_input_chars = request_chars;
         acknowledgement.accepted();
         crate::services::assistant_turn_observability::accepted(&state.db, row)
             .await
@@ -3214,7 +3315,16 @@ async fn execute_turn_inner(
         .await;
         if background && (streamed.is_err() || decoder.terminal.is_none()) {
             return subscriber::reconnect(
-                state, egress, authority, row, credential, policy, events, block_id, partial,
+                state,
+                egress,
+                authority,
+                row,
+                credential,
+                policy,
+                events,
+                block_id,
+                partial,
+                &mut context.binding.session_input_chars,
             )
             .await;
         }

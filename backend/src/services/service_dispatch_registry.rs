@@ -93,7 +93,6 @@ pub(crate) async fn admit(
             state: AdmissionState::Unprotected,
         });
     };
-    let canonical = super::proxy_authorization::CanonicalPath::from_mcp_built(path)?;
     let headers = prepare_headers()?;
     let binding = Binding::current(target, caller)?;
     let guard: Box<dyn ServiceDispatchGuard> = match policy {
@@ -107,7 +106,7 @@ pub(crate) async fn admit(
                 personal,
                 target,
                 method,
-                &canonical.as_policy_path(),
+                path,
                 query,
                 body,
                 &headers,

@@ -1,7 +1,21 @@
 import { localizedError } from "../../../i18n/localizedError";
 import { useLocalizedState } from "../../../i18n/useLocalizedState";
 import { translateApp } from "../../../i18n/appTranslation";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { VoiceRippleBanner } from "../../../components/avatar/VoiceRippleBanner";
+import { useAgentAvatarsEnabled } from "../../../lib/avatars/agentAvatarsFlag";
+import { AgentAvatar } from "../../../components/AgentAvatar";
+import type { AgentIdentity } from "../../../components/agentAvatarModel";
+import {
+  resolveAvatar,
+  resolveProcess,
+} from "../../../lib/avatars/agentAvatars";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { useAppLanguage } from "../../../i18n/LanguageProvider";
 import {
   ActivityIndicator,
@@ -36,7 +50,9 @@ import { fonts } from "../../../theme/designTokens";
 import { ChatComposerFrame } from "../ChatComposer";
 import { useNativeVoice } from "./useNativeVoice";
 import { useVoiceLevels } from "./useVoiceLevels";
+import { VoiceComposerAura } from "./VoiceComposerAura";
 import { VoiceMediaBridge } from "./VoiceMediaBridge";
+import type { VoiceAuraPhase } from "./voiceAuraState";
 import { withVoiceRequestDeadline } from "./voiceRequestDeadline";
 import {
   chooseVoiceOption,
@@ -55,6 +71,7 @@ import { useRailScrollIndicator } from "../../../components/workspace/workspaceF
 type Props = {
   thread: string;
   agentName: string;
+  agent?: AgentIdentity;
   onClose: () => void;
   onUpdate: () => void;
   /** Scrolls the main chat to the approval; it does not stop the call or task. */
@@ -154,6 +171,7 @@ export function AssistantVoiceConversation(props: Props) {
 function VoiceConversation({
   thread,
   agentName,
+  agent,
   onClose,
   onUpdate,
   onReview,
@@ -169,6 +187,7 @@ function VoiceConversation({
   const { colors } = useTheme();
   const { t } = useAppLanguage();
   const reducedMotion = useReducedMotion();
+  const avatarsEnabled = useAgentAvatarsEnabled();
   const focused = useIsFocused();
   const { isConnected } = useNetworkStatus();
   const voice = useNativeVoice(thread, environment, onUpdate);
@@ -258,8 +277,8 @@ function VoiceConversation({
     !!option &&
     !!nextVoice &&
     !option.voice.voices.some((row) => row.id === nextVoice);
-  // A live call keeps the source and voice it started with; the header toggle
-  // can still switch its listening mode.
+  // A live call keeps its source and voice; the inline selector changes only
+  // the current call's listening mode.
   const inputMode = callSelection?.preferences.input_mode ?? nextMode;
   const currentOption = callSelection?.option ?? option;
   const currentVoice = callSelection?.preferences.voice ?? nextVoice;
@@ -313,6 +332,19 @@ function VoiceConversation({
     !uncertain;
   const outputActive =
     voice.connected && levels.speaking && !voice.speakerMuted && !confirmingEnd;
+  const avatarProcess = resolveProcess({
+    surface: "voice",
+    voice: { inputAccepting: listening, outputPlaying: outputActive },
+    connection: voice.starting
+      ? { status: "connecting" }
+      : voice.connected
+        ? { status: "ready" }
+        : undefined,
+  });
+  const avatarMood =
+    avatarProcess.state === "idle" && avatarProcess.connection
+      ? avatarProcess.connection
+      : avatarProcess.state;
   const tasks = voice.snapshot?.tasks ?? [];
   const needsOk = tasks.some((task) => task.state === "awaiting_confirmation");
   const pendingTasks = tasks.filter(
@@ -880,19 +912,94 @@ function VoiceConversation({
     ending;
   const returnToChat = confirmingEnd || uncertain || checking;
   const endDisabled = ending;
+  const canChangeInputMode =
+    !!callSelection &&
+    currentOption?.voice.protocol === "openai_live" &&
+    voice.connected &&
+    session?.state === "active" &&
+    focused &&
+    isConnected &&
+    !controlsBlocked &&
+    !restarting;
+  // A retained press must not change a later call or media attempt.
+  const inputModeScope = `${session?.id}:${voice.mediaAttempt}`;
+  const inputModeContext = useRef({
+    allowed: canChangeInputMode,
+    scope: inputModeScope,
+    mode: inputMode,
+  });
+  inputModeContext.current = {
+    allowed: canChangeInputMode,
+    scope: inputModeScope,
+    mode: inputMode,
+  };
+  function changeInputMode(mode: VoicePreferences["input_mode"]) {
+    const current = inputModeContext.current;
+    if (
+      !mounted.current ||
+      !current.allowed ||
+      endBusy.current ||
+      checkBusy.current ||
+      current.scope !== inputModeScope ||
+      current.mode === mode ||
+      !voice.setInputMode(mode)
+    )
+      return;
+    current.mode = mode;
+    setCallSelection((selection) =>
+      selection && {
+        ...selection,
+        preferences: { ...selection.preferences, input_mode: mode },
+      },
+    );
+  }
   const showRecovery =
     !ending && (confirmingEnd || !!conflict || uncertain || checking);
   const showPreCall = !active && !showRecovery && !ending && !confirmingEnd;
+  // Use live audio gates and task state; retained captions cannot imply speech.
+  const auraPhase: VoiceAuraPhase =
+    !focused || !isConnected || terminal || ending || showRecovery || restarting
+      ? "resting"
+      : voice.starting
+        ? "connecting"
+        : !voice.connected
+          ? "resting"
+          : outputActive
+            ? "speaking"
+            : muted || session?.input_muted
+              ? "muted"
+              : running
+                ? "thinking"
+                : listening
+                  ? "listening"
+                  : "resting";
   return (
     <>
       {voice.media ? (
         <VoiceMediaBridge
           key={thread + ":" + voice.mediaAttempt}
           media={voice.media}
+          protocol={voice.mediaProtocol}
           origin={environment.origin}
         />
       ) : null}
-      <ChatComposerFrame style={styles.frame} bounce={false}>
+      <VoiceConversationFrame
+        phase={auraPhase}
+        input={levels.input}
+        output={levels.output}
+        reducedMotion={reducedMotion}
+      >
+        {avatarsEnabled && agent ? (
+          <VoiceRippleBanner
+            config={resolveAvatar(agent)}
+            kind={agent.kind}
+            name={agentName}
+            status={status}
+            inputAccepting={listening}
+            outputPlaying={outputActive}
+            outputLevel={levels.output}
+          />
+        ) : null}
         <View
           accessibilityLabel={translateApp(
             "Voice conversation with {{name}}",
@@ -901,6 +1008,15 @@ function VoiceConversation({
           style={styles.bar}
         >
           <View style={styles.identity}>
+            {agent ? (
+              <AgentAvatar
+                agent={agent}
+                size="xl"
+                mood={avatarMood}
+                audioLevel={levels.output}
+                animated
+              />
+            ) : null}
             {voice.starting || checking || ending || restarting ? (
               <ActivityIndicator size="small" color={colors.primary} />
             ) : (
@@ -1026,6 +1142,35 @@ function VoiceConversation({
             </Text>
           </Pressable>
         </View>
+        {currentOption ? (
+          <View
+            accessibilityRole="radiogroup"
+            accessibilityLabel={translateApp("Listening mode for this call")}
+            style={styles.preferencesChoices}
+          >
+            {(["automatic", "push_to_talk"] as const).map((mode) => (
+              <Choice
+                key={mode}
+                label={translateApp(
+                  mode === "automatic" ? "Hands-free" : "Hold to talk",
+                )}
+                accessibilityLabel={translateApp(
+                  mode === "automatic"
+                    ? "Use hands-free for this call"
+                    : "Use Hold to talk for this call",
+                )}
+                selected={inputMode === mode}
+                disabled={!canChangeInputMode}
+                onPress={() => changeInputMode(mode)}
+              />
+            ))}
+          </View>
+        ) : null}
+        {currentOption?.voice.protocol === "xai_realtime" ? (
+          <Label muted style={styles.footnote}>
+            {translateApp("Grok supports Hold to talk.")}
+          </Label>
+        ) : null}
         {preferencesOpen === undefined ? (
           <Pressable
             accessibilityRole="button"
@@ -1455,7 +1600,7 @@ function VoiceConversation({
             </ScrollView>
           </View>
         ) : null}
-      </ChatComposerFrame>
+      </VoiceConversationFrame>
       {preferencesVisible && focused && voicePickerScope === selectionScope ? (
         <WorkspaceSelectionSheet
           key={selectionScope}
@@ -1522,11 +1667,13 @@ function IconButton({
 }
 function Choice({
   label,
+  accessibilityLabel = label,
   selected,
   disabled,
   onPress,
 }: {
   label: string;
+  accessibilityLabel?: string;
   selected: boolean;
   disabled: boolean;
   onPress: () => void;
@@ -1536,7 +1683,7 @@ function Choice({
   return (
     <Pressable
       accessibilityRole="radio"
-      accessibilityLabel={label}
+      accessibilityLabel={accessibilityLabel}
       accessibilityState={{ checked: selected, selected, disabled }}
       disabled={disabled}
       onPress={onPress}
@@ -1544,18 +1691,40 @@ function Choice({
         styles.choice,
         {
           backgroundColor: selected
-            ? colors.segmentSelected
+            ? colors.primaryTone.bg
             : colors.segmentTrack,
+          borderColor: selected
+            ? colors.primaryTone.border
+            : colors.composerBorder,
           opacity: disabled ? 0.45 : 1,
         },
       ]}
     >
-      <Text style={[styles.controlText, { color: colors.textPrimary }]}>
+      <Text
+        style={[
+          styles.controlText,
+          { color: selected ? colors.primaryTone.text : colors.textPrimary },
+        ]}
+      >
         {label}
       </Text>
     </Pressable>
   );
 }
+/** Restore the original halo around the current controls and notices. */
+function VoiceConversationFrame({
+  children,
+  ...aura
+}: ComponentProps<typeof VoiceComposerAura>) {
+  return (
+    <VoiceComposerAura {...aura}>
+      <ChatComposerFrame style={styles.frame} bounce={false}>
+        {children}
+      </ChatComposerFrame>
+    </VoiceComposerAura>
+  );
+}
+
 function VoiceWave({
   input,
   output,
@@ -1713,6 +1882,7 @@ const styles = StyleSheet.create({
   preferencesChoices: { flexDirection: "row", flexWrap: "wrap", gap: 7 },
   choice: {
     minHeight: 44,
+    borderWidth: 1,
     borderRadius: 15,
     justifyContent: "center",
     paddingHorizontal: 12,

@@ -99,6 +99,8 @@ async fn setup() -> (mongodb::Database, CreditSchedule, DateTime<Utc>) {
     let schedule = create_schedule(
         &db,
         CreateScheduleInput {
+            allow_org_transfer: false,
+
             amount_credits: 100,
             amount: None,
             service_limits: vec![],

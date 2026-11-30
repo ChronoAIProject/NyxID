@@ -702,6 +702,7 @@ async fn flag_runtime_rate_writes_require_human_admin_and_personal_enable_while_
         connection_webhook_url: None,
         connection_webhook_secret_encrypted: None,
         connection_webhook_key_id: None,
+        secret_context_versions: Default::default(),
         connection_webhook_enabled: false,
         created_by: None,
         created_at: now,
@@ -1083,5 +1084,129 @@ async fn flag_off_after_running_preserves_mounted_owner_reads_pause_delete_and_o
             crate::models::remote_machine::ResourceState::Deleting
         );
     }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn create_recovery_retry_and_cancel_share_original_paid_identity() {
+    use crate::models::remote_machine_operation::COLLECTION_NAME as OPERATIONS;
+    let f = fixture("create_recovery_owner_routes").await;
+    let (owner, token) = actor(&f, "user").await;
+    let (other, foreign) = actor(&f, "user").await;
+    for id in [&owner, &other] {
+        set_enabled(&f.db, id, true).await;
+    }
+    let (_, quote) = request(
+        &f,
+        "POST",
+        "/api/v1/remote-machine-quotes",
+        &token,
+        json!({"free_slot":false}),
+        "quote",
+    )
+    .await;
+    let (status, created) = request(
+        &f,
+        "POST",
+        "/api/v1/remote-machines",
+        &token,
+        create_body(false, quote["quote_id"].as_str()),
+        "original",
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let id = created["operation"]["id"].as_str().unwrap();
+    let path = format!("/api/v1/remote-machine-operations/{id}");
+    let retry = format!("{path}/retry-create");
+    let cancel = format!("{path}/cancel-create");
+    let body = json!({"expected_retry_count":2});
+    let ops = f.db.collection::<Document>(OPERATIONS);
+    ops.update_one(doc!{"_id":id}, doc!{"$set":{"retry_count":2_i64,
+        "next_attempt_at":bson::DateTime::from_chrono(chrono::Utc::now()+chrono::Duration::minutes(1))}}).await.unwrap();
+    let before = durable(&f).await;
+    for endpoint in [&retry, &cancel] {
+        assert_eq!(
+            request(&f, "POST", endpoint, &foreign, body.clone(), "other")
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    for _ in 0..2 {
+        let (status, result) = request(&f, "POST", &retry, &token, body.clone(), "repeat").await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["operation"]["id"], id);
+        assert_eq!(result["operation"]["retry_count"], 2);
+        assert_eq!(result["operation"]["create_retry_limit"], 10);
+        assert_eq!(
+            result["operation"]["machine_id"],
+            created["machine"]["node_id"]
+        );
+    }
+    let after = durable(&f).await;
+    for ((name, original), (_, actual)) in before.iter().zip(&after) {
+        if name == OPERATIONS {
+            assert_eq!(actual.len(), 1);
+            assert!(
+                actual[0].get_datetime("next_attempt_at").unwrap()
+                    < original[0].get_datetime("next_attempt_at").unwrap()
+            );
+        } else {
+            assert_eq!(original, actual, "{name}");
+        }
+    }
+    set_enabled(&f.db, &owner, false).await;
+    assert_flag_denied(request(&f, "POST", &retry, &token, body, "off").await);
+    let mut first = None;
+    for _ in 0..2 {
+        let (status, result) = request(&f, "POST", &cancel, &token, Value::Null, "cancel").await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["operation"]["id"], id);
+        assert_eq!(result["operation"]["state"], "failed");
+        assert_eq!(result["operation"]["error_code"], "create_cancelled");
+        let state = durable(&f).await;
+        if let Some(original) = &first {
+            assert_eq!(original, &state);
+        }
+        first = Some(state);
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn create_recovery_owner_read_settles_overdue_create_without_manager_io() {
+    use crate::models::remote_machine_operation::COLLECTION_NAME as OPERATIONS;
+    let f = fixture("create_recovery_overdue_read").await;
+    let (owner, token) = actor(&f, "user").await;
+    set_enabled(&f.db, &owner, true).await;
+    let (status, created) = request(
+        &f,
+        "POST",
+        "/api/v1/remote-machines",
+        &token,
+        create_body(true, None),
+        "create",
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let id = created["operation"]["id"].as_str().unwrap();
+    f.db.collection::<Document>(OPERATIONS).update_one(doc!{"_id":id},doc!{"$set":{"created_at":bson::DateTime::from_chrono(chrono::Utc::now()-chrono::Duration::minutes(16))}}).await.unwrap();
+    let (status, result) = request(
+        &f,
+        "GET",
+        &format!("/api/v1/remote-machine-operations/{id}"),
+        &token,
+        Value::Null,
+        "read",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["operation"]["state"], "failed");
+    assert_eq!(
+        result["operation"]["error_code"],
+        "expansion_deadline_exceeded"
+    );
+    assert!(result["operation"]["terminal_at"].is_string());
+    assert!(result["operation"]["next_attempt_at"].is_null());
     f.db.drop().await.unwrap();
 }

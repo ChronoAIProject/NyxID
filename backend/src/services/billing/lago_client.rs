@@ -95,6 +95,42 @@ impl<T> ProviderDispatch<T> {
 
 #[async_trait]
 pub trait LagoApi: Send + Sync {
+    async fn wallet_transfer_eligible(&self, _wallet_id: &str) -> AppResult<bool> {
+        Ok(false)
+    }
+    async fn expire_wallet_lots(
+        &self,
+        _input: &WalletExpiryInput,
+    ) -> AppResult<WalletExpiryReceipt> {
+        Err(AppError::CreditTransferUnsupported(
+            "Targeted purchased-credit expiry requires atomic provider support".into(),
+        ))
+    }
+    async fn wallet_expiration_receipt(
+        &self,
+        _operation_id: &str,
+    ) -> AppResult<Option<WalletExpiryReceipt>> {
+        Ok(None)
+    }
+    fn supports_wallet_transfers(&self) -> bool {
+        false
+    }
+    async fn create_wallet_transfer(
+        &self,
+        _input: &WalletTransferInput,
+    ) -> AppResult<WalletTransferReceipt> {
+        Err(AppError::CreditTransferUnsupported(
+            "A compatible atomic provider is required".into(),
+        ))
+    }
+    async fn wallet_transfer_receipt(
+        &self,
+        _operation_id: &str,
+    ) -> AppResult<Option<WalletTransferReceipt>> {
+        Err(AppError::CreditTransferUnsupported(
+            "A compatible atomic provider is required".into(),
+        ))
+    }
     async fn tax_config(
         &self,
         _customer_id: &str,
@@ -342,6 +378,7 @@ pub struct ServicePriceSync {
 
 #[derive(Clone)]
 pub struct LagoClient {
+    wallet_transfer_v1: bool,
     base_url: String,
     api_key: String,
     payment_provider_code: Option<String>,
@@ -608,6 +645,7 @@ impl LagoClient {
             })?;
 
         Ok(Self {
+            wallet_transfer_v1: false,
             base_url,
             api_key,
             payment_provider_code: None,
@@ -619,6 +657,11 @@ impl LagoClient {
     /// (a "stripe" connection code) so top-up checkout URLs can be generated.
     pub fn with_payment_provider_code(mut self, code: Option<String>) -> Self {
         self.payment_provider_code = code;
+        self
+    }
+
+    pub fn with_wallet_transfers(mut self, enabled: bool) -> Self {
+        self.wallet_transfer_v1 = enabled;
         self
     }
 
@@ -693,6 +736,144 @@ impl LagoClient {
 
 #[async_trait]
 impl LagoApi for LagoClient {
+    async fn wallet_transfer_eligible(&self, wallet_id: &str) -> AppResult<bool> {
+        if !self.wallet_transfer_v1 {
+            return Ok(false);
+        }
+        let path = format!(
+            "wallet_transfer_capabilities/{}",
+            urlencoding::encode(wallet_id)
+        );
+        match self.json_request(reqwest::Method::GET, &path, None).await {
+            Ok(value) => {
+                let cap = &value["wallet_transfer_capability"];
+                Ok(cap["wallet_id"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(wallet_id))
+                    && cap["version"].as_str() == Some("v1")
+                    && cap["eligible"].as_bool() == Some(true)
+                    && cap["targeted_expiry"].as_bool() == Some(true))
+            }
+            Err(error)
+                if matches!(
+                    error.status,
+                    Some(
+                        StatusCode::NOT_FOUND
+                            | StatusCode::METHOD_NOT_ALLOWED
+                            | StatusCode::NOT_IMPLEMENTED
+                    )
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(_) => Err(AppError::BillingProviderUnavailable(
+                "Provider wallet transfer capability is unavailable".into(),
+            )),
+        }
+    }
+    async fn expire_wallet_lots(
+        &self,
+        input: &WalletExpiryInput,
+    ) -> AppResult<WalletExpiryReceipt> {
+        if !self.wallet_transfer_v1 {
+            return Err(AppError::CreditTransferUnsupported(
+                "Targeted purchased-credit expiry requires atomic provider support".into(),
+            ));
+        }
+        match self
+            .json_request(
+                reqwest::Method::POST,
+                "wallet_expirations",
+                Some(json!({"wallet_expiration":input})),
+            )
+            .await
+        {
+            Ok(payload) => parse_wallet_expiry_receipt(payload),
+            Err(error) => Err(expiry_error(error)),
+        }
+    }
+    async fn wallet_expiration_receipt(
+        &self,
+        operation_id: &str,
+    ) -> AppResult<Option<WalletExpiryReceipt>> {
+        if !self.wallet_transfer_v1 {
+            return Err(AppError::CreditTransferUnsupported(
+                "Targeted purchased-credit expiry requires atomic provider support".into(),
+            ));
+        }
+        let path = format!("wallet_expirations/{}", urlencoding::encode(operation_id));
+        match self.json_request(reqwest::Method::GET, &path, None).await {
+            Ok(payload) => parse_wallet_expiry_receipt(payload).map(Some),
+            Err(error) if error.status == Some(StatusCode::NOT_FOUND) => Ok(None),
+            Err(error) => Err(expiry_error(error)),
+        }
+    }
+    fn supports_wallet_transfers(&self) -> bool {
+        self.wallet_transfer_v1
+    }
+
+    async fn create_wallet_transfer(
+        &self,
+        input: &WalletTransferInput,
+    ) -> AppResult<WalletTransferReceipt> {
+        if !self.wallet_transfer_v1 {
+            return Err(AppError::CreditTransferUnsupported(
+                "A compatible atomic provider is required".into(),
+            ));
+        }
+        let response = self
+            .json_request(
+                reqwest::Method::POST,
+                "wallet_transfers",
+                Some(serde_json::json!({"wallet_transfer": input})),
+            )
+            .await;
+        match response {
+            Ok(payload) => parse_wallet_transfer_receipt(payload),
+            Err(error) => match error.status {
+                Some(StatusCode::UNPROCESSABLE_ENTITY)
+                    if error.code.as_deref() == Some("immutable_operation_rejected") =>
+                {
+                    Err(AppError::ValidationError(
+                        "Provider rejected transfer eligibility".into(),
+                    ))
+                }
+                Some(
+                    StatusCode::NOT_FOUND
+                    | StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::NOT_IMPLEMENTED,
+                ) => Err(AppError::CreditTransferUnsupported(
+                    "Provider does not support atomic wallet transfers".into(),
+                )),
+                Some(StatusCode::CONFLICT) => Err(AppError::Conflict(
+                    "Provider transfer identity conflicts".into(),
+                )),
+                _ => Err(AppError::BillingProviderUnavailable(
+                    "Provider transfer result is uncertain".into(),
+                )),
+            },
+        }
+    }
+
+    async fn wallet_transfer_receipt(
+        &self,
+        operation_id: &str,
+    ) -> AppResult<Option<WalletTransferReceipt>> {
+        if !self.wallet_transfer_v1 {
+            return Err(AppError::CreditTransferUnsupported(
+                "A compatible atomic provider is required".into(),
+            ));
+        }
+        let path = format!("wallet_transfers/{}", urlencoding::encode(operation_id));
+        match self.json_request(reqwest::Method::GET, &path, None).await {
+            Ok(payload) => parse_wallet_transfer_receipt(payload).map(Some),
+            Err(error) if error.status == Some(StatusCode::NOT_FOUND) => Ok(None),
+            Err(_) => Err(AppError::BillingProviderUnavailable(
+                "Provider transfer receipt is unavailable".into(),
+            )),
+        }
+    }
+
     async fn ensure_customer(&self, owner: &OwnerProvisionInput) -> AppResult<String> {
         if let Some(existing) = self
             .get_one_by_external_id("customers", "customer", &owner.external_customer_id)
@@ -1779,6 +1960,113 @@ pub struct WalletTopUpTransaction {
     pub lago_invoice_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WalletExpiryInput {
+    pub operation_id: String,
+    pub wallet_id: String,
+    pub lots: Vec<WalletTransferLotInput>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WalletExpiryReceipt {
+    pub operation_id: String,
+    pub wallet_id: String,
+    pub status: String,
+    pub transaction_id: String,
+    pub amount_credits: Credits,
+    pub lots: Vec<WalletTransferLotInput>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WalletTransferLotInput {
+    pub source_transaction_id: String,
+    pub amount_credits: Credits,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WalletTransferInput {
+    pub operation_id: String,
+    pub source_wallet_id: String,
+    pub destination_wallet_id: String,
+    pub amount_credits: Credits,
+    pub currency: String,
+    pub rate_amount: String,
+    pub source_lot_allocations: Vec<WalletTransferLotInput>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WalletTransferReceiptLot {
+    pub source_transaction_id: String,
+    pub destination_transaction_id: String,
+    pub original_settled_at: chrono::DateTime<chrono::Utc>,
+    pub amount_credits: Credits,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WalletTransferReceipt {
+    pub lago_id: String,
+    pub operation_id: String,
+    pub status: String,
+    pub currency: String,
+    pub rate_amount: String,
+    pub amount_credits: Credits,
+    pub source_wallet_id: String,
+    pub destination_wallet_id: String,
+    pub source_transaction_id: String,
+    pub source_balance_credits: Credits,
+    pub destination_balance_credits: Credits,
+    pub allocated_lots: Vec<WalletTransferReceiptLot>,
+    pub committed_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn parse_wallet_expiry_receipt(payload: Value) -> AppResult<WalletExpiryReceipt> {
+    if payload["wallet_expiration"]["status"].as_str() == Some("rejected") {
+        return Err(AppError::ValidationError(
+            "Provider rejected expiry eligibility".into(),
+        ));
+    }
+    serde_json::from_value(
+        payload
+            .get("wallet_expiration")
+            .cloned()
+            .unwrap_or(Value::Null),
+    )
+    .map_err(|_| AppError::Conflict("Provider returned an invalid expiry receipt".into()))
+}
+
+fn expiry_error(error: LagoError) -> AppError {
+    match error.status {
+        Some(StatusCode::UNPROCESSABLE_ENTITY)
+            if error.code.as_deref() == Some("immutable_operation_rejected") =>
+        {
+            AppError::ValidationError("Provider rejected expiry eligibility".into())
+        }
+        Some(
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED,
+        ) => {
+            AppError::CreditTransferUnsupported("Provider does not support targeted expiry".into())
+        }
+        Some(StatusCode::CONFLICT) => {
+            AppError::Conflict("Provider expiry identity conflicts".into())
+        }
+        _ => AppError::BillingProviderUnavailable("Provider expiry receipt is unavailable".into()),
+    }
+}
+
+fn parse_wallet_transfer_receipt(payload: Value) -> AppResult<WalletTransferReceipt> {
+    if payload["wallet_transfer"]["status"].as_str() == Some("rejected") {
+        return Err(AppError::ValidationError(
+            "Provider rejected transfer eligibility".into(),
+        ));
+    }
+    serde_json::from_value(
+        payload
+            .get("wallet_transfer")
+            .cloned()
+            .unwrap_or(Value::Null),
+    )
+    .map_err(|_| AppError::Conflict("Provider returned an invalid transfer receipt".into()))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LagoWalletTransaction {
     pub id: String,
@@ -2444,6 +2732,111 @@ mod tests {
         classify_lago_failure, decimal_credits, extract_active_wallet,
         extract_wallet_balance_credits,
     };
+
+    /// The provider runbook provisions a private real Rails fixture for this
+    /// opt-in test. It is deliberately excluded from ordinary offline suites.
+    #[tokio::test]
+    #[ignore = "requires the isolated pinned Rails/PostgreSQL provider fixture"]
+    async fn real_provider_bridge() {
+        use super::{WalletExpiryInput, WalletTransferInput, WalletTransferLotInput};
+        use crate::errors::AppError;
+        let fixture_path =
+            std::env::var("NYXID_PROVIDER_BRIDGE_FIXTURE").expect("isolated bridge fixture path");
+        let fixture: Value =
+            serde_json::from_slice(&std::fs::read(fixture_path).expect("isolated bridge fixture"))
+                .expect("fixture JSON");
+        let field = |name: &str| fixture[name].as_str().unwrap().to_owned();
+        let url = std::env::var("NYXID_PROVIDER_BRIDGE_URL").expect("isolated bridge URL");
+        assert!(url.starts_with("http://127.0.0.1:"));
+        let client = LagoClient::new(url, field("api_key")).unwrap();
+        let input = WalletTransferInput {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            source_wallet_id: field("source_wallet_id"),
+            destination_wallet_id: field("destination_wallet_id"),
+            amount_credits: "1.23".parse().unwrap(),
+            currency: "USD".into(),
+            rate_amount: "1".into(),
+            source_lot_allocations: vec![WalletTransferLotInput {
+                source_transaction_id: field("source_lot_id"),
+                amount_credits: "1.23".parse().unwrap(),
+            }],
+        };
+        assert!(matches!(
+            client.create_wallet_transfer(&input).await,
+            Err(AppError::CreditTransferUnsupported(_))
+        ));
+        let client = client.with_wallet_transfers(true);
+        assert!(
+            client
+                .wallet_transfer_eligible(&input.source_wallet_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            client
+                .wallet_transfer_eligible(&input.destination_wallet_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            client
+                .wallet_transfer_receipt(&input.operation_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let receipt = client.create_wallet_transfer(&input).await.unwrap();
+        assert_eq!(receipt.amount_credits, input.amount_credits);
+        assert_eq!(receipt.source_balance_credits, "8.77".parse().unwrap());
+        assert_eq!(receipt.destination_balance_credits, "6.23".parse().unwrap());
+        assert_eq!(
+            receipt.allocated_lots[0].source_transaction_id,
+            field("source_lot_id")
+        );
+        assert_eq!(
+            client
+                .wallet_transfer_receipt(&input.operation_id)
+                .await
+                .unwrap(),
+            Some(receipt.clone())
+        );
+        assert_eq!(
+            client.create_wallet_transfer(&input).await.unwrap(),
+            receipt
+        );
+        let mut changed = input.clone();
+        changed.amount_credits = Credits::from_whole(2);
+        changed.source_lot_allocations[0].amount_credits = changed.amount_credits;
+        assert!(matches!(
+            client.create_wallet_transfer(&changed).await,
+            Err(AppError::Conflict(_))
+        ));
+        let expiry = WalletExpiryInput {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            wallet_id: input.destination_wallet_id,
+            lots: vec![WalletTransferLotInput {
+                source_transaction_id: field("expired_lot_id"),
+                amount_credits: Credits::from_whole(5),
+            }],
+        };
+        assert!(
+            client
+                .wallet_expiration_receipt(&expiry.operation_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let expired = client.expire_wallet_lots(&expiry).await.unwrap();
+        assert_eq!(
+            client
+                .wallet_expiration_receipt(&expiry.operation_id)
+                .await
+                .unwrap(),
+            Some(expired.clone())
+        );
+        assert_eq!(expired.amount_credits, Credits::from_whole(5));
+        assert_eq!(client.expire_wallet_lots(&expiry).await.unwrap(), expired);
+    }
 
     async fn spawn_lago_mock(app: axum::Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -4182,6 +4575,8 @@ mod tests {
             actor_user_id: "owner-1".to_string(),
             api_key_id: None,
             assistant_source: None,
+            turn_usage: None,
+            requested_model_label: None,
             user_service_id: None,
             service_id: Some("service-1".to_string()),
             service_slug: Some("service-one".to_string()),
