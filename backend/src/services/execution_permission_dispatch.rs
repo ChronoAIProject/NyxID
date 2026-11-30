@@ -85,6 +85,10 @@ struct Drain {
 }
 
 impl RequestContext {
+    pub(crate) fn retains_path(&self, path: &str) -> bool {
+        self.resume()
+            .is_some_and(|resume| resume.effect.path == path)
+    }
     /// Set only when the proxy itself generated the header; caller-supplied
     /// correlation IDs remain exact inputs and cannot use this exemption.
     pub(crate) fn bind_generated_correlation(&self, value: &str) {
@@ -633,6 +637,14 @@ fn target_digest(target: &proxy_service::ProxyTarget) -> String {
     }))
 }
 
+fn effect_path(path: &str, endpoint: Option<&str>) -> AppResult<CanonicalPath> {
+    if endpoint.is_some() || path.contains('%') {
+        CanonicalPath::from_mcp_built(path)
+    } else {
+        CanonicalPath::from_rest_decoded(path)
+    }
+}
+
 async fn binding(
     db: &Database,
     keys: &EncryptionKeys,
@@ -641,6 +653,8 @@ async fn binding(
     key: &str,
     connection: &str,
     owner: &str,
+    method: &str,
+    path: &str,
 ) -> AppResult<ConnectionBinding> {
     let live_key = db
         .collection::<crate::models::api_key::ApiKey>("api_keys")
@@ -651,7 +665,7 @@ async fn binding(
         return Err(refused());
     }
     let live_access = super::org_agent_service::resolve_credential_access(db, &live_key).await?;
-    let resolved = proxy_service::read_proxy_authority_snapshot_with_access(
+    let mut resolved = proxy_service::read_proxy_authority_snapshot_with_access(
         db,
         keys,
         &context.actor,
@@ -661,6 +675,12 @@ async fn binding(
     )
     .await?
     .ok_or_else(refused)?;
+    if resolved.target.service.proxy_operation_policy.is_some()
+        || !resolved.target.service.destination_targets.is_empty()
+    {
+        let canonical = effect_path(path, None)?;
+        super::destination_routing::resolve_target(&mut resolved.target, method, &canonical, None)?;
+    }
     let nodes = super::node_routing_service::list_configured_binding_node_ids(
         db,
         owner,
@@ -748,6 +768,8 @@ pub(crate) fn prepare<'a>(
             key,
             effect.connection,
             effect.owner,
+            effect.method,
+            effect.path,
         )
         .await?;
         if !authority.same(
@@ -786,11 +808,15 @@ pub(crate) fn prepare<'a>(
         let conversation = chat.map_or("", |c| c.conversation_id.as_str());
         // MCP generic paths have already passed their literal-path check;
         // declared endpoints may contain one builder-owned encoding layer.
-        let path = if effect.endpoint.is_some() {
-            CanonicalPath::from_mcp_built(effect.path)?
-        } else {
-            CanonicalPath::from_rest_decoded(effect.path)?
-        };
+        let path = effect_path(effect.path, effect.endpoint)?;
+        if let Some(destination) = context
+            .resume()
+            .and_then(|resume| resume.effect.destination.as_ref())
+            && (destination.target_id != effect.target.target_id
+                || destination.origin != effect.target.base_url)
+        {
+            return Err(refused());
+        }
         let scope_headers = proposals::scope_headers(
             effect.headers,
             context.generated_correlation.get().map(String::as_str),
@@ -1210,6 +1236,8 @@ impl Permit {
                 &self.key,
                 &self.binding.connection_id,
                 &self.binding.owner_user_id,
+                &self.method,
+                &self.path,
             )
             .await?;
             if current != self.binding {
@@ -1271,11 +1299,7 @@ impl Permit {
         {
             return Err(refused());
         }
-        let path = if self.endpoint.is_some() {
-            CanonicalPath::from_mcp_built(&self.path)?
-        } else {
-            CanonicalPath::from_rest_decoded(&self.path)?
-        };
+        let path = effect_path(&self.path, self.endpoint.as_deref())?;
         let claim = match grant.execution_use.as_ref() {
             None => contract::ClaimState::Available,
             Some(use_)

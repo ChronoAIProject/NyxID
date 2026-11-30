@@ -140,20 +140,10 @@ pub(super) fn reusable_shape(
 }
 
 fn retain(effect: &Effect<'_>, context: &RequestContext) -> Result<PreparedEffect, &'static str> {
-    if effect.target.target_id.is_some() || effect.target.service.slug == "llm-openai-codex" {
+    if effect.target.service.slug == "llm-openai-codex" {
         return Err("destination_not_retainable");
     }
-    // Replay enters the REST core with the original prepared path. Do not
-    // promise recovery for paths requiring URI encoding or a second decoding
-    // pass (typed MCP paths may already contain encoded parameters).
-    if !effect.path.is_ascii()
-        || effect
-            .path
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b == b'%')
-    {
-        return Err("path_not_retainable");
-    }
+    retainable_path(effect.path)?;
     if effect.body.len() > MAX_PAYLOAD {
         return Err("payload_too_large");
     }
@@ -175,6 +165,10 @@ fn retain(effect: &Effect<'_>, context: &RequestContext) -> Result<PreparedEffec
         return Err("credential_header_not_retainable");
     }
     Ok(PreparedEffect {
+        destination: Some(crate::models::execution_proposal::PreparedDestination {
+            target_id: effect.target.target_id.clone(),
+            origin: effect.target.base_url.clone(),
+        }),
         generated_correlation: context.generated_correlation.get().cloned(),
         connection: effect.connection.into(),
         catalog: effect.target.service.id.clone(),
@@ -186,6 +180,30 @@ fn retain(effect: &Effect<'_>, context: &RequestContext) -> Result<PreparedEffec
         endpoint: effect.endpoint.map(str::to_owned),
     })
 }
+
+fn retainable_path(path: &str) -> Result<(), &'static str> {
+    let invalid = || "path_not_retainable";
+    if !path.is_ascii()
+        || path
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return Err(invalid());
+    }
+    // This parser validates every %HH and refuses encoded separators, nested
+    // encodings and decoded dot segments. It is validation only: keep the
+    // original forwarding bytes in the encrypted effect and its digest.
+    CanonicalPath::from_mcp_built(path).map_err(|_| invalid())?;
+    let decoded = urlencoding::decode(path).map_err(|_| invalid())?;
+    if !decoded.is_ascii()
+        || decoded
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
 fn scope(
     effect: &Effect<'_>,
     reusable: bool,
@@ -194,11 +212,7 @@ fn scope(
     if effect.path.contains(['{', '}', '*']) {
         return Err(conflict());
     }
-    let path = if effect.endpoint.is_some() {
-        CanonicalPath::from_mcp_built(effect.path)?
-    } else {
-        CanonicalPath::from_rest_decoded(effect.path)?
-    };
+    let path = super::effect_path(effect.path, effect.endpoint)?;
     let mut query = std::collections::BTreeMap::new();
     for (k, v) in url::form_urlencoded::parse(effect.query.unwrap_or("").as_bytes()) {
         if query
@@ -944,9 +958,21 @@ async fn review(
         serde_json::from_slice::<serde_json::Value>(effect.body).unwrap_or(serde_json::Value::Null);
     redact(&mut body);
     let inputs=serde_json::to_string(&json!({"query":query,"body":body,"headers":effect.headers.iter().map(|(k,v)|(k,if secret_key(k){"[redacted]"}else{v.as_str()})).collect::<std::collections::BTreeMap<_,_>>()})).map_err(encoding)?;
+    let destination = effect
+        .target
+        .target_id
+        .as_ref()
+        .map(|id| {
+            format!(
+                " · destination {} ({})",
+                label(id),
+                label(&effect.target.base_url)
+            )
+        })
+        .unwrap_or_default();
     Ok(Review {
         agent:label(&chat.agent_name),
-        connection:format!("{} · {} · {}",label(&connection.slug),if effect.owner==chat.user_id{"your connection"}else{"shared connection"},effect.connection.chars().rev().take(8).collect::<String>().chars().rev().collect::<String>()),
+        connection:format!("{} · {} · {}",label(&connection.slug),if effect.owner==chat.user_id{"your connection"}else{"shared connection"},effect.connection.chars().rev().take(8).collect::<String>().chars().rev().collect::<String>()) + &destination,
         operation:operation_label(effect.method,effect.path),
         audience:if let Some(source)=chat.execution_task.as_ref().and_then(|t|t.channel_source.as_ref()) {format!("{} — the original channel chat/thread and everyone who can see it. Decide only in NyxID; the result will be replied there while its source is valid.",label(&source.audience_label))}else if chat.execution_group_id.is_some(){"This group and its current participants".into()}else{"This private conversation".into()},
         scope:if reusable{"Only this exact path, query and JSON input in this conversation"}else{"Only this retained operation, including its exact inputs and headers"}.into(),
@@ -1261,4 +1287,42 @@ pub(crate) async fn fence_verified_actor(
 ) -> AppResult<()> {
     let hash = local::credential_hash(row, credential)?;
     local::fence_actor(db, session, row, &hash).await
+}
+
+#[cfg(test)]
+mod path_retention_tests {
+    use super::*;
+
+    #[test]
+    fn encoded_paths_preserve_bytes_and_refuse_ambiguous_encodings_with_stable_cause() {
+        let range = "/v4/spreadsheets/book/values/Acceptance%21A1%3AB1";
+        assert_eq!(retainable_path(range), Ok(()));
+        assert_eq!(range, "/v4/spreadsheets/book/values/Acceptance%21A1%3AB1");
+        for path in [
+            "/a/%",
+            "/a/%0",
+            "/a/%gg",
+            "/a/%2521",
+            "/a/%2F",
+            "/a/%5c",
+            "/a/%2e",
+            "/a/.%2E",
+            "/a/..",
+            "/a/./b",
+            "/a/%00",
+            "/a/%0a",
+            "/a/%20",
+            "/a/ ",
+            "/a/é",
+            "/a/%C3%A9",
+            "/a/\u{7f}",
+            "/a/\t",
+        ] {
+            assert_eq!(
+                retainable_path(path),
+                Err("path_not_retainable"),
+                "{path:?}"
+            );
+        }
+    }
 }

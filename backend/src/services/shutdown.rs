@@ -533,6 +533,21 @@ impl Runtime {
         #[cfg(test)]
         let future = super::assistant_engine_worker::TEST_WORKER
             .scope(super::assistant_engine_worker::instance(), future);
+        #[cfg(test)]
+        let future = {
+            let target_client = super::proxy_service::TARGET_HTTP_CLIENT_BUILDER
+                .try_with(Clone::clone)
+                .ok();
+            async move {
+                if let Some(client) = target_client {
+                    super::proxy_service::TARGET_HTTP_CLIENT_BUILDER
+                        .scope(client, future)
+                        .await
+                } else {
+                    future.await
+                }
+            }
+        };
         let future = Box::pin(future);
         let task = tokio::spawn(async move {
             let _work = work;

@@ -329,8 +329,18 @@ exact, reviewed and Operation-only.
 
 The encrypted retained prepared HTTP effect, including encryption overhead, is
 capped at **256 KiB**. Raw/multipart, oversized, credential-bearing headers,
-paths requiring URI encoding/decoding, or unreconstructable destinations use the legacy chain with a metadata-only reason
-code, before any proposal is written. Connection authentication credentials are re-resolved at dispatch, never retained in the effect.
+non-ASCII or ambiguous paths, or unreconstructable destinations use the legacy chain with a metadata-only reason
+code, before any proposal is written. Already encoded ASCII paths accept one
+well-formed `%HH` layer. Whitespace, controls, malformed/nested encodings,
+encoded slash/backslash and literal or decoded dot segments are refused with
+`path_not_retainable`. The exact dispatched path bytes enter the effect digest
+and encrypted payload and are replayed verbatim. Policy and permission matching
+use the same validated canonical path for the original call, replay and covered
+repeat. Selected catalog destinations (including Google Workspace's `sheets`)
+retain service, `target_id` and resolved origin; review displays that destination.
+Replay resolves the same live catalog routing and refuses changed, missing or
+unavailable bindings before sending. `llm-openai-codex` remains excluded.
+Connection authentication credentials are re-resolved at dispatch, never retained in the effect.
 Private payloads/results are purged after 24 hours or source cancellation/deletion;
 request metadata retains the existing approval-request TTL.
 
@@ -676,7 +686,12 @@ authority refusals at these boundaries settle as cancellation.
 Permission refusals carry an internal disposition distinct from ordinary Stop
 cleanup. The normal owner driver does not convert them into conversation-wide
 machine cancellation. The watcher recognizes Stop only from the current
-persisted `stop_requested` flag. Lease expiry reports `turn_lost` at
+persisted `stop_requested` flag. Public Stop of a retained turn keeps the
+authenticated original target through a lost or successful update and scopes
+watch/machine cleanup to that turn. Settlement followed by a new turn cannot
+redirect cleanup to the successor. Worker fences reject non-object worker and
+attempt parents and non-scalar worker/claim/epoch values; missing/null legacy
+workers remain supported only when the admitted snapshot has no worker. Lease expiry reports `turn_lost` at
 `lease_expiry`; ownership/event replacement relinquishes execution. Neither
 condition creates Stop authorization. Driver conversation-wide job cleanup
 requires that persisted Stop and original-turn proof in its transaction.
@@ -813,7 +828,11 @@ event contents. Event records retain their resolved reply destinations and
 source identifiers together, so a reclaimed hook selects each followed or
 coalesced destination with its own source association. The dedicated original
 channel permission-result path keeps its admitted source instead of using
-generic destinations. Existing
+generic destinations. Gateway replay terminal publication compares the original
+event/actor/conversation/turn and rendered message at commit, including after
+image preparation. Managed saved-reply text effects repeat their rendered
+source projection at the final send barrier. Changed or missing sources refuse
+publication without rebinding the rendered answer. Existing
 owner/conversation erasure removes the message and its pending view together;
 normal DTOs and account export keep their existing projections.
 Normal runner, direct survivor, orphan settlement and shutdown share this work.

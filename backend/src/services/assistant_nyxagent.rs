@@ -5165,6 +5165,7 @@ pub(crate) async fn request_stop_row_target(
     let id = existing.id.as_str();
     let now = Utc::now();
     let stale_before = now - chrono::Duration::seconds(ACTIVE_TURN_HEARTBEAT_STALE_SECS);
+    let retained = super::execution_permission_dispatch::proposals::retained_turn(existing);
     let Some(existing_turn) = existing.active_turn.as_ref() else {
         if existing.automation_v2 {
             super::async_service_operation::cancel_unrelated(db, user_id, id, None).await?;
@@ -5176,7 +5177,7 @@ pub(crate) async fn request_stop_row_target(
     // Rows written before heartbeat support retain the old lease boundary: an
     // already-expired legacy fence is reclaimed by the next send instead.
     super::execution_permission_dispatch::tasks::stop(db, existing).await?;
-    if existing_turn.heartbeat_at.is_none() && live_turn(existing, now).is_none() {
+    if !retained && existing_turn.heartbeat_at.is_none() && live_turn(existing, now).is_none() {
         if existing.automation_v2 {
             super::async_service_operation::cancel_unrelated(db, user_id, id, None).await?;
             return Ok(None);
@@ -5185,26 +5186,34 @@ pub(crate) async fn request_stop_row_target(
         return Ok(None);
     }
     let expected_turn_id = existing_turn.turn_id.clone();
+    #[cfg(test)]
+    super::execution_permission_dispatch::proposals::resume_boundary(
+        db,
+        existing,
+        "before_stop_target_update",
+    )
+    .await;
+    let filter = if retained {
+        WorkerFence::matching(
+            existing,
+            doc! {"credential_api_key_id": &existing.credential_api_key_id},
+        )?
+    } else {
+        doc! {"_id":id,"user_id":user_id,"active_turn.turn_id":&expected_turn_id}
+    };
     let row = db
         .collection::<AssistantConversation>(CONVERSATIONS)
-        .find_one_and_update(
-            doc! {
-                "_id": id,
-                "user_id": user_id,
-                "active_turn.turn_id": &expected_turn_id,
-            },
-            doc! {"$set": {"active_turn.stop_requested": true}},
-        )
+        .find_one_and_update(filter, doc! {"$set": {"active_turn.stop_requested": true}})
         .return_document(ReturnDocument::After)
         .await?;
     // Fence new submissions before cancelling existing watches. A reserve
     // racing this update writes the same conversation inside its transaction.
-    if !existing.automation_v2 {
+    if !retained && !existing.automation_v2 {
         super::async_service_operation::cancel(db, user_id, id).await?;
     }
     let Some(row) = row else {
         // A concurrent settlement, delete, or new turn won the exact fence.
-        if existing.automation_v2 {
+        if !retained && existing.automation_v2 {
             super::async_service_operation::cancel_unrelated(db, user_id, id, None).await?;
         }
         return Ok(None);
@@ -5212,7 +5221,7 @@ pub(crate) async fn request_stop_row_target(
     let Some(turn) = row.active_turn.as_ref() else {
         return Ok(None);
     };
-    if existing.automation_v2 {
+    if !retained && existing.automation_v2 {
         super::async_service_operation::cancel_unrelated(
             db,
             user_id,
@@ -5604,9 +5613,9 @@ impl WorkerFence {
             .active_turn
             .as_ref()
             .ok_or(AppError::AssistantTurnRequired)?;
-        let mut filter = doc! {
-            "_id": &row.id, "user_id": &row.user_id, "active_turn.turn_id": &turn.turn_id,
-        };
+        let mut filter =
+            doc! {"_id":&row.id,"user_id":&row.user_id,"active_turn.turn_id":&turn.turn_id};
+        let mut shapes = Vec::new();
         if let Some(attempt) = &turn.execution_attempt {
             let worker = turn
                 .worker_instance
@@ -5615,17 +5624,33 @@ impl WorkerFence {
             filter.insert("active_turn.worker_instance.id", &worker.id);
             filter.insert("active_turn.execution_attempt.epoch", attempt.epoch);
             filter.insert("active_turn.execution_attempt.claim_id", &attempt.claim_id);
+            for (field, kind) in [
+                ("active_turn.worker_instance", "object"),
+                ("active_turn.worker_instance.id", "string"),
+                ("active_turn.execution_attempt", "object"),
+                ("active_turn.execution_attempt.epoch", "long"),
+                ("active_turn.execution_attempt.claim_id", "string"),
+            ] {
+                shapes.push(doc! {"$eq":[{"$type":format!("${field}")},kind]});
+            }
         } else {
             filter.insert("active_turn.execution_attempt", bson::Bson::Null);
+            shapes
+                .push(doc! {"$in":[{"$type":"$active_turn.execution_attempt"},["missing","null"]]});
             if super::execution_permission_dispatch::proposals::retained_turn(row) {
-                filter.insert(
-                    "active_turn.worker_instance.id",
-                    turn.worker_instance
-                        .as_ref()
-                        .map(|worker| worker.id.as_str()),
-                );
+                if let Some(worker) = &turn.worker_instance {
+                    filter.insert("active_turn.worker_instance.id", &worker.id);
+                    shapes.push(doc! {"$eq":[{"$type":"$active_turn.worker_instance"},"object"]});
+                    shapes
+                        .push(doc! {"$eq":[{"$type":"$active_turn.worker_instance.id"},"string"]});
+                } else {
+                    shapes.push(
+                        doc! {"$in":[{"$type":"$active_turn.worker_instance"},["missing","null"]]},
+                    );
+                }
             }
         }
+        filter.insert("$expr", doc! {"$and":shapes});
         Ok(Self(filter))
     }
 
@@ -5637,7 +5662,14 @@ impl WorkerFence {
         row: &AssistantConversation,
         mut conditions: bson::Document,
     ) -> AppResult<bson::Document> {
+        let expression = conditions.remove("$expr");
         conditions.extend(Self::capture(row)?.0);
+        if let Some(expression) = expression {
+            let fence = conditions
+                .remove("$expr")
+                .ok_or(AppError::AssistantTurnRequired)?;
+            conditions.insert("$expr", doc! {"$and":[expression,fence]});
+        }
         Ok(conditions)
     }
 }
@@ -5836,7 +5868,7 @@ artifact_recovery_target: None,
                             }));
                         }
                         if error.code == "capacity_exceeded" {
-                            error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms());
+                            error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms()).into();
                         }
                         error
                     }), None));
@@ -5925,7 +5957,7 @@ artifact_recovery_target: None,
                 if let Some(error) = error.as_mut() {
                     error.metadata = Some(Box::new(turn_metadata.clone()));
                     if error.code == "capacity_exceeded" {
-                        error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms());
+                        error.message = super::assistant_turn_observability::capacity_message(error.capacity_wait_ms()).into();
                     }
                     Box::pin(super::assistant_turn_observability::failed_in_session(
                         &db, session, &current, turn, error, Utc::now(),
@@ -6447,6 +6479,7 @@ pub struct OrphanTurnSettlement {
 
 /// Reclaim stale turns and return the snapshots that won the fenced settlement.
 /// Retained results read their exact durable completion before the shared pending handoff.
+#[cfg(test)]
 pub async fn sweep_orphaned_turn_rows(db: &Database) -> AppResult<Vec<OrphanTurnSettlement>> {
     sweep_orphaned_turn_rows_with(db, |_| async {}).await
 }
@@ -9298,7 +9331,7 @@ pub struct TurnError {
     #[serde(rename = "upstream_error_code")]
     pub upstream_code: Option<Box<str>>,
     pub code: &'static str,
-    pub message: String,
+    pub message: Box<str>,
     #[serde(flatten)]
     pub metadata: Option<Box<crate::models::assistant_message::TurnMetadata>>,
     pub stage: String,

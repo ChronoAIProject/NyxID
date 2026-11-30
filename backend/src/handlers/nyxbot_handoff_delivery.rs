@@ -2,7 +2,7 @@ use super::*;
 use crate::models::assistant_message::COLLECTION_NAME as MESSAGES;
 use crate::services::channel_supplemental_delivery::{self as sources, SavedDestination};
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 struct SavedReply {
     #[serde(rename = "_id")]
     id: String,
@@ -15,7 +15,7 @@ struct SavedReply {
     handoff_delivery: Routing,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 struct Routing {
     agent_id: String,
     targets: Vec<SavedDestination>,
@@ -174,6 +174,9 @@ pub(super) async fn deliver(state: &AppState, reply_id: &str) -> AppResult<bool>
                     .await?,
                 )
             };
+            let source = doc! {"user_id":&reply.user_id,"conversation_id":&reply.conversation_id,
+            "turn_id":&reply.turn_id,"text":&reply.text,"status":&reply.status,
+            "handoff_delivery":bson::to_bson(&reply.handoff_delivery).map_err(|_|AppError::Internal("Saved delivery unavailable".into()))?};
             for target in reply.handoff_delivery.targets {
                 if target.source.turn_id != reply.turn_id {
                     continue;
@@ -188,6 +191,7 @@ pub(super) async fn deliver(state: &AppState, reply_id: &str) -> AppResult<bool>
                 let parent = Parent::SavedReply {
                     id: reply.id.clone(),
                     claim: lease.clone(),
+                    source: source.clone(),
                 };
                 let guard = authority(state, &row, &target.origin);
                 let mut decision = supplemental::Decision::new(purpose);

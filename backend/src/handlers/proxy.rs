@@ -51,6 +51,21 @@ use crate::turn_trace::{GuestServiceFailure, Stage};
 #[path = "proxy_ingress.rs"]
 pub(crate) mod ingress;
 
+fn execution_proxy_path(
+    auth: &AuthUser,
+    path: &str,
+) -> AppResult<crate::services::proxy_authorization::CanonicalPath> {
+    if auth
+        .execution_permission
+        .as_ref()
+        .is_some_and(|context| context.retains_path(path))
+    {
+        crate::services::proxy_authorization::CanonicalPath::from_mcp_built(path)
+    } else {
+        crate::services::proxy_authorization::CanonicalPath::from_rest_decoded(path)
+    }
+}
+
 #[path = "proxy_shared_connect.rs"]
 mod shared_connect;
 
@@ -3470,8 +3485,7 @@ async fn preflight_proxy_deny_before_resolution(
             scope_id,
             catalog,
         ) {
-            let canonical =
-                crate::services::proxy_authorization::CanonicalPath::from_rest_decoded(path)?;
+            let canonical = execution_proxy_path(auth_user, path)?;
             crate::services::agent_operation_scope_service::authorize(
                 &auth_user.assistant_operation_scopes,
                 scope_id,
@@ -3928,8 +3942,7 @@ async fn resolve_proxy_execution_inner(
         }
 
         if !pre.target.service.destination_targets.is_empty() {
-            let canonical =
-                crate::services::proxy_authorization::CanonicalPath::from_rest_decoded(path)?;
+            let canonical = execution_proxy_path(auth_user, path)?;
             crate::services::destination_routing::resolve_target(
                 &mut pre.target,
                 request.method().as_str(),
@@ -4622,8 +4635,7 @@ async fn execute_resolved_proxy_inner<'a>(
         operation_catalog_id,
     );
     let scoped_forward_path = if operation_scoped {
-        let canonical =
-            crate::services::proxy_authorization::CanonicalPath::from_rest_decoded(path)?;
+        let canonical = execution_proxy_path(auth_user, path)?;
         crate::services::agent_operation_scope_service::authorize(
             &auth_user.assistant_operation_scopes,
             operation_scope_id,
@@ -4644,8 +4656,7 @@ async fn execute_resolved_proxy_inner<'a>(
     };
     let tool_operation =
         if target.service.offering_kind == crate::models::downstream_service::OfferingKind::Tool {
-            let canonical =
-                crate::services::proxy_authorization::CanonicalPath::from_rest_decoded(path)?;
+            let canonical = execution_proxy_path(auth_user, path)?;
             crate::services::tool_publication_service::gate(
                 &state.db,
                 &target.service,
@@ -4660,8 +4671,7 @@ async fn execute_resolved_proxy_inner<'a>(
     let canonical_forward_path = if target.service.proxy_operation_policy.is_some()
         || !target.service.destination_targets.is_empty()
     {
-        let canonical_path =
-            crate::services::proxy_authorization::CanonicalPath::from_rest_decoded(path)?;
+        let canonical_path = execution_proxy_path(auth_user, path)?;
         Some(crate::services::destination_routing::resolve_target(
             &mut target,
             request.method().as_str(),
@@ -4671,10 +4681,20 @@ async fn execute_resolved_proxy_inner<'a>(
     } else {
         None
     };
-    let path = canonical_forward_path
-        .as_deref()
-        .or(scoped_forward_path.as_deref())
-        .unwrap_or(path);
+    let path = if auth_user
+        .execution_permission
+        .as_ref()
+        .is_some_and(|context| context.retains_path(path))
+    {
+        // Resolve the live policy and destination above, but replay the exact
+        // prepared bytes. Validation never decodes/re-encodes the retained URL.
+        path
+    } else {
+        canonical_forward_path
+            .as_deref()
+            .or(scoped_forward_path.as_deref())
+            .unwrap_or(path)
+    };
     let mut destination_audit = crate::services::destination_routing::DestinationAudit::new(
         &state.db,
         audit_service::AuditActor::from_auth_user(auth_user),

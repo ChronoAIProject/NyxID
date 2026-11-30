@@ -186,6 +186,16 @@ async fn controlled_model(
     queue_readback: bool,
     stream: Option<RetainedStreamControl>,
 ) -> Model {
+    controlled_model_tools(f, readback, queue_readback, stream, None).await
+}
+
+async fn controlled_model_tools(
+    f: &Fixture,
+    readback: bool,
+    queue_readback: bool,
+    stream: Option<RetainedStreamControl>,
+    typed: Option<String>,
+) -> Model {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let captured = calls.clone();
     let keys = Arc::new(Mutex::new(Vec::new()));
@@ -197,6 +207,9 @@ async fn controlled_model(
     let reattach = stream.clone();
     let cancellation = stream.clone();
     let capability = stream.clone();
+    let target_client = crate::services::proxy_service::TARGET_HTTP_CLIENT_BUILDER
+        .try_with(Clone::clone)
+        .ok();
     let image_context = (
         f.state.db.clone(),
         f.state.encryption_keys.clone(),
@@ -232,6 +245,8 @@ async fn controlled_model(
         let reads = captured_reads.clone();
         let stream = stream.clone();
         let image_context = image_context.clone();
+        let typed = typed.clone();
+        let target_client = target_client.clone();
         async move {
             let number = {
                 let mut calls = calls.lock().unwrap();
@@ -309,7 +324,7 @@ async fn controlled_model(
             } else {
                 // Even the second, independently approved GET continuation must
                 // refuse the earlier PUT in this task after its receipt delivery.
-                let (status, refusal) = call(router.clone(), &raw, "PUT").await;
+                let (status, refusal) = typed_sheets::model_tool_call(router.clone(), &raw, "PUT", typed.as_deref(), target_client.clone()).await;
                 if retained {
                     assert_eq!(status, StatusCode::CONFLICT);
                     let refusal: Value = serde_json::from_str(&refusal).unwrap();
@@ -318,7 +333,7 @@ async fn controlled_model(
                 }
                 if !retained && status != StatusCode::OK {
                     if queue_readback {
-                        assert_eq!(call(router.clone(), &raw, "GET").await.0, StatusCode::FORBIDDEN);
+                        assert_eq!(typed_sheets::model_tool_call(router.clone(), &raw, "GET", typed.as_deref(), target_client.clone()).await.0, StatusCode::FORBIDDEN);
                     }
                     "Review the requested write in NyxID.".into()
                 } else {
@@ -333,7 +348,7 @@ async fn controlled_model(
                         reads.lock().unwrap().push(cells);
                         text
                     } else {
-                        let (status, body) = call(router, &raw, "GET").await;
+                        let (status, body) = typed_sheets::model_tool_call(router, &raw, "GET", typed.as_deref(), target_client).await;
                         if status == StatusCode::OK {
                             let cells = serde_json::from_str::<Value>(&body).unwrap();
                             let text = answer(&cells);
@@ -2287,3 +2302,6 @@ async fn owner_permission_resume_release_preserves_lease_stop_and_worker_fences(
 
 #[path = "proposal_owner_continuation_security_tests.rs"]
 mod security_tests;
+
+#[path = "proposal_typed_sheets_tests.rs"]
+mod typed_sheets;

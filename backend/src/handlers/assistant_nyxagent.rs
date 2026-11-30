@@ -1911,6 +1911,35 @@ pub async fn stop(
     engine::require_enabled(&state.db, &user_id).await?;
     let target = engine::get_public(&state.db, &user_id, &id).await?;
     let stopped = engine::request_stop_row_target(&state.db, &target).await?;
+    if crate::services::execution_permission_dispatch::proposals::retained_turn(&target) {
+        let Some(row) = stopped else {
+            return Ok(StatusCode::NO_CONTENT);
+        };
+        let turn = row
+            .active_turn
+            .as_ref()
+            .ok_or(AppError::AssistantTurnRequired)?;
+        // Settlement may already have admitted a successor. Cleanup remains
+        // scoped to this authenticated original turn in both update outcomes.
+        engine::force_stop(&state.db, &user_id, &id, &turn.turn_id).await?;
+        #[cfg(test)]
+        crate::services::execution_permission_dispatch::proposals::resume_boundary(
+            &state.db,
+            &row,
+            "before_retained_stop_cleanup",
+        )
+        .await;
+        crate::services::async_service_operation::cancel_turn(
+            &state.db,
+            &user_id,
+            &id,
+            &turn.turn_id,
+        )
+        .await?;
+        crate::services::machine_service::cancel_turn(&state, &user_id, &id, turn).await?;
+        survivor::cancel(&state, &row).await;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     if let Some(row) = stopped.as_ref().filter(|row| {
         row.active_turn
             .as_ref()
@@ -2329,7 +2358,9 @@ async fn proxy_raw(
 ) -> AppResult<Response> {
     #[cfg(test)]
     if method == "GET" && path == "v1/responses/lookup" {
-        if let Ok(row) = crate::services::assistant_nyxagent_runtime::LOOKUP_OWNER.try_with(Clone::clone) {
+        if let Ok(row) =
+            crate::services::assistant_nyxagent_runtime::LOOKUP_OWNER.try_with(Clone::clone)
+        {
             crate::services::execution_permission_dispatch::proposals::resume_boundary(
                 &state.db,
                 &row,

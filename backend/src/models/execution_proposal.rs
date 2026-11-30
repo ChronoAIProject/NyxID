@@ -139,6 +139,8 @@ pub struct Review {
 /// Encrypted retention payload, not a public request type.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PreparedEffect {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<PreparedDestination>,
     #[serde(default)]
     pub generated_correlation: Option<String>,
     pub connection: String,
@@ -149,6 +151,12 @@ pub struct PreparedEffect {
     pub body: String,
     pub headers: Vec<(String, String)>,
     pub endpoint: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedDestination {
+    pub target_id: Option<String>,
+    pub origin: String,
 }
 
 impl std::fmt::Debug for Review {

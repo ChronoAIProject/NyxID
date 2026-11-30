@@ -38,12 +38,16 @@ impl Echo {
     }
 
     pub(crate) async fn start_with_sheets_values(values: Value) -> Self {
-        Self::start_with_response(None, Some(Arc::new(values.to_string()))).await
+        Self::start_with_response(None, Some(Arc::new(Mutex::new(values)))).await
+    }
+
+    pub(crate) async fn start_with_shared_sheets_values(values: Arc<Mutex<Value>>) -> Self {
+        Self::start_with_response(None, Some(values)).await
     }
 
     async fn start_with_response(
         denied_workbook: Option<&'static str>,
-        sheets_values: Option<Arc<String>>,
+        sheets_values: Option<Arc<Mutex<Value>>>,
     ) -> Self {
         let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let key = rcgen::generate_simple_self_signed(vec![
@@ -69,7 +73,14 @@ impl Echo {
         let client_builder: Arc<dyn Fn() -> reqwest::ClientBuilder + Send + Sync> =
             Arc::new(move || {
                 reqwest::Client::builder()
-                    .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
+                    .proxy(reqwest::Proxy::custom({
+                        let proxy_url = proxy_url.clone();
+                        move |url| {
+                            url.host_str()
+                                .filter(|host| host.ends_with("googleapis.com"))
+                                .map(|_| proxy_url.clone())
+                        }
+                    }))
                     .add_root_certificate(cert.clone())
             });
         let client = client_builder().build().unwrap();
@@ -148,7 +159,14 @@ impl Echo {
                         && value["request"].as_str().unwrap().starts_with("GET ")
                         && sheets_values.is_some()
                     {
-                        sheets_values.as_ref().unwrap().as_ref().clone()
+                        sheets_values.as_ref().unwrap().lock().unwrap().to_string()
+                    } else if host == "sheets.googleapis.com"
+                        && value["request"].as_str().unwrap().starts_with("PUT ")
+                        && sheets_values.is_some()
+                    {
+                        *sheets_values.as_ref().unwrap().lock().unwrap() =
+                            serde_json::from_slice(&body).unwrap();
+                        json!({"updatedCells":2}).to_string()
                     } else {
                         value.to_string()
                     };
