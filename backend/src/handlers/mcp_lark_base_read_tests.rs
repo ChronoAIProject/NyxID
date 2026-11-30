@@ -8,6 +8,7 @@ const FIELD_PATH: &str = "/open-apis/bitable/v1/apps/app2586/tables/tbl2586/fiel
 const RECORD_PATH: &str = "/open-apis/bitable/v1/apps/app2586/tables/tbl2586/records/rec2586";
 const PRIVATE_FILENAME: &str = "Fictional Applicant.txt";
 const FILE_TEXT: &str = "Synthetic resume. 技术栈与职责。";
+const PROVISIONED_OAUTH_TOKEN: &str = "new-owner-oauth-test-token";
 
 fn selectors() -> Value {
     json!({"app_token":"app2586","table_id":"tbl2586","record_id":"rec2586","field_id":"fld2586"})
@@ -92,11 +93,84 @@ async fn provisioned_reader_fixture() -> BaseFixture {
     let db = &u.f.state.db;
     let hosted = "https://nyxid.test/api/v1/catalog-specs/lark/openapi.json";
     u.catalog.openapi_spec_url = Some(hosted.into());
+    u.catalog.service_category = "internal".into();
     db.collection::<bson::Document>(downstream_service::COLLECTION_NAME)
         .update_one(
             doc! {"_id":&u.catalog.id},
-            doc! {"$set":{"openapi_spec_url":hosted}},
+            doc! {"$set":{"openapi_spec_url":hosted,"service_category":"internal"}},
         )
+        .await
+        .unwrap();
+    u.catalog = db
+        .collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+        .find_one(doc! {"_id":&u.catalog.id})
+        .await
+        .unwrap()
+        .unwrap();
+    let provider_id = u.catalog.provider_config_id.as_ref().unwrap();
+    let provider = db
+        .collection::<crate::models::provider_config::ProviderConfig>(
+            crate::models::provider_config::COLLECTION_NAME,
+        )
+        .find_one(doc! {"_id":provider_id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(provider.slug, "lark");
+    assert_eq!(provider.provider_type, "oauth2");
+    assert_eq!(provider.credential_mode, "user");
+    assert_eq!(u.catalog.auth_method, "none");
+    assert_eq!(
+        db.collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+            .count_documents(doc! {"slug":"api-lark"})
+            .await
+            .unwrap(),
+        1
+    );
+    // Mirror DEFAULT_SERVICE_SEEDS: Lark is provider-managed auth, whose
+    // required provider link supplies bearer injection. The dummy catalog
+    // alone is deliberately no-auth and cannot create an OAuth placeholder.
+    let now = chrono::Utc::now();
+    db.collection::<crate::models::service_provider_requirement::ServiceProviderRequirement>(
+        crate::models::service_provider_requirement::COLLECTION_NAME,
+    )
+    .insert_one(
+        crate::models::service_provider_requirement::ServiceProviderRequirement {
+            id: Uuid::new_v4().to_string(),
+            service_id: u.catalog.id.clone(),
+            provider_config_id: provider_id.clone(),
+            required: true,
+            scopes: None,
+            injection_method: "bearer".into(),
+            injection_key: Some("Authorization".into()),
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .unwrap();
+    let previous_service = db
+        .collection::<crate::models::user_service::UserService>("user_services")
+        .find_one(doc! {"_id":&u.instance})
+        .await
+        .unwrap()
+        .unwrap();
+    let previous_key_id = previous_service.api_key_id.as_ref().unwrap();
+    let credentials = db.collection::<crate::models::user_api_key::UserApiKey>("user_api_keys");
+    let previous_key = credentials
+        .find_one(doc! {"_id":previous_key_id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(previous_key.status, "active");
+    let previous_raw = db
+        .collection::<bson::Document>("user_api_keys")
+        .find_one(doc! {"_id":previous_key_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let before_keys = credentials
+        .count_documents(doc! {"user_id":&u.f.owner})
         .await
         .unwrap();
     // Leave the original fixture connection separate; the new specialist can
@@ -126,13 +200,55 @@ async fn provisioned_reader_fixture() -> BaseFixture {
     assert_eq!(created["status"], "pending_auth");
     u.instance = created["id"].as_str().unwrap().to_owned();
     let connection_id = created["connection_id"].as_str().unwrap();
+    let key_id = created["api_key_id"].as_str().unwrap();
+    assert_ne!(u.instance, previous_service.id);
+    assert_ne!(key_id, previous_key_id.as_str());
+    assert_ne!(Some(connection_id), previous_key.connection_id.as_deref());
+    assert!(Uuid::parse_str(connection_id).is_ok());
+    let pending = credentials
+        .find_one(doc! {"_id":key_id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.status, "pending_auth");
+    assert_eq!(pending.user_id, u.f.owner);
+    assert_eq!(pending.provider_config_id.as_ref(), Some(provider_id));
+    assert_eq!(pending.connection_id.as_deref(), Some(connection_id));
+    assert_eq!(pending.credential_source.as_deref(), Some("byo"));
+    assert_eq!(pending.credential_type, "oauth2");
+    assert!(pending.access_token_encrypted.is_none());
+    assert!(pending.user_oauth_client_id_encrypted.is_some());
+    assert!(pending.user_oauth_client_secret_encrypted.is_some());
+    assert_eq!(
+        credentials
+            .count_documents(doc! {"user_id":&u.f.owner})
+            .await
+            .unwrap(),
+        before_keys + 1
+    );
+    assert_eq!(
+        credentials
+            .count_documents(doc! {"connection_id":connection_id})
+            .await
+            .unwrap(),
+        1
+    );
+    let new_service = db
+        .collection::<crate::models::user_service::UserService>("user_services")
+        .find_one(doc! {"_id":&u.instance})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_service.api_key_id.as_deref(), Some(key_id));
+    assert_eq!(new_service.auth_method, "bearer");
+    assert_eq!(new_service.auth_key_name, "Authorization");
     // Complete the same connection-bound writer used by the OAuth callback.
     // Tokens and client values are synthetic and never leave the local mock.
     crate::services::user_api_key_service::write_oauth_tokens_to_key(
         db,
         &u.f.state.encryption_keys,
         connection_id,
-        "owner-oauth-test-token",
+        PROVISIONED_OAUTH_TOKEN,
         None,
         Some("contact:user.base:readonly offline_access bitable:app:readonly"),
         Some(chrono::Utc::now() + chrono::Duration::hours(1)),
@@ -140,6 +256,26 @@ async fn provisioned_reader_fixture() -> BaseFixture {
     )
     .await
     .unwrap();
+    let authorized = credentials
+        .find_one(doc! {"_id":key_id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(authorized.status, "active");
+    assert_eq!(authorized.id, pending.id);
+    assert_eq!(authorized.connection_id, pending.connection_id);
+    assert!(authorized.access_token_encrypted.is_some());
+    assert!(authorized.credential_epoch > pending.credential_epoch);
+    let previous_after = db
+        .collection::<bson::Document>("user_api_keys")
+        .find_one(doc! {"_id":previous_key_id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        previous_after == previous_raw,
+        "new-connection authorization changed the previous credential"
+    );
 
     let (agent, home) = crate::services::assistant_team_service::create_specialist(
         db,
@@ -226,7 +362,7 @@ async fn author_reader_grant(u: &BaseFixture) {
         "expected_revision":service["revision"],"all_operations":false,"endpoint_ids":[u.endpoint.id],"rules":[],
         "inputs":{u.endpoint.id.clone():{"path":{"table_id":{"type":"exact","value":"tbl2586"}}}}
     })).unwrap();
-    crate::handlers::assistant_team::set_agent_operations(
+    let Json(updated) = crate::handlers::assistant_team::set_agent_operations(
         State(u.f.state.clone()),
         crate::test_utils::test_auth_user(&u.f.owner),
         Path((agent.clone(), u.instance.clone())),
@@ -234,13 +370,51 @@ async fn author_reader_grant(u: &BaseFixture) {
     )
     .await
     .unwrap();
+    assert_eq!(
+        updated,
+        json!({
+            "agent_id": agent,
+            "service_id": u.instance,
+            "revision": service["revision"].as_i64().unwrap() + 1,
+        })
+    );
+}
+
+async fn assert_reader_search(u: &BaseFixture, auth: &McpAuthContext, visible: bool) {
+    let name = "receipts__bitable_attachment_read";
+    let search = rpc(
+        &u.f,
+        auth,
+        "tools/call",
+        Some(json!({"name":"nyx__search_tools","arguments":{"query":name}})),
+    )
+    .await;
+    assert_eq!(search["result"]["isError"], false, "{search}");
+    let result = payload(&search);
+    let reader = result["matches"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing search tool list: {search}"))
+        .iter()
+        .find(|tool| tool["name"] == name);
+    assert_eq!(reader.is_some(), visible, "{search}");
+    if let Some(reader) = reader {
+        assert_eq!(reader["service_id"], u.instance);
+        assert_eq!(reader["executable"], true);
+        assert_eq!(reader["chat_access"], "granted");
+    }
 }
 
 #[tokio::test]
 async fn normal_byo_oauth_inherited_spec_supports_grant_discovery_and_direct_read() {
     let _budget_guard = uploads::byte_budget::test_guard().await;
     let u = provisioned_reader_fixture().await;
-    mount_base(&u, &["fileFirst2586"], std::time::Duration::ZERO).await;
+    mount_base_with_oauth(
+        &u,
+        &["fileFirst2586"],
+        std::time::Duration::ZERO,
+        PROVISIONED_OAUTH_TOKEN,
+    )
+    .await;
     let auth = authenticate(&u.f).await;
     let list = rpc(&u.f, &auth, "tools/list", None).await;
     assert!(
@@ -248,8 +422,10 @@ async fn normal_byo_oauth_inherited_spec_supports_grant_discovery_and_direct_rea
             .to_string()
             .contains("receipts__bitable_attachment_read")
     );
+    assert_reader_search(&u, &auth, false).await;
     author_reader_grant(&u).await;
     let auth = authenticate(&u.f).await;
+    assert_reader_search(&u, &auth, true).await;
     let list = rpc(&u.f, &auth, "tools/list", None).await;
     assert!(
         list.to_string()
@@ -325,6 +501,7 @@ async fn inherited_reader_rejects_custom_other_hosted_mounts_withdrawal_and_wron
                 .contains("receipts__bitable_attachment_read"),
             "{list}"
         );
+        assert_reader_search(&u, &auth, false).await;
         for meta in [false, true] {
             assert_error(&named_call(&u, &auth, meta, OP, selectors()).await);
         }
@@ -350,6 +527,7 @@ async fn inherited_reader_rejects_custom_other_hosted_mounts_withdrawal_and_wron
             .to_string()
             .contains("receipts__bitable_attachment_read")
     );
+    assert_reader_search(&u, &auth, false).await;
     assert_error(&named_call(&u, &auth, false, OP, selectors()).await);
     rows.update_one(
         doc! {"_id":&u.endpoint.id},
@@ -370,6 +548,7 @@ async fn inherited_reader_rejects_custom_other_hosted_mounts_withdrawal_and_wron
             .to_string()
             .contains("receipts__bitable_attachment_read")
     );
+    assert_reader_search(&u, &auth, false).await;
     assert_error(&named_call(&u, &auth, false, OP, selectors()).await);
     assert!(requests(&u).await.is_empty());
     cleanup(u).await;
@@ -380,11 +559,21 @@ fn download_path(token: &str) -> String {
 }
 
 async fn mount_base(u: &BaseFixture, tokens: &[&str], record_delay: std::time::Duration) {
+    mount_base_with_oauth(u, tokens, record_delay, "owner-oauth-test-token").await;
+}
+
+async fn mount_base_with_oauth(
+    u: &BaseFixture,
+    tokens: &[&str],
+    record_delay: std::time::Duration,
+    access_token: &str,
+) {
     use wiremock::matchers::query_param;
+    let authorization = format!("Bearer {access_token}");
     let fields = json!({"code":0,"data":{"has_more":false,"items":[{"field_id":"fld2586","field_name":"Resume","type":17}]}});
     Mock::given(method("GET"))
         .and(path(FIELD_PATH))
-        .and(header("authorization", "Bearer owner-oauth-test-token"))
+        .and(header("authorization", authorization.as_str()))
         .respond_with(ResponseTemplate::new(200).set_body_json(fields))
         .mount(&u.server)
         .await;
@@ -400,7 +589,7 @@ async fn mount_base(u: &BaseFixture, tokens: &[&str], record_delay: std::time::D
         Mock::given(method("GET"))
             .and(wiremock::matchers::path(path.as_str()))
             .and(query_param("extra", &extra))
-            .and(header("authorization", "Bearer owner-oauth-test-token"))
+            .and(header("authorization", authorization.as_str()))
             .respond_with(
                 ResponseTemplate::new(200).set_body_raw(FILE_TEXT.as_bytes(), "text/plain"),
             )
@@ -411,7 +600,7 @@ async fn mount_base(u: &BaseFixture, tokens: &[&str], record_delay: std::time::D
         json!({"code":0,"data":{"record":{"record_id":"rec2586","fields":{"Resume":cells}}}});
     Mock::given(method("GET"))
         .and(path(RECORD_PATH))
-        .and(header("authorization", "Bearer owner-oauth-test-token"))
+        .and(header("authorization", authorization.as_str()))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_delay(record_delay)

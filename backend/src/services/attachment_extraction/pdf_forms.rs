@@ -763,12 +763,13 @@ mod tests {
             let mut bytes = Vec::new();
             document.save_to(&mut bytes).unwrap();
             let result = super::super::extract_ephemeral(bytes, "pdf".into(), 1, 1).await;
-            let error = match result {
-                Err(error) => error,
+            let reason = match result {
+                Err(crate::errors::AppError::BadRequest(reason)) => reason,
+                Err(_) => panic!("expected a sanitized BadRequest extraction reason"),
                 Ok(_) => panic!("expected classified refusal"),
             };
             assert_eq!(
-                error.to_string(),
+                reason,
                 if unsupported {
                     "TEXT_EXTRACTION_FAILED"
                 } else {
