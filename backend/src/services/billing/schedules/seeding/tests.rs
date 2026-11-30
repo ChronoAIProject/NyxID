@@ -1,10 +1,14 @@
 use super::*;
 use crate::models::user::UserType;
 use crate::test_utils::{connect_transaction_test_database, test_user};
+use chrono::TimeZone;
 
 async fn setup() -> (mongodb::Database, CreditSchedule, DateTime<Utc>) {
+    setup_at(Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap()).await
+}
+
+async fn setup_at(now: DateTime<Utc>) -> (mongodb::Database, CreditSchedule, DateTime<Utc>) {
     let db = connect_transaction_test_database("seed_missing_schedule").await;
-    let now = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
     let mut user = test_user("z-paid", UserType::Person);
     user.created_at = now - Duration::days(10);
     db.collection::<User>(USERS).insert_one(user).await.unwrap();
@@ -30,7 +34,8 @@ async fn setup() -> (mongodb::Database, CreditSchedule, DateTime<Utc>) {
     )
     .await
     .unwrap();
-    disburse_due(&db, now, MAX_RECIPIENTS_PER_TICK)
+    TEST_CALENDAR_NOW
+        .scope(now, disburse_due(&db, now, MAX_RECIPIENTS_PER_TICK))
         .await
         .unwrap();
     (db, schedule, now)
@@ -217,7 +222,7 @@ async fn bounded_seed_pages_skip_inactive_users_and_reject_elapsed_periods_and_p
             &db,
             &schedule.id,
             SeedScheduleInput {
-                expected_updated_at: Some(now - Duration::days(1)),
+                expected_updated_at: Some(schedule.updated_at - Duration::milliseconds(1)),
                 ..Default::default()
             },
             now
@@ -377,8 +382,18 @@ async fn org_seed_excludes_deactivated_organizations_and_preserves_the_seeding_a
 
 #[tokio::test]
 async fn selected_seed_obeys_frozen_targets_and_rejects_invalid_cursors_and_expired_benefits() {
-    let (db, schedule, now) = setup().await;
-    missed_user(&db, "selected", now).await;
+    for (year, month, last_day) in [(2024, 2, 29), (2026, 11, 30), (2026, 12, 31)] {
+        let month_end = Utc
+            .with_ymd_and_hms(year, month, last_day, 0, 0, 0)
+            .unwrap();
+        check_selected_seed_at_month_end(month_end - Duration::days(1)).await;
+        check_selected_seed_at_month_end(month_end).await;
+    }
+}
+
+async fn check_selected_seed_at_month_end(claim_time: DateTime<Utc>) {
+    let (db, schedule, _) = setup_at(claim_time).await;
+    missed_user(&db, "selected", claim_time).await;
     update_schedule(
         &db,
         &schedule.id,
@@ -397,27 +412,26 @@ async fn selected_seed_obeys_frozen_targets_and_rejects_invalid_cursors_and_expi
         .await
         .unwrap()
         .unwrap();
-    let window = schedule_period(schedule.recurrence, now);
+    let window = schedule_period(schedule.recurrence, claim_time);
     db.collection::<CreditSchedulePeriod>(CREDIT_SCHEDULE_PERIODS)
         .delete_one(doc! { "_id": period_id(&schedule.id, window.start) })
         .await
         .unwrap();
-    let PeriodClaim::Acquired(period) = claim_period(&db, &updated, window, window.start, true)
+    let PeriodClaim::Acquired(period) = TEST_CALENDAR_NOW
+        .scope(
+            claim_time,
+            claim_period(&db, &updated, window, claim_time, true),
+        )
         .await
         .unwrap()
     else {
         panic!("fresh period");
     };
     // Hold the ordinary worker's lease: seeding must still use its frozen policy.
-    missed_user(&db, "outsider", now).await;
-    let seeded = seed_missing(
-        &db,
-        &schedule.id,
-        SeedScheduleInput::default(),
-        window.start,
-    )
-    .await
-    .unwrap();
+    missed_user(&db, "outsider", claim_time).await;
+    let seeded = seed_missing(&db, &schedule.id, SeedScheduleInput::default(), claim_time)
+        .await
+        .unwrap();
     assert_eq!(seeded.created_count, 1);
     assert_eq!(
         db.collection::<CreditGrant>(CREDIT_GRANTS)
@@ -438,20 +452,37 @@ async fn selected_seed_obeys_frozen_targets_and_rejects_invalid_cursors_and_expi
         },
     ] {
         assert!(matches!(
-            seed_missing(&db, &schedule.id, input, window.start).await,
+            seed_missing(&db, &schedule.id, input, claim_time).await,
             Err(AppError::ValidationError(_))
         ));
     }
+    let expiry = claim_time + Duration::days(1);
+    assert_eq!(period.expires_at, Some(expiry));
+    if expiry < window.end {
+        assert!(matches!(
+            seed_missing(&db, &schedule.id, SeedScheduleInput::default(), expiry).await,
+            Err(AppError::Conflict(_))
+        ));
+    }
+
+    let rollover = window.end;
+    let old_page = SeedScheduleInput {
+        period_start: Some(window.start),
+        ..Default::default()
+    };
     assert!(matches!(
-        seed_missing(
-            &db,
-            &schedule.id,
-            SeedScheduleInput::default(),
-            period.expires_at.unwrap()
-        )
-        .await,
+        seed_missing(&db, &schedule.id, old_page, rollover).await,
         Err(AppError::Conflict(_))
     ));
+    let new_page = TEST_CALENDAR_NOW
+        .scope(
+            rollover,
+            seed_missing(&db, &schedule.id, SeedScheduleInput::default(), rollover),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_page.period_start, rollover);
+    assert_eq!((new_page.created_count, new_page.existing_count), (1, 0));
 }
 
 #[tokio::test]
