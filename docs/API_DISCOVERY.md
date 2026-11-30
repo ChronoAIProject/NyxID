@@ -280,6 +280,17 @@ acknowledgement stores the provider file token. A lost acknowledgement or
 interrupted dispatch with no durable provider identity reports `uncertain`.
 A filename match does not resolve it.
 
+The fixed Lark Upload All POST uses a fresh client with automatic retries,
+connection reuse and redirects disabled on both direct and signed-node paths.
+The backend retains its checked DNS, TLS and no-proxy destination policy. The
+node retains its existing local TLS trust and proxy configuration. Metadata
+reads, upload preparation and ordinary proxy clients keep their existing
+transport policies. Only a direct first-hop transport error classified as a
+connect failure proves that no upload body was sent and releases the
+confirmation. Other transport failures, timeouts without that proof,
+disconnects after the body and uncertain provider responses keep the write
+fence. Node transport errors retain their existing conservative classification.
+
 Released installations have no older archive writer and require no rollout
 acknowledgement. An installation that ran an earlier unreleased draft stops
 and drains those draft writers before executing this resource-key protocol;

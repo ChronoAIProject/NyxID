@@ -332,6 +332,10 @@ impl Admission {
     }
 }
 impl<'a> HttpEgressGuard<'a> {
+    pub(crate) fn is_zoho_lark_upload(&self) -> bool {
+        matches!(&self.authority, EgressAuthority::ZohoLark { request, .. } if request.is_upload_all())
+    }
+
     /// Only the fixed archive carries a durable wire barrier. Ordinary proxy
     /// guards retain their existing revalidation and dispatch behavior.
     pub(crate) fn begin_zoho_lark_dispatch(&self) -> futures::future::BoxFuture<'_, AppResult<()>> {

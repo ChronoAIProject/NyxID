@@ -472,7 +472,11 @@ async fn execute_proxy_request_inner(
     let method = reqwest::Method::from_bytes(method_str.as_bytes()).unwrap_or(reqwest::Method::GET);
     let destination_client;
     let http_client = if target_selected || upload.as_ref().is_some_and(|upload| upload.git()) {
-        destination_client = match target_http_client() {
+        destination_client = match target_http_client(
+            fixed_transfer
+                && method_str == "POST"
+                && path == "/open-apis/drive/v1/files/upload_all",
+        ) {
             Ok(client) => client,
             Err(error) => {
                 let _ = send_ws_message(
@@ -799,27 +803,45 @@ fn is_lark_transfer_request(request: &serde_json::Value, origin: &str) -> bool {
 #[cfg(any(test, feature = "node-proxy-test"))]
 tokio::task_local! { pub static TARGET_HTTP_CLIENT_BUILDER: std::sync::Arc<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>; }
 
-fn target_http_client() -> std::result::Result<Client, String> {
+fn target_http_client(fixed_upload: bool) -> std::result::Result<Client, String> {
     #[cfg(any(test, feature = "node-proxy-test"))]
     if let Ok(builder) = TARGET_HTTP_CLIENT_BUILDER.try_with(|build| build()) {
-        return Ok(build_target_http_client(builder));
+        return build_target_http_client(builder, fixed_upload).map_err(|e| e.to_string());
+    }
+    if fixed_upload {
+        return crate::tls::client_builder()
+            .map_err(|e| e.to_string())
+            .and_then(|builder| {
+                build_target_http_client(builder, true).map_err(|e| e.to_string())
+            });
     }
     static CLIENT: std::sync::LazyLock<std::result::Result<Client, String>> =
         std::sync::LazyLock::new(|| {
             crate::tls::client_builder()
-                .map(build_target_http_client)
                 .map_err(|e| e.to_string())
+                .and_then(|builder| {
+                    build_target_http_client(builder, false).map_err(|e| e.to_string())
+                })
         });
     CLIENT.clone()
 }
 
-fn build_target_http_client(builder: reqwest::ClientBuilder) -> Client {
+fn build_target_http_client(
+    builder: reqwest::ClientBuilder,
+    fixed_upload: bool,
+) -> std::result::Result<Client, reqwest::Error> {
+    let builder = if fixed_upload {
+        builder
+            .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(0)
+    } else {
+        builder
+    };
     builder
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(10))
         .pool_idle_timeout(std::time::Duration::from_secs(90))
         .build()
-        .expect("target HTTP client")
 }
 
 // reqwest evaluates its client-wide redirect policy while polling the individual request.

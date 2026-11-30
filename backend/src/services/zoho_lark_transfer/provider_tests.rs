@@ -519,7 +519,7 @@ impl Write for TraceOutput {
 
 #[derive(Default)]
 pub(crate) struct Vendor {
-    denied_source: AtomicBool,
+    pub(crate) denied_source: AtomicBool,
     denied_destination: AtomicBool,
     lose_receipt: AtomicBool,
     node_dispatches: AtomicUsize,
@@ -527,7 +527,9 @@ pub(crate) struct Vendor {
     source_node_dispatches: AtomicUsize,
     late_preflight_reached: Notify,
     late_preflight_continue: Notify,
+    preflights: AtomicUsize,
     pub(crate) metadata_reads: AtomicUsize,
+    pub(crate) folder_reads: Mutex<Vec<String>>,
     pub(crate) downloads: AtomicUsize,
     pub(crate) uploads: Mutex<Vec<(String, String, Bytes)>>,
 }
@@ -650,7 +652,10 @@ fn take_text_field<'a>(form: &'a [u8], next: &str) -> (String, &'a [u8]) {
 }
 
 fn check_lark_credential(vendor: &Vendor, headers: &HeaderMap, folder: &str) {
-    let node = matches!(folder, "folder_node" | "folder_node_final_source_denied");
+    let node = matches!(
+        folder,
+        "folder_node" | "folder_node_disconnected" | "folder_node_final_source_denied"
+    );
     let expected = if node {
         "Bearer synthetic-node-credential"
     } else {
@@ -696,7 +701,8 @@ fn vendor_router(vendor: Arc<Vendor>) -> Router {
         .route("/open-apis/drive/v1/files", get(
             |State(vendor): State<Arc<Vendor>>, Query(query): Query<HashMap<String, String>>, headers: HeaderMap| async move {
                 check_lark_credential(&vendor, &headers, &query["folder_token"]);
-                assert!(matches!(query["folder_token"].as_str(), "folder_ok" | "folder_lost" | "folder_denied" | "folder_upload_denied" | "folder_revoked" | "folder_source_denied" | "folder_node" | "folder_source_node" | "folder_late_revocation" | "folder_final_source_denied" | "folder_final_destination_denied" | "folder_node_final_source_denied" | "folder_final_turn_denied" | "folder_conflicting_status" | "folder_conflicting_token"));
+                vendor.folder_reads.lock().unwrap().push(query["folder_token"].clone());
+                assert!(matches!(query["folder_token"].as_str(), "folder_ok" | "folder_lost" | "folder_denied" | "folder_upload_denied" | "folder_revoked" | "folder_source_denied" | "folder_node" | "folder_source_node" | "folder_late_revocation" | "folder_final_source_denied" | "folder_final_destination_denied" | "folder_node_final_source_denied" | "folder_final_turn_denied" | "folder_conflicting_status" | "folder_conflicting_token" | "folder_disconnected" | "folder_node_disconnected"));
                 assert_eq!(query["page_size"], "1");
                 Json(json!({"code":0,"data":{"files":[]}}))
             },
@@ -705,6 +711,7 @@ fn vendor_router(vendor: Arc<Vendor>) -> Router {
             |State(vendor): State<Arc<Vendor>>, headers: HeaderMap, Json(body): Json<Value>| async move {
                 let folder = body["parent_node"].as_str().unwrap();
                 check_lark_credential(&vendor, &headers, folder);
+                vendor.preflights.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(body["parent_type"], "explorer");
                 assert_eq!(body["file_name"], NAME);
                 assert_eq!(body["size"], ATTACHMENT.len());
@@ -741,9 +748,17 @@ fn vendor_router(vendor: Arc<Vendor>) -> Router {
                 let (size, file) = take_text_field(form, &file_header);
                 assert_eq!(size, ATTACHMENT.len().to_string());
                 let file = file.strip_suffix(format!("\r\n--{boundary}--\r\n").as_bytes()).unwrap();
+                let disconnected = matches!(folder.as_str(), "folder_disconnected" | "folder_node_disconnected");
                 let conflicting_status = folder == "folder_conflicting_status";
                 let conflicting_token = folder == "folder_conflicting_token";
                 vendor.uploads.lock().unwrap().push((folder, name, Bytes::copy_from_slice(file)));
+                if disconnected {
+                    // The complete multipart body was received and stored. An
+                    // aborted response stream closes the actual HTTP socket.
+                    return Response::new(Body::from_stream(futures::stream::once(async {
+                        Err::<Bytes, _>(std::io::Error::other("synthetic lost acknowledgement"))
+                    })));
+                }
                 if conflicting_status {
                     return (StatusCode::BAD_GATEWAY, Json(json!({"code":1061004,"data":{}}))).into_response();
                 }
@@ -907,6 +922,7 @@ async fn exercise_provider_routes() {
         ("folder_source_denied", "source_denied"),
         ("folder_ok", "succeeded"),
         ("folder_node", "succeeded"),
+        ("folder_node_disconnected", "uncertain"),
         ("folder_source_node", "succeeded"),
         ("folder_lost", "uncertain"),
         ("folder_denied", "destination_denied"),
@@ -923,10 +939,13 @@ async fn exercise_provider_routes() {
         ("folder_revoked", "connection_revoked"),
     ] {
         let node_dispatches_before = vendor.node_dispatches.load(Ordering::SeqCst);
-        let node = if matches!(folder, "folder_node" | "folder_node_final_source_denied") {
+        let node = if matches!(
+            folder,
+            "folder_node" | "folder_node_disconnected" | "folder_node_final_source_denied"
+        ) {
             let (client_builder, tls_server) =
                 signed_node_vendor(vendor_router(vendor.clone()), "open.larksuite.com").await;
-            let node = if folder == "folder_node" {
+            let node = if matches!(folder, "folder_node" | "folder_node_disconnected") {
                 crate::handlers::proxy::proxy_resolution_integration_tests::start_transfer_test_node(
                     &state, &owner, LARK_NODE_BASE, client_builder,
                 ).await
@@ -1177,7 +1196,11 @@ async fn exercise_provider_routes() {
             executor.await.unwrap();
             assert_eq!(
                 vendor.node_dispatches.load(Ordering::SeqCst) - node_dispatches_before,
-                if result == "succeeded" { 4 } else { 3 }
+                if matches!(result, "succeeded" | "uncertain") {
+                    4
+                } else {
+                    3
+                }
             );
             server.abort();
             tls_server.abort();
@@ -1791,6 +1814,177 @@ async fn concurrent_authorized_alias_confirms_receive_one_vendor_upload_and_fenc
     }
     assert_eq!(vendor.uploads.lock().unwrap().len(), 1);
     assert_eq!(vendor.downloads.load(Ordering::SeqCst), 1);
+    server.abort();
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_upload_connect_refusal_recovers_but_post_body_disconnect_stays_uncertain() {
+    let _budget = byte_budget::test_guard().await;
+    let db = test_utils::connect_transaction_test_database("zoho_lark_connect_refusal").await;
+    crate::db::ensure_zoho_lark_transfer_indexes(&db)
+        .await
+        .unwrap();
+    let actor = Uuid::new_v4();
+    let owner = actor.to_string();
+    db.collection::<user::User>(user::COLLECTION_NAME)
+        .insert_one(test_utils::test_user(&owner, UserType::Person))
+        .await
+        .unwrap();
+    let state = test_utils::test_app_state(db.clone());
+    let (selection, vendor, server) = mcp_fixture(&state, &owner).await;
+    let service = db
+        .collection::<UserService>(user_service::COLLECTION_NAME)
+        .find_one(doc! {"_id":&selection.destination_connection_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let endpoint = db
+        .collection::<UserEndpoint>(user_endpoint::COLLECTION_NAME)
+        .find_one(doc! {"_id":&service.endpoint_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let url = url::Url::parse(&endpoint.url).unwrap();
+    let address = ("127.0.0.1", url.port().unwrap());
+    let token = jwt::generate_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &actor,
+        "openid profile proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let (public, private) = crate::routes::build_router_with_state(state.clone());
+    let router = public.merge(private).with_state(state.clone());
+    let (status, review) = http_call(
+        &router,
+        &token,
+        "/api/v1/zoho-lark-transfers/review",
+        serde_json::to_value(&selection).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let path = format!(
+        "/api/v1/zoho-lark-transfers/{}/confirm",
+        review["id"].as_str().unwrap()
+    );
+    let checked = vendor.clone();
+    let reached = Arc::new(AtomicBool::new(false));
+    let reached_guard = reached.clone();
+    let (status, refusal) = tokio::time::timeout(
+        Duration::from_secs(15),
+        at_upload_guard(
+            Box::pin(async move {
+                // Successful source metadata/download and upload_prepare precede
+                // the final Upload All guard. Refuse only its new origin connection.
+                assert_eq!(checked.preflights.load(Ordering::SeqCst), 1);
+                assert_eq!(checked.downloads.load(Ordering::SeqCst), 1);
+                assert!(checked.uploads.lock().unwrap().is_empty());
+                server.abort();
+                assert!(server.await.unwrap_err().is_cancelled());
+                reached_guard.store(true, Ordering::SeqCst);
+            }),
+            http_call(
+                &router,
+                &token,
+                &path,
+                json!({"confirmation":review["confirmation"]}),
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(reached.load(Ordering::SeqCst));
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_ne!(refusal["status"], "uncertain");
+    assert!(vendor.uploads.lock().unwrap().is_empty());
+    let unsent = super::super::owned(&db, &owner, review["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        unsent.state,
+        crate::models::zoho_lark_transfer::TransferState::Reviewed
+    );
+    assert!(unsent.attempt.is_none() && unsent.file_token.is_none());
+    assert_ne!(
+        unsent.confirmation,
+        review["confirmation"].as_str().unwrap()
+    );
+    // Restore the same authorized origin; the owner gets a fresh confirmation.
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let mock = vendor_router(vendor.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let (status, fresh) = http_call(
+        &router,
+        &token,
+        "/api/v1/zoho-lark-transfers/review",
+        serde_json::to_value(&selection).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fresh["status"], "confirmation_required");
+    assert_ne!(fresh["confirmation"], review["confirmation"]);
+    assert!(vendor.uploads.lock().unwrap().is_empty());
+    let (status, succeeded) = http_call(
+        &router,
+        &token,
+        &path,
+        json!({"confirmation":fresh["confirmation"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(succeeded["status"], "succeeded");
+    assert_eq!(vendor.uploads.lock().unwrap().len(), 1);
+
+    let disconnected = TransferScope {
+        destination_folder_token: "folder_disconnected".into(),
+        ..selection
+    };
+    let (status, review) = http_call(
+        &router,
+        &token,
+        "/api/v1/zoho-lark-transfers/review",
+        serde_json::to_value(&disconnected).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let path = format!(
+        "/api/v1/zoho-lark-transfers/{}/confirm",
+        review["id"].as_str().unwrap()
+    );
+    let writes = vendor.uploads.lock().unwrap().len();
+    let downloads = vendor.downloads.load(Ordering::SeqCst);
+    let (status, uncertain) = tokio::time::timeout(
+        Duration::from_secs(15),
+        http_call(
+            &router,
+            &token,
+            &path,
+            json!({"confirmation":review["confirmation"]}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(uncertain, json!({"status":"uncertain"}));
+    assert_eq!(vendor.uploads.lock().unwrap().len(), writes + 1);
+    assert_eq!(
+        http_call(
+            &router,
+            &token,
+            &path,
+            json!({"confirmation":review["confirmation"]})
+        )
+        .await,
+        (status, uncertain)
+    );
+    assert_eq!(vendor.uploads.lock().unwrap().len(), writes + 1);
+    assert_eq!(vendor.downloads.load(Ordering::SeqCst), downloads + 1);
     server.abort();
     db.drop().await.unwrap();
 }

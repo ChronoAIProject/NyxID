@@ -2234,9 +2234,10 @@ impl NodeWsManager {
                 .await
                 .map_err(NodeProxyFailure::before_dispatch)?;
             if let Some(guard) = guard {
-                if let Err(error) = guard.begin_zoho_lark_dispatch().await {
-                    return Err(NodeProxyFailure::before_dispatch(error));
-                }
+                guard
+                    .begin_zoho_lark_dispatch()
+                    .await
+                    .map_err(NodeProxyFailure::before_dispatch)?;
             }
             let conn = self
                 .connection_for(node_id, Some(&connection_id))

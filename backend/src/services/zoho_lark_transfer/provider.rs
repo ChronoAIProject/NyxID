@@ -163,6 +163,13 @@ impl SendEvidence {
 }
 
 impl ExactRequest {
+    pub(crate) fn is_upload_all(&self) -> bool {
+        self.dispatch.is_some()
+            && matches!(self.leg, Leg::Lark)
+            && self.method == Method::POST
+            && self.path == LARK_UPLOAD
+    }
+
     pub(crate) fn reject_before_dispatch(&self) {
         if let Some(dispatch) = &self.dispatch {
             dispatch.evidence.0.store(false, Ordering::Release);

@@ -104,6 +104,14 @@ pub(crate) async fn execute(
         ));
     }
     let row = Box::pin(review(state, auth, args.selection.clone())).await?;
+    if matches!(
+        row.state,
+        TransferState::Succeeded | TransferState::Uncertain
+    ) {
+        // This review already proved the exact selection and checked history;
+        // no wait or later read has intervened.
+        return Ok(ResultBody::Receipt(receipt(&row)?));
+    }
     if row.state != TransferState::Reviewed {
         return Ok(ResultBody::Receipt(
             authorized_wait_for_receipt(state, auth, row, &args.selection).await?,

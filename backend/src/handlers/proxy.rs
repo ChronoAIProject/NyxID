@@ -8134,14 +8134,22 @@ async fn execute_resolved_proxy_inner<'a>(
             )
             .await;
             if !had_dispatched_failure
-                && matches!(
+                && (matches!(
                     &downstream_result,
                     Ok(Err(
                         proxy_service::ForwardRequestError::PreDispatchRejected(_)
                     ))
-                )
-                && let Some(transfer) = &exact_transfer
+                ) || matches!(
+                    &downstream_result,
+                    Ok(Err(proxy_service::ForwardRequestError::Transport(error))) if error.is_connect()
+                ))
+                && let Some(transfer) = exact_transfer
+                    .as_ref()
+                    .filter(|request| request.is_upload_all())
             {
+                // Fixed transfers use one fresh client, no redirects/retries
+                // and no pool fallback. Only a first-hop connect failure proves
+                // that this direct request could not have sent its body.
                 transfer.reject_before_dispatch();
             }
             if let (Some(dispatch), Ok(Err(error))) = (&publication_dispatch, &downstream_result)

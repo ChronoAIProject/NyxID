@@ -605,6 +605,107 @@ async fn mounted_archive_call(f: &Fixture, args: Value) -> Response {
     .await
 }
 
+#[tokio::test]
+async fn zoho_lark_transfer_mounted_terminal_replay_previews_once_and_requires_live_access() {
+    use crate::models::{
+        user_service,
+        zoho_lark_transfer::{self, Transfer, TransferState},
+    };
+    let f = Box::pin(orchestrator_fixture("zoho_lark_terminal_preview")).await;
+    crate::db::ensure_zoho_lark_transfer_indexes(&f.state.db)
+        .await
+        .unwrap();
+    let (pair, vendor, server) = vendors::mcp_fixture(&f.state, &f.owner).await;
+    let transfers = f
+        .state
+        .db
+        .collection::<Transfer>(zoho_lark_transfer::COLLECTION_NAME);
+    for (terminal, folder) in [
+        (TransferState::Succeeded, "folder_ok"),
+        (TransferState::Uncertain, "folder_lost"),
+    ] {
+        let selection = zoho_lark_transfer::TransferScope {
+            destination_folder_token: folder.into(),
+            ..pair.clone()
+        };
+        let args = json!({"selection":selection});
+        let pending = result(mounted_archive_call(&f, args.clone()).await, true).await;
+        assert_eq!(pending["error"], "acknowledgement_required");
+        // Seed a synthetic terminal outcome on the real authorized review.
+        // This fixture never downloads or uploads an attachment.
+        let mut row = transfers
+            .find_one(doc! {"user_id":&f.owner,"scope.destination_folder_token":folder})
+            .await
+            .unwrap()
+            .unwrap();
+        row.state = terminal;
+        row.file_token =
+            (terminal == TransferState::Succeeded).then(|| "synthetic-terminal-file".into());
+        transfers
+            .replace_one(doc! {"_id":&row.id}, &row)
+            .await
+            .unwrap();
+        let expected = if terminal == TransferState::Succeeded {
+            json!({"status":"succeeded","file_token":"synthetic-terminal-file"})
+        } else {
+            json!({"status":"uncertain"})
+        };
+        // Each separate mounted call proves the selection afresh, exactly once.
+        for _ in 0..2 {
+            let source_before = vendor.metadata_reads.load(Ordering::SeqCst);
+            let folders_before = vendor.folder_reads.lock().unwrap().len();
+            let replay = result(mounted_archive_call(&f, args.clone()).await, false).await;
+            assert_eq!(replay, expected);
+            assert_eq!(
+                vendor.metadata_reads.load(Ordering::SeqCst),
+                source_before + 1
+            );
+            assert_eq!(
+                &vendor.folder_reads.lock().unwrap()[folders_before..],
+                &[folder.to_owned()]
+            );
+            assert_eq!(vendor.downloads.load(Ordering::SeqCst), 0);
+            assert!(vendor.uploads.lock().unwrap().is_empty());
+        }
+        for denied_leg in ["source", "destination"] {
+            let services = f
+                .state
+                .db
+                .collection::<bson::Document>(user_service::COLLECTION_NAME);
+            if denied_leg == "source" {
+                vendor.denied_source.store(true, Ordering::SeqCst);
+            } else {
+                services
+                    .update_one(
+                        doc! {"_id":&selection.destination_connection_id},
+                        doc! {"$set":{"is_active":false}},
+                    )
+                    .await
+                    .unwrap();
+            }
+            let response = mounted_archive_call(&f, args.clone()).await;
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let refusal: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(refusal.get("error").is_some() || refusal["result"]["isError"] == true);
+            assert!(!refusal.to_string().contains("synthetic-terminal-file"));
+            vendor.denied_source.store(false, Ordering::SeqCst);
+            services
+                .update_one(
+                    doc! {"_id":&selection.destination_connection_id},
+                    doc! {"$set":{"is_active":true}},
+                )
+                .await
+                .unwrap();
+            assert_eq!(vendor.downloads.load(Ordering::SeqCst), 0);
+            assert!(vendor.uploads.lock().unwrap().is_empty());
+        }
+    }
+    server.abort();
+    f.state.db.drop().await.unwrap();
+}
+
 async fn mounted_owner_allow_archive(f: &Fixture, args: Value) -> Value {
     let pending = result(mounted_archive_call(f, args.clone()).await, true).await;
     assert_eq!(pending["error"], "acknowledgement_required");

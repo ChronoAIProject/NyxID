@@ -4946,6 +4946,12 @@ async fn forward_request_with_egress_guard_inner(
     dispatch_caller: Option<&super::service_dispatch_registry::DispatchCaller<'_>>,
     catalog_route: Option<&super::lark_attachment_tool::routing::BotRoute>,
 ) -> Result<reqwest::Response, ForwardRequestError> {
+    let fixed_upload = egress_guard.is_some_and(|guard| guard.is_zoho_lark_upload());
+    let redirects = if fixed_upload {
+        Redirects::Return
+    } else {
+        redirects
+    };
     let mut operation = crate::turn_trace::Operation::start(
         crate::turn_trace::TurnContext::current(),
         crate::turn_trace::Stage::ProxyHeaders,
@@ -5024,7 +5030,9 @@ async fn forward_request_with_egress_guard_inner(
         ForwardRequestError::PreDispatchRejected(failure.into())
     })?;
     let clients = target.http_clients(&url, method.as_str(), path, false).map_err(ForwardRequestError::PreDispatchRejected)?;
-    let client = if super::credential_verification::checking() {
+    let client = if fixed_upload {
+        clients.single_attempt()?
+    } else if super::credential_verification::checking() {
         clients.verification()?
     } else {
         clients.ordinary()?
