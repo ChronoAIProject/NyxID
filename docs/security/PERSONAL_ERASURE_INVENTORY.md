@@ -12,8 +12,8 @@ Personal erasure prunes the erased person from each organization specialist’s 
 ## Owner-index rollout
 
 These startup additions never drop, rename, or rebuild an existing index. They
-reuse any existing index whose first key is the erasure owner predicate and
-add only the audited gaps below. The names are stable, so a rolling deploy
+reuse any existing non-partial index whose first key is the erasure owner
+predicate and add only the audited gaps below. The names are stable, so a rolling deploy
 can run old and new replicas against the same database. These indexes support
 bounded owner scans for account erasure and the pre-job orphan sweep; they do
 not change retention or ownership decisions. The manifest adds 17 indexes, comprising

@@ -83,10 +83,10 @@ pub async fn indexes(db: &Database) -> mongodb::error::Result<()> {
     db.collection::<GroupMessage>(assistant_group::MESSAGES_COLLECTION_NAME)
         .create_index(
             IndexModel::builder()
-                .keys(doc! {"user_id":1,"group_id":1,"seq":-1})
+                .keys(doc! {"group_id":1,"user_id":1,"seq":-1})
                 .options(
                     IndexOptions::builder()
-                        .name("group_task_pending_proposals".to_owned())
+                        .name("group_task_pending_proposals_by_group".to_owned())
                         .partial_filter_expression(doc! {"task_proposal.status":"pending"})
                         .build(),
                 )
