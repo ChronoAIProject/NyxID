@@ -299,6 +299,8 @@ it("prevents personal creation at capacity and opens personal NyxBot settings", 
   personalLimit = 0;
   const {user,onClose} = renderDialog();
   expect(await screen.findByText("Live specialists: 0 of 0")).toBeVisible();
+  expect(screen.queryByRole("heading",{name:"Live specialists"})).not.toBeInTheDocument();
+  expect(screen.getByRole("button",{name:"Change limit"})).toHaveClass("px-0", "h-auto");
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
   await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
   expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();

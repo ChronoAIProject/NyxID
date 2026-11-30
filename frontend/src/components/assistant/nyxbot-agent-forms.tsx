@@ -273,7 +273,7 @@ function AgentOwnerPicker({
 
 function ChangeLimitAction({organization,onOpen}: {readonly organization:boolean;readonly onOpen:()=>void}) {
   const panel = useAccountPanel();
-  return <Button type="button" variant="ghost" onClick={(event) => {
+  return <Button type="button" variant="link" className="h-auto px-0 py-1" onClick={(event) => {
     onOpen();
     void panel.open("nyxbot", organization ? {panelTab:"tasks/organizations"} : {}, event.currentTarget);
   }}>{translateUi("Change limit")}</Button>;
@@ -372,7 +372,7 @@ export function NewAgentDialog({
                   <GroupedFooter>{translateUi("Organization agents are not enabled yet.")}</GroupedFooter>
                 </GroupedList>
               )}
-              {live !== undefined && limit !== undefined && <GroupedList title={translateUi("Live specialists")}>
+              {live !== undefined && limit !== undefined && <GroupedList>
                 <GroupedRow title={translateUi("Live specialists: {{live}} of {{limit}}", {live,limit})} />
                 {(atLimit || limitSettingsVisited) && <GroupedFooter>
                   <div className="space-y-1">
