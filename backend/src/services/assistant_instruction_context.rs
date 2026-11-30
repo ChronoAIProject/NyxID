@@ -54,6 +54,31 @@ pub(super) fn wrap_turn_notes(binding: &InstructionBinding, notes: &str, text: &
     }
 }
 
+/// Count text contributed by NyxID. Stable instructions (including any recovery
+/// recap) enter the live context once, when the session starts. Image data and
+/// session-internal replies and tool exchanges are outside this measure.
+pub(super) fn session_input_chars(previous: Option<u32>, body: &serde_json::Value) -> Option<u32> {
+    let start = if body["conversation"].is_string() {
+        previous?
+    } else {
+        u32::try_from(body["instructions"].as_str()?.chars().count()).ok()?
+    };
+    let input = &body["input"];
+    let chars = if let Some(text) = input.as_str() {
+        text.chars().count()
+    } else {
+        input
+            .as_array()?
+            .iter()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .filter(|part| part["type"] == "input_text")
+            .filter_map(|part| part["text"].as_str())
+            .map(|text| text.chars().count())
+            .sum()
+    };
+    start.checked_add(u32::try_from(chars).ok()?)
+}
+
 impl Prepared {
     #[cfg(test)]
     pub fn new(
@@ -105,6 +130,7 @@ impl Prepared {
                     .unwrap_or_default()
             },
             binding: InstructionBinding {
+                session_input_chars: previous.and_then(|binding| binding.session_input_chars),
                 session_id: row.nyxagent_session_id.clone().unwrap_or_default(),
                 fingerprint,
                 marker: previous.and_then(|binding| binding.marker.clone()),
@@ -129,6 +155,7 @@ impl Prepared {
     /// continuation on the same turn. Retries on the same binding keep it.
     pub fn fresh_session(&mut self) {
         self.binding.session_id.clear();
+        self.binding.session_input_chars = None;
         self.binding.marker = Some(hex::encode(rand::random::<[u8; 32]>()));
     }
 
@@ -241,12 +268,30 @@ fn legacy_instruction_change(
 mod tests {
     use super::*;
 
+    #[test]
+    fn session_input_chars_counts_text_and_preserves_unknown_history() {
+        let mut body = serde_json::json!({
+            "instructions": "你好",
+            "input": [{"role": "user", "content": [
+                {"type":"input_text", "text":"é📎"},
+                {"type":"input_image", "image_url":"https://example.com/attachment"},
+                {"type":"input_text", "text":"x"}
+            ]}]
+        });
+        assert_eq!(session_input_chars(None, &body), Some(5));
+        body["conversation"] = "bound".into();
+        assert_eq!(session_input_chars(Some(5), &body), Some(8));
+        assert_eq!(session_input_chars(None, &body), None);
+        assert_eq!(session_input_chars(Some(u32::MAX), &body), None);
+    }
+
     fn prepared() -> Prepared {
         Prepared {
             stable: PROTOCOL.into(),
             memory: String::new(),
             binding: InstructionBinding {
                 session_id: String::new(),
+                session_input_chars: None,
                 fingerprint: "test-fingerprint".into(),
                 marker: None,
                 guest: true,

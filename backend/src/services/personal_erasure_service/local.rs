@@ -253,6 +253,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             m::assistant_tool_result::COLLECTION_NAME,
             doc! {"$or":[{"user_id":owner},{"actor_id":owner}]},
         ),
+        (
+            m::zoho_lark_transfer::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
         (m::lark_base_write::COLLECTION_NAME, doc! {"user_id":owner}),
         (
             m::image_publication::COLLECTION_NAME,
@@ -511,6 +515,9 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     ));
     rows
 }
+
+// Transfer receipts require repair independently of additions to the base inventory.
+pub(crate) const EFFECTIVE_LOCAL_INVENTORY_REVISION: u32 = LOCAL_INVENTORY_REVISION + 1;
 
 /// Return the owner field paths used by the inventory filters. This is kept
 /// next to the filters so registry drift cannot silently change the orphan

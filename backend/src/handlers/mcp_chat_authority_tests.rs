@@ -20,6 +20,8 @@ use std::sync::{
 mod retry_defensive;
 #[path = "mcp_skill_source_tests.rs"]
 mod skill_source;
+#[path = "mcp_zoho_lark_transfer_tests.rs"]
+mod zoho_lark_transfer;
 
 // Keep the fixture future's construction outside these test drivers as well as
 // its polling; boxing at an await site still leaves a large debug temporary.

@@ -58,25 +58,39 @@ pub fn bearer_credentials(
     target_url: &str,
     token: &str,
 ) -> error::Result<CredentialStore> {
-    test_credentials(service_slug, target_url, Some(token))
+    header_credentials(
+        service_slug,
+        target_url,
+        "Authorization",
+        &format!("Bearer {token}"),
+    )
+}
+
+pub fn header_credentials(
+    service_slug: &str,
+    target_url: &str,
+    name: &str,
+    value: &str,
+) -> error::Result<CredentialStore> {
+    test_credentials(service_slug, target_url, Some((name, value)))
 }
 
 fn test_credentials(
     service_slug: &str,
     target_url: &str,
-    token: Option<&str>,
+    header: Option<(&str, &str)>,
 ) -> error::Result<CredentialStore> {
     let config_dir = tempfile::tempdir()?;
     let backend = secret_backend::SecretBackend::new("file", "test-node", config_dir.path())?;
     let mut credentials = std::collections::BTreeMap::new();
     credentials.insert(
         service_slug.to_string(),
-        match token {
-            Some(token) => config::CredentialConfig::new_header(
-                "Authorization".into(),
+        match header {
+            Some((name, value)) => config::CredentialConfig::new_header(
+                name.into(),
                 Some(
                     encryption::LocalEncryption::load_or_generate(config_dir.path())?
-                        .encrypt(&format!("Bearer {token}"))?,
+                        .encrypt(value)?,
                 ),
                 Some(target_url.into()),
             ),

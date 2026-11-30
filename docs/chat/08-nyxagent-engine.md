@@ -102,8 +102,16 @@ failed turns accumulates; a successful turn starts a new window), a
 500-character output excerpt, the outcome and error code, and the last
 successful turn and time. Guest turns never write it. `GET
 …/conversations/{id}/context` returns the checkpoint, the live turn's running
-actions, the binding state and the last reset reason; the browser's Working
-context sheet shows them.
+actions, the binding state, the last reset reason and `session_input_chars`; the
+browser's Working context sheet shows them. `session_input_chars` counts the
+Unicode characters NyxID has sent in the current upstream session: the initial
+instructions, including any recap, plus the text parts of accepted requests.
+It excludes images, replies and upstream tool exchanges. It is a size
+indicator, not the upstream context window or a billing figure. It travels in
+the fenced instruction binding, refusal retries don't add to it, and it returns
+to zero when the binding is cleared. It is `null` for a session NyxID has not
+measured (legacy or mismatched binding metadata, or a count above the 32-bit
+range).
 
 After a reset (failed or stopped turn, recovery, instruction, model, audience
 or credential change), the next turn receives a bounded **Previous context
@@ -386,6 +394,10 @@ handled by that specialist alone: an ungranted call returns `missing_access`
 (no card, no NyxBot event, a link to the agent's details) and the specialist
 continues; the owner grants access in the agent's details. See
 [NyxBot orchestrator §8](09-nyxbot-orchestrator.md#8-permission-requests-specialist--nyxbot).
+
+The personal NyxBot attachment archive uses a one-use owner action card in
+every access mode. The tool's selectors, private byte handling and receipt
+are documented in [API discovery](../API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive).
 
 Every owner has one persistent **NyxBot** agent. The workspace access mode is
 selected in NyxBot settings and is visible in the composer toolbars; an agent may have its own override, shown on the agent page and in its
@@ -711,6 +723,9 @@ prevent an old button's second click from deciding the next card.
 Allowed, used, denied, expired, bypassed and orchestrator-owned requests remain
 in history. Publication recovery belongs there too; it is not a new pending
 decision. Full access retains the organization-instruction and delegation floors.
+The personal attachment archive also retains its typed mandatory owner card;
+its visibility, legacy-card compatibility and decision floor are specified in
+[Archive one Zoho Mail attachment in Lark Drive](../API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive).
 Settled proxy approvals return to their creation timestamp, so old denials do not
 follow later replies. Deep links reveal pending cards in the stack and settled
 cards through the existing transcript navigation. This changes presentation only;
@@ -721,7 +736,7 @@ projected reads only when the page holds such a message. Full-access
 authored publication uses the same leased publication-and-pin core, under the
 chat owner's signed identity, and links the persisted proposal for inspection or discard.
 Switching to Full access retires ordinary pending owner confirmations, respecting agent
-overrides; org_connection and shared delegation cards remain pending. Policy writes and an idempotent startup sweep visit only pending owner
+overrides; org_connection, shared delegation and mandatory archive cards remain pending. Policy writes and an idempotent startup sweep visit only pending owner
 action rows and chat-key approvals in bounded batches, resolving each user/agent's
 mode once. History, group and voice reads do not retire asks or re-read mode policy
 for retirement. Approval expiry uses the approval service's pending status guard,

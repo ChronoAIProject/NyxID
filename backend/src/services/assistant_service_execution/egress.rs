@@ -34,6 +34,12 @@ struct AttachmentEgress<'a> {
 }
 
 enum EgressAuthority<'a> {
+    ZohoLark {
+        base: Option<Box<HttpEgressGuard<'a>>>,
+        request: &'a crate::services::zoho_lark_transfer::provider::ExactRequest,
+        state: &'a crate::AppState,
+        auth: &'a crate::mw::auth::AuthUser,
+    },
     ImagePublication(&'a crate::services::image_publication::transport::Effect<'a>),
     Lark {
         guard: &'a super::LarkManagedGuard<'a>,
@@ -326,6 +332,44 @@ impl Admission {
     }
 }
 impl<'a> HttpEgressGuard<'a> {
+    pub(crate) fn is_zoho_lark_upload(&self) -> bool {
+        matches!(&self.authority, EgressAuthority::ZohoLark { request, .. } if request.is_upload_all())
+    }
+
+    /// Only the fixed archive carries a durable wire barrier. Ordinary proxy
+    /// guards retain their existing revalidation and dispatch behavior.
+    pub(crate) fn begin_zoho_lark_dispatch(&self) -> futures::future::BoxFuture<'_, AppResult<()>> {
+        Box::pin(async move {
+            if let EgressAuthority::ZohoLark { request, state, .. } = &self.authority {
+                self.revalidate().await?;
+                request.begin_dispatch(state).await?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn with_zoho_lark_transfer(
+        base: Option<Self>,
+        request: Option<&'a crate::services::zoho_lark_transfer::provider::ExactRequest>,
+        state: &'a crate::AppState,
+        auth: &'a crate::mw::auth::AuthUser,
+    ) -> Option<Self> {
+        let Some(request) = request else {
+            return base;
+        };
+        Some(Self {
+            attachment: None,
+            skill_read: None,
+            guest_data: None,
+            model_request: None,
+            authority: EgressAuthority::ZohoLark {
+                base: base.map(Box::new),
+                request,
+                state,
+                auth,
+            },
+        })
+    }
     pub(crate) fn shared_stream(
         &self,
     ) -> AppResult<Option<crate::models::assistant_sharing::SharedExecution>> {
@@ -539,6 +583,17 @@ impl<'a> HttpEgressGuard<'a> {
     pub(crate) fn revalidate(&self) -> futures::future::BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
             match &self.authority {
+                EgressAuthority::ZohoLark {
+                    base,
+                    request,
+                    state,
+                    auth,
+                } => {
+                    if let Some(base) = base {
+                        base.revalidate().await?;
+                    }
+                    request.revalidate(state, auth).await
+                }
                 EgressAuthority::ImagePublication(guard) => guard.revalidate().await,
                 EgressAuthority::Lark { guard, row, phase } => {
                     guard.revalidate_effect(row, *phase).await

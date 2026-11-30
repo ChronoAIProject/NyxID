@@ -251,7 +251,7 @@ pub fn stored_projections(catalog: Option<&DownstreamService>, endpoints: &mut [
     }
 }
 
-pub(super) mod multipart;
+pub(crate) mod multipart;
 use super::assistant_acknowledgement_service::ChatAuthority;
 use super::assistant_upload_service::{self as uploads, byte_budget};
 use super::mcp_service::{McpToolService, McpToolSource};

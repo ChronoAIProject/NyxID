@@ -295,6 +295,7 @@ pub fn check<'a>(
         model_consent,
         semantic_input,
         false,
+        false,
     ))
 }
 
@@ -330,6 +331,7 @@ pub(crate) fn check_source_resource<'a>(
         false,
         semantic_input,
         true,
+        false,
     ))
 }
 
@@ -360,6 +362,7 @@ async fn check_inner(
     model_consent: bool,
     semantic_input: Option<(&[u8], Option<&str>)>,
     resource_replay: bool,
+    archive_leg: bool,
 ) -> AppResult<Decision> {
     chat.ensure_live_turn(db, None, None, "assistant.service_execution")
         .await?;
@@ -888,7 +891,12 @@ async fn check_inner(
         } else {
             summary.to_owned()
         };
-        let gate = if resource_replay && acknowledgement.is_some() {
+        let gate = if archive_leg && !org && !instruction_required && super::zoho_lark_transfer::chat::available(chat) {
+            // Only the fixed transfer helper constructs this projection. Its POSTs
+            // run after the owner card, inside the unique transfer claim. Generic
+            // service grants, credential checks and HTTP egress fences still apply.
+            acks::Gate::Proceed
+        } else if resource_replay && acknowledgement.is_some() {
             acks::Gate::Ask(acks::ConfirmationNeed { org_instruction: if instruction_required { acks::OrgInstructionRequirement::Required } else { acks::OrgInstructionRequirement::None }, class: facts.class, mode: None, webhook: false, policy: true, delegation: false })
         } else { acks::confirmation_needed_with_org(db, chat, facts,
             (org && !model_consent && !instruction_covered && !org_guest_setup)

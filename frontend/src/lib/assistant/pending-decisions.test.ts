@@ -33,6 +33,16 @@ describe("human decisions", () => {
   it.each(["approved", "rejected", "expired"] as const)("keeps %s proxy approvals out of the stack", (status) => {
     expect(select({ acknowledgements: [], approvals: [{ ...approval, status }] })).toEqual([]);
   });
+  it.each([true, false])("keeps a mandatory archive owner card in Full access (typed=%s)", (typed) => {
+    const card: NyxAgentAcknowledgement = { ...ack, tool_name: "nyx__archive_zoho_attachment",
+      confirmation: { risk: "sensitive", reason: "policy", ...(typed ? { mandatory: "zoho_lark_archive" as const } : {}) } };
+    expect(select({ accessMode: "autopilot", acknowledgements: [card] })).toHaveLength(1);
+    expect(select({ accessMode: "autopilot", acknowledgements: [card], now: Date.parse(card.expires_at) })).toEqual([]);
+    for (const status of ["allowed", "used", "denied", "expired"] as const) {
+      expect(select({ accessMode: "autopilot", acknowledgements: [{ ...card, status }] })).toEqual([]);
+    }
+    expect(select({ accessMode: "autopilot", acknowledgements: [{ ...card, tool_name: "nyx__archive_zoho_attachment_other", confirmation: { risk: "sensitive", reason: "policy" } }] })).toEqual([]);
+  });
   it("keeps legacy proxy requests with missing status or unknown expiry reviewable", () => {
     expect(select({ acknowledgements: [], approvals: [{ ...approval, status: undefined, expires_at: "" }] })).toHaveLength(1);
     expect(select({ acknowledgements: [], approvals: [{ ...approval, expires_at: "2026-11-25T23:59:00Z" }] })).toEqual([]);

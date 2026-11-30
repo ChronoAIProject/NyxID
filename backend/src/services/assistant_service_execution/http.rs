@@ -4,6 +4,7 @@ use super::*;
 /// target and its fresh authoritative resolution. Never constructed from input.
 pub struct HttpProjection {
     pub apply_agent_override: bool,
+    pub(crate) archive_leg: bool,
     pub(crate) destructive: bool,
     pub replace_headers: bool,
     pub base_url: Option<String>,
@@ -18,6 +19,7 @@ impl Default for HttpProjection {
     fn default() -> Self {
         Self {
             apply_agent_override: true,
+            archive_leg: false,
             destructive: false,
             replace_headers: false,
             base_url: None,
@@ -666,7 +668,7 @@ async fn check_http_projected_inner(
             crate::services::assistant_nyxagent::identifier(&target.service.slug)
         )
     };
-    let mut decision = check(
+    let mut decision = Box::pin(check_inner(
         &state.db,
         &state.node_ws_manager,
         chat,
@@ -688,7 +690,9 @@ async fn check_http_projected_inner(
                 .get("content-type")
                 .and_then(|value| value.to_str().ok()),
         )),
-    )
+        false,
+        projection.archive_leg,
+    ))
     .await?;
     if projection.skill_read.is_some()
         && let Some(admission) = decision.admission.as_mut()
