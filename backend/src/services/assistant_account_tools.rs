@@ -586,7 +586,10 @@ fn error_result_inner(
                     "message": body.message, "details": body.details, "instructions": instructions}),
             };
         }
-        AppError::SkillDraftValidation(_) | AppError::MemoryWrite(_) | AppError::SkillRead(_) => {
+        AppError::OperationScope { .. }
+        | AppError::SkillDraftValidation(_)
+        | AppError::MemoryWrite(_)
+        | AppError::SkillRead(_) => {
             return ToolResult {
                 permission_request: None,
                 is_error: true,

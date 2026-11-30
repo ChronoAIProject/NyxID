@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 use super::audit_service::required::{self, TextField};
+use super::machine_external_grant_service::{
+    AppAuthorization, ConsentClientDisplay, app_authorizations_in_session,
+};
 
 use crate::errors::{AppError, AppResult};
 use crate::models::consent::{COLLECTION_NAME as CONSENTS, Consent};
@@ -948,6 +951,7 @@ pub struct ConsentServiceDisplay {
 pub struct ConsentListDisplay {
     pub consents: Vec<Consent>,
     pub client_names: BTreeMap<String, String>,
+    pub authorizations: BTreeMap<String, AppAuthorization>,
     pub services: BTreeMap<String, ConsentServiceDisplay>,
 }
 
@@ -955,14 +959,8 @@ pub struct ConsentListDisplay {
 pub async fn list_user_consent_displays(
     db: &mongodb::Database,
     user: &str,
-    allow_org_access: bool,
+    first_party_human: bool,
 ) -> AppResult<ConsentListDisplay> {
-    #[derive(Deserialize)]
-    struct ClientName {
-        #[serde(rename = "_id")]
-        id: String,
-        client_name: String,
-    }
     #[derive(Deserialize)]
     struct CatalogName {
         #[serde(rename = "_id")]
@@ -981,7 +979,8 @@ pub async fn list_user_consent_displays(
         .session(&mut session)
         .await?;
     let consents: Vec<Consent> = cursor.stream(&mut session).try_collect().await?;
-    let mut client_names = BTreeMap::new();
+    let mut clients = BTreeMap::new();
+    let mut restricted_names = BTreeMap::new();
     let client_ids: Vec<_> = consents
         .iter()
         .map(|c| c.client_id.as_str())
@@ -990,19 +989,19 @@ pub async fn list_user_consent_displays(
         .collect();
     if !client_ids.is_empty() {
         let mut cursor = db
-            .collection::<ClientName>(CLIENTS)
+            .collection::<ConsentClientDisplay>(CLIENTS)
             .find(doc! {"_id": {"$in": &client_ids}})
-            .projection(doc! {"_id": 1, "client_name": 1})
+            .projection(doc! {"_id": 1, "client_name": 1, "is_active": 1, "allowed_scopes": 1, "machine_external_security_revision": 1})
             .session(&mut session)
             .await?;
-        client_names = cursor
+        clients = cursor
             .stream(&mut session)
-            .map_ok(|row| (row.id, row.client_name))
+            .map_ok(|row| (row.id.clone(), row))
             .try_collect()
             .await?;
         let missing_ids: Vec<_> = client_ids
             .iter()
-            .filter(|id| !client_names.contains_key(**id))
+            .filter(|id| !clients.contains_key(**id))
             .copied()
             .collect();
         if !missing_ids.is_empty() {
@@ -1014,7 +1013,7 @@ pub async fn list_user_consent_displays(
                 .await?;
             while let Some(row) = cursor.stream(&mut session).try_next().await? {
                 if let Ok(id) = row.get_str("_id") {
-                    client_names.insert(
+                    restricted_names.insert(
                         id.to_owned(),
                         super::browser_sso_provider::DISPLAY_NAME.to_owned(),
                     );
@@ -1022,6 +1021,21 @@ pub async fn list_user_consent_displays(
             }
         }
     }
+
+    let mut authorizations = if first_party_human && !consents.is_empty() {
+        app_authorizations_in_session(db, user, &consents, &clients, &mut session).await?
+    } else {
+        BTreeMap::new()
+    };
+    // Restricted browser clients have no ordinary OAuth/Machine registration.
+    // Keep their consent/disconnect entry without inventing Machine authority
+    // or reporting the intentionally separate registration as a missing app.
+    authorizations.retain(|id, _| !restricted_names.contains_key(id));
+    let mut client_names: BTreeMap<_, _> = clients
+        .into_iter()
+        .map(|(id, row)| (id, row.client_name))
+        .collect();
+    client_names.extend(restricted_names);
 
     let service_ids: Vec<_> = consents
         .iter()
@@ -1034,7 +1048,7 @@ pub async fn list_user_consent_displays(
         db,
         user,
         &service_ids,
-        allow_org_access,
+        first_party_human,
         &mut session,
     )
     .await?;
@@ -1085,6 +1099,7 @@ pub async fn list_user_consent_displays(
     Ok(ConsentListDisplay {
         consents,
         client_names,
+        authorizations,
         services,
     })
 }

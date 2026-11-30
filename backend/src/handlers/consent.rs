@@ -10,12 +10,15 @@ use crate::AppState;
 use crate::errors::{AppError, AppResult};
 use crate::models::consent::Consent;
 use crate::mw::auth::AuthUser;
+use crate::services::machine_external_grant_service::AppAuthorization;
 use crate::services::{audit_service, consent_service};
 
 // --- Response types ---
 
 #[derive(Debug, Serialize)]
 pub struct ConsentItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<AppAuthorization>,
     pub id: String,
     pub client_id: String,
     pub client_name: String,
@@ -83,9 +86,9 @@ pub async fn list_my_consents(
     auth_user: AuthUser,
 ) -> AppResult<Json<ConsentListResponse>> {
     let user_id = auth_user.user_id.to_string();
-    let allow_org_access = crate::mw::auth::require_first_party_human(&auth_user).is_ok();
+    let first_party_human = crate::mw::auth::require_first_party_human(&auth_user).is_ok();
     let display =
-        consent_service::list_user_consent_displays(&state.db, &user_id, allow_org_access).await?;
+        consent_service::list_user_consent_displays(&state.db, &user_id, first_party_human).await?;
 
     let mut items = Vec::with_capacity(display.consents.len());
     for c in display.consents {
@@ -99,6 +102,7 @@ pub async fn list_my_consents(
         let allowed_services = render_allowed_services(&allowed_service_ids, &display.services);
 
         items.push(ConsentItem {
+            authorization: display.authorizations.get(&c.client_id).copied(),
             id: c.id,
             client_id: c.client_id,
             client_name,
@@ -213,6 +217,7 @@ mod tests {
     #[test]
     fn consent_item_serializes_all_fields() {
         let item = ConsentItem {
+            authorization: None,
             id: "consent-1".to_string(),
             client_id: "client-abc".to_string(),
             client_name: "My App".to_string(),
@@ -254,6 +259,7 @@ mod tests {
     #[test]
     fn consent_item_with_no_expiry() {
         let item = ConsentItem {
+            authorization: None,
             id: "consent-2".to_string(),
             client_id: "client-xyz".to_string(),
             client_name: "Other App".to_string(),

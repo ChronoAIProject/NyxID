@@ -25,7 +25,12 @@ export const nyxAgentTurnActivitySchema = z.object({
   status: historyEnum(["running", "completed", "error"]),
   started_at: z.string(),
   ended_at: z.string().nullable().default(null),
-  failure: z.object({ reason: z.string().max(64).nullish().transform((value) => value ?? undefined).optional(), kind: z.string(), status: z.number().int().nullish().transform((value) => value ?? undefined).optional() }).nullish(),
+  failure: z.object({
+    kind: z.string(),
+    reason: z.string().max(64).nullish().transform((value) => value ?? undefined).optional(),
+    status: z.number().int().nullish().transform((value) => value ?? undefined).optional(),
+    provider_detail: z.string().max(160).optional().catch(undefined),
+  }).nullish(),
   memory_recovery: z.object({
     failed_activity_id: z.uuid(),
     part: z.number().int().min(1).max(10),

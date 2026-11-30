@@ -268,6 +268,13 @@ requires the app to obtain consent again. The screen lists the configured
 standard and broker token lifetimes. The app's token flow determines which
 applies. Refresh rotation can keep the app connected.
 
+Authorized Apps identifies the saved base consent dates and shows Machine
+permission separately. When reconnecting for Machine access, the application
+starts a new authorization request with `machine` and a REST-proxy-compatible
+scope. It can use `prompt=consent` to request review. NyxID settings displays
+reconnect instructions because registrations contain callbacks and the app
+owns the state and PKCE verifier.
+
 See [the disclosure API](API.md#post-apiv1user-servicesconsent-disclosure)
 for field and availability details.
 

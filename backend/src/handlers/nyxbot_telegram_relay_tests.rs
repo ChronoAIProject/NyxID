@@ -1132,3 +1132,6 @@ async fn telegram_group_redelivery_preserves_native_event_and_bot_diagnostics() 
     model.abort();
     db.drop().await.unwrap();
 }
+
+#[path = "nyxbot_telegram_media_refusal_tests.rs"]
+mod media_refusal;

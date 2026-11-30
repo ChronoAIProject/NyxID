@@ -4056,3 +4056,112 @@ async fn pause_resume_health_successor_pod_binds_its_own_node() {
     assert!(saved.native_observation.unwrap().running);
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn create_recovery_definitive_refusals_stop_original_and_retain_responsibility() {
+    use crate::models::remote_machine_operation::COLLECTION_NAME as OPS;
+    for (status, reason, code) in [
+        (403, "Forbidden", "create_quota_exceeded"),
+        (503, "CapacityUnavailable", "create_capacity_unavailable"),
+    ] {
+        let f = fixture("create_recovery_refusal").await;
+        let name = &f.machine.sandbox_name;
+        Mock::given(method("GET"))
+            .and(path(sandbox_path(&f.machine)))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&f.server)
+            .await;
+        Mock::given(method("PATCH")).and(path(sandbox_path(&f.machine)))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                "kind":"Status","apiVersion":"v1","status":"Failure","code":status,"reason":reason,
+                "details":{"group":"agents.x-k8s.io","kind":"sandboxes","name":name},
+                "message":format!("sandboxes.agents.x-k8s.io {name:?} is forbidden: exceeded quota: private-provider-detail")
+            }))).mount(&f.server).await;
+        assert!(f.manager.apply_effect(&f.effect).await.is_err());
+        f.manager
+            .progress(&f.effect.operation_id, "runtime_evidence_pending")
+            .await
+            .unwrap();
+        let op =
+            f.db.collection::<crate::models::remote_machine_operation::MachineOperation>(OPS)
+                .find_one(doc! {"_id":&f.effect.operation_id})
+                .await
+                .unwrap()
+                .unwrap();
+        let view = lifecycle::safe_operation_view(&op);
+        assert_eq!(view.state.as_str(), "failed");
+        assert_eq!(view.error_code.as_deref(), Some(code));
+        assert!(view.terminal_at.is_some());
+        assert!(
+            !serde_json::to_string(&view)
+                .unwrap()
+                .contains("private-provider-detail")
+        );
+        let stopped = current(&f).await;
+        assert_eq!(stopped.resource_state, ResourceState::Stopping);
+        assert!(!stopped.writer_admitted);
+        let effect =
+            f.db.collection::<MachineEffectOutbox>(OUTBOX)
+                .find_one(doc! {"_id":&f.effect.id})
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            effect
+                .submission
+                .unwrap()
+                .dispatches
+                .iter()
+                .all(|d| !d.cancelled_before_dispatch)
+        );
+        assert!(
+            f.db.collection::<MachineFreeSlot>(crate::models::machine_free_slot::COLLECTION_NAME)
+                .find_one(doc! {"machine_id":&f.machine.node_id})
+                .await
+                .unwrap()
+                .unwrap()
+                .released_at
+                .is_none()
+        );
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn create_recovery_last_check_is_claimed_once_and_stops_without_evidence() {
+    use crate::models::remote_machine_operation::{COLLECTION_NAME as OPS, MachineOperation};
+    use crate::services::remote_machine_create_recovery as recovery;
+    let f = fixture("create_recovery_attempt_limit").await;
+    let ops = f.db.collection::<MachineOperation>(OPS);
+    let id = &f.effect.operation_id;
+    ops.update_one(doc!{"_id":id},doc!{"$set":{"retry_count":9_i64},"$unset":{"create_observation_until":"","next_attempt_at":""}}).await.unwrap();
+    let op = ops.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+    let now = Utc::now();
+    let (a, b) = tokio::join!(
+        recovery::admit(&f.db, &op, now),
+        recovery::admit(&f.db, &op, now)
+    );
+    assert_ne!(a.unwrap(), b.unwrap());
+    assert!(
+        !recovery::admit(&f.db, &op, now + chrono::Duration::minutes(2))
+            .await
+            .unwrap()
+    );
+    ops.update_one(
+        doc! {"_id":id},
+        doc! {"$set":{"create_observation_until":mongodb::bson::DateTime::now()}},
+    )
+    .await
+    .unwrap();
+    assert!(f.manager.observe(&f.machine).await.is_err());
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    let final_op = ops.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+    assert_eq!(
+        final_op.error_code.as_deref(),
+        Some("create_retry_limit_reached")
+    );
+    assert_eq!(final_op.state.as_str(), "failed");
+    assert_eq!(final_op.retry_count, 10);
+    assert!(final_op.terminal_at.is_some());
+    f.db.drop().await.unwrap();
+}

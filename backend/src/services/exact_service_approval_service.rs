@@ -1362,7 +1362,7 @@ async fn resolve_exact_catalog(
                     &service.service_id,
                     super::agent_operation_scope_service::mcp_catalog_id(service),
                     prepared.method().as_str(),
-                    &prepared.canonical_path()?,
+                    &prepared.operation_scope_path()?,
                 ),
             )
             .await?;

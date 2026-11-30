@@ -3,7 +3,8 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { useRetryRemoteMachineDelete } from "@/hooks/use-machines";
+import { useRemoteMachineAdmission } from "@/hooks/use-remote-machine-admission";
+import { useRemoteMachineCreateRecovery, useRetryRemoteMachineDelete } from "@/hooks/use-machines";
 import { ApiError } from "@/lib/api-client";
 import {
   clearRemoteMachineIntent,
@@ -53,6 +54,29 @@ function currentDelete(
     machine.node_id === operation.machine_id &&
     operation.action === "delete" &&
     pending(operation)
+  );
+}
+
+function CreateActions({ machine, operation }: {
+  readonly machine: RemoteMachine;
+  readonly operation: RemoteMachineOperation;
+}) {
+  const recovery = useRemoteMachineCreateRecovery();
+  const admission = useRemoteMachineAdmission();
+  const act = (action: "retry" | "cancel") =>
+    recovery.mutate({ action, machineId: machine.node_id, operationId: operation.id, retryCount: operation.retry_count });
+  return (
+    <div className="space-y-2 px-4 py-3">
+      <p>{translateUi("Retry checks the original machine. Cancel stops provisioning and retains the workspace.")}</p>
+      <div className="flex flex-wrap gap-2">
+        <Button disabled={recovery.isPending || !admission || operation.retry_count >= operation.create_retry_limit!}
+          onClick={() => act("retry")}>{translateUi("Retry provisioning check")}</Button>
+        <Button variant="outline" disabled={recovery.isPending}
+          onClick={() => act("cancel")}>{translateUi("Cancel provisioning")}</Button>
+      </div>
+      {recovery.error && <p role="alert">{recovery.error.message}</p>}
+      {recovery.isSuccess && recovery.variables?.action === "retry" && <p role="status">{translateUi("The next check uses this create operation.")}</p>}
+    </div>
   );
 }
 
@@ -147,6 +171,11 @@ export function RemoteMachineOperationCard({
           )}
         </div>
       )}
+      {operation.action === "create" && operation.create_retry_limit && machine &&
+        machine.active_operation_id === operation.id && machine.node_id === operation.machine_id &&
+        pending(operation) && ["provisioning", "resuming", "reconciling", "degraded"].includes(machine.resource_state) && (
+          <CreateActions machine={machine} operation={operation} />
+        )}
       <dl className="grid gap-3 px-4 py-3 sm:grid-cols-3">
         {operation.action === "delete" && (
           <div className="min-w-0 space-y-1">
@@ -159,11 +188,15 @@ export function RemoteMachineOperationCard({
         )}
         <div className="min-w-0 space-y-1">
           <dt className="text-13 text-muted-foreground">
-            {operation.action === "delete"
+            {operation.create_retry_limit
+              ? translateUi("Provisioning checks")
+              : operation.action === "delete"
               ? translateUi("Total deletion attempts")
               : translateUi("Attempts after retry")}
           </dt>
-          <dd className="font-medium tabular-nums">{operation.retry_count}</dd>
+          <dd className="font-medium tabular-nums">
+            {operation.retry_count}{operation.create_retry_limit ? ` / ${operation.create_retry_limit}` : ""}
+          </dd>
         </div>
         {operation.action === "delete" && (
           <div className="min-w-0 space-y-1">

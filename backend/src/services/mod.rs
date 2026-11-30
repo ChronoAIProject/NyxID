@@ -316,6 +316,7 @@ mod startup_seed_service;
 #[cfg(test)]
 mod startup_seed_tests;
 pub mod telegram_formatting;
+pub(crate) mod telegram_media_notice;
 pub mod telegram_new_admin;
 pub mod telegram_new_api;
 pub mod telegram_new_claims;
@@ -513,6 +514,7 @@ pub mod machine_oauth_consent_service;
 pub mod machine_external_grant_service;
 pub mod machine_external_service;
 
+pub mod remote_machine_create_recovery;
 pub mod remote_machine_delete_recovery;
 pub mod remote_machine_delete_retry;
 pub mod remote_machine_events;

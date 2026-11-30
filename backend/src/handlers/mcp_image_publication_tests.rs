@@ -14,7 +14,7 @@ use crate::services::{
 use chrono::Utc;
 use mongodb::bson::{self, doc};
 use nyxid_service_adapters::{
-    image_publication::{FixturePublisher, ImagePublisher, LinkedIn},
+    image_publication::{FixturePublisher, ImagePublisher, LinkedIn, LinkedInMember},
     test_support::{self, ScriptedFixture},
 };
 use serde_json::{Value, json};
@@ -73,6 +73,7 @@ async fn setup_scenario(
     )
     .await
     .unwrap();
+    let member = scenario == "member";
     let (api_host, upload_host, company, image, post, upload_path) = if fixture {
         (
             "fixture.publisher.test",
@@ -86,14 +87,24 @@ async fn setup_scenario(
         (
             "api.linkedin.com",
             "www.linkedin.com",
-            "urn:li:organization:18482858",
-            "urn:li:image:abc123",
+            if member {
+                "urn:li:person:member_42"
+            } else {
+                "urn:li:organization:18482858"
+            },
+            if member {
+                "urn:li:digitalmediaAsset:abc123"
+            } else {
+                "urn:li:image:abc123"
+            },
             "urn:li:share:987654321",
             "/dms-uploads/original",
         )
     };
     let adapter: &dyn ImagePublisher = if fixture {
         &FixturePublisher
+    } else if member {
+        &LinkedInMember
     } else {
         &LinkedIn
     };
@@ -109,11 +120,15 @@ async fn setup_scenario(
     };
     let init = if fixture {
         json!({"put":upload_url,"file":image,"until":until})
+    } else if member {
+        json!({"value":{"asset":image,"uploadMechanism":{"com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest":{"uploadUrl":upload_url,"headers":{"media-type-family":"STILLIMAGE"}}}}})
     } else {
         json!({"value":{"uploadUrl":upload_url,"image":image,"uploadUrlExpiresAt":until}})
     };
     let mut ready = if fixture {
         json!({"account":company,"file":image,"ready":true})
+    } else if member {
+        json!({"id":"abc123","status":"ALLOWED","recipes":[{"recipe":"urn:li:digitalmediaRecipe:feedshare-image","status":"AVAILABLE"}]})
     } else {
         json!({"id":image,"owner":company,"status":"AVAILABLE"})
     };
@@ -348,22 +363,58 @@ async fn approve(t: &Test, card: &Value) -> String {
     id.into()
 }
 
+async fn mount_spec(t: &Test, url: &str) {
+    let db = &t.f.state.db;
+    let connection = db
+        .collection::<bson::Document>("user_services")
+        .find_one(doc! {"_id": &t.connection})
+        .await
+        .unwrap()
+        .unwrap();
+    db.collection::<bson::Document>("user_endpoints")
+        .update_one(
+            doc! {"_id": connection.get_str("endpoint_id").unwrap()},
+            doc! {"$set": {"openapi_spec_url": url}},
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn image_publication_two_adapters_prepare_transfer_ready_human_receipt_and_replay() {
-    for fixture in [false, true] {
+    for (fixture, scenario) in [(false, "happy"), (false, "member"), (true, "happy")] {
+        let member = scenario == "member";
         let post = if fixture {
             "entry-1"
         } else {
             "urn:li:share:987654321"
         };
-        let mut t = setup("image2949_two_adapters", fixture, 201, Some(post)).await;
+        let mut t =
+            setup_scenario("image2949_two_adapters", fixture, 201, Some(post), scenario).await;
+        if member {
+            t.input.as_object_mut().unwrap().remove("company");
+            t.input["author"] = json!(t.company);
+        }
+        if !fixture {
+            mount_spec(
+                &t,
+                "https://nyx.example/api/v1/catalog-specs/linkedin/openapi.json",
+            )
+            .await;
+        }
         let preview = call(&t, t.input.clone(), fixture).await;
         assert_eq!(preview["state"], "ready", "{preview}");
+        if member {
+            let wrong_author = call(&t, json!({"action":"status","draft_id":preview["draft_id"],"author":"urn:li:organization:18482858"}), true).await;
+            assert_eq!(wrong_author["_is_error"], true, "{wrong_author}");
+        }
         let retry = call(&t, t.input.clone(), fixture).await;
         assert_eq!(retry["draft_id"], preview["draft_id"], "{retry}");
         assert_eq!(retry["preview"], preview["preview"], "{retry}");
         let private_image = if fixture {
             "file-1"
+        } else if member {
+            "urn:li:digitalmediaAsset:abc123"
         } else {
             "urn:li:image:abc123"
         };
@@ -400,11 +451,15 @@ async fn image_publication_two_adapters_prepare_transfer_ready_human_receipt_and
         assert!(head.contains("signature=exact%2fvalue&x=1"));
         assert_eq!(
             head.contains("authorization: bearer selected-byo-oauth"),
-            !fixture
+            !fixture && !member
         );
         assert!(!head.contains("x-nyxid"));
         if fixture {
             assert!(head.contains("fixture-upload: original"));
+        }
+        if member {
+            assert!(head.contains("media-type-family: stillimage"));
+            assert!(head.contains("content-type: application/octet-stream"));
         }
         let mut input = publish_input(&t, &preview);
         let card = call(&t, input.clone(), fixture).await;
@@ -452,6 +507,8 @@ async fn image_publication_two_adapters_prepare_transfer_ready_human_receipt_and
                 .iter()
                 .filter(|r| r.starts_with(if fixture {
                     "POST /entries "
+                } else if member {
+                    "POST /v2/ugcPosts "
                 } else {
                     "POST /rest/posts "
                 }))
@@ -886,6 +943,90 @@ async fn image_publication_pending_readiness_resumes_by_id_without_reupload() {
 }
 
 #[tokio::test]
+async fn image_publication_hosted_mount_and_empty_mount_follow_catalog_publication() {
+    use crate::services::api_docs_service::{SpecCacheTestGuard, cache_test_spec};
+    let _cache = SpecCacheTestGuard::acquire();
+    let t = setup("image2949_hosted_mount", false, 201, None).await;
+    let empty_url = format!("https://spec.fixture.test/{}.json", t.f.owner);
+    cache_test_spec(
+        &empty_url,
+        Some(&t.f.owner),
+        json!({"openapi":"3.1.0","info":{"title":"Empty","version":"1"},"paths":{}}),
+    );
+    let caller = auth(&t.f).await;
+    let rows =
+        t.f.state
+            .db
+            .collection::<ServiceEndpoint>(service_endpoint::COLLECTION_NAME);
+    let row = rows
+        .find_one(doc! {"service_id": &t.catalog.id, "name": publication::OPERATION})
+        .await
+        .unwrap()
+        .unwrap();
+    for published in [true, false] {
+        if !published {
+            rows.update_one(
+                doc! {"_id": &row.id},
+                doc! {"$set": {"publication": "paused"}},
+            )
+            .await
+            .unwrap();
+        }
+        for url in [
+            "https://nyx.example/api/v1/catalog-specs/linkedin/openapi.json",
+            &empty_url,
+        ] {
+            mount_spec(&t, url).await;
+            let mut services = load_all_services_for_meta_tools(&t.f.state, &caller)
+                .await
+                .unwrap();
+            let service = services
+                .iter()
+                .find(|s| s.service_id == t.connection)
+                .unwrap();
+            let publishers: Vec<_> = service
+                .endpoints
+                .iter()
+                .filter(|ep| ep.name == publication::OPERATION)
+                .collect();
+            if published {
+                assert_eq!(publishers.len(), 1);
+                assert_eq!(publishers[0].endpoint_id, row.id);
+                assert!(publication::candidate(publishers[0]));
+                // The persisted contract binds company-page drafts made by older servers.
+                assert!(
+                    publishers[0].request_body_schema.as_ref().unwrap()["properties"]
+                        .get("author")
+                        .is_none()
+                );
+                assert_eq!(
+                    crate::services::mcp_service::build_input_schema(publishers[0])["properties"]["author"]
+                        ["type"],
+                    "string"
+                );
+            } else {
+                assert!(publishers.is_empty());
+            }
+            publication::filter_discovery(&t.f.state.db, None, &mut services)
+                .await
+                .unwrap();
+            let service = services
+                .iter()
+                .find(|s| s.service_id == t.connection)
+                .unwrap();
+            assert!(service.endpoints.iter().any(|ep| ep.name == "create_post"));
+            assert!(
+                service
+                    .endpoints
+                    .iter()
+                    .all(|ep| ep.name != publication::OPERATION)
+            );
+        }
+    }
+    t.f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn image_publication_mounted_contract_keeps_text_analytics_and_ordinary_callers_get_no_capability()
  {
     use crate::services::api_docs_service::{SpecCacheTestGuard, cache_test_spec};
@@ -907,23 +1048,7 @@ async fn image_publication_mounted_contract_keeps_text_analytics_and_ordinary_ca
         "/analytics/5":{"get":{"operationId":"analytics_five","responses":{"200":{"description":"stats"}}}}
     }});
     cache_test_spec(&spec_url, Some(&t.f.owner), spec);
-    let connection =
-        t.f.state
-            .db
-            .collection::<bson::Document>("user_services")
-            .find_one(doc! {"_id":&t.connection})
-            .await
-            .unwrap()
-            .unwrap();
-    t.f.state
-        .db
-        .collection::<bson::Document>("user_endpoints")
-        .update_one(
-            doc! {"_id":connection.get_str("endpoint_id").unwrap()},
-            doc! {"$set":{"openapi_spec_url":&spec_url}},
-        )
-        .await
-        .unwrap();
+    mount_spec(&t, &spec_url).await;
     let caller = auth(&t.f).await;
     let mut services = load_all_services_for_meta_tools(&t.f.state, &caller)
         .await

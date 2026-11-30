@@ -3,6 +3,9 @@
 use http::HeaderMap;
 use serde_json::{Value, json};
 
+mod linkedin_member;
+pub use linkedin_member::LinkedInMember;
+
 pub type Result<T> = std::result::Result<T, &'static str>;
 
 pub struct ApiRequest {
@@ -48,6 +51,9 @@ pub trait ImagePublisher: Send + Sync {
     fn initialize(&self, company: &str) -> ApiRequest;
     fn upload(&self, body: &Value) -> Result<Upload>;
     fn permits_upload(&self, url: &str) -> bool;
+    fn upload_content_type<'a>(&self, original: &'a str) -> &'a str {
+        original
+    }
     fn image_status(&self, image: &str) -> ApiRequest;
     fn readiness(&self, body: &Value, company: &str, image: &str) -> Result<Readiness>;
     fn post(&self, company: &str, caption: &str, image: &str) -> ApiRequest;

@@ -740,8 +740,60 @@ pub async fn operation(
     let row = operation::get_display_operation(&state.db, &owner_id, &operation_id)
         .await?
         .ok_or_else(|| AppError::NotFound("machine operation not found".into()))?;
+    let row = crate::services::remote_machine_create_recovery::settle_overdue_read(
+        &state.db,
+        state.billing,
+        row,
+    )
+    .await?;
     Ok(Json(OperationResponse {
         operation: machine::safe_operation_view(&row),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRetryRequest {
+    expected_retry_count: u32,
+}
+
+pub async fn retry_create(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<CreateRetryRequest>,
+) -> AppResult<Json<OperationResponse>> {
+    let owner_id = owner(&auth)?;
+    machine::require_remote_machines_enabled(&state.db, &owner_id).await?;
+    let op = crate::services::remote_machine_create_recovery::owner_action(
+        &state.db,
+        state.billing,
+        &owner_id,
+        &id,
+        Some(i64::from(body.expected_retry_count)),
+    )
+    .await?;
+    Ok(Json(OperationResponse {
+        operation: machine::safe_operation_view(&op),
+    }))
+}
+
+pub async fn cancel_create(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<OperationResponse>> {
+    let owner_id = owner(&auth)?;
+    let op = crate::services::remote_machine_create_recovery::owner_action(
+        &state.db,
+        state.billing,
+        &owner_id,
+        &id,
+        None,
+    )
+    .await?;
+    Ok(Json(OperationResponse {
+        operation: machine::safe_operation_view(&op),
     }))
 }
 
