@@ -93,6 +93,53 @@ async fn exchange(
 }
 
 #[tokio::test]
+async fn restricted_consent_label_coexists_with_ordinary_authorization_status() {
+    let (state, client) = fixture("sso_consent_display").await;
+    let (auth, _) = person(&state, &client).await;
+    let ordinary = Uuid::new_v4().to_string();
+    state
+        .db
+        .collection::<Document>(OAUTH_CLIENTS)
+        .insert_one(doc! {
+            "_id": &ordinary, "client_name": "Synthetic ordinary app", "is_active": true,
+            "allowed_scopes": "openid proxy machine", "machine_external_security_revision": 0_i64,
+        })
+        .await
+        .unwrap();
+    super::super::consent_service::grant_consent_with_services(
+        &state.db,
+        &auth.user_id.to_string(),
+        &ordinary,
+        "openid proxy",
+        Some(vec![]),
+    )
+    .await
+    .unwrap();
+    let displays = super::super::consent_service::list_user_consent_displays(
+        &state.db,
+        &auth.user_id.to_string(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        displays.client_names.get(&client.id).map(String::as_str),
+        Some(DISPLAY_NAME)
+    );
+    assert_eq!(
+        displays.client_names.get(&ordinary).map(String::as_str),
+        Some("Synthetic ordinary app")
+    );
+    assert!(!displays.authorizations.contains_key(&client.id));
+    assert!(matches!(
+        displays.authorizations[&ordinary].status,
+        super::super::machine_external_grant_service::AppAuthorizationStatus::PartiallyAuthorized
+    ));
+    assert!(displays.authorizations[&ordinary].required_action.is_some());
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn consent_disconnect_and_regrant_never_resurrect_codes_or_grants() {
     let (state, client) = fixture("sso_consent_regrant").await;
     let (auth, reference) = person(&state, &client).await;

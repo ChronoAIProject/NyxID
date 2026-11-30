@@ -52,7 +52,7 @@ pub struct LoginTransaction {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Enrollment {
+pub(crate) struct Enrollment {
     #[serde(rename = "_id")]
     id: String,
     issuer: String,

@@ -56,6 +56,10 @@ async fn trusted_local_apple_post_creates_only_the_initiating_hosts_session() {
         let db = crate::test_utils::connect_test_database("apple_browser_hosts")
             .await
             .unwrap();
+        // Serving startup seeds the RBAC roles required by authenticated /users/me.
+        crate::services::role_service::seed_system_roles(&db)
+            .await
+            .unwrap();
         let mut state = crate::test_utils::test_app_state(db.clone());
         let origin = format!("https://{host}");
         state.config.frontend_url = format!("{origin}{}", if trailing { "/" } else { "" });

@@ -94,11 +94,35 @@ async fn concurrent_browser_sso_enrollment_and_real_erasure_leave_no_identity_or
         .unwrap()
         .unwrap();
     let owner_id = owner.to_string();
-    let (_, deletion) = tokio::join!(
+    let (enrollment, deletion) = tokio::join!(
         browser_sso_rp::enroll(&db, &state.config, subject, owner, false),
         accept(&db, &owner_id, &owner_id, None),
     );
-    deletion.unwrap();
+    match deletion {
+        Ok(job) => assert_eq!(job.status, ErasureStatus::Accepted),
+        Err(AppError::Conflict(message)) => {
+            // Acceptance truthfully refuses a definite owner-write conflict.
+            // A fresh request after that write settles must close admission.
+            assert_eq!(message, "Security state changed; restart the operation");
+            enrollment.expect("the contending enrollment committed");
+            assert!(status(&db, &owner_id).await.unwrap().is_none());
+            assert!(
+                db.collection::<Document>(USERS)
+                    .find_one(doc! {"_id": &owner_id, "is_active": true})
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(
+                accept(&db, &owner_id, &owner_id, None)
+                    .await
+                    .unwrap()
+                    .status,
+                ErasureStatus::Accepted
+            );
+        }
+        Err(error) => panic!("unexpected erasure acceptance failure: {error}"),
+    }
     until_source_removed(&state, &owner_id).await;
     assert!(
         db.collection::<Document>(browser_sso_rp::ENROLLMENTS)

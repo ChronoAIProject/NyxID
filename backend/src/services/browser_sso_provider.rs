@@ -65,7 +65,7 @@ struct Code {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Grant {
+pub(crate) struct Grant {
     #[serde(rename = "_id")]
     hash: String,
     client_id: String,
