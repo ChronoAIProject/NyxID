@@ -1617,6 +1617,8 @@ async fn execute_authorized_tool_impl(
                 | "machine_capabilities"
                 | "request_agent_operations"
                 | "request_agent_skills"
+                | "record_group_task_receipt"
+                | "propose_group_task"
         ) {
             let class = acks::classify_owner_action(tool_name, args);
             let facts = if group_delegation || sharing_preview
@@ -1787,11 +1789,36 @@ fn dispatch<'a>(
     delegation_approved: bool,
 ) -> futures::future::BoxFuture<'a, AppResult<(Value, bool)>> {
     match name {
+        "propose_group_task" => Box::pin(async move {
+            let input = serde_json::from_value(args.clone())
+                .map_err(|_| AppError::ValidationError("Invalid group task proposal".into()))?;
+            let proposal =
+                crate::services::assistant_group_task::proposal::propose(&state.db, chat, input)
+                    .await?;
+            Ok((
+                json!({"proposal_id":proposal.id,"status":proposal.status,"task_id":proposal.task_id,
+                "instructions":"The complete proposal is visible in this group. Wait for the owner to click Approve and start or Dismiss. Proposed work has not started; no task or deadline is scheduled while pending."}),
+                false,
+            ))
+        }),
         "list_notifications" => Box::pin(async move {
             Ok((
                 super::assistant_notifications::list_for_tool(state, &chat.user_id, args).await?,
                 false,
             ))
+        }),
+        "record_group_task_receipt" => Box::pin(async move {
+            let mut fields = args.as_object().cloned().unwrap_or_default();
+            let task_id = fields
+                .remove("task_id")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .ok_or_else(|| AppError::ValidationError("Use the exact task ID".into()))?;
+            let receipt = serde_json::from_value(Value::Object(fields))
+                .map_err(|_| AppError::ValidationError("Invalid group task receipt".into()))?;
+            let id =
+                crate::services::assistant_group_task::receipt(&state.db, chat, &task_id, receipt)
+                    .await?;
+            Ok((json!({"task_id": task_id, "receipt_message_id": id}), false))
         }),
         "task_status" => Box::pin(async move {
             Ok((

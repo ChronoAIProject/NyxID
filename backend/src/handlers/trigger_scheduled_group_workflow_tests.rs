@@ -135,13 +135,26 @@ async fn next_call(
 }
 
 async fn bound_call(state: &AppState, response: &PendingResponse) -> AssistantConversation {
+    bound_call_matching(
+        state,
+        response,
+        doc! {"user_id": OWNER, "active_turn.automation_work": {"$exists": true}},
+    )
+    .await
+}
+
+async fn bound_call_matching(
+    state: &AppState,
+    response: &PendingResponse,
+    filter: Document,
+) -> AssistantConversation {
     let raw = response.call.authorization.strip_prefix("Bearer ").unwrap();
     // Match against the credential of the active thread without emitting key
     // material in an assertion or in the test log.
     for row in state
         .db
         .collection::<AssistantConversation>(CONVERSATIONS)
-        .find(doc! {"user_id": OWNER, "active_turn.automation_work": {"$exists": true}})
+        .find(filter)
         .await
         .unwrap()
         .try_collect::<Vec<_>>()
@@ -610,3 +623,6 @@ async fn scheduled_group_routes_editor_mentions_and_publishes_after_review() {
 async fn scheduled_group_review_failure_propagates_without_publishing() {
     scheduled_workflow(false, true).await;
 }
+
+#[path = "trigger_group_task_tests.rs"]
+mod group_tasks;

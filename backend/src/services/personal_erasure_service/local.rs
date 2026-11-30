@@ -425,6 +425,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner},
         ),
         (
+            m::assistant_group_task::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
+        (
             m::assistant_group_collaboration::READ_STATES,
             doc! {"user_id":owner},
         ),

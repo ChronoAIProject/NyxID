@@ -172,6 +172,8 @@ pub mod assistant_feedback;
 #[cfg(test)]
 mod assistant_feedback_tests;
 pub mod assistant_group;
+mod assistant_group_task_worker;
+pub mod assistant_group_tasks;
 pub mod assistant_notifications;
 pub mod assistant_nyxagent;
 pub mod assistant_onboarding;

@@ -366,6 +366,7 @@ mod assistant_citation_markers;
 pub mod assistant_continuation;
 pub mod assistant_group_kind;
 pub mod assistant_group_service;
+pub mod assistant_group_task;
 pub mod assistant_instruction_context;
 pub mod assistant_job_service_use;
 pub mod assistant_live;
