@@ -610,7 +610,7 @@ it.each(["panel-first", "credits-first", "refresh"])("keeps credits visually and
   const credits = await screen.findByRole("dialog", { name: "Not enough credits to continue" });
   if (order === "credits-first") await act(() => router.navigate({ to: "/assistant/plugins", search: { panel: "nyxbot" } }));
   if (order === "refresh") { act(() => useAuthStore.setState({ isLoading: true })); act(() => useAuthStore.setState({ isLoading: false })); }
-  expect(credits).toHaveStyle({ zIndex: "120" });
+  expect(credits).toHaveStyle({ zIndex: "130" });
   await userEvent.keyboard("{Tab}");
   expect(credits.contains(document.activeElement)).toBe(true);
   await userEvent.keyboard("{Escape}");

@@ -5,6 +5,9 @@ import {createMemoryHistory,createRootRoute,createRoute,createRouter,RouterProvi
 import {afterEach,beforeEach,expect,it,vi} from "vitest";
 import {OverlayLayer} from "@/components/ui/overlay-layer";
 import {ASSISTANT_OVERLAY_BASE} from "@/lib/overlay-layer";
+import {Popover,PopoverContent,PopoverTrigger} from "@/components/ui/popover";
+import {CreditsDeniedHost} from "@/components/billing/credits-denied-host";
+import {useCreditsDenialStore} from "@/stores/credits-denial-store";
 import {withAccountPanelSearch} from "@/lib/assistant/account-panel-search";
 import {FEATURE_FLAG} from "@/lib/feature-flags";
 import {useAuthStore} from "@/stores/auth-store";
@@ -13,6 +16,7 @@ import {NewAgentDialog} from "./nyxbot-agent-forms";
 import {AssistantAccountPanel} from "./assistant-account-panel";
 
 let hasOrganizations=true;
+let showNestedPopovers=false;
 vi.mock("@/hooks/use-orgs",() => ({
   useOrgs:() => ({data:hasOrganizations ? [{id:"org-team",slug:"team",display_name:"Team",your_role:"admin"}] : []}),
   useOrg:() => ({data:undefined}),
@@ -20,7 +24,7 @@ vi.mock("@/hooks/use-orgs",() => ({
 vi.mock("@/hooks/use-agent-grant-services",() => ({useAgentGrantServices:() => ({data:[],isPending:false})}));
 vi.mock("@/hooks/use-platform-models",() => ({usePlatformModels:() => ({data:{pages:[]}})}));
 vi.mock("./machine-grant-picker",() => ({MachineGrantPicker:() => null}));
-vi.mock("./automation-preferences",() => ({AutomationPreferences:() => null}));
+vi.mock("./automation-preferences",() => ({AutomationPreferences:() => showNestedPopovers ? <NestedPanelPopovers/> : null}));
 vi.mock("./notification-preferences",() => ({NotificationPreferences:() => null}));
 vi.mock("./platform-personal-bindings",() => ({PlatformPersonalBindings:() => null}));
 vi.mock("./nyxbot-channels",() => ({ChannelBotsManager:() => null}));
@@ -32,8 +36,21 @@ let writes:string[];
 const json=(body:unknown) => new Response(JSON.stringify(body),{headers:{"content-type":"application/json"}});
 const settings=() => ({skip_destructive_confirmation:false,max_live_subagents:personalLimit,max_concurrent_subagent_turns:3,max_live_subagents_limit:32,max_concurrent_subagent_turns_limit:8});
 const org=() => ({org_id:"org-team",name:"Team",slug:"team",role:"admin",can_edit:true,live_specialists:0,max_live_subagents:orgLimit});
+function NestedPanelPopovers() {
+  return <Popover>
+    <PopoverTrigger>Panel options</PopoverTrigger>
+    <PopoverContent aria-label="Panel options" onInteractOutside={(event) => event.preventDefault()}>
+      <Popover>
+        <PopoverTrigger>Nested options</PopoverTrigger>
+        <PopoverContent aria-label="Nested options" onInteractOutside={(event) => event.preventDefault()}>Nested settings</PopoverContent>
+      </Popover>
+    </PopoverContent>
+  </Popover>;
+}
 beforeEach(() => {
   hasOrganizations=true;
+  showNestedPopovers=false;
+  useCreditsDenialStore.getState().reset();
   personalLimit=0;
   orgLimit=0;
   writes=[];
@@ -63,6 +80,44 @@ afterEach(() => {
   client.clear();
   globalThis.__nyxidAssistantHttpMock=undefined;
   useAuthStore.getState().setUser(null);
+  useCreditsDenialStore.getState().reset();
+});
+
+it("keeps credits content and its backdrop above a raised panel and its nested popovers",async () => {
+  showNestedPopovers=true;
+  const root=createRootRoute();
+  const route=createRoute({getParentRoute:() => root,path:"/assistant",validateSearch:withAccountPanelSearch(() => ({})),component:function View() {
+    return <OverlayLayer layer={ASSISTANT_OVERLAY_BASE}><NewAgentDialog onClose={vi.fn()} onCreated={vi.fn()}/><AssistantAccountPanel/><CreditsDeniedHost/></OverlayLayer>;
+  }});
+  const router=createRouter({routeTree:root.addChildren([route]),history:createMemoryHistory({initialEntries:["/assistant"]})});
+  render(<QueryClientProvider client={client}><RouterProvider router={router}/></QueryClientProvider>);
+  await act(() => router.load());
+  const user=userEvent.setup();
+  const creation=await screen.findByRole("dialog",{name:"New agent"});
+  await user.click(await within(creation).findByRole("button",{name:"Change limit"}));
+  const panel=await screen.findByRole("dialog",{name:"NyxBot settings"});
+  expect(panel).toHaveStyle({zIndex:"100"});
+  await user.click(await within(panel).findByRole("button",{name:"Panel options"}));
+  const options=await screen.findByRole("dialog",{name:"Panel options"});
+  await user.click(within(options).getByRole("button",{name:"Nested options"}));
+  const nested=await screen.findByRole("dialog",{name:"Nested options"});
+  expect(options).toHaveStyle({zIndex:"110"});
+  expect(nested).toHaveStyle({zIndex:"120"});
+  act(() => useCreditsDenialStore.getState().notify({key:"raised-panel-denial",payer:"self",actorId:"owner"}));
+  const credits=await screen.findByRole("dialog",{name:"Not enough credits to continue"});
+  const backdrop=document.querySelector<HTMLElement>(`[data-state="open"][style*="z-index: ${Number(credits.style.zIndex)-1}"]`);
+  expect(backdrop).toBeInTheDocument();
+  expect(backdrop).toHaveClass("bg-black/60");
+  expect(nested).toBeInTheDocument();
+  for (const surface of [panel,options,nested]) {
+    expect(Number(credits.style.zIndex)).toBeGreaterThan(Number(surface.style.zIndex));
+    expect(Number(backdrop!.style.zIndex)).toBeGreaterThan(Number(surface.style.zIndex));
+  }
+  await user.tab();
+  expect(credits.contains(document.activeElement)).toBe(true);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(credits).not.toBeInTheDocument());
+  expect(panel).toBeInTheDocument();
 });
 
 it.each([
