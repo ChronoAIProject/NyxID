@@ -591,8 +591,12 @@ separators require a measured same-baseline gap greater than 0.2 of the larger
 rendered font size.
 Advances use declared simple-font `/Widths` or Identity-H CID `/W` and `/DW`,
 character/word spacing, horizontal scaling, TJ adjustments, text matrices and the
-current transformation matrix. Missing or unsupported advance information does
-not supply guessed widths. With no declared advances, numeric TJ gaps retain
+current transformation matrix. Missing, malformed or unsupported advance
+information disables position-based word separators for that font and preserves
+its decoded text. This includes missing FirstChar and overlapping CID width
+ranges; an unused font's invalid metrics do not make the page unread. Metrics
+do not supply guessed widths or relax CMap/encoding validation and hard resource
+bounds. With no declared advances, numeric TJ gaps retain
 the ordinary text-separator convention; inside an ActualText replacement they
 change position without inserting replacement text. Contiguous glyphs and
 adjacent CJK text do not gain position-based word separators. A partial ToUnicode map can fall back only to explicitly named

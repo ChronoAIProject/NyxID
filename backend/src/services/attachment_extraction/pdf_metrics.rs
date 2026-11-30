@@ -1,5 +1,5 @@
 //! Declared PDF glyph advances, used only when their source-code mapping is known.
-use super::{PdfResult, pdf_unread as malformed};
+use super::{PdfError, PdfResult, pdf_unread as malformed};
 use lopdf::{Dictionary, Document, Object};
 use std::collections::BTreeMap;
 
@@ -13,6 +13,15 @@ pub(super) struct Widths {
 
 impl Widths {
     pub fn load(document: &Document, font: &Dictionary) -> PdfResult<Self> {
+        // Advances are ancillary to Unicode decoding. Discard the whole metric
+        // model for this font if it is inconsistent; retain any hard failures.
+        match Self::declared(document, font) {
+            Err(PdfError::Unread) => Ok(Self::default()),
+            result => result,
+        }
+    }
+
+    fn declared(document: &Document, font: &Dictionary) -> PdfResult<Self> {
         let mut widths = Self::default();
         if font.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type0") {
             // Identity-H maps two-byte source codes directly to horizontal CIDs.

@@ -976,6 +976,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_active_or_unused_widths_preserve_decoded_text_in_both_workers() {
+        for cid in [false, true] {
+            for unused in [false, true] {
+                let encode = |text: &str| -> String {
+                    text.chars()
+                        .map(|character| {
+                            format!(
+                                "{:0width$X}",
+                                character as u32,
+                                width = if cid { 4 } else { 2 }
+                            )
+                        })
+                        .collect()
+                };
+                let content = format!(
+                    "BT /Good 10 Tf 1 0 0 1 30 760 Tm <{}> Tj ET BT /Good 10 Tf 1 0 0 1 70 760 Tm <{}> Tj ET \
+                     BT /{active} 10 Tf 1 0 0 1 30 730 Tm <{}> Tj ET \
+                     BT /{active} 10 Tf 1 0 0 1 30 700 Tm <{}> Tj ET BT /{active} 10 Tf 1 0 0 1 100 700 Tm <{}> Tj ET",
+                    encode("Quality"),
+                    encode("Engineer"),
+                    encode("Proofread"),
+                    encode("AB"),
+                    encode("CD"),
+                    active = if unused { "Good" } else { "F" }
+                );
+                let mut document = mapped_fixture(&[content.as_bytes()], cid, None, false);
+                let page = document.get_pages()[&1];
+                let good = document.get_page_fonts(page).unwrap()[b"F".as_slice()].clone();
+                let mut bad = good.clone();
+                if cid {
+                    let descendants = good.get(b"DescendantFonts").unwrap().as_array().unwrap();
+                    let mut descendant = document
+                        .dereference(&descendants[0])
+                        .unwrap()
+                        .1
+                        .as_dict()
+                        .unwrap()
+                        .clone();
+                    descendant.set(
+                        "W",
+                        vec![
+                            65.into(),
+                            70.into(),
+                            500.into(),
+                            68.into(),
+                            72.into(),
+                            600.into(),
+                        ],
+                    );
+                    let descendant = document.add_object(descendant);
+                    bad.set("DescendantFonts", vec![Object::Reference(descendant)]);
+                } else {
+                    bad.remove(b"FirstChar");
+                }
+                let unknown = Widths::load(&document, &bad).unwrap();
+                assert_eq!(unknown.code_bytes, None);
+                assert_eq!(
+                    unknown.get(65),
+                    None,
+                    "invalid ranges must not retain a partial/default width"
+                );
+                let good = document.add_object(good);
+                let bad = document.add_object(bad);
+                document
+                    .get_object_mut(page)
+                    .unwrap()
+                    .as_dict_mut()
+                    .unwrap()
+                    .set(
+                        "Resources",
+                        dictionary! {"Font"=>dictionary! {"F"=>bad,"Good"=>good}},
+                    );
+                assert_both_workers(
+                    document,
+                    if unused {
+                        "Quality Engineer\nProofread\nAB CD\n\n"
+                    } else {
+                        "Quality Engineer\nProofread\nABCD\n\n"
+                    },
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn actual_text_suppresses_tj_fallback_separators_without_declared_widths_in_both_workers()
     {
         let mut document = mapped_fixture(&[b"/Span << /ActualText (Proof) >> BDC BT /F 12 Tf 1 0 0 1 30 760 Tm [(AA) -250 (AA)] TJ EMC (read) Tj ET"],false,None,false);
