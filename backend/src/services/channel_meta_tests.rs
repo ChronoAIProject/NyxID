@@ -627,7 +627,7 @@ async fn manual_signing_secret_patch_does_not_repair_failed_grant() {
         .await
         .unwrap();
     state.db.collection::<bson::Document>(BOTS).update_one(
-        doc! {"_id": &bot.id}, doc! {"$set": {"app_secret_encrypted": binary(state.encryption_keys.encrypt(b"old-signing-secret").await.unwrap())}},
+        doc! {"_id": &bot.id}, doc! {"$set": {"app_secret_encrypted": binary(hex::decode(crate::services::channel_registration::historical::OLD_SIGNING_SECRET).unwrap())}},
     ).await.unwrap();
     super::super::channel_registration::bind_fixture_fields(
         &state.db,
@@ -742,6 +742,9 @@ async fn instagram(server: &MockServer) {
         .expect(1)
         .mount(server)
         .await;
+    instagram_selection(server).await;
+}
+async fn instagram_selection(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/v25.0/me"))
         .and(header("authorization", "Bearer long-token"))
@@ -887,7 +890,8 @@ async fn prepared_instagram_installation(reconnect: bool) {
     if reconnect {
         bots.update_one(
             doc! {"_id": &bot.id},
-            doc! {"$set": {"platform_bot_id":"777", "meta_binding.grant_subject_id":""}},
+            doc! {"$set": {"platform_bot_id":"777", "meta_binding.grant_subject_id":"",
+            "guest_access_v1":false,"guest_access_v1_revision":2_i64}},
         )
         .await
         .unwrap();
@@ -939,6 +943,11 @@ async fn prepared_instagram_installation(reconnect: bool) {
         .unwrap();
     assert_eq!(managed.id == bot.id, reconnect);
     assert_eq!(managed.credential_source, "platform");
+    assert_eq!(managed.guest_access_v1, !reconnect);
+    assert_eq!(
+        managed.guest_access_v1_revision,
+        if reconnect { 2 } else { 1 }
+    );
     assert_eq!(
         settings
             .find_one(id)
@@ -1275,23 +1284,20 @@ async fn due_work_claim_is_atomic_and_does_not_starve_after_a_hundred_not_due_ro
     assert!(claim_due(&state.db).await.unwrap().is_none());
 }
 
-#[tokio::test]
-async fn facebook_page_picker_keeps_siblings_independent_and_records_login_provenance() {
-    let (state, _, server, bot) = fixture("messenger").await;
-    configure(&state, &bot).await;
+async fn messenger_graph(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/v25.0/oauth/access_token"))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(json!({"access_token":"login-token","expires_in":5184000})),
         )
-        .mount(&server)
+        .mount(server)
         .await;
     Mock::given(method("GET"))
         .and(path("/v25.0/me"))
         .and(header("authorization", "Bearer login-token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"900"})))
-        .mount(&server)
+        .mount(server)
         .await;
     Mock::given(method("GET"))
         .and(path("/v25.0/me/permissions"))
@@ -1303,7 +1309,7 @@ async fn facebook_page_picker_keeps_siblings_independent_and_records_login_prove
         {"permission":"pages_messaging",
             "status":"granted"}]}),
         ))
-        .mount(&server)
+        .mount(server)
         .await;
 
     Mock::given(method("GET"))
@@ -1322,7 +1328,7 @@ async fn facebook_page_picker_keeps_siblings_independent_and_records_login_prove
             "tasks":["ADVERTISE"],
             "access_token":"wrong-task-token"}]})),
         )
-        .mount(&server)
+        .mount(server)
         .await;
 
     for (asset, token) in [("777", "first-page-token"), ("888", "second-page-token")] {
@@ -1333,7 +1339,7 @@ async fn facebook_page_picker_keeps_siblings_independent_and_records_login_prove
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{
                 "app_id":"111","is_valid":true,"type":"PAGE","profile_id":asset,
                 "scopes":["pages_messaging","pages_manage_metadata"]}})))
-            .mount(&server)
+            .mount(server)
             .await;
         Mock::given(method("GET"))
             .and(path("/v25.0/me"))
@@ -1342,10 +1348,17 @@ async fn facebook_page_picker_keeps_siblings_independent_and_records_login_prove
                 ResponseTemplate::new(200)
                     .set_body_json(json!({"id":asset,"name":"Page","category":"Business"})),
             )
-            .mount(&server)
+            .mount(server)
             .await;
-        subscriptions(&server, asset).await;
+        subscriptions(server, asset).await;
     }
+}
+
+#[tokio::test]
+async fn facebook_page_picker_keeps_siblings_independent_and_records_login_provenance() {
+    let (state, _, server, bot) = fixture("messenger").await;
+    configure(&state, &bot).await;
+    messenger_graph(&server).await;
     Mock::given(method("DELETE"))
         .and(path("/v25.0/777/subscribed_apps"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"success":true})))
@@ -2173,7 +2186,7 @@ async fn prepared_meta_credentials_transfer_before_and_after_signed_deauthorizat
             doc! {"_id": &bot.id},
             doc! {"$set": {
                 "credential_source":"platform",
-                secret: binary(keys.encrypt(b"webhook-secret").await.unwrap()),
+                secret: binary(hex::decode(crate::services::channel_registration::historical::META_WEBHOOK_SECRET).unwrap()),
                 "webhook_secret_hash":fingerprint("webhook-secret"),
             }},
         )
@@ -7142,18 +7155,8 @@ async fn accepted_subject_cutoff_closes_overflow_verify_refresh_reconnect_and_ca
     );
     // An encrypted cache can still await a compatibility page. Progress must
     // enforce the accepted identity cutoff without waiting for its deletion.
-    let assets = vec![AssetCredential {
-        id: "222".into(),
-        name: "Cached account".into(),
-        token: Zeroizing::new("cached-token".into()),
-        grant_subject_id: "900".into(),
-        expires_at: None,
-    }];
-    let encrypted = state
-        .encryption_keys
-        .encrypt(&serde_json::to_vec(&assets).unwrap())
-        .await
-        .unwrap();
+    let encrypted =
+        hex::decode(crate::services::channel_registration::historical::CACHED_ASSETS).unwrap();
     let mut cached = pending;
     cached.insert("status", "assets");
     cached.insert("grant_subject_id", "900");
@@ -7162,7 +7165,10 @@ async fn accepted_subject_cutoff_closes_overflow_verify_refresh_reconnect_and_ca
         .replace_one(doc! {"_id":&start.session_id}, cached)
         .await
         .unwrap();
-    assert!(s.progress(&bot.user_id, &start.session_id).await.is_err());
+    assert!(matches!(
+        s.progress(&bot.user_id, &start.session_id).await,
+        Err(AppError::ChannelConversationNotReachable(reason)) if reason == "meta:reconnect_required"
+    ));
     assert!(server.received_requests().await.unwrap().is_empty());
     state.db.drop().await.unwrap();
 }
@@ -8647,3 +8653,6 @@ async fn meta_owner_turns_keep_neutral_titles_and_reclaimed_replies_retain_their
     );
     state.db.drop().await.unwrap();
 }
+
+#[path = "channel_meta_service/mixed_assets.rs"]
+mod mixed_assets;

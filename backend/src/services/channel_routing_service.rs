@@ -12,6 +12,90 @@ use crate::errors::{AppError, AppResult};
 use crate::models::api_key::{ApiKey, COLLECTION_NAME as API_KEYS};
 use crate::models::channel_conversation::{COLLECTION_NAME, ChannelConversation};
 
+pub(crate) const TELEGRAM_OUTSIDE_SOURCE: &str = "telegram_group_route_outside_source";
+
+/// The create API historically defaulted an omitted chat type to "private".
+/// Telegram group and supergroup chat IDs are negative.
+fn exact_telegram_group(route: &ChannelConversation) -> bool {
+    route.is_active
+        && super::channel_platform::canonical_platform(&route.platform) == "telegram"
+        && !matches!(route.platform_conversation_id.as_str(), "" | "*")
+        && (matches!(
+            route.platform_conversation_type.as_str(),
+            "group" | "supergroup"
+        ) || (route.platform_conversation_type == "private"
+            && route
+                .platform_conversation_id
+                .parse::<i64>()
+                .is_ok_and(|id| id < 0)))
+}
+
+/// Project source restrictions for one owner's management response. Looking up
+/// the active bindings together also covers routes created before a bot linked.
+pub(crate) async fn telegram_route_warnings<'a>(
+    db: &mongodb::Database,
+    owner: &str,
+    routes: &'a [ChannelConversation],
+) -> std::collections::HashMap<&'a str, &'static str> {
+    use std::collections::{HashMap, HashSet};
+    #[derive(serde::Deserialize)]
+    struct Source {
+        channel_bot_id: String,
+        route_id: String,
+        route_api_key_id: String,
+    }
+    let candidates: Vec<_> = routes.iter().filter(|r| exact_telegram_group(r)).collect();
+    let bots: HashSet<_> = candidates
+        .iter()
+        .filter_map(|r| r.channel_bot_id.as_deref())
+        .collect();
+    if bots.is_empty() {
+        return HashMap::new();
+    }
+    let mut filter = telegram_gateway_source_filter(owner);
+    filter.insert("channel_bot_id", doc! {"$in": Vec::from_iter(bots)});
+    let sources = async {
+        db.collection::<Source>(crate::models::nyxbot_channel::COLLECTION_NAME)
+            .find(filter)
+            .projection(doc! {"_id":0, "channel_bot_id":1, "route_id":1, "route_api_key_id":1})
+            .await?
+            .try_collect::<Vec<_>>()
+            .await
+    }
+    .await;
+    let Ok(sources) = sources else {
+        // POST/PUT may already have committed. Report an unknown status without
+        // turning a completed mutation into a retryable failure.
+        return candidates
+            .into_iter()
+            .map(|r| (r.id.as_str(), "route_check_unavailable"))
+            .collect();
+    };
+    let registered: HashMap<_, _> = sources
+        .iter()
+        .map(|s| {
+            (
+                (s.channel_bot_id.as_str(), s.route_api_key_id.as_str()),
+                s.route_id.as_str(),
+            )
+        })
+        .collect();
+    candidates
+        .into_iter()
+        .filter_map(|r| {
+            let source =
+                registered.get(&(r.channel_bot_id.as_deref()?, r.agent_api_key_id.as_str()))?;
+            (*source != r.id).then_some((r.id.as_str(), TELEGRAM_OUTSIDE_SOURCE))
+        })
+        .collect()
+}
+
+pub(super) fn telegram_gateway_source_filter(owner: &str) -> bson::Document {
+    doc! {"transport":"gateway", "gateway_source":null, "route_id":{"$type":"string"},
+    "status":"active", "platform":"telegram", "$or":[{"bot_owner_id":owner},
+        {"bot_owner_id":null,"user_id":owner}]}
+}
+
 /// A resolved routing target: the conversation, the callback URL, and the
 /// API key ID to sign callbacks with.
 #[derive(Debug, Clone)]
@@ -153,17 +237,25 @@ pub(crate) async fn load_callback_key(
     route: &AgentRoute,
     owner_id: &str,
 ) -> AppResult<ApiKey> {
+    Ok(load_retained_callback_key(db, route, owner_id).await?.key)
+}
+
+pub(crate) async fn load_retained_callback_key(
+    db: &mongodb::Database,
+    route: &AgentRoute,
+    owner_id: &str,
+) -> AppResult<super::channel_guest_access::relay::RetainedRelayKey> {
     if let Some(bot_id) = route.conversation.channel_bot_id.as_deref() {
         super::platform_bot_authority::require_personal_routes(db, bot_id).await?;
     }
     let key = db
-        .collection::<ApiKey>(API_KEYS)
+        .collection::<super::channel_guest_access::relay::RetainedRelayKey>(API_KEYS)
         .find_one(doc! { "_id": &route.api_key_id })
         .await?
         .ok_or_else(|| AppError::NotFound("Route agent key is unavailable".into()))?;
-    ensure_route_agent(&key, owner_id)?;
+    ensure_route_agent(&key.key, owner_id)?;
     if route.conversation.user_id != owner_id
-        || key.callback_url.as_deref() != Some(route.callback_url.as_str())
+        || key.key.callback_url.as_deref() != Some(route.callback_url.as_str())
     {
         return Err(AppError::Conflict(
             "Route agent callback or owner changed before dispatch".into(),
@@ -190,6 +282,41 @@ pub async fn create_conversation(
     default_agent: bool,
     allow_agent_initiated: bool,
 ) -> AppResult<ChannelConversation> {
+    create_conversation_with_guest_key(
+        db,
+        user_id,
+        channel_bot_id,
+        platform,
+        platform_conversation_id,
+        platform_conversation_type,
+        platform_sender_id,
+        agent_api_key_id,
+        default_agent,
+        allow_agent_initiated,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_conversation_with_guest_key(
+    db: &mongodb::Database,
+    user_id: &str,
+    channel_bot_id: Option<&str>,
+    platform: &str,
+    platform_conversation_id: &str,
+    platform_conversation_type: &str,
+    platform_sender_id: Option<&str>,
+    agent_api_key_id: &str,
+    default_agent: bool,
+    allow_agent_initiated: bool,
+    dedicate_agent_key: bool,
+) -> AppResult<ChannelConversation> {
+    if dedicate_agent_key && channel_bot_id.is_none() {
+        return Err(AppError::ValidationError(
+            "Device routes do not use guest access keys".into(),
+        ));
+    }
     create_conversation_with_default_policy(
         db,
         user_id,
@@ -202,6 +329,7 @@ pub async fn create_conversation(
         default_agent,
         allow_agent_initiated,
         None,
+        dedicate_agent_key,
     )
     .await
 }
@@ -228,6 +356,7 @@ pub(crate) async fn create_meta_default(
         true,
         false,
         Some(callback),
+        false,
     )
     .await
 }
@@ -245,6 +374,7 @@ async fn create_conversation_with_default_policy(
     default_agent: bool,
     allow_agent_initiated: bool,
     expected_callback: Option<&str>,
+    dedicate_agent_key: bool,
 ) -> AppResult<ChannelConversation> {
     // Verify the API key exists and belongs to the user
     let api_key = db
@@ -278,7 +408,7 @@ async fn create_conversation_with_default_policy(
     };
 
     if channel_bot_id.is_some() {
-        insert_bot_conversation(db, &conversation, expected_callback).await?;
+        insert_bot_conversation(db, &conversation, expected_callback, dedicate_agent_key).await?;
     } else {
         insert_device_conversation(db, &conversation).await?;
     }
@@ -323,6 +453,13 @@ async fn insert_device_conversation(
         .and_run2(async move |session| {
             let result: AppResult<()> = async {
                 fence_route_key(&db, &conversation.agent_api_key_id, session).await?;
+                super::channel_guest_access::relay::require_assignment_in_session(
+                    &db,
+                    session,
+                    &conversation.agent_api_key_id,
+                    None,
+                )
+                .await?;
                 db.collection::<ChannelConversation>(COLLECTION_NAME)
                     .insert_one(&conversation)
                     .session(&mut *session)
@@ -340,6 +477,7 @@ async fn insert_bot_conversation(
     db: &mongodb::Database,
     conversation: &ChannelConversation,
     expected_callback: Option<&str>,
+    dedicate_agent_key: bool,
 ) -> AppResult<()> {
     use super::api_key_mutation_service::{map_transaction_error, transaction_result};
     let expected_callback = expected_callback.map(str::to_owned);
@@ -377,6 +515,9 @@ async fn insert_bot_conversation(
                     )
                     .await?;
                     fence_route_key(&db, &conversation.agent_api_key_id, session).await?;
+                    super::channel_guest_access::relay::require_assignment_in_session(
+                        &db, session, &conversation.agent_api_key_id, Some(&conversation.id),
+                    ).await?;
                     if let Some(callback) = &expected_callback {
                         let key = db.collection::<ApiKey>(API_KEYS).find_one(doc! {
                             "_id": &conversation.agent_api_key_id, "user_id": &conversation.user_id,
@@ -400,6 +541,11 @@ async fn insert_bot_conversation(
                         "updated_at": bson::DateTime::from_chrono(conversation.updated_at) } },
                 ).session(&mut *session).await?;
                     }
+                    if dedicate_agent_key {
+                        super::channel_guest_access::relay::dedicate_key_in_session(
+                            &db, session, &conversation, &conversation.agent_api_key_id,
+                        ).await?;
+                    }
                     db.collection::<ChannelConversation>(COLLECTION_NAME)
                         .insert_one(&conversation)
                         .session(&mut *session)
@@ -411,6 +557,36 @@ async fn insert_bot_conversation(
         })
         .await
         .map_err(map_transaction_error)
+}
+
+pub(crate) async fn guest_access_state(
+    db: &mongodb::Database,
+    route: &ChannelConversation,
+) -> AppResult<&'static str> {
+    use super::channel_guest_access::{GuestMode, relay};
+    let Some(bot_id) = route.channel_bot_id.as_deref().filter(|_| route.is_active) else {
+        return Ok("ordinary");
+    };
+    let bot = super::channel_bot_service::get_bot(db, bot_id).await?;
+    if bot.user_id != route.user_id
+        || super::channel_guest_access::select_rollout_for_bot(db, &bot).await? == GuestMode::Legacy
+    {
+        return Ok("ordinary");
+    }
+    if relay::is_hosted_route(db, bot_id, &route.id, &route.agent_api_key_id).await? {
+        return Ok("hosted");
+    }
+    match relay::external_route_status(db, route).await {
+        Ok(relay::ExternalRouteStatus::Ready) => Ok("guest_access"),
+        Ok(relay::ExternalRouteStatus::DedicatedKeyRequired) => {
+            Ok("ordinary_dedicated_key_required")
+        }
+        Ok(relay::ExternalRouteStatus::LegacyCallbackPending) => {
+            Ok("ordinary_legacy_callback_pending")
+        }
+        Err(AppError::Forbidden(_)) => Ok("guest_access_key_unavailable"),
+        Err(error) => Err(error),
+    }
 }
 
 /// List active conversations for a user, optionally filtered by bot.
@@ -444,6 +620,30 @@ pub async fn update_conversation(
     default_agent: Option<bool>,
     is_active: Option<bool>,
     allow_agent_initiated: Option<bool>,
+) -> AppResult<ChannelConversation> {
+    update_conversation_with_guest_key(
+        db,
+        conversation_id,
+        user_id,
+        agent_api_key_id,
+        default_agent,
+        is_active,
+        allow_agent_initiated,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_conversation_with_guest_key(
+    db: &mongodb::Database,
+    conversation_id: &str,
+    user_id: &str,
+    agent_api_key_id: Option<&str>,
+    default_agent: Option<bool>,
+    is_active: Option<bool>,
+    allow_agent_initiated: Option<bool>,
+    dedicate_agent_key: Option<bool>,
 ) -> AppResult<ChannelConversation> {
     let current = db
         .collection::<ChannelConversation>(COLLECTION_NAME)
@@ -492,7 +692,19 @@ pub async fn update_conversation(
         set_doc.insert("default_agent", default);
     }
     if current.channel_bot_id.is_some() {
-        return mutate_bot_conversation(db, &current, set_doc, default_agent == Some(true)).await;
+        return mutate_bot_conversation(
+            db,
+            &current,
+            set_doc,
+            default_agent == Some(true),
+            dedicate_agent_key,
+        )
+        .await;
+    }
+    if dedicate_agent_key.is_some() {
+        return Err(AppError::ValidationError(
+            "Device routes do not use guest access keys".into(),
+        ));
     }
 
     if let Some(key) = widened_route_key(&set_doc, &current).map(str::to_owned) {
@@ -505,6 +717,9 @@ pub async fn update_conversation(
             .and_run2(async move |session| {
                 let result: AppResult<ChannelConversation> = async {
                     fence_route_key(&db, &key, session).await?;
+                    super::channel_guest_access::relay::require_assignment_in_session(
+                        &db, session, &key, None,
+                    ).await?;
                     let mut filter = doc! { "_id": &conversation_id, "user_id": &user_id, "retired_by_transfer": { "$ne": true } };
                     pin_fenced_key(&mut filter, &set_doc, &key);
                     db.collection::<ChannelConversation>(COLLECTION_NAME)
@@ -572,6 +787,7 @@ pub async fn delete_conversation(
                 &current,
                 doc! {"is_active": false, "updated_at": bson::DateTime::now()},
                 false,
+                None,
             )
             .await?;
             return Ok(());
@@ -623,6 +839,7 @@ async fn mutate_bot_conversation(
     current: &ChannelConversation,
     set: bson::Document,
     default: bool,
+    dedicate_agent_key: Option<bool>,
 ) -> AppResult<ChannelConversation> {
     use super::api_key_mutation_service::{map_transaction_error, transaction_result};
     let db = db.clone();
@@ -635,7 +852,27 @@ async fn mutate_bot_conversation(
             let mut filter = doc! {"_id": &current.id, "user_id": &current.user_id, "channel_bot_id": bot, "retired_by_transfer": {"$ne": true}};
             if let Some(key) = widened_route_key(&set, &current) {
                 fence_route_key(&db, key, session).await?;
+                super::channel_guest_access::relay::require_assignment_in_session(
+                    &db, session, key, Some(&current.id),
+                ).await?;
                 pin_fenced_key(&mut filter, &set, key);
+            }
+            if dedicate_agent_key == Some(false) {
+                filter.insert("agent_api_key_id", &current.agent_api_key_id);
+                super::channel_guest_access::relay::release_unused_key_in_session(
+                    &db, session, &current,
+                ).await?;
+            }
+            if dedicate_agent_key == Some(true) {
+                let key = set.get_str("agent_api_key_id").unwrap_or(&current.agent_api_key_id);
+                if !set.get_bool("is_active").unwrap_or(current.is_active) {
+                    return Err(AppError::Conflict("Enable the route before dedicating its key".into()));
+                }
+                fence_route_key(&db, key, session).await?;
+                filter.insert("agent_api_key_id", &current.agent_api_key_id);
+                super::channel_guest_access::relay::dedicate_key_in_session(
+                    &db, session, &current, key,
+                ).await?;
             }
             let reconcile_default = if !default
                 && super::channel_adapters::meta::is_meta(&current.platform)
@@ -654,7 +891,7 @@ async fn mutate_bot_conversation(
             }
             db.collection::<ChannelConversation>(COLLECTION_NAME).find_one_and_update(
                 filter,
-                doc! {"$set": set.clone()}
+                doc! {"$set": set.clone(), "$inc":{"guest_relay_assignment_revision":1_i64}}
             ).return_document(mongodb::options::ReturnDocument::After).session(&mut *session).await?
                 .ok_or_else(|| AppError::Conflict("Conversation changed before update".into()))
         }.await;
@@ -1051,6 +1288,7 @@ mod tests {
                 &stale,
                 doc! {"is_active": true, "updated_at": bson::DateTime::now()},
                 false,
+                None,
             )
             .await
             .is_err()

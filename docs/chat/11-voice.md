@@ -44,6 +44,9 @@ Roll out behind the default-off, per-person `assistant:voice` runtime feature
 flag. No guests, group/member threads, channel-shared threads or automation
 threads in the initial voice surface. Personal NyxBot threads and the acting
 person's private specialist threads, including organization specialists, qualify.
+An organization call captures the acting person's membership eligibility revision.
+Call revalidation, hidden task admission and queued continuations require the same
+revision. A new call after promotion captures the new revision.
 This limits the audio surface, not what the agent can do through its existing
 tools. Channel and group work remains reachable through NyxBot's ordinary routing.
 
@@ -1296,10 +1299,12 @@ using `voice:{session_id}:responses`. Terminal Responses events checkpoint only
 provider-reported token classes, deduplicated by response ID. Closing drains
 terminal usage, sums known reports and freezes the checkpoint through the
 existing usage meter and claim-fenced settlement path. Duration retains its
-separate windows. Missing tail usage remains platform exposure. The catalog
-sets `delegation_model` independently of the voice model and exposes token
-metrics; backfill upgrades only untouched defaults, preserving administrator
-choices. Administrators can edit the Responses model in the catalog UI.
+separate windows. Missing tail usage remains platform exposure. OpenAI Live uses `gpt-6.2-sol` as its default
+Responses delegation model. Startup fills a missing `delegation_model` on
+older OpenAI Live catalogs and preserves stored models and explicit nulls.
+Administrators can change the Responses model independently of the voice
+model in the catalog UI. Clearing it leaves dictation available and makes
+conversation unavailable until a model is set.
 
 Grok reserves tokens through the existing billing service before each response
 or scripted utterance, using a deterministic session/response-sequence identity.
@@ -1374,6 +1379,24 @@ outer grid, 30px identity gutter, 680px content column and measured composer
 controls. The full transcript/cards remain available without ending the call.
 End voice and Stop task are distinct labelled controls. Results interrupt only
 at a natural pause; an important card also remains visually discoverable.
+
+Native private calls keep compact controls and use the main chat as their only
+transcript. The original mint-and-blush composer halo surrounds those controls
+and any enabled avatar banner. Its listening and speaking phases follow actual
+input acceptance and playback; queued/running tasks drive its thinking phase.
+Retained captions never imply audio activity. End, recovery and inactive calls
+return the halo to rest; Reduce Motion keeps a still glow. This decoration does
+not own or remount media, change next-call preferences, or alter bounded cleanup.
+
+The native panel shows **Hands-free** and **Hold to talk** directly below the
+call status. Selecting a mode changes the current OpenAI call's input gate
+without reconnecting, replacing media, or changing its source or voice. Switching
+out of Hold to talk releases any held input first. Microphone mute and server
+input restrictions remain authoritative. The selector is disabled until the
+call is active and during End, recovery, loss of focus or network connectivity.
+Grok retains Hold to talk only and shows that restriction beside the selector.
+The inline selection affects this call; defaults in Voice preferences and
+account settings continue to apply to the next call.
 
 The full panel has separate **You** and **Assistant** caption regions and a live
 elapsed timer. Speaker mute controls local playback only; microphone mute is a
@@ -2141,11 +2164,18 @@ deadline to avoid double-paid sessions. Closing this crash window requires a
 recoverable provider identity recorded before create, such as a provider-supported
 idempotency key or handle that can be looked up or closed.
 
+The `dev` and `prod` native app builds on iOS and Android use
+`react-native-webrtc` for OpenAI (`openai_live`). When the runtime lacks
+`WebRTCModule`, the app displays the localized “Voice audio is not supported by
+this app runtime.” message before sending a Start request or opening a control
+connection. Native OpenAI calls do not fall back to a WebView. Grok
+(`xai_realtime`) uses the local PCM WebView for capture and playback on both platforms.
+
 Connected iOS native WebRTC (`openai_live`) calls retain their session, audio and
 transcript in the background with the `audio` UIBackgroundMode.
 [useNativeVoice.ts](../../mobile/src/features/assistant/voice/useNativeVoice.ts)
 resyncs on foreground; only definitive server state ends the call. Errors,
-timeouts and stale revisions are inconclusive. Android, WebView/Grok and
+timeouts and stale revisions are inconclusive. Android, Grok and
 still-connecting calls end with a specific localized reason. In
 [AssistantVoiceClient.ts](../../mobile/src/features/assistant/voice/AssistantVoiceClient.ts),
 End is sent before media teardown. A dispatched start POST keeps its own deadline

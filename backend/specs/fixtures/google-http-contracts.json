@@ -682,10 +682,15 @@
         "name": "ranges",
         "in": "query",
         "required": false,
+        "style": "form",
+        "explode": true,
         "schema": {
-          "type": "string"
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
-        "description": "A1 range to include in grid data."
+        "description": "A1 ranges to include, one sheet name or range per item."
       },
       {
         "name": "fields",

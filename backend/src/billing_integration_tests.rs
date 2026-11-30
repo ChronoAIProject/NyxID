@@ -958,6 +958,7 @@ async fn run_billing_route_coverage_smoke() {
             caller_api_key_id: None,
             approval_protocol: None,
             grant_expiry_days_snapshot: None,
+            org_policy: None,
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,

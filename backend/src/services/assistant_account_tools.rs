@@ -320,6 +320,22 @@ pub async fn virtual_service_for(
     chat: &acks::ChatAuthority,
 ) -> McpToolService {
     let mut service = virtual_service(chat);
+    if super::assistant_group_task::proposal::visible(db, chat)
+        .await
+        .unwrap_or(false)
+    {
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::group_task_proposal_endpoint());
+    }
+    if super::assistant_group_task::receipt_tool_visible(db, chat)
+        .await
+        .unwrap_or(false)
+    {
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::group_task_endpoint());
+    }
     if chat.is_orchestrator()
         && !chat.guest
         && !chat.collaboration_thread
@@ -567,7 +583,29 @@ fn error_result_inner(
                 value,
             };
         }
-        AppError::SkillDraftValidation(_) | AppError::MemoryWrite(_) | AppError::SkillRead(_) => {
+        AppError::SkillPublication(failure) => {
+            let instructions = match failure.reason {
+                "verify_failed" => {
+                    "Report that setup is incomplete. The skill was not attached because NyxID could not verify it. Give the recovery step. Do not draft or publish again."
+                }
+                "publication_ambiguous" => {
+                    "Report that setup is incomplete and the save was not confirmed. Give the recovery step. Do not draft again or guess a cause."
+                }
+                _ => {
+                    "Report that setup is incomplete and the skill was not saved. Give the reported reason and recovery step. Do not guess a cause."
+                }
+            };
+            return ToolResult {
+                permission_request: None,
+                is_error: true,
+                value: json!({"error": body.error, "error_code": body.error_code,
+                    "message": body.message, "details": body.details, "instructions": instructions}),
+            };
+        }
+        AppError::OperationScope { .. }
+        | AppError::SkillDraftValidation(_)
+        | AppError::MemoryWrite(_)
+        | AppError::SkillRead(_) => {
             return ToolResult {
                 permission_request: None,
                 is_error: true,

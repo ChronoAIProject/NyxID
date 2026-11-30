@@ -71,7 +71,7 @@ export interface MetaCustomerSetupResult {
   owner_link_code?: string | null;
   owner_link_expires_at?: string | null;
   readiness: {
-    guest_readiness?: { status: string; fix?: string | null };
+    guest_readiness?: { status: string; reason?: string | null; fix?: string | null };
     grants_ready?: boolean;
     readiness_reason?: string | null;
   };

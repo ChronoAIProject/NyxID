@@ -28,11 +28,38 @@ pub(crate) async fn bind_in_session(
         .find_one_and_update(
             doc! {"_id":event,"$or":[{"user_id":owner},{"delivery.origin.org_execution.actor_id":owner}],"status":{"$in":["running","resuming","queued"]},
             "turn_id":bson::Bson::Null,"media.interrupted":{"$ne":true},"delivery.version":1},
-            doc! {"$set":{"conversation_id":conversation,"resolved_conversation_id":conversation,"turn_id":turn},"$unset":{"guest_setup_payload":""}},
+            doc! {"$set":{"conversation_id":conversation,"resolved_conversation_id":conversation,"turn_id":turn},"$unset": {
+                "guest_setup_payload": "",
+                "guest_setup_context_version": "",
+                "channel_guest_setup_payload": "",
+                "channel_guest_setup_context_version": "",
+            }},
         )
         .session(&mut *session)
         .await?
         .ok_or_else(|| AppError::Conflict("Channel event already admitted".into()))?;
+    if let Ok(id) = bound.get_str("custom_binding_id") {
+        use crate::models::nyxbot_event_binding::{COLLECTION_NAME, NyxbotEventBinding};
+        let binding = db
+            .collection::<NyxbotEventBinding>(COLLECTION_NAME)
+            .find_one(doc! {"_id":id,"user_id":owner,"status":"ready","revoked_at":null})
+            .session(&mut *session)
+            .await?
+            .ok_or_else(super::org_channel_service::denied)?;
+        if binding.agent_owner_id != owner
+            && !super::org_agent_service::use_revision_is_live(
+                db,
+                session,
+                owner,
+                &binding.agent_owner_id,
+                &binding.agent_id,
+                binding.member_use,
+            )
+            .await?
+        {
+            return Err(super::org_channel_service::denied());
+        }
+    }
     if let Some(value) = bound.get("meta_grant") {
         let grant: crate::models::channel_meta::GrantRef = bson::from_bson(value.clone())
             .map_err(|_| super::channel_meta_service::grants::incomplete())?;
@@ -100,7 +127,7 @@ pub(crate) async fn validate_guest_setup_in_session(
     use crate::models::nyxbot_channel::NyxbotEvent;
     let Some(event) = db
         .collection::<NyxbotEvent>(EVENTS)
-        .find_one(doc! {"_id":event,"$or":[{"user_id":&row.user_id},{"delivery.origin.org_execution.actor_id":&row.user_id}],"guest_setup_payload":{"$exists":true}})
+        .find_one(doc! {"_id":event,"$or":[{"user_id":&row.user_id},{"delivery.origin.org_execution.actor_id":&row.user_id}], "$and":[{"$or":[{"guest_setup_payload":{"$exists":true}},{"channel_guest_setup_payload":{"$exists":true}}]}]})
         .session(&mut *session)
         .await?
     else {
@@ -318,7 +345,9 @@ pub async fn silence(db: &Database, event: &str) -> AppResult<bool> {
             // capability. Never reopen the terminal delivery claim itself.
             vec![doc! {"$set": {"delivery.state": "silent", "status": "completed",
                 "event_context_ciphertext":{"$cond":[{"$eq":["$delivery.execution_source_bound",true]},"$event_context_ciphertext","$$REMOVE"]},
-                "delivery.target_ciphertext":{"$cond":[{"$eq":["$delivery.execution_source_bound",true]},"$delivery.target_ciphertext","$$REMOVE"]}
+                "event_context_version":{"$cond":[{"$eq":["$delivery.execution_source_bound",true]},"$event_context_version","$$REMOVE"]},
+                "delivery.target_ciphertext":{"$cond":[{"$eq":["$delivery.execution_source_bound",true]},"$delivery.target_ciphertext","$$REMOVE"]},
+                "delivery.target_context_version":{"$cond":[{"$eq":["$delivery.execution_source_bound",true]},"$delivery.target_context_version","$$REMOVE"]}
             }}],
         )
         .await?
@@ -425,6 +454,14 @@ pub(crate) async fn enqueue_in_session(
     // Transaction retries must revalidate the original unaccepted
     // origin. Never leak queued=true from an aborted attempt.
     let mut event = incoming.clone();
+    if let Some(member) = event
+        .reply_to
+        .first()
+        .and_then(|o| o.org_execution.as_deref())
+        .filter(|e| !e.guest)
+    {
+        event.member_use = member.member_use;
+    }
     let rows = db.collection::<AssistantConversation>(CONVERSATIONS);
     let mut row = rows
         .find_one(doc! {"_id": &conversation, "user_id": &owner})
@@ -655,35 +692,6 @@ fn compatible_grants<'a>(
     }
     existing.all(|item| item == expected)
         && incoming.iter().all(|context| scope(context) == expected)
-}
-
-#[cfg(test)]
-mod grant_compatibility_tests {
-    use super::compatible_grants;
-    use crate::models::{assistant_conversation::ChannelTurnContext, channel_meta::GrantRef};
-
-    #[test]
-    fn identical_questions_from_independently_erasable_inboxes_stay_separate() {
-        fn context(bot: &str, grant: Option<&str>) -> ChannelTurnContext {
-            bson::from_document(bson::doc! {
-                "meta_grant": grant.map(|grant| bson::to_bson(&GrantRef {
-                    bot_id:bot.to_owned(), grant_id: grant.to_owned(), generation:1
-                }).unwrap()),
-                "source_event_id":"event","channel_id":"home","channel_bot_id":bot,
-                "conversation_kind":"private","sender_kind":"human","guest":false,"original_message":true,
-            }).unwrap()
-        }
-        let first = [context("first", Some("a"))];
-        let second = [context("second", Some("b"))];
-        let successor = [context("first", Some("b"))];
-        let ordinary = [context("other", None)];
-        assert!(compatible_grants(first.iter(), &first));
-        assert!(compatible_grants(ordinary.iter(), &ordinary));
-        assert!(!compatible_grants(first.iter(), &second));
-        assert!(!compatible_grants(first.iter(), &successor));
-        assert!(!compatible_grants(first.iter(), &ordinary));
-        assert!(!compatible_grants([].iter(), &first));
-    }
 }
 
 fn compatible_sources(
@@ -922,11 +930,22 @@ pub(crate) fn admission(
     sender_id: &str,
     addressed: Option<bool>,
 ) -> Admission {
-    let owner = row.owner_sender_ids.iter().any(|id| id == sender_id);
+    chat_admission(row, chat.kind.as_deref(), Some(chat), sender_id, addressed)
+}
+
+pub(super) fn chat_admission(
+    row: &NyxbotChannel,
+    kind: Option<&str>,
+    chat: Option<&NyxbotThread>,
+    sender: &str,
+    addressed: Option<bool>,
+) -> Admission {
+    let owner = row.owner_sender_ids.iter().any(|id| id == sender);
+    let members = chat.and_then(|c| c.members.as_deref());
     // When the platform cannot tell, the owner's messages count as addressed
     // and nobody else's do.
     let addressed = addressed.unwrap_or(owner);
-    if chat.kind.as_deref() == Some("private") {
+    if kind == Some("private") {
         return if owner {
             Admission::Owner
         } else if row.private_chats.as_deref() == Some("everyone") {
@@ -935,20 +954,17 @@ pub(crate) fn admission(
             Admission::Refuse
         };
     }
-    if !(addressed
-        || chat.kind.as_deref() == Some("private")
-        || chat.reply_mode.as_deref() == Some("all"))
-    {
+    if !(addressed || chat.and_then(|c| c.reply_mode.as_deref()) == Some("all")) {
         Admission::Silent
     } else if owner {
         Admission::Owner
-    } else if match chat.members.as_deref() {
+    } else if match members {
         Some("everyone") => true,
         Some(_) => false,
-        None => chat.owner_seen,
+        None => chat.is_some_and(|c| c.owner_seen),
     } {
         Admission::Guest
-    } else if chat.members.is_none() && addressed && chat.kind.as_deref() == Some("group") {
+    } else if members.is_none() && addressed && kind == Some("group") {
         // A broadcast channel's posts come from the channel, never the owner:
         // no promise that cannot come true.
         Admission::Waiting
@@ -1110,12 +1126,15 @@ async fn target_in_session(
             return Ok(None);
         }
     }
+    let mut target = doc! {
+        "channel_id": &channel.id, "user_id": &row.user_id, "partition": &origin.partition,
+    };
+    if !super::channel_guest_access::is_hosted_conversation(&row.id) {
+        target.insert("conversation_id", row.id.as_str());
+    }
     let Some(thread) = db
         .collection::<NyxbotThread>(THREADS)
-        .find_one(doc! {
-            "channel_id": &channel.id, "user_id": &row.user_id, "partition": &origin.partition,
-            "conversation_id": &row.id,
-        })
+        .find_one(target)
         .session(&mut *session)
         .await?
     else {
@@ -1138,4 +1157,33 @@ async fn target_in_session(
         && row.group_id.is_none()
         && row.platform_thread.is_none();
     Ok((own_chat || private_home).then_some((channel, thread)))
+}
+
+#[cfg(test)]
+mod grant_compatibility_tests {
+    use super::compatible_grants;
+    use crate::models::{assistant_conversation::ChannelTurnContext, channel_meta::GrantRef};
+
+    #[test]
+    fn identical_questions_from_independently_erasable_inboxes_stay_separate() {
+        fn context(bot: &str, grant: Option<&str>) -> ChannelTurnContext {
+            bson::from_document(bson::doc! {
+                "meta_grant": grant.map(|grant| bson::to_bson(&GrantRef {
+                    bot_id:bot.to_owned(), grant_id: grant.to_owned(), generation:1
+                }).unwrap()),
+                "source_event_id":"event","channel_id":"home","channel_bot_id":bot,
+                "conversation_kind":"private","sender_kind":"human","guest":false,"original_message":true,
+            }).unwrap()
+        }
+        let first = [context("first", Some("a"))];
+        let second = [context("second", Some("b"))];
+        let successor = [context("first", Some("b"))];
+        let ordinary = [context("other", None)];
+        assert!(compatible_grants(first.iter(), &first));
+        assert!(compatible_grants(ordinary.iter(), &ordinary));
+        assert!(!compatible_grants(first.iter(), &second));
+        assert!(!compatible_grants(first.iter(), &successor));
+        assert!(!compatible_grants(first.iter(), &ordinary));
+        assert!(!compatible_grants([].iter(), &first));
+    }
 }

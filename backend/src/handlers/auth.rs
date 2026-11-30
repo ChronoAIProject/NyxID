@@ -14,11 +14,12 @@ use mongodb::bson::doc;
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult};
+#[cfg(test)]
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 use crate::mw::auth::{ACCESS_TOKEN_COOKIE_NAME, AuthUser, SESSION_COOKIE_NAME};
+use crate::mw::rate_limit::AuditIp;
 use crate::services::{
-    audit_service, auth_service, feature_flag_service, invite_code_service, role_service,
-    token_service,
+    audit_service, auth_service, feature_flag_service, invite_code_service, token_service,
 };
 use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event, hash_short_id};
 
@@ -92,34 +93,6 @@ pub(crate) enum AuthClientMode {
 }
 
 // --- Helper functions ---
-
-/// Extract the client IP from proxy headers, falling back to the TCP peer address.
-///
-/// Checks (in order): X-Forwarded-For, X-Real-IP, then the peer socket address.
-pub(crate) fn extract_ip(headers: &HeaderMap, peer_addr: Option<SocketAddr>) -> Option<String> {
-    // 1. X-Forwarded-For (first IP in the chain)
-    if let Some(forwarded) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.split(',').next().unwrap_or("").trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return Some(forwarded);
-    }
-
-    // 2. X-Real-IP
-    if let Some(real_ip) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return Some(real_ip);
-    }
-
-    // 3. TCP peer address
-    peer_addr.map(|addr| addr.ip().to_string())
-}
 
 /// Extract the User-Agent header.
 pub(crate) fn extract_user_agent(headers: &HeaderMap) -> Option<String> {
@@ -385,7 +358,7 @@ pub async fn register(
                     Some(fake_user_id.clone()),
                     "register".to_string(),
                     Some(serde_json::json!({ "email": body.email })),
-                    extract_ip(&headers, Some(peer)),
+                    AuditIp::resolve(&headers, Some(peer), &state.config.trusted_proxy_ips).0,
                     extract_user_agent(&headers),
                     None,
                     None,
@@ -447,7 +420,7 @@ pub async fn register(
         Some(result.user_id.clone()),
         "register".to_string(),
         Some(serde_json::json!({ "email": body.email })),
-        extract_ip(&headers, Some(peer)),
+        AuditIp::resolve(&headers, Some(peer), &state.config.trusted_proxy_ips).0,
         extract_user_agent(&headers),
         None,
         None,
@@ -649,7 +622,7 @@ pub(crate) async fn finish_password_login(
         }
     }
 
-    let ip = extract_ip(&headers, Some(peer));
+    let ip = AuditIp::resolve(&headers, Some(peer), &state.config.trusted_proxy_ips).0;
     let ua = extract_user_agent(&headers);
 
     // Telemetry context is derived here from the X-NyxID-Client headers
@@ -986,6 +959,33 @@ pub async fn refresh(
     ))
 }
 
+async fn require_verifier_attempt(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+    namespace: &str,
+) -> AppResult<()> {
+    let ip = super::login_client_context::resolve_client_ip(headers, peer, state)?;
+    let db = crate::services::transaction_service::durable_database(&state.db);
+    let admission = crate::services::coordination_service::RateWindowStore::admit(
+        &db,
+        namespace,
+        &ip.to_string(),
+        5,
+        std::time::Duration::from_secs(60),
+    )
+    .await?;
+    if admission.allowed {
+        return Ok(());
+    }
+    let delay = (admission.reset_at - chrono::Utc::now())
+        .num_milliseconds()
+        .max(1);
+    Err(AppError::RateLimitedWithRetry {
+        retry_after: (delay as u64).div_ceil(1000),
+    })
+}
+
 // --- Verify Email ---
 
 #[derive(Deserialize)]
@@ -1003,10 +1003,17 @@ pub struct VerifyEmailResponse {
 /// Verify a user's email address using the token sent during registration.
 pub async fn verify_email(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<VerifyEmailRequest>,
 ) -> AppResult<Json<VerifyEmailResponse>> {
-    let user_id = auth_service::verify_email(&state.db, &body.token).await?;
+    require_verifier_attempt(&state, &headers, peer, "verify_email_ip").await?;
+    let user_id = auth_service::verify_email(
+        &state.db,
+        &body.token,
+        state.config.auth_verification_legacy_cutoff_at,
+    )
+    .await?;
 
     // Telemetry: user.email_verified. Pre-auth path (token-gated), so
     // surface comes from the `X-NyxID-Client` header.
@@ -1085,8 +1092,11 @@ pub struct ResetPasswordResponse {
 /// Complete a password reset using the token and a new password.
 pub async fn reset_password(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<ResetPasswordRequest>,
 ) -> AppResult<Json<ResetPasswordResponse>> {
+    require_verifier_attempt(&state, &headers, peer, "reset_password_ip").await?;
     auth_service::reset_password(&state.db, &body.token, &body.new_password).await?;
 
     // TODO(telemetry): blocked — see TELEMETRY.md §6.5 (auth.password_reset_completed).
@@ -1182,67 +1192,53 @@ pub async fn setup(
     headers: HeaderMap,
     Json(body): Json<SetupRequest>,
 ) -> AppResult<Json<SetupResponse>> {
-    body.validate()
-        .map_err(|e| AppError::ValidationError(e.to_string()))?;
-
-    // Guard: only allow setup when no users exist
-    let user_count = state
-        .db
-        .collection::<User>(USERS)
-        .count_documents(doc! {})
-        .await?;
-
-    if user_count > 0 {
+    use subtle::ConstantTimeEq;
+    let authorized = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+        .zip(state.config.admin_setup_secret_hash.as_ref())
+        .is_some_and(|((_, token), expected)| {
+            crate::crypto::token::hash_token(token)
+                .as_bytes()
+                .ct_eq(expected.as_bytes())
+                .into()
+        });
+    if !authorized {
         return Err(AppError::Forbidden(
-            "Setup has already been completed. Use the CLI --promote-admin flag to promote existing users.".to_string(),
+            "Initial admin setup requires the operator credential".into(),
         ));
     }
-
-    // Create the user via the normal registration flow
-    let result = auth_service::register_user(
+    body.validate()
+        .map_err(|e| AppError::ValidationError(e.to_string()))?;
+    let user_id = crate::services::admin_user_service::bootstrap_admin(
         &state.db,
         &body.email,
         &body.password,
         body.display_name.as_deref(),
-        None,
-        true, // Admin setup always auto-verifies
     )
     .await?;
 
-    // Promote to admin and mark email as verified. The RBAC membership is
-    // authoritative; the legacy flag is mirrored during the migration window.
-    let platform_role_ids = role_service::get_platform_role_ids(&state.db).await?;
-    let mut pipeline = role_service::set_platform_role_update(
-        crate::models::user::PlatformRole::Admin,
-        &platform_role_ids,
-        mongodb::bson::DateTime::from_chrono(chrono::Utc::now()),
-    );
-    pipeline.push(doc! { "$set": { "email_verified": true } });
-    state
-        .db
-        .collection::<User>(USERS)
-        .update_one(doc! { "_id": &result.user_id }, pipeline)
-        .await?;
-
     audit_service::log_async(
         state.db.clone(),
-        Some(result.user_id.clone()),
+        Some(user_id.clone()),
         "admin_setup".to_string(),
         Some(serde_json::json!({
             "email": body.email,
             "method": "bootstrap"
         })),
-        extract_ip(&headers, Some(peer)),
+        AuditIp::resolve(&headers, Some(peer), &state.config.trusted_proxy_ips).0,
         extract_user_agent(&headers),
         None,
         None,
     );
-    ensure_billing_wallet_after_user_create(&state, &result.user_id).await;
+    ensure_billing_wallet_after_user_create(&state, &user_id).await;
 
-    tracing::info!(user_id = %result.user_id, email = %body.email, "Initial admin created via bootstrap");
+    tracing::info!(user_id = %user_id, email = %body.email, "Initial admin created via bootstrap");
 
     Ok(Json(SetupResponse {
-        user_id: result.user_id,
+        user_id,
         message: "Admin account created successfully.".to_string(),
     }))
 }
@@ -1294,7 +1290,9 @@ pub async fn cli_token(
         &state.config,
         &state.jwt_keys,
         &user_id_str,
-        extract_ip(&headers, Some(peer)).as_deref(),
+        AuditIp::resolve(&headers, Some(peer), &state.config.trusted_proxy_ips)
+            .0
+            .as_deref(),
         user_agent.as_deref(),
         auth_user.derived_mfa_authority(),
     )
@@ -1471,34 +1469,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_ip_from_x_forwarded_for() {
-        let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", "1.2.3.4, 5.6.7.8".parse().unwrap());
-        assert_eq!(extract_ip(&h, None), Some("1.2.3.4".to_string()));
-    }
-
-    #[test]
-    fn extract_ip_from_x_real_ip() {
-        let mut h = HeaderMap::new();
-        h.insert("x-real-ip", "10.0.0.1".parse().unwrap());
-        assert_eq!(extract_ip(&h, None), Some("10.0.0.1".to_string()));
-    }
-
-    #[test]
-    fn extract_ip_falls_back_to_peer() {
-        let peer = "192.168.1.1:8080".parse().ok();
-        assert_eq!(
-            extract_ip(&HeaderMap::new(), peer),
-            Some("192.168.1.1".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_ip_returns_none_when_nothing_available() {
-        assert_eq!(extract_ip(&HeaderMap::new(), None), None);
-    }
-
-    #[test]
     fn build_cookie_includes_all_attributes() {
         let c = build_cookie("name", "val", 3600, "/", true, Some(".example.com"));
         assert!(c.contains("name=val"));
@@ -1568,14 +1538,6 @@ mod tests {
         assert!(c.contains("Max-Age=0"));
         assert!(c.contains("SameSite=None"));
         assert!(c.contains("Domain=.example.com"));
-    }
-
-    #[test]
-    fn extract_ip_x_forwarded_for_takes_priority_over_real_ip() {
-        let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", "1.1.1.1".parse().unwrap());
-        h.insert("x-real-ip", "2.2.2.2".parse().unwrap());
-        assert_eq!(extract_ip(&h, None), Some("1.1.1.1".to_string()));
     }
 
     #[test]
@@ -1688,3 +1650,6 @@ fn auth_dto_debug_never_discloses_credentials_but_wire_format_is_preserved() {
         secret
     );
 }
+
+#[cfg(test)]
+mod setup_tests;

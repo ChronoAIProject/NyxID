@@ -84,6 +84,7 @@ pub enum Erasure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExclusionReason {
+    GuestPrivacy,
     SecretMaterial,
     TransientCoordination,
     ErasureBookkeeping,
@@ -460,11 +461,11 @@ pub static ENTRIES: &[Entry] = &[
     },
     Entry {
         collection: "assistant_agents",
-        owner: OwnerSelector::Fields(&["user_id"]),
+        owner: OwnerSelector::Fields(&["user_id", "org_user_ids", "org_maintainer_user_ids"]),
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "assistant_agents stores the person-owned assistant agents record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "Local cleanup deletes assistant_agents owned by the person and prunes the person's access-list entries from surviving specialists. Only the owner can export the agent.",
     },
     Entry {
         collection: "assistant_analytics_settings",
@@ -659,6 +660,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "assistant_group_requests stores the person-owned assistant group requests record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
+        collection: "assistant_group_tasks",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "assistant_group_tasks holds the personal group owner's task contract, due date and delivery receipts; user_id scopes the export and the complete record is removed during personal erasure.",
+    },
+    Entry {
         collection: "assistant_group_transfers",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::Retained(RetainedCategory::SharedAttribution),
@@ -809,6 +818,14 @@ pub static ENTRIES: &[Entry] = &[
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
         why: "assistant_skill_draft_attempts stores the person-owned assistant skill draft attempts record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+    },
+    Entry {
+        collection: "assistant_system_skills",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::Retained(RetainedCategory::SharedAttribution),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "assistant_system_skills is shared platform configuration for public packages. updated_by retains an opaque administrator UUID as shared attribution alongside the audited change.",
     },
     Entry {
         collection: "assistant_tool_results",
@@ -1296,6 +1313,62 @@ pub static ENTRIES: &[Entry] = &[
         why: "channel_event_logs is lifecycle data owned through channel_conversations; cleanup removes the child only after that parent is removed.",
     },
     Entry {
+        collection: "channel_guest_activation",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("platform rollout configuration"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "channel_guest_activation stores the platform-wide enable generation, fleet switch and administrator-selected bot IDs in one row. The pilot applies across accounts.",
+    },
+    Entry {
+        collection: "channel_guest_activation_fences",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("platform rollout write fences"),
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "channel_guest_activation_fences stores sixteen numeric stripes with the global activation epoch, enabled bit and a write-conflict nonce. Each stripe serves multiple installations.",
+    },
+    Entry {
+        collection: "channel_guest_personal_records",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::Domain(ErasureDomain::ChannelBots),
+        export: Export::Excluded(ExclusionReason::GuestPrivacy),
+        export_selector: ExportSelector::None,
+        why: "channel_guest_personal_records stores private titles and bodies for a verified channel guest. Its owner_id is the bot-scoped guest digest. Bot retirement and ownership transfer purge the dataset by bot and generation, with exact-grant cleanup for Meta. A bot owner’s account export has no authority over guest content.",
+    },
+    Entry {
+        collection: "channel_guest_policies",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::Domain(ErasureDomain::ChannelBots),
+        export: Export::Excluded(ExclusionReason::GuestPrivacy),
+        export_selector: ExportSelector::None,
+        why: "channel_guest_policies stores applied access rules by bot_id, including guest, room and record selectors. Retirement removes the policy and transfer clears the rules. The owner export reports the applied revision through channel_guest_setup.",
+    },
+    Entry {
+        collection: "channel_guest_setup",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("channels"),
+        export_selector: ExportSelector::Person("owner_id"),
+        why: "channel_guest_setup belongs to the bot owner. Its draft, prepared and applied settings can name other guests and maintainers. Local inventory removes owner rows. Account export includes only setup status, revisions and update time.",
+    },
+    Entry {
+        collection: "channel_guest_verified_observations",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::Domain(ErasureDomain::ChannelBots),
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "channel_guest_verified_observations records verified guest and room digests for one bot and ownership generation. Observations expire after 30 days and are purged on bot retirement, transfer or exact Meta grant erasure.",
+    },
+    Entry {
+        collection: "channel_guest_work_v1",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::Domain(ErasureDomain::ChannelBots),
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "channel_guest_work_v1 binds an admitted guest turn to its bot, source event, guest identity and authorization revisions for retry and delivery. Work expires after 30 days and is purged by turn.bot_id or the exact Meta grant.",
+    },
+    Entry {
         collection: "channel_meta_controls",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::Domain(ErasureDomain::ChannelBots),
@@ -1570,6 +1643,46 @@ pub static ENTRIES: &[Entry] = &[
         why: "durable_operation_grants is compacted by local::retain_settled_evidence after terminal execution; the original row is deleted and only opaque user_id, row identity and settlement reason remain in personal_erasure_local_receipts.",
     },
     Entry {
+        collection: "encryption_key_lifecycle",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("Deployment key lifecycle control"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "encryption_key_lifecycle stores deployment-wide enrollment proofs and the expected lifecycle revision.",
+    },
+    Entry {
+        collection: "encryption_key_dependencies",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("Deployment key lifecycle control"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "encryption_key_dependencies holds the recovery inventory and its current closure evidence.",
+    },
+    Entry {
+        collection: "encryption_key_evidence",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("Deployment key lifecycle control"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "encryption_key_evidence retains immutable admin-attributed lifecycle evidence across restore epochs.",
+    },
+    Entry {
+        collection: "encrypted_record_census_reports",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::Retained(RetainedCategory::ErasureBookkeeping),
+        export: Export::Excluded(ExclusionReason::ErasureBookkeeping),
+        export_selector: ExportSelector::None,
+        why: "encrypted_record_census_reports holds encrypted row receipts, findings and dated manifests for seven days.",
+    },
+    Entry {
+        collection: "encrypted_record_census_log",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::Retained(RetainedCategory::ErasureBookkeeping),
+        export: Export::Excluded(ExclusionReason::ErasureBookkeeping),
+        export_selector: ExportSelector::None,
+        why: "encrypted_record_census_log retains protected stream positions and document locators for replay. Its control records expire with the generation.",
+    },
+    Entry {
         collection: "encrypted_record_migration_findings",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::Retained(RetainedCategory::ErasureBookkeeping),
@@ -1664,6 +1777,14 @@ pub static ENTRIES: &[Entry] = &[
         export: Export::Excluded(ExclusionReason::NotPersonal),
         export_selector: ExportSelector::None,
         why: "groups is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
+    },
+    Entry {
+        collection: "image_publications",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "image_publications stores the conversation owner’s company image drafts and post receipts. The owner can export publication outcomes, and account erasure removes the local records.",
     },
     Entry {
         collection: "invite_codes",
@@ -1941,7 +2062,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Excluded(ExclusionReason::SecretMaterial),
         export_selector: ExportSelector::None,
-        why: "mcp_sessions stores the person-owned mcp sessions record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "mcp_sessions is removed by user_id, including absolute_expires_at and slot_recovery_revision. The session and its storage identity are excluded from export in both formats.",
     },
     Entry {
         collection: "mobile_social_deliveries",
@@ -1950,6 +2071,14 @@ pub static ENTRIES: &[Entry] = &[
         export: Export::Excluded(ExclusionReason::SecretMaterial),
         export_selector: ExportSelector::None,
         why: "mobile_social_deliveries holds a short-lived encrypted sign-in response. Account erasure deletes it by user_id.",
+    },
+    Entry {
+        collection: "social_invite_flows",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("pre-authentication flow with TTL"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "social_invite_flows binds a registration attempt to an invitation before the provider identifies a person.",
     },
     Entry {
         collection: "mobile_social_flows",
@@ -2249,11 +2378,15 @@ pub static ENTRIES: &[Entry] = &[
     },
     Entry {
         collection: "org_invites",
-        owner: OwnerSelector::Fields(&["created_by"]),
+        owner: OwnerSelector::Fields(&[
+            "created_by",
+            "targeted.issuer_id",
+            "targeted.recipient.user_id",
+        ]),
         erasure: Erasure::LocalInventory,
         export: Export::Section("account"),
         export_selector: ExportSelector::Person("redeemed_by"),
-        why: "org_invites stores the person-owned org invites record keyed by created_by; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "org_invites stores organization invitations. Local cleanup deletes pending invitations issued by a departing person or addressed to their account ID.",
     },
     Entry {
         collection: "org_memberships",
@@ -2278,6 +2411,18 @@ pub static ENTRIES: &[Entry] = &[
         export: Export::Excluded(ExclusionReason::RetainedRecord),
         export_selector: ExportSelector::None,
         why: "ownership_transfers stores shared ownership-transfer history; retention keeps opaque account ids while redacting human names; deletion retains this record for its documented lifecycle.",
+    },
+    Entry {
+        collection: "pending_ownership_transfers",
+        owner: OwnerSelector::Fields(&[
+            "actor_user_id",
+            "previous_owner_user_id",
+            "new_owner_user_id",
+        ]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "pending_ownership_transfers stores 24-hour proposals. Erasure deletes proposals involving the departing account. The completed receipt preserves attribution.",
     },
     Entry {
         collection: "permission_key_policies",
@@ -2935,7 +3080,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::NotPersonal("shared or coordination record"),
         export: Export::Excluded(ExclusionReason::NotPersonal),
         export_selector: ExportSelector::None,
-        why: "security_rollouts is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
+        why: "security_rollouts stores fleet coordination, including the MCP issuance fence revision and activation time. These rows contain no person or session identity.",
     },
     Entry {
         collection: "service_account_key_read_grants",
@@ -2963,11 +3108,11 @@ pub static ENTRIES: &[Entry] = &[
     },
     Entry {
         collection: "service_approval_configs",
-        owner: OwnerSelector::Fields(&["user_id"]),
+        owner: OwnerSelector::Fields(&["user_id", "approver_user_ids"]),
         erasure: Erasure::LocalInventory,
         export: Export::Section("services"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "service_approval_configs stores the person-owned service approval configs record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "Erasure deletes service_approval_configs by personal owner and prunes named approver IDs from organization policies, advancing the policy revision and grant cutoff.",
     },
     Entry {
         collection: "service_change_events",
@@ -3326,7 +3471,6 @@ pub(crate) const EXPORT_JOIN_INDEX_GAPS: &[(&str, &str)] = &[
 /// complete account export. Each addition is owned by its writer module.
 #[cfg(test)]
 pub(crate) const EXPORT_SELECTOR_INDEX_GAPS: &[(&str, &str)] = &[
-    ("assistant_attachments", "user_id"),
     ("assistant_checkpoints", "user_id"),
     ("assistant_group_requests", "actor_user_id"),
     ("org_channel_messages", "author_user_id"),
@@ -3338,6 +3482,9 @@ pub(crate) const EXPORT_SELECTOR_INDEX_GAPS: &[(&str, &str)] = &[
 /// blanket "one index per field" loop: existing indexes are reused whenever
 /// their first key covers the predicate.
 pub(crate) const OWNER_INDEX_GAPS: &[(&str, &str)] = &[
+    ("assistant_agents", "org_maintainer_user_ids"),
+    ("service_approval_configs", "approver_user_ids"),
+    ("assistant_agents", "org_user_ids"),
     ("assistant_group_mention_notifications", "user_id"),
     ("assistant_group_messages", "author_user_id"),
     ("assistant_group_messages", "user_id"),
@@ -3347,7 +3494,6 @@ pub(crate) const OWNER_INDEX_GAPS: &[(&str, &str)] = &[
     ("channel_email_batches", "user_id"),
     ("channel_email_receipts", "user_id"),
     ("channel_email_sends", "user_id"),
-    ("channel_reply_deliveries", "user_id"),
     ("nyxbot_events", "user_id"),
     ("refresh_tokens", "user_id"),
     ("service_change_events", "actor.person_id"),
@@ -3484,11 +3630,6 @@ const OWNER_INDEX_BOUNDED: &[(&str, &str, OwnerIndexBoundedReason)] = &[
         "assistant_skill_draft_attempts",
         "user_id",
         OwnerIndexBoundedReason::ShortTtl,
-    ),
-    (
-        "assistant_voice_announcements",
-        "user_id",
-        OwnerIndexBoundedReason::SmallOrResourceBounded,
     ),
     (
         "assistant_voice_windows",
@@ -4862,6 +5003,24 @@ mod tests {
         let db =
             crate::test_utils::connect_transaction_test_database("privacy_startup_indexes").await;
         crate::db::ensure_indexes(&db).await.unwrap();
+        // A prior local task-proposal draft has an owner-first pending-only
+        // index. Keep it while still installing broad owner/export coverage.
+        db.collection::<bson::Document>("assistant_group_messages")
+            .create_index(
+                mongodb::IndexModel::builder()
+                    .keys(bson::doc! {"user_id":1,"group_id":1,"seq":-1})
+                    .options(
+                        mongodb::options::IndexOptions::builder()
+                            .name("group_task_pending_proposals".to_owned())
+                            .partial_filter_expression(
+                                bson::doc! {"task_proposal.status":"pending"},
+                            )
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await
+            .unwrap();
         crate::services::personal_erasure_service::ensure_startup_indexes(&db)
             .await
             .unwrap_or_else(|error| panic!("startup indexes: {error}"));
@@ -4871,6 +5030,17 @@ mod tests {
             .unwrap_or_else(|error| panic!("startup indexes second run: {error}"));
         assert_owner_prefix_coverage(&db).await;
         export_index_coverage::assert_export_prefix_coverage(&db).await;
+        let messages = index_snapshot(&db).await;
+        for name in [
+            "group_task_pending_proposals",
+            "group_task_pending_proposals_by_group",
+        ] {
+            assert!(
+                messages["assistant_group_messages"]
+                    .iter()
+                    .any(|index| { index.get_str("name") == Ok(name) })
+            );
+        }
     }
 
     #[tokio::test]

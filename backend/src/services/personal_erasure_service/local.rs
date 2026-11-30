@@ -10,7 +10,7 @@ const PAGE: i64 = 32;
 
 /// Bump only when the local inventory gains coverage. `INVENTORY_VERSION` is
 /// the durable domain shape and intentionally remains unchanged for old jobs.
-pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 5;
+pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 6;
 
 pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     use crate::models as m;
@@ -40,6 +40,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner,"kind":"oauth_issuance","status":"complete",
             "reason":{"$in":["credential_installed","protocol_no_issuance"]},
             "capability_encrypted":{"$exists":false},"completion_basis":{"$exists":false}},
+        ),
+        (
+            m::channel_guest_setup::GuestSetup::COLLECTION_NAME,
+            doc! {"owner_id":owner},
         ),
         (m::channel_message::COLLECTION_NAME, doc! {"user_id":owner}),
         (
@@ -135,6 +139,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"approved_user_id":owner},
         ),
         (
+            m::ownership_transfer::PENDING_COLLECTION_NAME,
+            doc! {"$or":[{"actor_user_id":owner},{"previous_owner_user_id":owner},{"new_owner_user_id":owner}]},
+        ),
+        (
             m::oracle_session::COLLECTION_NAME,
             doc! {"owner_user_id":owner},
         ),
@@ -146,7 +154,7 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         // its org is retained, as are redeemed attribution/audit records.
         (
             m::org_invite::COLLECTION_NAME,
-            doc! {"created_by":owner,"redeemed_at":bson::Bson::Null},
+            doc! {"$or":[{"created_by":owner},{"targeted.issuer_id":owner},{"targeted.recipient.user_id":owner}],"redeemed_at":bson::Bson::Null},
         ),
         (
             m::assistant_group::REQUESTS_COLLECTION_NAME,
@@ -246,6 +254,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"$or":[{"user_id":owner},{"actor_id":owner}]},
         ),
         (m::lark_base_write::COLLECTION_NAME, doc! {"user_id":owner}),
+        (
+            m::image_publication::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
         (
             m::lark_base_write_photo::COLLECTION_NAME,
             doc! {"user_id":owner},
@@ -401,6 +413,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner},
         ),
         (
+            m::assistant_group_task::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
+        (
             m::assistant_group_collaboration::READ_STATES,
             doc! {"user_id":owner},
         ),
@@ -538,10 +554,20 @@ pub(crate) fn inventory_owner_fields(
     }
 
     let mut fields = std::collections::BTreeMap::new();
-    for (collection, filter) in inventory(owner) {
+    let acl_filter = super::super::org_agent_service::member_list_filter(owner);
+    for (collection, filter) in inventory(owner).into_iter().chain([
+        (crate::models::assistant_agent::COLLECTION_NAME, acl_filter),
+        (
+            crate::models::service_approval_config::COLLECTION_NAME,
+            super::super::org_service_approvers::member_list_filter(owner),
+        ),
+    ]) {
         let mut row = std::collections::BTreeSet::new();
         collect(&bson::Bson::Document(filter), None, owner, &mut row);
-        fields.insert(collection, row);
+        fields
+            .entry(collection)
+            .or_insert_with(std::collections::BTreeSet::new)
+            .extend(row);
     }
     fields
 }
@@ -1198,7 +1224,27 @@ pub(super) async fn pass(state: &crate::AppState, job: &PersonalErasureJob) -> A
     if !clear {
         return Ok(false);
     }
-    if redact_shared(&db, &job.user_id).await? {
+    if redact_page(
+        &db,
+        &job.user_id,
+        crate::models::service_approval_config::COLLECTION_NAME,
+        super::super::org_service_approvers::member_list_filter(&job.user_id),
+        super::super::org_service_approvers::prune_update(&job.user_id),
+    )
+    .await?
+    {
+        return Ok(false);
+    }
+    if redact_page(
+        &db,
+        &job.user_id,
+        crate::models::assistant_agent::COLLECTION_NAME,
+        super::super::org_agent_service::member_list_filter(&job.user_id),
+        super::super::org_agent_service::prune_member_update(&job.user_id),
+    )
+    .await?
+        || redact_shared(&db, &job.user_id).await?
+    {
         return Ok(false);
     }
     if super::super::collaboration_group_service::cleanup::erase_person(&db, &job.user_id).await? {
@@ -1441,7 +1487,8 @@ pub(super) async fn source(db: &Database, job: &PersonalErasureJob) -> AppResult
     let result:AppResult<bool>=async {
         if !remote_cleanup_clear(db,&job.user_id,&mut tx).await? {return Ok(false);}
         if db.collection::<Document>(provider::EFFECTS).find_one(doc! {"user_id":&job.user_id,"$or":[{"status":{"$ne":"complete"}},{"capability_encrypted":{"$exists":true}}]}).session(&mut tx).await?.is_some() {return Ok(false);}
-        for (collection,filter) in inventory(&job.user_id) {
+        let acl_filter = super::super::org_agent_service::member_list_filter(&job.user_id);
+        for (collection,filter) in inventory(&job.user_id).into_iter().chain([(crate::models::assistant_agent::COLLECTION_NAME, acl_filter)]) {
             if db.collection::<Document>(collection).find_one(filter).projection(doc! {"_id":1}).session(&mut tx).await?.is_some() {return Ok(false);}
         }
         for spec in super::super::personal_data_registry::ATTRIBUTIONS {

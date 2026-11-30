@@ -1,3 +1,4 @@
+use crate::crypto::record_field;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -112,17 +113,10 @@ async fn encrypt_signing_secret(
     owner: &str,
     secret: &[u8],
 ) -> AppResult<Vec<u8>> {
-    if keys.contextual_record_writes() {
-        keys.encrypt_record(
-            secret,
-            &RecordContext::new(NODES, node_id, owner, SIGNING_SECRET_FIELD)?,
-        )
-        .await
-    } else {
-        // Preserve the historical encrypted bytes/decoder contract while
-        // compatible readers are staged. No contextual marker is written.
-        keys.encrypt(secret).await
-    }
+    record_field::encrypt_with_context(keys, secret, || {
+        RecordContext::new(NODES, node_id, owner, SIGNING_SECRET_FIELD)
+    })
+    .await
 }
 
 async fn decrypt_signing_secret(
@@ -133,23 +127,17 @@ async fn decrypt_signing_secret(
         .signing_secret_encrypted
         .as_deref()
         .ok_or_else(|| AppError::NodeOffline("Node is missing its signing secret".into()))?;
-    match node.signing_secret_context_version {
-        // Exact legacy decode; random v0 nonces may start with any magic bytes.
-        None if keys.allow_legacy_record_reads() => keys.decrypt(ciphertext).await,
-        None => Err(AppError::Internal(
-            "Legacy node secret reads are disabled".into(),
-        )),
-        Some(SIGNING_SECRET_CONTEXT_VERSION) => {
-            keys.decrypt_record(
-                ciphertext,
-                &RecordContext::new(NODES, &node.id, &node.user_id, SIGNING_SECRET_FIELD)?,
-            )
-            .await
-        }
-        Some(_) => Err(AppError::Internal(
-            "Unsupported node secret storage version".into(),
-        )),
-    }
+    record_field::decrypt_with_context(
+        keys,
+        ciphertext,
+        node.signing_secret_context_version,
+        || RecordContext::new(NODES, &node.id, &node.user_id, SIGNING_SECRET_FIELD),
+        || match node.signing_secret_context_version {
+            None => AppError::Internal("Legacy node secret reads are disabled".into()),
+            Some(_) => AppError::Internal("Unsupported node secret storage version".into()),
+        },
+    )
+    .await
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1528,12 +1516,20 @@ fn decode_node_signing_secret(
 }
 
 fn validate_node_signing_secret(bytes: &[u8], node: &Node) -> AppResult<Zeroizing<Vec<u8>>> {
-    let decoded = decode_node_signing_secret(bytes, &node.id)?;
+    validate_signing_secret_hash(bytes, &node.id, &node.signing_secret_hash)
+}
+
+pub(super) fn validate_signing_secret_hash(
+    bytes: &[u8],
+    id: &str,
+    hash: &str,
+) -> AppResult<Zeroizing<Vec<u8>>> {
+    let decoded = decode_node_signing_secret(bytes, id)?;
     let encoded = std::str::from_utf8(bytes)
         .map_err(|_| AppError::Internal("Invalid node signing secret encoding".into()))?;
     // The legacy hash authenticates the EXACT hex text, not the decoded bytes.
     // Storage-only migration preserves that historical contract.
-    if hash_token(encoded) != node.signing_secret_hash {
+    if hash_token(encoded) != hash {
         return Err(AppError::Internal(
             "Node signing secret hash mismatch".into(),
         ));
@@ -2732,6 +2728,7 @@ mod tests {
         let access = OwnerAccess::AsOrgAdmin {
             org_user_id: "org-1".to_string(),
             membership_id: "m-1".to_string(),
+            eligibility_revision: 0,
             allowed_service_ids: None,
         };
         assert!(node_access_can_read(&access));
@@ -2742,6 +2739,7 @@ mod tests {
         let access = OwnerAccess::AsOrgMember {
             org_user_id: "org-1".to_string(),
             membership_id: "m-1".to_string(),
+            eligibility_revision: 0,
             role: OrgRole::Member,
             allowed_service_ids: None,
         };
@@ -2753,6 +2751,7 @@ mod tests {
         let access = OwnerAccess::AsOrgMember {
             org_user_id: "org-1".to_string(),
             membership_id: "m-1".to_string(),
+            eligibility_revision: 0,
             role: OrgRole::Viewer,
             allowed_service_ids: None,
         };

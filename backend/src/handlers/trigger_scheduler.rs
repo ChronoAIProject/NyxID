@@ -37,7 +37,12 @@ pub(crate) async fn tick(state: &AppState) -> AppResult<usize> {
     let Some(_pass) = state.shutdown.background() else {
         return Ok(0);
     };
-    let due = schedules::due(&state.db, Utc::now()).await?;
+    let now = Utc::now();
+    let (mut due, group_tasks) = tokio::try_join!(
+        schedules::due(&state.db, now),
+        schedules::due_group_tasks(&state.db, now),
+    )?;
+    due.extend(group_tasks);
     let count = due.len();
     crate::services::job_health::checkpoint(true);
     // Bounded concurrency lets a slow recipient use its own lease without
@@ -115,6 +120,9 @@ fn recheck_at(run: &TriggerRun, job: &Document) -> chrono::DateTime<Utc> {
 }
 
 async fn run_job_once(state: &AppState, job: &Document) -> AppResult<()> {
+    if job.get_str("kind").ok() == Some(crate::services::assistant_group_task::JOB_KIND) {
+        return Box::pin(super::assistant_group_task_worker::run(state, job)).await;
+    }
     if job.get_str("kind").ok() == Some("pause_notice") {
         return deliver_pause_notice(state, job).await;
     }
@@ -223,7 +231,10 @@ async fn run_job_once(state: &AppState, job: &Document) -> AppResult<()> {
     if run.outcome != RunOutcome::Pending && !continuation {
         return schedules::reschedule(&state.db, job, None).await;
     }
-    if matches!(run.reason.as_deref(), Some("overlap_skip" | "queue_full")) {
+    if matches!(
+        run.reason.as_deref(),
+        Some("overlap_skip" | "queue_full" | "target_unavailable")
+    ) {
         return schedules::finish_claimed(
             &state.db,
             job,
@@ -394,7 +405,36 @@ async fn run_job_once(state: &AppState, job: &Document) -> AppResult<()> {
         return deliver_existing(state, job, &run, &trigger).await;
     };
     let agent = match team::agent(&state.db, &run.user_id, agent_id).await {
-        Ok(agent) if agent.destroyed_at.is_none() => agent,
+        Ok(agent) if agent.org_use_revision != run.member_use.org_use_revision => {
+            return schedules::finish_claimed(
+                &state.db,
+                job,
+                id,
+                RunOutcome::Skipped,
+                Some("target_unavailable"),
+                &state.config.frontend_url,
+            )
+            .await;
+        }
+        Ok(agent) if agent.destroyed_at.is_none() => {
+            match crate::services::org_agent_service::require_use(&state.db, &run.user_id, &agent)
+                .await
+            {
+                Ok(()) => agent,
+                Err(e) if e.is_forbidden() || matches!(e, AppError::NotFound(_)) => {
+                    return schedules::finish_claimed(
+                        &state.db,
+                        job,
+                        id,
+                        RunOutcome::Skipped,
+                        Some("target_unavailable"),
+                        &state.config.frontend_url,
+                    )
+                    .await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         Ok(_) | Err(AppError::NotFound(_)) => {
             schedules::pause_target(&state.db, &trigger, "target_unavailable").await?;
             return schedules::finish_claimed(
@@ -766,6 +806,7 @@ async fn deliver_existing(
                     &claim,
                     "",
                     &admission_run.id,
+                    Default::default(),
                     session,
                 )
                 .await,
@@ -861,6 +902,44 @@ pub(super) async fn settle_result(
     error: Option<&str>,
 ) -> AppResult<()> {
     use futures::TryStreamExt;
+    if let Some(org) = row.agent_owner_id.as_deref().filter(|o| *o != row.user_id)
+        && !row.shared_agent_thread
+        && row.collaboration.is_none()
+    {
+        let allowed = match team::agent(
+            &state.db,
+            &row.user_id,
+            row.agent_id
+                .as_deref()
+                .ok_or(AppError::AssistantTurnRequired)?,
+        )
+        .await
+        {
+            Ok(agent) => {
+                let acl = crate::services::org_agent_service::access(&state.db, &row.user_id, org)
+                    .await?;
+                agent.user_id == org
+                    && agent.member_use(acl.eligibility_revision()) == run.member_use
+                    && crate::services::org_agent_service::specialist_rights(
+                        &row.user_id,
+                        &agent,
+                        &acl,
+                    )
+                    .can_use
+            }
+            Err(AppError::NotFound(_)) => false,
+            Err(error) => return Err(error),
+        };
+        if !allowed {
+            return schedules::finish_thread_result(
+                &state.db,
+                run,
+                Some("target_unavailable"),
+                &state.config.frontend_url,
+            )
+            .await;
+        }
+    }
     if error.is_none() {
         let cards: Vec<crate::models::assistant_acknowledgement::AssistantAcknowledgement> = state
             .db

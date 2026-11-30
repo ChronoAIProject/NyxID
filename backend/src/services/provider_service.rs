@@ -4926,17 +4926,17 @@ const DEFAULT_SERVICE_SEEDS: &[DefaultServiceSeed] = &[
         service_auth_method: None,
         service_auth_key_name: None,
         description: Some(
-            "LinkedIn profile and publishing tools for AI agents. Read the connected member profile and create posts with explicit approval.",
+            "LinkedIn profile, member text posting and company image publishing tools for AI agents. Company images are prepared, reviewed and explicitly approved in the originating NyxBot chat.",
         ),
         default_request_headers: Some(LINKEDIN_DEFAULT_HEADERS),
         service_category: "connection",
         requires_user_credential: true,
         homepage_url: Some("https://www.linkedin.com"),
         auth_notes: Some(
-            "Connect a LinkedIn account using your LinkedIn developer app. The profile tool uses OpenID Connect scopes; publishing also requires the w_member_social permission.",
+            "Use OpenID Connect scopes for profile reads and w_member_social for member text posts. Company image publishing requires a BYO LinkedIn app with Community Management approval and w_organization_social; optional post verification needs r_organization_social. NyxID first-party OAuth retains its restricted scope allowlist.",
         ),
         known_limitations: Some(
-            "LinkedIn may require app review and product approval before publishing permissions are granted. Only the hosted profile and post operations are typed; other LinkedIn APIs remain available through the generic proxy.",
+            "LinkedIn app review, product access and company-page authority govern organization publishing. The managed image tool is restricted to eligible live owner chats with server-held BYO bearer credentials; it always asks for publication approval. Readback permission is optional: a creation receipt can remain unverified. Mounted text and analytics operations are preserved.",
         ),
     },
     DefaultServiceSeed {
@@ -6634,10 +6634,13 @@ pub async fn seed_default_services(
         #[cfg(test)]
         super::startup_seed_tests::missing(db, "service", seed.service_slug).await;
 
-        // Create an empty encrypted credential (field is required)
-        let empty_credential = encryption_keys.encrypt(b"").await?;
-
         let service_id = Uuid::new_v4().to_string();
+        let empty_credential = super::catalog_credential_record_service::empty_credential(
+            encryption_keys,
+            &service_id,
+            "system",
+        )
+        .await?;
         let is_llm_service = seed.service_slug.starts_with("llm-");
         let description = seed.description.map(String::from).unwrap_or_else(|| {
             if is_llm_service {
@@ -8364,6 +8367,7 @@ pub async fn delete_provider(db: &mongodb::Database, provider_id: &str) -> AppRe
 
 #[cfg(test)]
 mod tests {
+    use crate::services::credential_record_service::fixtures;
     fn reconcile_seeded_headers(
         stored: Option<&[DefaultRequestHeader]>,
         seeded: &[SeededHeader],
@@ -11980,8 +11984,6 @@ mod tests {
         let providers = db.collection::<ProviderConfig>(COLLECTION_NAME);
         let services = db.collection::<DownstreamService>(DOWNSTREAM_SERVICES);
         let requirements = db.collection::<ServiceProviderRequirement>(REQUIREMENTS);
-        let client_id = enc.encrypt(b"configured-cloud-client").await.unwrap();
-        let client_secret = enc.encrypt(b"configured-cloud-secret").await.unwrap();
         let mut identities = Vec::new();
         for (slug, service_slug) in [
             ("cloudflare", "api-cloudflare"),
@@ -12012,7 +12014,26 @@ mod tests {
             assert_eq!(requirement.injection_method, "bearer");
             assert_eq!(requirement.injection_key.as_deref(), Some("Authorization"));
             assert!(crate::services::catalog_spec_registry::spec_for_slug(service_slug).is_some());
-            identities.push((slug, provider.id.clone(), service_slug, service.id));
+            let client_id = fixtures::provider(
+                &provider.id,
+                "client_id_encrypted",
+                b"configured-cloud-client",
+            )
+            .await;
+            let client_secret = fixtures::provider(
+                &provider.id,
+                "client_secret_encrypted",
+                b"configured-cloud-secret",
+            )
+            .await;
+            identities.push((
+                slug,
+                provider.id.clone(),
+                service_slug,
+                service.id,
+                client_id.clone(),
+                client_secret.clone(),
+            ));
             provider.credential_mode = "admin".into();
             provider.client_id_encrypted = Some(client_id.clone());
             provider.client_secret_encrypted = Some(client_secret.clone());
@@ -12026,14 +12047,16 @@ mod tests {
         for _ in 0..2 {
             super::seed_default_providers(&db, &enc).await.unwrap();
             super::seed_default_services(&db, &enc).await.unwrap();
-            for (slug, provider_id, service_slug, service_id) in &identities {
+            for (slug, provider_id, service_slug, service_id, client_id, client_secret) in
+                &identities
+            {
                 let provider = super::get_provider_by_slug(&db, slug).await.unwrap();
                 assert_eq!(&provider.id, provider_id);
                 assert_eq!(provider.credential_mode, "admin");
-                assert_eq!(provider.client_id_encrypted.as_ref(), Some(&client_id));
+                assert_eq!(provider.client_id_encrypted.as_ref(), Some(client_id));
                 assert_eq!(
                     provider.client_secret_encrypted.as_ref(),
-                    Some(&client_secret)
+                    Some(client_secret)
                 );
                 let service = services
                     .find_one(doc! { "slug": *service_slug })
@@ -13187,8 +13210,14 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let client_id = enc.encrypt(b"shared-google-client").await.unwrap();
-        let secret = enc.encrypt(b"shared-google-secret").await.unwrap();
+        let client_id =
+            fixtures::provider(&provider.id, "client_id_encrypted", b"shared-google-client").await;
+        let secret = fixtures::provider(
+            &provider.id,
+            "client_secret_encrypted",
+            b"shared-google-secret",
+        )
+        .await;
         providers.update_one(doc! { "_id": &provider.id }, doc! { "$set": {
             "client_id_encrypted": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: client_id.clone() },
             "client_secret_encrypted": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: secret.clone() },

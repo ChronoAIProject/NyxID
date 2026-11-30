@@ -13,6 +13,7 @@ pub(super) async fn require_approval(f: &Fixture, service: &str) {
         .insert_one(ServiceApprovalConfig {
             disabled: false,
             grant_expiry_days: None,
+            approvers: Default::default(),
             id: Uuid::new_v4().to_string(),
             user_id: f.owner.clone(),
             service_id: service.into(),

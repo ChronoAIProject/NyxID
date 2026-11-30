@@ -1360,6 +1360,7 @@ pub(crate) async fn authorize_ssh_access_for_connection(
         // SSH services are not auto-provisioned today, so there is no
         // auto-connected source to exempt from the global fallback here.
         false,
+        connection.map(|c| c.id.as_str()),
         auth_user.assistant_chat.as_deref(),
         auth_user.api_key_id.as_deref(),
     )
@@ -1402,6 +1403,7 @@ pub(crate) async fn authorize_ssh_access_for_connection(
     );
     request_operation.fresh_decision = pending.resolution.fresh_decision;
     request_operation.caller_api_key_id = auth_user.api_key_id.clone();
+    request_operation.org_policy = pending.resolution.policy_stamp();
     request_operation.assistant_group = crate::services::org_group_service::approval_binding(
         &state.db,
         auth_user.assistant_group_id.as_deref(),

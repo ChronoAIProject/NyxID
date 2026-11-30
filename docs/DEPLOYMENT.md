@@ -357,7 +357,8 @@ The **frontend Dockerfile** (`frontend/Dockerfile`) uses a two-stage build:
 2. Unprivileged nginx 1.27 runtime with a validating Python origin/policy renderer
 
 The frontend nginx config (`frontend/nginx.conf.template`) handles:
-- SPA fallback (`try_files $uri /index.html`)
+- Generated public routes serve prerendered HTML; explicit app routes serve the
+  internal `app.html` shell. Unknown routes and raw `/index.html` return 404.
 - Reverse proxy for `/api`, `/oauth`, `/.well-known`, `/health` to the backend
 - Gzip compression and cache headers for hashed assets
 - Response-specific enforcing CSP and complete security headers on every location
@@ -374,7 +375,8 @@ background check within that ten-minute window.
 Frontend metadata is authoritative because frontend and backend images can roll
 independently. Two consecutive observations of a different frontend build stage
 its initial JavaScript and CSS in the browser cache, without executing scripts,
-attaching styles, or remounting the running application. The served `index.html`
+attaching styles, or remounting the running application. The application shell
+served at `/assistant`
 must also identify that build before it is considered ready.
 
 Confirmed updates are saved in a Zustand store persisted to local storage, with
@@ -1375,10 +1377,11 @@ NyxID ships without a default admin account. You must create the first admin usi
 
 ### Option 1: Bootstrap Endpoint (Recommended for First Deploy)
 
-When the database is empty (zero users), NyxID exposes a one-time setup endpoint:
+Before starting the server, configure a random `NYXID_ADMIN_SETUP_SECRET` on each replica. On an empty deployment, route setup traffic only to upgraded replicas. Earlier releases accept setup without this credential. Export the same value in the operator shell for the request below.
 
 ```bash
 curl -X POST http://localhost:3001/api/v1/auth/setup \
+  -H "Authorization: Bearer ${NYXID_ADMIN_SETUP_SECRET}" \
   -H "Content-Type: application/json" \
   -d '{
     "email": "admin@example.com",

@@ -6,6 +6,7 @@ impl AppError {
     pub(crate) fn counts_for_refusal_throttle(&self) -> bool {
         let counted = match self {
             Self::BadRequest(_)
+            | Self::CmaJsonContentTypeRequired
             | Self::CredentialUnavailable(_)
             | Self::RequestBodyTooLarge { .. }
             | Self::Forbidden(_)
@@ -65,12 +66,16 @@ impl AppError {
             | Self::ServicePoolSlugTaken(_)
             | Self::ServicePoolMemberInvalid(_)
             | Self::AnonymousIncompatibleBilling(_) => true,
-            Self::InvocationDiagnostic { source, .. } => source.counts_for_refusal_throttle(),
+            Self::OperationScope { source, .. } | Self::InvocationDiagnostic { source, .. } => {
+                source.counts_for_refusal_throttle()
+            }
             Self::Unauthorized(_)
             | Self::OAuthAuthorityUnavailable
             | Self::SkillRead(_)
             | Self::AssistantMissingAccess(_)
             | Self::Conflict(_)
+            | Self::CmaSandboxSlotOccupied { .. }
+            | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. }
             | Self::AssistantTurnActive
             | Self::VoiceQueueFull
@@ -85,6 +90,7 @@ impl AppError {
             | Self::BillingRecoveryFailed { .. }
             | Self::VoiceStartFailed(_)
             | Self::AssistantTurnRequired
+            | Self::OrgAgentAccessAuthoringUnavailable
             | Self::AssistantModelAuthorityChanged
             | Self::GrantCascadeConfirmationRequired(_)
             | Self::RateLimited
@@ -138,6 +144,7 @@ impl AppError {
             | Self::NodeOffline(_)
             | Self::NodeProxyTimeout
             | Self::NodeCredentialMissing(_)
+            | Self::NodeCredentialDestinationMismatch
             | Self::NodeHttpSignatureUnsupported
             | Self::WorkspaceDestinationsNotActivated
             | Self::WsProxyDownstream(_)
@@ -324,6 +331,7 @@ mod tests {
             AppError::NodeProxyTimeout,
             AppError::NodeCredentialMissing("synthetic".into()),
             AppError::NodeHttpSignatureUnsupported,
+            AppError::NodeCredentialDestinationMismatch,
             AppError::WorkspaceDestinationsNotActivated,
             AppError::WsProxyDownstream("synthetic".into()),
             AppError::ClientDisconnected,

@@ -1,16 +1,26 @@
 import type { ReactNode } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render as renderView, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { AddRouteDialog, ChannelBotDetailPage } from "./channel-bot-detail";
 
-const { refetch, apiKeys, queryState, create, verify, botFixture } = vi.hoisted(() => ({
+function render(element: React.ReactElement) {
+  const client = new QueryClient();
+  client.setQueryData(["channel-guest-setup", "bot", false], { available: false, enabled: false, bot_revision: 0 });
+  return renderView(element, {
+    wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+  });
+}
+
+const { refetch, apiKeys, queryState, create, verify, botFixture, health } = vi.hoisted(() => ({
+  health: vi.fn(),
   refetch: vi.fn(),
   apiKeys: vi.fn(),
-  queryState: { error: null as Error | null },
+  queryState: { error: null as Error | null, routes: [] as Record<string, unknown>[] },
   create: vi.fn(),
   verify: vi.fn(),
-  botFixture: { platform: "lark", owner: "org-1", status: "active" },
+  botFixture: { platform: "lark", owner: "org-1", status: "active", role: "member" },
 }));
 vi.mock("@/hooks/use-api-keys", () => ({
   useApiKeys: (scope: unknown) => {
@@ -19,7 +29,7 @@ vi.mock("@/hooks/use-api-keys", () => ({
   },
 }));
 vi.mock("@/hooks/use-channel-conversations", () => ({
-  useChannelConversations: () => ({ data: [] }),
+  useChannelConversations: () => ({ data: queryState.routes }),
   useDeleteChannelConversation: () => ({ mutateAsync: vi.fn() }),
   useCreateChannelConversation: () => ({ mutate: create, isPending: false }),
 }));
@@ -30,8 +40,17 @@ vi.mock("@/components/layout/dashboard-layout", () => ({
 beforeEach(() => {
   vi.clearAllMocks();
   queryState.error = null;
-  Object.assign(botFixture, { platform: "lark", owner: "org-1", status: "active" });
+  queryState.routes = [];
+  Object.assign(botFixture, { platform: "lark", owner: "org-1", status: "active", role: "member" });
   verify.mockReset().mockReturnValue({ mutateAsync: vi.fn() });
+  health.mockReturnValue({ data: {
+    platform: botFixture.platform, recommended_action: "verify",
+    recommended_action_text: "Check the destination of this group’s route in Conversation Routes.",
+    can_write: false,
+    diagnostics: {
+      last_inbound_outcome: { code: "telegram_group_route_outside_source", at: "2026-11-27T07:42:56Z" },
+    },
+  } });
 });
 
 it("loads the bot owner's keys and disables submission with no eligible keys", () => {
@@ -118,7 +137,7 @@ vi.mock("@tanstack/react-router", () => ({
   Link: ({ children }: { children: ReactNode }) => <>{children}</>,
 }));
 vi.mock("@/hooks/use-orgs", () => ({
-  useOrgs: () => ({ data: [{ id: "org-1", display_name: "Team", your_role: "member" }] }),
+  useOrgs: () => ({ data: [{ id: "org-1", display_name: "Team", your_role: botFixture.role }] }),
 }));
 vi.mock("@/stores/auth-store", () => ({
   useAuthStore: (select: (state: { user: { id: string } }) => unknown) => select({ user: { id: "member" } }),
@@ -130,6 +149,8 @@ vi.mock("@/hooks/use-channel-bots", () => ({
     status: botFixture.status, platform_bot_username: "team_helper", conversations_count: 7,
     setup_instructions: ["Existing admin setup details"],
   }, isLoading: false }),
+  useChannelBotHealth: (id: string) => health(id),
+  useResubscribeChannelBot: () => ({}),
   useDeleteChannelBot: () => ({ mutateAsync: vi.fn() }),
   useVerifyChannelBot: () => verify(),
   useUpdateChannelBot: () => ({ mutateAsync: vi.fn() }),
@@ -137,14 +158,12 @@ vi.mock("@/hooks/use-channel-bots", () => ({
 vi.mock("@/hooks/use-channel-activities", () => ({
   useChannelActivities: () => ({ data: undefined }),
 }));
-vi.mock("@/components/channels/channel-bot-health-card", () => ({
-  ChannelBotHealthCard: () => <p>Bot health</p>,
-}));
+
 
 it("uses membership for read-only settings with main's detail response and no can_write field", () => {
   render(<ChannelBotDetailPage />);
   expect(screen.getByText("An organization admin can change these settings.")).toBeVisible();
-  expect(screen.getByText("Bot health")).toBeVisible();
+  expect(screen.getByRole("region", { name: "Channel health" })).toBeVisible();
   expect(apiKeys).toHaveBeenCalledWith({ orgId: "org-1", enabled: false });
   expect(screen.queryByRole("button", { name: /Delete Bot|Add Route|Verify/i })).not.toBeInTheDocument();
 });
@@ -165,6 +184,32 @@ it.each([
   fireEvent.click(screen.getByRole("button", { name: "Verify Bot" }));
   await waitFor(() => expect(success).toHaveBeenCalledWith(message));
   expect(screen.getByText(message)).toBeVisible();
+});
+
+
+it.each(["telegram", "telegram-new"])("shows connection health to the personal owner for %s", (platform) => {
+  Object.assign(botFixture, { platform, owner: "member" });
+  render(<ChannelBotDetailPage />);
+  expect(health).toHaveBeenCalledWith("org-bot");
+  expect(screen.getByText("Needs attention")).toBeVisible();
+  expect(screen.getByText("Last inbound outcome")).toBeVisible();
+  expect(screen.getByText(/telegram_group_route_outside_source at/)).toBeVisible();
+  expect(screen.getByText("Check the destination of this group’s route in Conversation Routes.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Verify Bot" })).toBeVisible();
+});
+
+it("shows an org admin the route warning in both route layouts before inbound traffic", () => {
+  Object.assign(botFixture, { platform: "telegram", role: "admin" });
+  queryState.routes = [{
+    id: "group-route", platform_conversation_id: "-100200", platform_conversation_type: "group",
+    is_active: true, agent_api_key_id: "gateway-key", route_warning: "telegram_group_route_outside_source",
+  }];
+  health.mockReturnValue({ data: { platform: "telegram", can_write: true,
+    recommended_action: "none", recommended_action_text: "Webhook registered.", diagnostics: {} } });
+  render(<ChannelBotDetailPage />);
+  expect(screen.getAllByText("Outside the connected NyxBot source")).toHaveLength(2);
+  expect(screen.getByRole("region", { name: "Channel health" })).toBeVisible();
+  expect(screen.queryByText("Last inbound outcome")).toBeNull();
 });
 
 vi.mock("@/components/channels/meta-customer-setup", () => ({ MetaCustomerSetup: () => null }));

@@ -1,6 +1,7 @@
 //! Exact field identities shared by credential readers, revocation preparation
 //! and storage migration. Callers supply trusted record/owner identities after
 //! their ordinary ACL checks; no identity comes from the envelope header.
+use crate::crypto::record_field;
 use crate::{
     crypto::aes::{EncryptionKeys, RecordContext},
     errors::{AppError, AppResult},
@@ -105,17 +106,15 @@ impl<'a> CredentialRecord<'a> {
             if !fields(self.collection)?.contains(&field) {
                 return Err(invalid());
             }
-            match self.versions.get(field) {
-                Some(3) => {
-                    keys.decrypt_record(
-                        ciphertext,
-                        &RecordContext::new(self.collection, self.id, self.owner, &[field])?,
-                    )
-                    .await
-                }
-                None if keys.allow_legacy_record_reads() => keys.decrypt(ciphertext).await,
-                _ => Err(invalid()),
-            }
+            let path = [field];
+            record_field::decrypt_with_context(
+                keys,
+                ciphertext,
+                self.versions.get(field).copied().map(u32::from),
+                || RecordContext::new(self.collection, self.id, self.owner, &path),
+                invalid,
+            )
+            .await
         })
     }
     pub(crate) async fn text(
@@ -144,15 +143,11 @@ pub(crate) async fn encrypt(
     if !fields(collection)?.contains(&field) {
         return Err(invalid());
     }
-    if keys.contextual_record_writes() {
-        keys.encrypt_record(
-            plaintext,
-            &RecordContext::new(collection, id, owner, &[field])?,
-        )
-        .await
-    } else {
-        keys.encrypt(plaintext).await
-    }
+    let path = [field];
+    record_field::encrypt_with_context(keys, plaintext, || {
+        RecordContext::new(collection, id, owner, &path)
+    })
+    .await
 }
 pub(crate) fn mark_version(
     versions: &mut BTreeMap<String, u8>,
@@ -434,7 +429,7 @@ fn optional_client_secret(collection: &str, field: &str) -> bool {
             && field == "user_oauth_client_secret_encrypted"
 }
 
-fn validate_field_value(
+pub(super) fn validate_field_value(
     collection: &str,
     row: &bson::Document,
     field: &str,
@@ -598,5 +593,7 @@ pub(crate) async fn migrate_snapshot(
     super::org_membership_authority::finish(tx, result).await
 }
 
+#[cfg(test)]
+pub(crate) mod fixtures;
 #[cfg(test)]
 mod tests;

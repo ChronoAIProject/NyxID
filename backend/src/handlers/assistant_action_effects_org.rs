@@ -1998,12 +1998,13 @@ async fn add_org_member_action(
     let receipt = match outcome {
         ReceiptOutcome::Reserved(r) => r,
         ReceiptOutcome::InProgress(receipt) => {
-            let current = org_service::get_active_membership(&state.db, &org_id, &user_id).await?;
-            let already_applied = current.is_some_and(|membership| {
-                membership.role == body.role.into()
-                    && membership.allowed_service_ids == body.allowed_service_ids
-                    && updated_since_receipt(membership.created_at, &receipt)
-            });
+            let already_applied = state.db.collection::<bson::Document>(crate::models::org_invite::COLLECTION_NAME)
+                .find_one(doc! {
+                    "org_user_id": &org_id, "targeted.issuer_id": &actor, "targeted.recipient.user_id": &user_id,
+                    "role": crate::models::org_membership::OrgRole::from(body.role).as_str(),
+                    "allowed_service_ids": bson::to_bson(&body.allowed_service_ids).map_err(|e| AppError::Internal(e.to_string()))?,
+                    "created_at": {"$gte": bson::DateTime::from_chrono(receipt.created_at)},
+                }).await?.is_some();
             if !already_applied {
                 return Err(in_progress_conflict());
             }

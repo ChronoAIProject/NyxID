@@ -3,6 +3,7 @@ use crate::models::assistant_attachment::COLLECTION_NAME as ATTACHMENTS;
 use crate::models::user::{COLLECTION_NAME as USERS, UserType};
 use crate::services::assistant_agent_credential_service as credentials;
 use crate::services::assistant_engine_policy as engine_policy;
+use crate::services::catalog_credential_record_service as catalog_record;
 use crate::test_utils::{connect_transaction_test_database, test_app_state, test_user};
 
 fn request(id: Option<&str>, text: &str) -> TurnRequest {
@@ -68,6 +69,48 @@ fn closed_request_grammar_and_unicode_limit() {
         .unwrap();
         assert_eq!(serde_json::to_value(parsed.access_mode).unwrap(), mode);
     }
+}
+
+#[test]
+fn channel_bot_notice_preserves_unicode_display_and_prefers_username() {
+    assert_eq!(
+        bot_display_label("  中文机器人\u{202e}\u{200b}  "),
+        Some("中文机器人".into())
+    );
+    let with_username = channel_bot_notice(
+        "channel_bot_linked",
+        "telegram",
+        "中文机器人",
+        Some("@StagingCakeWh1Bot"),
+        Some("cake-shop-assistant"),
+    );
+    assert_eq!(with_username.bot_label.as_deref(), Some("中文机器人"));
+    assert_eq!(
+        with_username.bot_username.as_deref(),
+        Some("StagingCakeWh1Bot")
+    );
+    assert_eq!(with_username.agent.as_deref(), Some("cake-shop-assistant"));
+    assert_eq!(bot_reference("中文机器人", None, "bot-id"), "bot-id");
+    assert_eq!(
+        bot_reference("中文机器人", Some("StagingCakeWh1Bot"), "bot-id"),
+        "@StagingCakeWh1Bot"
+    );
+    assert_eq!(
+        bot_display_label("A\nB\u{2028}C\u{2066}D").as_deref(),
+        Some("ABCD")
+    );
+    assert_eq!(
+        bot_display_label(&"界".repeat(61)).unwrap().chars().count(),
+        60
+    );
+    assert_eq!(
+        bot_key_name("NyxBot channel route", "甜点 店"),
+        "NyxBot channel route 甜点 店"
+    );
+    assert!(bot_key_name("NyxBot channel route", &"🤖".repeat(60)).len() <= 200);
+    let unnamed = channel_bot_notice("channel_owner_verified", "telegram", "\u{200b}", None, None);
+    assert!(unnamed.bot_label.is_none());
+    assert!(unnamed.bot_username.is_none());
 }
 
 #[test]
@@ -811,6 +854,58 @@ fn failure_diagnostics_normalize_unknown_upstream_codes() {
 }
 
 #[test]
+fn handoff_cards_are_offered_only_in_direct_specialist_user_turns() {
+    let mut row = stale_test_row(Utc::now());
+    row.role = AgentRole::Subagent;
+    row.channel = None;
+    row.group_id = None;
+    row.guest_turn = false;
+    row.active_turn.as_mut().unwrap().origin = TurnOrigin::User;
+    row.active_turn.as_mut().unwrap().report_to = None;
+    assert!(specialist_handoff_capability(&row).is_empty());
+    let without_capability = base_prompt(&row, None);
+    row.active_turn.as_mut().unwrap().note = Some(HANDOFF_UI_NOTE.into());
+    let stable = base_prompt(&row, None);
+    assert_eq!(without_capability, stable);
+    assert_eq!(specialist_handoff_capability(&row), HANDOFF_UI_NOTE);
+    assert!(stable.contains("language nyxbot-handoff"));
+
+    for origin in [
+        TurnOrigin::Orchestrator,
+        TurnOrigin::Event,
+        TurnOrigin::Channel,
+        TurnOrigin::Group,
+        TurnOrigin::Trigger,
+    ] {
+        row.active_turn.as_mut().unwrap().origin = origin;
+        assert_eq!(base_prompt(&row, None), stable);
+        assert!(specialist_handoff_capability(&row).is_empty());
+    }
+    row.active_turn.as_mut().unwrap().origin = TurnOrigin::User;
+    row.active_turn.as_mut().unwrap().report_to = Some("nyxa-parent".into());
+    assert!(specialist_handoff_capability(&row).is_empty());
+    row.active_turn.as_mut().unwrap().report_to = None;
+    row.guest_turn = true;
+    assert!(specialist_handoff_capability(&row).is_empty());
+    row.guest_turn = false;
+    row.group_id = Some("group".into());
+    assert!(specialist_handoff_capability(&row).is_empty());
+    row.group_id = None;
+    row.role = AgentRole::Orchestrator;
+    assert!(specialist_handoff_capability(&row).is_empty());
+    row.role = AgentRole::Subagent;
+    row.active_turn.as_mut().unwrap().voice_request_id = Some("voice".into());
+    assert!(specialist_handoff_capability(&row).is_empty());
+    assert_eq!(base_prompt(&row, None), stable);
+    row.active_turn.as_mut().unwrap().voice_request_id = None;
+    row.shared_agent_thread = true;
+    assert!(!handoff_thread_eligible(&row));
+    row.shared_agent_thread = false;
+    row.agent_owner_id = Some("organization".into());
+    assert!(!handoff_thread_eligible(&row));
+}
+
+#[test]
 fn web_research_guidance_reaches_both_roles_without_lifting_guest_limits() {
     let mut row = stale_test_row(Utc::now());
     for role in [AgentRole::Orchestrator, AgentRole::Subagent] {
@@ -1010,6 +1105,7 @@ fn recap_caps_each_activity_list_and_reserves_bounded_total_budget() {
                 memory_recovery: None,
                 decision: None,
                 retry_identity: None,
+                business_identity: None,
                 failure: None,
                 machine: None,
                 id: i.to_string(),
@@ -1094,6 +1190,7 @@ fn recap_v2_keeps_action_status_and_attachment_checkpoint() {
             memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             failure: None,
             machine: None,
             id: "a".into(),
@@ -1169,6 +1266,7 @@ fn guest_recap_omits_owner_tool_metadata() {
             memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             failure: None,
             machine: None,
             id: "owner-action".into(),
@@ -1244,6 +1342,7 @@ fn retry_recap_lists_completed_activity_ids_for_no_duplicate_replay() {
             memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             failure: None,
             machine: None,
             id: "activity-42".into(),
@@ -1547,6 +1646,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         automation_thread: false,
         voice_parent_conversation_id: None,
         guest_model_setup: false,
+        member_use: Default::default(),
         shared_agent_thread: false,
         agent_owner_id: None,
         id: format!("nyxa-{}", Uuid::new_v4().simple()),
@@ -1560,11 +1660,13 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         credential_api_key_id: "key".into(),
         message_count: 0,
         active_turn: Some(ActiveTurn {
+            group_task_source: None,
             restart_offer: None,
             restart_eligibility: None,
             restart_admission: None,
             execution_attempt: None,
             group_reply_in_settlement: false,
+            channel_guest: None,
             platform_model_context: None,
             automation_work: None,
             artifact_watch_id: None,
@@ -1603,6 +1705,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
             external_check_started: false,
             checking_notice_claimed: false,
             retry_digests: Vec::new(),
+            retry_match: None,
             retry_of: None,
             activity_count: None,
             running_response: None,
@@ -3319,7 +3422,9 @@ async fn catalog_contract_reports_decrypted_credential_presence() {
     row.forward_access_token = true;
     row.inject_delegation_token = false;
     // Legacy create paths encrypted an absent credential; that is "not configured".
-    row.credential_encrypted = state.encryption_keys.encrypt(b"").await.unwrap();
+    // Unmarked v2 bytes captured from this test on 437f0ec66.
+    const EMPTY_VECTOR: &str = "0202003c1387a89e36f712976ddaec0b7a17d2a729fb05817461841bd18ae14b1a3aba8c5c7cc6731a798769152409ecc268ad591093799dcb8a753c718a2cd4e276b277c707eca852569671b2dd3124bd7096efaf0b1baae07bb3a3";
+    row.credential_encrypted = hex::decode(EMPTY_VECTOR).unwrap();
     let services = db.collection::<crate::models::downstream_service::DownstreamService>(
         crate::models::downstream_service::COLLECTION_NAME,
     );
@@ -3327,12 +3432,20 @@ async fn catalog_contract_reports_decrypted_credential_presence() {
     let contract = catalog_contract(&db, &state.encryption_keys).await.unwrap();
     assert_eq!(contract.master_credential_configured, Some(false));
     assert!(contract.valid());
+    let encrypted = catalog_record::encrypt(
+        &state.encryption_keys,
+        &row.id,
+        catalog_record::owner(&row).unwrap(),
+        b"real-secret",
+    )
+    .await
+    .unwrap();
     services
         .update_one(
             doc! {"_id": &row.id},
-            doc! {"$set": {"credential_encrypted": bson::Binary {
+            doc! {"$set": {"secret_context_versions":catalog_record::version_update(&state.encryption_keys, true).unwrap(),"credential_encrypted": bson::Binary {
                 subtype: bson::spec::BinarySubtype::Generic,
-                bytes: state.encryption_keys.encrypt(b"real-secret").await.unwrap(),
+                bytes: encrypted,
             }}},
         )
         .await
@@ -3581,6 +3694,8 @@ async fn turn_activities_are_metadata_only_bounded_and_retained_on_the_reply() {
         &old_turn_id,
         "stale__call",
         "stale-digest",
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -3589,9 +3704,18 @@ async fn turn_activities_are_metadata_only_bounded_and_retained_on_the_reply() {
     assert_eq!(turn.activity_total, 1);
     assert_eq!(turn.activity_count, Some(1));
     assert_eq!(turn.activities.len(), 1);
-    record_retry_duplicate(&db, &owner, &row.id, &turn.turn_id, "$$ROOT", "$digest")
-        .await
-        .unwrap();
+    record_retry_duplicate(
+        &db,
+        &owner,
+        &row.id,
+        &turn.turn_id,
+        "$$ROOT",
+        "$digest",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let after_duplicate = get(&db, &owner, &row.id)
         .await
         .unwrap()
@@ -8673,9 +8797,17 @@ async fn channel_turn_timings_count_model_tools_and_preserve_legacy_defaults() {
         assistant_model_observer::ModelRequest, assistant_turn_observability as observe,
     };
     let db = connect_transaction_test_database("channel_turn_timings").await;
-    let mut row = stale_test_row(Utc::now());
+    // Dequeue uses MongoDB's $$NOW; seed the duration from the same clock.
+    let server_now = db
+        .run_command(doc! {"hello": 1})
+        .await
+        .unwrap()
+        .get_datetime("localTime")
+        .unwrap()
+        .to_chrono();
+    let mut row = stale_test_row(server_now);
     let active = row.active_turn.as_mut().unwrap();
-    active.started_at = Utc::now() - chrono::Duration::seconds(1);
+    active.started_at = server_now - chrono::Duration::seconds(1);
     active.queued_at = Some(active.started_at);
     let turn = active.turn_id.clone();
     db.collection::<AssistantConversation>(CONVERSATIONS)

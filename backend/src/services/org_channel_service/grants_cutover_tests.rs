@@ -233,6 +233,53 @@ async fn cutover_adoption_is_admin_only_and_review_binds_grants_and_bot_set() {
             .await
             .is_err()
     );
+    let agents = db.collection::<Document>("assistant_agents");
+    agents
+        .update_one(
+            doc! {"_id":&f.agent.id},
+            doc! {"$set":{"org_maintainer_user_ids":[&f.org.member]}},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        adoption::preview(&db, &f.org.admin, &f.agent.id).await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert!(matches!(
+        adoption::adopt(&db, &f.org.admin, &f.agent.id, input.clone()).await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert!(matches!(
+        crate::handlers::nyxbot::gateway_retry::retry(&f.org.state, &f.org.admin, &f.channel.id)
+            .await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert!(matches!(
+        crate::handlers::nyxbot::disconnect(&f.org.state, &f.org.admin, &f.channel.id).await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert!(matches!(
+        crate::services::nyxbot_chat_settings_service::update_as(
+            &db,
+            &f.channel,
+            &f.org.admin,
+            &crate::services::nyxbot_chat_settings_service::AccessSettings {
+                private_chats: Some("owner".into()),
+                private_chat_posts: None,
+                apply_to_existing: false
+            },
+            None,
+        )
+        .await,
+        Err(AppError::Forbidden(_))
+    ));
+    agents
+        .update_one(
+            doc! {"_id":&f.agent.id},
+            doc! {"$unset":{"org_maintainer_user_ids":""}},
+        )
+        .await
+        .unwrap();
     grant(&f, "Late addition").await;
     assert!(matches!(
         adoption::adopt(&db, &f.org.admin, &f.agent.id, input).await,
@@ -1457,6 +1504,7 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
     use crate::models::service_approval_config::{
         ApprovalEffect, ApprovalMode, ApprovalRule, ApprovalVerb,
     };
+    use crate::services::credential_record_service as key_record;
     use crate::services::{
         approval_policy::GlobalApprovalMode, approval_service,
         assistant_agent_credential_service as credentials, destination_routing::tests as google,
@@ -1480,20 +1528,26 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
     assert_ne!(workspace_id, sheets_id);
     assert_ne!(workspace.api_key_id, sheets.api_key_id);
     let guest_token = "test-guest-sheets-token";
-    let encrypted = f
-        .org
-        .state
-        .encryption_keys
-        .encrypt(guest_token.as_bytes())
-        .await
-        .unwrap();
+    let keys = &f.org.state.encryption_keys;
+    let key_id = sheets.api_key_id.as_deref().unwrap();
+    let field = "access_token_encrypted";
+    let encrypted = key_record::encrypt(
+        keys,
+        crate::models::user_api_key::COLLECTION_NAME,
+        key_id,
+        &sheets.user_id,
+        field,
+        guest_token.as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut set = doc! {field: bson::Binary {
+        subtype: bson::spec::BinarySubtype::Generic, bytes: encrypted,
+    }};
+    let mut unset = Document::new();
+    key_record::mark_classic_update(&mut set, &mut unset, keys, field);
     db.collection::<Document>(crate::models::user_api_key::COLLECTION_NAME)
-        .update_one(
-            doc! {"_id": sheets.api_key_id.as_deref().unwrap()},
-            doc! {"$set": {"access_token_encrypted": bson::Binary {
-                subtype: bson::spec::BinarySubtype::Generic, bytes: encrypted,
-            }}},
-        )
+        .update_one(doc! {"_id": key_id}, doc! {"$set": set, "$unset": unset})
         .await
         .unwrap();
     team::set_grants(

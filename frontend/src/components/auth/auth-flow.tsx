@@ -10,7 +10,7 @@ import {
   type RegisterFormData,
 } from "@/schemas/auth";
 import { useLogin, useRegister } from "@/hooks/use-auth";
-import { ApiError } from "@/lib/api-client";
+import { api, ApiError } from "@/lib/api-client";
 import { openExternal } from "@/lib/navigation";
 import { resolveTrustedAuthReturnTo } from "@/lib/return-url";
 import {
@@ -60,14 +60,17 @@ const SOCIAL_ERROR_MESSAGES: Record<string, string> = {
   social_auth_conflict:
     "This social account is already linked elsewhere. Please use your original sign-in method or contact support.",
   social_auth_no_email:
-    "We couldn't retrieve an email address from your social account. Please ensure your email is public or use email/password sign-in.",
+    "Your provider did not share a verified email address. Verify an email address in your provider settings and allow NyxID to read it, then try again.",
   social_auth_deactivated:
     "Your account has been deactivated. Please contact support for assistance.",
   social_auth_registration_closed:
-    "No NyxID account found for this social login. Registration requires an invite code — please register with email and your invite code first, then sign in with your social account using the same email address to link it.",
+    "To create a NyxID account, choose Sign up, enter your invite code, and select your sign-in provider.",
   social_auth_failed: "Social sign-in failed. Please try again.",
   social_auth_exchange:
     "Social sign-in failed due to a temporary error. Please try again.",
+  invite_code_invalid: "Invalid invite code",
+  invite_code_deactivated: "Invite code has been deactivated",
+  invite_code_exhausted: "Invite code has been used up",
   invite_code_already_redeemed:
     "This invite code has already been redeemed with this account.",
 };
@@ -124,6 +127,7 @@ export function AuthFlow({
   const [panel, setPanel] = useState<AuthPanel>(
     initialPanel === 2 && !emailAuthEnabled ? 1 : initialPanel,
   );
+  const [startingSocial, setStartingSocial] = useState(false);
   const [inviteError, setInviteError] = useState(false);
   const [fadeOpacity, setFadeOpacity] = useState(1);
   const fadingRef = useRef(false);
@@ -271,11 +275,29 @@ export function AuthFlow({
   }
 
   // -- Register social login (passes invite code) --
-  function handleRegisterSocialLogin(providerId: string) {
-    if (!requireInviteCode()) return;
+  async function handleRegisterSocialLogin(providerId: string) {
+    if (startingSocial || !requireInviteCode()) return;
+    const code = inviteCode.trim().toUpperCase();
+    if (code) {
+      setStartingSocial(true);
+      try {
+        const { authorization_url } = await api.post<{ authorization_url: string }>(
+          `/auth/social/${encodeURIComponent(providerId)}`,
+          { invite_code: code, return_to: returnTo },
+        );
+        openExternal(authorization_url);
+        return;
+      } catch (error) {
+        if (!(error instanceof ApiError) || (error.status !== 404 && error.status !== 405)) {
+          toast.error(translateUi("Social sign-in failed. Please try again."));
+          return;
+        }
+      } finally {
+        setStartingSocial(false);
+      }
+    }
     const params = new URLSearchParams();
     if (returnTo) params.set("return_to", returnTo);
-    const code = inviteCode.trim().toUpperCase();
     if (code) params.set("invite_code", code);
     const qs = params.toString();
     const url = `${window.location.origin}/api/v1/auth/social/${encodeURIComponent(providerId)}${qs ? `?${qs}` : ""}`;
@@ -306,8 +328,7 @@ export function AuthFlow({
               data-testid="social-error"
               className="mb-4 rounded-lg bg-destructive/10 p-3 text-14 text-destructive"
             >
-              {SOCIAL_ERROR_MESSAGES[socialError] ??
-                translateUi("Social sign-in failed. Please try again.")}
+              {translateUi(SOCIAL_ERROR_MESSAGES[socialError] ?? "Social sign-in failed. Please try again.")}
             </div>
           )}
 
@@ -511,7 +532,8 @@ export function AuthFlow({
                   key={provider.id}
                   icon={provider.icon}
                   label={provider.label}
-                  onClick={() => handleRegisterSocialLogin(provider.id)}
+                  disabled={startingSocial}
+                  onClick={() => void handleRegisterSocialLogin(provider.id)}
                 />
               ))}
 

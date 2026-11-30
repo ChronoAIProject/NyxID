@@ -34,6 +34,10 @@ pub mod channel_bot;
 pub mod channel_connect_link;
 pub mod channel_conversation;
 pub mod channel_event_log;
+pub mod channel_guest_access;
+pub mod channel_guest_personal_record;
+pub mod channel_guest_policy;
+pub(crate) mod channel_guest_setup;
 pub mod channel_message;
 pub mod channel_reply_delivery;
 pub mod channel_send_claim;
@@ -134,6 +138,7 @@ pub mod service_pool;
 pub mod service_pool_member_health;
 pub mod service_provider_requirement;
 pub mod session;
+pub mod social_invite_flow;
 pub mod ssh_auth_mode;
 pub mod startup_diagnostic;
 pub mod telegram_bot_claim;
@@ -167,6 +172,7 @@ pub mod assistant_conversation;
 pub mod assistant_direct_handoff;
 pub mod assistant_group;
 pub mod assistant_group_collaboration;
+pub mod assistant_group_task;
 pub mod assistant_message;
 pub mod assistant_message_feedback;
 pub mod assistant_notification;
@@ -209,6 +215,7 @@ pub mod trigger_schedule;
 
 pub mod assistant_upload;
 pub mod assistant_upload_retention;
+pub mod image_publication;
 pub mod lark_base_write;
 pub mod lark_base_write_photo;
 pub mod permission_policy;
@@ -284,8 +291,10 @@ pub mod platform_model_tariff;
 
 pub mod execution_permission_channel;
 
+pub mod assistant_system_skills;
 pub mod assistant_tool_result;
 
+pub mod assistant_avatar;
 pub mod channel_turn_preparation;
 
 pub mod gateway_reply;

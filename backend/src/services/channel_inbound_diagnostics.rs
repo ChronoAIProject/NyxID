@@ -322,7 +322,7 @@ impl Matched<'_> {
             Outcome::CallbackAccepted | Outcome::CallbackRefused | Outcome::CallbackFailed => {
                 match (self.telegram, outcome) {
                     (Some(TelegramRoute::OutsideSource { directed: true }), _) => {
-                        "telegram_group_route_outside_source"
+                        super::channel_routing_service::TELEGRAM_OUTSIDE_SOURCE
                     }
                     (Some(TelegramRoute::OtherAgent { directed: true }), _) => {
                         "telegram_group_other_agent"
@@ -550,6 +550,7 @@ pub(crate) fn recommendation(code: &str) -> Option<super::channel_bot_health::Re
     Some(super::channel_bot_health::Recommendation {
         action,
         text: text.into(),
+        cause: None,
     })
 }
 

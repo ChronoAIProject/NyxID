@@ -219,6 +219,14 @@ pub(crate) async fn key_authority(
             grants,
             agent.operation_scopes.clone(),
             agent.user_id.clone(),
+            if b.authority.lane == model::Lane::OrgMember {
+                crate::models::org_membership::MemberUse {
+                    org_use_revision: b.authority.revision,
+                    eligibility_revision: b.authority.eligibility_revision,
+                }
+            } else {
+                Default::default()
+            },
         )
     };
     Ok(KeyAuthority::Collaboration(
@@ -519,6 +527,8 @@ pub(crate) async fn publish_reply(
         }
     }
     let public = GroupMessage {
+        owner_task_source: false,
+        task_proposal: None,
         collaboration: Some(model::MessageBinding {
             version: model::VERSION,
             original_requester_id: Some(b.original_requester_id.clone()),

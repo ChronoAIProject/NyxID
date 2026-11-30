@@ -7,16 +7,18 @@ establish completion, and a scan for `user_id` alone cannot establish ownership.
 The registry and inventory drift tests described below keep the cleanup map
 reviewable as collections change.
 
+Personal erasure prunes the erased person from each organization specialist’s user and maintainer lists. Each affected capability revision advances once. Organization specialists remain with the organization.
+
 ## Owner-index rollout
 
 These startup additions never drop, rename, or rebuild an existing index. They
-reuse any existing index whose first key is the erasure owner predicate and
-add only the audited gaps below. The names are stable, so a rolling deploy
+reuse any existing non-partial index whose first key is the erasure owner
+predicate and add only the audited gaps below. The names are stable, so a rolling deploy
 can run old and new replicas against the same database. These indexes support
 bounded owner scans for account erasure and the pre-job orphan sweep; they do
-not change retention or ownership decisions. The manifest adds 16 indexes:
-15 stream indexes plus the group-message author index used for attribution
-redaction. Other classified gaps add no index.
+not change retention or ownership decisions. The manifest adds 17 indexes, comprising
+14 stream indexes, the group-message author index used for attribution
+redaction, and the two specialist access-list indexes. The reply delivery index on `{user_id:1, inbound_message_id:1}` already covers owner erasure.
 
 Each row below is a real missing prefix on a collection that grows with
 events, messages, requests, or deliveries. Without it, the owner query would
@@ -56,6 +58,8 @@ that collection has no such field. An already deployed extra index is left
 untouched.
 
 ```javascript
+db.assistant_agents.createIndex({"org_maintainer_user_ids": 1}, {name: "personal_erasure_owner_assistant_agents_org_maintainer_user_ids"});
+db.assistant_agents.createIndex({"org_user_ids": 1}, {name: "personal_erasure_owner_assistant_agents_org_user_ids"});
 db.assistant_group_mention_notifications.createIndex({"user_id": 1}, {name: "personal_erasure_owner_assistant_group_mention_notifications_user_id"});
 db.assistant_group_messages.createIndex({"author_user_id": 1}, {name: "personal_erasure_owner_assistant_group_messages_author_user_id"});
 db.assistant_group_messages.createIndex({"user_id": 1}, {name: "personal_erasure_owner_assistant_group_messages_user_id"});
@@ -65,9 +69,9 @@ db.channel_delivery_receipts.createIndex({"user_id": 1}, {name: "personal_erasur
 db.channel_email_batches.createIndex({"user_id": 1}, {name: "personal_erasure_owner_channel_email_batches_user_id"});
 db.channel_email_receipts.createIndex({"user_id": 1}, {name: "personal_erasure_owner_channel_email_receipts_user_id"});
 db.channel_email_sends.createIndex({"user_id": 1}, {name: "personal_erasure_owner_channel_email_sends_user_id"});
-db.channel_reply_deliveries.createIndex({"user_id": 1}, {name: "personal_erasure_owner_channel_reply_deliveries_user_id"});
 db.nyxbot_events.createIndex({"user_id": 1}, {name: "personal_erasure_owner_nyxbot_events_user_id"});
 db.refresh_tokens.createIndex({"user_id": 1}, {name: "personal_erasure_owner_refresh_tokens_user_id"});
+db.service_approval_configs.createIndex({"approver_user_ids": 1}, {name: "personal_erasure_owner_service_approval_configs_approver_user_ids"});
 db.service_change_events.createIndex({"actor.person_id": 1}, {name: "personal_erasure_owner_service_change_events_actor_person_id"});
 db.service_pool_health_observations.createIndex({"pool_id": 1}, {name: "personal_erasure_owner_service_pool_health_observations_pool_id"});
 db.trigger_deliveries.createIndex({"user_id": 1}, {name: "personal_erasure_owner_trigger_deliveries_user_id"});
@@ -94,7 +98,6 @@ rows retain only an opaque actor ID.
 | `trigger_work` | `user_id` | `personal_erasure_owner_trigger_work_user_id` | Per-run and per-notice work inserts (`trigger_schedule::insert_run` and `trigger_schedule::record_terminal_in_session`), plus schedule rows; no TTL bounds stalled work before owner cleanup. | Awaited before listeners; a large build can delay startup, following `billing::usage_rollup::ensure_indexes`. |
 | `channel_adapter_events` | `user_id` | `personal_erasure_owner_channel_adapter_events_user_id` | Per-call-turn/SMS event inserts (`call_channels::session::insert_sms_send` and `call_channels::session::admit`); event receipts have no TTL, and settled rows need owner cleanup. | Awaited before listeners; a large build can delay startup, following `billing::usage_rollup::ensure_indexes`. |
 | `channel_delivery_receipts` | `user_id` | `personal_erasure_owner_channel_delivery_receipts_user_id` | Per-message receipt upserts (`channel_delivery_service::observe`), with 30-day TTL; local cleanup needs `user_id`. | Awaited before listeners; a large build can delay startup, following `billing::usage_rollup::ensure_indexes`. |
-| `channel_reply_deliveries` | `user_id` | `personal_erasure_owner_channel_reply_deliveries_user_id` | Per-reply inserts (`channel_reply_delivery::Delivery::begin`), with no TTL; local cleanup needs `user_id`. | Awaited before listeners; a large build can delay startup, following `billing::usage_rollup::ensure_indexes`. |
 | `channel_email_receipts` | `user_id` | `personal_erasure_owner_channel_email_receipts_user_id` | Per-inbound-email receipt writes (`channel_adapters::aurinko_lifecycle::AurinkoAdapter::receive_batch`), with no TTL; local cleanup needs `user_id`. | Awaited before listeners; a large build can delay startup, following `billing::usage_rollup::ensure_indexes`. |
 | `channel_email_sends` | `user_id` | `personal_erasure_owner_channel_email_sends_user_id` | Per-email-send inserts (`channel_adapters::aurinko_lifecycle::AurinkoAdapter::reply_once`), with no TTL; local cleanup needs `user_id`. | Awaited before listeners; a large build can delay startup, following `billing::usage_rollup::ensure_indexes`. |
 | `channel_email_batches` | `user_id` | `personal_erasure_owner_channel_email_batches_user_id` | Per-webhook-batch upserts (`channel_adapters::aurinko_lifecycle::AurinkoAdapter::receive_batch`), with 31-day TTL; local cleanup needs `user_id`. | Awaited before listeners; a large build can delay startup, following `billing::usage_rollup::ensure_indexes`. |
@@ -140,7 +143,7 @@ registry):
 | `assistant_agent_learning_members`, `assistant_agent_learning_runs`, `assistant_agent_learning_skill_roots`, `assistant_learning_migrations` | Opt-in membership and explicit learning/publication work (`assistant_agent_learning::set_member_opt_in`, `create_run` and `reserve_run`); bounded feature lifecycle rather than every assistant message. |
 | `assistant_async_quotas` | One quota counter per owner (`async_service_operation::reserve_with_artifacts`); replaced resource state rather than an append-only history. |
 | `assistant_group_agent_access`, `assistant_group_agent_proposals`, `assistant_group_invites`, `assistant_group_read_states` | Group access/invite lifecycle and one read-state per participant (`services/collaboration_group_service/membership.rs`, `collaboration_group_service::notifications::ensure_state`); invites/proposals also expire (`collaboration_group_service::ensure_indexes`). |
-| `assistant_skill_draft_attempts`, `assistant_voice_windows`, `assistant_voice_announcements` | Explicit draft attempts expire after a day (`db::ensure_indexes`, `assistant_skill_draft_attempts` expiry index); voice windows are bounded by a voice session (`voice::runtime::checkpoint_windows` and `voice::runtime::settle_windows`), and announcements are expiring coordination (`assistant_voice_announcement::Announcement::expires_at`). |
+| `assistant_skill_draft_attempts`, `assistant_voice_windows` | Explicit draft attempts expire after a day (`db::ensure_indexes`, `assistant_skill_draft_attempts` expiry index). Voice windows are bounded by a voice session (`voice::runtime::checkpoint_windows` and `voice::runtime::settle_windows`). |
 | `channel_adapter_accounts`, `channel_adapter_allocations`, `channel_email_subscriptions`, `openclaw_channel_mappings` | Adapter account/resource setup and one subscription per bot (`channel_email::EmailSubscription`, `services/call_channels/binding.rs`, `services/channel_adapters/openclaw.rs`); no event-per-message history. |
 | `channel_meta_provider_targets` | Independent retry/proof children of a signed request, keyed only by request/bot/grant UUIDs and optional scope UUID. Pending children have no TTL. After completion, indexed pages apply the parent's 90-day proof deadline before parent TTL is enabled. Excluded from export; no subject, owner list or copied source/content. |
 | `channel_meta_grant_scopes` | One bot/grant UUID pair with keyed subject/binding fingerprints, platform/App ID, generation range, timestamps and independent cleanup proof. Retained erasure bookkeeping, excluded from export; no raw subject, owner list, credentials, participant IDs or copied content. Exact completion releases the app-drain obligation and removes identity, App ID, generation and attribution fields; opaque exact replay proof has no terminal TTL. Subjectless manual retirement removes its unused scope. |
@@ -231,7 +234,7 @@ per-effect reconciliation disclosure.
 ### Upgrade compatibility and repair cadence
 
 An in-flight job whose `local_inventory` checkpoint was completed by an older
-binary re-runs that domain when `local_inventory_revision` is below 5, before
+binary re-runs that domain when `local_inventory_revision` is below 6, before
 continuing to source cleanup. This binary stamps the current revision when its
 local-inventory checkpoint completes; its newly completed jobs need no repair
 scan.
@@ -375,6 +378,13 @@ or authority for blanket deletion.
 | Billing / grants / effects | Settle outstanding operations and preserve immutable financial/effect records. Apply existing grant/wallet/account lifecycle to personally owned balances. | Billing ledger, audit chain, retained settlement/checkpoint/operation and transfer evidence remain under their existing retention rules. Personal erasure does not scrub, TTL-delete or re-sign them. |
 | Telemetry | Central consent/account fence, durable dispatch settlement and current provider-generation drain precede vendor deletion/no-data attestation. Fan out historical destinations and keep unresolved configuration actionable. | Capture acceptance does not prove provider processing is drained. Completion requires supported authenticated deletion/status evidence or a current-generation operator attestation with the same transport/drain fences. |
 
+Pending ownership transfers expire after 24 hours. Local erasure matches the initiating user and either owner. Account export excludes this transient offer. Completed transfers retain their separate attribution receipt.
+
+Personal group tasks are owned by `user_id`. Group deletion removes the tasks
+and pending scheduler work in the group deletion transaction. Local-inventory
+revision 6 includes `assistant_group_tasks`; the group list index starts with
+`user_id` and covers account cleanup and export.
+
 ## Shared-attribution audit and redaction
 
 The persisted model and writer audit found the following human identity
@@ -450,17 +460,19 @@ backend/src/models/approval_grant.rs: COLLECTION_NAME=approval_grants | user_id
 backend/src/models/approval_request.rs: COLLECTION_NAME=approval_requests | actor_user_id, user_id
 backend/src/models/assistant_acknowledgement.rs: COLLECTION_NAME=assistant_acknowledgements | user_id
 backend/src/models/assistant_action_receipt.rs: COLLECTION_NAME=assistant_action_receipts | user_id
-backend/src/models/assistant_agent.rs: COLLECTION_NAME=assistant_agents | created_by, user_id
+backend/src/models/assistant_agent.rs: COLLECTION_NAME=assistant_agents | created_by, org_maintainer_user_ids, org_user_ids, user_id
 backend/src/models/assistant_agent_credential.rs: COLLECTION_NAME=assistant_agent_credentials | user_id
 backend/src/models/assistant_agent_learning.rs: CONFIG_COLLECTION_NAME=assistant_agent_learning, MEMBERS_COLLECTION_NAME=assistant_agent_learning_members, RUNS_COLLECTION_NAME=assistant_agent_learning_runs, PROPOSALS_COLLECTION_NAME=assistant_agent_learning_proposals, REJECTIONS_COLLECTION_NAME=assistant_agent_learning_rejections, ROOTS_COLLECTION_NAME=assistant_agent_learning_skill_roots, PUBLICATION_TARGETS_COLLECTION_NAME=assistant_learning_publication_targets, MIGRATIONS_COLLECTION_NAME=assistant_learning_migrations, AUTHORED_CLAIMS_COLLECTION_NAME=assistant_authored_draft_claims | actor_id, member_user_id, owner_id
 backend/src/models/assistant_attachment.rs: COLLECTION_NAME=assistant_attachments | user_id
 backend/src/models/assistant_checkpoint.rs: COLLECTION_NAME=assistant_checkpoints | user_id
 backend/src/models/assistant_conversation.rs: COLLECTION_NAME=assistant_conversations | agent_owner_id, user_id
 backend/src/models/assistant_group.rs: COLLECTION_NAME=assistant_groups, MESSAGES_COLLECTION_NAME=assistant_group_messages, REQUESTS_COLLECTION_NAME=assistant_group_requests | actor_user_id, author_user_id, created_by, created_by_user_id, user_id
+backend/src/models/assistant_group_task.rs: COLLECTION_NAME=assistant_group_tasks | user_id
 backend/src/models/assistant_invocation.rs: COLLECTION_NAME=assistant_invocations, TURNS=assistant_invocation_turns | user_id
 backend/src/models/assistant_message.rs: COLLECTION_NAME=assistant_messages | user_id
 backend/src/models/assistant_message_feedback.rs: COLLECTION_NAME=assistant_message_feedback | user_id
 backend/src/models/assistant_settings.rs: COLLECTION_NAME=assistant_settings | user_id
+backend/src/models/assistant_system_skills.rs: COLLECTION_NAME=assistant_system_skills | updated_by (retained platform administrator attribution)
 backend/src/models/assistant_skill_draft_attempt.rs: COLLECTION_NAME=assistant_skill_draft_attempts | user_id
 backend/src/models/assistant_voice.rs: REQUESTS=assistant_voice_requests | user_id
 backend/src/models/assistant_voice_session.rs: COLLECTION_NAME=assistant_voice_sessions | user_id
@@ -495,6 +507,7 @@ backend/src/models/durable_operation_execution.rs: COLLECTION_NAME=durable_opera
 backend/src/models/durable_operation_grant.rs: COLLECTION_NAME=durable_operation_grants | created_by, user_id
 backend/src/models/feature_flag_definition.rs: COLLECTION_NAME=feature_flag_definitions | created_by
 backend/src/models/feature_flag_override.rs: COLLECTION_NAME=feature_flag_overrides | org_user_id
+backend/src/models/image_publication.rs: COLLECTION_NAME=image_publications | user_id
 backend/src/models/invite_code.rs: COLLECTION_NAME=invite_codes | created_by, email, user_id
 backend/src/models/lark_base_write.rs: COLLECTION_NAME=lark_base_writes | user_id
 backend/src/models/lark_base_write_photo.rs: COLLECTION_NAME=lark_base_write_photos | user_id
@@ -528,9 +541,10 @@ backend/src/models/oracle_session.rs: COLLECTION_NAME=oracle_sessions | owner_us
 backend/src/models/oracle_task.rs: COLLECTION_NAME=oracle_tasks | submitter_user_id
 backend/src/models/oracle_worker.rs: COLLECTION_NAME=oracle_workers | owner_user_id
 backend/src/models/oracle_worker_command.rs: COLLECTION_NAME=oracle_worker_commands | created_by_user_id
-backend/src/models/org_invite.rs: COLLECTION_NAME=org_invites | created_by, org_user_id
+backend/src/models/org_invite.rs: COLLECTION_NAME=org_invites | created_by, org_user_id, targeted.issuer_id, targeted.recipient.user_id
 backend/src/models/org_membership.rs: COLLECTION_NAME=org_memberships | member_user_id, org_user_id
 backend/src/models/org_role_scope.rs: COLLECTION_NAME=org_role_scopes | org_user_id
+backend/src/models/ownership_transfer.rs: PENDING_COLLECTION_NAME=pending_ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
 backend/src/models/ownership_transfer.rs: COLLECTION_NAME=ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
 backend/src/models/permission_policy.rs: COLLECTION_NAME=permission_key_policies | user_id
 backend/src/models/platform_binding.rs: COLLECTION_NAME=platform_onboarding_bindings, REQUESTS=platform_onboarding_binding_requests | approved_user_id, user_id
@@ -553,7 +567,7 @@ backend/src/models/remote_machine_outbox.rs: COLLECTION_NAME=machine_effect_outb
 backend/src/models/saved_login.rs: COLLECTION_NAME=saved_logins | user_id
 backend/src/models/service_account.rs: COLLECTION_NAME=service_accounts | created_by, owner_user_id
 backend/src/models/service_account_key_read_grant.rs: COLLECTION_NAME=service_account_key_read_grants | owner_id
-backend/src/models/service_approval_config.rs: COLLECTION_NAME=service_approval_configs | user_id
+backend/src/models/service_approval_config.rs: COLLECTION_NAME=service_approval_configs | approver_user_ids, user_id
 backend/src/models/service_change_event.rs: COLLECTION_NAME=service_change_events, HEADS_COLLECTION_NAME=service_history_heads | owner_id
 backend/src/models/service_pool.rs: COLLECTION_NAME=service_pools | user_id
 backend/src/models/service_pool_member_health.rs: COLLECTION_NAME=service_pool_member_health, OBSERVATION_COLLECTION_NAME=service_pool_health_observations | owner_id
@@ -578,6 +592,8 @@ backend/src/models/user_service.rs: COLLECTION_NAME=user_services | created_by, 
 backend/src/models/user_service_connection.rs: COLLECTION_NAME=user_service_connections | user_id
 ```
 
+Targeted organization invitations expire after 24 hours. The local inventory deletes pending invitations for the departing issuer or target user ID. The export includes the existing metadata projection for invitations the account redeemed.
+
 ## Ownership and retained lifecycle evidence
 
 `ErasureDomain` names a real durable checkpoint and cleanup entry point. Domain
@@ -593,7 +609,7 @@ and checks target, bystander and retained rows through job completion.
 | Public probe consents | `actor_user_id` is personal consent; the local inventory erases it. Probe financial evidence retains the organization's sponsor and metering references. |
 | Manager ingress/delivery and public sessions | Restricted replay, admission and recovery bookkeeping retains external platform identifiers. Public-session bindings clear after the fixed lifetime and confirmed remote cleanup; public turns separately expire through their `expires_at` TTL. |
 | Personal platform bindings, link intents and challenges | The platform lifecycle revokes/cancels them first. Local deletion waits for durable platform cleanup and for pending personal Stop effects that reference active, person-owned local nodes, preserving their signing credentials until then. Retained Stop captures do not depend on binding rows. |
-| MCP notifications | Ownership joins through `session_id` to `mcp_sessions`; there is no notification `user_id`. Children are removed before the credential-bearing session parent. |
+| MCP notifications | Ownership joins through `session_id` to `mcp_sessions`; there is no notification `user_id`. Children are removed before their parent under either storage key. The session row, including its absolute_expires_at deadline and slot_recovery_revision, and its slot are removed by user_id. The shared security_rollouts issuance fence revision contains no person or session identifier and is retained. |
 | Telegram creation requests | `owner_user_id` owns the request; `actor_user_id` is separate attribution. Shared destination snapshots are redacted for the departing actor. Unstarted requests are cancelled under the erasure barrier; started requests remain until confirmed bot cleanup permits retirement. Managed-bot observations retain external bot identifiers and monotonic replay evidence. |
 | Invite codes | Creator-authored notes are removed, usage email snapshots are redacted, and opaque creator/usage identifiers and counters remain. Exports contain only the caller's usage element. |
 | Encryption migration records | Run records are global progress. Restricted findings retain keyed diagnostic identifiers and verification metadata. `encrypted_record_migration::lookup_finding` returns a 15-minute encrypted lookup cursor to the operator without persisting it; operator-derived owner lookup fields are not persisted ownership columns. |
@@ -743,7 +759,7 @@ startup awaits a large-collection build and may be delayed. Pre-build with:
 db.assistant_messages.createIndex({user_id:1, created_at:-1, _id:-1}, {name:"assistant_messages_account_export"});
 ```
 
-The message index joins the 16 erasure indexes above. Upgrade tests allow
+The message index joins the 17 erasure indexes above. Upgrade tests allow
 precisely the declared additions and preserve the previous
 index set, including on an older-replica startup.
 
@@ -767,21 +783,21 @@ db.platform_delivery_tests.createIndex({installation_id:1}, {name:"account_expor
 db.platform_setup_steps.createIndex({setup_id:1}, {name:"account_export_platform_setup_steps_setup_id"});
 ```
 
-The complete additive rollout set is 23 indexes: 16 erasure indexes and seven
-export indexes. Existing definitions remain untouched; the upgrade tests compare
+The additive rollout comprises 17 erasure indexes and six export indexes. Existing definitions remain untouched; the upgrade tests compare
 all definitions before/after and replay the old startup fixture afterward.
 
 
-Four growing history collections also need export selector indexes. Actor selection is
+Three growing history collections also need export selector indexes. Actor selection is
 independent of resource ownership: an organization or group can retain many events
 authored by other people. Attachment selection must cover every origin, including
-tool images without a channel source. These are the only additional selector
+tool images without a channel source. The non-partial owner-prefix compound
+indexes created by `channel_meta_service::scope_erasure::ensure_indexes` cover
+attachment exports across all origins. These are the only additional selector
 indexes; small configuration, relationship and lifecycle inventories retain their
 existing index sets.
 
 | Collection | Key/name | Writer/volume justification | Startup build behavior |
 | --- | --- | --- | --- |
-| `assistant_attachments` | `user_id`; `account_export_assistant_attachments_user_id` | `assistant_nyxagent::attach_routed_image` appends a UUID row for each tool image; `assistant_upload_service` also stores upload roots and chunks. `models::assistant_upload_retention::Policy::default` leaves `tool_image_days=None`, retaining tool images with the conversation, so this history has no fixed TTL or total cap. The existing owner-prefix index `assistant_channel_source_unique` is partial on `source.event_key` being a string and cannot serve an export across all origins. | `main` awaits `personal_erasure_service::ensure_startup_indexes` → `assistant_upload_retention::ensure_account_export_indexes` → `create_index` before binding listeners. On a large collection startup waits for the build; prebuild below. |
 | `assistant_checkpoints` | `user_id`; `account_export_assistant_checkpoints_user_id` | `assistant_nyxagent::write_checkpoint_in_session` replaces a conversation's checkpoint, but conversation histories grow platform-wide with no fixed retention or total cap. Exporting by person needs a selective owner prefix. | `main` awaits `personal_erasure_service::ensure_startup_indexes` → `assistant_nyxagent::ensure_account_export_indexes` → `ensure_checkpoint_export_index` → `create_index` before binding listeners. Startup waits for a large build; prebuild below. |
 | `assistant_group_requests` | `actor_user_id`; `account_export_assistant_group_requests_actor_user_id` | `collaboration_group_service::requests::enqueue_with_uploads_ready` appends a UUID request per authored group message. The pending queue cap covers active requests only; settled requests have no TTL. The existing `user_id` owner index and `collaboration.version/actor_user_id` index cannot serve the actor-only export predicate. | `main` awaits `personal_erasure_service::ensure_startup_indexes` → `collaboration_group_service::ensure_account_export_indexes` → `create_index` before binding listeners. On a large collection startup waits for the build; prebuild below. |
 | `org_channel_messages` | `author_user_id`; `account_export_org_channel_messages_author_user_id` | `org_channel_service::transcript::publish` persists each member-authored transcript row; no transcript TTL. Existing `_id`, `org_id` and `user_id` prefixes cannot select an author's history across organizations. | `main` awaits `personal_erasure_service::ensure_startup_indexes` → `org_channel_service::ensure_account_export_indexes` → `create_index` before binding listeners. On a large collection startup waits for the build; prebuild below. |
@@ -789,12 +805,12 @@ existing index sets.
 This follows the existing awaited large-collection additions in
 `assistant_nyxagent::ensure_indexes` and the message-history export index above.
 Each owning initializer reuses any non-partial index with the required first key,
-regardless of its name. No existing index is dropped, renamed or rebuilt. The
-fresh, upgrade and mixed-fleet tests include these additions and preserve the
+regardless of its name. The Meta erasure indexes on `assistant_attachments` and
+`assistant_voice_announcements` start with `user_id` and cover their owner reads.
+The fresh, upgrade and mixed-fleet tests include these additions and preserve the
 original definitions. Prebuild on a large deployment before restarting replicas:
 
 ```javascript
-db.assistant_attachments.createIndex({user_id:1}, {name:"account_export_assistant_attachments_user_id"});
 db.assistant_checkpoints.createIndex({user_id:1}, {name:"account_export_assistant_checkpoints_user_id"});
 db.assistant_group_requests.createIndex({actor_user_id:1}, {name:"account_export_assistant_group_requests_actor_user_id"});
 db.org_channel_messages.createIndex({author_user_id:1}, {name:"account_export_org_channel_messages_author_user_id"});
@@ -843,7 +859,6 @@ exports still retain their query timeouts and report unavailable subsections.
 | `assistant_group_read_states.user_id` | **SmallOrResourceBounded**: collaboration_group_service::notifications updates one read position per group/member; ensure_indexes uniquely fences that pair. |
 | `assistant_learning_publication_targets.owner_id` | **SmallOrResourceBounded**: assistant_agent_learning_review reserves a single publication target per skill/version and removes released reservations; ids are target:version, not event UUIDs. |
 | `assistant_skill_draft_attempts.user_id` | **ShortTtl**: db::ensure_indexes fixes the created_at TTL at 86400 seconds; assistant_skill_authoring::record_format_rejection updates one conversation/turn counter. |
-| `assistant_voice_announcements.user_id` | **SmallOrResourceBounded**: voice::announcements stores one announcement per call/request id and expires it 24 hours after the call deadline. |
 | `assistant_voice_windows.user_id` | **SmallOrResourceBounded**: assistant_voice::ensure_indexes uniquely fences billing_request_id; billing::voice reserves deterministic call/window funding records, not audio frames. |
 | `assistant_wire_logs.user_id` | **ShortTtl**: assistant_wire_log_service::WIRE_LOG_TTL_SECS is 15 minutes and record sets expires_at from it. |
 | `auth_device_codes.approved_user_id` | **SmallOrResourceBounded**: auth_device_service writes 10-minute login requests but purge_at is set only after grant cleanup. Pending/approved cleanup can be retried, so AUTH_DEVICE_EXPIRES_IN_SECS is not a fixed retention bound; these are login lifecycle records. |
@@ -889,3 +904,10 @@ and owner acceptance are specified in [CRASH_REPORTING.md](../CRASH_REPORTING.md
 the opaque admin user ID, never names or emails. Personal erasure does not delete
 these rows: they preserve operational release identity and verification for
 reports from every account, independently of the registering administrator.
+
+The `encrypted_record_census_reports` collection retains generation-private
+encrypted source locators, dependency edges and diagnostic receipts for seven
+days. The census uses them to reconcile updates and deletes at its witnessed
+cut. The personal-data registry classifies them as retained erasure
+bookkeeping and excludes them from personal export. The generation and every
+staged partition share an `expires_at` TTL index.

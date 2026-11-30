@@ -2,6 +2,7 @@
 //! scope and grant scope preserve the ordinary disconnect contract; potentially
 //! grant-wide effects use a single attempt with a bounded start window.
 use super::*;
+use crate::crypto::record_field::historical::HistoricalAad;
 use crate::{
     crypto::aes::{EncryptionKeys, RecordContext},
     models::provider_config::ProviderConfig,
@@ -603,14 +604,6 @@ pub(super) fn encode_capability<T: Serialize>(value: &T) -> AppResult<Zeroizing<
     Ok(writer.0)
 }
 
-fn capability_aad(id: &str, owner: &str) -> Vec<u8> {
-    let mut aad = b"nyxid:erasure-capability:v1\0".to_vec();
-    for part in [EFFECTS, id, owner, "capability_encrypted"] {
-        aad.extend_from_slice(&(part.len() as u32).to_be_bytes());
-        aad.extend_from_slice(part.as_bytes());
-    }
-    aad
-}
 pub(super) async fn encrypt_capability(
     keys: &EncryptionKeys,
     id: &str,
@@ -628,7 +621,8 @@ pub(super) async fn encrypt_capability(
         ))
     } else {
         Ok((
-            keys.encrypt_with_aad(bytes, &capability_aad(id, owner))
+            HistoricalAad::erasure_capability(id, owner)
+                .seal(keys, bytes)
                 .await?,
             2,
         ))
@@ -659,7 +653,8 @@ async fn decrypt_capability(
             .await
         }
         Some(bson::Bson::Int32(2)) if keys.allow_legacy_record_reads() => {
-            keys.decrypt_with_aad(bytes, &capability_aad(id, owner))
+            HistoricalAad::erasure_capability(id, owner)
+                .open(keys, bytes)
                 .await
         }
         _ => Err(AppError::Internal(
@@ -1445,6 +1440,27 @@ pub(crate) async fn reconcile_effect(
 mod reconciliation_tests {
     use super::*;
 
+    pub(super) async fn provider_app_field(
+        keys: &EncryptionKeys,
+        provider: &mut ProviderConfig,
+        field: &str,
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        use crate::services::credential_record_service as record;
+        let bytes = record::encrypt(
+            keys,
+            crate::models::provider_config::COLLECTION_NAME,
+            &provider.id,
+            record::PLATFORM_OWNER,
+            field,
+            plaintext,
+        )
+        .await
+        .unwrap();
+        record::mark_version(&mut provider.secret_context_versions, keys, field);
+        bytes
+    }
+
     async fn fixture() -> (Database, String, EncryptionKeys, String) {
         let (db, user) = super::super::tests::fixture().await;
         super::super::accept(&db, &user, &user, None).await.unwrap();
@@ -1574,8 +1590,24 @@ mod reconciliation_tests {
             let (db, user, keys, id) = fixture().await;
             let mut provider:ProviderConfig=bson::from_document(doc! {"_id":"provider","slug":"provider","name":"Provider","provider_type":"oauth2",
                 "is_active":true,"created_by":"admin","created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}).unwrap();
-            provider.client_id_encrypted = Some(keys.encrypt(client_id.as_bytes()).await.unwrap());
-            provider.client_secret_encrypted = Some(keys.encrypt(b"rotated-secret").await.unwrap());
+            provider.client_id_encrypted = Some(
+                provider_app_field(
+                    &keys,
+                    &mut provider,
+                    "client_id_encrypted",
+                    client_id.as_bytes(),
+                )
+                .await,
+            );
+            provider.client_secret_encrypted = Some(
+                provider_app_field(
+                    &keys,
+                    &mut provider,
+                    "client_secret_encrypted",
+                    b"rotated-secret",
+                )
+                .await,
+            );
             db.collection::<ProviderConfig>(crate::models::provider_config::COLLECTION_NAME)
                 .insert_one(&provider)
                 .await
@@ -1664,7 +1696,12 @@ pub(crate) async fn verify_current_capability_snapshot(
     )
     .await?;
     let plain = decrypt_capability(keys, effect).await?;
-    let material: RevocationMaterial = serde_json::from_slice(&plain).map_err(|_| invalid())?;
+    validate_capability(&plain)
+}
+
+pub(crate) fn validate_capability(plain: &[u8]) -> AppResult<()> {
+    let invalid = || AppError::Internal("Invalid preserved capability storage".into());
+    let material: RevocationMaterial = serde_json::from_slice(plain).map_err(|_| invalid())?;
     if material.provider.as_ref().is_some_and(|provider| {
         provider.client_id_encrypted.is_some()
             || provider.client_secret_encrypted.is_some()
@@ -2611,7 +2648,15 @@ mod scheduling_tests {
         {
             let mut provider = mock_provider(&format!("single-{index}"), url.clone());
             provider.revocation.as_mut().unwrap().effect_scope = None;
-            provider.client_id_encrypted = Some(keys.encrypt(b"test-app").await.unwrap());
+            provider.client_id_encrypted = Some(
+                super::reconciliation_tests::provider_app_field(
+                    &keys,
+                    &mut provider,
+                    "client_id_encrypted",
+                    b"test-app",
+                )
+                .await,
+            );
             db.collection::<ProviderConfig>(crate::models::provider_config::COLLECTION_NAME)
                 .insert_one(&provider)
                 .await

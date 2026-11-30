@@ -10,7 +10,7 @@ use rand::Rng;
 use uuid::Uuid;
 
 use crate::errors::{AppError, AppResult};
-use crate::models::org_invite::{COLLECTION_NAME, OrgInvite};
+use crate::models::org_invite::{COLLECTION_NAME, InviteRecipient, OrgInvite, TargetedInvite};
 use crate::models::org_membership::{MemberScopeSource, OrgRole};
 use crate::services::{audit_service::AuditActor, org_membership_authority, org_service};
 use mongodb::ClientSession;
@@ -77,6 +77,30 @@ pub async fn create_invite_as(
     ttl: Option<Duration>,
     actor: &AuditActor,
 ) -> AppResult<OrgInvite> {
+    issue(
+        db,
+        org_user_id,
+        role,
+        scope_source,
+        allowed_service_ids,
+        ttl,
+        actor,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn issue(
+    db: &mongodb::Database,
+    org_user_id: &str,
+    role: OrgRole,
+    scope_source: MemberScopeSource,
+    allowed_service_ids: Option<Vec<String>>,
+    ttl: Option<Duration>,
+    actor: &AuditActor,
+    recipient: Option<InviteRecipient>,
+) -> AppResult<OrgInvite> {
     // Verify the org exists and is an org.
     let _ = org_service::get_org_user(db, org_user_id).await?;
 
@@ -85,13 +109,21 @@ pub async fn create_invite_as(
 
     for attempt in 0..NONCE_INSERT_MAX_ATTEMPTS {
         let invite = OrgInvite {
+            targeted: recipient.clone().map(|recipient| TargetedInvite {
+                issuer_id: actor.user_id.clone(),
+                recipient,
+            }),
             id: Uuid::new_v4().to_string(),
             org_user_id: org_user_id.to_string(),
             nonce: generate_nonce(),
             role,
             scope_source,
             allowed_service_ids: allowed_service_ids.clone(),
-            created_by: actor.user_id.clone(),
+            created_by: if recipient.is_some() {
+                String::new()
+            } else {
+                actor.user_id.clone()
+            },
             expires_at,
             redeemed_by: None,
             redeemed_at: None,
@@ -211,7 +243,10 @@ pub(crate) async fn retire_issuer_in_session(
     let rows = db.collection::<bson::Document>(COLLECTION_NAME);
     let filter = doc! {
         "org_user_id": org, "redeemed_at": null, "expires_at": {"$gt": bson::DateTime::now()},
-        "created_by": {"$in": [issuer, "", bson::Bson::Null]}
+        "$or": [
+            {"targeted.issuer_id": issuer},
+            {"targeted": null, "created_by": {"$in": [issuer, "", bson::Bson::Null]}}
+        ]
     };
     while let Some(row) = rows
         .find_one_and_delete(filter.clone())
@@ -235,17 +270,21 @@ async fn fence_issuer(
     let invalid = || {
         AppError::OrgInviteInvalid("invite issuer is no longer an active organization admin".into())
     };
-    if invite.created_by.is_empty() {
+    let issuer = invite
+        .targeted
+        .as_ref()
+        .map_or(&invite.created_by, |target| &target.issuer_id);
+    if issuer.is_empty() {
         return Err(invalid());
     }
-    match org_membership_authority::fence_live_member(db, &invite.created_by, &mut *tx).await {
+    match org_membership_authority::fence_live_member(db, issuer, &mut *tx).await {
         Err(AppError::Conflict(_)) => return Err(invalid()),
         result => result?,
     }
     if db
         .collection::<bson::Document>(crate::models::org_membership::COLLECTION_NAME)
         .find_one(
-            doc! {"org_user_id": &invite.org_user_id, "member_user_id": &invite.created_by,
+            doc! {"org_user_id": &invite.org_user_id, "member_user_id": issuer,
             "role": "admin", "revoked_at": null},
         )
         .projection(doc! {"_id":1})
@@ -282,11 +321,25 @@ pub async fn redeem_invite_as(
     member_user_id: &str,
     actor: &AuditActor,
 ) -> AppResult<crate::models::org_membership::OrgMembership> {
+    redeem(db, Redemption::Bearer(nonce), member_user_id, actor).await
+}
+
+enum Redemption<'a> {
+    Bearer(&'a str),
+    Targeted(&'a str),
+}
+
+async fn redeem(
+    db: &mongodb::Database,
+    redemption: Redemption<'_>,
+    member_user_id: &str,
+    actor: &AuditActor,
+) -> AppResult<crate::models::org_membership::OrgMembership> {
     let mut tx = db.client().start_session().await?;
     tx.start_transaction()
         .write_concern(mongodb::options::WriteConcern::majority())
         .await?;
-    let result = redeem_in_session(db, nonce, member_user_id, actor, &mut tx).await;
+    let result = redeem_in_session(db, redemption, member_user_id, actor, &mut tx).await;
     let membership = org_membership_authority::finish(tx, result).await?;
     // The membership has committed; scheduled credits are best effort.
     crate::services::billing::schedules::eligibility::after_org_joined(
@@ -300,7 +353,7 @@ pub async fn redeem_invite_as(
 }
 async fn redeem_in_session(
     db: &mongodb::Database,
-    nonce: &str,
+    redemption: Redemption<'_>,
     member_user_id: &str,
     actor: &AuditActor,
     tx: &mut ClientSession,
@@ -309,14 +362,19 @@ async fn redeem_in_session(
     let now = Utc::now();
     let now_bson = bson::DateTime::from_chrono(now);
 
-    // Atomically claim the invite (only if not yet redeemed and not expired).
+    let selector = match redemption {
+        Redemption::Bearer(nonce) => doc! {"nonce":nonce, "targeted":null},
+        Redemption::Targeted(id) => {
+            let mut filter = recipient_filter(db, member_user_id, Some(&mut *tx)).await?;
+            filter.insert("_id", id);
+            filter
+        }
+    };
+    let mut claim = selector.clone();
+    claim.extend(doc! { "redeemed_at": null, "expires_at": { "$gt": now_bson } });
     let claimed = collection
         .find_one_and_update(
-            doc! {
-                "nonce": nonce,
-                "redeemed_at": bson::Bson::Null,
-                "expires_at": { "$gt": now_bson },
-            },
+            claim,
             doc! {
                 "$set": {
                     "redeemed_by": member_user_id,
@@ -332,10 +390,7 @@ async fn redeem_in_session(
         None => {
             // Distinguish "no such invite" from "expired" / "already redeemed"
             // for better UX. One extra round-trip but worth it for clarity.
-            let lookup = collection
-                .find_one(doc! { "nonce": nonce })
-                .session(&mut *tx)
-                .await?;
+            let lookup = collection.find_one(selector).session(&mut *tx).await?;
             return Err(match lookup {
                 None => AppError::OrgInviteInvalid("unknown invite".to_string()),
                 Some(i) if i.is_redeemed() => {
@@ -366,6 +421,87 @@ async fn redeem_in_session(
     Ok(membership)
 }
 
+fn unknown_target() -> AppError {
+    AppError::OrgInviteInvalid("invitation is unavailable".into())
+}
+
+async fn recipient_filter(
+    db: &mongodb::Database,
+    person: &str,
+    tx: Option<&mut ClientSession>,
+) -> AppResult<bson::Document> {
+    use crate::models::user::{COLLECTION_NAME as USERS, User};
+    let users = db.collection::<User>(USERS);
+    let find = users.find_one(doc! {
+        "_id": person,
+        "is_active": true,
+        "user_type": {"$ne": "org"},
+        "platform_personal_deleting": {"$ne": true},
+    });
+    let user = match tx {
+        Some(session) => find.session(session).await?,
+        None => find.await?,
+    }
+    .ok_or_else(unknown_target)?;
+    let mut recipients = vec![doc! { "targeted.recipient.user_id": person }];
+    if user.email_verified {
+        recipients.push(doc! { "targeted.recipient.verified_email": user.email.to_lowercase() });
+    }
+    Ok(doc! { "$or": recipients })
+}
+
+pub async fn pending_for(db: &mongodb::Database, person: &str) -> AppResult<Vec<OrgInvite>> {
+    use futures::TryStreamExt;
+    let mut filter = recipient_filter(db, person, None).await?;
+    filter.extend(doc! {"redeemed_at": null, "expires_at": {"$gt": bson::DateTime::now()}});
+    Ok(db
+        .collection::<OrgInvite>(COLLECTION_NAME)
+        .find(filter)
+        .sort(doc! {"created_at": 1})
+        .await?
+        .try_collect()
+        .await?)
+}
+
+pub async fn accept_target(
+    db: &mongodb::Database,
+    id: &str,
+    actor: &AuditActor,
+) -> AppResult<crate::models::org_membership::OrgMembership> {
+    redeem(db, Redemption::Targeted(id), &actor.user_id, actor).await
+}
+
+pub async fn decline_target(db: &mongodb::Database, id: &str, actor: &AuditActor) -> AppResult<()> {
+    let mut tx = db.client().start_session().await?;
+    tx.start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .await?;
+    let result = async {
+        org_membership_authority::fence_live_member(db, &actor.user_id, &mut tx).await?;
+        let mut filter = recipient_filter(db, &actor.user_id, Some(&mut tx)).await?;
+        filter.extend(
+            doc! {"_id": id, "redeemed_at": null, "expires_at": {"$gt": bson::DateTime::now()}},
+        );
+        let invite = db
+            .collection::<OrgInvite>(COLLECTION_NAME)
+            .find_one_and_delete(filter)
+            .session(&mut tx)
+            .await?
+            .ok_or_else(unknown_target)?;
+        org_service::audit::invite(
+            db,
+            Some(actor),
+            "org_invite_declined",
+            &invite.org_user_id,
+            id,
+            &mut tx,
+        )
+        .await
+    }
+    .await;
+    org_membership_authority::finish(tx, result).await
+}
+
 async fn insert_invite(
     db: &mongodb::Database,
     invite: &OrgInvite,
@@ -386,6 +522,26 @@ async fn insert_invite_in_session(
 ) -> AppResult<()> {
     org_membership_authority::fence_org(db, &invite.org_user_id, &mut *tx).await?;
     fence_issuer(db, invite, tx).await?;
+    if let Some(TargetedInvite {
+        recipient: InviteRecipient::UserId(id),
+        ..
+    }) = &invite.targeted
+    {
+        org_membership_authority::fence_live_member(db, id, &mut *tx).await?;
+        if db
+            .collection::<bson::Document>(crate::models::org_membership::COLLECTION_NAME)
+            .find_one(
+                doc! {"org_user_id": &invite.org_user_id, "member_user_id": id, "revoked_at": null},
+            )
+            .session(&mut *tx)
+            .await?
+            .is_some()
+        {
+            return Err(AppError::Conflict(
+                "User is already a member of this org".into(),
+            ));
+        }
+    }
     db.collection::<OrgInvite>(COLLECTION_NAME)
         .insert_one(invite)
         .session(&mut *tx)
@@ -447,6 +603,114 @@ mod tests {
             ))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn targeted_invite_requires_the_recipient_and_commits_only_on_acceptance() {
+        let db = connect_test_database("orginv_target").await.unwrap();
+        let org = Uuid::new_v4().to_string();
+        let mut issuer = org_service::audit::fixture_actor();
+        issuer.user_id = Uuid::new_v4().to_string();
+        let mut target = issuer.clone();
+        target.user_id = Uuid::new_v4().to_string();
+        insert_user(&db, &org, UserType::Org).await;
+        insert_user(&db, &issuer.user_id, UserType::Person).await;
+        insert_user(&db, &target.user_id, UserType::Person).await;
+        insert_admin(&db, &org, &issuer.user_id).await;
+        let invite = issue(
+            &db,
+            &org,
+            OrgRole::Viewer,
+            MemberScopeSource::Inherit,
+            None,
+            None,
+            &issuer,
+            Some(InviteRecipient::UserId(target.user_id.clone())),
+        )
+        .await
+        .unwrap();
+        assert!(invite.created_by.is_empty());
+        assert!(
+            org_service::get_active_membership(&db, &org, &target.user_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(pending_for(&db, &target.user_id).await.unwrap().len(), 1);
+        assert!(pending_for(&db, &issuer.user_id).await.unwrap().is_empty());
+        assert!(accept_target(&db, &invite.id, &issuer).await.is_err());
+        assert!(decline_target(&db, &invite.id, &issuer).await.is_err());
+        assert!(
+            redeem_invite_as(&db, &invite.nonce, &target.user_id, &target)
+                .await
+                .is_err()
+        );
+        let member = accept_target(&db, &invite.id, &target).await.unwrap();
+        assert_eq!(member.role, OrgRole::Viewer);
+        assert!(accept_target(&db, &invite.id, &target).await.is_err());
+        assert!(pending_for(&db, &target.user_id).await.unwrap().is_empty());
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn email_invites_match_at_decision_and_ignore_unverified_addresses() {
+        let db = connect_test_database("orginv_email_consent").await.unwrap();
+        let org = Uuid::new_v4().to_string();
+        let mut admin = org_service::audit::fixture_actor();
+        admin.user_id = Uuid::new_v4().to_string();
+        insert_user(&db, &org, UserType::Org).await;
+        insert_user(&db, &admin.user_id, UserType::Person).await;
+        insert_admin(&db, &org, &admin.user_id).await;
+        let offer = issue(
+            &db,
+            &org,
+            OrgRole::Member,
+            MemberScopeSource::Inherit,
+            None,
+            None,
+            &admin,
+            Some(InviteRecipient::VerifiedEmail(
+                "recipient@example.invalid".into(),
+            )),
+        )
+        .await
+        .unwrap();
+        let mut person = org_service::audit::fixture_actor();
+        person.user_id = Uuid::new_v4().to_string();
+        let mut user = test_user(&person.user_id, UserType::Person);
+        user.email = "Recipient@example.invalid".into();
+        user.email_verified = false;
+        db.collection::<crate::models::user::User>(USERS)
+            .insert_one(user)
+            .await
+            .unwrap();
+        // Pre-organization accounts omit user_type and deserialize as people.
+        db.collection::<bson::Document>(USERS)
+            .update_one(
+                doc! {"_id": &person.user_id},
+                doc! {"$unset": {"user_type": ""}},
+            )
+            .await
+            .unwrap();
+        assert!(pending_for(&db, &person.user_id).await.unwrap().is_empty());
+        assert!(accept_target(&db, &offer.id, &person).await.is_err());
+        db.collection::<bson::Document>(USERS)
+            .update_one(
+                doc! {"_id":&person.user_id},
+                doc! {"$set":{"email_verified":true}},
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending_for(&db, &person.user_id).await.unwrap().len(), 1);
+        decline_target(&db, &offer.id, &person).await.unwrap();
+        assert!(accept_target(&db, &offer.id, &person).await.is_err());
+        assert!(
+            org_service::get_active_membership(&db, &org, &person.user_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]
@@ -825,6 +1089,7 @@ mod tests {
 
         let now = Utc::now();
         let invite = OrgInvite {
+            targeted: None,
             id: Uuid::new_v4().to_string(),
             org_user_id: Uuid::new_v4().to_string(),
             nonce: "ORGINV-DUPLICATEKEYTEST0001".to_string(),

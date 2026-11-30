@@ -1901,6 +1901,7 @@ pub(crate) fn test_app_config() -> AppConfig {
         crash_reporting: crate::config::CrashReportingConfig::default(),
         port: 3001,
         shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+        admin_setup_secret_hash: None,
         auth_device_eight_char_codes: false,
         resource_request_proof_enabled: false,
         base_url: "http://localhost:3001".to_string(),
@@ -1989,6 +1990,8 @@ pub(crate) fn test_app_config() -> AppConfig {
         instance_name: "test-backend".to_string(),
         automation_continuation_v2_enabled: false,
         security_rollout: Default::default(),
+        admin_mfa_enforcement: Default::default(),
+        auth_verification_legacy_cutoff_at: None,
         internal_bind_addr: "127.0.0.1:3002".to_string(),
         internal_advertise_url: "http://127.0.0.1:3002".to_string(),
         internal_dispatch_hmac_key: None,
@@ -2722,6 +2725,7 @@ pub(crate) fn test_user(user_id: &str, user_type: UserType) -> User {
         avatar_url: None,
         email_verified: true,
         email_verification_token: None,
+        email_verification_expires_at: None,
         password_reset_token: None,
         password_reset_expires_at: None,
         is_active: true,
@@ -2749,6 +2753,7 @@ pub(crate) fn test_membership(
     allowed_service_ids: Option<Vec<String>>,
 ) -> OrgMembership {
     OrgMembership {
+        eligibility_revision: 0,
         id: Uuid::new_v4().to_string(),
         org_user_id: org_user_id.to_string(),
         member_user_id: member_user_id.to_string(),

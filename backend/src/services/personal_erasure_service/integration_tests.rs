@@ -565,6 +565,32 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
         include_str!("../../../test_data/account-export-models.json"),
     )
     .unwrap();
+    // Redacted collections otherwise use selector-only rows below. Exercise
+    // embedded proposal content on the real private-owner deletion path too.
+    let mut bystander_proposal = None;
+    for person in [&owner, &other] {
+        let mut message: crate::models::assistant_group::GroupMessage =
+            bson::from_document(model_inputs["assistant_group_messages"][0].clone()).unwrap();
+        message.id = format!("proposal-source-{person}");
+        message.group_id = format!("nyxg-{}", uuid::Uuid::new_v4().simple());
+        message.user_id = person.clone();
+        message.author_user_id = None;
+        message.role = "user".into();
+        message.org_group = false;
+        message.collaboration = None;
+        let proposal = message.task_proposal.as_ref().unwrap();
+        assert!(!proposal.contract.deliverables.is_empty());
+        assert!(!proposal.assignees.is_empty());
+        assert!(!proposal.intent_digest.is_empty());
+        let row = bson::to_document(&message).unwrap();
+        db.collection::<Document>("assistant_group_messages")
+            .insert_one(row.clone())
+            .await
+            .unwrap();
+        if person == &other {
+            bystander_proposal = Some(row);
+        }
+    }
     let mut domain_rows = Vec::new();
     let mut covered_fields = std::collections::BTreeSet::new();
     for (collection, fields) in super::local::inventory_owner_fields(&owner) {
@@ -871,6 +897,21 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
         "joined-child fixture drifted from registry"
     );
     let mut joined_children = Vec::new();
+    // MCP children remain joined to a person under either session storage format.
+    let legacy = uuid::Uuid::new_v4().to_string();
+    let hashed = crate::services::mcp_session_storage::hash(&uuid::Uuid::new_v4().to_string());
+    for key in [legacy, hashed] {
+        let child_id = format!("{key}:1");
+        db.collection::<Document>("mcp_sessions")
+            .insert_one(doc! {"_id":&key,"user_id":&owner})
+            .await
+            .unwrap();
+        db.collection::<Document>("mcp_session_notifications")
+            .insert_one(doc! {"_id":&child_id,"session_id":&key,"sequence":1_i64})
+            .await
+            .unwrap();
+        joined_children.push(("mcp_session_notifications", child_id));
+    }
     for (index, (child, parent, field)) in joined_cases.into_iter().enumerate() {
         let parent_owner_field = crate::services::personal_data_registry::find(parent)
             .and_then(|entry| match entry.owner {
@@ -914,6 +955,23 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
             }
         }
     }
+    let agents = db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME);
+    for (id, fields) in [
+        ("acl-user", doc! {"org_user_ids":[&owner,&other]}),
+        (
+            "acl-maintainer",
+            doc! {"org_maintainer_user_ids":[&owner,&other]},
+        ),
+        (
+            "acl-both",
+            doc! {"org_user_ids":[&owner,&other],"org_maintainer_user_ids":[&owner,&other]},
+        ),
+    ] {
+        let mut agent =
+            doc! {"_id":id,"user_id":&org,"kind":"specialist","org_access_revision":7_i64};
+        agent.extend(fields);
+        agents.insert_one(agent).await.unwrap();
+    }
     // Force one lease expiry between pages to cover interruption/resumption.
     step(&state).await;
     db.collection::<Document>(JOBS)
@@ -930,6 +988,47 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
         status(&db, &owner).await.unwrap().unwrap().status,
         ErasureStatus::Complete
     );
+    let messages = db.collection::<Document>("assistant_group_messages");
+    assert!(
+        messages
+            .find_one(doc! {"_id":format!("proposal-source-{owner}")})
+            .await
+            .unwrap()
+            .is_none(),
+        "owner proposal source and embedded contract must be erased"
+    );
+    assert_eq!(
+        messages
+            .find_one(doc! {"_id":format!("proposal-source-{other}")})
+            .await
+            .unwrap(),
+        bystander_proposal,
+        "bystander proposal must remain byte-for-byte intact"
+    );
+    for (id, used, maintained) in [
+        ("acl-user", true, false),
+        ("acl-maintainer", false, true),
+        ("acl-both", true, true),
+    ] {
+        let agent = agents.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+        assert_eq!(agent.get_str("user_id"), Ok(org.as_str()));
+        assert_eq!(agent.get_i64("org_access_revision"), Ok(8));
+        for (field, revision, pruned) in [
+            ("org_user_ids", "org_use_revision", used),
+            (
+                "org_maintainer_user_ids",
+                "org_maintain_revision",
+                maintained,
+            ),
+        ] {
+            assert_eq!(agent.get_i64(revision), Ok(i64::from(pruned)));
+            if pruned {
+                assert_eq!(agent.get(field), Some(&bson::bson!([&other])));
+            } else {
+                assert!(!agent.contains_key(field));
+            }
+        }
+    }
     for (collection, id, before, target, disposition) in domain_rows {
         let row = db
             .collection::<Document>(collection)

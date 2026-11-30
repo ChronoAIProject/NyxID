@@ -50,7 +50,6 @@ pub(crate) mod readiness_notice;
 pub use readiness::{
     GuestReadiness, GuestReadinessSettings, guest_readiness, guest_readiness_settings,
 };
-mod guest_model_defaults;
 mod http;
 mod receipts;
 mod request_identity;
@@ -76,7 +75,9 @@ pub use resolution::resolve_implicit_for_request;
 use selection::owner_selector;
 use selection::scope;
 pub use selection::{bind_owner_selection, live_authority};
-pub(crate) use selection::{personal_authority, require_catalog_only_selection};
+pub(crate) use selection::{
+    bound_skill_authority, personal_authority, require_catalog_only_selection,
+};
 
 /// Either projection marks a shared request; losing the other never downgrades it.
 pub(crate) fn is_shared_auth(auth: &crate::mw::auth::AuthUser) -> bool {
@@ -437,6 +438,12 @@ async fn check_inner(
             },
         )
         .await?;
+        let gate = super::image_publication::publication_gate(
+            operation,
+            gate,
+            facts,
+            instruction_required,
+        );
         let gate = super::execution_permission_dispatch::risk_gate(chat, connection_id, gate);
         if let Some(need) = gate.ask() {
             let args = json!({"connection_id": connection_id, "execution_binding": approval,
@@ -887,6 +894,9 @@ async fn check_inner(
             (org && !model_consent && !instruction_covered && !org_guest_setup)
                 || operation.get("attachment_upload").is_some(),
             if instruction_required { acks::OrgInstructionRequirement::Required } else { acks::OrgInstructionRequirement::None }).await? };
+        let gate = super::image_publication::publication_gate(
+            operation, gate, facts, instruction_required,
+        );
         let gate = super::execution_permission_dispatch::risk_gate(chat, connection_id, gate);
         if gate.ask().is_some() {
             // Legacy idle calls can retain their existing automatic behavior, but

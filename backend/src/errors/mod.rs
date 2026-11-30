@@ -1,8 +1,10 @@
 pub mod access_denial;
 pub mod memory_write;
+pub mod operation_scope;
 pub mod refresh;
 mod refusal_throttle;
 pub mod skill_draft;
+pub mod skill_publication;
 pub mod skill_read;
 pub mod voice_start;
 use axum::http::StatusCode;
@@ -155,6 +157,18 @@ pub enum AppError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    #[error("Conflict: {message}")]
+    CmaSandboxSlotOccupied {
+        message: &'static str,
+        details: Box<serde_json::Value>,
+    },
+
+    #[error("CMA creation requires a JSON Content-Type (application/json or application/*+json)")]
+    CmaJsonContentTypeRequired,
+
+    #[error(transparent)]
+    SkillPublication(#[from] skill_publication::SkillPublicationFailure),
+
     #[error("Conflict: trigger_overlap_skip")]
     TriggerOverlapSkip { blocking_run_id: String },
 
@@ -218,6 +232,9 @@ pub enum AppError {
     )]
     AssistantModelAuthorityChanged,
 
+    #[error("Organization specialist access authoring is unavailable")]
+    OrgAgentAccessAuthoringUnavailable,
+
     #[error("Attachment expired per retention policy. Upload it again to continue.")]
     AssistantAttachmentExpired,
 
@@ -251,6 +268,13 @@ pub enum AppError {
 
     #[error("{0}")]
     MemoryWrite(memory_write::MemoryWriteReason),
+
+    #[error("{source}")]
+    OperationScope {
+        reason: operation_scope::ScopeReason,
+        source: Box<AppError>,
+        revisions: Option<(i64, i64)>,
+    },
 
     /// Owner selection diagnostics keep the validation_error / 1008 contract.
     #[error("{reason}: {message}")]
@@ -482,6 +506,9 @@ pub enum AppError {
 
     #[error("Target-selected HTTP requests require a node advertising HTTP signature v2")]
     NodeHttpSignatureUnsupported,
+
+    #[error("Destination refused by node credential binding")]
+    NodeCredentialDestinationMismatch,
 
     #[error(
         "workspace_destinations_not_activated (12300): Google Docs, Sheets, and Slides routing is not activated for this service. Startup reconciliation did not complete for this catalog row; check the server log for 'Google editor destinations were not activated' and the service's policy, destination map, and provider requirement."
@@ -902,6 +929,9 @@ impl AppError {
     /// Generic policy refusals, with or without additive recovery guidance.
     /// Specialized 403 errors retain their own control-flow semantics.
     pub fn is_forbidden(&self) -> bool {
+        if let Self::OperationScope { source, .. } = self {
+            return source.is_forbidden();
+        }
         if let Self::SkillRead(reason) = self {
             return reason.legacy_error().is_forbidden();
         }
@@ -919,7 +949,9 @@ impl AppError {
             | Self::BillingRecoveryWaiting { source } => source.status_code(),
             Self::SkillRead(reason) => reason.legacy_error().status_code(),
             Self::MemoryWrite(reason) => reason.legacy_error().status_code(),
-            Self::RefreshRefused { source, .. } => source.status_code(),
+            Self::OperationScope { source, .. } | Self::RefreshRefused { source, .. } => {
+                source.status_code()
+            }
             Self::VoiceStartFailed(failure) => failure.source.status_code(),
             Self::InvocationDiagnostic { source, .. } => source.status_code(),
             Self::BadRequest(_)
@@ -939,6 +971,8 @@ impl AppError {
             Self::CrashReportConsentRequired => StatusCode::FORBIDDEN,
             Self::NotFound(_) | Self::MonitoringNotConfigured => StatusCode::NOT_FOUND,
             Self::Conflict(_)
+            | Self::CmaSandboxSlotOccupied { .. }
+            | Self::SkillPublication(_)
             | Self::TriggerOverlapSkip { .. }
             | Self::GrantCascadeConfirmationRequired(_) => StatusCode::CONFLICT,
             Self::AssistantTurnActive | Self::ErasurePreparing | Self::DiagnosticNotReady => {
@@ -954,6 +988,7 @@ impl AppError {
             Self::AssistantTurnRequired => StatusCode::CONFLICT,
             Self::AssistantModelUnavailable => StatusCode::BAD_REQUEST,
             Self::AssistantModelAuthorityChanged => StatusCode::FORBIDDEN,
+            Self::OrgAgentAccessAuthoringUnavailable => StatusCode::FORBIDDEN,
             Self::AssistantAttachmentExpired => StatusCode::GONE,
             Self::ServiceConcurrencyLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::RateLimited | Self::RateLimitedWithRetry { .. } => StatusCode::TOO_MANY_REQUESTS,
@@ -1021,6 +1056,7 @@ impl AppError {
             Self::NodeRegistrationFailed(_) => StatusCode::BAD_REQUEST,
             Self::NodeCredentialMissing(_) => StatusCode::BAD_GATEWAY,
             Self::NodeHttpSignatureUnsupported => StatusCode::BAD_GATEWAY,
+            Self::NodeCredentialDestinationMismatch => StatusCode::FORBIDDEN,
             Self::WorkspaceDestinationsNotActivated => StatusCode::SERVICE_UNAVAILABLE,
             Self::WsProxyDownstream(_) => StatusCode::BAD_GATEWAY,
             Self::ClientDisconnected => client_closed_request(),
@@ -1100,7 +1136,9 @@ impl AppError {
             Self::ChannelPlatformEditUnsupported => StatusCode::NOT_IMPLEMENTED,
             Self::DeviceChannelReplyNotAllowed => StatusCode::BAD_REQUEST,
             Self::ChannelConversationNotReachable(_) => StatusCode::BAD_REQUEST,
-            Self::ChannelMediaUnsupported => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::ChannelMediaUnsupported | Self::CmaJsonContentTypeRequired => {
+                StatusCode::UNSUPPORTED_MEDIA_TYPE
+            }
             Self::ChannelMediaTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ChannelMediaFetchFailed(_) => StatusCode::BAD_GATEWAY,
             Self::ChannelAttachmentNotFound => StatusCode::NOT_FOUND,
@@ -1173,10 +1211,14 @@ impl AppError {
             Self::MemoryWrite(memory_write::MemoryWriteReason::MemoryStorageError) => 1007,
             Self::SkillRead(reason) => reason.legacy_error().error_code(),
             Self::MemoryWrite(reason) => reason.legacy_error().error_code(),
-            Self::RefreshRefused { source, .. } => source.error_code(),
+            Self::OperationScope { source, .. } | Self::RefreshRefused { source, .. } => {
+                source.error_code()
+            }
             Self::VoiceStartFailed(failure) => failure.source.error_code(),
             Self::InvocationDiagnostic { source, .. } => source.error_code(),
-            Self::BadRequest(_) | Self::CredentialUnavailable(_) => 1000,
+            Self::BadRequest(_)
+            | Self::CredentialUnavailable(_)
+            | Self::CmaJsonContentTypeRequired => 1000,
             Self::RequestBodyTooLarge { .. } => 11700,
             Self::Unauthorized(_) => 1001,
             Self::OAuthAuthorityUnavailable => 12900,
@@ -1184,7 +1226,10 @@ impl AppError {
             | Self::ForbiddenWithGuidance { .. }
             | Self::AssistantMissingAccess(_) => 1002,
             Self::NotFound(_) => 1003,
-            Self::Conflict(_) | Self::TriggerOverlapSkip { .. } => 1004,
+            Self::Conflict(_)
+            | Self::CmaSandboxSlotOccupied { .. }
+            | Self::SkillPublication(_)
+            | Self::TriggerOverlapSkip { .. } => 1004,
             Self::AssistantTurnActive => 12100,
             Self::VoiceQueueFull => 12500,
             Self::ApprovalUnsupported => 12502,
@@ -1202,6 +1247,7 @@ impl AppError {
             Self::AssistantTurnRequired => 12102,
             Self::AssistantModelUnavailable => 12103,
             Self::AssistantModelAuthorityChanged => 12104,
+            Self::OrgAgentAccessAuthoringUnavailable => 12105,
             Self::AssistantAttachmentExpired => 12101,
             Self::ServiceConcurrencyLimited => 12600,
             Self::RateLimited | Self::RateLimitedWithRetry { .. } => 1005,
@@ -1278,6 +1324,7 @@ impl AppError {
             Self::WsProxyDownstream(_) => 8005,
             Self::ClientDisconnected => 8012,
             Self::NodeHttpSignatureUnsupported => 8013,
+            Self::NodeCredentialDestinationMismatch => 8014,
             Self::WorkspaceDestinationsNotActivated => 12300,
             Self::PendingCredentialDecryptFailed(_) => PENDING_CREDENTIAL_DECRYPT_FAILED_CODE,
             Self::PendingCredentialVersionUnsupported(_) => {
@@ -1469,17 +1516,24 @@ impl AppError {
             | Self::BillingRecoveryWaiting { source } => source.error_key(),
             Self::SkillRead(reason) => reason.error_key(),
             Self::MemoryWrite(reason) => reason.error_key(),
-            Self::RefreshRefused { source, .. } => source.error_key(),
+            Self::OperationScope { source, .. } | Self::RefreshRefused { source, .. } => {
+                source.error_key()
+            }
             Self::VoiceStartFailed(failure) => failure.source.error_key(),
             Self::InvocationDiagnostic { source, .. } => source.error_key(),
-            Self::BadRequest(_) | Self::CredentialUnavailable(_) => "bad_request",
+            Self::BadRequest(_)
+            | Self::CredentialUnavailable(_)
+            | Self::CmaJsonContentTypeRequired => "bad_request",
             Self::RequestBodyTooLarge { .. } => "request_body_too_large",
             Self::Unauthorized(_) => "unauthorized",
             Self::OAuthAuthorityUnavailable => "oauth_authority_unavailable",
             Self::Forbidden(_) | Self::ForbiddenWithGuidance { .. } => "forbidden",
             Self::AssistantMissingAccess(_) => "missing_access",
             Self::NotFound(_) => "not_found",
-            Self::Conflict(_) | Self::TriggerOverlapSkip { .. } => "conflict",
+            Self::Conflict(_)
+            | Self::CmaSandboxSlotOccupied { .. }
+            | Self::SkillPublication(_)
+            | Self::TriggerOverlapSkip { .. } => "conflict",
             Self::AssistantTurnActive => "turn_active",
             Self::ErasurePreparing => "erasure_preparing",
             Self::VoiceQueueFull => "voice_queue_full",
@@ -1495,6 +1549,7 @@ impl AppError {
             Self::AssistantTurnRequired => "assistant_turn_required",
             Self::AssistantModelUnavailable => "model_unavailable",
             Self::AssistantModelAuthorityChanged => "model_authority_changed",
+            Self::OrgAgentAccessAuthoringUnavailable => "org_agent_access_authoring_unavailable",
             Self::AssistantAttachmentExpired => "attachment_expired",
             Self::GrantCascadeConfirmationRequired(_) => "grant_cascade_confirmation_required",
             Self::ServiceConcurrencyLimited => "service_concurrency_limited",
@@ -1572,6 +1627,7 @@ impl AppError {
             Self::NodeRegistrationFailed(_) => "node_registration_failed",
             Self::NodeCredentialMissing(_) => "node_credential_missing",
             Self::NodeHttpSignatureUnsupported => "node_http_signature_unsupported",
+            Self::NodeCredentialDestinationMismatch => "node_credential_destination_mismatch",
             Self::WorkspaceDestinationsNotActivated => "workspace_destinations_not_activated",
             Self::WsProxyDownstream(_) => "ws_proxy_downstream",
             Self::ClientDisconnected => "client_disconnected",
@@ -1762,7 +1818,7 @@ impl AppError {
         }
         if let Self::SkillRead(reason) = self {
             let mut response = reason.legacy_error().response_body();
-            response.details = Some(serde_json::json!({"reason": reason}));
+            response.details = Some(reason.details());
             return response;
         }
         if let Self::RefreshRefused { source, reason } = self {
@@ -1800,9 +1856,14 @@ impl AppError {
                 request_id,
                 approve_url,
             )),
+            AppError::CmaSandboxSlotOccupied { details, .. } => Some(details.as_ref().clone()),
+            AppError::SkillPublication(failure) => Some(serde_json::json!(failure)),
             AppError::MemoryWrite(reason) => {
                 Some(serde_json::json!({"reason": reason, "category": reason.category()}))
             }
+            AppError::OperationScope {
+                reason, revisions, ..
+            } => Some(reason.details(*revisions)),
             AppError::ServiceSelectionInvalid { reason, .. } => {
                 Some(serde_json::json!({"reason": reason}))
             }

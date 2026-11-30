@@ -172,7 +172,7 @@ pub async fn seed_schedule(
             period_start: body.period_start,
             after_user_id: body.after_user_id,
         },
-        Utc::now(),
+        billing::schedules::calendar_now(),
     )
     .await?;
     audit_service::log_for_user(
@@ -725,6 +725,12 @@ mod tests {
 
     #[tokio::test]
     async fn seeding_is_admin_only_and_retries_do_not_refill_existing_grants() {
+        billing::schedules::TEST_CALENDAR_NOW
+            .scope(Utc::now(), check_seed_retry_in_one_period())
+            .await;
+    }
+
+    async fn check_seed_retry_in_one_period() {
         let Some((state, admin_id, operator_id, _)) = setup("schedule_handler_seed").await else {
             return;
         };

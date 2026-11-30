@@ -20,7 +20,9 @@ import {
 import type { ChatMessage, ChatSessionState } from "@/lib/assistant/chat-types";
 import { messageTime } from "@/lib/assistant/message-time";
 import { describeToolActivity } from "@/lib/assistant/tool-activity-text";
+import { nyxAgentTurnActivitySchema } from "@/schemas/assistant-nyxagent";
 import { ReviewCardNavigation } from "./review-card-target";
+import { NyxBotHandoffContext } from "@/lib/assistant/nyxbot-handoff-context";
 
 const BASE: ChatMessage = {
   id: "assistant-1",
@@ -29,6 +31,27 @@ const BASE: ChatMessage = {
   timestamp: 1,
   status: "complete",
 };
+
+describe("handoff presentation authority", () => {
+  const handoff = '```nyxbot-handoff\n{"version":1,"title":"Create a key","task":"Help me create a scoped CI key."}\n```';
+  const controller = { eligible: true, ownerUserId: "owner", sourceConversationId: "source", continue: vi.fn(), open: vi.fn() };
+  it.each([
+    { origin: "event" }, { origin: "trigger" }, { origin: "orchestrator" }, { origin: "channel" },
+    { origin: undefined }, { origin: "user", via: "telegram" }, { origin: "user", status: "stopped" },
+    { origin: "user", status: "streaming" }, { origin: "user", role: "user" },
+  ])("keeps non-owner reply context inert: %j", (overrides) => {
+    render(<NyxBotHandoffContext value={controller}><ChatMessageBubble message={{ ...BASE, content: handoff, ...overrides }} feedbackEnabled={false} /></NyxBotHandoffContext>);
+    expect(screen.queryByRole("button", { name: "Continue with NyxBot" })).not.toBeInTheDocument();
+  });
+  it("requires server-authored thread eligibility even for direct user replies", () => {
+    render(<NyxBotHandoffContext value={{ ...controller, eligible: false }}><ChatMessageBubble message={{ ...BASE, content: handoff, origin: "user" }} feedbackEnabled={false} /></NyxBotHandoffContext>);
+    expect(screen.queryByRole("button", { name: "Continue with NyxBot" })).not.toBeInTheDocument();
+  });
+  it("shows the card for an eligible completed direct-user reply", () => {
+    render(<NyxBotHandoffContext value={controller}><ChatMessageBubble message={{ ...BASE, content: handoff, origin: "user" }} feedbackEnabled={false} /></NyxBotHandoffContext>);
+    expect(screen.getByRole("button", { name: "Continue with NyxBot" })).toBeVisible();
+  });
+});
 
 describe("canonical chat presentation", () => {
   it.each([
@@ -1007,6 +1030,25 @@ describe("turn status and action ledger", () => {
     expect(screen.getByLabelText("Failed")).toBeVisible();
     expect(screen.getByText(/The service responded with HTTP 404/)).toHaveTextContent("The assistant can continue after a failed step.");
   });
+  it("shows the Sheets diagnostic beside the failed read when a later read succeeds", () => {
+    const name = "api-google-sheets__sheets_get_spreadsheet";
+    const activity = nyxAgentTurnActivitySchema.parse({
+      id: "first", label: name, status: "error", started_at: "2026-11-25T00:00:00Z",
+      failure: { kind: "service_status", status: 400, provider_detail: "INVALID_ARGUMENT · Unable to parse range." },
+    });
+    render(<ChatMessageBubble message={{ ...BASE, toolCalls: [
+      { id: activity.id, name, status: "error", startedAt: 1, failure: activity.failure },
+      { id: "second", name, status: "done", startedAt: 2 },
+    ] }} />);
+    const actions = screen.getByRole("button", { name: /2 actions/ });
+    expect(actions).toHaveTextContent("Completed");
+    expect(screen.queryByLabelText("Turn failed")).toBeNull();
+    fireEvent.click(actions);
+    expect(screen.getByText(/HTTP 400/)).toHaveTextContent("INVALID_ARGUMENT · Unable to parse range.");
+    expect(screen.getByLabelText("Failed")).toBeVisible();
+    expect(screen.getByText(describeToolActivity(name, "done"))).toBeVisible();
+  });
+
   it.each(["complete", "error", "stopped"])("shows unknown details for legacy or turn-terminated steps in a %s turn", (status) => {
     render(<ChatMessageBubble message={{ ...BASE, status, toolCalls: [{ id: "legacy", name: "tool", status: "error", startedAt: 1 }] }} />);
     fireEvent.click(screen.getByRole("button", { name: /action/ }));
@@ -1809,4 +1851,41 @@ it("does not expose arbitrary Lark failure text", () => {
   fireEvent.click(screen.getByRole("button", { name: /action/ }));
   expect(screen.getByText(/The tool reported an error/)).toBeVisible();
   expect(screen.queryByText(/private field/)).toBeNull();
+});
+
+it.each([false, true])("shows recovery for an unconfirmed skill save (reviewed %s)", (reviewed) => {
+  render(<ChatMessageBubble message={{ ...BASE, toolCalls: [{
+    id: "skill", name: "nyxid__draft_agent_skill", status: "error", startedAt: 1,
+    failure: { kind: "tool_error", reason: "publication_ambiguous", status: 500 },
+    decision: reviewed ? { kind: "acknowledgement", id: "card", state: "failed" } : undefined,
+  }] }} />);
+  fireEvent.click(screen.getByRole("button", { name: /Turn details:/ }));
+  expect(screen.getByText("Skill save unconfirmed")).toBeVisible();
+  expect(screen.getByText(/Check Ornn or use Check again/)).toBeVisible();
+});
+
+it.each([
+  ["source_skill_unavailable", "Source skill unavailable", /Retry the draft/],
+  ["ornn_unavailable", "Skill publication unavailable", /Ornn is unavailable\. Try again later/],
+  ["verify_failed", "Skill verification failed", /Check the existing version in Ornn/],
+] as const)("shows safe recovery for %s", (reason, label, recovery) => {
+  render(<ChatMessageBubble message={{ ...BASE, toolCalls: [{
+    id: "skill", name: "nyxid__draft_agent_skill", status: "error", startedAt: 1,
+    failure: { kind: "tool_error", reason, status: 503 },
+  }] }} />);
+  fireEvent.click(screen.getByRole("button", { name: /Turn details:/ }));
+  expect(screen.getByText(label)).toBeVisible();
+  expect(screen.getByText(recovery)).toBeVisible();
+});
+
+it("keeps a refused scope attempt and a subsequent successful save visible in the same turn", () => {
+  const name = "nyxid__set_agent_operations";
+  render(<ChatMessageBubble message={{ ...BASE, status: "complete", toolCalls: [
+    { id: "stale", name, status: "error", startedAt: 1, failure: { kind: "tool_error", reason: "scope_revision_changed" } },
+    { id: "saved", name, status: "done", startedAt: 2 },
+  ] }} />);
+  fireEvent.click(screen.getByRole("button", { name: /Turn details:/ }));
+  expect(screen.getByText(/Read its current revision before retrying/).closest("summary")).toHaveAttribute("data-tool-status", "error");
+  expect(screen.getAllByText(name)[1]?.closest("summary")).toHaveAttribute("data-tool-status", "done");
+  expect(screen.queryByText(/The tool reported an error/)).toBeNull();
 });

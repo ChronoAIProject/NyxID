@@ -19,9 +19,12 @@ use crate::{
 pub(crate) mod adoption;
 pub(crate) mod budget;
 pub(crate) mod defaults;
+pub(crate) mod guest_history;
 pub(crate) mod lifecycle;
 pub(crate) mod links;
 pub(crate) mod management;
+#[cfg(test)]
+pub(crate) mod partition_test_hooks;
 pub(crate) mod preview;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -211,7 +214,7 @@ pub(crate) async fn link_target(
     if agent.user_id == actor {
         return Ok(None);
     }
-    require_target(db, actor, agent).await?;
+    let eligibility_revision = target_revision(db, actor, agent).await?;
     if bot.user_id != agent.user_id {
         return Err(AppError::ValidationError(
             "The bot and specialist must be owned by the same organization".into(),
@@ -223,6 +226,7 @@ pub(crate) async fn link_target(
         ));
     }
     Ok(Some(Binding {
+        eligibility_revision,
         version: 1,
         org_id: agent.user_id.clone(),
         revision: uuid::Uuid::new_v4().to_string(),
@@ -258,17 +262,20 @@ pub(crate) async fn require_target(
     actor: &str,
     agent: &AssistantAgent,
 ) -> AppResult<()> {
+    target_revision(db, actor, agent).await.map(|_| ())
+}
+
+async fn target_revision(db: &Database, actor: &str, agent: &AssistantAgent) -> AppResult<i64> {
     if agent.user_id == actor {
-        return Ok(());
+        return Ok(0);
     }
     if !super::feature_flag_service::personal_flag_enabled(db, actor, FLAG).await? {
         return Err(AppError::organization_agent_channels_disabled());
     }
     enabled(db, actor).await?;
-    if !matches!(
-        super::org_agent_service::access(db, actor, &agent.user_id).await?,
-        super::org_service::OwnerAccess::AsOrgAdmin { .. }
-    ) {
+    let acl = super::org_agent_service::access(db, actor, &agent.user_id).await?;
+    let rights = super::org_agent_service::specialist_rights(actor, agent, &acl);
+    if !rights.can_govern || !rights.can_maintain {
         return Err(AppError::Forbidden(
             "Only an organization admin can connect this specialist to a channel bot".into(),
         ));
@@ -278,7 +285,7 @@ pub(crate) async fn require_target(
             "Choose an active organization specialist".into(),
         ));
     }
-    Ok(())
+    Ok(acl.eligibility_revision())
 }
 
 /// Authentication uses opaque platform IDs; no display name can link a person.
@@ -308,7 +315,7 @@ pub(crate) async fn sender(
         .collection::<SenderLink>(LINKS)
         .find_one(doc! {"channel_id":&row.id,"sender_hash":&hash})
         .await?;
-    let (actor, link_id, link_revision, admin, guest) = match link {
+    let (actor, link_id, link_revision, admin, guest, member_use) = match link {
         Some(link) => {
             // A removed member is never silently downgraded to an org-paid guest.
             if !eligible || !link.active || link.binding_revision != binding.revision {
@@ -325,7 +332,11 @@ pub(crate) async fn sender(
                     .projection(doc! {"_id":1}).await?.is_none() {return Err(denied());}
             }
             let acl = super::org_agent_service::access(db, &link.user_id, &binding.org_id).await?;
-            if !super::org_agent_service::can_use(&acl) {
+            let agent = db.collection::<AssistantAgent>(crate::models::assistant_agent::COLLECTION_NAME)
+                .find_one(doc! {"_id":agent_id,"user_id":&binding.org_id,"kind":"specialist","destroyed_at":null}).await?.ok_or_else(denied)?;
+            if link.eligibility_revision != acl.eligibility_revision()
+                || !super::org_agent_service::specialist_rights(&link.user_id, &agent, &acl).can_use
+            {
                 return Err(denied());
             }
             let admin = matches!(acl, super::org_service::OwnerAccess::AsOrgAdmin { .. });
@@ -335,6 +346,7 @@ pub(crate) async fn sender(
                 Some(link.revision),
                 admin,
                 false,
+                agent.member_use(acl.eligibility_revision()),
             )
         }
         None if binding.guests.enabled => {
@@ -348,12 +360,20 @@ pub(crate) async fn sender(
             {
                 return Err(denied());
             }
-            (binding.org_id.clone(), None, None, false, true)
+            (
+                binding.org_id.clone(),
+                None,
+                None,
+                false,
+                true,
+                Default::default(),
+            )
         }
         None => return Err(denied()),
     };
     Ok((
         Execution {
+            member_use,
             version: 1,
             org_id: binding.org_id.clone(),
             revision: binding.revision.clone(),
@@ -369,6 +389,13 @@ pub(crate) async fn sender(
     ))
 }
 
+fn eligibility_revision(row: &Document) -> AppResult<i64> {
+    match row.get("eligibility_revision") {
+        None => Ok(0),
+        Some(value) => bson::from_bson(value.clone()).map_err(|_| denied()),
+    }
+}
+
 pub(crate) async fn live_doc(
     db: &Database,
     session: &mut ClientSession,
@@ -376,6 +403,9 @@ pub(crate) async fn live_doc(
     filter: Document,
     fence: bool,
 ) -> AppResult<Document> {
+    #[cfg(test)]
+    let observe_partition =
+        partition_test_hooks::is_partition_lookup(db, collection, &filter, fence);
     let rows = db.collection::<Document>(collection);
     let found = if fence {
         rows.find_one_and_update(filter, doc! {"$inc":{"org_channel_fence":1_i64}})
@@ -384,6 +414,10 @@ pub(crate) async fn live_doc(
     } else {
         rows.find_one(filter).session(session).await?
     };
+    #[cfg(test)]
+    if observe_partition {
+        partition_test_hooks::partition_lookup_result(found.is_none());
+    }
     found.ok_or_else(denied)
 }
 
@@ -510,7 +544,7 @@ fn check_audience<'a>(
             fence,
         )
         .await?;
-        live_doc(
+        let issuer = live_doc(
             db,
             session,
             "org_memberships",
@@ -519,6 +553,15 @@ fn check_audience<'a>(
             fence,
         )
         .await?;
+        if eligibility_revision(&issuer)?
+            != channel
+                .org_specialist
+                .as_ref()
+                .ok_or_else(denied)?
+                .eligibility_revision
+        {
+            return Err(denied());
+        }
         let status = match purpose {
             AudienceUse::Execution => bson::Bson::Document(doc! {"$ne":"suspended"}),
             AudienceUse::FixedNotice => bson::Bson::String("active".into()),
@@ -634,7 +677,7 @@ fn check_audience<'a>(
                 fence,
             )
             .await?;
-            live_doc(
+            let member = live_doc(
                 db,
                 session,
                 "org_memberships",
@@ -643,6 +686,13 @@ fn check_audience<'a>(
                 fence,
             )
             .await?;
+            let role = bson::from_bson(member.get("role").cloned().ok_or_else(denied)?)
+                .map_err(|_| denied())?;
+            if execution.member_use != agent.member_use(eligibility_revision(&member)?)
+                || !super::org_agent_service::member_rights(actor, &agent, role).can_use
+            {
+                return Err(denied());
+            }
             let link = live_doc(db, session, LINKS, doc!{"_id":&execution.link_id,"channel_id":&channel.id,"user_id":actor,
             "active":true,"revision":&execution.link_revision,"binding_revision":&execution.revision,"sender_hash":&execution.sender_hash}, fence).await?;
             if super::channel_adapters::meta::is_meta(&channel.platform) {
@@ -712,6 +762,10 @@ pub(crate) async fn conversation_access(
     db: &Database,
     row: &AssistantConversation,
 ) -> AppResult<Option<Arc<super::org_agent_service::RequestAccess>>> {
+    #[cfg(test)]
+    let projected = partition_test_hooks::project_conversation(db, row);
+    #[cfg(test)]
+    let row = projected.as_deref().unwrap_or(row);
     match origin(row) {
         Some(origin) => {
             let access = validate(
@@ -868,6 +922,13 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
             )
             .await?;
     }
+    db.collection::<Document>(LANES)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"conversation_id": 1})
+                .build(),
+        )
+        .await?;
     db.collection::<Document>(CHALLENGES)
         .create_index(
             IndexModel::builder()
@@ -978,6 +1039,47 @@ pub(crate) async fn fence_management(
     row: &NyxbotChannel,
     actor: &str,
 ) -> AppResult<()> {
+    fence_binding_authority(db, tx, row, actor, true).await
+}
+
+/// The calling transaction fences the actor's Admin membership on the channel.
+pub(crate) async fn fence_binding_agent(
+    db: &Database,
+    tx: &mut ClientSession,
+    org: &str,
+    agent_id: &str,
+    manager: Option<&str>,
+) -> AppResult<()> {
+    let target = live_doc(
+        db,
+        tx,
+        crate::models::assistant_agent::COLLECTION_NAME,
+        doc! {"_id":agent_id,"user_id":org,"kind":"specialist","destroyed_at":null},
+        true,
+    )
+    .await?;
+    if let Some(actor) = manager {
+        let agent = bson::from_document(target).map_err(|_| denied())?;
+        if !super::org_agent_service::member_rights(
+            actor,
+            &agent,
+            crate::models::org_membership::OrgRole::Admin,
+        )
+        .can_maintain
+        {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn fence_binding_authority(
+    db: &Database,
+    tx: &mut ClientSession,
+    row: &NyxbotChannel,
+    actor: &str,
+    maintenance: bool,
+) -> AppResult<()> {
     let b = row.org_specialist.as_ref().ok_or_else(denied)?;
     enabled(db, &row.user_id).await?;
     live_doc(
@@ -990,7 +1092,7 @@ pub(crate) async fn fence_management(
     .await?;
     for person in [actor, row.user_id.as_str()] {
         live_doc(db, tx, "users", doc! {"_id":person,"is_active":true}, true).await?;
-        live_doc(
+        let membership = live_doc(
             db,
             tx,
             "org_memberships",
@@ -998,6 +1100,12 @@ pub(crate) async fn fence_management(
             true,
         )
         .await?;
+        if !maintenance
+            && person == row.user_id
+            && eligibility_revision(&membership)? != b.eligibility_revision
+        {
+            return Err(denied());
+        }
     }
     live_doc(
         db,
@@ -1007,12 +1115,12 @@ pub(crate) async fn fence_management(
         true,
     )
     .await?;
-    live_doc(
+    fence_binding_agent(
         db,
         tx,
-        "assistant_agents",
-        doc! {"_id":&row.agent_id,"user_id":&b.org_id,"kind":"specialist","destroyed_at":null},
-        true,
+        &b.org_id,
+        row.agent_id.as_deref().ok_or_else(denied)?,
+        maintenance.then_some(actor),
     )
     .await?;
     fence_binding(db, tx, row).await

@@ -11,7 +11,14 @@ For deployment-specific guidance on these variables, see [DEPLOYMENT.md](DEPLOYM
 | Variable | Description | Example |
 |----------|-------------|---------|
 | `DATABASE_URL` | MongoDB connection string | `mongodb://localhost:27017/nyxid?replicaSet=nyxid-rs&directConnection=true` |
+| `NYXID_BOOTSTRAP_DATABASE_URL` | Read-only MongoDB connection used for key-lifecycle admission before application initialization. Configure a principal limited to lifecycle singleton, proof, collection-identity and replica-set identity reads. Set this variable for enrolled databases. Before enrollment, admission uses one indexed read on the existing application connection. | `mongodb://bootstrap@localhost:27017/nyxid?authSource=admin&readPreference=primary` |
+| `NYXID_ROTATION_PROPOSAL_FILE` | Optional restricted JSON file containing the proposed secondary key. A full-admin preparation reads it by proposal UUID. See [Rolling and closing an enrolled rotation](security/KEY_LIFECYCLE.md#rolling-and-closing-an-enrolled-rotation). | `/run/secrets/nyxid-rotation.json` |
+| `NYXID_DEPLOYMENT_REVISION` | Exact release revision admitted by the enrolled key lifecycle. Enrolled startup and one-shot commands refuse when it is absent or differs from the recorded scope. | `release-2026-11-26` |
 | `ENCRYPTION_KEY` | 32-byte hex AES-256 key (64 hex chars); required for `local`, optional legacy/local fallback with KMS | Output of `openssl rand -hex 32` |
+
+## Initial admin setup
+
+`NYXID_ADMIN_SETUP_SECRET` enables one-time HTTP setup on an empty database. Generate a random value with `openssl rand -hex 32` and send it as the bearer token to `POST /api/v1/auth/setup`. An unset or blank value disables this endpoint in every environment. Remove the value from configuration after setup.
 
 ## Encryption
 
@@ -135,6 +142,29 @@ its target permissions, API connectivity and CA in the deployment environment. S
 [Remote Machine deployment](../deploy/remote-machine/README.md) for the distinction,
 local-fixture limits and pending environment acceptance. No IAM/RBAC changes
 are supplied or authorized by this configuration support.
+
+### Remote Machine runtime, funding and bootstrap verification
+
+Missing or invalid required values do not stop the server; they keep managed
+Machine admission closed and appear as platform readiness blockers. The
+signed-ticket verification settings below are not part of that readiness report:
+an invalid or incomplete key makes bootstrap verification unavailable (an error is
+logged) without appearing as a readiness blocker.
+
+| Variable | Requirement | Default | Description |
+|---|---|---|---|
+| `NYXID_REMOTE_MACHINE_IMAGE_DIGEST` | Required | *(none)* | Runtime image pinned by digest, `<image>@sha256:<64 hex>`. Absent or invalid values report `runtime_image_reference_missing_or_invalid`. |
+| `NYXID_REMOTE_MACHINE_BOOTSTRAP_BASE_URL` | Defaulted | `BASE_URL` | HTTPS origin that managed Machines use to bootstrap; credentials, query and fragment are rejected (`bootstrap_origin_invalid`). |
+| `NYXID_REMOTE_MACHINE_FUNDING_WINDOW_SECONDS` | Defaulted | `120` | Funded runtime window length, clamped to 60–300 seconds; unparseable values use the default. |
+| `NYXID_REMOTE_MACHINE_FUNDING_RENEWAL_MARGIN_SECONDS` | Defaulted | `45` | Renewal margin before a window ends, clamped to 20 seconds through half the window; unparseable values use the default. |
+| `NYXID_REMOTE_MACHINE_STORAGE_CLASS` | Optional | Cluster default | Unset or blank omits the PVC `storageClassName`; a configured name must be a valid, existing StorageClass. |
+| `NYXID_REMOTE_MACHINE_RUNTIME_CLASS` | Optional | Node default | Unset or blank omits `runtimeClassName`. |
+| `NYXID_REMOTE_MACHINE_PROVIDER_PUBLIC_KEY_FILE`, `NYXID_REMOTE_MACHINE_PROVIDER_ISSUER` | Mode-specific | *(none)* | Signed workload-ticket verification, used only when `NYXID_REMOTE_MACHINE_KUBE_API` is unset. Set both or neither; one alone or an invalid key keeps admission closed. When `NYXID_REMOTE_MACHINE_KUBE_API` is set, bootstrap uses Kubernetes TokenReview and ignores both. |
+| `NYXID_REMOTE_MACHINE_CONTROLLER_NAMESPACE`, `NYXID_REMOTE_MACHINE_CONTROLLER_DEPLOYMENT`, `NYXID_REMOTE_MACHINE_CONTROLLER_IMAGE_DIGEST`, `NYXID_REMOTE_MACHINE_CONTROLLER_CONTAINER` | Optional | *(none)* | Sandbox controller health on the admin platform view only; the first three are needed together (`sha256:<64 lowercase hex>` digest), the container is optional. Not a lifecycle prerequisite. |
+| `NYXID_REMOTE_MACHINE_KUBELET_ENDPOINTS`, `NYXID_REMOTE_MACHINE_KUBELET_CA_FILE`, `NYXID_REMOTE_MACHINE_KUBELET_TOKEN_FILE`, `NYXID_REMOTE_MACHINE_KUBELET_AUDIENCE` | Optional | *(none)* | Direct kubelet Pod-storage collector. Unset or blank endpoints disable it; once endpoints (a JSON map of node name to HTTPS origin) are set, the other three are required. |
+
+See [Remote Machine deployment](../deploy/remote-machine/README.md) for the
+matching approved-runtime ConfigMap values.
 
 ## Cluster coordination
 
@@ -349,10 +379,10 @@ Configure Lago to send webhooks to `<BASE_URL>/api/v1/webhooks/lago` with the sa
 Before enabling paid top-ups for users, run a deployed sandbox verification:
 
 ```bash
-nyxid billing verify-topup-flow --amount-credits 1 --open
+nyxid billing verify-topup-flow --amount-credits 20 --open
 ```
 
-Complete the Stripe sandbox checkout opened by the command. The verifier passes only when the reconciled wallet balance increases by exactly the paid amount and the checkout response is Stripe-backed.
+The verifier defaults to 20 whole credits. See the [Add credits contract](BILLING_UI_GLOSSARY.md#4-add-credits-dialog) for purchase limits and replay behavior. Complete the Stripe sandbox checkout opened by the command. The verifier passes only when the reconciled wallet balance increases by exactly the paid amount and the checkout response is Stripe-backed.
 
 Human operators can inspect defaults with `nyxid admin billing config show`,
 prices with `nyxid admin billing service show <slug>` and
@@ -430,10 +460,10 @@ CAE notification intents commit with revocation; receiver outages never block or
 | `PLATFORM_SERVICE_RATE_LIMIT_PER_SECOND` | `0` | Sustained requests/second per user for each platform-credentialed service. Defaults to `0` (disabled): enabling a cap on a shared credential is a deliberate operator decision taken after observing real traffic, so it never arrives with a deploy. |
 | `PLATFORM_SERVICE_RATE_LIMIT_BURST` | `10` | Burst capacity per user for each platform-credentialed service. |
 | `PLATFORM_REQUIRE_OPERATION_POLICY` | `false` | Initially false. The first true process observation persists a sticky platform-policy cutover marker before serving. Actor-addressed master credentials then require durable activation and live observed support; roster/drain declarations are advisory, with this env true locally and on every live generation, plus explicit policies on the conservative inventory of active master-capable catalog rows. Missing policy blocks readiness; an explicit empty policy is distinct and denies all operations. Expired siblings or changing this env to false do not undo cutover. See [activation and maintenance recovery](SECURITY_ROLLOUT_READINESS.md). Server-chosen surfaces retain their separate policy contract. |
-| `TRUSTED_PROXY_IPS` | *(empty)* | Comma-separated reverse-proxy IPv4/IPv6 addresses or CIDR ranges. Bare addresses mean `/32` (IPv4) or `/128` (IPv6); IPv4-mapped IPv6 addresses are normalized to IPv4. **Only list proxies configured to overwrite client-supplied forwarded headers.** From an allowlisted peer, resolution prefers `CF-Connecting-IP`, then scans `X-Forwarded-For` right-to-left while skipping trusted proxy hops, then uses `X-Real-IP`, then the TCP peer. `CF-Connecting-IP` is the primary Cloudflare path because it does not depend on a complete proxy-hop list. The XFF fallback requires every hop to be listed, including Cloudflare's published IPv4 and IPv6 ranges when Cloudflare is in front; otherwise the rightmost unlisted Cloudflare edge becomes the apparent client and rate-limit key. From an untrusted peer, strict public/device-login paths ignore all forwarded headers. The global limiter and node WebSocket attribution retain their legacy XFF-first behavior only while this setting is empty, then switch to the trusted resolver when configured. Invalid entries are dropped with a warning. Until this is set behind an internal ingress, requester IP and country are unavailable and strict public per-IP buckets can collapse to the ingress peer. |
+| `TRUSTED_PROXY_IPS` | *(empty)* | Comma-separated reverse-proxy IPv4/IPv6 addresses or CIDR ranges. Bare addresses mean `/32` (IPv4) or `/128` (IPv6); IPv4-mapped IPv6 addresses are normalized to IPv4. **Only list proxies configured to overwrite client-supplied forwarded headers.** From an allowlisted peer, resolution prefers `CF-Connecting-IP`, then scans `X-Forwarded-For` right-to-left while skipping trusted proxy hops, then uses `X-Real-IP`, then the TCP peer. `CF-Connecting-IP` is the primary Cloudflare path because it does not depend on a complete proxy-hop list. The XFF fallback requires every hop to be listed, including Cloudflare's published IPv4 and IPv6 ranges when Cloudflare is in front; otherwise the rightmost unlisted Cloudflare edge becomes the apparent client and rate-limit key. Audit IPs (including login, MCP and node WebSocket requests) and strict public/device-login paths use the TCP peer when it is untrusted or the allowlist is empty. Only the global limiter retains its legacy XFF-first behavior while this setting is empty. Invalid entries are dropped with a warning. Until this is set behind an internal ingress, requester IP and country are unavailable and strict public per-IP buckets can collapse to the ingress peer. |
 | `RATE_LIMIT_EXEMPT_IPS` | *(empty)* | Comma-separated client IPv4/IPv6 addresses or CIDRs exempt from the general per-IP and cluster-wide global request budgets. Matching requests consume neither budget and are admitted even when the global budget is exhausted. Invalid entries are dropped with a warning. This does not exempt authentication, account, API-key/agent, platform-service, public-proxy, device/login, or other dedicated protocol limits, nor connection capacity limits. |
 
-Deploy the resolver code before changing `TRUSTED_PROXY_IPS`. The code-only deploy is backward compatible for the global limiter and node WebSocket path. Setting the variable is the activation step: Cloudflare client attribution becomes verified, auth-device request/poll/preview limits key by the actual client, and the global/WS paths stop accepting forwarded headers from peers outside the allowlist.
+Deploy the resolver code before changing `TRUSTED_PROXY_IPS`. With an empty allowlist, audit entries behind ingress record the ingress peer. Setting the variable is the activation step: Cloudflare client attribution becomes verified, auth-device request/poll/preview limits key by the actual client, and the global limiter stops accepting forwarded headers from peers outside the allowlist.
 
 `TRUSTED_PROXY_IPS` authenticates forwarding hops; it never grants a rate-limit
 exemption by itself. To exempt an operator-controlled client, set
@@ -787,7 +817,7 @@ Channel relay is a first-class metadata-only gateway under ADR-013. See [CHANNEL
 |----------|---------|-------------|
 | `CHANNEL_RELAY_INITIATE_RATE_LIMIT_PER_SECOND` | `1` | Shared per-conversation proactive send rate, checked before authentication; deliberately lower than replies because unsolicited messages are a spam surface |
 | `CHANNEL_RELAY_INITIATE_RATE_LIMIT_BURST` | `5` | Burst capacity for proactive sends, including retries/idempotent replays |
-| `CHANNEL_MEDIA_MAX_BYTES` | `20971520` (20 MiB) | Maximum bytes per inbound download or outbound attachment; enforced while reading. Only `/channel-relay/reply` and `/send` accept JSON up to `ceil(cap / 3) * 4 + 65536` bytes for base64. |
+| `CHANNEL_MEDIA_MAX_BYTES` | `20971520` (20 MiB) | Maximum bytes per inbound download or outbound attachment; enforced while reading. Only `/channel-relay/send`, `/reply` and `/thread-reply` accept JSON up to `ceil(cap / 3) * 4 + 65536` bytes for base64; `/reply` and `/thread-reply` accept at least 2 MiB. |
 | `CHANNEL_RELAY_CALLBACK_TIMEOUT_SECS` | `30` | HTTP timeout for agent callback requests |
 | `CHANNEL_RELAY_MAX_BOTS_PER_USER` | `5` | Maximum bots per user across all platforms |
 | `CHANNEL_RELAY_MESSAGE_TTL_DAYS` | `30` | TTL for `channel_messages` auto-cleanup |
@@ -913,7 +943,7 @@ unsupported. Roll back only to a v3-compatible binary while retaining its keys.
 After authenticated migration readiness across every field adapter, separately
 turn legacy reads off. Old backups and historical KMS key versions retain their
 own decryption requirements; the currently configured KMS resource can still
-serve historical versions. See [the explicit migration API procedure](SECURITY.md#encrypted-record-migration). Pending field adapters still block complete readiness; the runbook does not certify a deployment.
+serve historical versions. See [the explicit migration API procedure](SECURITY.md#encrypted-record-migration). Verify the retained rows after every serving replica upgrades.
 
 
 ### CMA Sandbox prepaid admission
@@ -958,6 +988,30 @@ Use the Play App Signing certificate for store-installed apps; include the uploa
 `MOBILE_APP_RETURN_SCHEMES` is an optional comma-separated allowlist of custom RFC 3986 URL schemes used by NyxID mobile builds for service OAuth returns. `nyxid` is always accepted implicitly. Empty segments are ignored; values are trimmed, normalized to lowercase and deduplicated, and must be non-web mobile schemes; reserved web, file, script, browser, and device schemes (including `exp` and uppercase inputs such as `HTTPS`) are rejected after normalization. A malformed nonempty value fails backend startup. Set the same value on every replica when a build uses a custom `APP_SCHEME`; otherwise leave it empty and the app uses `nyxid://services/oauth-return`. Service OAuth accepts only the exact lowercase `<scheme>://services/oauth-return` destination; sent or stored uppercase URIs are rejected.
 
 `MOBILE_SOCIAL_REDIRECT_URIS` lists additional exact mobile account sign-in destinations, separated by commas. The released app's `nyxid://auth/social/callback` works by default. Configure a custom app's complete `<scheme>://auth/social/callback` URI on every replica before distribution. In development an explicitly listed Expo URI may use `exp://<host>:<port>/--/auth/social/callback`. Production refuses Expo returns. Malformed configuration fails at startup.
+
+### Platform admin MFA rollout
+
+Set `ADMIN_MFA_ENFORCEMENT` to `off`, `audit`, or `enforce` on every API
+replica. `off` is the default. In `audit`, the administration guards admit
+existing authorized requests and record unverified privileged access.
+In `enforce`, guarded platform actions require MFA enrollment and a verified
+first-party session. Read and write paths that also admit ordinary owner
+authority may continue using that authority.
+
+Deploy the enrollment banner, verify enrollment and account recovery for
+each active privileged user, and exercise the assessed administration paths
+before setting `enforce`. Check audit events across the fleet before cutover.
+
+
+### Legacy email verification cutoff
+
+New email verification tokens expire after 24 hours. An optional RFC 3339
+`AUTH_VERIFICATION_LEGACY_CUTOFF_AT` timestamp sets the end of redemption
+for legacy verification tokens without an expiration. An empty value keeps
+those tokens redeemable. Confirm that affected users have a verification or
+operator-assisted recovery path before setting the cutoff. Password reset and
+email verification use separate five-per-minute source IP limits with the
+existing `TRUSTED_PROXY_IPS` configuration.
 
 ## Crash diagnostics
 

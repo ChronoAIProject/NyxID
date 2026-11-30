@@ -1,3 +1,5 @@
+use super::org_service_approvers as approvers;
+use crate::models::service_approval_config::OrgPolicyStamp;
 use chrono::{Duration, Utc};
 use futures::TryStreamExt;
 use mongodb::bson::{self, Document, doc};
@@ -123,6 +125,8 @@ pub async fn user_requires_approval(
 #[derive(Debug, Clone)]
 pub struct ApprovalResolution {
     pub fresh_decision: bool,
+    pub org_config: Option<Box<ServiceApprovalConfig>>,
+    pub connection_id: Option<String>,
     pub required: bool,
     pub mode: ApprovalMode,
     pub effect: ApprovalEffect,
@@ -134,6 +138,14 @@ pub struct ApprovalResolution {
     /// than the actor's settings. The proxy handler uses this to populate
     /// `notify_user_ids` with the org's admin list instead of `[actor]`.
     pub from_org_policy: bool,
+}
+
+impl ApprovalResolution {
+    pub(crate) fn policy_stamp(&self) -> Option<OrgPolicyStamp> {
+        self.org_config
+            .as_ref()
+            .map(|cfg| approvers::stamp(cfg, self.connection_id.as_deref()))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +179,27 @@ pub async fn resolve_org_aware_approval(
     service_id: &str,
     descriptor: &OperationDescriptor,
     is_auto_connected: bool,
+    api_key_id: Option<&str>,
+) -> AppResult<ApprovalResolution> {
+    resolve_policy(
+        db,
+        actor_user_id,
+        service_owner_user_id,
+        service_id,
+        descriptor,
+        is_auto_connected,
+        api_key_id,
+    )
+    .await
+}
+
+async fn resolve_policy(
+    db: &Database,
+    actor_user_id: &str,
+    service_owner_user_id: &str,
+    service_id: &str,
+    descriptor: &OperationDescriptor,
+    suppress_global_fallback: bool,
     api_key_id: Option<&str>,
 ) -> AppResult<ApprovalResolution> {
     // Step 1: if the resolved service is org-owned and the org has a
@@ -208,6 +241,8 @@ pub async fn resolve_org_aware_approval(
             grant_scope: decision.grant_scope,
             primary_owner_user_id: service_owner_user_id.to_string(),
             from_org_policy: true,
+            org_config: Some(Box::new(org_config)),
+            connection_id: None,
         });
     }
 
@@ -233,7 +268,7 @@ pub async fn resolve_org_aware_approval(
         // fallback, so it must not turn these services into approval gates.
         // Explicit actor/org ServiceApprovalConfig rows are handled above and
         // still apply verbatim.
-        let required = if is_auto_connected {
+        let required = if suppress_global_fallback {
             false
         } else {
             user_requires_approval(db, actor_user_id, &descriptor.verb).await?
@@ -260,7 +295,50 @@ pub async fn resolve_org_aware_approval(
         grant_scope,
         primary_owner_user_id: actor_user_id.to_string(),
         from_org_policy: false,
+        org_config: None,
+        connection_id: None,
     })
+}
+
+/// The attachment's exact standing approval covers the implicit global read
+/// requirement only. Explicit service policy and grant matching still apply.
+pub(crate) async fn evaluate_channel_skill_read(
+    db: &Database,
+    maintainer: &str,
+    owner: &str,
+    catalog: &str,
+    descriptor: &OperationDescriptor,
+    bot_id: &str,
+    standing_approval: bool,
+) -> AppResult<ApprovalOutcome> {
+    if descriptor.method.as_deref() != Some("GET")
+        || descriptor.verb != crate::models::service_approval_config::ApprovalVerb::Read
+    {
+        return Ok(ApprovalOutcome::Denied);
+    }
+    let resolution = resolve_policy(
+        db,
+        maintainer,
+        owner,
+        catalog,
+        descriptor,
+        standing_approval,
+        None,
+    )
+    .await?;
+    check_resolved_approval(
+        db,
+        catalog,
+        descriptor,
+        Some("api_key"),
+        bot_id,
+        false,
+        ApprovalOptions::NO_REQUEST,
+        resolution,
+        None,
+        None,
+    )
+    .await
 }
 
 pub async fn evaluate_deny_only(
@@ -295,6 +373,7 @@ pub async fn evaluate_deny_only(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub async fn evaluate_and_check(
     db: &Database,
     actor_user_id: &str,
@@ -324,6 +403,7 @@ pub async fn evaluate_and_check(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub async fn evaluate_and_check_with_options(
     db: &Database,
     actor_user_id: &str,
@@ -335,6 +415,40 @@ pub async fn evaluate_and_check_with_options(
     bypass_approval_flow: bool,
     is_auto_connected: bool,
     options: ApprovalOptions,
+    api_key_id: Option<&str>,
+) -> AppResult<ApprovalOutcome> {
+    evaluate_service(
+        db,
+        actor_user_id,
+        service_owner_user_id,
+        service_id,
+        descriptor,
+        requester_type,
+        requester_id,
+        bypass_approval_flow,
+        is_auto_connected,
+        options,
+        None,
+        None,
+        api_key_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn evaluate_service(
+    db: &Database,
+    actor_user_id: &str,
+    service_owner_user_id: &str,
+    service_id: &str,
+    descriptor: &OperationDescriptor,
+    requester_type: Option<&str>,
+    requester_id: &str,
+    bypass_approval_flow: bool,
+    is_auto_connected: bool,
+    options: ApprovalOptions,
+    connection: Option<&str>,
+    group_actor: Option<&str>,
     api_key_id: Option<&str>,
 ) -> AppResult<ApprovalOutcome> {
     let mut resolution = resolve_org_aware_approval(
@@ -366,17 +480,63 @@ pub async fn evaluate_and_check_with_options(
         &mut resolution,
     );
 
+    check_resolved_approval(
+        db,
+        service_id,
+        descriptor,
+        requester_type,
+        requester_id,
+        bypass_approval_flow,
+        options,
+        resolution,
+        connection,
+        group_actor,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_resolved_approval(
+    db: &Database,
+    service_id: &str,
+    descriptor: &OperationDescriptor,
+    requester_type: Option<&str>,
+    requester_id: &str,
+    bypass_approval_flow: bool,
+    options: ApprovalOptions,
+    mut resolution: ApprovalResolution,
+    connection: Option<&str>,
+    group_actor: Option<&str>,
+) -> AppResult<ApprovalOutcome> {
+    if resolution.effect == ApprovalEffect::Deny {
+        return Ok(ApprovalOutcome::Denied);
+    }
+
+    let named = resolution
+        .org_config
+        .as_ref()
+        .is_some_and(|c| c.approvers.approver_user_ids.is_some());
     if !resolution.required || bypass_approval_flow {
         return Ok(ApprovalOutcome::Allowed {
             required: resolution.required,
         });
     }
 
+    resolution.connection_id = connection.map(str::to_owned);
+    if named && let Some(cfg) = &resolution.org_config {
+        let mut session = db.client().start_session().await?;
+        if approvers::eligible(db, cfg, connection, group_actor, false, &mut session)
+            .await?
+            .is_empty()
+        {
+            return Err(approvers::no_admin());
+        }
+    }
     let requester_type = requester_type
         .ok_or_else(|| AppError::Forbidden("Session auth does not require approval".to_string()))?;
     let primary_owner_user_id = resolution.primary_owner_user_id.clone();
     let has_grant = if resolution.mode == ApprovalMode::Grant {
-        check_approval(
+        check_grant(
             db,
             &primary_owner_user_id,
             service_id,
@@ -384,6 +544,8 @@ pub async fn evaluate_and_check_with_options(
             requester_id,
             resolution.from_org_policy,
             descriptor,
+            resolution.org_config.as_deref(),
+            connection,
         )
         .await?
     } else {
@@ -419,6 +581,7 @@ pub async fn evaluate_for_chat(
     requester_id: &str,
     bypass: bool,
     auto_connected: bool,
+    connection: Option<&str>,
     chat: Option<&super::assistant_acknowledgement_service::ChatAuthority>,
     api_key_id: Option<&str>,
 ) -> AppResult<(
@@ -448,7 +611,7 @@ pub async fn evaluate_for_chat(
             ));
         }
     }
-    let outcome = evaluate_and_check_with_options(
+    let outcome = evaluate_service(
         db,
         actor,
         service_owner,
@@ -459,6 +622,8 @@ pub async fn evaluate_for_chat(
         bypass,
         auto_connected,
         chat.map_or_else(ApprovalOptions::default, |chat| chat.approval_options()),
+        connection,
+        chat.and_then(|c| c.execution_group_id.as_ref().map(|_| actor)),
         api_key_id,
     )
     .await?;
@@ -524,14 +689,23 @@ pub async fn approval_notification_recipients(
         return Ok(vec![approval_owner_user_id.to_string()]);
     }
 
-    let primary_owner = &pending.primary_owner_user_id;
-    let mut admins = crate::services::org_service::list_admin_user_ids(db, primary_owner).await?;
-    admins.sort();
-    admins.dedup();
+    let cfg = pending
+        .resolution
+        .org_config
+        .as_ref()
+        .ok_or_else(approvers::no_admin)?;
+    let mut session = db.client().start_session().await?;
+    let admins = approvers::eligible(
+        db,
+        cfg,
+        pending.resolution.connection_id.as_deref(),
+        None,
+        false,
+        &mut session,
+    )
+    .await?;
     if admins.is_empty() {
-        return Err(AppError::OrgApprovalNoAdmin(format!(
-            "Org {primary_owner} has an approval policy on this service but no active admins to decide. Add an admin to the org and retry."
-        )));
+        return Err(approvers::no_admin());
     }
     Ok(admins)
 }
@@ -570,6 +744,7 @@ fn resolve_approval_requirement(per_service: Option<bool>, global: Option<bool>)
 /// When `org_scoped` is `false` the lookup keeps the per-requester behavior
 /// for personal grants and excludes `org_scoped: true` rows so the two
 /// classes stay disjoint.
+#[cfg(test)]
 pub async fn check_approval(
     db: &Database,
     user_id: &str,
@@ -578,6 +753,38 @@ pub async fn check_approval(
     requester_id: &str,
     org_scoped: bool,
     descriptor: &OperationDescriptor,
+) -> AppResult<bool> {
+    let cfg = if org_scoped {
+        let mut session = db.client().start_session().await?;
+        approvers::config(db, user_id, service_id, &mut session).await?
+    } else {
+        None
+    };
+    check_grant(
+        db,
+        user_id,
+        service_id,
+        requester_type,
+        requester_id,
+        org_scoped,
+        descriptor,
+        cfg.as_ref(),
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_grant(
+    db: &Database,
+    user_id: &str,
+    service_id: &str,
+    requester_type: &str,
+    requester_id: &str,
+    org_scoped: bool,
+    descriptor: &OperationDescriptor,
+    cfg: Option<&ServiceApprovalConfig>,
+    connection: Option<&str>,
 ) -> AppResult<bool> {
     let now = bson::DateTime::from_chrono(Utc::now());
 
@@ -619,9 +826,36 @@ pub async fn check_approval(
         .try_collect()
         .await?;
 
-    Ok(grants
-        .iter()
-        .any(|grant| approval_policy::grant_scope_covers(grant.scope.as_deref(), descriptor)))
+    for grant in grants {
+        if grant.execution.is_some()
+            || !approval_policy::grant_scope_covers(grant.scope.as_deref(), descriptor)
+        {
+            continue;
+        }
+        if let Some(cfg) = cfg {
+            let origin = if cfg.approvers.min_grant_revision > 0 && grant.org_policy.is_none() {
+                db.collection::<ApprovalRequest>(REQUESTS)
+                    .find_one(doc! {"_id":&grant.approval_request_id, "user_id":user_id,"service_id":service_id,"from_org_policy":true,"status":"approved","requester_type":&grant.requester_type,"requester_id":&grant.requester_id}).await?
+            } else {
+                None
+            };
+            let binding = grant
+                .org_policy
+                .as_ref()
+                .or_else(|| origin.as_ref().and_then(|r| r.org_policy.as_ref()));
+            if !approvers::revision_live(cfg, binding, false)
+                || binding
+                    .and_then(|s| s.connection_id.as_deref())
+                    .is_some_and(|id| Some(id) != connection)
+            {
+                continue;
+            }
+        } else if grant.org_policy.is_some() {
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Create an approval request.
@@ -639,8 +873,7 @@ pub async fn check_approval(
 /// `[user_id]`. For org-policy approvals (where the org owns the resource
 /// and has set a per-service approval config) this is the org's admin
 /// user_ids resolved at request creation time. The list is persisted on
-/// the request so the decide endpoint can authorize without re-resolving
-/// org membership at decision time.
+/// the request for delivery. Decisions recheck the live policy and membership.
 ///
 /// If `notify_user_ids` is empty the function defaults to `[user_id]` --
 /// preserves the existing single-recipient semantic for callers that
@@ -653,6 +886,7 @@ pub struct ApprovalRequestOperation {
     pub fresh_decision: bool,
     pub caller_api_key_id: Option<String>,
     pub protocol: Option<String>,
+    pub org_policy: Option<OrgPolicyStamp>,
     pub(super) connected_request_id: Option<String>,
     pub(super) connected_deadline: Option<chrono::DateTime<Utc>>,
     pub approval: ApprovalOptions,
@@ -672,6 +906,7 @@ impl ApprovalRequestOperation {
             fresh_decision: false,
             caller_api_key_id: None,
             protocol: Some(descriptor.protocol.summary_prefix().into()),
+            org_policy: None,
             connected_request_id: None,
             connected_deadline: None,
             approval: ApprovalOptions::default(),
@@ -723,6 +958,9 @@ pub async fn create_approval_request(
 ) -> AppResult<ApprovalRequest> {
     operation.approval.require_request_support()?;
     let notify_user_ids = if let Some(group) = &operation.assistant_group {
+        if from_org_policy && !notify_user_ids.contains(&group.actor_user_id) {
+            return Err(approvers::no_admin());
+        }
         vec![group.actor_user_id.clone()]
     } else if notify_user_ids.is_empty() {
         vec![user_id.to_string()]
@@ -767,6 +1005,22 @@ pub async fn create_approval_request(
     {
         idempotency_key = format!("{idempotency_key}:key:{key}");
     }
+    if let Some(policy) = &operation.org_policy
+        && operation.exact_service.is_none()
+    {
+        idempotency_key = format!(
+            "{idempotency_key}:{}:{}:{}",
+            policy.config_id,
+            policy.revision,
+            policy.connection_id.as_deref().unwrap_or("")
+        );
+    }
+    if from_org_policy
+        && approval_mode == ApprovalMode::Grant
+        && let Some(scope) = &operation.grant_scope
+    {
+        idempotency_key = format!("{idempotency_key}:scope:{scope}");
+    }
     let mut inserted_request: Option<ApprovalRequest> = None;
     for _attempt in 0..2 {
         if let Some(binding) = operation.exact_service.as_ref()
@@ -778,6 +1032,7 @@ pub async fn create_approval_request(
                 .exact_service
                 .as_ref()
                 .is_some_and(|existing| same_exact_service_authority(existing, binding))
+                && existing.assistant_group == operation.assistant_group
                 && existing.requester_type == requester_type
                 && existing.requester_id == requester_id
             {
@@ -812,6 +1067,11 @@ pub async fn create_approval_request(
             })
             .await?
         {
+            if existing.from_org_policy && !approvers::request_live(db, &existing).await? {
+                return Err(AppError::Conflict(
+                    "Organization approval policy changed".into(),
+                ));
+            }
             return Ok(existing);
         }
 
@@ -844,6 +1104,7 @@ pub async fn create_approval_request(
             caller_api_key_id: operation.caller_api_key_id.clone(),
             approval_protocol: operation.protocol.clone(),
             grant_expiry_days_snapshot,
+            org_policy: operation.org_policy.clone(),
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
@@ -885,7 +1146,14 @@ pub async fn create_approval_request(
             created_at: now,
         };
 
-        match super::erasure_admission::insert_owned(db, REQUESTS, user_id, &request).await {
+        let insertion = if request.from_org_policy {
+            approvers::insert_request(db, &request).await
+        } else {
+            super::erasure_admission::insert_owned(db, REQUESTS, user_id, &request)
+                .await
+                .map(|_| ())
+        };
+        match insertion {
             Ok(_) => {
                 inserted_request = Some(request);
                 break;
@@ -978,7 +1246,14 @@ async fn notify_service_approval(
     let mut delivered_to_anyone = false;
     let mut last_err: Option<AppError> = None;
 
-    for recipient in notify_user_ids {
+    let live;
+    let recipients = if request.from_org_policy {
+        live = approvers::recipients(db, request).await?;
+        live.as_slice()
+    } else {
+        notify_user_ids
+    };
+    for recipient in recipients {
         match notification_service::send_approval_notification(
             db,
             config,
@@ -1123,6 +1398,7 @@ pub async fn create_tool_approval_request(
         caller_api_key_id: None,
         approval_protocol: None,
         grant_expiry_days_snapshot: None,
+        org_policy: None,
         activity_outcome: None,
         activity_execution: None,
         execution_proposal: None,
@@ -1210,14 +1486,24 @@ pub async fn create_tool_approval_request(
 
 pub(crate) enum DecisionSource {
     Web(AuditActor),
-    Telegram,
+    Telegram(i64),
 }
 
+enum DecisionActor {
+    Web(String),
+    Telegram(i64),
+}
 impl DecisionSource {
+    fn actor_identity(&self) -> DecisionActor {
+        match self {
+            Self::Web(a) => DecisionActor::Web(a.user_id.clone()),
+            Self::Telegram(id) => DecisionActor::Telegram(*id),
+        }
+    }
     fn channel(&self) -> &'static str {
         match self {
             Self::Web(_) => "web",
-            Self::Telegram => "telegram",
+            Self::Telegram(_) => "telegram",
         }
     }
 
@@ -1231,7 +1517,7 @@ impl DecisionSource {
         let owner;
         let actor = match self {
             Self::Web(actor) => actor,
-            Self::Telegram => {
+            Self::Telegram(_) => {
                 owner = AuditActor {
                     user_id: owner_id.to_string(),
                     ip_address: None,
@@ -1270,7 +1556,7 @@ pub async fn process_decision(
 ) -> AppResult<ApprovalRequest> {
     let current = read_decision_request(db, request_id).await?;
     let source = if decision_channel == "telegram" {
-        DecisionSource::Telegram
+        DecisionSource::Telegram(0)
     } else {
         DecisionSource::Web(AuditActor {
             user_id: current.request.user_id.clone(),
@@ -1359,7 +1645,14 @@ pub(crate) async fn process_decision_with_access(
     } else {
         filter.insert("assistant_group", bson::Bson::Null);
     }
+    if let Some(stamp) = &current.org_policy {
+        filter.insert("org_policy.config_id", &stamp.config_id);
+        filter.insert("org_policy.revision", stamp.revision);
+    }
     let decision = DecisionMutation {
+        authority: current
+            .from_org_policy
+            .then(|| (current.clone(), source.actor_identity())),
         filter,
         update,
         collaboration,
@@ -1425,6 +1718,7 @@ enum DecisionOutcome {
 }
 
 struct DecisionMutation {
+    authority: Option<(ApprovalRequest, DecisionActor)>,
     filter: Document,
     update: Document,
     collaboration: Option<crate::models::approval_request::GroupApprovalBinding>,
@@ -1477,6 +1771,46 @@ impl DecisionMutation {
         use crate::models::assistant_conversation::{
             AssistantConversation, COLLECTION_NAME as CONVERSATIONS,
         };
+        let mut intent = self.intent.clone();
+        let mut stamp = None;
+        if let Some((request, source)) = &self.authority {
+            let actor = match source {
+                DecisionActor::Web(id) => id.clone(),
+                DecisionActor::Telegram(sender) => {
+                    approvers::telegram_actor(db, *sender, session).await?
+                }
+            };
+            let cfg = approvers::authorize(db, request, &actor, session).await?;
+            if self.collaboration.is_none()
+                && let Some(group) = &request.assistant_group
+            {
+                let group_fence = db.collection::<Document>(crate::models::assistant_group::COLLECTION_NAME).update_one(
+                    doc! {"_id":&group.group_id,"participant_user_ids":&actor,"collaboration":null},
+                    doc! {"$inc":{"approval_decision_fence":1_i64}}).session(&mut *session).await?;
+                let thread_fence = db.collection::<Document>(CONVERSATIONS).update_one(
+                    doc! {"_id":&group.conversation_id,"user_id":&actor,"group_id":&group.group_id,"group_request_id":&group.request_id},
+                    doc! {"$inc":{"approval_decision_fence":1_i64}}).session(&mut *session).await?;
+                if group_fence.matched_count != 1 || thread_fence.matched_count != 1 {
+                    return Err(approvers::refused());
+                }
+            }
+            if self.approved && request.approval_mode == ApprovalMode::Grant {
+                let mut bound = approvers::connection(request);
+                if bound.is_some()
+                    && !approvers::eligible(db, &cfg, None, Some(&actor), false, session)
+                        .await?
+                        .is_empty()
+                {
+                    bound = None;
+                }
+                stamp = Some(approvers::stamp(&cfg, bound));
+            }
+            if let crate::models::security_effect_intent::SecurityEffect::Audit { event } =
+                &mut intent.effect
+            {
+                event.user_id = Some(actor);
+            }
+        }
         let mut filter = self.filter.clone();
         let conversation = if let Some(binding) = &self.collaboration {
             let row = db
@@ -1526,12 +1860,12 @@ impl DecisionMutation {
             return Ok(DecisionOutcome::ModeConflict);
         }
         if self.approved && updated.approval_mode == ApprovalMode::Grant {
-            self.create_grant(db, &updated, session).await?;
+            self.create_grant(db, &updated, stamp, session).await?;
         }
         super::security_effect_service::enqueue_in_session(
             db,
             session,
-            std::slice::from_ref(&self.intent),
+            std::slice::from_ref(&intent),
         )
         .await?;
         Ok(DecisionOutcome::Applied(Box::new(updated)))
@@ -1541,6 +1875,7 @@ impl DecisionMutation {
         &self,
         db: &Database,
         updated: &ApprovalRequest,
+        stamp: Option<OrgPolicyStamp>,
         session: &mut ClientSession,
     ) -> AppResult<()> {
         let channels = db.collection::<NotificationChannel>(CHANNELS);
@@ -1594,6 +1929,7 @@ impl DecisionMutation {
             .map(|seconds| policy_cap.map_or(seconds, |days| seconds.min(i64::from(days) * 86400)));
         let grant_expiry = resolve_grant_expiry(self.now, duration, default_days);
         let grant = ApprovalGrant {
+            org_policy: stamp,
             execution_review: None,
             execution_last_used_at: None,
             execution_use: None,
@@ -1675,8 +2011,9 @@ pub async fn expire_pending_requests(
 ) -> AppResult<u64> {
     let sweep_time = bson::DateTime::from_chrono(Utc::now());
     let sweep_marker = format!("expiry:{}", uuid::Uuid::new_v4());
+    approvers::retire_grants(db).await?;
 
-    let expired: Vec<ApprovalRequest> = db
+    let mut expired: Vec<ApprovalRequest> = db
         .collection::<ApprovalRequest>(REQUESTS)
         .find(doc! {
             "status": "pending",
@@ -1693,6 +2030,9 @@ pub async fn expire_pending_requests(
         .try_collect()
         .await?;
 
+    if expired.len() < 100 {
+        expired.extend(approvers::stale_pending(db, sweep_time, 100 - expired.len()).await?);
+    }
     if expired.is_empty() {
         return Ok(0);
     }
@@ -1754,10 +2094,10 @@ pub async fn expire_pending_requests(
         let mut data = std::collections::HashMap::new();
         data.insert("type".to_string(), "approval_expired".to_string());
         data.insert("request_id".to_string(), req.id.clone());
-        let recipients: Vec<String> = if req.notify_user_ids.is_empty() {
-            vec![req.user_id.clone()]
+        let recipients = if req.notify_user_ids.is_empty() {
+            std::slice::from_ref(&req.user_id)
         } else {
-            req.notify_user_ids.clone()
+            &req.notify_user_ids
         };
         for recipient in recipients {
             let _ = notification_service::send_silent_push_to_user(
@@ -1766,7 +2106,7 @@ pub async fn expire_pending_requests(
                 http_client,
                 fcm_auth,
                 apns_auth,
-                &recipient,
+                recipient,
                 &data,
             )
             .await;
@@ -2154,6 +2494,9 @@ async fn poll_for_decision(db: &Database, request_id: &str, timeout_secs: u32) -
         let request = get_request(db, request_id).await?;
         super::execution_permission_dispatch::proposals::legacy_refusal(&request)?;
 
+        if request.from_org_policy && !approvers::request_live(db, &request).await? {
+            return Err(AppError::Forbidden("Approval request expired".into()));
+        }
         match request.status.as_str() {
             "approved" => return Ok(()),
             "rejected" => {
@@ -2346,20 +2689,27 @@ pub async fn list_requests(
     page: u64,
     per_page: u64,
 ) -> AppResult<(Vec<ApprovalRequest>, u64)> {
-    list_requests_with_proposals(db, user_id, admin_branches, statuses, page, per_page, false).await
+    list_requests_with_proposals(
+        db,
+        user_id,
+        statuses,
+        page,
+        per_page,
+        false,
+        doc! {"$and":[build_requests_filter(user_id,admin_branches),{"from_org_policy":{"$ne":true}}]},
+    )
+    .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn list_requests_with_proposals(
     db: &Database,
     user_id: &str,
-    admin_branches: &[OrgFilterBranch],
     statuses: &[&str],
     page: u64,
     per_page: u64,
     human: bool,
+    mut filter: Document,
 ) -> AppResult<(Vec<ApprovalRequest>, u64)> {
-    let mut filter = build_requests_filter(user_id, admin_branches);
     // Org group cards have an explicit participant ACL and are projected by
     // the group transcript, not the organization-wide approvals inbox.
     if human {
@@ -2559,12 +2909,23 @@ fn build_grants_filter(
 /// (`service_id_scope`) intersected against that org's own grant-mode
 /// configs in the Mongo filter. Callers that don't opt in pass
 /// `&[]`.
+#[cfg(test)]
 pub async fn list_grants(
     db: &Database,
     user_id: &str,
     admin_branches: &[OrgFilterBranch],
     page: u64,
     per_page: u64,
+) -> AppResult<(Vec<ApprovalGrant>, u64)> {
+    list_visible_grants(db, user_id, admin_branches, page, per_page, None).await
+}
+pub async fn list_visible_grants(
+    db: &Database,
+    user_id: &str,
+    admin_branches: &[OrgFilterBranch],
+    page: u64,
+    per_page: u64,
+    access: Option<&approvers::HistoryAccess>,
 ) -> AppResult<(Vec<ApprovalGrant>, u64)> {
     let now = bson::DateTime::from_chrono(Utc::now());
 
@@ -2585,19 +2946,29 @@ pub async fn list_grants(
     // Load the owners' complete configs and resolve grant capability in Rust.
     // Filtering on raw BSON `approval_mode` would miss both legacy documents
     // where the field is absent and rule-level grant modes.
-    let configs: Vec<ServiceApprovalConfig> = db
-        .collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
-        .find(doc! { "user_id": { "$in": ids_bson } })
-        .await?
-        .try_collect()
-        .await?;
+    let loaded;
+    let configs = if let Some(access) = access {
+        access.configs.as_slice()
+    } else {
+        loaded = db
+            .collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
+            .find(doc! {"user_id":{"$in":ids_bson}})
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        loaded.as_slice()
+    };
     let mut grant_mode_by_owner: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
-    for c in configs.into_iter().filter(service_config_supports_grants) {
+    let narrowed: Vec<_> = configs
+        .iter()
+        .filter(|c| c.approvers.min_grant_revision > 0)
+        .collect();
+    for c in configs.iter().filter(|c| service_config_supports_grants(c)) {
         grant_mode_by_owner
-            .entry(c.user_id)
+            .entry(c.user_id.clone())
             .or_default()
-            .push(c.service_id);
+            .push(c.service_id.clone());
     }
     // De-dupe per owner.
     for v in grant_mode_by_owner.values_mut() {
@@ -2621,12 +2992,23 @@ pub async fn list_grants(
         "expires_at": {"$gt": now}, "$or": execution_owners,
     }]};
 
+    let offset = page.saturating_sub(1).saturating_mul(per_page);
+    if !narrowed.is_empty() || access.is_some() {
+        return approvers::list_policy_grants(
+            db,
+            filter,
+            access.map(|a| a.filter.clone()).unwrap_or_default(),
+            &narrowed,
+            offset,
+            per_page,
+        )
+        .await;
+    }
     let total = db
         .collection::<ApprovalGrant>(GRANTS)
         .count_documents(filter.clone())
         .await?;
 
-    let offset = (page.saturating_sub(1)) * per_page;
     let grants: Vec<ApprovalGrant> = db
         .collection::<ApprovalGrant>(GRANTS)
         .find(filter)
@@ -3381,8 +3763,9 @@ pub(crate) async fn delete_service_approval_config(
     user_id: &str,
     service_id: &str,
     audit: ConfigAudit,
+    org_owned: bool,
 ) -> AppResult<()> {
-    delete_config_with_revision(db, user_id, service_id, audit, None).await
+    delete_config_with_revision(db, user_id, service_id, audit, org_owned, None).await
 }
 
 pub(crate) async fn delete_config_with_revision(
@@ -3390,15 +3773,24 @@ pub(crate) async fn delete_config_with_revision(
     user_id: &str,
     service_id: &str,
     audit: ConfigAudit,
+    org_owned: bool,
     expected_revision: Option<&str>,
 ) -> AppResult<()> {
     let intent = audit.delete_intent(user_id, service_id)?;
     let filter = doc! {"user_id":user_id,"service_id":service_id};
-    let context = (db, &filter, &intent, expected_revision, user_id, service_id);
+    let context = (
+        db,
+        &filter,
+        &intent,
+        expected_revision,
+        user_id,
+        service_id,
+        org_owned,
+    );
     let deleted = super::service_history::transaction::run_send(
         db,
         &context,
-        |session, &(db, filter, intent, expected_revision, user_id, service_id)| {
+        |session, &(db, filter, intent, expected_revision, user_id, service_id, org_owned)| {
             Box::pin(async move {
                 if let Some(expected) = expected_revision {
                     let current = db.collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
@@ -3414,16 +3806,20 @@ pub(crate) async fn delete_config_with_revision(
                         }
                     }
                 }
-                let count = db.collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
-                    .delete_one(filter.clone())
-                    .session(&mut *session)
-                    .await?
-                    .deleted_count;
+                let count = if org_owned {
+                    approvers::delete_config_in_session(db, filter, session).await?
+                } else {
+                    db.collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
+                        .delete_one(filter.clone())
+                        .session(&mut *session)
+                        .await?
+                        .deleted_count
+                };
                 // Legacy DELETE stays a full revocation: every active grant for
                 // the service (including execution permissions) and pending
                 // grant-mode requests, even when a retry finds the policy gone.
                 // It now commits with the deletion instead of after it.
-                if expected_revision.is_none() {
+                if !org_owned && expected_revision.is_none() {
                     db.collection::<ApprovalGrant>(GRANTS)
                         .update_many(
                             doc! {"user_id": user_id, "service_id": service_id, "revoked": false},
@@ -3441,7 +3837,7 @@ pub(crate) async fn delete_config_with_revision(
                         )
                         .session(&mut *session)
                         .await?;
-                } else if count == 1 {
+                } else if !org_owned && count == 1 {
                     // Revision-aware removal preserves execution permissions
                     // and proposals.
                     db.collection::<ApprovalGrant>(GRANTS)
@@ -3473,7 +3869,7 @@ pub(crate) async fn delete_config_with_revision(
     .await
     .map_err(map_transaction_error)?;
 
-    if expected_revision.is_none() && deleted == 0 {
+    if deleted == 0 && (org_owned || expected_revision.is_none()) {
         return Err(AppError::NotFound(
             "Per-service approval config not found".to_string(),
         ));
@@ -3678,7 +4074,7 @@ mod tests {
                 DecisionSource::Web(actor)
                     .intent(&raw, &raw, &raw, true)
                     .unwrap(),
-                DecisionSource::Telegram
+                DecisionSource::Telegram(0)
                     .intent(&raw, &raw, &raw, true)
                     .unwrap(),
                 audit
@@ -4702,6 +5098,7 @@ mod tests {
             caller_api_key_id: None,
             approval_protocol: None,
             grant_expiry_days_snapshot: None,
+            org_policy: None,
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
@@ -5129,6 +5526,7 @@ mod tests {
             api_key_ids: vec!["key-a".to_string()],
         };
         let existing = ServiceApprovalConfig {
+            approvers: Default::default(),
             disabled: false,
             grant_expiry_days: None,
             id: uuid::Uuid::new_v4().to_string(),
@@ -5168,6 +5566,7 @@ mod tests {
         let existing = ServiceApprovalConfig {
             disabled: false,
             grant_expiry_days: None,
+            approvers: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             user_id: "user1".to_string(),
             service_id: "svc1".to_string(),
@@ -5482,6 +5881,7 @@ mod tests {
         let mut config = ServiceApprovalConfig {
             disabled: false,
             grant_expiry_days: None,
+            approvers: Default::default(),
             id: "cfg-1".to_string(),
             user_id: "user-1".to_string(),
             service_id: "svc-1".to_string(),
@@ -5746,6 +6146,7 @@ mod tests {
             &f.owner,
             false,
             false,
+            None,
             Some(&f.chat),
             None,
         )
@@ -5780,6 +6181,7 @@ mod tests {
                 &f.owner,
                 false,
                 false,
+                None,
                 Some(&f.chat),
                 Some(key),
             )
@@ -5819,6 +6221,7 @@ mod tests {
             &f.owner,
             false,
             false,
+            None,
             Some(&f.chat),
             None,
         )
@@ -5853,6 +6256,7 @@ mod tests {
             &f.owner,
             false,
             false,
+            None,
             Some(&f.chat),
             None,
         )
@@ -5926,6 +6330,7 @@ mod tests {
         ServiceApprovalConfig {
             disabled: false,
             grant_expiry_days: None,
+            approvers: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             user_id: user_id.to_string(),
             service_id: service_id.to_string(),
@@ -5949,6 +6354,7 @@ mod tests {
     ) -> ApprovalGrant {
         let now = Utc::now();
         ApprovalGrant {
+            org_policy: None,
             execution_review: None,
             execution_last_used_at: None,
             execution_use: None,
@@ -5980,6 +6386,7 @@ mod tests {
             caller_api_key_id: None,
             approval_protocol: None,
             grant_expiry_days_snapshot: None,
+            org_policy: None,
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
@@ -6890,9 +7297,15 @@ mod tests {
         let config = make_service_config(&user_id, &service_id, true, ApprovalMode::Grant);
         insert_config(&db, &config).await;
 
-        delete_service_approval_config(&db, &user_id, &service_id, test_config_audit(&user_id))
-            .await
-            .unwrap();
+        delete_service_approval_config(
+            &db,
+            &user_id,
+            &service_id,
+            test_config_audit(&user_id),
+            false,
+        )
+        .await
+        .unwrap();
 
         // Verify it's gone
         let configs = list_service_approval_configs(&db, &user_id).await.unwrap();
@@ -6911,6 +7324,7 @@ mod tests {
             "user-1",
             "nonexistent-svc",
             test_config_audit("user-1"),
+            false,
         )
         .await;
         assert!(matches!(result, Err(AppError::NotFound(_))));
@@ -6931,9 +7345,15 @@ mod tests {
         let grant = make_grant(&user_id, &service_id, "sa", "req-1", false, 30);
         insert_grant(&db, &grant).await;
 
-        delete_service_approval_config(&db, &user_id, &service_id, test_config_audit(&user_id))
-            .await
-            .unwrap();
+        delete_service_approval_config(
+            &db,
+            &user_id,
+            &service_id,
+            test_config_audit(&user_id),
+            false,
+        )
+        .await
+        .unwrap();
 
         let still_valid = check_approval(
             &db,
@@ -7449,6 +7869,7 @@ mod tests {
                             "requester-is-independent",
                             bypass,
                             false,
+                            None,
                             None,
                             key,
                         )
@@ -8342,6 +8763,7 @@ mod policy_durability_tests {
             &owner,
             &service,
             test_config_audit(&owner),
+            false,
             Some(&current),
         )
         .await

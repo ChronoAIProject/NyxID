@@ -303,6 +303,29 @@ impl std::str::FromStr for TrustedProxyRange {
     }
 }
 
+/// Rollout mode for platform administration MFA.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdminMfaEnforcement {
+    #[default]
+    Off,
+    Audit,
+    Enforce,
+}
+
+impl AdminMfaEnforcement {
+    fn from_env() -> Self {
+        match std::env::var("ADMIN_MFA_ENFORCEMENT")
+            .unwrap_or_default()
+            .trim()
+        {
+            "" | "off" => Self::Off,
+            "audit" => Self::Audit,
+            "enforce" => Self::Enforce,
+            _ => panic!("ADMIN_MFA_ENFORCEMENT must be off, audit, or enforce"),
+        }
+    }
+}
+
 /// Application configuration loaded from environment variables.
 #[derive(Clone)]
 pub struct AppConfig {
@@ -320,6 +343,8 @@ pub struct AppConfig {
     pub domain_aliases: domain_aliases::DomainAliases,
     /// Frontend URL for CORS and redirects (e.g. https://nyxid.dev)
     pub frontend_url: String,
+    /// Digest of the operator credential for initial administrator setup.
+    pub admin_setup_secret_hash: Option<String>,
     /// Eight-character public codes; false retains the old v2 marker for rollout rollback.
     pub auth_device_eight_char_codes: bool,
     /// Opt-in request-bound read identity proofs for registered resource servers.
@@ -597,6 +622,8 @@ pub struct AppConfig {
     /// Enroll new assistant automation runs only after fleet readiness.
     pub automation_continuation_v2_enabled: bool,
     pub security_rollout: crate::services::security_readiness_service::RolloutConfig,
+    pub admin_mfa_enforcement: AdminMfaEnforcement,
+    pub auth_verification_legacy_cutoff_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Dedicated private listener for inter-replica traffic.
     pub internal_bind_addr: String,
     /// Peer-reachable base URL for this exact replica.
@@ -1333,6 +1360,10 @@ impl AppConfig {
             crash_reporting: CrashReportingConfig::load(|key| env::var(key))
                 .unwrap_or_else(|message| panic!("{message}")),
             resource_request_proof_enabled: parse_bool_env("NYXID_RESOURCE_REQUEST_PROOF_ENABLED", false),
+            admin_setup_secret_hash: env::var("NYXID_ADMIN_SETUP_SECRET").ok()
+                .map(zeroize::Zeroizing::new)
+                .filter(|secret| !secret.trim().is_empty())
+                .map(|secret| crate::crypto::token::hash_token(&secret)),
             auth_device_eight_char_codes: env::var("AUTH_DEVICE_EIGHT_CHAR_CODES")
                 .map(|v| v.parse::<bool>().expect("AUTH_DEVICE_EIGHT_CHAR_CODES must be true or false"))
                 .unwrap_or(true),
@@ -1587,6 +1618,13 @@ impl AppConfig {
                 .or_else(|_| env::var("HOSTNAME"))
                 .unwrap_or_else(|_| "nyxid-backend".to_string()),
             automation_continuation_v2_enabled: env::var("AUTOMATION_CONTINUATION_V2_ENABLED").is_ok_and(|v| v == "true"),
+            admin_mfa_enforcement: AdminMfaEnforcement::from_env(),
+            auth_verification_legacy_cutoff_at: env::var("AUTH_VERIFICATION_LEGACY_CUTOFF_AT")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| chrono::DateTime::parse_from_rfc3339(value.trim())
+                    .expect("AUTH_VERIFICATION_LEGACY_CUTOFF_AT must be an RFC 3339 timestamp")
+                    .to_utc()),
             security_rollout: crate::services::security_readiness_service::RolloutConfig::parse(
                 &env::var("SECURITY_ROLLOUT_REPLICAS").unwrap_or_default(),
                 env::var("SECURITY_ROLLOUT_DRAINED").is_ok_and(|v| v == "true"),
@@ -2289,6 +2327,7 @@ mod tests {
             crash_reporting: CrashReportingConfig::default(),
             port: 3001,
             shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+            admin_setup_secret_hash: None,
             auth_device_eight_char_codes: true,
             resource_request_proof_enabled: false,
             base_url: base_url.to_string(),
@@ -2380,6 +2419,8 @@ mod tests {
             instance_name: "test-backend".to_string(),
             automation_continuation_v2_enabled: false,
             security_rollout: Default::default(),
+            admin_mfa_enforcement: Default::default(),
+            auth_verification_legacy_cutoff_at: None,
             internal_bind_addr: "127.0.0.1:3002".to_string(),
             internal_advertise_url: "http://127.0.0.1:3002".to_string(),
             internal_dispatch_hmac_key: None,

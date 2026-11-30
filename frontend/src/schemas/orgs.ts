@@ -117,6 +117,7 @@ export type MemberListResponse = z.infer<typeof memberListResponseSchema>;
  * invite without an N+1 user lookup (issue #409).
  */
 export const inviteResponseSchema = z.object({
+  targeted: z.boolean().optional(),
   id: z.string(),
   nonce: z.string(),
   role: orgRoleSchema,

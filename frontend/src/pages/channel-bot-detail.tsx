@@ -1,4 +1,5 @@
 import { ChannelBotHealthCard } from "@/components/channels/channel-bot-health-card";
+import { GuestSetupEditor } from "@/features/channel-guest-access/guest-setup";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -19,7 +20,9 @@ import {
   useVerifyChannelBot,
 } from "@/hooks/use-channel-bots";
 import {
+  useChannelConversation,
   useChannelConversations,
+  useUpdateChannelConversation,
   useCreateChannelConversation,
   useDeleteChannelConversation,
 } from "@/hooks/use-channel-conversations";
@@ -109,11 +112,27 @@ import {
   statusLabel,
 } from "./channel-bot-detail.helpers";
 
+function routeWarning(code: string | undefined) {
+  if (!code) return null;
+  return code === "telegram_group_route_outside_source"
+    ? translateUi("Outside the connected NyxBot source")
+    : translateUi("Route status unavailable");
+}
+
+function RouteStatus({ route }: { readonly route: ChannelConversationItem }) {
+  const warning = routeWarning(route.route_warning);
+  if (warning) return <Badge variant="warning">{warning}</Badge>;
+  return route.is_active
+    ? <Badge variant="success">{translateUi("Active")}</Badge>
+    : <Badge variant="secondary">{translateUi("Inactive")}</Badge>;
+}
+
 function ConversationRow({
   conversation,
   apiKeyNames,
   botId,
   onDelete,
+  onGuestRoute,
   activities,
   latest,
   activityError,
@@ -123,6 +142,7 @@ function ConversationRow({
   readonly apiKeyNames: ReadonlyMap<string, string>;
   readonly botId: string;
   readonly onDelete: (id: string) => void;
+  readonly onGuestRoute: (id: string) => void;
   readonly activities: readonly ChannelActivityDescriptor[];
   readonly latest?: ChannelActivityItem;
   readonly activityError: boolean;
@@ -154,11 +174,7 @@ function ConversationRow({
         )}
       </TableCell>
       <TableCell>
-        {conversation.is_active ? (
-          <Badge variant="success">{translateUi("Active")}</Badge>
-        ) : (
-          <Badge variant="secondary">{translateUi("Inactive")}</Badge>
-        )}
+        <RouteStatus route={conversation} />
       </TableCell>
       <TableCell className="text-14 text-muted-foreground">
         {activities.length ? <LatestActivity activity={latest} descriptors={activities} unavailable={activityError} loading={activityLoading} /> : conversation.last_message_at
@@ -179,6 +195,9 @@ function ConversationRow({
                 to={`/channel-bots/${botId}/conversations/${conversation.id}` as string}
               >
                 <MessageSquare className="mr-2 h-4 w-4" aria-hidden="true" />{translateUi("View messages")}</Link>
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => onGuestRoute(conversation.id)}>
+              {translateUi("Route guest access")}
             </DropdownMenuItem>
             <DropdownMenuItem
               onClick={() => onDelete(conversation.id)}
@@ -222,6 +241,7 @@ function ConversationsSection({
   const keys = useApiKeys({ orgId: ownerOrgId });
   const [addOpen, setAddOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [guestRoute, setGuestRoute] = useState<string>();
 
   return (
     <div className="space-y-4">
@@ -269,6 +289,9 @@ function ConversationsSection({
                           <Link to={`/channel-bots/${botId}/conversations/${conv.id}` as string}>
                             <MessageSquare className="mr-2 h-4 w-4" />{translateUi(" View messages")}</Link>
                         </DropdownMenuItem>
+                        <DropdownMenuItem onClick={() => setGuestRoute(conv.id)}>
+                          {translateUi("Route guest access")}
+                        </DropdownMenuItem>
                         <DropdownMenuItem onClick={() => setDeleteTarget(conv.id)} className="text-destructive focus:text-destructive">
                           <Trash2 className="mr-2 h-4 w-4 text-destructive" />{translateUi(" Delete")}</DropdownMenuItem>
                       </DropdownMenuContent>
@@ -280,7 +303,7 @@ function ConversationsSection({
                   <p className="text-13 text-muted-foreground">{translateUi("Agent: ")}{agentName}</p>
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     <Badge variant="secondary">{conversationTypeLabel(conv.platform_conversation_type)}</Badge>
-                    {conv.is_active ? <Badge variant="success">{translateUi("Active")}</Badge> : <Badge variant="secondary">{translateUi("Inactive")}</Badge>}
+                    <RouteStatus route={conv} />
                     {conv.default_agent && <Badge variant="info">{translateUi("Default")}</Badge>}
                   </div>
                   <div className="mt-3 text-13 text-muted-foreground">
@@ -313,6 +336,7 @@ function ConversationsSection({
                     apiKeyNames={apiKeyNames}
                     botId={botId}
                     onDelete={setDeleteTarget}
+                    onGuestRoute={setGuestRoute}
                     activities={activities}
                     latest={latest(conv.id)}
                     activityError={!!activityQuery.error}
@@ -333,11 +357,81 @@ function ConversationsSection({
         ownerLabel={ownerLabel}
         isTelegramManager={isTelegramManager}
       />
+      {guestRoute && <GuestRouteDialog key={guestRoute} routeId={guestRoute}
+        ownerOrgId={ownerOrgId} onClose={() => setGuestRoute(undefined)} />}
       <DeleteRouteDialog
         routeId={deleteTarget}
         onClose={() => setDeleteTarget(null)}
       />
     </div>
+  );
+}
+
+function guestRouteStatus(state?: string) {
+  switch (state) {
+    case "guest_access": return translateUi("Guest access v1 is active for this route.");
+    case "hosted": return translateUi("This route uses the hosted bot’s guest settings.");
+    case "ordinary_dedicated_key_required":
+      return translateUi("This route follows ordinary settings until a dedicated compatible key is assigned.");
+    case "ordinary_legacy_callback_pending":
+      return translateUi("This route follows ordinary settings while a legacy callback is pending.");
+    case "guest_access_key_unavailable":
+      return translateUi("Guest access is paused because the dedicated key is unavailable.");
+    case "authority_unavailable":
+      return translateUi("The current guest access status is unavailable.");
+    default: return undefined;
+  }
+}
+
+function GuestRouteDialog({ routeId, ownerOrgId, onClose }: {
+  readonly routeId: string;
+  readonly ownerOrgId: string | null;
+  readonly onClose: () => void;
+}) {
+  useUiTranslation();
+  const route = useChannelConversation(routeId);
+  const keys = useApiKeys({ orgId: ownerOrgId });
+  const update = useUpdateChannelConversation();
+  const [selection, setSelection] = useState<string>();
+  const selectedKey = selection ?? route.data?.agent_api_key_id;
+  const options = (keys.data ?? []).filter((key) => !routeAgentIssue(key, ownerOrgId));
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{translateUi("Route guest access")}</DialogTitle>
+          <DialogDescription>
+            {guestRouteStatus(route.data?.guest_access_state) ?? translateUi("This route follows ordinary channel settings.")}
+          </DialogDescription>
+        </DialogHeader>
+        {route.data && route.data.guest_access_state !== "hosted" && (
+          <div className="space-y-2">
+            <Select value={selectedKey} onValueChange={setSelection}>
+              <SelectTrigger aria-label={translateUi("Agent key")}>
+                <SelectValue placeholder={translateUi("Select an agent key")} />
+              </SelectTrigger>
+              <SelectContent>
+                {options.map((key) => <SelectItem key={key.id} value={key.id}>{key.name}</SelectItem>)}
+              </SelectContent>
+            </Select>
+            <p className="type-secondary text-muted-foreground">
+              {translateUi("Dedicate a compatible key used only by this route. A dedicated key loses general proxy and model access while this route is enrolled.")}
+            </p>
+            <Button variant="primary" disabled={update.isPending || !options.some((key) => key.id === selectedKey)}
+              onClick={() => {
+                if (selectedKey) update.mutate({
+                  id: routeId,
+                  agent_api_key_id: selectedKey,
+                  dedicate_agent_key_for_guest_access: true,
+                }, { onSuccess: () => { void route.refetch(); } });
+              }}>
+              {translateUi("Dedicate this key for guest access")}
+            </Button>
+          </div>
+        )}
+        {(route.error || update.error) && <ErrorBanner message={(update.error ?? route.error)?.message ?? ""} />}
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -423,8 +517,12 @@ export function AddRouteDialog({
         target_org_id: ownerOrgId ?? undefined,
       },
       {
-        onSuccess: () => {
-          toast.success(translateUi("Conversation route added"));
+        onSuccess: (route) => {
+          const warning = routeWarning(route?.route_warning);
+          if (warning) toast.warning(warning);
+          else toast.success(translateUi("Conversation route added"), {
+            description: guestRouteStatus(route?.guest_access_state),
+          });
           reset();
           onOpenChange(false);
         },
@@ -469,6 +567,19 @@ export function AddRouteDialog({
               </p>
             </div>
           )}
+
+          <div className="space-y-2">
+            <div className="flex items-center gap-3">
+              <Switch id="dedicate_guest_route_key"
+                checked={watch("dedicate_agent_key_for_guest_access") ?? false}
+                onCheckedChange={(checked) => setValue("dedicate_agent_key_for_guest_access", checked || undefined)}
+              />
+              <Label htmlFor="dedicate_guest_route_key">{translateUi("Dedicate this key for guest access")}</Label>
+            </div>
+            <p className="type-secondary text-muted-foreground">
+              {translateUi("Dedicate a compatible key used only by this route. A dedicated key loses general proxy and model access while this route is enrolled.")}
+            </p>
+          </div>
 
           {keysError ? <ErrorBanner message={translateUi("Agent keys could not be loaded for this owner.")} onRetry={() => void refetchKeys()} /> : keysLoading ? <p className="text-13 text-muted-foreground">{translateUi("Loading agent keys…")}</p> : <RouteReadiness keys={apiKeys ?? []} ownerOrgId={ownerOrgId} ownerLabel={ownerLabel} />}
 
@@ -1210,6 +1321,10 @@ export function ChannelBotDetailPage() {
       {bot.status === "pending_webhook" && (isMetaInbox(bot.platform) ? <MetaVerificationHint /> : bot.credential_source === "telegram_manager" ? <p role="status" className="text-13 text-muted-foreground">{translateUi("Verify Bot checks the existing manager webhook. Review any setup errors in Admin → Platform Credentials → Telegram — bot creation.")}</p> : bot.credential_source === "platform" ? <p role="status" className="text-13 text-muted-foreground">{bot.managed_setup?.subscription === "failed" || bot.managed_setup?.registration === "failed" ? translateUi("Managed setup needs attention. Review the setup status below.") : translateUi("Waiting for the first verified inbound message.")}</p> : <WebhookSetupChecklist bot={bot} />)}
 
       {(bot.platform === "lark" || bot.platform === "feishu") && <LarkBotSetupStatus bot={bot} />}
+
+      {(bot.platform === "telegram" || bot.platform === "telegram-new") && <ChannelBotHealthCard botId={bot.id} />}
+
+      <GuestSetupEditor botId={bot.id} />
 
       {/* Bot Information */}
       <DetailSection
