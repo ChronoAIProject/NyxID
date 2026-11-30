@@ -17,7 +17,7 @@ struct AskView: View {
   var body: some View {
     VStack(spacing: 6) {
       Spacer(minLength: 0)
-      TextFieldLink(prompt: Text("Ask \(agent?.label ?? "")")) {
+      DictationButton(suggestion: suggestion, onSubmit: send) {
         ZStack {
           Circle()
             .strokeBorder(Color.white.opacity(0.18), lineWidth: 6)
@@ -29,11 +29,8 @@ struct AskView: View {
             .font(.system(size: 28, weight: .semibold))
             .foregroundStyle(.black)
         }
-      } onSubmit: { text in
-        send(text)
       }
-      .buttonStyle(TextInputButtonStyle())
-      .accessibilityLabel("Speak")
+      .buttonStyle(.plain)
       Text("Tap to speak")
         .font(.footnote)
         .foregroundStyle(.secondary)

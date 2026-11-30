@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		31AB287A722D410291EA3B03 /* DictationInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31AB287A722D410291EA3B04 /* DictationInput.swift */; };
+		31AB287A722D410291EA3B05 /* DictationButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31AB287A722D410291EA3B06 /* DictationButton.swift */; };
 		31AB287A722D410291EA3B01 /* ReplyPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31AB287A722D410291EA3B02 /* ReplyPlayback.swift */; };
 		0A2251127A6B6228B9AE20BE /* UnreadPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 247AB95041F991AF60F839D5 /* UnreadPage.swift */; };
 		0D6B7E7E8435CAB53AB7C80E /* WatchAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = B590E96E008EA03EE0EE5206 /* WatchAPI.swift */; };
@@ -69,6 +71,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		31AB287A722D410291EA3B04 /* DictationInput.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DictationInput.swift; sourceTree = "<group>"; };
+		31AB287A722D410291EA3B06 /* DictationButton.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DictationButton.swift; sourceTree = "<group>"; };
 		31AB287A722D410291EA3B02 /* ReplyPlayback.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ReplyPlayback.swift; sourceTree = "<group>"; };
 		067E2D4A594AD63059DACAF0 /* AskView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AskView.swift; sourceTree = "<group>"; };
 		071D9FE57F424545E6F07F1D /* Theme.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
@@ -158,6 +162,7 @@
 		2BF139B91B2142FB331D2D06 /* App */ = {
 			isa = PBXGroup;
 			children = (
+				31AB287A722D410291EA3B06 /* DictationButton.swift */,
 				537D260E72CB327D4D9AEF39 /* ApprovalNotification.swift */,
 				CF19927878FA60C21D99E901 /* Assets.xcassets */,
 				7291C3C71A684E00813095FA /* ChatView.swift */,
@@ -237,6 +242,7 @@
 		A8E2472826C1E34EFD982802 /* Core */ = {
 			isa = PBXGroup;
 			children = (
+				31AB287A722D410291EA3B04 /* DictationInput.swift */,
 				31AB287A722D410291EA3B02 /* ReplyPlayback.swift */,
 				80A408DACAF1114EA079899B /* Models.swift */,
 				B017481B73A93C24C06DECB9 /* PhoneMessage.swift */,
@@ -561,6 +567,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				31AB287A722D410291EA3B03 /* DictationInput.swift in Sources */,
+				31AB287A722D410291EA3B05 /* DictationButton.swift in Sources */,
 				31AB287A722D410291EA3B01 /* ReplyPlayback.swift in Sources */,
 				430F2BEFEC9C8CA7CA6E3038 /* Models.swift in Sources */,
 				5E041BF942D0F88844BC08D3 /* PhoneMessage.swift in Sources */,

@@ -389,14 +389,13 @@ private struct ChatContent: View {
         .disabled(chat.latestReply == nil)
         .accessibilityLabel(chat.speaking ? "Stop reading" : "Read aloud")
         Spacer()
-        TextFieldLink(prompt: Text("Message \(chat.target.agentName)")) {
-          Image(systemName: "mic.fill")
-        } onSubmit: { text in
+        DictationButton(onSubmit: { text in
           Task { await chat.send(text) }
+        }) {
+          Image(systemName: "mic.fill")
         }
-        .buttonStyle(TextInputButtonStyle(circle: CircleButtonStyle(primary: true, size: 42)))
+        .buttonStyle(CircleButtonStyle(primary: true, size: 42))
         .disabled(chat.status == .loading)
-        .accessibilityLabel("Speak")
         Spacer()
         // Same width as the speaker button, so the mic stays centred.
         Color.clear

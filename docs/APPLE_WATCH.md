@@ -147,8 +147,12 @@ API keys, so the watch session is a full account session, like the iPhone's.
   agent dots come from the same list. Opening a thread sends
   `POST /assistant/nyxagent/notifications/read` with
   `{"source":{"type":"conversation","id":…}}`.
-- Input is the system dictation sheet (`TextFieldLink`); the speech-recognition
-  API isn't available on watchOS.
+- The mic opens WatchKit's system input chooser with a microphone option and
+  a suggested question. It passes a nonempty suggestions list so watchOS shows
+  the chooser instead of opening the QWERTY keyboard. Dictation returns one
+  text message; cancelling or accepting empty input sends nothing. The separate
+  keyboard button uses `TextFieldLink` for typing. The speech-recognition API
+  isn't available on watchOS.
 - Opening either dictation or keyboard input stops reply speech and releases
   its playback audio session before presenting the system sheet. Stopping,
   cancelling and completing speech all release the session. Delayed callbacks
