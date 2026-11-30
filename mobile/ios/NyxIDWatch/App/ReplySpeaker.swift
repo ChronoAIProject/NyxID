@@ -7,8 +7,22 @@ final class ReplySpeaker: NSObject, AVSpeechSynthesizerDelegate {
   static let shared = ReplySpeaker()
 
   private let synthesizer = AVSpeechSynthesizer()
-  private(set) var isSpeaking = false
+  var isSpeaking: Bool { playback.isSpeaking }
   var onChange: ((Bool) -> Void)?
+
+  private lazy var playback = ReplyPlayback<AVSpeechUtterance>(
+    activateAudio: {
+      let session = AVAudioSession.sharedInstance()
+      try session.setCategory(.playback, mode: .voicePrompt, options: [.duckOthers])
+      try session.setActive(true)
+    },
+    releaseAudio: {
+      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    },
+    startSpeech: { [unowned self] in self.synthesizer.speak($0) },
+    stopSpeech: { [unowned self] in self.synthesizer.stopSpeaking(at: .immediate) },
+    onChange: { [weak self] in self?.onChange?($0) }
+  )
 
   override init() {
     super.init()
@@ -25,40 +39,26 @@ final class ReplySpeaker: NSObject, AVSpeechSynthesizerDelegate {
   func speak(_ text: String) {
     let spoken = SpokenText.prepare(text)
     guard !spoken.isEmpty else { return }
-    stop()
-    let session = AVAudioSession.sharedInstance()
-    try? session.setCategory(.playback, mode: .voicePrompt, options: [.duckOthers])
-    try? session.setActive(true)
     let utterance = AVSpeechUtterance(string: spoken)
     utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-    synthesizer.speak(utterance)
-    setSpeaking(true)
+    try? playback.speak(utterance)
   }
 
   func stop() {
-    if synthesizer.isSpeaking {
-      synthesizer.stopSpeaking(at: .immediate)
-    }
-    setSpeaking(false)
-  }
-
-  private func setSpeaking(_ value: Bool) {
-    isSpeaking = value
-    onChange?(value)
+    playback.stop()
   }
 
   nonisolated func speechSynthesizer(
     _ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance
   ) {
     Task { @MainActor in
-      self.setSpeaking(false)
-      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+      self.playback.finished(utterance)
     }
   }
 
   nonisolated func speechSynthesizer(
     _ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance
   ) {
-    Task { @MainActor in self.setSpeaking(false) }
+    Task { @MainActor in self.playback.finished(utterance) }
   }
 }

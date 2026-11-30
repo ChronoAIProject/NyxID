@@ -9,6 +9,27 @@ extension Color {
   static let nyxDeny = Color.red
 }
 
+/// Releases reply playback before TextFieldLink presents system dictation.
+/// A primitive style covers touch and accessibility activation equally.
+struct TextInputButtonStyle: PrimitiveButtonStyle {
+  var circle: CircleButtonStyle?
+
+  @ViewBuilder
+  func makeBody(configuration: Configuration) -> some View {
+    let button = Button {
+      ReplySpeaker.shared.stop()
+      configuration.trigger()
+    } label: {
+      configuration.label
+    }
+    if let circle {
+      button.buttonStyle(circle)
+    } else {
+      button.buttonStyle(.plain)
+    }
+  }
+}
+
 /// A round icon button: dark by default, white for the main action.
 struct CircleButtonStyle: ButtonStyle {
   var primary = false

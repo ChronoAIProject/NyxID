@@ -394,7 +394,7 @@ private struct ChatContent: View {
         } onSubmit: { text in
           Task { await chat.send(text) }
         }
-        .buttonStyle(CircleButtonStyle(primary: true, size: 42))
+        .buttonStyle(TextInputButtonStyle(circle: CircleButtonStyle(primary: true, size: 42)))
         .disabled(chat.status == .loading)
         .accessibilityLabel("Speak")
         Spacer()

@@ -149,6 +149,10 @@ API keys, so the watch session is a full account session, like the iPhone's.
   `{"source":{"type":"conversation","id":…}}`.
 - Input is the system dictation sheet (`TextFieldLink`); the speech-recognition
   API isn't available on watchOS.
+- Opening either dictation or keyboard input stops reply speech and releases
+  its playback audio session before presenting the system sheet. Stopping,
+  cancelling and completing speech all release the session. Delayed callbacks
+  from an earlier reply cannot stop or release a newer reply's playback.
 - `POST /assistant/nyxagent/turns` returns a server-sent event stream. The
   watch reads only the response headers (`x-nyxid-conversation-id`) and drops
   the connection; the turn keeps running on the server.

@@ -32,7 +32,7 @@ struct AskView: View {
       } onSubmit: { text in
         send(text)
       }
-      .buttonStyle(.plain)
+      .buttonStyle(TextInputButtonStyle())
       .accessibilityLabel("Speak")
       Text("Tap to speak")
         .font(.footnote)
@@ -48,7 +48,7 @@ struct AskView: View {
         } onSubmit: { text in
           send(text)
         }
-        .buttonStyle(CircleButtonStyle(size: 32))
+        .buttonStyle(TextInputButtonStyle(circle: CircleButtonStyle(size: 32)))
         .accessibilityLabel("Type instead")
       }
     }

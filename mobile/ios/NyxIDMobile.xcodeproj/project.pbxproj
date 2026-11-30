@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		31AB287A722D410291EA3B01 /* ReplyPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31AB287A722D410291EA3B02 /* ReplyPlayback.swift */; };
 		0A2251127A6B6228B9AE20BE /* UnreadPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 247AB95041F991AF60F839D5 /* UnreadPage.swift */; };
 		0D6B7E7E8435CAB53AB7C80E /* WatchAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = B590E96E008EA03EE0EE5206 /* WatchAPI.swift */; };
 		0EC4B7E3C9F743D777521410 /* AgentAvatarModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F3DBA33D27DF3607D22805B /* AgentAvatarModel.swift */; };
@@ -68,6 +69,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		31AB287A722D410291EA3B02 /* ReplyPlayback.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ReplyPlayback.swift; sourceTree = "<group>"; };
 		067E2D4A594AD63059DACAF0 /* AskView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AskView.swift; sourceTree = "<group>"; };
 		071D9FE57F424545E6F07F1D /* Theme.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		0883AD8DCAB46793CFC0DF34 /* ExpoModulesProvider.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ExpoModulesProvider.swift; path = "Pods/Target Support Files/Pods-NyxIDMobile/ExpoModulesProvider.swift"; sourceTree = "<group>"; };
@@ -235,6 +237,7 @@
 		A8E2472826C1E34EFD982802 /* Core */ = {
 			isa = PBXGroup;
 			children = (
+				31AB287A722D410291EA3B02 /* ReplyPlayback.swift */,
 				80A408DACAF1114EA079899B /* Models.swift */,
 				B017481B73A93C24C06DECB9 /* PhoneMessage.swift */,
 				B201598481805B1A17F8F211 /* SessionStorage.swift */,
@@ -558,6 +561,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				31AB287A722D410291EA3B01 /* ReplyPlayback.swift in Sources */,
 				430F2BEFEC9C8CA7CA6E3038 /* Models.swift in Sources */,
 				5E041BF942D0F88844BC08D3 /* PhoneMessage.swift in Sources */,
 				DB133645971A640C6FD80220 /* SessionStorage.swift in Sources */,
