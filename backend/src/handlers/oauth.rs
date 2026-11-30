@@ -800,16 +800,8 @@ pub async fn authorize(
 
     let params = match query_result {
         Ok(Query(p)) => p,
-        Err(rejection) => {
-            if is_browser_mode {
-                let error_url = format!(
-                    "{}/error?code=invalid_request&message={}",
-                    state.config.frontend_url,
-                    urlencoding::encode(&rejection.body_text()),
-                );
-                return Ok(redirect_302(&error_url));
-            }
-            return Err(AppError::BadRequest(rejection.body_text()));
+        Err(_) => {
+            return authorize_query_rejected(&state.config.frontend_url, is_browser_mode);
         }
     };
 
@@ -1903,13 +1895,72 @@ fn incremental_authorize_error_callback(params: &AuthorizeQuery, error: &AppErro
     ))
 }
 
-fn build_frontend_authorization_error_url(frontend_url: &str, err: &AppError) -> String {
-    let mut url = format!(
+/// Malformed authorize queries get fixed public text in browser and API modes;
+/// query deserialization errors can echo submitted values (CASA 6.2.1).
+fn authorize_query_rejected(
+    frontend_url: &str,
+    is_browser_mode: bool,
+) -> Result<Response, AppError> {
+    tracing::warn!(is_browser_mode, "OAuth authorize query rejected");
+    if is_browser_mode {
+        return Ok(redirect_302(&frontend_error_url(
+            frontend_url,
+            "invalid_request",
+        )));
+    }
+    Err(AppError::BadRequest(
+        "The authorization request parameters are invalid.".into(),
+    ))
+}
+
+fn frontend_error_url(frontend_url: &str, code: &str) -> String {
+    format!(
         "{}/error?code={}&message={}",
         frontend_url.trim_end_matches('/'),
-        urlencoding::encode(err.error_key()),
-        urlencoding::encode(&err.to_string()),
-    );
+        urlencoding::encode(code),
+        urlencoding::encode(public_authorization_description(code)),
+    )
+}
+
+/// Browser redirects carry only the stable code and fixed public text. Error
+/// details stay in access-controlled logs (CASA 6.2.1).
+fn public_authorization_description(code: &str) -> &'static str {
+    match code {
+        "invalid_request" => "The authorization request is invalid.",
+        "bad_request" => "Restart authorization from the application and try again.",
+        "validation_error" => "Verify the authorization parameters and retry from the application.",
+        "unauthorized" => "Sign in and retry authorization.",
+        "authentication_failed" => "Sign in again and restart authorization.",
+        "forbidden" => "Use an account with access to the requested application or service.",
+        "mfa_required" => "Complete multi-factor authentication and restart authorization.",
+        "mfa_step_up_required" => {
+            "Verify this session with your authenticator and retry authorization."
+        }
+        "consent_required" => "Restart authorization and review the requested permissions.",
+        "conflict" => "Your authorization details changed. Start a new authorization request.",
+        "social_auth_deactivated" => {
+            "Contact your administrator to restore account access before retrying."
+        }
+        "invalid_redirect_uri" => {
+            "Contact the application developer to verify its registered redirect URI."
+        }
+        "not_found" => "Confirm you are using the correct application and restart authorization.",
+        "invalid_scope" => "The requested scope is invalid. Contact the application developer.",
+        "invalid_target" => "Verify the requested resource is available to this account and retry.",
+        "pkce_verification_failed" => "PKCE verification failed. Restart authorization.",
+        "required_service_not_connected" => {
+            "Connect the required service, then retry authorization."
+        }
+        "oauth_authority_unavailable" => {
+            "Authorization is temporarily unavailable. Try again shortly."
+        }
+        "rate_limited" => "Wait a moment and retry authorization.",
+        _ => "Authorization could not be completed. Restart authorization.",
+    }
+}
+
+fn build_frontend_authorization_error_url(frontend_url: &str, err: &AppError) -> String {
+    let mut url = frontend_error_url(frontend_url, err.error_key());
 
     if let AppError::RequiredServiceNotConnected {
         service_slug,
@@ -8019,6 +8070,76 @@ mod tests {
         assert_eq!(
             query.get("service_name").map(String::as_str),
             Some("Chrono Public LLM")
+        );
+        assert_eq!(
+            query.get("message").map(String::as_str),
+            Some("Connect the required service, then retry authorization.")
+        );
+    }
+
+    #[test]
+    fn frontend_authorization_error_url_never_carries_error_details() {
+        const SENTINEL: &str = "SENTINEL-db-host-10.0.0.7:27017";
+        for err in [
+            AppError::Internal(format!("mongo failure {SENTINEL}")),
+            AppError::BadRequest(format!("bad client metadata {SENTINEL}")),
+            AppError::Forbidden(format!("owner {SENTINEL} lacks access")),
+        ] {
+            let url = build_frontend_authorization_error_url("https://app.example/", &err);
+            assert!(!url.contains("SENTINEL"), "{url}");
+            let parsed = url::Url::parse(&url).expect("parse frontend error URL");
+            let query = parsed
+                .query_pairs()
+                .into_owned()
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(query.get("code").map(String::as_str), Some(err.error_key()));
+            assert_eq!(
+                query.get("message").map(String::as_str),
+                Some(public_authorization_description(err.error_key()))
+            );
+        }
+        let unknown = frontend_error_url("https://app.example", "internal_error");
+        assert!(unknown.ends_with(
+            "message=Authorization%20could%20not%20be%20completed.%20Restart%20authorization."
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_authorize_query_detail_stays_out_of_public_responses() {
+        use axum::extract::FromRequestParts as _;
+        const SENTINEL: &str = "SENTINELvariant";
+        let (mut parts, ()) = axum::http::Request::builder()
+            .uri(format!(
+                "/api/v1/oauth/authorize?client_id=c&service_access_mode={SENTINEL}"
+            ))
+            .body(())
+            .unwrap()
+            .into_parts();
+        let Err(rejection) =
+            axum_extra::extract::Query::<AuthorizeQuery>::from_request_parts(&mut parts, &()).await
+        else {
+            panic!("an unknown service_access_mode must be rejected");
+        };
+        // The real rejection echoes the submitted value; responses must not.
+        assert!(
+            rejection.body_text().contains(SENTINEL),
+            "{}",
+            rejection.body_text()
+        );
+
+        let browser = authorize_query_rejected("https://app.example", true).expect("redirect");
+        let location = browser
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .expect("redirect location");
+        assert!(!location.contains(SENTINEL), "{location}");
+        assert!(location.starts_with("https://app.example/error?code=invalid_request&message="));
+
+        let api = authorize_query_rejected("https://app.example", false).expect_err("API error");
+        assert!(
+            matches!(&api, AppError::BadRequest(message) if !message.contains(SENTINEL)),
+            "{api:?}"
         );
     }
     include!("oauth_incremental_tests.rs");
