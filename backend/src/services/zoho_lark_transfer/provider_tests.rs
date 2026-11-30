@@ -1595,7 +1595,7 @@ async fn legacy_readiness_is_resource_local_and_never_discloses_ambiguous_receip
     let auth = test_utils::test_auth_user(&owner);
     let (pair, vendor, server) = mcp_fixture(&state, &owner).await;
     let mut drained = state.clone();
-    Arc::make_mut(&mut drained.config).zoho_lark_transfer_prerelease_drained = true;
+    drained.config.zoho_lark_transfer_prerelease_drained = true;
     for (folder, terminal) in [
         ("folder_ok", TransferState::Succeeded),
         ("folder_lost", TransferState::Uncertain),
