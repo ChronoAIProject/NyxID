@@ -62,14 +62,19 @@ pub struct Update {
     pub notifications: Option<crate::models::assistant_settings::NotificationPreferences>,
 }
 
-pub async fn update(db: &Database, user_id: &str, update: Update) -> AppResult<AssistantSettings> {
-    if update
-        .max_live_subagents
-        .is_some_and(|value| !(0..=MAX_LIVE_SUBAGENTS_LIMIT).contains(&value))
-    {
+/// The shared personal and organization live-specialist cap contract.
+pub fn validate_max_live_subagents(value: i32) -> AppResult<()> {
+    if !(0..=MAX_LIVE_SUBAGENTS_LIMIT).contains(&value) {
         return Err(AppError::ValidationError(format!(
             "max_live_subagents must be between 0 and {MAX_LIVE_SUBAGENTS_LIMIT}"
         )));
+    }
+    Ok(())
+}
+
+pub async fn update(db: &Database, user_id: &str, update: Update) -> AppResult<AssistantSettings> {
+    if let Some(value) = update.max_live_subagents {
+        validate_max_live_subagents(value)?;
     }
     if update
         .max_concurrent_subagent_turns

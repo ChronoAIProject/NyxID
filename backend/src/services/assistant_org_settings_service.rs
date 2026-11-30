@@ -5,16 +5,18 @@ use futures::TryStreamExt;
 use mongodb::{
     Database,
     bson::{self, doc},
+    options::ReturnDocument,
 };
 
 use super::{
-    assistant_settings_service as settings, assistant_team_service as team, org_agent_service,
-    org_service,
+    api_key_mutation_service as transactions, assistant_settings_service as settings,
+    assistant_team_service as team, org_agent_service, org_service,
 };
 use crate::{
     errors::{AppError, AppResult},
     models::{
         assistant_settings::{AssistantSettings, COLLECTION_NAME as SETTINGS},
+        org_membership::{COLLECTION_NAME as MEMBERSHIPS, OrgMembership, OrgRole},
         user::{COLLECTION_NAME as USERS, User},
     },
 };
@@ -156,35 +158,67 @@ pub async fn update(
     let id = uuid::Uuid::parse_str(org_id)
         .map_err(|_| missing())?
         .to_string();
-    let mut org = list(db, &actor.user_id)
-        .await?
-        .into_iter()
-        .find(|o| o.org_id == id)
-        .ok_or_else(missing)?;
-    if !org.can_edit {
-        return Err(AppError::Forbidden(
-            "Only organization Admins can change the organization's specialist limit".into(),
-        ));
-    }
-    let previous = org.max_live_subagents;
-    let after = settings::update(
-        db,
-        &id,
-        settings::Update {
-            max_live_subagents: Some(limit),
-            ..Default::default()
-        },
-    )
-    .await?;
-    org.max_live_subagents = after.max_live_subagents;
-    org.live_specialists = db
+    let mut session = db.client().start_session().await?;
+    let db_owned = db.clone();
+    let actor = actor.clone();
+    let (org, role) = session
+        .start_transaction()
+        .and_run2(async move |session| {
+            let db = &db_owned;
+            let operation: AppResult<_> = async {
+                let membership = db.collection::<OrgMembership>(MEMBERSHIPS)
+                    .find_one(doc! {"org_user_id":&id,"member_user_id":&actor.user_id,"revoked_at":null})
+                    .session(&mut *session).await?.ok_or_else(missing)?;
+                let org = db.collection::<User>(USERS)
+                    .find_one(doc! {"_id":&id,"user_type":"org","is_active":true})
+                    .session(&mut *session).await?.ok_or_else(missing)?;
+                if !membership.role.can_proxy() {
+                    return Err(missing());
+                }
+                if membership.role != OrgRole::Admin {
+                    return Err(AppError::Forbidden(
+                        "Only organization Admins can change the organization's specialist limit".into(),
+                    ));
+                }
+                settings::validate_max_live_subagents(limit)?;
+                let mut defaults = bson::to_document(&AssistantSettings::defaults(&id))
+                    .map_err(|_| AppError::Internal("Settings serialization failed".into()))?;
+                for key in ["_id", "max_live_subagents", "updated_at"] {
+                    defaults.remove(key);
+                }
+                let before = db.collection::<AssistantSettings>(SETTINGS)
+                    .find_one_and_update(doc! {"_id":&id}, doc! {
+                        "$set":{"max_live_subagents":limit,"updated_at":bson::DateTime::now()},
+                        "$setOnInsert":defaults
+                    })
+                    .upsert(true).return_document(ReturnDocument::Before)
+                    .session(&mut *session).await?;
+                let previous = before.map_or_else(
+                    || AssistantSettings::defaults(&id).max_live_subagents,
+                    |row| row.max_live_subagents,
+                );
+                if previous != limit {
+                    super::audit_service::log_actor_event_in_transaction(db, session, &actor,
+                        "assistant_org_settings_updated", serde_json::json!({
+                            "org_id":id,"max_live_subagents":limit,"previous_max_live_subagents":previous
+                        })).await?;
+                }
+                Ok((org, membership.role))
+            }.await;
+            transactions::transaction_result(operation)
+        })
+        .await.map_err(transactions::map_transaction_error)?;
+    let live_specialists = db
         .collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
-        .count_documents(team::live_specialists_filter(&id))
+        .count_documents(team::live_specialists_filter(&org.id))
         .await?;
-    if previous != after.max_live_subagents {
-        super::audit_service::log_actor_event(db.clone(), actor, "assistant_org_settings_updated", Some(serde_json::json!({
-            "org_id":id,"max_live_subagents":after.max_live_subagents,"previous_max_live_subagents":previous
-        }))).await?;
-    }
-    Ok(org)
+    Ok(OrganizationLimit {
+        name: organization_name(&org),
+        slug: org.slug.unwrap_or_else(|| org.id.clone()),
+        org_id: org.id,
+        role: role.as_str(),
+        can_edit: true,
+        live_specialists,
+        max_live_subagents: limit,
+    })
 }

@@ -511,3 +511,97 @@ async fn organization_limits_listing_sorts_names_and_counts_only_live_specialist
     );
     f.state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn organization_limits_atomic_audit_rollback_exact_previous_and_concurrent_writes() {
+    use crate::models::assistant_settings::{AssistantSettings, COLLECTION_NAME as SETTINGS};
+    use crate::services::audit_service::{self, AuditActor};
+    use futures::TryStreamExt;
+
+    let f = fixture("organization_limits_atomic").await;
+    let actor = AuditActor::from_auth_user(&test_auth_user(&f.admin));
+    let seeded = AssistantSettings {
+        max_live_subagents: 5,
+        ..AssistantSettings::defaults(&f.org)
+    };
+    f.state
+        .db
+        .collection(SETTINGS)
+        .insert_one(&seeded)
+        .await
+        .unwrap();
+    audit_service::log_actor_event(
+        f.state.db.clone(),
+        &actor,
+        "organization_limits_test_setup",
+        None,
+    )
+    .await
+    .unwrap();
+    let audit = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME);
+    let filter = doc! {"event_type":"assistant_org_settings_updated","user_id":&f.admin};
+    f.state.db.run_command(doc! {"collMod":crate::models::audit_log::COLLECTION_NAME,
+        "validator":{"event_type":{"$ne":"assistant_org_settings_updated"}},"validationLevel":"strict"}).await.unwrap();
+    assert!(put(&f, &f.admin, &f.org, 7).await.is_err());
+    let after_failure = f
+        .state
+        .db
+        .collection::<AssistantSettings>(SETTINGS)
+        .find_one(doc! {"_id":&f.org})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        bson::to_document(&after_failure).unwrap(),
+        bson::to_document(&seeded).unwrap()
+    );
+    assert_eq!(audit.count_documents(filter.clone()).await.unwrap(), 0);
+    f.state
+        .db
+        .run_command(doc! {"collMod":crate::models::audit_log::COLLECTION_NAME,"validator":{}})
+        .await
+        .unwrap();
+    let Json(saved) = put(&f, &f.admin, &f.org, 7).await.unwrap();
+    assert_eq!(saved.max_live_subagents, 7);
+    let event = audit.find_one(filter.clone()).await.unwrap().unwrap();
+    assert_eq!(
+        event
+            .get_document("event_data")
+            .unwrap()
+            .get_i32("previous_max_live_subagents")
+            .unwrap(),
+        5
+    );
+    let Json(unchanged) = put(&f, &f.admin, &f.org, 7).await.unwrap();
+    assert_eq!(unchanged.max_live_subagents, 7);
+    assert_eq!(audit.count_documents(filter.clone()).await.unwrap(), 1);
+    let (first, second) = tokio::join!(put(&f, &f.admin, &f.org, 9), put(&f, &f.admin, &f.org, 11));
+    assert_eq!(first.unwrap().0.max_live_subagents, 9);
+    assert_eq!(second.unwrap().0.max_live_subagents, 11);
+    let events: Vec<bson::Document> = audit
+        .find(filter)
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut edges: Vec<_> = events
+        .iter()
+        .map(|row| {
+            let data = row.get_document("event_data").unwrap();
+            (
+                data.get_i32("previous_max_live_subagents").unwrap(),
+                data.get_i32("max_live_subagents").unwrap(),
+            )
+        })
+        .collect();
+    edges.sort_unstable();
+    assert!(
+        edges == vec![(5, 7), (7, 9), (9, 11)] || edges == vec![(5, 7), (7, 11), (11, 9)],
+        "{edges:?}"
+    );
+    f.state.db.drop().await.unwrap();
+}
