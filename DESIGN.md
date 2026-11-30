@@ -444,31 +444,32 @@ operation editor's revision fence. Inner bars are suppressed when a viewport bar
 existing behavior requires it.
 
 `grouped-fields.tsx` retains the shared Form field IDs while placing labels,
-inputs and linked errors in row and footer slots. `GroupedDialog`,
-`GroupedSheet` and `GroupedPage` register dirty drafts for X, Escape, overlay,
-route navigation and browser unload. Each dialog isolates its save scope from
-a settings form behind it. A dialog that stays mounted under a URL-driven
-panel may explicitly retain that panel's search keys; changing only those keys
-preserves its draft. Other navigation retains the discard guard. A panel
-opened from a dialog that explicitly retains account panels takes the next
-overlay layer and returns focus to its opener on close. Immediate reviewed
-decisions retain their existing buttons and register only their acknowledgment
-draft. Dialogs always show Cancel (ghost/outline) and a primary action through
-`GroupedDialogActions` (or `GroupedFormBar dialog` for a coordinated edit).
-They never show Unsaved or Discard. Edit Save additionally requires a dirty
-form; Create can submit valid pristine defaults. Cancel follows the same
-discard guard as X, Escape and the overlay. Dirty-only bars are for inline
-drawer tabs/drill-ins, the Account Settings and NyxBot settings panels and
-machine settings sheets. Account Settings uses the same background for its
-header and body, segmented tabs, and one save bar outside the tab scroll
-viewports. Visited tabs remain mounted to preserve drafts, and tab changes
-retain them without a discard prompt. Studio `/settings` shares these grouped
-sections and reviewed saves; its page header and route remain intact. Display
-and privacy controls retain their immediate persistence. Persisted request
-retries stay explicit actions, available without a new draft; they preserve
-the existing acceptance, idempotency and revision checks. Light-theme
-destructive text uses the darker semantic red so field errors in footers meet
-4.5:1 contrast against the page background as well as cards.
+inputs and linked errors in row and footer slots. `GroupedDialog`, `GroupedSheet`
+and `GroupedPage` register dirty drafts for X, Escape, overlay, route navigation
+and browser unload. Each dialog isolates its save scope from a settings form
+behind it.
+A dialog that stays mounted under a URL-driven panel may explicitly retain that
+panel's search keys; changing only those keys preserves its draft. Other
+navigation retains the discard guard. A panel opened from a dialog that explicitly
+retains account panels takes the next overlay layer and returns focus to its
+opener on close.
+Immediate reviewed decisions retain their existing buttons and register
+only their acknowledgment draft. Dialogs always show Cancel (ghost/outline) and a
+primary action through `GroupedDialogActions` (or `GroupedFormBar dialog` for a
+coordinated edit). They never show Unsaved or Discard. Edit Save additionally requires
+a dirty form; Create can submit valid pristine defaults. Cancel follows the same
+discard guard as X, Escape and the overlay. Dirty-only bars are for inline drawer
+tabs/drill-ins, the Account Settings and NyxBot settings panels and machine
+settings sheets. Account Settings uses the same background for its header and
+body, segmented tabs, and one save bar outside the tab scroll viewports.
+Visited tabs remain mounted to preserve drafts, and tab changes retain them
+without a discard prompt. Studio `/settings` shares these grouped sections
+and reviewed saves; its page header and route remain intact. Display and
+privacy controls retain their immediate persistence. Persisted
+request retries stay explicit actions, available without a new draft;
+they preserve the existing acceptance, idempotency and revision checks.
+Light-theme destructive text uses the darker semantic red so field errors in
+footers meet 4.5:1 contrast against the page background as well as cards.
 
 Every edit Save first opens `Review changes`. Register a `changes()` describer
 with each form: compare its defaults with current values using an explicit
