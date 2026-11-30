@@ -86,6 +86,7 @@ pub(crate) const REFRESH_TOKEN_COOKIE_NAME: &str = "nyx_refresh_token";
 const WEB_CLIENT_KIND: &str = "web";
 const MOBILE_CLIENT_KIND: &str = "mobile";
 const TOKEN_CLIENT_KIND: &str = "token";
+const CLI_CLIENT_KIND: &str = "cli";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AuthClientMode {
@@ -301,6 +302,7 @@ pub(crate) fn resolve_auth_client_mode(
         }
         Some(client)
             if client.eq_ignore_ascii_case(MOBILE_CLIENT_KIND)
+                || client.eq_ignore_ascii_case(CLI_CLIENT_KIND)
                 || client.eq_ignore_ascii_case(TOKEN_CLIENT_KIND) =>
         {
             AuthClientMode::TokenClient
@@ -1404,6 +1406,20 @@ mod tests {
             resolve_auth_client_mode(&headers, Some("mobile")),
             AuthClientMode::TokenClient
         );
+    }
+
+    #[test]
+    fn explicit_cli_client_preserves_token_mode_with_injected_browser_headers() {
+        for client in ["cli", "CLI", " Cli "] {
+            for name in [header::ORIGIN, header::REFERER] {
+                let mut headers = HeaderMap::new();
+                headers.insert(name, "https://app.example.com".parse().unwrap());
+                assert_eq!(
+                    resolve_auth_client_mode(&headers, Some(client)),
+                    AuthClientMode::TokenClient
+                );
+            }
+        }
     }
 
     #[test]

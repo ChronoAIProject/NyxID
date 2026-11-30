@@ -127,6 +127,9 @@ async function logout(page: Page) {
 // Check both ends: Chromium must send the host's exact cookie, and the
 // receiving server must still accept it. Keep raw credentials out of failures.
 async function authenticatedCookie(page: Page, nyxUserId?: string) {
+  if (nyxUserId) {
+    await expect(page).not.toHaveURL(/\/(?:login|register)(?:[?#]|$)/);
+  }
   const url = new URL(nyxUserId ? profilePath : "/session", page.url());
   url.searchParams.set("e2e_session_check", randomBytes(8).toString("hex"));
   const name = nyxUserId ? sessionCookie : tenantSessionCookie;
@@ -202,8 +205,14 @@ test("parent-domain cookie collision and independent direct logout on sibling ho
     .toBe("production-session-again");
   const api = transport(context);
   for (const origin of [f.providerUrl, f.rpUrl]) {
-    expect((await api.get(origin + profilePath)).status()).toBe(401);
+    const response = await api.get(origin + profilePath);
+    expect(response.status()).toBe(401);
+    const cookies = response.headers()["set-cookie"] as unknown as string[];
+    expect(cookies.some((cookie) => cookie.startsWith("nyx_session=;")
+      && cookie.includes(`Domain=${f.site}`) && cookie.includes("Max-Age=0"))).toBe(true);
   }
+  await prod.goto(f.providerUrl + profilePath);
+  expect((await context.cookies()).some((cookie) => cookie.name === "nyx_session")).toBe(false);
 
   const signIn = async (page: Page, origin: string, user: typeof f.providerUser, id: string) => {
     await page.goto(origin + "/login?direct=true&enable_email=true&return_to=/services");
@@ -237,6 +246,58 @@ test("parent-domain cookie collision and independent direct logout on sibling ho
   await stage.reload();
   await expect.poll(() => who(stage)).toEqual({ status: 200, id: f.rpId });
   expect(await browserSessionCookie(context, f.rpUrl)).toEqual(newStageCookie);
+});
+
+test("sibling and CORS reads lose browser authority while explicit native tokens work", async ({ page, context }) => {
+  await page.goto(f.providerUrl + "/login?enable_email=true&return_to=/services");
+  await password(page, f.providerUser);
+  await expect.poll(() => who(page)).toEqual({ status: 200, id: f.providerId });
+  const api = transport(context);
+  for (const headers of [{ Origin: f.tenant }, { Referer: f.rpUrl + "/" }, { "Sec-Fetch-Site": "same-site" }]) {
+    expect((await api.get(f.providerUrl + profilePath, { headers })).status()).toBe(401);
+    expect((await api.get(f.providerUrl + profilePath, { headers: { ...headers, Authorization: `Bearer ${f.native.access_token}` } })).status()).toBe(200);
+  }
+  expect((await api.get(f.providerUrl + "/api/v1/ssh/fixture", {
+    headers: { Origin: f.tenant, Upgrade: "websocket" },
+  })).status()).toBe(403);
+  await page.goto(f.tenant);
+  const status = await page.evaluate(async (target) => (await fetch(target, { credentials: "include" })).status, f.providerUrl + profilePath);
+  expect(status).toBe(401);
+});
+
+test("external connector GET and form POST recover and clear the isolated Lax launch proof", async ({ page, context }) => {
+  await page.goto(f.providerUrl + "/login?enable_email=true&return_to=/services");
+  await password(page, f.providerUser);
+  await expect.poll(() => who(page)).toEqual({ status: 200, id: f.providerId });
+  const api = transport(context);
+  const launch = async () => {
+    const authorization = await page.evaluate(async (path) => {
+      const response = await fetch(path);
+      if (!response.ok) throw new Error(`Connector launch failed: ${response.status}`);
+      return (await response.json()).authorization_url as string;
+    }, `/api/v1/providers/${f.connectorProviderId}/connect/oauth`);
+    const url = new URL(authorization);
+    expect(url.searchParams.get("redirect_uri")).toBe(f.providerApi + "/api/v1/providers/callback");
+    const cookie = (await context.cookies(f.providerUrl)).find((cookie) => cookie.name.startsWith("__Host-nyx_connector_"));
+    expect(cookie).toMatchObject({ path: "/", httpOnly: true, secure: true, sameSite: "Lax", domain: new URL(f.providerUrl).hostname });
+    return url.searchParams.get("state")!;
+  };
+  const state = await launch();
+  const path = "/api/v1/providers/callback?" + new URLSearchParams({ error: "access_denied", state });
+  const bridge = await api.get(f.providerApi + path);
+  expect(bridge.status()).toBe(302);
+  expect(bridge.headers().location).toBe(f.providerUrl + path);
+  await page.goto(f.providerApi + path);
+  await expect(page).toHaveURL(/\/providers\/callback\?status=error/);
+  expect((await context.cookies(f.providerUrl)).some((cookie) => cookie.name.startsWith("__Host-nyx_connector_"))).toBe(false);
+
+  const postState = await launch();
+  const post = await api.post(f.providerApi + "/api/v1/providers/callback", { form: { error: "access_denied", state: postState } });
+  expect(post.status()).toBe(303);
+  expect(post.headers().location).toMatch(/\/api\/v1\/providers\/callback\/continuation\/[a-f0-9-]+\/resume$/);
+  await page.goto(post.headers().location);
+  await expect(page).toHaveURL(/\/providers\/callback\?status=error/);
+  expect((await context.cookies(f.providerUrl)).some((cookie) => cookie.name.startsWith("__Host-nyx_connector_"))).toBe(false);
 });
 
 test("isolated cutover, silent authorization, and native compatibility", async ({ page, context }) => {

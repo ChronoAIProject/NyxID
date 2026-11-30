@@ -1,5 +1,5 @@
 //! Enforce the browser host and preserve cookie names on incoming requests.
-use std::net::SocketAddr;
+use std::{collections::BTreeSet, net::SocketAddr};
 
 use axum::{
     body::Body,
@@ -133,6 +133,7 @@ fn transaction_cookie(name: &str) -> bool {
             | "nyx_social_invite"
             | "nyx_social_return_to"
     ) || name.starts_with("nyx_approval_")
+        || name.starts_with("nyx_connector_")
 }
 
 fn isolated_cookie(name: &str) -> bool {
@@ -171,10 +172,22 @@ pub(crate) fn read_cookie<'a>(
     }
 }
 
-fn filter_request_cookies(headers: &mut HeaderMap, frontend: bool, native_callback: bool) {
+fn filter_request_cookies(
+    headers: &mut HeaderMap,
+    frontend: bool,
+    native_callback: bool,
+    context_allowed: bool,
+) {
     let kept = cookie_pairs(headers)
         .filter(|(name, _)| {
-            !isolated_cookie(name)
+            !(frontend
+                && !context_allowed
+                && name.strip_prefix(PREFIX).is_some_and(|name| {
+                    name == "nyx_session"
+                        || name == "nyx_mfa_challenge"
+                        || name.starts_with("nyx_approval_")
+                }))
+                && !isolated_cookie(name)
                 && !matches!(*name, "nyx_access_token" | "nyx_refresh_token")
                 && (frontend
                     || name.strip_prefix(PREFIX).is_none_or(|name| {
@@ -215,6 +228,41 @@ pub(crate) fn require_frontend(
     Ok(())
 }
 
+fn append_unique_cookie(headers: &mut HeaderMap, cookie: HeaderValue) {
+    if !headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .any(|existing| existing == cookie)
+    {
+        headers.append(header::SET_COOKIE, cookie);
+    }
+}
+
+fn legacy_cleanup(
+    headers: &mut HeaderMap,
+    name: &str,
+    path: &str,
+    same_site: &str,
+    domains: &[String],
+) {
+    let mut paths = BTreeSet::from([path]);
+    if name == "nyx_refresh_token" {
+        paths.extend(["/", "/api/v1/auth/refresh"]);
+    }
+    for path in paths {
+        for domain in
+            std::iter::once(None).chain(domains.iter().map(|domain| Some(domain.as_str())))
+        {
+            let cleanup = crate::handlers::auth::build_cookie_with_same_site(
+                name, "", 0, path, true, domain, same_site,
+            );
+            if let Ok(cookie) = cleanup.parse() {
+                append_unique_cookie(headers, cookie);
+            }
+        }
+    }
+}
+
 fn translate_response_cookies(
     headers: &mut HeaderMap,
     frontend: bool,
@@ -227,11 +275,13 @@ fn translate_response_cookies(
         .cloned()
         .collect::<Vec<_>>();
     headers.remove(header::SET_COOKIE);
+    // Retain only the final write for each translated cookie, including clears.
+    let mut translated = std::collections::BTreeMap::new();
     for cookie in cookies {
         let Some((first, attributes)) =
             cookie.to_str().ok().and_then(|value| value.split_once(';'))
         else {
-            headers.append(header::SET_COOKIE, cookie);
+            append_unique_cookie(headers, cookie);
             continue;
         };
         let Some((name, value)) = first.split_once('=') else {
@@ -240,48 +290,94 @@ fn translate_response_cookies(
         let is_translated = isolated_cookie(name);
         let legacy_token = matches!(name, "nyx_access_token" | "nyx_refresh_token");
         if !is_translated && !legacy_token {
-            headers.append(header::SET_COOKIE, cookie);
+            append_unique_cookie(headers, cookie);
             continue;
         }
-        if is_translated && (frontend || (native && name.starts_with("nyx_social_"))) {
-            let attributes = attributes
-                .split(';')
-                .map(str::trim)
-                .filter(|part| {
-                    let part = part.to_ascii_lowercase();
-                    !(part.starts_with("path=") || part.starts_with("domain=") || part == "secure")
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            if let Ok(prefixed) = HeaderValue::from_str(&format!(
-                "{PREFIX}{name}={value}; {attributes}; Path=/; Secure"
-            )) {
-                headers.append(header::SET_COOKIE, prefixed);
-            }
-        }
         if frontend || (native && name.starts_with("nyx_social_")) {
-            let path = attributes
-                .split(';')
-                .map(str::trim)
-                .find_map(|part| part.strip_prefix("Path="))
-                .unwrap_or("/");
-            for domain in
-                std::iter::once(None).chain(domains.iter().map(|domain| Some(domain.as_str())))
-            {
-                if let Ok(cleanup) =
-                    crate::handlers::auth::clear_cookie(name, path, true, domain).parse()
-                {
-                    headers.append(header::SET_COOKIE, cleanup);
+            if is_translated {
+                let attributes = attributes
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|part| {
+                        let part = part.to_ascii_lowercase();
+                        !(part.starts_with("path=")
+                            || part.starts_with("domain=")
+                            || part == "secure")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                if let Ok(prefixed) = HeaderValue::from_str(&format!(
+                    "{PREFIX}{name}={value}; {attributes}; Path=/; Secure"
+                )) {
+                    translated.insert(name.to_owned(), prefixed);
                 }
             }
+            let attribute = |name: &str| {
+                attributes.split(';').map(str::trim).find_map(|part| {
+                    let (key, value) = part.split_once('=')?;
+                    key.eq_ignore_ascii_case(name).then_some(value)
+                })
+            };
+            legacy_cleanup(
+                headers,
+                name,
+                attribute("Path").unwrap_or("/"),
+                attribute("SameSite").unwrap_or("Lax"),
+                domains,
+            );
         }
     }
+    // Put translated cookies first, retaining the existing header ordering contract.
+    let cleanup = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    headers.remove(header::SET_COOKIE);
+    for cookie in translated.into_values().chain(cleanup) {
+        append_unique_cookie(headers, cookie);
+    }
+}
+
+fn provider_callback(path: &str) -> bool {
+    path == "/api/v1/providers/callback"
+        || (path.starts_with("/api/v1/providers/") && path.ends_with("/callback"))
+}
+
+fn navigation_entry(path: &str) -> bool {
+    path == "/oauth/authorize"
+        || (path.starts_with("/nodes/") && path.ends_with("/accept"))
+        || provider_callback(path)
+        || (path.starts_with("/api/v1/providers/callback/continuation/")
+            && path.ends_with("/resume"))
+        || path.starts_with("/api/v1/auth/social/")
+        || path.starts_with("/api/v1/auth/browser-sso/")
+}
+
+fn request_context_allowed(config: &AppConfig, headers: &HeaderMap) -> bool {
+    let origin_headers = if headers.contains_key(header::ORIGIN) {
+        header::ORIGIN
+    } else {
+        header::REFERER
+    };
+    headers.get_all(origin_headers).iter().all(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|value| Url::parse(value).ok())
+            .is_some_and(|url| config.frontend_origin_allowed(&url.origin().ascii_serialization()))
+    }) && headers
+        .get_all("sec-fetch-site")
+        .iter()
+        .all(|value| matches!(value.as_bytes(), b"same-origin" | b"none"))
 }
 
 fn sensitive_entry(path: &str) -> bool {
     path.starts_with("/api/v1/auth/browser-sso/")
         || path.starts_with("/api/v1/auth/social/")
         || path == "/oauth/authorize"
+        || provider_callback(path)
+        || path.starts_with("/api/v1/providers/callback/continuation/")
 }
 
 pub async fn middleware(
@@ -294,7 +390,8 @@ pub async fn middleware(
         .extensions()
         .get::<OriginalUri>()
         .map(|uri| &uri.0)
-        .unwrap_or_else(|| request.uri());
+        .unwrap_or_else(|| request.uri())
+        .clone();
     let path = uri.path();
     let authorize = path == "/oauth/authorize"
         && request.method() == Method::GET
@@ -328,7 +425,10 @@ pub async fn middleware(
     if !frontend
         && (api_origin.is_some() || (authorize && authority_matches(authority, &config.jwt_issuer)))
         && request.method() == Method::GET
-        && (authorize || standalone || (social && !native_start && !social_callback))
+        && (authorize
+            || standalone
+            || (social && !native_start && !social_callback)
+            || (config.browser_sso.isolated_cookies && provider_callback(path)))
     {
         let target = format!(
             "{}{}",
@@ -344,6 +444,8 @@ pub async fn middleware(
         && (path.starts_with("/api/v1/auth/browser-sso/")
             || path.starts_with("/api/v1/auth/approval/")
             || path == "/api/v1/auth/approval"
+            || (path.starts_with("/api/v1/providers/callback/continuation/")
+                && path.ends_with("/resume"))
             || matches!(
                 path,
                 "/api/v1/auth/device/poll-web"
@@ -367,7 +469,36 @@ pub async fn middleware(
                 origin.to_owned(),
             ));
     }
-    filter_request_cookies(request.headers_mut(), frontend, native_social);
+    let legacy = if frontend {
+        cookie_pairs(request.headers())
+            .filter_map(|(name, _)| {
+                matches!(
+                    name,
+                    "nyx_session" | "nyx_access_token" | "nyx_refresh_token"
+                )
+                .then_some(name.to_owned())
+            })
+            .collect::<BTreeSet<_>>()
+    } else {
+        BTreeSet::new()
+    };
+    let stale_logout = frontend
+        && request.method() == Method::POST
+        && path == "/api/v1/auth/logout"
+        && cookie_pairs(request.headers()).any(|(name, _)| name == SESSION_COOKIE);
+    let context_allowed = !frontend
+        || !matches!(
+            *request.method(),
+            Method::GET | Method::HEAD | Method::OPTIONS
+        )
+        || navigation_entry(path)
+        || request_context_allowed(config, request.headers());
+    filter_request_cookies(
+        request.headers_mut(),
+        frontend,
+        native_social,
+        context_allowed,
+    );
     let mut response = next.run(request).await;
     translate_response_cookies(
         response.headers_mut(),
@@ -375,6 +506,23 @@ pub async fn middleware(
         native_social,
         &config.browser_sso.cleanup_domains,
     );
+    for name in legacy {
+        legacy_cleanup(
+            response.headers_mut(),
+            &name,
+            "/",
+            "Lax",
+            &config.browser_sso.cleanup_domains,
+        );
+    }
+    if stale_logout && response.status() == StatusCode::UNAUTHORIZED {
+        append_unique_cookie(
+            response.headers_mut(),
+            crate::handlers::auth::clear_cookie(SESSION_COOKIE, "/", true, None)
+                .parse()
+                .expect("fixed cookie"),
+        );
+    }
     if sensitive {
         private_response(response)
     } else {
@@ -400,6 +548,199 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
+    fn translation_uses_last_write_and_unique_cleanup_with_same_site_and_refresh_paths() {
+        let mut headers = HeaderMap::new();
+        for value in [
+            "nyx_social_return_to=; Max-Age=0; Path=/; SameSite=None; HttpOnly; Secure",
+            "nyx_social_return_to=; Max-Age=0; Path=/; SameSite=None; HttpOnly; Secure",
+            "nyx_social_return_to=destination; Max-Age=600; Path=/api/v1/auth/social; SameSite=Lax; HttpOnly; Secure",
+            "nyx_refresh_token=; Max-Age=0; Path=/api/v1/auth/refresh; SameSite=None; Secure",
+            "nyx_connector_0123456789abcdef01234567=proof; Max-Age=600; Path=/api/v1/providers/callback; SameSite=Lax; HttpOnly; Secure; Domain=.example.test",
+        ] {
+            headers.append(header::SET_COOKIE, value.parse().unwrap());
+        }
+        translate_response_cookies(
+            &mut headers,
+            true,
+            false,
+            &[".example.test".into(), ".example.test".into()],
+        );
+        let cookies = headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(cookies.len(), cookies.iter().collect::<BTreeSet<_>>().len());
+        let translated = cookies
+            .iter()
+            .filter(|value| value.starts_with("__Host-nyx_social_return_to="))
+            .collect::<Vec<_>>();
+        assert_eq!(translated.len(), 1);
+        assert!(translated[0].starts_with("__Host-nyx_social_return_to=destination;"));
+        assert!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with("nyx_social_return_to=;")
+                    && cookie.contains("SameSite=None")
+                    && cookie.contains("Secure"))
+        );
+        for path in ["Path=/;", "Path=/api/v1/auth/refresh;"] {
+            assert!(
+                cookies
+                    .iter()
+                    .any(|cookie| cookie.starts_with("nyx_refresh_token=;")
+                        && cookie.contains(path)
+                        && cookie.contains("SameSite=None"))
+            );
+        }
+        let connector = cookies
+            .iter()
+            .find(|cookie| cookie.starts_with("__Host-nyx_connector_"))
+            .unwrap();
+        assert!(
+            connector.contains("Path=/;")
+                && connector.contains("Secure")
+                && connector.contains("Max-Age=600")
+                && !connector.contains("Domain=")
+        );
+    }
+
+    #[tokio::test]
+    async fn sibling_reads_strip_ambient_authority_and_preserve_explicit_credentials() {
+        let mut state = crate::test_utils::test_app_state_no_db().await;
+        state.config.browser_sso.isolated_cookies = true;
+        state.config.frontend_url = "https://browser.example.test".into();
+        state.config.base_url = "https://api.example.test".into();
+        state.config.browser_sso.cleanup_domains = vec![".example.test".into()];
+        let app = Router::new()
+            .route(
+                "/api/v1/users/me",
+                axum::routing::get(|headers: HeaderMap| async move {
+                    if read_cookie(&headers, "nyx_session", true).is_some() {
+                        StatusCode::OK
+                    } else if headers.contains_key(header::AUTHORIZATION)
+                        || headers.contains_key("x-api-key")
+                    {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::UNAUTHORIZED
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/auth/logout",
+                axum::routing::post(|| async { StatusCode::UNAUTHORIZED }),
+            )
+            .route(
+                "/api/v1/providers/callback",
+                axum::routing::get(|| async {}),
+            )
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                super::middleware,
+            ))
+            .layer(middleware::from_fn_with_state(
+                state,
+                crate::mw::csrf::browser_csrf_middleware,
+            ));
+        for (name, value) in [
+            ("origin", "https://tenant.example.test"),
+            ("referer", "https://tenant.example.test/page"),
+            ("sec-fetch-site", "same-site"),
+            ("sec-fetch-site", "cross-site"),
+        ] {
+            for credential in [
+                None,
+                Some(header::AUTHORIZATION.as_str()),
+                Some("x-api-key"),
+            ] {
+                let mut request = Request::builder().uri("/api/v1/users/me").header(header::HOST, "browser.example.test")
+                    .header(name, value).header(header::COOKIE, "nyx_session=legacy; __Host-nyx_session=proof; __Host-nyx_mfa_challenge=mfa; __Host-nyx_approval_id=approval");
+                if let Some(credential) = credential {
+                    request = request.header(credential, "explicit-credential");
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    if credential.is_some() {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::UNAUTHORIZED
+                    }
+                );
+                assert!(
+                    response
+                        .headers()
+                        .get_all(header::SET_COOKIE)
+                        .iter()
+                        .any(|value| value.to_str().unwrap().contains("Domain=.example.test"))
+                );
+            }
+        }
+        for cookie in [
+            "__Host-nyx_session=stale",
+            "__Host-nyx_session=one; __Host-nyx_session=two",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/auth/logout")
+                        .header(header::HOST, "browser.example.test")
+                        .header(header::ORIGIN, "https://browser.example.test")
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(
+                response.headers()[header::SET_COOKIE]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("__Host-nyx_session=;")
+            );
+        }
+        for query in [
+            "code=test%2Bcode&state=a%2Fb",
+            "error=access_denied&state=a%2Fb",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/providers/callback?{query}"))
+                        .header(header::HOST, "api.example.test")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FOUND);
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                format!("https://browser.example.test/api/v1/providers/callback?{query}")
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            "nyx_connector_abc=legacy; __Host-nyx_connector_abc=proof; other=keep"
+                .parse()
+                .unwrap(),
+        );
+        filter_request_cookies(&mut headers, false, false, true);
+        assert_eq!(headers[header::COOKIE], "other=keep");
+    }
+
+    #[test]
     fn prefixed_reader_ignores_legacy_and_duplicates_and_preserves_apple_policy() {
         let mut headers = HeaderMap::new();
         headers.append(
@@ -414,7 +755,7 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        filter_request_cookies(&mut headers, true, false);
+        filter_request_cookies(&mut headers, true, false, true);
         assert!(
             !headers[header::COOKIE]
                 .to_str()
@@ -434,7 +775,7 @@ mod tests {
         );
         assert_eq!(read_cookie(&headers, "nyx_social_nonce", false), None);
         let mut native = headers.clone();
-        filter_request_cookies(&mut native, false, true);
+        filter_request_cookies(&mut native, false, true, true);
         assert_eq!(native[header::COOKIE], "__Host-nyx_social_nonce=nonce");
 
         headers.append(

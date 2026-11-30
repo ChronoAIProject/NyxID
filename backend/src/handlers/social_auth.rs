@@ -1731,27 +1731,6 @@ fn is_trusted_return_to(frontend_url: &str, backend_url: &str, return_to: &str) 
     return_to.starts_with(&format!("{frontend}/")) || return_to.starts_with(&format!("{backend}/"))
 }
 
-/// Extract a cookie value by name from the request headers.
-///
-/// HTTP/2 can split cookies across several fields (RFC 9113, section 8.2.3).
-pub(crate) fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find_map(|cookie_header| {
-            cookie_header.split(';').find_map(|pair| {
-                let pair = pair.trim();
-                let (key, value) = pair.split_once('=')?;
-                if key.trim() == name {
-                    Some(value.trim().to_string())
-                } else {
-                    None
-                }
-            })
-        })
-}
-
 fn social_cookie(
     headers: &HeaderMap,
     name: &str,
@@ -2449,7 +2428,7 @@ mod tests {
         headers.append(header::COOKIE, "nyx_social_state=state".parse().unwrap());
         headers.append(header::COOKIE, "nyx_social_invite=invite".parse().unwrap());
         assert_eq!(
-            extract_cookie_value(&headers, SOCIAL_INVITE_COOKIE).as_deref(),
+            crate::mw::browser_cookies::read_cookie(&headers, SOCIAL_INVITE_COOKIE, false),
             Some("invite")
         );
     }

@@ -624,7 +624,17 @@ pub async fn approve(
         service::retry_decision(&state.db, &row).await?;
         return Err(error);
     }
-    Ok(private(Decision { ok: true }))
+    let (mut headers, body) = private(Decision { ok: true });
+    super::auth::append_set_cookie(
+        &mut headers,
+        super::auth::clear_cookie(
+            &cookie_name(&id),
+            "/",
+            state.config.use_secure_cookies(),
+            state.config.cookie_domain(),
+        ),
+    )?;
+    Ok((headers, body))
 }
 pub async fn deny(
     State(state): State<AppState>,
@@ -671,7 +681,17 @@ pub async fn deny(
         service::retry_decision(&state.db, &row).await?;
         return Err(error);
     }
-    Ok(private(Decision { ok: true }))
+    let (mut headers, body) = private(Decision { ok: true });
+    super::auth::append_set_cookie(
+        &mut headers,
+        super::auth::clear_cookie(
+            &cookie_name(&id),
+            "/",
+            state.config.use_secure_cookies(),
+            state.config.cookie_domain(),
+        ),
+    )?;
+    Ok((headers, body))
 }
 pub async fn cancel(
     State(state): State<AppState>,

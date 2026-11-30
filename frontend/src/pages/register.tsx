@@ -6,14 +6,19 @@ import { useAuthStore } from "@/stores/auth-store";
 
 export function RegisterPage() {
   const mfaRequired = useAuthStore((s) => s.mfaRequired);
+  const mfaToken = useAuthStore((s) => s.mfaToken);
   const user = useAuthStore((s) => s.user);
   const isLoading = useAuthStore((s) => s.isLoading);
   const params = new URLSearchParams(window.location.search);
   const returnTo = params.get("return_to") ?? undefined;
   const inviteCode = params.get("code") ?? undefined;
+  const cookieMfaRequired =
+    params.get("mfa") === "required" || (mfaRequired && !mfaToken);
 
-  if (mfaRequired) {
-    return <MfaVerifyForm returnTo={returnTo} />;
+  if (mfaRequired || cookieMfaRequired) {
+    return (
+      <MfaVerifyForm returnTo={returnTo} cookieChallenge={cookieMfaRequired} />
+    );
   }
 
   const confirmation = params.get("confirm_name");

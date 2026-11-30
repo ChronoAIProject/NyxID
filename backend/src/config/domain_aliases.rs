@@ -122,6 +122,11 @@ impl AppConfig {
     }
     pub fn frontend_origin_allowed(&self, origin: &str) -> bool {
         self.accepted_frontend_urls()
+            .take(if self.browser_sso.isolated_cookies {
+                1
+            } else {
+                usize::MAX
+            })
             .any(|s| url::Url::parse(s).is_ok_and(|u| u.origin().ascii_serialization() == origin))
     }
     /// Exact origin/prefix boundary; never accepts lookalike hosts or URL credentials.
@@ -152,15 +157,71 @@ impl AppConfig {
                 .all(|(a, b)| self.same_base_url(a, b))
     }
     pub fn trusted_return_to(&self, value: &str) -> bool {
+        if value.contains('\\') {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(value) else {
+            return false;
+        };
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return false;
+        }
         self.accepted_frontend_urls()
+            .take(if self.browser_sso.isolated_cookies {
+                1
+            } else {
+                usize::MAX
+            })
             .chain(self.accepted_base_urls())
-            .any(|s| value.starts_with(&format!("{}/", s.trim_end_matches('/'))))
+            .any(|s| {
+                url::Url::parse(s).is_ok_and(|allowed| allowed.origin() == parsed.origin())
+                    && value.starts_with(&format!("{}/", s.trim_end_matches('/')))
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_browser_origin_and_return_urls_reject_aliases_and_parser_bypasses() {
+        let mut config = crate::test_utils::test_app_config();
+        config.frontend_url = "https://nyxid.example/".into();
+        config.base_url = "https://api.nyxid.example".into();
+        config.domain_aliases.frontend_urls = vec!["https://tenant.nyxid.example".into()];
+        config.domain_aliases.base_urls = vec!["https://old-api.nyxid.example".into()];
+        for isolated in [false, true] {
+            config.browser_sso.isolated_cookies = isolated;
+            assert!(config.frontend_origin_allowed("https://nyxid.example"));
+            assert_eq!(
+                config.frontend_origin_allowed("https://tenant.nyxid.example"),
+                !isolated
+            );
+            assert_eq!(
+                config.trusted_return_to("https://tenant.nyxid.example/home"),
+                !isolated
+            );
+            for allowed in [
+                "https://nyxid.example/home",
+                "https://api.nyxid.example/home",
+                "https://old-api.nyxid.example/home",
+            ] {
+                assert!(config.trusted_return_to(allowed), "{allowed}");
+            }
+            for bad in [
+                r"https://nyxid.example/\evil.example/home",
+                r"https://nyxid.example\@evil.example/home",
+                "https://nyxid.example@evil.example/home",
+                "https://user:pass@nyxid.example/home",
+                "https://nyxid.example.evil/home",
+                "https://nyxid.example:444/home",
+                "//nyxid.example/home",
+            ] {
+                assert!(!config.trusted_return_to(bad), "{bad}");
+            }
+        }
+    }
 
     #[test]
     fn domain_alias_origins_are_explicit_https_origins() {

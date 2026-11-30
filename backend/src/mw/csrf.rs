@@ -86,6 +86,9 @@ fn allowed_origins(
 }
 
 fn trusted_browser_origins(config: &AppConfig) -> BTreeSet<String> {
+    if config.browser_sso.isolated_cookies {
+        return parse_origin(&config.frontend_url).into_iter().collect();
+    }
     let mut allowed = allowed_origins(
         &config.frontend_url,
         &config.base_url,
@@ -131,10 +134,11 @@ pub(crate) fn check_proxy_navigation(
             })
         })
     } else {
-        headers
-            .get_all("sec-fetch-site")
-            .iter()
-            .all(|value| matches!(value.as_bytes(), b"none" | b"same-site" | b"same-origin"))
+        (!config.browser_sso.isolated_cookies || headers.contains_key("sec-fetch-site"))
+            && headers.get_all("sec-fetch-site").iter().all(|value| {
+                matches!(value.as_bytes(), b"none" | b"same-origin")
+                    || (!config.browser_sso.isolated_cookies && value == "same-site")
+            })
     };
     if trusted {
         Ok(())
@@ -148,7 +152,10 @@ pub async fn browser_csrf_middleware(
     request: Request<Body>,
     next: Next,
 ) -> Result<Response, AppError> {
-    if !is_unsafe_method(request.method()) || is_provider_callback_path(request.uri().path()) {
+    let upgrade = request.headers().contains_key(header::UPGRADE);
+    if (!is_unsafe_method(request.method()) && !upgrade)
+        || (!upgrade && is_provider_callback_path(request.uri().path()))
+    {
         return Ok(next.run(request).await);
     }
 
@@ -159,6 +166,19 @@ pub async fn browser_csrf_middleware(
     // clients on different domains) to call the proxy with Bearer tokens.
     if !has_browser_auth_cookie(request.headers(), state.config.browser_sso.isolated_cookies) {
         return Ok(next.run(request).await);
+    }
+
+    if upgrade {
+        let mut origins = request.headers().get_all(header::ORIGIN).iter();
+        let allowed = trusted_browser_origins(&state.config);
+        if !origins
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|origin| allowed.contains(origin))
+            || origins.next().is_some()
+        {
+            return Err(AppError::Forbidden("Cross-site request blocked".into()));
+        }
     }
 
     if !state.config.browser_sso.isolated_cookies && !looks_like_browser_request(request.headers())
@@ -173,10 +193,14 @@ pub async fn browser_csrf_middleware(
         let headers = request.headers();
         if state.config.browser_sso.isolated_cookies
             && request.method() == Method::POST
-            && matches!(
+            && (matches!(
                 request.uri().path(),
                 "/oauth/authorize/decision" | "/oauth/authorize/incremental/decision"
-            )
+            ) || (request
+                .uri()
+                .path()
+                .starts_with("/api/v1/providers/callback/continuation/")
+                && request.uri().path().ends_with("/confirm")))
             && headers
                 .get("sec-fetch-site")
                 .is_some_and(|value| value == "same-origin")
@@ -224,9 +248,126 @@ pub async fn browser_csrf_middleware(
     ))
 }
 
+/// Session-authenticated upgrades also enforce Origin at the handler boundary.
+pub(crate) fn check_websocket_origin(
+    config: &AppConfig,
+    auth_method: &AuthMethod,
+    headers: &HeaderMap,
+) -> Result<(), AppError> {
+    if *auth_method != AuthMethod::Session {
+        return Ok(());
+    }
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if origins
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|origin| config.frontend_origin_allowed(origin))
+        && origins.next().is_none()
+    {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden("Cross-site request blocked".into()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn isolated_upgrades_and_continuation_forms_enforce_exact_browser_origin() {
+        use tower::ServiceExt;
+        let mut state = crate::test_utils::test_app_state_no_db().await;
+        state.config.browser_sso.isolated_cookies = true;
+        state.config.frontend_url = "https://nyxid.example".into();
+        state.config.csrf_trusted_origins = vec!["https://tenant.nyxid.example".into()];
+        let path = "/api/v1/providers/callback/continuation/id/confirm";
+        let app = axum::Router::new()
+            .route("/ws", axum::routing::get(|| async {}))
+            .route(path, axum::routing::post(|| async {}))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                browser_csrf_middleware,
+            ));
+        for origin in [
+            None,
+            Some("https://tenant.nyxid.example"),
+            Some("https://nyxid.example"),
+        ] {
+            let mut request = Request::builder()
+                .uri("/ws")
+                .header(header::UPGRADE, "websocket")
+                .header(header::COOKIE, "__Host-nyx_session=proof");
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status().is_success(),
+                origin == Some("https://nyxid.example")
+            );
+        }
+        for site in ["same-origin", "same-site", "cross-site"] {
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::COOKIE, "__Host-nyx_session=proof")
+                .header(header::ORIGIN, "null")
+                .header("sec-fetch-site", site)
+                .header("sec-fetch-mode", "navigate")
+                .header("sec-fetch-dest", "document")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone()
+                    .oneshot(request)
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success(),
+                site == "same-origin"
+            );
+        }
+        for origin in [
+            None,
+            Some("https://tenant.nyxid.example"),
+            Some("https://nyxid.example"),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(origin) = origin {
+                headers.insert(header::ORIGIN, origin.parse().unwrap());
+            }
+            assert_eq!(
+                check_websocket_origin(&state.config, &AuthMethod::Session, &headers).is_ok(),
+                origin == Some("https://nyxid.example")
+            );
+            assert!(check_websocket_origin(&state.config, &AuthMethod::ApiKey, &headers).is_ok());
+        }
+        for (name, value) in [
+            ("origin", "https://tenant.nyxid.example"),
+            ("referer", "https://tenant.nyxid.example/home"),
+            ("sec-fetch-site", "same-site"),
+        ] {
+            let request = Request::builder()
+                .header(name, value)
+                .body(Body::empty())
+                .unwrap();
+            assert!(check_proxy_navigation(&state.config, &AuthMethod::Session, &request).is_err());
+        }
+        let request = Request::new(Body::empty());
+        assert!(check_proxy_navigation(&state.config, &AuthMethod::Session, &request).is_err());
+        for site in ["none", "same-origin"] {
+            let request = Request::builder()
+                .header("sec-fetch-site", site)
+                .body(Body::empty())
+                .unwrap();
+            assert!(check_proxy_navigation(&state.config, &AuthMethod::Session, &request).is_ok());
+        }
+    }
 
     #[tokio::test]
     async fn domain_alias_csrf_only_trusts_explicit_browser_origins() {

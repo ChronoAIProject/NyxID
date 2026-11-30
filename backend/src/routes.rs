@@ -974,6 +974,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::user_tokens::preview_connector_continuation),
         )
         .route(
+            "/callback/continuation/{id}/resume",
+            get(handlers::user_tokens::resume_connector_continuation),
+        )
+        .route(
             "/callback/continuation/{id}/confirm",
             post(handlers::user_tokens::confirm_connector_continuation),
         )

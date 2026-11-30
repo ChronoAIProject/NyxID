@@ -208,6 +208,7 @@ try {
   Object.assign(providerEnv, {
     APPLE_CLIENT_ID: "test.nyxid.synthetic", APPLE_TEAM_ID: "FIXTURE001",
     APPLE_KEY_ID: "FIXTURE002", APPLE_PRIVATE_KEY_PATH: appleKey,
+    CORS_ALLOWED_ORIGINS: tenant,
   });
   const rpEnv = deployment("rp", rpUrl, rpApi, rpApi, rpPort, rpInternal);
 
@@ -289,6 +290,7 @@ try {
     "Serving startup retires the same legacy browser digest while preserving the session lifetime");
 
   Object.assign(rpEnv, { BROWSER_COOKIE_ISOLATION: "true", SSO_UPSTREAM_ISSUER: providerIssuer,
+    BROWSER_LEGACY_COOKIE_DOMAINS: site,
     SSO_UPSTREAM_BROWSER_ORIGIN: providerUrl, SSO_UPSTREAM_CA_FILE: ca,
     SSO_STATUS_MAX_AGE_SECS: "1", SSO_CLIENT_ID: clientId, SSO_CLIENT_SECRET: secret });
   let rp = startBackend("rp", rpEnv);
@@ -409,11 +411,19 @@ try {
   }
 
   const fixtureFile = join(scratch, "fixture.json");
+  const connectorReply = await api(providerPort, providerHost, "/api/v1/providers", "POST", {
+    name: "Isolated connector fixture", slug: `isolated-connector-${id}`, provider_type: "oauth2",
+    credential_mode: "admin", authorization_url: "https://connector.example.test/authorize",
+    token_url: "https://connector.example.test/token", client_id: "fixture-client",
+    client_secret: password(), default_scopes: ["read"], supports_pkce: true,
+  }, { Authorization: `Bearer ${native.access_token}` });
+  assert.equal(connectorReply.status, 200);
+  const connectorProviderId = (await connectorReply.json()).id;
   writeFileSync(fixtureFile, JSON.stringify({ providerUrl, providerIssuer, providerApi, rpUrl, rpApi,
     providerUser, rpUser, providerId, rpId, rpAdminId, legacyCookie, native, tenant, secondTenant,
     clientId, secret, spki, site, outage, certificate: ca, controlPort, controlKey,
     unenrolled, mfaProvider, mfaLocalId, mfaRecovery: recoveryCodes[0], adminAccess: adminTokens.access_token,
-    providerAdminAccess }), { mode: 0o600 });
+    providerAdminAccess, connectorProviderId }), { mode: 0o600 });
   const playwright = spawn(process.execPath, [join(frontend, "node_modules/@playwright/test/cli.js"),
     "test", "--config", "playwright.browser-sso.config.ts", ...process.argv.slice(2)], {
     cwd: frontend, env: { ...process.env, NYXID_SSO_FIXTURE_FILE: fixtureFile }, stdio: "inherit",

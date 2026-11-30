@@ -70,10 +70,10 @@ pub async fn callback(
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     let (Ok(Query(query)), Some(binding)) = (query, browser_binding(&headers)) else {
-        return Ok(Redirect::to("/login?browser_sso_error=invalid").into_response());
+        return invalid_callback();
     };
     if query.state.len() != 64 {
-        return Ok(Redirect::to("/login?browser_sso_error=invalid").into_response());
+        return invalid_callback();
     }
     let txn = match rp::consume(&state, &query.state, binding).await {
         Ok(txn) => txn,
@@ -82,7 +82,7 @@ pub async fn callback(
                 reason = error.error_key(),
                 "Browser SSO transaction rejected"
             );
-            return Ok(Redirect::to("/login?browser_sso_error=invalid").into_response());
+            return invalid_callback();
         }
     };
     let result = match query.code.as_deref() {
@@ -103,6 +103,15 @@ pub async fn callback(
             Redirect::to(message).into_response()
         }
     };
+    append_set_cookie(
+        response.headers_mut(),
+        clear_cookie(BINDING_COOKIE, "/", true, None),
+    )?;
+    Ok(response)
+}
+
+fn invalid_callback() -> AppResult<Response> {
+    let mut response = Redirect::to("/login?browser_sso_error=invalid").into_response();
     append_set_cookie(
         response.headers_mut(),
         clear_cookie(BINDING_COOKIE, "/", true, None),
@@ -211,4 +220,50 @@ pub async fn status(
             Err(error) => error.into_response(),
         };
     crate::mw::browser_cookies::private_response(response)
+}
+
+#[cfg(test)]
+mod cookie_cleanup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_browser_sso_callbacks_clear_even_malformed_or_duplicate_bindings() {
+        let mut state = crate::test_utils::test_app_state_no_db().await;
+        state.config.browser_sso.upstream = Some(crate::config::browser_sso::Upstream {
+            issuer: "https://issuer.example".into(),
+            browser_origin: url::Url::parse("https://issuer.example").unwrap(),
+            client_id: uuid::Uuid::new_v4().to_string(),
+            client_secret: Zeroizing::new("secret".into()),
+            status_max_age_secs: 300,
+            http: reqwest::Client::new(),
+        });
+        for cookie in [
+            "",
+            "__Host-nyx_browser_sso=malformed",
+            "__Host-nyx_browser_sso=one; __Host-nyx_browser_sso=two",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
+            let response = callback(
+                State(state.clone()),
+                ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+                headers,
+                Ok(Query(CallbackQuery {
+                    state: "invalid".into(),
+                    code: None,
+                    error: None,
+                })),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                response.headers()[axum::http::header::LOCATION],
+                "/login?browser_sso_error=invalid"
+            );
+            let cookie = response.headers()[axum::http::header::SET_COOKIE]
+                .to_str()
+                .unwrap();
+            assert!(cookie.starts_with("__Host-nyx_browser_sso=;") && cookie.contains("Max-Age=0"));
+        }
+    }
 }

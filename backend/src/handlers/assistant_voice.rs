@@ -89,7 +89,7 @@ pub async fn control(
     Json(body): Json<ControlRequest>,
 ) -> AppResult<Json<SessionResponse>> {
     super::login_client_context::require_first_party_human(&auth)?;
-    require_origin(&state, &headers)?;
+    require_origin(&state, &auth.auth_method, &headers)?;
     crate::services::voice::application::control(&state, &auth, id, sid, body)
         .await
         .map(Json)
@@ -234,18 +234,25 @@ fn call_has_capacity(running: u64, owner_limit: u32) -> bool {
     running < u64::from(owner_limit.clamp(1, 3))
 }
 
-fn require_origin(state: &AppState, headers: &axum::http::HeaderMap) -> AppResult<()> {
+fn require_origin(
+    state: &AppState,
+    auth_method: &crate::mw::auth::AuthMethod,
+    headers: &axum::http::HeaderMap,
+) -> AppResult<()> {
     let origin = headers
         .get(axum::http::header::ORIGIN)
         .and_then(|h| h.to_str().ok())
         .ok_or_else(|| {
             crate::errors::AppError::Forbidden("Voice requires a trusted browser origin".into())
         })?;
+    let isolated_session = *auth_method == crate::mw::auth::AuthMethod::Session
+        && state.config.browser_sso.isolated_cookies;
     let trusted = std::iter::once(&state.config.frontend_url)
         .chain(std::iter::once(&state.config.base_url))
         .chain(state.config.cors_allowed_origins.iter())
         .chain(state.config.domain_aliases.frontend_urls.iter())
         .chain(state.config.domain_aliases.base_urls.iter())
+        .take(if isolated_session { 1 } else { usize::MAX })
         .any(|s| url::Url::parse(s).is_ok_and(|u| u.origin().ascii_serialization() == origin));
     if !trusted {
         return Err(crate::errors::AppError::Forbidden(
@@ -318,14 +325,38 @@ mod tests {
 #[cfg(test)]
 mod domain_alias_tests {
     #[tokio::test]
+    async fn isolated_voice_sessions_trust_only_the_frontend_while_tokens_keep_cors() {
+        use crate::mw::auth::AuthMethod;
+        let mut state = crate::test_utils::test_app_state_no_db().await;
+        state.config.browser_sso.isolated_cookies = true;
+        state.config.frontend_url = "https://browser.example".into();
+        state.config.cors_allowed_origins = vec!["https://tenant.example".into()];
+        let mut headers = axum::http::HeaderMap::new();
+        for origin in ["https://browser.example", "https://tenant.example"] {
+            headers.insert("origin", origin.parse().unwrap());
+            assert_eq!(
+                super::require_origin(&state, &AuthMethod::Session, &headers).is_ok(),
+                origin == "https://browser.example"
+            );
+            assert!(super::require_origin(&state, &AuthMethod::AccessToken, &headers).is_ok());
+            assert!(super::require_origin(&state, &AuthMethod::ApiKey, &headers).is_ok());
+        }
+    }
+    #[tokio::test]
     async fn domain_alias_browser_origin_gate_is_opt_in() {
         let mut state = crate::test_utils::test_app_state_no_db().await;
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("origin", "https://old.example".parse().unwrap());
-        assert!(super::require_origin(&state, &headers).is_err());
+        assert!(
+            super::require_origin(&state, &crate::mw::auth::AuthMethod::Session, &headers).is_err()
+        );
         state.config.domain_aliases.frontend_urls = vec!["https://old.example".into()];
-        assert!(super::require_origin(&state, &headers).is_ok());
+        assert!(
+            super::require_origin(&state, &crate::mw::auth::AuthMethod::Session, &headers).is_ok()
+        );
         headers.insert("origin", "https://old.example.evil".parse().unwrap());
-        assert!(super::require_origin(&state, &headers).is_err());
+        assert!(
+            super::require_origin(&state, &crate::mw::auth::AuthMethod::Session, &headers).is_err()
+        );
     }
 }
