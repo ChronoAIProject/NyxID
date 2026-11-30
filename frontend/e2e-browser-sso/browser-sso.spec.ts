@@ -9,10 +9,18 @@ const logoutPath = "/api/v1/auth/logout";
 const sessionCookie = "__Host-nyx_session";
 const tenantSessionCookie = "__Host-tenant_session";
 
-async function password(page: Page, user: { email: string; password: string }) {
+async function password(
+  page: Page,
+  user: { email: string; password: string },
+  options: { waitForNavigation?: boolean } = {},
+) {
+  const login = new URL(page.url());
   await page.locator("input[type=email]").fill(user.email);
   await page.locator("input[type=password]").fill(user.password);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  if (options.waitForNavigation !== false) {
+    await page.waitForURL((url) => url.origin !== login.origin || url.pathname !== login.pathname);
+  }
 }
 
 async function consent(page: Page) {
@@ -21,10 +29,15 @@ async function consent(page: Page) {
 
 async function who(page: Page) {
   try {
-    return await page.evaluate(async (path) => {
+    const result = await page.evaluate(async (path) => {
       const response = await fetch(path, { cache: "no-store" });
       return { status: response.status, id: response.ok ? (await response.json()).id : null };
     }, profilePath);
+    // Cookie issuance can precede the login page's full-document redirect.
+    if (result.status === 200 && new URL(page.url()).pathname === "/login") {
+      return { status: 0, id: null };
+    }
+    return result;
   } catch (error) {
     if (String(error).includes("Execution context was destroyed")) return { status: 0, id: null };
     throw error;
@@ -251,6 +264,7 @@ test("parent-domain cookie collision and independent direct logout on sibling ho
 test("sibling and CORS reads lose browser authority while explicit native tokens work", async ({ page, context }) => {
   await page.goto(f.providerUrl + "/login?enable_email=true&return_to=/services");
   await password(page, f.providerUser);
+  await page.waitForURL(f.providerUrl + "/services");
   await expect.poll(() => who(page)).toEqual({ status: 200, id: f.providerId });
   const api = transport(context);
   for (const headers of [{ Origin: f.tenant }, { Referer: f.rpUrl + "/" }, { "Sec-Fetch-Site": "same-site" }]) {
@@ -268,6 +282,7 @@ test("sibling and CORS reads lose browser authority while explicit native tokens
 test("external connector GET and form POST recover and clear the isolated Lax launch proof", async ({ page, context }) => {
   await page.goto(f.providerUrl + "/login?enable_email=true&return_to=/services");
   await password(page, f.providerUser);
+  await page.waitForURL(f.providerUrl + "/services");
   await expect.poll(() => who(page)).toEqual({ status: 200, id: f.providerId });
   const api = transport(context);
   const launch = async () => {
@@ -687,7 +702,7 @@ test("unenrolled email collision cannot open a staging session", async ({ page, 
 
 test("staging MFA gates issuance and enrollment removal terminates access", async ({ page, context }) => {
   await startFederation(page);
-  await password(page, f.mfaProvider);
+  await password(page, f.mfaProvider, { waitForNavigation: false });
   await allowWhenAsked(page);
   await expect(page.getByRole("heading", { name: "MFA verification" })).toBeVisible();
   expect((await transport(context).get(f.rpUrl + profilePath)).status()).toBe(401);

@@ -79,7 +79,7 @@ Remove the relying-party settings to disable new starts, callbacks, and existing
 
 ## Isolated verification
 
-Build the backend binary, frontend, and OAuth SDK. Run the fixture using a disposable local MongoDB replica set, Docker nginx, and Chromium. It generates synthetic identities, separate signing keys, a local certificate, and an apex and sibling browser origin under `.test`.
+Build the backend binary, frontend, and OAuth SDK. Run the fixture using a disposable local MongoDB replica set, Docker nginx, and Chromium. Concurrent backend fault-injection tests use a separate MongoDB instance because failpoints affect every database on that server. The fixture generates synthetic identities, separate signing keys, a local certificate, and an apex and sibling browser origin under `.test`.
 
 ```sh
 cargo build -p nyxid --bin nyxid-server
