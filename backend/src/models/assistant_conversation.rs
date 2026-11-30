@@ -44,10 +44,28 @@ pub enum TurnOrigin {
     Trigger,
 }
 
+/// Display-only identity for a channel setup notice. Kept out of model input.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChannelBotNotice {
+    pub kind: String,
+    pub platform: String,
+    pub bot_label: Option<String>,
+    pub bot_username: Option<String>,
+    pub agent: Option<String>,
+}
+
+impl std::fmt::Debug for ChannelBotNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChannelBotNotice([REDACTED])")
+    }
+}
+
 /// A server-authored wake-up item waiting for the agent's next event turn.
 /// `text` is NyxID-authored and bounded; it never carries secrets.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AgentEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_bot: Option<Box<ChannelBotNotice>>,
     /// Producer's authority for a delegated result. A personal producer records the actor as owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_owner_id: Option<String>,
@@ -301,7 +319,7 @@ pub struct TurnActivity {
     /// `running`, `completed`, or `error`.
     pub status: String,
     #[serde(default)]
-    pub failure: Option<ToolFailure>,
+    pub failure: Option<ActivityFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_recovery: Option<MemoryRecovery>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
@@ -344,6 +362,23 @@ pub struct ActivityExecution {
     pub turn_id: String,
     pub activity_id: String,
     pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActivityFailure {
+    #[serde(flatten)]
+    pub classification: ToolFailure,
+    /// Fixed provider diagnostic text, with all request and response values removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_detail: Option<String>,
+}
+
+impl std::ops::Deref for ActivityFailure {
+    type Target = ToolFailure;
+
+    fn deref(&self) -> &ToolFailure {
+        &self.classification
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -504,6 +539,8 @@ pub struct ActiveTurn {
     /// Only an observed, fenced whole-batch expiry makes delivery exclusive.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub execution_local_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_task_source: Option<super::assistant_group_task::ProposalSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_guest: Option<super::channel_guest_access::GuestTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1052,6 +1089,9 @@ pub struct AssistantConversation {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct InstructionBinding {
+    /// Initial instructions plus accepted text inputs in this live session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_input_chars: Option<u32>,
     pub session_id: String,
     pub fingerprint: String,
     /// None when adopting a legacy session whose initial context had no marker.

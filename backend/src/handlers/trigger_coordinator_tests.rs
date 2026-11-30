@@ -900,6 +900,7 @@ fn authority(
     let turn = row.active_turn.as_ref().unwrap();
     crate::services::assistant_acknowledgement_service::ChatAuthority {
         key_version: 0,
+        turn_usage: None,
         voice_parent_conversation_id: None,
         channel_guest: None,
         platform_model_context: None,

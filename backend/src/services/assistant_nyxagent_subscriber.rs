@@ -490,6 +490,7 @@ pub(super) async fn reconnect(
     events: &mut Events,
     block: &str,
     partial: &mut String,
+    session_input_chars: &mut Option<u32>,
 ) -> Result<TurnResult, TurnError> {
     let target = events
         .inflight
@@ -544,11 +545,24 @@ pub(super) async fn reconnect(
         .and_then(|turn| turn.restart_admission.as_deref())
         .ok_or_else(unknown)?;
     let window = admission.window.as_ref().ok_or_else(unknown)?;
-    recover(
-        state, egress, authority, &saved, credential, policy, admission, window, events, block,
-        partial, &mut None,
+    let mut binding = None;
+    let result = recover(
+        state,
+        egress,
+        authority,
+        &saved,
+        credential,
+        policy,
+        admission,
+        window,
+        events,
+        block,
+        partial,
+        &mut binding,
     )
-    .await
+    .await;
+    *session_input_chars = binding.and_then(|b| b.session_input_chars);
+    result
 }
 
 pub(super) async fn seal(
@@ -1170,13 +1184,19 @@ pub(super) async fn recover(
         let deadline = now
             + chrono::Duration::from_std(engine::capacity_budget(now, run_cap, now))
                 .map_err(|_| unknown())?;
+        let mut next_binding = input.binding;
+        next_binding.session_input_chars =
+            super::super::assistant_instruction_context::session_input_chars(
+                next_binding.session_input_chars,
+                &body,
+            );
         let sealed = seal(
             state,
             &saved,
             &key,
             &body,
             &prefix,
-            &input.binding,
+            &next_binding,
             Some(plan),
         )
         .await?;

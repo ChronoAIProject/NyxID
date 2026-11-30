@@ -288,7 +288,7 @@ pub struct CmaDispatchPermit {
     operation: Operation,
     method: String,
     path: String,
-    query: Option<String>,
+    wire_url: url::Url,
     body_hash: String,
     key: Option<String>,
     sandbox: Option<AssistantCmaSandbox>,
@@ -726,7 +726,7 @@ pub async fn admit(
     personal: bool,
     target: &ProxyTarget,
     method: &str,
-    path: &str,
+    wire_path: &str,
     query: Option<&str>,
     body: &[u8],
     headers: &[(String, String)],
@@ -739,7 +739,17 @@ pub async fn admit(
     {
         return Err(unsupported());
     }
+    let policy_path =
+        super::proxy_authorization::CanonicalPath::from_mcp_built(wire_path)?.as_policy_path();
+    let path = policy_path.as_str();
     let operation = classify(method, path, body)?;
+    let mut wire_url = url::Url::parse(&format!(
+        "{}/{}",
+        target.base_url.trim_end_matches('/'),
+        wire_path.trim_start_matches('/')
+    ))
+    .map_err(|_| drift())?;
+    wire_url.set_query(query);
     let gateway = CatalogCmaGateway::from_parts(db, jwt, config, &target.service.id);
     let deployment_fingerprint = gateway
         .deployment_fingerprint_for_target(owner, &target.service.id, &target.base_url)
@@ -773,7 +783,7 @@ pub async fn admit(
         operation: operation.clone(),
         method: method.into(),
         path: path.into(),
-        query: query.map(str::to_owned),
+        wire_url,
         body_hash: wire_hash(body),
         key,
         sandbox: None,
@@ -1215,15 +1225,8 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
             .body()
             .and_then(reqwest::Body::as_bytes)
             .unwrap_or_default();
-        let expected = format!(
-            "{}/{}",
-            self.target.base_url.trim_end_matches('/'),
-            self.path.trim_start_matches('/')
-        );
-        let mut expected = url::Url::parse(&expected).map_err(|_| drift())?;
-        expected.set_query(self.query.as_deref());
         if request.method().as_str() != self.method
-            || request.url() != &expected
+            || request.url() != &self.wire_url
             || wire_hash(body) != self.body_hash
         {
             return Err(drift());

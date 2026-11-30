@@ -644,3 +644,46 @@ async fn endpoint_only_repair_keeps_current_catalog_creation_recoverable() {
     f.assert_single_intent().await;
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn cma_dispatch_guard_binds_exact_wire_url_for_encoded_path_data() {
+    let f = Fixture::new().await;
+    let route = "/api/v1/agents/event%3A42/files/a%20b";
+    let permit = admit(
+        &f.db,
+        &f.keys,
+        &f.jwt,
+        &f.config,
+        &f.owner,
+        true,
+        &f.target,
+        "GET",
+        route,
+        Some("a=1&b=2"),
+        &[],
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    let request = |path: &str| {
+        client
+            .get(format!("{}{path}", f.server.uri()))
+            .build()
+            .unwrap()
+    };
+    permit
+        .before_send(&request(&format!("{route}?a=1&b=2")))
+        .await
+        .unwrap();
+    for changed in [
+        "/api/v1/agents/event:42/files/a%20b?a=1&b=2",
+        "/api/v1/agents/event%3A43/files/a%20b?a=1&b=2",
+        "/api/v1/agents/event%3A42/files/a%20b?b=2&a=1",
+    ] {
+        assert!(permit.before_send(&request(changed)).await.is_err());
+    }
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    f.db.drop().await.unwrap();
+}

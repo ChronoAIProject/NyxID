@@ -4780,13 +4780,77 @@ async fn readiness_2092_settings_read_is_human_owner_and_conversation_scoped() {
     };
     let Json(value) = read(test_auth_user(OWNER), None).await.unwrap();
     let value = serde_json::to_value(value).unwrap();
-    assert_eq!(value["status"], "not_ready");
+    assert_eq!(value["status"], "pending");
+    assert!(value["reason"].is_null() && value["fix"].is_null());
+    assert!(
+        crate::services::assistant_guest_model_setup::record(
+            &state.db,
+            OWNER,
+            &agent.id,
+            &agent.model
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
     assert_eq!(value["conversation_overrides"], json!([]));
     assert!(
         read(test_auth_user(OWNER), Some(home.id.clone()))
             .await
             .is_ok()
     );
+    let audience = crate::services::assistant_service_execution::readiness::audience_readiness(
+        &state.db,
+        &state.encryption_keys,
+        OWNER,
+        Some(&agent.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(audience.guest_readiness.status, "pending");
+    assert!(
+        audience
+            .summary()
+            .contains("setup starts automatically on the first visitor message")
+    );
+
+    let setup = state
+        .db
+        .collection::<bson::Document>("assistant_service_execution");
+    setup.insert_one(doc! {
+        "_id": "pending-readiness-test", "kind":"guest_model_setup",
+        "user_id": OWNER, "agent_id": &agent.id, "profile": &agent.model,
+        "expires_at": bson::DateTime::from_chrono(chrono::Utc::now() + chrono::Duration::hours(1)),
+        "status": "setting_up", "until": bson::DateTime::from_chrono(chrono::Utc::now() + chrono::Duration::minutes(1)),
+    }).await.unwrap();
+    for (update, status, reason) in [
+        (doc! {"status":"setting_up"}, "setting_up", None),
+        (
+            doc! {"until": bson::DateTime::from_millis(0)},
+            "not_ready",
+            Some("setup_timeout"),
+        ),
+        (
+            doc! {"status":"failed", "reason":"model_connection_unavailable"},
+            "not_ready",
+            Some("model_connection_unavailable"),
+        ),
+        (
+            doc! {"status":"ready", "route": {}},
+            "not_ready",
+            Some("route_mismatch"),
+        ),
+    ] {
+        setup
+            .update_one(doc! {"_id":"pending-readiness-test"}, doc! {"$set": update})
+            .await
+            .unwrap();
+        let Json(value) = read(test_auth_user(OWNER), None).await.unwrap();
+        let value = serde_json::to_value(value).unwrap();
+        assert_eq!(value["status"], status);
+        assert_eq!(value["reason"].as_str(), reason);
+        assert_eq!(value["fix"].is_string(), reason.is_some());
+    }
     for id in [Uuid::new_v4().to_string(), chat.conversation_id.clone()] {
         assert!(matches!(
             read(test_auth_user(OWNER), Some(id)).await,

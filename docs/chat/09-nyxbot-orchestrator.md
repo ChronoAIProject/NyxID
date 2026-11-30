@@ -519,7 +519,9 @@ Deleting a
 group deletes its transcript and member threads; purging an agent removes it
 from its groups. HTTP: `/assistant/nyxagent/groups[/{id}[/messages]]`; NyxBot
 tools: `create_group`, `list_groups`, `post_to_group`, `update_group`,
-`delete_group`.
+`delete_group`. In a personal group, the owner can also create a task with
+explicit delivery receipts, independent review and a single scheduled deadline
+check. See [One-time deadline for a personal group task](../NYXBOT_SCHEDULES.md#one-time-deadline-for-a-personal-group-task).
 
 ## 11. Lifecycle
 
@@ -1793,8 +1795,8 @@ mode with `access_mode_override`.
 
 ### Progress replies during external checks
 
-In an agent’s Profile, **Channel progress reply** enables the optional
-`channel_checking_notice` boolean. A first-party human maintainer can also set
+In Agent details → Channels, **Channel progress reply** enables the optional
+`channel_checking_notice` boolean. When Channels is unavailable, its editor appears in Overview. The setting uses Review changes and Save changes. A first-party human maintainer can also set
 it through `PATCH /api/v1/assistant/nyxagent/agents/{id}`. Omitted fields preserve
 the current value; existing agents default to `false`. This applies to both
 NyxBot and specialists, including their authorized guest channel turns.
@@ -1981,7 +1983,7 @@ An absent bot agent binding means NyxBot. Agent/reason claims are transactional
 and limited to one per 24 hours; metadata receipts expire after 48 hours. No
 model wake-up is needed, no visitor content is included, and no group receives
 the owner's diagnostic. See the engine's guest model route section for the
-closed reasons, runtime fixtures and model-routes.json maintenance contract.
+owner setup, readiness reasons and runtime request fixtures.
 
 ## Protected org connections and hosted personal setup
 
@@ -2003,7 +2005,8 @@ Specialists never mint links, even in routed mode. Their refusal includes only s
 
 Opening private chats to everyone, enabling group members or relinking an open
 bot starts model setup for the linked agent/profile. NyxBot should report the
-returned `guest_readiness`: `setting_up` means preparation is running, `ready`
+returned `guest_readiness`. For `pending`, setup starts automatically when the
+first visitor messages. Status `setting_up` means preparation is running. Status `ready`
 means the model route is ready (not proof of complete business information or testing), and `not_ready` includes the fix for a real failure
 (such as unavailable model credentials or credits). Do not ask owners to send a
 warm-up message. The first admitted visitor waits in a source-bound guest queue,

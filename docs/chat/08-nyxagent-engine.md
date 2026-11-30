@@ -102,8 +102,16 @@ failed turns accumulates; a successful turn starts a new window), a
 500-character output excerpt, the outcome and error code, and the last
 successful turn and time. Guest turns never write it. `GET
 …/conversations/{id}/context` returns the checkpoint, the live turn's running
-actions, the binding state and the last reset reason; the browser's Working
-context sheet shows them.
+actions, the binding state, the last reset reason and `session_input_chars`; the
+browser's Working context sheet shows them. `session_input_chars` counts the
+Unicode characters NyxID has sent in the current upstream session: the initial
+instructions, including any recap, plus the text parts of accepted requests.
+It excludes images, replies and upstream tool exchanges. It is a size
+indicator, not the upstream context window or a billing figure. It travels in
+the fenced instruction binding, refusal retries don't add to it, and it returns
+to zero when the binding is cleared. It is `null` for a session NyxID has not
+measured (legacy or mismatched binding metadata, or a count above the 32-bit
+range).
 
 After a reset (failed or stopped turn, recovery, instruction, model, audience
 or credential change), the next turn receives a bounded **Previous context
@@ -387,6 +395,10 @@ handled by that specialist alone: an ungranted call returns `missing_access`
 continues; the owner grants access in the agent's details. See
 [NyxBot orchestrator §8](09-nyxbot-orchestrator.md#8-permission-requests-specialist--nyxbot).
 
+The personal NyxBot attachment archive uses a one-use owner action card in
+every access mode. The tool's selectors, private byte handling and receipt
+are documented in [API discovery](../API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive).
+
 Every owner has one persistent **NyxBot** agent. The workspace access mode is
 selected in NyxBot settings and is visible in the composer toolbars; an agent may have its own override, shown on the agent page and in its
 thread. The server resolves the effective mode from that persisted policy, so a
@@ -481,7 +493,7 @@ the existing attribution window prevent a late or parallel callback from
 explaining the wrong failure.
 
 The human-only, engine-gated `GET /assistant/nyxagent/agents/{id}/guest-readiness`
-computes `status` (`ready` / `setting_up` / `not_ready`), `reason`, and `fix` for an owned agent.
+computes `status` (`pending` / `setting_up` / `ready` / `not_ready`), `reason`, and `fix` for an owned agent.
 Optional `conversation_id` must belong to that same owner and agent. The default
 read also projects conversation IDs whose profile or recorded route differs;
 this list is capped at 512 with an explicit truncation flag (then visible chats
@@ -576,42 +588,22 @@ group member threads do likewise; their authorized participants are not external
 channel guests. An organization bot linked to a person's specialist still
 creates channel guest turns under that person's live authority.
 
-With no recorded route, the server-recorded conversation profile may bootstrap
-only through
-[NyxID's server-owned model routes](../../backend/specs/assistant/model-routes.json).
-New threads inherit the agent's configured profile; existing threads keep their
-configured profile, even when the agent default changes. Neither the request's
-model nor its service selector chooses this mapping. These mirror NyxAgent's checked-in default `config/policy*.json` at
-`0f990f21aa5ac8411f1bec0b6ea55d4ec9c2e894`: chat and research use
-`chrono-llm-public` (`gpt-5.6-sol` / `gpt-6-astra`), and channel uses
-`llm-deepseek` (`deepseek-flash`), all at `responses` (the catalog base URL owns any version prefix). Deployments that customize
-NyxAgent's policy must align this NyxID configuration too. Whenever NyxAgent's
-profile → model/service/path mapping changes, update `model-routes.json` with it.
-Until the map catches up, guests require an owner-recorded route for the new
-mapping; bootstrap refuses mismatches without learning from the callback or
-choosing another service. The automatic system owner setup records the new exact
-route through ordinary owner admission, then retries the original guest once.
-It never learns an owner route from a guest callback. NyxAgent's model
-listing does not publish the proxy path and is not used as routing authority.
+A visitor needs an owner-established route for the thread's configured profile.
+With no route or setup record, the read-only readiness check returns `pending`
+with no reason or fix. The first visitor starts automatic owner setup before
+the visitor’s model request. Only a failed setup queues an owner notice. If a callback reveals route
+drift, setup can refresh the route and retry the visitor once within the
+original deadline. The visitor's model, service selector and headers cannot
+establish a route. NyxAgent's model listing supplies no proxy path.
 
-Bootstrap resolves that configured slug through the normal personal/legacy/org
-precedence, without refreshing/decrypting provider credentials or selecting a
-pool. The selected connection must be the same catalog platform/master route,
-with no BYOK, node, per-agent credential override, owner connection headers or
-request-selected destination. Catalog-only calls cannot bypass a normal saved
-connection. No owner consent or durable route is created by a guest callback.
-An explicit platform connection may retain its old BYOK key ID; that unused key
-is excluded from the connection authority digest, including after deletion or
-rotation. Readiness preserves legacy catalog-master auth fields exactly as
-execution does; only explicit platform-key configuration derives effective
-provider auth. No personal connection row is required for a public catalog master.
-An owner-admitted no-auth model route is revalidated against the ordinary no-auth
-execution rules; this does not broaden the static default's master-route policy.
-The catalog's `inference.wire_protocol` does not override NyxAgent's generation
-endpoint: a `llm-deepseek` catalog marked `openai_completions` can still match the
-server-owned `responses` route when that is the actual authenticated callback.
-A BYOK or customized connection legitimately needs its exact admitted owner
-route, now established automatically.
+Guest admission checks the exact catalog service, connection, generation
+operation and live execution authority recorded for the profile. A BYOK
+connection must still have the admitted credential identity. Catalog master
+and no-auth routes follow their ordinary execution rules. Readiness checks
+the same legacy master auth fields and explicit platform bindings without
+decrypting credentials. An explicit platform binding excludes its unused
+BYOK key from the authority digest, so rotating that unused key leaves the
+platform route valid.
 
 Every path still requires a closed stateless generation endpoint, non-empty
 exact model, no method override/pool, and the current turn's server-written
@@ -731,6 +723,9 @@ prevent an old button's second click from deciding the next card.
 Allowed, used, denied, expired, bypassed and orchestrator-owned requests remain
 in history. Publication recovery belongs there too; it is not a new pending
 decision. Full access retains the organization-instruction and delegation floors.
+The personal attachment archive also retains its typed mandatory owner card;
+its visibility, legacy-card compatibility and decision floor are specified in
+[Archive one Zoho Mail attachment in Lark Drive](../API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive).
 Settled proxy approvals return to their creation timestamp, so old denials do not
 follow later replies. Deep links reveal pending cards in the stack and settled
 cards through the existing transcript navigation. This changes presentation only;
@@ -741,7 +736,7 @@ projected reads only when the page holds such a message. Full-access
 authored publication uses the same leased publication-and-pin core, under the
 chat owner's signed identity, and links the persisted proposal for inspection or discard.
 Switching to Full access retires ordinary pending owner confirmations, respecting agent
-overrides; org_connection and shared delegation cards remain pending. Policy writes and an idempotent startup sweep visit only pending owner
+overrides; org_connection, shared delegation and mandatory archive cards remain pending. Policy writes and an idempotent startup sweep visit only pending owner
 action rows and chat-key approvals in bounded batches, resolving each user/agent's
 mode once. History, group and voice reads do not retire asks or re-read mode policy
 for retirement. Approval expiry uses the approval service's pending status guard,
@@ -1421,6 +1416,11 @@ exclusions. Inbound media and rollback completion gates remain defined in
 Both NyxBot and specialist base instructions favor the shortest sufficient
 authorized path to a completed answer. Reuse available tool schemas and current
 skill guidance; discover missing operations and read only relevant skill files.
+When a direct operation is absent and current evidence does not settle
+availability, search authorized skills and discover a suitable execution tool or
+worker before refusing. Capability questions remain discovery-only, and the
+agent reports the missing stage. This does not require extra lookups when
+existing evidence already answers the question.
 Known resource/source IDs bypass another search. Follow needed pagination and
 stop when the evidence answers the request. Changeable facts require current
 evidence, and missing or conflicting evidence must be reported. Provider-specific
@@ -2379,14 +2379,14 @@ Utility inference is an admin-controlled pair on the singleton `platform_setting
 row: optional `utility_inference: {service_slug, model}` and default-false
 `utility_inference_admin_modified`. The pair is atomic, rather than splitting a
 platform choice from per-service model metadata. Startup seeds
-`chrono-llm-public` / `gpt-6-luna` only when the pair is absent/null and the admin
-marker is false; admin overrides and explicit clears are never resurrected.
+`chrono-llm-public` / `gpt-6.2-sol` only when the pair is absent/null and the admin
+marker is false; stored pairs are preserved, and an admin clear keeps its null value across restarts.
 This follows `inference_admin_modified` semantics without changing catalog wire
 protocol defaults. Old documents/replicas remain compatible. Absent or explicitly
 cleared configuration retains legacy service selection.
 
 Platform admins can `GET` / `PUT /api/v1/admin/settings/utility-inference`. PUT
-accepts the complete `{"service_slug":"chrono-llm-public","model":"gpt-6-luna"}`
+accepts the complete `{"service_slug":"chrono-llm-public","model":"gpt-6.2-sol"}`
 pair, or JSON `null` to clear. Writes validate an existing active HTTP inference
 catalog service with model-list support and platform credentials (never
 `llm-nyx`), and a nonempty model ID of at most 256 bytes without whitespace or
@@ -2536,6 +2536,15 @@ Thinking uses the same model mutation and validation as direct selection.
   acting person (scope `conversation` or `agent`, old and new model).
 - Model selection is human-only on these routes (conversation keys are refused);
   only agent maintainers may change an agent's model.
+
+### Read usage for a turn
+
+`GET /api/v1/billing/usage/turns` accepts the same owner and time window as
+billing usage. In `groups`, select the conversation and turn IDs from history.
+The group reports the selected profile, model calls, input, cached and output
+tokens, exact credits and tool calls by service. A null turn ID collects usage
+without a retained owner-visible turn identity. The endpoint reads finalized
+billing evidence, so a running or unsettled turn can still accrue usage.
 
 ### User context reset semantics
 

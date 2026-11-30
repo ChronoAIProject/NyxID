@@ -189,6 +189,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::nyxbot_gateway_source::READINESS,
     super::nyxbot_response_recovery::RELAY_READINESS,
     super::nyxbot_dispatch_identity::READINESS,
+    super::telegram_media_notice::READINESS,
     super::channel_media_authority::READINESS,
     super::billing::usage_comparison::coverage::READINESS,
     super::feature_flag_service::CRASH_REPORTS_FLAG_KEY,

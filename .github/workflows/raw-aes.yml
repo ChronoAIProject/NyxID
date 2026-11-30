@@ -1,7 +1,6 @@
 name: Raw AES compiler inventory
 
 on:
-  workflow_call:
   schedule:
     - cron: '43 3 * * *'
   workflow_dispatch:
@@ -12,9 +11,11 @@ permissions:
 jobs:
   inventory:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'push' && 20 || 240 }}
+    timeout-minutes: 240
     env:
+      CARGO_TERM_COLOR: always
       CARGO_BUILD_JOBS: 1
+      RUST_MIN_STACK: 8388608
       CARGO_INCREMENTAL: 1
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
@@ -22,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.event_name == 'push' && github.sha || 'dev' }}
+          ref: dev
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
@@ -33,13 +34,9 @@ jobs:
         with:
           backend-reserve: 'true'
           save-if: 'false'
-          shared-key: features-aws-and-gcp-kms-rust-features
+          shared-key: raw-aes-kms
           incremental: 'true'
       - name: Prepare backend memory reserve
         run: bash .github/scripts/prepare-backend-runner.sh
-      - name: Check the feature-enabled server and its test targets
-        if: github.event_name == 'push'
-        run: python3 scripts/raw-aes/check.py kms
       - name: Check every compiler configuration and both privacy probe modes
-        if: github.event_name != 'push'
         run: python3 scripts/raw-aes/check.py all

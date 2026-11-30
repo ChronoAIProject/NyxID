@@ -2017,3 +2017,6 @@ async fn lark_base_non_image_tool_file_remains_refused() {
 
 #[path = "mcp_lark_base_media_tests.rs"]
 mod media_tests;
+
+#[path = "mcp_lark_base_read_tests.rs"]
+mod read_tests;

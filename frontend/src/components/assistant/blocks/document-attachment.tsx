@@ -4,6 +4,8 @@ import { ApiError } from "@/lib/api-client";
 import { useState } from "react";
 import { Download, FileText } from "lucide-react";
 import { assistantHttp } from "@/lib/assistant/assistant-http";
+import { attachmentFailure, generatedAttachmentExpired } from "@/lib/assistant/attachment-errors";
+import { useAttachmentExpiry } from "@/lib/assistant/use-attachment-expiry";
 import type { ChatImage } from "@/lib/assistant/chat-types";
 
 /** Documents download only on demand; transcript rendering never loads every file. */
@@ -14,12 +16,16 @@ export function DocumentAttachment({
 }) {
   useUiTranslation();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(false);
-  const [expired, setExpired] = useState(false);
+  const [failure, setFailure] = useState<{ error: unknown }>();
+  const expired =
+    failure?.error instanceof ApiError &&
+    (failure.error.errorCode === 12101 || failure.error.status === 410);
+  const cma = attachment.origin === "tool" && attachment.source === "cma";
+  const locallyExpired = useAttachmentExpiry(cma ? attachment.expiresAt : undefined);
   async function download() {
     if (busy) return;
     setBusy(true);
-    setError(false);
+    setFailure(undefined);
     try {
       const response = await assistantHttp(attachment.endpoint);
       const url = URL.createObjectURL(await response.blob());
@@ -30,11 +36,13 @@ export function DocumentAttachment({
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) {
-      setError(true);
-      setExpired(error instanceof ApiError && error.errorCode === 12101);
+      setFailure({ error });
     } finally {
       setBusy(false);
     }
+  }
+  if (cma && (attachment.expired || locallyExpired || expired)) {
+    return <p role="status" className="text-13 text-muted-foreground">{generatedAttachmentExpired(attachment.source)}</p>;
   }
   return (
     <div className="min-w-0 space-y-1">
@@ -60,9 +68,13 @@ export function DocumentAttachment({
           </>}
         </p>
       )}
-      {error && (
+      {failure && (
         <p role="status" className="text-13 text-muted-foreground">
-          {expired ? translateUi("Attachment expired per retention policy. Upload it again to continue.") : translateUi("Attachment unavailable or expired. Upload it again.")}
+          {cma
+            ? attachmentFailure(failure.error, attachment.source)
+            : expired
+              ? translateUi("Attachment expired per retention policy. Upload it again to continue.")
+              : translateUi("Attachment unavailable or expired. Upload it again.")}
         </p>
       )}
     </div>

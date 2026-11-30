@@ -138,6 +138,7 @@ pub mod service_pool;
 pub mod service_pool_member_health;
 pub mod service_provider_requirement;
 pub mod session;
+pub mod social_invite_flow;
 pub mod ssh_auth_mode;
 pub mod startup_diagnostic;
 pub mod telegram_bot_claim;
@@ -171,6 +172,7 @@ pub mod assistant_conversation;
 pub mod assistant_direct_handoff;
 pub mod assistant_group;
 pub mod assistant_group_collaboration;
+pub mod assistant_group_task;
 pub mod assistant_message;
 pub mod assistant_message_feedback;
 pub mod assistant_notification;
@@ -303,3 +305,5 @@ pub mod client_release_registry;
 
 pub mod channel_meta;
 pub mod nyxbot_response_read;
+
+pub mod zoho_lark_transfer;

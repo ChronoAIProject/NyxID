@@ -56,7 +56,7 @@ pub fn default_voice(slug: &str) -> Option<VoiceInference> {
     };
     Some(VoiceInference {
         protocol,
-        delegation_model: (protocol == VoiceProtocol::OpenaiLive).then(|| "gpt-6-luna".into()),
+        delegation_model: (protocol == VoiceProtocol::OpenaiLive).then(|| "gpt-6.2-sol".into()),
         models: vec![VoiceModel {
             id: model.into(),
             label: label.into(),

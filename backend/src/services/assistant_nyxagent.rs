@@ -291,6 +291,9 @@ const TASK_COMPLETION_PROMPT: &str = concat!(
     "tools when the needed operation or schema is missing. Use a known resource or source ",
     "ID directly. Read relevant skill guidance and only the references needed; reuse it ",
     "while current. Skills describe procedures, not proof that linked facts are current. ",
+    "Before refusing because no direct operation exists, search authorized skills and ",
+    "discover a suitable execution tool or worker unless current evidence already settles ",
+    "availability. Keep capability questions discovery-only; report the missing stage. ",
     "Prefer authoritative content retrieval, follow needed pagination, and stop once the ",
     "evidence supports the answer. Verify changeable facts; report missing, stale or ",
     "conflicting evidence. When a source returns a section index or result_query support, ",
@@ -405,6 +408,59 @@ pub fn identifier(value: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// The channel binding stores up to 60 label characters. Filter before bounding
+/// so invisible prefixes cannot crowd a real name out of the display.
+pub(crate) fn bot_display_label(value: &str) -> Option<String> {
+    static INVISIBLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("Unicode character categories")
+    });
+    let cleaned = INVISIBLE.replace_all(value, "");
+    let label: String = cleaned.trim().chars().take(60).collect();
+    (!label.is_empty()).then_some(label)
+}
+
+pub(crate) fn bot_key_name(prefix: &str, label: &str) -> String {
+    let name = match bot_display_label(label) {
+        Some(label) => format!("{prefix} {label}"),
+        None => prefix.to_owned(),
+    };
+    name[..name.floor_char_boundary(200)].to_owned()
+}
+
+pub(crate) fn channel_bot_notice(
+    kind: &str,
+    platform: &str,
+    label: &str,
+    username: Option<&str>,
+    agent: Option<&str>,
+) -> Box<crate::models::assistant_conversation::ChannelBotNotice> {
+    Box::new(crate::models::assistant_conversation::ChannelBotNotice {
+        kind: kind.into(),
+        platform: identifier(platform),
+        bot_label: bot_display_label(label),
+        bot_username: username.and_then(bot_display_label).and_then(|name| {
+            let handle = name.trim_start_matches('@').trim();
+            (!handle.is_empty()).then(|| handle.to_owned())
+        }),
+        agent: agent.map(identifier),
+    })
+}
+
+/// Only identifier-safe names enter model instructions. Other display names
+/// stay in the notice and the model can still refer to the exact bot by ID.
+pub(crate) fn bot_reference(label: &str, username: Option<&str>, id: &str) -> String {
+    if let Some(name) = username.map(|name| name.trim().trim_start_matches('@'))
+        && !name.is_empty()
+        && name == identifier(name)
+    {
+        return format!("@{name}");
+    }
+    if !label.is_empty() && label == identifier(label) {
+        return label.to_owned();
+    }
+    identifier(id)
 }
 
 /// Bounded plain excerpt; `limit` is in characters.
@@ -3884,6 +3940,7 @@ pub(crate) async fn begin_owner_turn_in_session(
         background_refusal: None,
         execution_local_retirements: None,
         execution_local_only: false,
+        group_task_source: None,
         restart_offer: None,
         restart_eligibility: None,
         restart_admission: None,
@@ -4223,6 +4280,11 @@ pub(crate) async fn begin_owner_turn_in_session(
         _ => {}
     }
     super::assistant_wake_service::group::admit(db, &mut row, session).await?;
+    Box::pin(super::assistant_group_task::proposal::admit_source(
+        db, &mut row, session,
+    ))
+    .await?;
+    Box::pin(super::assistant_group_task::admit(db, &row, session)).await?;
     if row.group_id.is_some() {
         Box::pin(super::assistant_wake_service::publication::bind(
             db, &mut row, session,
@@ -4497,6 +4559,13 @@ pub(crate) async fn begin_owner_turn_in_session(
         media_bound: None,
         turn_metadata: row.active_turn.as_ref().map(|turn| {
             crate::models::assistant_message::TurnMetadata {
+                channel_bot_notices: if turn.origin == TurnOrigin::Event
+                    && turn.events.iter().any(|e| e.channel_bot.is_some())
+                {
+                    turn.events.iter().map(|e| e.channel_bot.clone()).collect()
+                } else {
+                    Vec::new()
+                },
                 eligibility_revision: row.member_use.eligibility_revision,
                 channel_text_completeness: turn
                     .channel_context
@@ -5752,6 +5821,7 @@ pub(crate) async fn finish_turn_inner(
                             }
                             error.metadata = Some(Box::new(crate::models::assistant_message::TurnMetadata {
                                 eligibility_revision: saved.turn_metadata.as_ref().map_or(0, |m| m.eligibility_revision),
+                                channel_bot_notices: Vec::new(),
                                 channel_text_completeness: Default::default(),
                                 continued_after_restart: saved.turn_metadata.as_ref().is_some_and(|metadata| metadata.continued_after_restart),
                                 voice_link_publication: None,
@@ -7247,17 +7317,16 @@ pub async fn read_attachment_for_caller(
         AssistantAttachment, COLLECTION_NAME as ATTACHMENTS,
     };
     get(db, user_id, conversation_id).await?;
-    let metadata = Box::pin(super::assistant_upload_retention::available_row(
+    let metadata = Box::pin(super::assistant_upload_retention::available_row_for_caller(
         db,
         doc! {
             "_id":attachment_id,"user_id":user_id,"conversation_id":conversation_id,
         },
+        bound_conversation,
     ))
     .await?;
-    if metadata.get_str("origin").ok() == Some("generated_artifact") {
-        if bound_conversation.is_some_and(|bound| bound != conversation_id) {
-            return Err(not_found());
-        }
+    let origin = metadata.get_str("origin").unwrap_or_default();
+    if origin == "generated_artifact" {
         return super::generated_artifacts::read(db, keys, user_id, conversation_id, attachment_id)
             .await
             .map(AttachmentRead::Generated);
@@ -8077,7 +8146,7 @@ pub async fn activity_finished_for_turn(
     turn_id: &str,
     activity_id: &str,
     ok: bool,
-    failure: Option<crate::models::assistant_conversation::ToolFailure>,
+    failure: Option<crate::models::assistant_conversation::ActivityFailure>,
 ) -> AppResult<()> {
     let recorded = db.collection::<bson::Document>(CONVERSATIONS)
         .find_one_and_update(

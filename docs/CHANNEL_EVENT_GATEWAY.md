@@ -983,6 +983,12 @@ a fixed notice only to an existing authorized owner thread. No
 public-manager readback is added. The implementation contract
 is in [NyxBot channel delivery](chat/09-nyxbot-orchestrator.md#channel-turn-delivery-after-the-provider-stream-closes).
 
+A Telegram NyxBot connection registers the bot's default route ID in
+`sources[].route_ids`. The relay signs the selected conversation route ID.
+Reusing the key on a second exact group route does not register that ID with
+the gateway. Owners can see this configuration before sending a group message.
+See [conversation routing](CHANNEL_BOT_RELAY.md#how-conversations-map-to-agents).
+
 ### Reconciling a retained relay source
 
 An existing conversation reader can pass the workflow's `source_event_id` to
@@ -1776,6 +1782,32 @@ can still authenticate to the original binding, it completes with empty output.
 Retirement revokes the provider credential. The relay checks the live audience
 before any platform send. Old relay replicas still refuse these notices until
 all admission, read and relay replicas are upgraded.
+
+### Telegram media refused at gateway ingress (#3026)
+
+A delivered HTTP 202 callback can carry an admission refusal before any assistant
+turn exists. For `attachment_unsupported` and `content_unsupported`, NyxID
+checks the authenticated Telegram message for its own media and a human sender.
+The relay selects one callback route per inbound delivery. Redeliveries can
+leave several callback records for one bot, chat and Telegram message ID. A
+notice requires a typed media refusal on the current route and a definitive
+refusal on every competing record. An acceptance suppresses the notice.
+Pending, failed, malformed and unknown results defer it.
+
+The decision to close the original message to further media callbacks shares
+the ingress owner write fence. A replay then resumes the original notice.
+NyxID checks the registered gateway's current channel definition, source
+admission and source reply sink, the original route and key, the active bot,
+and the sender's live chat access within the ordinary reply window. A single
+part in `channel_text_deliveries` claims the original bot/chat/message before
+the Telegram adapter posts. Only a positive Telegram acknowledgement records
+`sent` and its platform message ID. A missing acknowledgement or interrupted
+receipt write leaves the attempt `sending` for reconciliation. A definite rate
+refusal permits replay of that part after its recorded retry time.
+
+Old replicas ignore the additive source metadata and journal key. Automatic
+`channel:telegram-media-refusal-v1` readiness enables notice decisions once
+all observed ingress replicas understand message closure.
 
 ### Channel turn reliability (#2089, #2091, #2095)
 

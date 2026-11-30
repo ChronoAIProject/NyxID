@@ -869,12 +869,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  raw-aes-kms:
-    name: Raw AES receiver inventory
-    needs: changes
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
-    uses: ./.github/workflows/raw-aes.yml
-
   # ---------------------------------------------------------------------------
   # Frontend: lint, type-check, test, build
   # ---------------------------------------------------------------------------
@@ -1573,7 +1567,6 @@ jobs:
       - cli-test
       - machine-container
       - rust-features
-      - raw-aes-kms
       - frontend
       - frontend-dev
       - mobile
@@ -1630,7 +1623,6 @@ jobs:
             cli-test=${{ needs.cli-test.result }}
             machine-container=${{ needs.machine-container.result }}
             rust-features=${{ needs.rust-features.result }}
-            raw-aes-kms=${{ needs.raw-aes-kms.result }}
             frontend=${{ needs.frontend.result }}
             frontend-dev=${{ needs.frontend-dev.result }}
             mobile=${{ needs.mobile.result }}

@@ -320,6 +320,22 @@ pub async fn virtual_service_for(
     chat: &acks::ChatAuthority,
 ) -> McpToolService {
     let mut service = virtual_service(chat);
+    if super::assistant_group_task::proposal::visible(db, chat)
+        .await
+        .unwrap_or(false)
+    {
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::group_task_proposal_endpoint());
+    }
+    if super::assistant_group_task::receipt_tool_visible(db, chat)
+        .await
+        .unwrap_or(false)
+    {
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::group_task_endpoint());
+    }
     if chat.is_orchestrator()
         && !chat.guest
         && !chat.collaboration_thread
@@ -586,7 +602,10 @@ fn error_result_inner(
                     "message": body.message, "details": body.details, "instructions": instructions}),
             };
         }
-        AppError::SkillDraftValidation(_) | AppError::MemoryWrite(_) | AppError::SkillRead(_) => {
+        AppError::OperationScope { .. }
+        | AppError::SkillDraftValidation(_)
+        | AppError::MemoryWrite(_)
+        | AppError::SkillRead(_) => {
             return ToolResult {
                 permission_request: None,
                 is_error: true,

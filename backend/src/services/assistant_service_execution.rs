@@ -65,7 +65,6 @@ pub(crate) mod readiness_notice;
 pub use readiness::{
     GuestReadiness, GuestReadinessSettings, guest_readiness, guest_readiness_settings,
 };
-mod guest_model_defaults;
 mod http;
 mod receipts;
 mod request_identity;
@@ -311,6 +310,7 @@ pub fn check<'a>(
         model_consent,
         semantic_input,
         false,
+        false,
     ))
 }
 
@@ -346,6 +346,7 @@ pub(crate) fn check_source_resource<'a>(
         false,
         semantic_input,
         true,
+        false,
     ))
 }
 
@@ -376,6 +377,7 @@ async fn check_inner(
     model_consent: bool,
     semantic_input: Option<(&[u8], Option<&str>)>,
     resource_replay: bool,
+    archive_leg: bool,
 ) -> AppResult<Decision> {
     chat.ensure_live_turn(db, None, None, "assistant.service_execution")
         .await?;
@@ -596,7 +598,7 @@ async fn check_inner(
             "_id": id, "kind": "card_binding", "user_id": &chat.user_id,
             "conversation_id": &chat.conversation_id, "api_key_id": &chat.api_key_id,
             "connection_id": connection_id, "binding": &approval,
-            "operation": bson::to_bson(operation).map_err(|_| AppError::Internal("Operation binding failed".into()))?,
+            "operation": card_binding::operation_bson(operation).map_err(|_| AppError::Internal("Operation binding failed".into()))?,
             "expires_at": {"$gt": bson::DateTime::now()},
         }).await?;
         if bound.is_none() {
@@ -629,9 +631,9 @@ async fn check_inner(
             });
         let same_group = preferences::group_key(selected_id, catalog)
             == preferences::group_key(connection_id, service.catalog_service_id.as_deref());
-        let applies = selected
-            .get("operation")
-            .is_none_or(|op| bson::to_bson(operation).is_ok_and(|current| current == *op));
+        let applies = selected.get("operation").is_none_or(|op| {
+            card_binding::operation_bson(operation).is_ok_and(|current| current == *op)
+        });
         let pool_fallback = pool
             && selected.get_str("selection_source") != Ok("owner")
             && operation["pool_id"].as_str().is_some_and(|pool| {
@@ -676,9 +678,9 @@ async fn check_inner(
     let explicit = selected.as_ref().is_some_and(|row| {
         row.get_str("connection_id") == Ok(connection_id)
             && selection_matches(row, &service, &approval)
-            && row
-                .get("operation")
-                .is_none_or(|bound| bson::to_bson(operation).is_ok_and(|current| current == *bound))
+            && row.get("operation").is_none_or(|bound| {
+                card_binding::operation_bson(operation).is_ok_and(|current| current == *bound)
+            })
     });
 
     if !explicit && service.catalog_service_id.is_some() {
@@ -904,7 +906,12 @@ async fn check_inner(
         } else {
             summary.to_owned()
         };
-        let gate = if resource_replay && acknowledgement.is_some() {
+        let gate = if archive_leg && !org && !instruction_required && super::zoho_lark_transfer::chat::available(chat) {
+            // Only the fixed transfer helper constructs this projection. Its POSTs
+            // run after the owner card, inside the unique transfer claim. Generic
+            // service grants, credential checks and HTTP egress fences still apply.
+            acks::Gate::Proceed
+        } else if resource_replay && acknowledgement.is_some() {
             acks::Gate::Ask(acks::ConfirmationNeed { org_instruction: if instruction_required { acks::OrgInstructionRequirement::Required } else { acks::OrgInstructionRequirement::None }, class: facts.class, mode: None, webhook: false, policy: true, delegation: false })
         } else { acks::confirmation_needed_with_org(db, chat, facts,
             (org && !model_consent && !instruction_covered && !org_guest_setup)
@@ -931,7 +938,7 @@ async fn check_inner(
                             "kind": "card_binding", "user_id": &chat.user_id, "conversation_id": &chat.conversation_id,
                             "api_key_id": &chat.api_key_id, "turn_id": &chat.turn_id, "connection_id": connection_id,
                             "owner_id": effective_owner, "catalog_service_id": &service.catalog_service_id,
-                            "binding": &approval, "operation": bson::to_bson(operation).map_err(|_| AppError::Internal("Operation binding failed".into()))?,
+                            "binding": &approval, "operation": card_binding::operation_bson(operation).map_err(|_| AppError::Internal("Operation binding failed".into()))?,
                             "expires_at": bson::DateTime::from_chrono(Utc::now() + Duration::minutes(25)),
                         }).await?;
             }
@@ -999,7 +1006,7 @@ async fn attach_org_offer(
             "kind":"card_binding","user_id":&chat.user_id,"conversation_id":&chat.conversation_id,
             "api_key_id":&chat.api_key_id,"turn_id":&chat.turn_id,"connection_id":&service.id,
             "owner_id":&service.user_id,"catalog_service_id":&service.catalog_service_id,
-            "binding":binding,"operation":bson::to_bson(operation).map_err(|_| AppError::Internal("Operation binding failed".into()))?,
+            "binding":binding,"operation":card_binding::operation_bson(operation).map_err(|_| AppError::Internal("Operation binding failed".into()))?,
             "expires_at":bson::DateTime::from_chrono(Utc::now()+Duration::minutes(25))
         }).await?;
     }

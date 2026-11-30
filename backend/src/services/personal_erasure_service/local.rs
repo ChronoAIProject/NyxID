@@ -10,7 +10,7 @@ const PAGE: i64 = 32;
 
 /// Bump only when the local inventory gains coverage. `INVENTORY_VERSION` is
 /// the durable domain shape and intentionally remains unchanged for old jobs.
-pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 5;
+pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 6;
 
 pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     use crate::models as m;
@@ -139,6 +139,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"approved_user_id":owner},
         ),
         (
+            m::ownership_transfer::PENDING_COLLECTION_NAME,
+            doc! {"$or":[{"actor_user_id":owner},{"previous_owner_user_id":owner},{"new_owner_user_id":owner}]},
+        ),
+        (
             m::oracle_session::COLLECTION_NAME,
             doc! {"owner_user_id":owner},
         ),
@@ -150,7 +154,7 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         // its org is retained, as are redeemed attribution/audit records.
         (
             m::org_invite::COLLECTION_NAME,
-            doc! {"created_by":owner,"redeemed_at":bson::Bson::Null},
+            doc! {"$or":[{"created_by":owner},{"targeted.issuer_id":owner},{"targeted.recipient.user_id":owner}],"redeemed_at":bson::Bson::Null},
         ),
         (
             m::assistant_group::REQUESTS_COLLECTION_NAME,
@@ -248,6 +252,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         (
             m::assistant_tool_result::COLLECTION_NAME,
             doc! {"$or":[{"user_id":owner},{"actor_id":owner}]},
+        ),
+        (
+            m::zoho_lark_transfer::COLLECTION_NAME,
+            doc! {"user_id":owner},
         ),
         (m::lark_base_write::COLLECTION_NAME, doc! {"user_id":owner}),
         (
@@ -409,6 +417,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner},
         ),
         (
+            m::assistant_group_task::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
+        (
             m::assistant_group_collaboration::READ_STATES,
             doc! {"user_id":owner},
         ),
@@ -503,6 +515,9 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     ));
     rows
 }
+
+// Transfer receipts require repair independently of additions to the base inventory.
+pub(crate) const EFFECTIVE_LOCAL_INVENTORY_REVISION: u32 = LOCAL_INVENTORY_REVISION + 1;
 
 /// Return the owner field paths used by the inventory filters. This is kept
 /// next to the filters so registry drift cannot silently change the orphan

@@ -26,7 +26,7 @@ async fn audits(u: &BaseFixture, event: &str, count: usize) -> Vec<Value> {
     }
     panic!("missing {event} result audit");
 }
-async fn last_failure(u: &BaseFixture) -> crate::models::assistant_conversation::ToolFailure {
+async fn last_failure(u: &BaseFixture) -> crate::models::assistant_conversation::ActivityFailure {
     let row = engine::get(&u.f.state.db, &u.f.owner, &u.f.row.id)
         .await
         .unwrap();

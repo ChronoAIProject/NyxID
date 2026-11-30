@@ -173,6 +173,7 @@ pub(crate) mod job_health;
 pub(crate) mod key_lifecycle;
 pub mod key_service;
 pub mod lark_attachment_tool;
+pub mod lark_base_attachment_read;
 pub mod lark_im_tool;
 pub mod lark_permission;
 pub mod llm_gateway_service;
@@ -315,6 +316,7 @@ mod startup_seed_service;
 #[cfg(test)]
 mod startup_seed_tests;
 pub mod telegram_formatting;
+pub(crate) mod telegram_media_notice;
 pub mod telegram_new_admin;
 pub mod telegram_new_api;
 pub mod telegram_new_claims;
@@ -364,6 +366,7 @@ mod assistant_citation_markers;
 pub mod assistant_continuation;
 pub mod assistant_group_kind;
 pub mod assistant_group_service;
+pub mod assistant_group_task;
 pub mod assistant_instruction_context;
 pub mod assistant_job_service_use;
 pub mod assistant_live;
@@ -512,6 +515,7 @@ pub mod machine_oauth_consent_service;
 pub mod machine_external_grant_service;
 pub mod machine_external_service;
 
+pub mod remote_machine_create_recovery;
 pub mod remote_machine_delete_recovery;
 pub mod remote_machine_delete_retry;
 pub mod remote_machine_events;
@@ -684,3 +688,5 @@ pub(crate) mod nyxbot_channel_setup_service;
 pub mod assistant_avatar_service;
 pub(crate) mod channel_meta_journal_erasure;
 pub mod channel_meta_management_service;
+
+pub mod zoho_lark_transfer;

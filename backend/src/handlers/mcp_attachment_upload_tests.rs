@@ -1,5 +1,7 @@
 //! Real chat dispatch tests for the stored-catalog attachment capability.
 use crate::handlers::credential_record_fixtures::KeySecret;
+#[path = "mcp_cma_deliverable_tests.rs"]
+mod cma_deliverable_tests;
 #[path = "mcp_raw_attachment_tests.rs"]
 mod raw_file_tests;
 use super::*;

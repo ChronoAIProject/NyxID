@@ -679,7 +679,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/social/continue",
             get(handlers::social_auth::continue_signup),
         )
-        .route("/social/{provider}", get(handlers::social_auth::authorize))
+        .route(
+            "/social/{provider}",
+            get(handlers::social_auth::authorize).post(handlers::social_auth::register),
+        )
         .route(
             "/social/apple/callback",
             post(handlers::social_auth::apple_callback),
@@ -2237,6 +2240,8 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/executions", get(handlers::managed_executions::list))
         .route("/executions/{id}", get(handlers::managed_executions::get))
         .route("/usage", get(handlers::billing::get_usage))
+        .route("/usage/turns", get(handlers::billing::get_turn_usage))
+        .route("/work-export", get(handlers::billing::work_export::export))
         .route(
             "/wallet",
             get(handlers::billing::get_wallet).post(handlers::billing::provision_wallet),
@@ -2285,6 +2290,20 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     // bearer nonces, so their GET must not move to the metadata router.
     let org_routes = Router::new()
         .route("/", post(handlers::orgs::create_org))
+        .route("/me/invitations", get(handlers::orgs::pending_invitations))
+        .route(
+            "/me/invitations/{id}/accept",
+            post(handlers::orgs::accept_invitation),
+        )
+        .route(
+            "/me/invitations/{id}/decline",
+            post(handlers::orgs::decline_invitation),
+        )
+        .route("/{org_id}/leave", post(handlers::orgs::leave_org))
+        .route(
+            "/{org_id}/email-invites",
+            post(handlers::orgs::invite_by_email),
+        )
         .route("/join/{nonce}", post(handlers::orgs::redeem_invite))
         .route(
             "/{org_id}",
@@ -3258,6 +3277,20 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .delete(handlers::assistant_group::delete_group),
         )
         .route(
+            "/nyxagent/groups/{id}/task-proposals/{source}/decision",
+            post(handlers::assistant_group_tasks::decide_proposal),
+        )
+        .route(
+            "/nyxagent/groups/{id}/tasks",
+            get(handlers::assistant_group_tasks::list)
+                .post(handlers::assistant_group_tasks::create),
+        )
+        .route(
+            "/nyxagent/groups/{id}/tasks/{task}",
+            get(handlers::assistant_group_tasks::get)
+                .patch(handlers::assistant_group_tasks::update),
+        )
+        .route(
             "/nyxagent/groups/{id}/messages",
             get(handlers::assistant_group::list_messages)
                 .post(handlers::assistant_group::post_message),
@@ -3437,6 +3470,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     // Routes that BLOCK service account tokens (human-only endpoints)
     let api_v1_human_only = Router::new()
         .route(
+            "/zoho-lark-transfers/review",
+            post(handlers::zoho_lark_transfer::review).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/zoho-lark-transfers/{id}/confirm",
+            post(handlers::zoho_lark_transfer::confirm).layer(DefaultBodyLimit::max(128)),
+        )
+        .route(
             "/triggers/{id}/runs/{run_id}/cancel",
             post(handlers::triggers::cancel_run),
         )
@@ -3563,6 +3604,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/remote-machine-operations/{operation_id}",
             get(handlers::remote_machine::operation),
+        )
+        .route(
+            "/remote-machine-operations/{operation_id}/retry-create",
+            post(handlers::remote_machine::retry_create),
+        )
+        .route(
+            "/remote-machine-operations/{operation_id}/cancel-create",
+            post(handlers::remote_machine::cancel_create),
         )
         .route(
             "/remote-machine-operations/{operation_id}/retry-delete",
@@ -3990,6 +4039,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_relay_tokens));
 
     let ownership_routes = Router::new()
+        .route(
+            "/ownership/incoming",
+            get(handlers::admin_ownership::incoming),
+        )
+        .route(
+            "/ownership/incoming/{invitation_id}/accept",
+            post(handlers::admin_ownership::accept),
+        )
         .route(
             "/ownership/{kind}/{id}/authorization",
             get(handlers::admin_ownership::authorization),

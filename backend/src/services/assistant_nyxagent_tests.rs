@@ -72,6 +72,48 @@ fn closed_request_grammar_and_unicode_limit() {
 }
 
 #[test]
+fn channel_bot_notice_preserves_unicode_display_and_prefers_username() {
+    assert_eq!(
+        bot_display_label("  中文机器人\u{202e}\u{200b}  "),
+        Some("中文机器人".into())
+    );
+    let with_username = channel_bot_notice(
+        "channel_bot_linked",
+        "telegram",
+        "中文机器人",
+        Some("@StagingCakeWh1Bot"),
+        Some("cake-shop-assistant"),
+    );
+    assert_eq!(with_username.bot_label.as_deref(), Some("中文机器人"));
+    assert_eq!(
+        with_username.bot_username.as_deref(),
+        Some("StagingCakeWh1Bot")
+    );
+    assert_eq!(with_username.agent.as_deref(), Some("cake-shop-assistant"));
+    assert_eq!(bot_reference("中文机器人", None, "bot-id"), "bot-id");
+    assert_eq!(
+        bot_reference("中文机器人", Some("StagingCakeWh1Bot"), "bot-id"),
+        "@StagingCakeWh1Bot"
+    );
+    assert_eq!(
+        bot_display_label("A\nB\u{2028}C\u{2066}D").as_deref(),
+        Some("ABCD")
+    );
+    assert_eq!(
+        bot_display_label(&"界".repeat(61)).unwrap().chars().count(),
+        60
+    );
+    assert_eq!(
+        bot_key_name("NyxBot channel route", "甜点 店"),
+        "NyxBot channel route 甜点 店"
+    );
+    assert!(bot_key_name("NyxBot channel route", &"🤖".repeat(60)).len() <= 200);
+    let unnamed = channel_bot_notice("channel_owner_verified", "telegram", "\u{200b}", None, None);
+    assert!(unnamed.bot_label.is_none());
+    assert!(unnamed.bot_username.is_none());
+}
+
+#[test]
 fn upstream_body_is_exact_closed_contract_and_never_injects_history_as_input() {
     let body = upstream_body(DEFAULT_MODEL, "new question", Some("conv_id"), "recap");
     assert_eq!(
@@ -864,6 +906,29 @@ fn handoff_cards_are_offered_only_in_direct_specialist_user_turns() {
 }
 
 #[test]
+fn capability_refusal_guidance_searches_authorized_procedures_without_starting_work() {
+    let mut row = stale_test_row(Utc::now());
+    for role in [AgentRole::Orchestrator, AgentRole::Subagent] {
+        row.role = role;
+        for guest in [false, true] {
+            row.guest_turn = guest;
+            let prompt = base_prompt(&row, None);
+            for required in [
+                "Before refusing because no direct operation exists, search authorized skills",
+                "discover a suitable execution tool or worker",
+                "unless current evidence already settles availability",
+                "Keep capability questions discovery-only; report the missing stage",
+                "These rules never extend guest access, grants or approval authority",
+            ] {
+                assert!(prompt.contains(required), "{required}");
+            }
+            assert!(!TASK_COMPLETION_PROMPT.contains("CMA"));
+            assert!(!TASK_COMPLETION_PROMPT.contains("cma_guide"));
+        }
+    }
+}
+
+#[test]
 fn web_research_guidance_reaches_both_roles_without_lifting_guest_limits() {
     let mut row = stale_test_row(Utc::now());
     for role in [AgentRole::Orchestrator, AgentRole::Subagent] {
@@ -1622,6 +1687,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
             background_refusal: None,
             execution_local_retirements: None,
             execution_local_only: false,
+            group_task_source: None,
             restart_offer: None,
             restart_eligibility: None,
             restart_admission: None,

@@ -702,6 +702,8 @@ async fn machine_group_receipts_strip_private_refs_and_refuse_preview_consent() 
         },
     );
     let message = GroupMessage {
+        owner_task_source: false,
+        task_proposal: None,
         collaboration: None,
         activities: vec![],
         org_group: false,

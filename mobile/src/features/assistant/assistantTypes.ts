@@ -241,6 +241,7 @@ export const acknowledgementSchema = z.object({
   expires_at: z.string(),
   confirmation: z
     .object({
+      mandatory: z.literal("zoho_lark_archive").nullish().catch(undefined),
       risk: z.enum(["read", "change", "sensitive", "destructive"]),
       reason: z.string(),
       access_mode: z.enum(["autopilot", "nyxmode", "ask_every_time"]).nullish(),

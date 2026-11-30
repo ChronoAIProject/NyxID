@@ -36,7 +36,7 @@ export function MachineIsolationDetails({
       <p>{translateUi("Agent commands can read this node’s stored credentials and token.")}</p>
       <details>
         <summary className="cursor-pointer text-foreground">{translateUi("Details")}</summary>
-        <p className="pt-2">{SINGLE_USER_SHELL_WARNING}</p>
+        <p className="pt-2">{translateUi(SINGLE_USER_SHELL_WARNING)}</p>
       </details>
     </div>
   );
@@ -81,14 +81,14 @@ export function MachineSeparationSupport({ machine, support, setupNote, humanOnl
     : unsupported ? "Separation prerequisites not met"
     : "Separation support unknown";
   return <div className={humanOnly ? "space-y-1 text-13 text-text-tertiary" : "space-y-1 text-14 text-muted-foreground"} aria-label={translateUi("Separation support")} data-support-reason={reason}>
-    {humanOnly ? <p className={confirmed ? "text-foreground" : "text-warning"}>{label}</p> : <Badge variant={confirmed ? "success" : "warning"}>{label}</Badge>}
+    {humanOnly ? <p className={confirmed ? "text-foreground" : "text-warning"}>{translateUi(label)}</p> : <Badge variant={confirmed ? "success" : "warning"}>{translateUi(label)}</Badge>}
     <p>{confirmed
       ? translateUi("The latest capability report confirms support. Each agent’s stored mode and permissions still apply; existing shared legacy assignments stay shared.")
       : timeout
         ? translateUi("A probe exceeded its five-second bound. A cold Chromium start can cause this; rerun setup when the host is less busy. Support remains unconfirmed until every probe succeeds.")
-        : unsupported ? supportReasons[reason]
+        : unsupported ? translateUi(supportReasons[reason] ?? reason)
         : translateUi("Complete supported capability evidence is missing. Upgrade or reconnect the node and rerun setup. An older support boolean cannot confirm a new separated assignment.")}</p>
-    {!confirmed ? <p>{setupNote ?? SEPARATED_SETUP_NOTE}</p> : null}
+    {!confirmed ? <p>{translateUi(setupNote ?? SEPARATED_SETUP_NOTE)}</p> : null}
     {reason && !humanOnly ? <details><summary className="cursor-pointer">{translateUi("Separate workspace diagnostics")}</summary><p>{reason}</p>{machine?.separated?.reason && machine.separated.reason !== reason ? <p>{machine.separated.reason}</p> : null}</details> : null}
   </div>;
 }

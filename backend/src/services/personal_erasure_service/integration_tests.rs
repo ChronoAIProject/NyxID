@@ -565,6 +565,32 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
         include_str!("../../../test_data/account-export-models.json"),
     )
     .unwrap();
+    // Redacted collections otherwise use selector-only rows below. Exercise
+    // embedded proposal content on the real private-owner deletion path too.
+    let mut bystander_proposal = None;
+    for person in [&owner, &other] {
+        let mut message: crate::models::assistant_group::GroupMessage =
+            bson::from_document(model_inputs["assistant_group_messages"][0].clone()).unwrap();
+        message.id = format!("proposal-source-{person}");
+        message.group_id = format!("nyxg-{}", uuid::Uuid::new_v4().simple());
+        message.user_id = person.clone();
+        message.author_user_id = None;
+        message.role = "user".into();
+        message.org_group = false;
+        message.collaboration = None;
+        let proposal = message.task_proposal.as_ref().unwrap();
+        assert!(!proposal.contract.deliverables.is_empty());
+        assert!(!proposal.assignees.is_empty());
+        assert!(!proposal.intent_digest.is_empty());
+        let row = bson::to_document(&message).unwrap();
+        db.collection::<Document>("assistant_group_messages")
+            .insert_one(row.clone())
+            .await
+            .unwrap();
+        if person == &other {
+            bystander_proposal = Some(row);
+        }
+    }
     let mut domain_rows = Vec::new();
     let mut covered_fields = std::collections::BTreeSet::new();
     for (collection, fields) in super::local::inventory_owner_fields(&owner) {
@@ -962,6 +988,23 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
         status(&db, &owner).await.unwrap().unwrap().status,
         ErasureStatus::Complete
     );
+    let messages = db.collection::<Document>("assistant_group_messages");
+    assert!(
+        messages
+            .find_one(doc! {"_id":format!("proposal-source-{owner}")})
+            .await
+            .unwrap()
+            .is_none(),
+        "owner proposal source and embedded contract must be erased"
+    );
+    assert_eq!(
+        messages
+            .find_one(doc! {"_id":format!("proposal-source-{other}")})
+            .await
+            .unwrap(),
+        bystander_proposal,
+        "bystander proposal must remain byte-for-byte intact"
+    );
     for (id, used, maintained) in [
         ("acl-user", true, false),
         ("acl-maintainer", false, true),
@@ -1305,7 +1348,7 @@ async fn stuck_source_cleanup_recovers_without_repair_or_replaying_completed_dom
     db.collection::<Document>(JOBS).insert_one(doc! {
         "_id":&id,"user_id":&owner,"requested_by":&owner,"owner_deletion_policy":bson::Bson::Null,
         "status":"pending","inventory_version":INVENTORY_VERSION,"domains":domains,
-        "local_inventory_revision":super::local::LOCAL_INVENTORY_REVISION,
+        "local_inventory_revision":super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION,
         "accepted_at":at,"updated_at":at,"completed_at":bson::Bson::Null,
         "lease_token":bson::Bson::Null,"lease_expires_at":bson::Bson::Null,"retry_at":bson::Bson::Null,
     }).await.unwrap();
@@ -1550,7 +1593,7 @@ async fn in_flight_old_inventory_reconciles_before_source_and_survives_legacy_wr
         assert_eq!(complete.status, ErasureStatus::Complete);
         assert_eq!(
             complete.local_inventory_revision,
-            super::local::LOCAL_INVENTORY_REVISION
+            super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION
         );
         assert_delivery_bystanders_unchanged(&db, &preserved).await;
         assert_eq!(

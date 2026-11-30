@@ -47,6 +47,7 @@ pub fn metadata(turn: &ActiveTurn, now: DateTime<Utc>) -> TurnMetadata {
         });
     TurnMetadata {
         eligibility_revision: 0,
+        channel_bot_notices: Vec::new(),
         channel_text_completeness: Default::default(),
         continued_after_restart: turn
             .restart_admission

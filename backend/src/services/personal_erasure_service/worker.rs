@@ -80,7 +80,7 @@ async fn claim_completed_reconciliation(db: &Database) -> AppResult<Option<Perso
                 "inventory_version": INVENTORY_VERSION,
                 "status": "complete",
                 "$expr": {"$and": [
-                    {"$lt": [{"$ifNull": ["$local_inventory_revision", 0]}, super::local::LOCAL_INVENTORY_REVISION]},
+                    {"$lt": [{"$ifNull": ["$local_inventory_revision", 0]}, super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION]},
                     {"$lte": [{"$ifNull": ["$lease_expires_at", bson::DateTime::from_millis(0)]}, "$$NOW"]},
                     {"$lte": [{"$ifNull": ["$retry_at", bson::DateTime::from_millis(0)]}, "$$NOW"]}
                 ]}
@@ -204,7 +204,7 @@ async fn stamp_reconciled(db: &Database, job_id: &str, lease: &str) -> AppResult
         .collection::<Document>(JOBS)
         .update_one(
             doc! {"_id": job_id, "status": "complete", "lease_token": lease, "$expr": {"$gt": ["$lease_expires_at", "$$NOW"]}},
-            vec![doc! {"$set": {"local_inventory_revision": super::local::LOCAL_INVENTORY_REVISION, "lease_token": bson::Bson::Null, "lease_expires_at": bson::Bson::Null, "updated_at": "$$NOW"}}, doc! {"$unset": "reconciliation_remote_blocked"}],
+            vec![doc! {"$set": {"local_inventory_revision": super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, "lease_token": bson::Bson::Null, "lease_expires_at": bson::Bson::Null, "updated_at": "$$NOW"}}, doc! {"$unset": "reconciliation_remote_blocked"}],
         )
         .write_concern(WriteConcern::majority())
         .await?;
@@ -366,7 +366,7 @@ async fn checkpoint(
             "local_inventory_revision": if index < domains.len()
                 && domains[index].domain == "local_inventory"
                 && domains[index].status == DomainStatus::Complete
-            {bson::Bson::Int32(super::local::LOCAL_INVENTORY_REVISION as i32)} else {bson::Bson::Int32(job.local_inventory_revision as i32)},
+            {bson::Bson::Int32(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION as i32)} else {bson::Bson::Int32(job.local_inventory_revision as i32)},
             "lease_token":bson::Bson::Null,"lease_expires_at":bson::Bson::Null,
             "retry_at":{"$dateAdd":{"startDate":"$$NOW","unit":"second","amount":retry_seconds}},
         }},
@@ -383,7 +383,8 @@ fn next_domain_index(job: &PersonalErasureJob) -> Option<usize> {
         .filter(|(_, domain)| {
             domain.status != DomainStatus::Complete
                 || (domain.domain == "local_inventory"
-                    && job.local_inventory_revision < super::local::LOCAL_INVENTORY_REVISION)
+                    && job.local_inventory_revision
+                        < super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION)
         })
         .min_by_key(|(_, domain)| {
             DOMAINS
@@ -862,7 +863,7 @@ mod tests {
         let repaired = super::super::status(&db, &user).await.unwrap().unwrap();
         assert_eq!(
             repaired.local_inventory_revision,
-            super::local::LOCAL_INVENTORY_REVISION
+            super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION
         );
         assert!(
             !db.collection::<Document>(JOBS)
@@ -926,7 +927,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .local_inventory_revision,
-            super::local::LOCAL_INVENTORY_REVISION
+            super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION
         );
         db.drop().await.unwrap();
     }
@@ -985,7 +986,7 @@ mod tests {
         let repaired = super::super::status(&db, &user).await.unwrap().unwrap();
         assert_eq!(
             repaired.local_inventory_revision,
-            super::local::LOCAL_INVENTORY_REVISION
+            super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION
         );
         db.drop().await.unwrap();
     }
@@ -1008,7 +1009,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .local_inventory_revision,
-            super::local::LOCAL_INVENTORY_REVISION
+            super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION
         );
         assert!(schedule.due(now));
         reconcile_completed_if_due(&state, &mut schedule, now)
@@ -1067,7 +1068,7 @@ mod tests {
         assert_eq!(complete.status, ErasureStatus::Complete, "{complete:?}");
         assert_eq!(
             complete.local_inventory_revision,
-            super::local::LOCAL_INVENTORY_REVISION
+            super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION
         );
         assert!(!schedule.due(now + std::time::Duration::from_secs(1)));
         db.drop().await.unwrap();
@@ -1695,7 +1696,107 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(5));
+        assert_eq!(
+            repaired.get_i32("local_inventory_revision"),
+            Ok(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION as i32)
+        );
+        assert!(!reconcile_completed_once(&state).await.unwrap());
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prior_revision_completed_job_erases_zoho_lark_receipts_without_touching_other_owners()
+    {
+        use crate::models::zoho_lark_transfer::{
+            self, Preview, Transfer, TransferScope, TransferState,
+        };
+
+        let (db, user) = super::super::tests::fixture().await;
+        let accepted = super::super::accept(&db, &user, &user, None).await.unwrap();
+        let state = crate::test_utils::test_app_state(db.clone());
+        let prior_revision = (super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION - 1) as i32;
+        db.collection::<Document>(JOBS)
+            .update_one(
+                doc! {"_id": &accepted.id},
+                vec![doc! {"$set": {
+                    "status": "complete",
+                    "completed_at": "$$NOW",
+                    "local_inventory_revision": prior_revision,
+                    "retry_at": "$$NOW",
+                }}],
+            )
+            .await
+            .unwrap();
+
+        let receipt = |owner: &str| {
+            let scope = TransferScope {
+                source_connection_id: uuid::Uuid::new_v4().to_string(),
+                account_id: "1".into(),
+                folder_id: "2".into(),
+                message_id: "3".into(),
+                attachment_id: "4".into(),
+                destination_connection_id: uuid::Uuid::new_v4().to_string(),
+                destination_folder_token: "synthetic_folder".into(),
+            };
+            let now = chrono::Utc::now();
+            Transfer {
+                id: uuid::Uuid::new_v4().to_string(),
+                user_id: owner.into(),
+                resource_key: None,
+                resource_identity: None,
+                scope_key: crate::services::internal_auth::sha256_hex(
+                    &serde_json::to_vec(&scope).unwrap(),
+                ),
+                scope,
+                review: Preview {
+                    filename: "synthetic.bin".into(),
+                    size: 17,
+                    source_binding: "1".repeat(64),
+                    destination_binding: "2".repeat(64),
+                },
+                confirmation: uuid::Uuid::new_v4().to_string(),
+                state: TransferState::Succeeded,
+                attempt: Some(uuid::Uuid::new_v4().to_string()),
+                file_token: Some("synthetic_file_token".into()),
+                created_at: now,
+                updated_at: now,
+                deadline_at: now,
+            }
+        };
+        let bystander = receipt(&uuid::Uuid::new_v4().to_string());
+        let expected_bystander = bson::to_document(&bystander).unwrap();
+        db.collection::<Transfer>(zoho_lark_transfer::COLLECTION_NAME)
+            .insert_many([receipt(&user), bystander.clone()])
+            .await
+            .unwrap();
+
+        assert!(reconcile_completed_once(&state).await.unwrap());
+        let receipts = db.collection::<Document>(zoho_lark_transfer::COLLECTION_NAME);
+        assert_eq!(
+            receipts
+                .count_documents(doc! {"user_id": &user})
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            receipts
+                .find_one(doc! {"_id": &bystander.id})
+                .await
+                .unwrap(),
+            Some(expected_bystander)
+        );
+        let repaired = db
+            .collection::<Document>(JOBS)
+            .find_one(doc! {"_id": &accepted.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(repaired.get_str("status"), Ok("complete"));
+        assert_eq!(
+            repaired.get_i32("local_inventory_revision"),
+            Ok(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION as i32)
+        );
         assert!(!reconcile_completed_once(&state).await.unwrap());
         db.drop().await.unwrap();
     }
@@ -1760,7 +1861,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             repaired.get_i32("local_inventory_revision").unwrap(),
-            super::local::LOCAL_INVENTORY_REVISION as i32
+            super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION as i32
         );
         assert!(
             repaired

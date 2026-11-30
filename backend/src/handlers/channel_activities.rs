@@ -184,14 +184,14 @@ pub async fn route_activities(
     Path(id): Path<String>,
     Query(query): Query<ActivityQuery>,
 ) -> AppResult<Json<ActivityResponse>> {
-    let (owner, _) = super::channel_conversations::resolve_conversation_owner(
+    let (_, route) = super::channel_conversations::resolve_conversation_owner(
         &state,
         &auth.user_id.to_string(),
         &id,
         false,
     )
     .await?;
-    list(&state, &owner, None, Some(&id), query).await
+    list(&state, &route.user_id, None, Some(&id), query).await
 }
 
 pub async fn callback_support(

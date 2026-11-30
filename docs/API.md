@@ -1056,12 +1056,20 @@ Social login supports two modes:
 
 **Flow:**
 
-1. Frontend navigates to `GET /api/v1/auth/social/{provider}` (e.g., via a "Sign in with GitHub" button)
-2. Backend generates a CSRF state token, stores it as a cookie, and redirects (302) to the provider's authorization page
+1. The sign-in page navigates to `GET /api/v1/auth/social/{provider}`. When a user enters an invite on the registration page, the page submits it to the POST endpoint below and navigates to the returned provider URL.
+2. Backend generates a CSRF state token, stores its digest in a cookie, and redirects (302) to the provider's authorization page
 3. User authorizes the application on the provider's site
 4. Provider redirects back to `GET /api/v1/auth/social/{provider}/callback` with `code` and `state` query parameters
 5. Backend validates the state token, exchanges the code for an access token, fetches the user's profile
 6. Backend finds or creates a user, then either creates a browser session and redirects to the frontend or returns tokens via a mobile deep link
+
+#### POST /api/v1/auth/social/{provider}
+
+Start web registration with a JSON body containing `invite_code` and an optional trusted `return_to`. The response sets an HttpOnly state cookie and returns `{"authorization_url":"…"}` with `Cache-Control: no-store`. Navigate the browser to that URL. The invite stays out of the URL.
+
+An invited web start binds the invitation ID to the provider, configured callback origin, and digest of the random state for ten minutes. A callback with the matching state cookie claims the attempt once. A successful new registration consumes one invite use in the transaction that creates the account. An existing social identity or verified email match can sign in without consuming an invite.
+
+During a rolling deployment, if the registration POST returns 404 or 405, the form navigates to the legacy GET endpoint with the `invite_code` query parameter and any `return_to` value. Older clients can continue to use GET. GET starts retain the original HttpOnly invite cookie for callbacks handled by older replicas. POST starts keep the invitation on the API.
 
 #### GET /api/v1/auth/social/{provider}
 
@@ -1075,7 +1083,7 @@ Initiate an OAuth 2.0 authorization flow with a social provider.
 |------------|--------|----------------------------------------|
 | `provider` | string | Social provider: `"github"` or `"google"` |
 
-**Response (302):** Redirects to the provider's authorization page. Sets the `nyx_social_state` HttpOnly cookie containing the CSRF state token.
+**Response (302):** Redirects to the provider's authorization page. Sets the `nyx_social_state` HttpOnly cookie containing the digest of the CSRF state token.
 
 Mobile apps use the mobile-code endpoint below. A legacy mobile start with an
 allowed callback URI receives an update-required redirect.
@@ -1141,12 +1149,15 @@ Possible error keys in the redirect:
 | Code exchange failed              | `social_auth_exchange`        |
 | Profile fetch failed              | `social_auth_profile`         |
 | Social identity could not be linked | `social_auth_conflict`      |
+| New account requires an invite and none was entered | `social_auth_registration_closed` |
+| Invite invalid, used up, deactivated or already redeemed by the same account | `invite_code_invalid`, `invite_code_exhausted`, `invite_code_deactivated`, `invite_code_already_redeemed` |
 | No verified email from provider   | `social_auth_no_email`        |
 | Provider not configured           | `social_auth_unavailable`     |
 | Unsupported provider name         | `social_auth_unsupported`     |
 | Account is deactivated            | `social_auth_deactivated`     |
 
 **Notes:**
+- GitHub uses the `user:email` permission and `/user/emails`. A usable verified primary address takes precedence, followed by the first usable verified address. Private addresses qualify. If none qualify, the callback returns `social_auth_no_email` before reserving an invite.
 - If a user with the same verified email already exists, the social identity is linked to that account
 - If the matched account was previously linked to a different social provider, NyxID re-links it to the current provider
 - `social_auth_conflict` is reserved for write-time identity collisions (for example, if the provider identity is already bound to another account)
@@ -5687,6 +5698,10 @@ Missing, deleted, and inaccessible entries keep their `id` and use
 `deleted: true` with a label numbered in list order (`#1`, `#2`, and so on).
 Use the `deleted` and `disabled` flags to render localized display labels.
 
+For a first-party human session, each item also includes the
+[`authorization` summary](#get-apiv1usersmeconsentsclient_idmachine-grant).
+The list evaluates all clients in the same snapshot as their base consents.
+
 **Auth:** Required
 
 **Response (200):**
@@ -5733,6 +5748,25 @@ client, or consent blocker, then evaluates the grant if the source passes.
 | Client | `client_missing`, `client_disabled`, `client_machine_scope_missing`, `client_proxy_scope_missing` |
 | Consent | `consent_missing`, `consent_expired`, `consent_revision_missing`, `consent_machine_scope_missing`, `consent_proxy_scope_missing` |
 | Grant | `grant_missing`, `grant_revoked`, `grant_expired`, `grant_stale`, `valid` |
+
+The additive `authorization` object is available under the same owner-history
+condition. Its `machine_reason` is the detailed `oauth_machine_status` above.
+Both the list and the detail report the same saved permission state.
+
+| `authorization.status` | First applicable reason | `required_action` |
+| --- | --- | --- |
+| `unavailable` | Owner unavailable, client missing or disabled | `null` |
+| `machine_unavailable` | The registration lacks Machine or REST proxy capability | `null` |
+| `reauthorization_required` | Missing, expired or unversioned consent | Reauthorize from the application |
+| `partially_authorized` | Live consent omits Machine or REST proxy scope | Reauthorize from the application for Machine access |
+| `machine_reauthorization_required` | Missing, revoked, expired or stale Machine grant | Reauthorize from the application for Machine access |
+| `authorized` | Valid source and grant | `null` |
+
+A recovery action has the shape `{"kind":"reauthorize","start":"from_application"}`.
+The application starts a fresh authorization code request with its callback,
+PKCE challenge, state and the required scopes. NyxID signs the consent request
+for the owner to review. A registered callback receives the result. The client
+registration supplies no sign-in launch URL.
 
 A stale grant has a security epoch or consent binding that differs from the
 live source. Proxy capability here means `proxy` or `proxy:*`. The status
@@ -9057,6 +9091,10 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" \
   -d '{"approval_required": false}' \
   http://localhost:3001/api/v1/approvals/service-configs/a1b2c3d4-e5f6-7890-abcd-ef1234567890
 ```
+
+### Organization membership consent
+
+`POST /api/v1/orgs/{id}/members` returns HTTP 202 and the invitation. The role takes effect when the target accepts. The caller reads invitations at `GET /api/v1/orgs/me/invitations`, then posts to `/api/v1/orgs/me/invitations/{id}/accept` or `/decline`. A member leaves with `POST /api/v1/orgs/{id}/leave` (204). The last active administrator must promote another active member or delete the organization. These recipient and leave actions require a first-party human session. See [organization membership](ORG_MODEL.md).
 
 ### Read or replace an organization service's approvers
 

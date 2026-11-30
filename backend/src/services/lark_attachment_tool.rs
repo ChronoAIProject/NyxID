@@ -34,6 +34,7 @@ pub struct AttachmentInput {
 #[serde(tag = "provenance", content = "contract", rename_all = "snake_case")]
 pub enum Projection {
     ImagePublication,
+    BaseAttachmentRead,
     Stored(AttachmentInput),
     Managed(ManagedOperation),
     Refused,
@@ -84,6 +85,8 @@ pub fn is_attachment_operation(endpoint: &McpToolEndpoint) -> bool {
 pub fn untrusted(endpoint: &McpToolEndpoint) -> Option<Projection> {
     if super::lark_im_tool::image_candidate(endpoint) {
         Some(Projection::ImRefused)
+    } else if super::lark_base_attachment_read::candidate(endpoint) {
+        Some(Projection::Refused)
     } else {
         is_attachment_operation(endpoint).then_some(Projection::Refused)
     }
@@ -134,6 +137,15 @@ pub fn stored_projection(
     catalog: Option<&DownstreamService>,
     endpoint: &McpToolEndpoint,
 ) -> Option<Projection> {
+    if super::lark_base_attachment_read::candidate(endpoint) {
+        return Some(
+            if super::lark_base_attachment_read::trusted(catalog, endpoint) {
+                Projection::BaseAttachmentRead
+            } else {
+                Projection::Refused
+            },
+        );
+    }
     if let Some(kind) = super::lark_im_tool::stored(catalog, endpoint) {
         return Some(Projection::Im(kind));
     }
@@ -251,7 +263,7 @@ pub fn stored_projections(catalog: Option<&DownstreamService>, endpoints: &mut [
     }
 }
 
-pub(super) mod multipart;
+pub(crate) mod multipart;
 use super::assistant_acknowledgement_service::ChatAuthority;
 use super::assistant_upload_service::{self as uploads, byte_budget};
 use super::mcp_service::{McpToolService, McpToolSource};
@@ -316,9 +328,14 @@ pub async fn filter_discovery(
     services: &mut [McpToolService],
 ) -> AppResult<()> {
     for service in services.iter_mut() {
-        service
-            .endpoints
-            .retain(|endpoint| !matches!(endpoint.attachment_input, Some(Projection::ImRefused)));
+        service.endpoints.retain(|endpoint| {
+            !matches!(endpoint.attachment_input, Some(Projection::ImRefused))
+                && (!super::lark_base_attachment_read::candidate(endpoint)
+                    || matches!(
+                        endpoint.attachment_input,
+                        Some(Projection::BaseAttachmentRead)
+                    ))
+        });
     }
     if !services
         .iter()
