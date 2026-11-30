@@ -87,6 +87,18 @@ fn decision(proposal: &TaskProposal, action: &str) -> Value {
     json!({"proposal_id":proposal.id,"intent_digest":proposal.intent_digest,"action":action})
 }
 
+async fn independent_group(state: &AppState, group: &AssistantGroup) -> AssistantGroup {
+    groups::create(
+        &state.db,
+        OWNER,
+        "Independent group",
+        &group.member_agent_ids,
+        "user",
+    )
+    .await
+    .unwrap()
+}
+
 async fn refused(
     state: &AppState,
     chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
@@ -334,6 +346,7 @@ async fn group_task_inline_proposal_mounted_mcp_dedupes_responders_and_human_sta
 #[tokio::test]
 async fn group_task_inline_proposal_dismiss_and_foreign_or_service_decisions_create_no_work() {
     let (state, mut calls, server, group, input) = fixture().await;
+    let other = independent_group(&state, &group).await;
     let bearer = token(&state, OWNER).await;
     let authority_source = owner_post(&state, &bearer, &group, &input, None).await;
     let call = next_call(&state, &mut calls, "proposal authority baseline").await;
@@ -534,15 +547,6 @@ async fn group_task_inline_proposal_dismiss_and_foreign_or_service_decisions_cre
         .0,
         StatusCode::NOT_FOUND
     );
-    let other = groups::create(
-        &state.db,
-        OWNER,
-        "Independent group",
-        &group.member_agent_ids,
-        "user",
-    )
-    .await
-    .unwrap();
     let other_root = format!(
         "/api/v1/assistant/nyxagent/groups/{}/task-proposals/{source_id}/decision",
         other.id
@@ -617,6 +621,7 @@ async fn group_task_inline_proposal_dismiss_and_foreign_or_service_decisions_cre
 #[tokio::test]
 async fn group_task_inline_proposal_revalidates_stale_deadline_and_exact_group_membership() {
     let (state, mut calls, server, group, input) = fixture().await;
+    let other = independent_group(&state, &group).await;
     let bearer = token(&state, OWNER).await;
     let source_id = owner_post(&state, &bearer, &group, &input, None).await;
     let call = next_call(&state, &mut calls, "stale proposal").await;
@@ -642,30 +647,22 @@ async fn group_task_inline_proposal_revalidates_stale_deadline_and_exact_group_m
         .filter(|id| **id != input.assignee_agent_ids[0])
         .cloned()
         .collect();
-    let other = groups::create(
-        &state.db,
-        OWNER,
-        "Independent membership",
-        &group.member_agent_ids,
-        "user",
-    )
-    .await
-    .unwrap();
     // Independent-group membership never authorizes a missing source-group member.
     groups::update(&state.db, OWNER, &group.id, None, Some(&remaining))
         .await
         .unwrap();
-    assert!(
-        !http(
-            &state,
-            &bearer,
-            "POST",
-            &root,
-            decision(&proposal, "approve")
-        )
-        .await
-        .0
-        .is_success()
+    let (status, body) = http(
+        &state,
+        &bearer,
+        "POST",
+        &root,
+        decision(&proposal, "approve"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["message"],
+        "Validation error: Choose specialists from this group"
     );
     effects(&state, 0).await;
     assert!(
@@ -707,17 +704,18 @@ async fn group_task_inline_proposal_revalidates_stale_deadline_and_exact_group_m
         row["task_proposal"]["unavailable_reason"],
         "deadline_passed"
     );
-    assert!(
-        !http(
-            &state,
-            &bearer,
-            "POST",
-            &root,
-            decision(&proposal, "approve")
-        )
-        .await
-        .0
-        .is_success()
+    let (status, body) = http(
+        &state,
+        &bearer,
+        "POST",
+        &root,
+        decision(&proposal, "approve"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["message"],
+        "Validation error: Deadline must be in the future"
     );
     effects(&state, 0).await;
     assert_eq!(
@@ -759,9 +757,13 @@ async fn group_task_inline_proposal_requires_real_human_input_and_rejects_ambigu
     .unwrap();
     assert!(bounded.active_turn.unwrap().group_task_source.is_none());
     tx.abort_transaction().await.unwrap();
+    let wrong_offset = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
     for (field, value) in [
         ("due_at", json!("tomorrow at 2")),
-        ("due_at", json!("2026-12-04T12:00:00-05:00")),
+        (
+            "due_at",
+            json!(input.due_at.with_timezone(&wrong_offset).to_rfc3339()),
+        ),
         ("timezone", json!("local")),
         ("request_quote", json!("An agent invented this request")),
         ("assignee_agent_ids", json!([input.reviewer_agent_id])),
