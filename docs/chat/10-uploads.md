@@ -187,7 +187,9 @@ CMA card whose local deadline, persisted history marker or authorized GET has
 expired tells the owner to ask the agent for the existing saved worker file when
 it is still available. HTTP 410 and error code 12101 are terminal for that copy
 and hide retry controls for its expired endpoint; transient failures remain
-retryable. An opaque card that is still readable keeps the ordinary
+retryable. Non-expiry failures use the same localized retry, authorization or
+not-found guidance in inline and opaque CMA cards, without asking the owner to
+upload a worker file. An opaque card that is still readable keeps the ordinary
 download control. A CMA GET from a different bound conversation returns not
 found before expiry is evaluated,
 including after the payload has been purged; an authorized expired read returns

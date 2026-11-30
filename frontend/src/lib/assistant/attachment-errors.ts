@@ -12,9 +12,9 @@ export function attachmentFailure(error: unknown, source?: string): string {
     if (error.errorCode === 12101 || error.status === 410)
       return generatedAttachmentExpired(source);
     if (error.status === 401 || error.status === 403)
-      return "You are not authorized to read this attachment. Sign in as its owner.";
+      return translateUi("You are not authorized to read this attachment. Sign in as its owner.");
     if (error.status === 404)
-      return "This attachment was not found in this conversation.";
+      return translateUi("This attachment was not found in this conversation.");
   }
-  return "The attachment could not be loaded. Try loading it again.";
+  return translateUi("The attachment could not be loaded. Try loading it again.");
 }
