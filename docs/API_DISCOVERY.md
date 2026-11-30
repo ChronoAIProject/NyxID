@@ -635,6 +635,115 @@ Two related requests remain separate follow-ups:
   policies continue to apply. A pre-generated public image URL works without
   changing image-generation authority.
 
+## Reading Lark Base record attachments
+
+The hosted user OAuth catalogs `api-lark` and `api-feishu` publish
+`bitable_attachment_read`. A specialist with the operation selected on its
+connected account can read a Base document during a live turn, including a
+scheduled invocation. Select the reader's endpoint ID in the specialist's
+operation scope. Path input limits can restrict the Base, table, record and
+field. The connection's current Lark permissions also apply to each read.
+The operation downloads and extracts text without modifying records or files.
+Normal BYO OAuth onboarding retains the catalog's hosted OpenAPI URL. The
+reader binds to the genuine published stored operation and its durable ID and
+generation when that URL exactly matches the catalog's compiled Lark or Feishu
+member. Existing connections with no mounted spec also use the stored reader.
+Custom mounts, another hosted member, changed contracts and withdrawn operations
+cannot provide this managed capability; other mounted operations keep their
+ordinary discovery behavior. Every read rechecks the binding and the selected
+OAuth credential's owner and provider.
+
+Give the tool `app_token`, `table_id`, `record_id` and `field_id`. Omit
+`file_token` for a single attachment. For multiple attachments, supply the
+token of one file in that field. NyxID reads the field schema and record on
+each call, rechecks the stable field ID, name and attachment type after reading
+the record, verifies file membership, then uses the
+selected file's media token and provider permission context to download it
+through the same connection. NyxID accepts a bounded `bitablePerm` object
+from the provider's official media URL or the attachment's `extra` metadata.
+The permission context's `tableId` must match the selected table. A context
+containing `attachments` must include the selected field ID, record ID and
+file token; a context with only `tableId` and `rev` is also accepted. If both
+sources carry a permission context, they must agree. Ordinary reads can omit
+the context. An intervening field rename returns `FIELD_CHANGED` before media
+download; retry with the current field ID. A caller supplies fixed
+resource identifiers. The download uses the official host and path with
+redirects disabled.
+
+The result contains `file_name`, `mime_type`, `size` in bytes, untrusted
+document `text`, `page`, `total_pages`, `chunk`, `total_chunks`, `has_more`
+and `ocr_used: false`. Page and chunk are one-based and default to 1. On a
+PDF, read chunks in order through `total_chunks`, then advance to the next
+physical page and reset `chunk` to 1. DOCX and UTF-8 TXT use logical pages
+of up to 1,024 Unicode characters with a single chunk each. A PDF chunk
+has the same character bound. A page with unsupported encoding or malformed
+page content is unread as a whole; no prefix from that page is returned. Other
+physical pages remain readable, and `total_pages` includes unread pages. Hard
+size, text and parser-resource bounds apply to the document even when an earlier
+page is requested. The worker's declared standard-font fallback and positioned
+text rules are defined in the [document contract](chat/10-uploads.md#documents-and-untrusted-content).
+
+The reader returns the following primary error codes with sanitized messages;
+provider payloads, file contents and credentials are excluded:
+
+| Code | Trigger |
+| --- | --- |
+| `LARK_ATTACHMENT_GRANT_REQUIRED` | The live turn, selected operation scope, published catalog contract, connection or pinned user OAuth principal is absent, refused or changes during the read. |
+| `INVALID_ARGUMENTS` | Unknown or malformed arguments, invalid resource identifiers, or zero page/chunk numbers. |
+| `FILE_TOKEN_REQUIRED` | The selected field contains multiple attachments and `file_token` is omitted. |
+| `FIELD_NOT_ATTACHMENT` | The selected stable field ID is not an attachment field (type 17). |
+| `ATTACHMENT_NOT_IN_FIELD` | The selected record field is empty, absent or does not contain the requested file token. |
+| `FIELD_LIST_LIMIT_EXCEEDED` | The selected field is not found within five field-list pages of at most 100 items each. |
+| `FIELD_CHANGED` | Rechecking the stable field ID after reading the record resolves a different field name. A missing field or changed type uses `FIELD_NOT_FOUND` or `FIELD_NOT_ATTACHMENT`. |
+| `BASE_NOT_FOUND` | Lark reports WrongBaseToken (`1254003`) or BaseIdNotFound (`1254040`). |
+| `TABLE_NOT_FOUND` | Lark reports WrongTableId (`1254004`) or TableIdNotFound (`1254041`), or the field-list child returns an uncoded HTTP 404. |
+| `RECORD_NOT_FOUND` | Lark reports WrongRecordId (`1254006`) or RecordIdNotFound (`1254043`), or the record child returns an uncoded HTTP 404. |
+| `FIELD_NOT_FOUND` | Lark reports WrongFieldId (`1254009`) or a field-not-found code (`1254044`/`1254045`), or a completed field listing lacks the selected ID. |
+| `LARK_FORBIDDEN` | A child returns HTTP 401/403 or a recognized provider permission-denial code. |
+| `FILE_NOT_FOUND` | The media download returns HTTP 404. |
+| `LARK_UNAVAILABLE` | A provider request or response stream cannot complete. |
+| `LARK_INVALID_RESPONSE` | Metadata is malformed, oversized or inconsistent; a permission context or media URL is invalid; a download redirects, has an unrecognized provider error or its byte count differs from the reported size. |
+| `LARK_RATE_LIMITED` | A child returns HTTP 429 (including a non-JSON response) or provider code `1254290`. |
+| `UNSUPPORTED_MEDIA_TYPE` | The declared file format, filename, media response type or actual bytes do not identify a supported PDF, DOCX or UTF-8 TXT document. |
+| `FILE_TOO_LARGE` | Provider size, Content-Length or actual streamed download exceeds 20 MiB. |
+| `PAGE_LIMIT_EXCEEDED` | A PDF contains more than 200 physical pages. |
+| `TEXT_LIMIT_EXCEEDED` | Extraction exceeds one million Unicode characters, including decoded text on a page later classified as unread. |
+| `DOCUMENT_EXPANSION_LIMIT` | DOCX expansion exceeds 40 MiB or 1,000 entries, or a PDF page exceeds the Form depth, invocation, cumulative decoded-byte or flattened-operator bound in the document contract. |
+| `OCR_REQUIRED` | The requested PDF page contains painted content but no readable text layer. OCR is not run. |
+| `NO_TEXT_FOUND` | The requested page is blank or a supported text document contains no non-whitespace text. |
+| `TEXT_EXTRACTION_FAILED` | The document cannot be parsed, is encrypted, or the requested PDF page has unsupported encoding/content. |
+| `PAGE_OUT_OF_RANGE` | The requested physical/logical page or chunk does not exist. |
+| `TIMEOUT` | The 30-second call deadline or eight-second parser deadline expires. |
+
+Reads accept up to 20 MiB and 200 PDF pages, with at most one million
+extracted characters. The [document worker](chat/10-uploads.md#documents-and-untrusted-content)
+processes bytes through pipes. Only the requested slice returns from the
+worker. NyxID creates no chat upload, file, cached extraction or result
+handle for this operation. The call deadline is 30 seconds including child
+requests and worker admission. Parser work also has its own eight-second wall
+deadline. A continuation checks current Base contents and authority again.
+
+Startup catalog sync publishes this reader for `api-lark` and `api-feishu`.
+Complete the backend fleet upgrade before exposing or granting it. An older
+binary does not recognize the managed reader row: it lists it as an ordinary
+operation, including in `/mcp/config`, and forwards its reserved path to Lark,
+which returns 404. A mixed fleet therefore cannot provide consistent discovery
+or reads. Current binaries retain the full authority checks above.
+
+Rollback can retain the catalog rows and existing operation selections; on an
+older binary the reader appears as an ordinary reserved GET and returns 404.
+If an operator needs to suppress that stale discovery, the operator can remove
+only the stored `bitable_attachment_read` rows from `api-lark` and `api-feishu`
+through the catalog endpoint API with a human Admin session. Resolve each catalog
+ID with `GET /api/v1/services?include_inactive=true`, find its reader endpoint ID
+with `GET /api/v1/services/{service_id}/endpoints`, delete that row with
+`DELETE /api/v1/services/{service_id}/endpoints/{endpoint_id}`, and verify its
+absence. Preserve other operations and connections. Current-binary startup or
+catalog discovery/sync restores the seeded reader, so optional suppression
+requires checking for restored rows during the cutover. Reauthor the reader's
+operation selection only if its row was deleted and recreated with a new durable
+endpoint identity. This reader has no dedicated rollout flag.
+
 ## Managed Lark Base writes
 
 `bitable_fields_list` is an ordinary read-only GET with `page_size` and
