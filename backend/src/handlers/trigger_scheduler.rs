@@ -37,7 +37,12 @@ pub(crate) async fn tick(state: &AppState) -> AppResult<usize> {
     let Some(_pass) = state.shutdown.background() else {
         return Ok(0);
     };
-    let due = schedules::due(&state.db, Utc::now()).await?;
+    let now = Utc::now();
+    let (mut due, group_tasks) = tokio::try_join!(
+        schedules::due(&state.db, now),
+        schedules::due_group_tasks(&state.db, now),
+    )?;
+    due.extend(group_tasks);
     let count = due.len();
     crate::services::job_health::checkpoint(true);
     // Bounded concurrency lets a slow recipient use its own lease without
@@ -115,6 +120,9 @@ fn recheck_at(run: &TriggerRun, job: &Document) -> chrono::DateTime<Utc> {
 }
 
 async fn run_job_once(state: &AppState, job: &Document) -> AppResult<()> {
+    if job.get_str("kind").ok() == Some(crate::services::assistant_group_task::JOB_KIND) {
+        return Box::pin(super::assistant_group_task_worker::run(state, job)).await;
+    }
     if job.get_str("kind").ok() == Some("pause_notice") {
         return deliver_pause_notice(state, job).await;
     }

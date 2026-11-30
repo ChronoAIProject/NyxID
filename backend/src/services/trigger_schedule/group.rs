@@ -103,6 +103,8 @@ fn message(
     recipients: &[String],
 ) -> GroupMessage {
     GroupMessage {
+        owner_task_source: false,
+        task_proposal: None,
         collaboration: None,
         activities: Vec::new(),
         org_group: false,

@@ -1,7 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   GROUP_IDLE_POLL_MS,
   GROUP_WORKING_POLL_MS,
@@ -38,6 +38,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   client.clear();
   globalThis.__nyxidAssistantHttpMock = undefined;
   useAuthStore.getState().setUser(null);
@@ -122,6 +123,45 @@ describe("useNyxBotGroupMessages", () => {
     await waitFor(() => expect(result.current.isFetching).toBe(false));
     expect(result.current.data?.messages).toHaveLength(56);
     expect(result.current.data?.before_seq).toBeNull();
+    unmount();
+  });
+
+  it("polls a new proposal on an older source and refreshes its decision without reloading", async () => {
+    const group = await newGroup();
+    const source = {
+      id: "owner-source", seq: 2, role: "user" as const, agent: null,
+      text: "Create the fully specified reviewed task.", created_at: "2026-11-30T00:00:00Z",
+    };
+    const proposal = {
+      id: "proposal", intent_digest: "intent", can_approve: true, unavailable_reason: null,
+      assignees: [{ id: "researcher", name: "Researcher" }],
+      reviewer: { id: "reviewer", name: "Reviewer" }, deliverables: ["Full checklist"],
+      completion_criteria: "Verify every check", due_at: "2026-12-04T04:00:00Z",
+      timezone: "Asia/Singapore", status: "pending" as const, task_id: null,
+      created_at: "2026-11-30T00:01:00Z", decided_at: null,
+    };
+    let phase = 0;
+    const read = vi.spyOn(nyxBotApi, "groupMessages").mockImplementation(async () => ({
+      group, pending_actions: [], before_seq: 51,
+      messages: [{ ...source, id: "recent", role: "notice", seq: 100, text: "Latest reply" }],
+      task_proposal_messages: phase === 0 ? [] : [{ ...source, task_proposal: phase === 1 ? proposal : {
+        ...proposal, status: "approved", can_approve: false, task_id: "task",
+        decided_at: "2026-11-30T00:02:00Z",
+      } }],
+    }));
+    const { result, unmount } = renderHook(() => useNyxBotGroupMessages(group.id), { wrapper });
+    await waitFor(() => expect(result.current.data?.messages).toHaveLength(1));
+    phase = 1;
+    await act(() => result.current.refetch());
+    await waitFor(() => expect(result.current.data?.messages[0]?.task_proposal?.status).toBe("pending"));
+    expect(result.current.data?.messages.map((message) => message.seq)).toEqual([2, 100]);
+    expect(result.current.data?.before_seq).toBe(51);
+    phase = 2;
+    await act(() => result.current.refetch());
+    await waitFor(() => expect(result.current.data?.messages[0]?.task_proposal?.status).toBe("approved"));
+    expect(read).toHaveBeenLastCalledWith(group.id, undefined, [source.id]);
+    expect(result.current.data?.messages[0]?.task_proposal?.task_id).toBe("task");
+    expect(result.current.data?.before_seq).toBe(51);
     unmount();
   });
 });
