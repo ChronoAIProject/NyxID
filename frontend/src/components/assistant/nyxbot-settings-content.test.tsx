@@ -953,5 +953,31 @@ it("focuses cached organization deep links after dialog autofocus and keeps Ente
   await user.click(field);
   await user.keyboard("{Enter}");
   expect(writes).toEqual([]);
-  expect(screen.getByRole("button",{name:"Save changes"})).toBeEnabled();
+  expect(await screen.findByRole("dialog", {name:"Review changes"})).toBeVisible();
+});
+
+it("preserves native Enter-to-review for personal limits", async () => {
+  const user=renderPage();
+  const field=await screen.findByRole("spinbutton",{name:"Live specialists"});
+  expect(screen.getByRole("form",{name:"NyxBot preferences"})).toBeInstanceOf(HTMLFormElement);
+  fireEvent.change(field,{target:{value:"12"}});
+  await user.click(field);
+  await user.keyboard("{Enter}");
+  expect(await screen.findByRole("dialog",{name:"Review changes"})).toBeVisible();
+  expect(writes).toEqual([]);
+  await confirmChanges();
+  await waitFor(() => expect(writes).toEqual([{method:"PUT",endpoint:"/assistant/nyxagent/settings",body:{max_live_subagents:12}}]));
+});
+it.each(["pending","error"] as const)("keeps organization forms available while personal settings are %s", async (state) => {
+  organizationFixtures();
+  settingsRead=state;
+  const user=renderPage();
+  const field=await screen.findByRole("spinbutton",{name:"Metacortex"});
+  expect(screen.queryByRole("form",{name:"NyxBot preferences"})).not.toBeInTheDocument();
+  expect([...document.forms].every((form) => !form.parentElement?.closest("form"))).toBe(true);
+  fireEvent.change(field,{target:{value:"12"}});
+  await user.click(field);
+  await user.keyboard("{Enter}");
+  expect(await screen.findByRole("dialog",{name:"Review changes"})).toBeVisible();
+  expect(writes).toEqual([]);
 });

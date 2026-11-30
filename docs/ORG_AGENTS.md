@@ -39,7 +39,9 @@ that applies to every numeric cap. NyxBot's `limit_reached` result includes
 or open settings; Members ask an organization Admin. The canonical deep link is
 `/assistant?panel=nyxbot&panelTab=tasks/organizations`, also returned by
 `nyxid__settings_link` area `organization_agent_limits`. The web panel focuses the
-Organization agents heading when it renders. Creation dialogs show capacity and
+Organization agents heading when it renders. The group loads independently of
+personal preferences, and Enter in either settings form opens the change review.
+Creation dialogs show capacity and
 settings actions, and workspace search exposes the same destination.
 
 ## Member access and governance

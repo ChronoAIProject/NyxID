@@ -98,8 +98,7 @@ function OrganizationLimitForm({ org, ceiling }: { readonly org: NyxBotOrgLimit;
       <GroupedRow asChild>
         <form
           noValidate
-          // The scope's save bar reviews and validates every dirty organization.
-          onSubmit={(event) => event.preventDefault()}
+          onSubmit={form.handleSubmit(save)}
           aria-label={translateUi("Specialist limit for {{name}}", { name: org.name })}
         >
           <FormField control={form.control} name="max_live_subagents" render={({ field }) => (

@@ -95,8 +95,9 @@ export function NyxBotSettingsContent({section}: {readonly section?: string} = {
             }
           />
         ) : (
-          <SettingsForm settings={settings.data} section={section} />
+          <SettingsForm settings={settings.data} />
         )}
+        <OrganizationAgentsSection section={section} />
         <AutomationPreferences />
         <NotificationPreferences />
         <div className="@container/channel-bots">
@@ -125,7 +126,7 @@ function formValues(settings: NyxAgentSettings): NyxAgentSettingsForm {
   };
 }
 
-function SettingsForm({ settings, section }: { readonly settings: NyxAgentSettings; readonly section?: string }) {
+function SettingsForm({ settings }: { readonly settings: NyxAgentSettings }) {
   useUiTranslation();
   const update = useUpdateNyxBotSettings();
   const systemSkillsEnabled = useAuthStore((s) =>
@@ -179,10 +180,11 @@ function SettingsForm({ settings, section }: { readonly settings: NyxAgentSettin
 
   return (
     <Form {...form}>
-      <div
-        role="form"
+      <form
         aria-label={translateUi("NyxBot preferences")}
         // Limits are validated by the schema so messages match the rest of the form.
+        noValidate
+        onSubmit={form.handleSubmit(save)}
         className="space-y-6"
       >
         <GroupedList title={translateUi("General")}>
@@ -302,7 +304,6 @@ function SettingsForm({ settings, section }: { readonly settings: NyxAgentSettin
             />
           ))}
         </GroupedList>
-        <OrganizationAgentsSection section={section} />
         {systemSkillsEnabled && (
         <GroupedList title={translateUi("Built-in skills")}>
           <FormField
@@ -383,7 +384,7 @@ function SettingsForm({ settings, section }: { readonly settings: NyxAgentSettin
           }}
           saveLabel={translateUi("Save settings")}
         />
-      </div>
+      </form>
     </Form>
   );
 }
