@@ -253,6 +253,26 @@ try {
     assert.equal(databaseValue(providerEnv, "db.encryption_key_lifecycle.countDocuments({'initializing.0':{$exists:true}})"), 0);
   }
   Object.assign(providerEnv, { BROWSER_COOKIE_ISOLATION: "true", SSO_RESTRICTED_CLIENT_ID: clientId, BROWSER_LEGACY_COOKIE_DOMAINS: site });
+  const legacyDigest = createHash("sha256").update(legacyCookie).digest("hex");
+  const legacySession = databaseValue(providerEnv,
+    `db.sessions.findOne({token_hash:${JSON.stringify(legacyDigest)},revoked:false,expires_at:{$gt:new Date()}},{_id:1,expires_at:1})`);
+  assert.ok(legacySession && typeof legacySession._id === "string",
+    "The uncut database has a live legacy browser session");
+  const { _id: legacySessionId, expires_at: legacyExpiresAt } = legacySession;
+  assert.equal(databaseValue(providerEnv, "db.browser_auth_migrations.countDocuments({})"), 0);
+  // Full-binary maintenance preview must not activate cutover, even with the
+  // flag enabled and an as-yet unprovisioned restricted SSO registration.
+  const preview = spawnSync(backend, ["cleanup-orphans", "--dry-run"], {
+    cwd: scratch, env: providerEnv, encoding: "utf8",
+  });
+  assert.equal(databaseValue(providerEnv, "db.browser_auth_migrations.countDocuments({})"), 0,
+    "Maintenance preview leaves the cutover marker absent");
+  assert.equal(databaseValue(providerEnv,
+    `db.sessions.countDocuments({_id:${JSON.stringify(legacySessionId)},token_hash:${JSON.stringify(legacyDigest)},revoked:false,expires_at:new Date(${JSON.stringify(legacyExpiresAt)})})`), 1,
+    "Maintenance preview preserves the exact legacy browser digest and absolute expiry");
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.ok(preview.stdout.includes("Scanning for orphaned user_endpoints and user_api_keys..."),
+    "The maintenance command reaches its cleanup preview");
   run(backend, ["browser-sso-client"], { env: { ...providerEnv, SSO_PROVISION_CLIENT_SECRET: secret,
     SSO_PROVISION_REDIRECT_URI: `${rpUrl}/api/v1/auth/browser-sso/callback` } });
   assert.equal(databaseValue(providerEnv, "db.browser_auth_migrations.countDocuments({})"), 0,
@@ -261,6 +281,12 @@ try {
     "Provisioning preserves the live legacy browser digest");
   let provider = startBackend("provider", providerEnv);
   await healthy(providerPort, provider);
+  assert.equal(databaseValue(providerEnv,
+    "db.browser_auth_migrations.countDocuments({_id:'browser-session-isolation-v1',cutover_at:{$type:'date'},retired_at:{$type:'date'}})"), 1,
+    "Serving startup durably activates and completes browser cutover");
+  assert.equal(databaseValue(providerEnv,
+    `db.sessions.countDocuments({_id:${JSON.stringify(legacySessionId)},token_hash:'retired-browser-session',revoked:false,expires_at:new Date(${JSON.stringify(legacyExpiresAt)})})`), 1,
+    "Serving startup retires the same legacy browser digest while preserving the session lifetime");
 
   Object.assign(rpEnv, { BROWSER_COOKIE_ISOLATION: "true", SSO_UPSTREAM_ISSUER: providerIssuer,
     SSO_UPSTREAM_BROWSER_ORIGIN: providerUrl, SSO_UPSTREAM_CA_FILE: ca,

@@ -739,15 +739,6 @@ async fn server_run(cli: Cli) {
         }
         _ => {}
     }
-    mw::browser_cookies::initialize_resolved(&db, &mut config, browser_cutover)
-        .await
-        .expect("Failed to initialize browser cookie cutover");
-    services::browser_sso_provider::initialize(&db, &config)
-        .await
-        .expect("Failed to initialize browser SSO provider");
-    services::browser_sso_rp::initialize(&db, &config)
-        .await
-        .expect("Failed to initialize browser SSO relying party");
     services::platform_help_service::ensure(&db)
         .await
         .expect("Failed to initialize public help");
@@ -820,6 +811,18 @@ async fn server_run(cli: Cli) {
             .expect("Key lifecycle initialization fence changed");
         return;
     }
+
+    // Only serving startup activates browser cutover and SSO runtime indexes.
+    // Maintenance commands above retain read-only configuration validation.
+    mw::browser_cookies::initialize_resolved(&db, &mut config, browser_cutover)
+        .await
+        .expect("Failed to initialize browser cookie cutover");
+    services::browser_sso_provider::initialize(&db, &config)
+        .await
+        .expect("Failed to initialize browser SSO provider");
+    services::browser_sso_rp::initialize(&db, &config)
+        .await
+        .expect("Failed to initialize browser SSO relying party");
 
     let jobs = Arc::new(services::job_health::Jobs::new(&config));
     services::billing::exact_migration::spawn(db.clone(), config.billing_exact_cutover_drained);
