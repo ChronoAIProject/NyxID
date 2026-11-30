@@ -3831,26 +3831,11 @@ async fn limit_reached(
     live: u64,
 ) -> AppResult<(Value, String)> {
     use crate::services::{
-        assistant_links::AssistantPage, assistant_org_settings_service::organization_name,
+        assistant_links::AssistantPage, assistant_org_settings_service::limit_organization,
     };
-    let organization = if actor != owner {
-        let org = state
-            .db
-            .collection::<crate::models::user::User>(crate::models::user::COLLECTION_NAME)
-            .find_one(mongodb::bson::doc! {"_id":owner,"user_type":"org","is_active":true})
-            .await?
-            .ok_or_else(|| AppError::NotFound("Organization not found".into()))?;
-        Some(json!({"id":owner,"name":organization_name(&org)}))
-    } else {
-        None
-    };
-    let can_change = if organization.is_some() {
-        crate::services::org_agent_service::access(&state.db, actor, owner)
-            .await?
-            .can_write()
-    } else {
-        true
-    };
+    let org = limit_organization(&state.db, actor, owner).await?;
+    let can_change = org.as_ref().is_none_or(|org| org.can_edit);
+    let organization = org.map(|org| json!({"id":org.id,"name":org.name}));
     let page = if organization.is_some() {
         AssistantPage::OrganizationAgentLimits
     } else {

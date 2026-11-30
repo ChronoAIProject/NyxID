@@ -19,6 +19,37 @@ use crate::{
     },
 };
 
+pub struct OrganizationLimitRef {
+    pub id: String,
+    pub name: String,
+    pub can_edit: bool,
+}
+
+/// Creation has already resolved maintenance authority; refusal metadata uses
+/// the active resource owner and rechecks live Admin authority for the link.
+pub async fn limit_organization(
+    db: &Database,
+    actor: &str,
+    owner: &str,
+) -> AppResult<Option<OrganizationLimitRef>> {
+    if actor == owner {
+        return Ok(None);
+    }
+    let org = db
+        .collection::<User>(USERS)
+        .find_one(doc! {"_id":owner,"user_type":"org","is_active":true})
+        .await?
+        .ok_or_else(|| AppError::NotFound("Organization not found".into()))?;
+    let can_edit = org_agent_service::access(db, actor, owner)
+        .await?
+        .can_write();
+    Ok(Some(OrganizationLimitRef {
+        id: org.id.clone(),
+        name: organization_name(&org),
+        can_edit,
+    }))
+}
+
 pub struct OrganizationLimit {
     pub org_id: String,
     pub name: String,
