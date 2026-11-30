@@ -42,6 +42,8 @@ export interface AssistantSearch extends AccountPanelSearch {
   readonly details?: AgentDetailsTab;
   /** Focus one connection in the agent Channels tab. */
   readonly connection?: string;
+  /** Reveal a machine capability editor in Access. */
+  readonly machine?: string;
   readonly g?: string;
   readonly mock?: 1;
 }
@@ -71,6 +73,8 @@ function parseChatSearch(
       : {}),
     ...(search.details === "channels" && typeof search.connection === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(search.connection)
       ? { connection: search.connection } : {}),
+    ...(search.details === "grants" && typeof search.machine === "string" && search.machine
+      ? { machine: search.machine } : {}),
     ...(typeof search.g === "string" && search.g ? { g: search.g } : {}),
     ...(search.mock === 1 || search.mock === "1"
       ? { mock: 1 as const }

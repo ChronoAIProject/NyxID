@@ -1,3 +1,5 @@
+import { useMachineAccess } from "@/hooks/use-machine-access";
+import { Link } from "@tanstack/react-router";
 import { OrgAgentMemberAccess } from "./org-agent-member-access";
 import { OrgGuestGrantsAdoption } from "./org-guest-grants-adoption";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
@@ -159,9 +161,9 @@ function accessAuthorityCopy(
   agent: AssistantAgent,
   requestMode: "denied" | "routed_to_nyxbot" | undefined,
 ): string {
-  const sandbox = "This specialist is sandboxed: it cannot grant access to itself or to other agents.";
+  const sandbox = translateUi("This specialist is sandboxed: it cannot grant access to itself or to other agents.");
   const direct =
-    "When you talk to it directly, it tells you what it is missing and continues; you grant access here.";
+    translateUi("When you talk to it directly, it tells you what it is missing and continues; you grant access here.");
   if (agent.owner_kind === "org") {
     const org = agent.owner_name ?? "the organization";
     return agent.can_maintain === false
@@ -241,6 +243,7 @@ function AgentDetailsSheetContent({
   agents,
   proposalId,
   connectionId,
+  machineId,
   tab,
   open,
   onOpenChange,
@@ -250,6 +253,7 @@ function AgentDetailsSheetContent({
   readonly agents: readonly AssistantAgent[];
   readonly proposalId?: string;
   readonly connectionId?: string;
+  readonly machineId?: string;
   readonly tab?: AgentDetailsTab;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
@@ -327,8 +331,8 @@ function AgentDetailsSheetContent({
             <SheetTitle className="sr-only">{translateUi("Agent details")}</SheetTitle>
             <div className={`agent-header-row relative flex min-h-8 items-center ${compact ? "gap-3" : "gap-4"}`}>
               {agent ? <>
-                <span className={`agent-header-avatar flex shrink-0 items-center justify-center ${compact ? "size-8" : "size-28"}`}>
-                  {avatarPreview?.agentId === agent.id ? <AvatarRenderer config={avatarPreview.config} kind={agent.kind} theme={avatarTheme} mood={avatarPreview.mood} eventKey={avatarPreview.eventKey} pixels={compact ? 32 : 112} animated={!compact} label={translateUi("Avatar preview")} className="block size-full"/> : <AgentAvatar agent={agent} size={compact ? "lg" : "showcase"} animated={!compact} mood={activityMood(agent)} />}
+                <span className={`agent-header-avatar flex shrink-0 items-center justify-center ${compact ? "size-8" : "size-11"}`}>
+                  {avatarPreview?.agentId === agent.id ? <AvatarRenderer config={avatarPreview.config} kind={agent.kind} theme={avatarTheme} mood={avatarPreview.mood} eventKey={avatarPreview.eventKey} pixels={compact ? 32 : 44} animated={!compact} label={translateUi("Avatar preview")} className="block size-full"/> : <AgentAvatar agent={agent} size={compact ? "lg" : "xl"} animated={!compact} mood={activityMood(agent)} />}
                 </span>
                 <p title={agentTitle(agent)} className={`agent-header-name min-w-0 truncate type-card-title ${searchOpen ? "max-w-[30%] shrink" : "flex-1"}`}>{agentTitle(agent)}</p>
               </> : <span className="min-w-0 flex-1 type-card-title">{translateUi("Agent details")}</span>}
@@ -340,10 +344,9 @@ function AgentDetailsSheetContent({
             <div className="agent-header-subtitle pt-2">
               {agent ? <>
                 <SheetDescription className="text-13 text-text-tertiary">
-                  {avatarPreview?.agentId === agent.id ? translateUi("Avatar preview") : [agentHandle(agent), agent.kind === "nyxbot" ? "Personal agent" : "Specialist", AGENT_STATUS_LABEL[agent.status], agent.owner_kind === "org" && agent.can_maintain === false ? undefined : `${agent.memory_count} ${agent.memory_count === 1 ? "memory" : "memories"}`].filter(Boolean).join(" · ")}
-                  {agent.kind === "specialist" ? <span className="agent-header-created block">{translateUi("Created by ")}{agent.created_by === "nyxbot" ? translateUi("NyxBot") : translateUi("you")}</span> : null}
+                  {avatarPreview?.agentId === agent.id ? translateUi("Avatar preview") : [agentHandle(agent), translateUi(agent.kind === "nyxbot" ? "Personal agent" : "Specialist"), AGENT_STATUS_LABEL[agent.status], agent.owner_kind === "org" && agent.can_maintain === false ? undefined : translateUi(agent.memory_count === 1 ? "{{count}} memory" : "{{count}} memories", { count: agent.memory_count })].filter(Boolean).join(" · ")}
+                  {agent.kind === "specialist" ? <span className="agent-header-created block">{translateUi("Created by {{creator}}", { creator: agent.created_by === "nyxbot" ? translateUi("NyxBot") : translateUi("you") })}</span> : null}
                 </SheetDescription>
-                <ReadOnlyNote agent={agent} />
               </> : <SheetDescription>{noAccess ? translateUi("This agent is not available to you.") : translateUi("Loading agent...")}</SheetDescription>}
             </div>
           </SheetHeader>
@@ -379,6 +382,7 @@ function AgentDetailsSheetContent({
             agents={agents}
             proposalId={proposalId}
             connectionId={connectionId}
+            machineId={machineId}
             tab={tab}
             requestMode={requestMode}
             memory={detail.data?.memory ?? []}
@@ -411,6 +415,7 @@ function AgentDetailsContent({
   agents,
   proposalId,
   connectionId,
+  machineId,
   tab,
   requestMode,
   memory,
@@ -422,6 +427,7 @@ function AgentDetailsContent({
   readonly agents: readonly AssistantAgent[];
   readonly proposalId?: string;
   readonly connectionId?: string;
+  readonly machineId?: string;
   readonly tab?: AgentDetailsTab;
   readonly requestMode?: "denied" | "routed_to_nyxbot";
   readonly searchHost: HTMLElement | null;
@@ -532,6 +538,7 @@ function AgentDetailsContent({
             >
               <GroupedFormScope collect>
                 <CompactScroll data-panel-scroll="" active={selected === value && !searching} className="assistant-scrollbar flex-1 space-y-6 pb-6">
+                  <ReadOnlyNote agent={agent} />
                   {value === "overview" ? (
                     <>
                       <GroupedList
@@ -631,7 +638,7 @@ function AgentDetailsContent({
                               <GroupedRow
                                 search={{ id: "nyxbot-full-access", title: translateUi("Connected services and account"), breadcrumb: "Access", keywords: "Full access" }}
                                 title={translateUi("Connected services and account")}
-                                accessory="Full access"
+                                accessory={translateUi("Full access")}
                               />
                             </GroupedList>
                           )}
@@ -639,6 +646,8 @@ function AgentDetailsContent({
                           agent.can_maintain !== false ? (
                             <MachineCapabilities
                               agentId={agent.id}
+                              agent={agent}
+                              initialMachineId={selected === "grants" ? machineId : undefined}
                               disabled={readOnly}
                             />
                           ) : null}
@@ -1246,13 +1255,15 @@ function ApprovalSummary({ agent }: { readonly agent: AssistantAgent }) {
 }
 
 function ReadOnlyGrants({ agent, requestMode }: { readonly agent: AssistantAgent; readonly requestMode?: "denied" | "routed_to_nyxbot" }) {
+  const client = useQueryClient();
+  const cachedNodes = client.getQueryData<readonly import("@/types/nodes").NodeInfo[]>(["nodes"]);
   const target = useDrawerSearchTarget({ id: "agent-service-access", title: translateUi("Service and guest access"), breadcrumb: "Access" });
   return (<section ref={target} tabIndex={-1} aria-label={translateUi("Access grants")}>
                                   <GroupedList title={translateUi("Services")}>
                                     {agent.services.map((id) => <GroupedRow key={id} title={id} accessory={agent.org_role === "admin" ? agent.guest_access[id] : undefined} />)}
                                   </GroupedList>
-                                  {Boolean(agent.machines?.length) && <GroupedList title={translateUi("Machines")}>
-                                    {agent.machines?.map((id) => <GroupedRow key={id} title={id} />)}
+                                  {Boolean(agent.machines?.length) && <GroupedList title={translateUi("Machines")} footer={translateUi("Detailed workspace separation and per-machine capability settings are visible only to maintainers.")}>
+                                    {agent.machines?.map((id) => <GroupedRow key={id} title={cachedNodes?.find(node => node.id === id)?.name ?? id} />)}
                                   </GroupedList>}
                                   <section aria-label={translateUi("Access authority")} className="p-4 type-secondary">{accessAuthorityCopy(agent, requestMode)}</section>
                                 </section>);
@@ -1266,6 +1277,7 @@ function GrantsForm({
   readonly requestMode?: "denied" | "routed_to_nyxbot";
 }) {
   useUiTranslation();
+  const navigate = useContext(DrawerNavigationContext);
   const searchTarget = useDrawerSearchTarget({ id: "agent-service-access", title: translateUi("Service and guest access"), breadcrumb: "Access", keywords: "permissions guest service actions" });
   const orgChannels = useFeature(FEATURE_FLAG.ORG_SPECIALIST_CHANNELS);
   const canManageGuests =
@@ -1277,6 +1289,10 @@ function GrantsForm({
   const logins = useSavedLogins("all");
   const serviceName = (id: string) => { const key = inventory.data?.find((key) => key.id === id || key.slug === id); return key?.name || key?.label || id; };
   const readOnly = agent.status === "destroyed" || agent.can_maintain === false;
+  const machineAccess = useMachineAccess(agent.id, !readOnly);
+  const machineEditing = useFeature(FEATURE_FLAG.MACHINE_CAPABILITIES);
+  const machineContexts = useFeature(FEATURE_FLAG.MACHINE_CONTEXTS);
+  const canReviewMachines = machineEditing || machineContexts || Boolean(machineAccess.data?.length || machineAccess.error);
   const form = useAppForm<AssistantAgentGrants>({
     resolver: zodResolver(assistantAgentGrantsSchema),
     resetOptions: { keepDirtyValues: true },
@@ -1374,6 +1390,7 @@ function GrantsForm({
                     value={field.value ?? []}
                     onChange={field.onChange}
                     disabled={readOnly}
+                    footer={kind === "machines" ? <div className="space-y-2"><p>{translateUi(dirtyFields.machines ? "Save machine assignments first, then review workspace separation and capabilities below." : "Save machine assignments, then review workspace separation and allowed capabilities. Selecting a machine does not by itself make every tool available.")}</p>{navigate && !readOnly && canReviewMachines ? <button type="button" className="type-button underline underline-offset-4" onClick={() => void navigate("agent-machine-access")}>{translateUi("Review machine access")}</button> : null}</div> : <div className="space-y-2"><p>{translateUi("Saved logins work only in Secure browser on assigned machines, never Developer browser. On separated machines, also allow each login under Machine access below.")}</p><Link to="/assistant/machines" search={{ tab: "logins" }}>{translateUi("Manage saved logins")}</Link></div>}
                   />
                 </FormItem>
               )}

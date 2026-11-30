@@ -16,6 +16,24 @@ Agent details retains Overview, Access, Skills, Memory and Channels in the exist
 
 Instructions, approval override and channel progress retain independent drafts across tabs, nested pages and search. Review changes shows each changed section and translated field/value labels while preserving user content. Save changes reports partial success independently; Discard resets remaining drafts to saved values. The visible pinned summary names changed sections. Cross-links and search share the same draft guards, reveal path and focus handling; the readable Access target also exists for organization non-maintainers.
 
+
+Machine assignments link to the nested workspace/capability editor; machine rows
+show assignment, mode, enabled tools and pending updates. `details=grants` accepts
+`machine=<node>` to reveal that editor. Machine-local saved-logins controls show
+inherited, none and explicit choices, with specialist-grant and organization
+boundaries and separated-browser reset disclosure. Capability drafts survive
+refresh failures and external revision changes; a blocked draft names its machine
+and provides inline refresh/reload. Saves adopt the server-accepted values and
+revision. Owner mode requests link to the returned approval card and retain their
+independent owner approval path. See [Machine nodes](../MACHINE_NODES.md#shared-machines-action-cards-and-activity)
+for the governing machine contract.
+
+The expanded Agent details avatar is 44px; compact chrome uses 32px. Selected
+service, machine and login checkmarks inherit the row text color. Read-only
+explanations scroll with tab content. Machine cards separate identity/connection
+from metadata, and hosted detail sheets present one visible header with scrolling
+tabs that reveal the selected section.
+
 Connection, verification, audience, memory Forget/Delete and skill actions report their immediate outcomes separately. They are not undone by discarding staged forms. Adding or editing a memory note uses its registered Review changes / Save changes form. Learning is analysis of eligible conversations, and may yield a private proposal or none. A publication request can immediately publish and attach under the approving chat’s Full access mode; otherwise the server returns its confirmation card. Threshold editing is available only while learning is enabled, accepts integers 1–50 and displays the server-accepted value after saving.
 
 Register a bot inside Agent details keeps the selected agent and retained drafts. Continue returns to Available bots; registration, connection and messaging-account verification remain separate steps. An organization specialist locks the registration owner. Managed Telegram setup resumes only requests for that owner; unrelated saved requests can be managed separately and cannot change the contextual scope or complete this registration. Choosing another platform remains available.

@@ -134,6 +134,7 @@ export function useDrawerSearchEntries(
   const tab = useContext(DrawerSearchTabContext);
   const inherited = useContext(DrawerSearchRevealContext);
   const currentEntries = entries.map((entry) => ({ ...inherited, ...entry,
+    reveal: () => { inherited?.reveal?.(); if (entry.reveal !== inherited?.reveal) entry.reveal?.(); },
     title: entry.title,
     breadcrumb: entry.breadcrumb?.split(" › ").map((part, index) => index === 0 ? translateUi(part === "Memory" ? "Agent memory" : part) : part).join(" › "),
     keywords: `${entry.title} ${entry.breadcrumb ?? ""} ${entry.keywords ?? ""} ${[entry.title, ...(entry.breadcrumb?.split(" › ") ?? [])].map((title) => drawerSectionInfo(title) ?? "").join(" ")}`,

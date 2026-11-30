@@ -231,3 +231,15 @@ Final browser command from `frontend/`:
 ```
 
 The [change guide](2026-11-28-agent-details-change-guide.md) contains the current feature map, access improvements, save/action semantics, role behavior, walkthrough, local preview command and stable captures. The draft PR description links the standalone unlisted gist and revision-pinned preview assets. Publication is limited to the feature branch, draft PR and gist; no merge, deployment, live configuration or protection changes are part of this work.
+
+
+## 2026-11-30 machine UX correction and Neon convergence
+
+The user's avatar and machine-flow feedback is completed in the
+[machine UX remediation record](2026-11-30-machine-ux-remediation.md). AGY
+`gemini-4-neon-xhigh` performed the independent source audit and re-reviews. The
+primary implemented the corrections and personally ran validation. Neon’s final
+verdict is **APPROVED — no remaining actionable findings**. The record contains
+all 17 dispositions, follow-up corrections and final validation evidence; the
+[change guide](2026-11-28-agent-details-change-guide.md#machine-ux-follow-up--2026-11-30)
+explains the resulting organization with current committed captures.

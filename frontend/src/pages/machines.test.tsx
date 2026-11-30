@@ -329,3 +329,12 @@ it("hides hosted creation when OFF while existing hosted and self-hosted managem
     screen.getByText("Hosted details for hosted-machine"),
   ).toBeInTheDocument();
 });
+
+it("uses a disabled desktop button for a disconnected machine and keeps its name in the identity row", () => {
+  show();
+  const card = screen.getByText("Team VM").closest("article")!;
+  expect(within(card).getByRole("button", { name: "Watch / Take over desktop" })).toBeDisabled();
+  expect(within(card).queryByRole("link", { name: "Watch / Take over desktop" })).toBeNull();
+  expect(within(card).getByRole("heading", { name: "Team VM" }).parentElement).toHaveTextContent("Offline");
+  expect(within(card).getByRole("heading", { name: "Team VM" }).parentElement).not.toHaveTextContent("Sharing set per agent");
+});

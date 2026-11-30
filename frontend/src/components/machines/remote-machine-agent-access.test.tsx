@@ -1,3 +1,7 @@
+vi.mock("@tanstack/react-router", () => ({
+  useRouter: () => undefined,
+  Link: ({ to, search, children }: { to: string; search?: Record<string, string>; children: React.ReactNode }) => <a href={to + (search ? "?" + new URLSearchParams(search).toString() : "")}>{children}</a>,
+}));
 import { confirmChanges } from "@/test-helpers/confirm-changes";
 import {
   cleanup,
@@ -18,7 +22,10 @@ const state = vi.hoisted(() => ({
   setCapabilities: vi.fn(),
   refetch: vi.fn(),
   feature: true,
+  contexts: true,
+  loading: false,
   assigned: false,
+  readError: null as Error | null,
   machine: undefined as MachineAccess | undefined,
 }));
 vi.mock("@/hooks/use-nyxbot-agents", () => ({
@@ -48,21 +55,28 @@ vi.mock("@/hooks/use-nyxbot-agents", () => ({
 vi.mock("@/hooks/use-machine-access", () => ({
   useMachineAccess: () => ({
     refetch: state.refetch,
-    data: [state.machine],
+    error: state.readError,
+    isPending: state.loading,
+    data: state.machine ? [state.machine] : undefined,
   }),
   useSetMachineAccess: () => ({ mutateAsync: state.setCapabilities }),
   useRequestMachineContext: () => ({ mutateAsync: vi.fn() }),
 }));
+vi.mock("@/hooks/use-saved-logins", () => ({ useSavedLogins: () => ({ data: [] }) }));
+vi.mock("@/hooks/use-nodes", () => ({ useNodes: () => ({ data: [] }) }));
 vi.mock("@/hooks/use-machines", () => ({
   useMachineSettings: () => ({ mutateAsync: vi.fn() }),
 }));
 vi.mock("@/hooks/use-feature-flag", () => ({
-  useFeature: () => state.feature,
+  useFeature: (flag: string) => flag === "assistant:machine-contexts" ? state.contexts : state.feature,
 }));
 const auth = useAuthStore.getState();
 beforeEach(() => {
   useAuthStore.setState({ user: { ...auth.user!, id: "owner" } });
   state.feature = true;
+  state.contexts = true;
+  state.loading = false;
+  state.readError = null;
   state.assigned = false;
   state.machine = {
     node_id: "machine-1",
@@ -89,7 +103,7 @@ beforeEach(() => {
     saved_login_ids: null,
   };
   state.setGrants.mockResolvedValue({});
-  state.setCapabilities.mockResolvedValue({});
+  state.setCapabilities.mockImplementation(async ({ selection }) => [{ ...state.machine, ...selection, revision: selection.expected_revision + 1 }]);
   state.refetch.mockResolvedValue({ error: null });
 });
 afterEach(() => {
@@ -102,7 +116,7 @@ async function show() {
   await userEvent.click(
     screen.getByRole("combobox", { name: "Agent for machine access" }),
   );
-  await userEvent.click(screen.getByRole("option", { name: "Researcher" }));
+  await userEvent.click(screen.getByRole("option", { name: /^Researcher/ }));
   return view;
 }
 
@@ -443,4 +457,41 @@ it("retains shared-workspace and external-client scope disclosures for full Mach
       /Browser and saved-login access are outside this hosted profile/,
     ),
   ).not.toBeInTheDocument();
+});
+
+it("retains hosted capability drafts on a refresh error or concurrent revision change", async () => {
+  const view = await show();
+  await userEvent.click(screen.getByRole("checkbox", { name: "File tools" }));
+  state.readError = new Error("Refresh unavailable");
+  view.rerender(<RemoteMachineAgentAccess machineId="machine-1" />);
+  expect(screen.getByRole("checkbox", { name: "File tools" })).toBeChecked();
+  expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  state.readError = null;
+  state.machine = { ...state.machine!, revision: 9 };
+  view.rerender(<RemoteMachineAgentAccess machineId="machine-1" />);
+  expect(screen.getByRole("checkbox", { name: "File tools" })).toBeChecked();
+  expect(screen.getByText(/Machine access changed while you were editing/)).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Discard edits and reload" }));
+  expect(screen.getByRole("checkbox", { name: "File tools" })).not.toBeChecked();
+  expect(state.setCapabilities).not.toHaveBeenCalled();
+});
+
+it("preselects an assigned specialist and distinguishes loading from failed capability reads", async () => {
+  state.machine = undefined;
+  state.loading = true;
+  const view = render(<RemoteMachineAgentAccess machineId="machine-1" initialAgentId="agent-1" />);
+  expect(screen.getByText("Loading capabilities…")).toBeVisible();
+  expect(screen.queryByText(/not yet available/)).toBeNull();
+  state.loading = false;
+  state.readError = new Error("Unavailable");
+  view.rerender(<RemoteMachineAgentAccess machineId="machine-1" initialAgentId="agent-1" />);
+  expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  expect(screen.queryByText(/not yet available/)).toBeNull();
+});
+it("keeps context selection actionable when capability editing is off", () => {
+  state.feature = false;
+  state.machine = { ...state.machine!, mode: "selection_required", selection_required: true, separated: { available: true, landlock_abi: 8, reason: null } };
+  render(<RemoteMachineAgentAccess machineId="machine-1" initialAgentId="agent-1" />);
+  expect(screen.getByRole("button", { name: "Separate workspace and browser for this agent" })).toBeEnabled();
+  expect(screen.getByRole("checkbox", { name: "Shell commands" })).toBeDisabled();
 });

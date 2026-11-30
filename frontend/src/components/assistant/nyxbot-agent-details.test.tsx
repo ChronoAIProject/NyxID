@@ -923,7 +923,7 @@ function machineAccessFixture() {
         revision: machine.revision + 1,
         capabilities: body.capabilities,
       };
-      return new Response(JSON.stringify(machine));
+      return new Response(JSON.stringify([machine]));
     }
     return original(request);
   };
@@ -940,7 +940,7 @@ async function editGrantsAndMachine() {
   expect(
     screen.getAllByRole("region", { name: "Unsaved changes" }),
   ).toHaveLength(1);
-  expect(bar).toHaveTextContent("Unsaved: grants, machine access");
+  expect(bar).toHaveTextContent("Unsaved: grants, Work Mac capabilities");
   return user;
 }
 
@@ -990,7 +990,7 @@ it.each(["grants", "machine access"])(
     await waitFor(() =>
       expect(
         screen.getByRole("region", { name: "Unsaved changes" }),
-      ).toHaveTextContent(`Unsaved: ${failed}`),
+      ).toHaveTextContent(`Unsaved: ${failed === "machine access" ? "Work Mac capabilities" : failed}`),
     );
     if (failed === "grants")
       await user.click(screen.getByRole("button", { name: "Back to Access" }));
@@ -1002,7 +1002,7 @@ it.each(["grants", "machine access"])(
         .getByText(
           failed === "grants"
             ? "Access changed; review and retry."
-            : "Could not save capabilities. Reload if access changed.",
+            : "Access changed; review and retry.",
         )
         .closest("[data-grouped-footer]"),
     ).toBeInTheDocument();
@@ -1889,4 +1889,32 @@ it.each(["zh-CN", "zh-TW"])("localizes moved-field review labels and values in %
   for (const key of ["Instructions", "Approval behavior", "Workspace setting", "Channel progress reply", "Off", "On"]) expect(review).toHaveTextContent(translateUi(key));
   expect(review).toHaveTextContent(userText);
   expect(review.textContent).not.toContain("Workspace setting");
+});
+
+it("links machine assignments to the access review while keeping an unrelated draft", async () => {
+  machineAccessFixture();
+  const user = userEvent.setup();
+  renderSheet();
+  const instructions = await screen.findByRole("textbox", { name: "Instructions" });
+  await user.type(instructions, " safely");
+  await user.click(screen.getByRole("tab", { name: "Access" }));
+  await user.click(await screen.findByRole("button", { name: "Review machine access" }));
+  await waitFor(() => expect(screen.getByRole("region", { name: "Machine capabilities" })).toHaveFocus());
+  await user.click(screen.getByRole("tab", { name: "Overview" }));
+  expect(instructions).toHaveValue("Finds urgent issues safely");
+});
+
+it("names cached machines for read-only organization members without the maintained-agent read", async () => {
+  agent = agentRow({ owner_kind: "org", owner_id: "team", can_use: true, can_maintain: false, machines: ["node", "unknown-node"] });
+  client.setQueryData(["nodes"], [{ id: "node", name: "Known workstation" }]);
+  const reads: string[] = [];
+  const previous = globalThis.__nyxidAssistantHttpMock;
+  globalThis.__nyxidAssistantHttpMock = request => { reads.push(request.endpoint); return previous?.(request); };
+  renderSheet({ tab: "grants" });
+  expect(await screen.findByText("Known workstation")).toBeVisible();
+  expect(screen.getByText("unknown-node")).toBeVisible();
+  expect(screen.getByText("Detailed workspace separation and per-machine capability settings are visible only to maintainers.")).toBeVisible();
+  expect(reads.some(endpoint => /\/agents\/[^/]+\/machines$/.test(endpoint))).toBe(false);
+  expect(document.querySelector("[data-agent-header] [role=note]")).toBeNull();
+  expect(screen.getByRole("note", { name: "Read-only" })).toBeVisible();
 });

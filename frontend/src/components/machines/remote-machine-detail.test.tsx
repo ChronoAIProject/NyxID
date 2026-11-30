@@ -626,7 +626,7 @@ it.each([
     expect(screen.getByText(message)).toBeInTheDocument();
     expect(
       screen.getByRole("link", { name: "Open specialist settings" }),
-    ).toHaveAttribute("href", "/assistant/automations");
+    ).toHaveAttribute("href", "/assistant");
     expect(
       screen.getByRole("button", { name: "Review agent access" }),
     ).toBeInTheDocument();
@@ -1388,4 +1388,24 @@ it("recovers the identical unknown retry after remount even if the lifetime coun
     screen.getByRole("button", { name: "Confirm retry result" }),
   );
   expect(fixture.retryDelete.mock.calls[1]?.[0]).toEqual(first);
+});
+
+it("reveals a linked tab when remote details finish loading", () => {
+  fixture.missing = true;
+  fixture.loading = true;
+  const calls: HTMLElement[] = [];
+  const original = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = function () { calls.push(this); };
+  try {
+    const view = render(<RemoteMachineDetail machineId={fixture.machine.node_id} confirmationId="linked-confirmation" />);
+    expect(screen.getByRole("status", { name: "Loading remote machine" })).toBeVisible();
+    fixture.missing = false;
+    fixture.loading = false;
+    view.rerender(<RemoteMachineDetail machineId={fixture.machine.node_id} confirmationId="linked-confirmation" />);
+    const tab = screen.getByRole("tab", { name: "Confirmations" });
+    expect(tab).toHaveAttribute("data-state", "active");
+    expect(calls).toContain(tab);
+  } finally {
+    HTMLElement.prototype.scrollIntoView = original;
+  }
 });

@@ -114,6 +114,7 @@ export function GroupedFormBar({ dialog = false, viewport = false }: { readonly 
           className="min-w-0 flex-1 basis-full break-words type-secondary text-text-tertiary sm:basis-32"
           aria-live="polite"
         >{translateUi("Unsaved: ")}{[...new Set(dirty.map((entry) => entry.label))].join(", ")}
+          {dirty.some((entry) => entry.disabled) ? <span className="block text-warning">{translateUi("Resolve or discard blocked changes in {{names}} before saving.", { names: [...new Set(dirty.filter((entry) => entry.disabled).map((entry) => entry.label))].join(", ") })}</span> : null}
         </p>
       )}
       {dialog ? (

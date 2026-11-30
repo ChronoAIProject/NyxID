@@ -26,6 +26,65 @@ Nothing here may break existing nodes, proxying, SSH, NyxBot or specialists.
 
 ## Shared machines, action cards and activity
 
+Agent details → Access separates machine assignment from the per-machine workspace
+and capability editor. The assignment picker shows loading, refresh failure with
+Retry, and a confirmed empty inventory as distinct states. Saved selections remain
+visible when their machine or login cannot be loaded. **Review machine access**
+opens the editor without discarding other form drafts. Save the assignment before
+reviewing its effective permissions; selecting a machine alone does not enable all
+tools. The options list contains machines eligible for access review, including
+machines that still need an owner selection.
+
+Capability drafts survive polling, refresh failures and permission-revision
+changes in both Agent details and hosted-machine Access. A newer revision keeps
+the draft visible and blocks saving until **Discard edits and reload** or Discard
+accepts the current server state. A pristine editor follows the current revision.
+Refresh failures keep known controls visible and block writes until recovery.
+Workspace approval requests use saved permissions and require capability edits
+to be saved or discarded first. They remain separate owner-card actions. Computer
+and developer-browser controls explain that Secure browser is required. Local
+capability ceilings, maintenance rights, feature gates and approval rules remain
+authoritative.
+
+
+Machine rows distinguish assigned and unassigned machines, the stored workspace
+mode, enabled tools and pending permission delivery or cleanup. Saving capabilities
+on an unassigned specialist row also assigns that machine; the editor states this.
+Machine settings links open the exact editor through
+`/assistant?agent=<agent>&details=grants&machine=<node>`. Closing self-hosted
+settings clears its own `/assistant/machines?machine=<node>` selection. Hosted
+machine Access preselects its assigned specialist. All assignment pickers exclude
+shared, destroyed and non-maintainable specialists and enforce the selected owner.
+
+**Saved logins on this machine** shows inherited, explicit-empty and selected
+scopes. Personal NyxBot can choose available account logins; personal specialists
+choose from their saved agent grants. Organization agents cannot use personal
+saved logins. Separate workspaces require an explicit selection; legacy workspaces
+can inherit. Changing a separated assignment's logins resets its browser profile
+and signs out existing sessions. Login filling requires Secure browser, but its
+allowlist remains editable while the browser is off so revoked logins can be
+removed. Unknown selected IDs remain removable. The developer browser receives no
+saved logins. Change review resolves known login IDs to labels.
+
+Workspace requests parse the server's owner-card identifiers and provide **Open
+owner approval card**. The notice is scoped to the requested revision. The UI
+preserves the server's existing snapshot contract: a context request starts with
+an explicit empty machine-login selection when the prior selection was inherited;
+the UI states this before the request and points to the machine login editor after
+approval. Healthy separated access places the fully warned legacy switch behind
+an advanced disclosure; missing selection and unavailable support keep recovery
+visible. Mode changes still require the owner card.
+
+Capability saves parse and cache the server's returned machine options and reset
+the form to the accepted revision and values. A blocked draft names its machine
+in the pinned save bar and explains the required recovery. Inline refresh remains
+available inside a nested editor. Browser-dependent controls explain their
+prerequisite, and disabling Secure browser clears Computer and Developer browser.
+Both self-hosted and hosted setup apply the same Browser/Computer dependency.
+Machine and login inventory queries run only for the requested picker; read-only
+Retry remains usable. Read-only organization members resolve names only from an
+already-authorized node cache and never invoke the maintainer-only machine read.
+
 Existing `shared_legacy` assignments share the node's legacy workspace and browser
 session. A `separated` assignment uses its agent/person/group context's private
 workspace and secure/developer browser profiles. The Machines page and node

@@ -111,3 +111,20 @@ it("uses sentence-case section labels and separate list additions and removals",
   expect(screen.getByText("− Old laptop")).toBeVisible();
   expect(screen.queryByText("Before:")).toBeNull();
 });
+
+it("names blocked drafts and restores saving for independent forms after recovery", async () => {
+  function Forms() {
+    const [dirty, setDirty] = useState(true);
+    return <GroupedFormScope>
+      <Draft name="profile" initiallyDirty save={vi.fn()} />
+      <GroupedFormActions label="Work Mac capabilities" dirty={dirty} disabled changes={() => []} save={vi.fn()} discard={() => setDirty(false)} />
+      <button onClick={() => setDirty(false)}>Discard machine edits and reload</button>
+      <GroupedFormBar />
+    </GroupedFormScope>;
+  }
+  render(<Forms />);
+  expect(screen.getByRole("region", { name: "Unsaved changes" })).toHaveTextContent("Resolve or discard blocked changes in Work Mac capabilities before saving.");
+  expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  await userEvent.click(screen.getByRole("button", { name: "Discard machine edits and reload" }));
+  expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
+});
