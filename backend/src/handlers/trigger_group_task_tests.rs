@@ -966,16 +966,20 @@ async fn group_task_review_respects_zero_handoffs_and_deadline_respects_automati
     assert_eq!(job_count(&state, &task.id).await, 1);
     assert!(calls.try_recv().is_err());
 
+    let budget_now = chrono::DateTime::<Utc>::UNIX_EPOCH;
     state
         .db
         .collection::<Document>(schedules::BUDGETS)
         .insert_one(doc! {
-            "_id": OWNER, "hour": Utc::now().timestamp().div_euclid(3600), "hourly": cap
+            "_id": OWNER, "hour": budget_now.timestamp().div_euclid(3600), "hourly": cap
         })
         .await
         .unwrap();
     force_deadline(&state, &task.id).await;
-    tick(&state).await.unwrap();
+    schedules::TEST_BUDGET_NOW
+        .scope(budget_now, tick(&state))
+        .await
+        .unwrap();
     let budget = tasks::get(&state.db, OWNER, &group.id, &task.id)
         .await
         .unwrap();
