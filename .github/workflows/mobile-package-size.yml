@@ -41,7 +41,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - artifact: Android release AAB
+          - artifact: Android release AAB and ARM64 APK
             runner: ubuntu-24.04
           - artifact: iOS unsigned reference IPA
             runner: macos-15
@@ -84,6 +84,19 @@ jobs:
             -storepass:env ANDROID_KEYSTORE_PASSWORD -keypass:env ANDROID_KEY_PASSWORD \
             -alias "$ANDROID_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 2 -dname "CN=Package Size CI"
           pnpm build:android
+
+      - name: Build and measure the ARM64 APK
+        if: runner.os == 'Linux'
+        run: |
+          env "ORG_GRADLE_PROJECT_android.injected.signing.store.file=$RUNNER_TEMP/size-check.p12" \
+            ORG_GRADLE_PROJECT_android.injected.signing.store.password=android \
+            ORG_GRADLE_PROJECT_android.injected.signing.key.alias=size-check \
+            ORG_GRADLE_PROJECT_android.injected.signing.key.password=android \
+            ./android/gradlew -p android :app:assembleRelease -PreactNativeArchitectures=arm64-v8a
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          abis=$(unzip -Z1 "$apk" | awk -F/ '/^lib\/[^/]+\/[^/]+\.so$/ {print $2}' | sort -u)
+          test "$abis" = arm64-v8a
+          node scripts/ci-package-size.js android-arm64-apk "$apk"
 
       - name: Archive unsigned iOS device app
         if: runner.os == 'macOS'
