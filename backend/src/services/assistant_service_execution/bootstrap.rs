@@ -338,9 +338,15 @@ async fn bind_live_model_marker(
     let legacy = generation.is_none()
         && !retained
         && (1..=3).contains(&source.version)
-        && marker.get("generation").is_none_or(|value| matches!(value, bson::Bson::Null))
-        && marker.get("window_key").is_none_or(|value| matches!(value, bson::Bson::Null))
-        && marker.get("authority").is_none_or(|value| matches!(value, bson::Bson::Null));
+        && marker
+            .get("generation")
+            .is_none_or(|value| matches!(value, bson::Bson::Null))
+        && marker
+            .get("window_key")
+            .is_none_or(|value| matches!(value, bson::Bson::Null))
+        && marker
+            .get("authority")
+            .is_none_or(|value| matches!(value, bson::Bson::Null));
     if !legacy
         && (generation.is_none()
             || marker.get_str("window_key").ok() != Some(key)

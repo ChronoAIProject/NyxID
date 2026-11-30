@@ -1928,7 +1928,8 @@ async fn watch_stop(state: &AppState, row: &AssistantConversation, turn_id: &str
                             error.code,
                             &super::assistant_links::AssistantPage::ApprovalSettings
                                 .url(&state.config.frontend_url),
-                        );
+                        )
+                        .into();
                         return error;
                     }
                     Ok(false)

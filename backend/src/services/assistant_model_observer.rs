@@ -541,7 +541,8 @@ pub(crate) fn approval_error(turn: &ActiveTurn) -> Option<TurnError> {
     error.message = approval_message(
         &fact.code,
         &super::assistant_links::AssistantPage::ApprovalSettings.path(),
-    );
+    )
+    .into();
     Some(error)
 }
 

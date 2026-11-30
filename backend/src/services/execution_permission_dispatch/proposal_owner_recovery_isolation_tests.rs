@@ -800,7 +800,11 @@ async fn ordinary_background_downgrade_moves_callback_scope_to_absence() {
                     .await
                     .unwrap()
                     .unwrap();
-                assert!(marker.get("window_key").is_some_and(bson::Bson::is_null));
+                assert!(
+                    marker
+                        .get("window_key")
+                        .is_some_and(|value| matches!(value, bson::Bson::Null))
+                );
                 if historical_callback {
                     assert_eq!(
                         marker.get_str("refused_card_id").unwrap(),

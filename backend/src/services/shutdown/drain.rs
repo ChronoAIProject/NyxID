@@ -304,6 +304,7 @@ pub(super) fn shutdown_candidates_index() -> mongodb::bson::Document {
 /// Run only after cancelling and joining local execution. Both the query and
 /// settlement transaction check the engine worker, independently of the
 /// cluster generation used to release leases.
+#[cfg(test)]
 pub async fn settle_remaining(
     state: &AppState,
 ) -> AppResult<
