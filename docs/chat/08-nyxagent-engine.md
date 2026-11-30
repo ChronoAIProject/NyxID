@@ -102,8 +102,16 @@ failed turns accumulates; a successful turn starts a new window), a
 500-character output excerpt, the outcome and error code, and the last
 successful turn and time. Guest turns never write it. `GET
 …/conversations/{id}/context` returns the checkpoint, the live turn's running
-actions, the binding state and the last reset reason; the browser's Working
-context sheet shows them.
+actions, the binding state, the last reset reason and `session_input_chars`; the
+browser's Working context sheet shows them. `session_input_chars` counts the
+Unicode characters NyxID has sent in the current upstream session: the initial
+instructions, including any recap, plus the text parts of accepted requests.
+It excludes images, replies and upstream tool exchanges. It is a size
+indicator, not the upstream context window or a billing figure. It travels in
+the fenced instruction binding, refusal retries don't add to it, and it returns
+to zero when the binding is cleared. It is `null` for a session NyxID has not
+measured (legacy or mismatched binding metadata, or a count above the 32-bit
+range).
 
 After a reset (failed or stopped turn, recovery, instruction, model, audience
 or credential change), the next turn receives a bounded **Previous context
