@@ -449,8 +449,9 @@ and `GroupedPage` register dirty drafts for X, Escape, overlay, route navigation
 and browser unload. Each dialog isolates its save scope from a settings form
 behind it. A dialog that stays mounted under a URL-driven panel may explicitly
 retain that panel's search keys; changing only those keys preserves its draft.
-Other navigation retains the discard guard. A panel opened from a dialog takes
-the next overlay layer and returns focus to its opener on close. Immediate reviewed decisions retain their existing buttons and register
+Other navigation retains the discard guard. A panel opened from a dialog that
+explicitly retains account panels takes the next overlay layer and returns focus
+to its opener on close. Immediate reviewed decisions retain their existing buttons and register
 only their acknowledgment draft. Dialogs always show Cancel (ghost/outline) and a
 primary action through `GroupedDialogActions` (or `GroupedFormBar dialog` for a
 coordinated edit). They never show Unsaved or Discard. Edit Save additionally requires

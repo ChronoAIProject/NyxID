@@ -59,7 +59,10 @@ export function AssistantAccountPanel() {
       </Suspense>
     );
   }
-  const sourceDialog = opener()?.closest<HTMLElement>('[role="dialog"]');
+  const source = opener();
+  const sourceDialog = source?.isConnected
+    ? source.closest<HTMLElement>('[role="dialog"][data-state="open"][data-retains-account-panels]')
+    : null;
   const sourceLayer = Number.parseInt(sourceDialog?.style.zIndex ?? "", 10);
   const panelBase = Number.isFinite(sourceLayer) ? Math.max(parentLayer, sourceLayer) : parentLayer;
   const panel = panels[current.panel];

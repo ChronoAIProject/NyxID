@@ -347,7 +347,7 @@ export function NewAgentDialog({
         if (!open && !create.isPending) onClose();
       }}
     >
-      <GroupedDialogContent scrollMode="body" className="md:max-w-lg">
+      <GroupedDialogContent data-retains-account-panels="" scrollMode="body" className="md:max-w-lg">
         <DialogHeader className="shrink-0 pr-6">
           <DialogTitle>{translateUi("New agent")}</DialogTitle>
           <DialogDescription>{translateUi("A specialist keeps its own memory and threads and uses only the services you grant here. When you talk to it directly it handles the work itself and tells you what it is missing; you add grants in its details.")}</DialogDescription>
