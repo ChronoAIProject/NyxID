@@ -1101,11 +1101,11 @@ export const nyxBotOrgLimitSchema = z.object({
   org_id: z.string(), name: z.string(), slug: z.string(),
   role: z.enum(["admin", "member"]), can_edit: z.boolean(),
   live_specialists: z.number().int().nonnegative(),
-  max_live_subagents: z.number().int().min(0).max(32),
+  max_live_subagents: z.number().int().nonnegative(),
 });
 export const nyxBotOrgLimitsSchema = z.object({
   organizations: z.array(nyxBotOrgLimitSchema),
-  max_live_subagents_limit: z.number().int().min(0).max(32),
+  max_live_subagents_limit: z.number().int().nonnegative(),
 });
 export function nyxBotOrgLimitFormSchema(ceiling: number) {
   return z.object({max_live_subagents: z.number({error:"Enter a whole number"})
