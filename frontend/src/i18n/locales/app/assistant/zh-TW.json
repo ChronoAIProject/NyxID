@@ -116,6 +116,7 @@
   "Approvals ({{value1}} waiting)": "核准（{{value1}} 項待處理）",
   "Approvals, {{value1}} waiting": "核准，{{value1}} 項待處理",
   "Approve participant access": "核准參與者存取",
+  "Archiving this attachment requires your confirmation, including in Full access.": "封存此附件需要你的確認，在「完整存取」模式下也是如此。",
   "Artifacts": "產出內容",
   "Ask NyxBot anything": "向 NyxBot 提問",
   "Ask every time": "每次詢問",

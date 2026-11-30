@@ -65,6 +65,7 @@
   "Approved: {{summary}} Continue within the updated machine and saved-login grants.": "已批准：{{summary}} 在更新的電腦和已儲存的登入授權範圍內繼續。",
   "Approved: {{summary}} Continue within the updated operation scope.": "已批准：{{summary}} 在更新的操作範圍內繼續。",
   "Approving also allows repeat {{service}} writes for the next grant without asking again.": "批准後，在下一次授權期間重複向 {{service}} 寫入時，無需再次詢問。",
+  "Archiving this attachment requires your confirmation, including in Full access.": "封存此附件需要你的確認，在「完整存取」模式下也是如此。",
   "Ask every time": "每次詢問",
   "Asked for your confirmation": "要求您確認",
   "Asked the Oracle": "問神諭者",

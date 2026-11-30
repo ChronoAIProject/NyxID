@@ -102,6 +102,15 @@ it.each([true, false])("mounts the Full access archive owner review before Allow
   expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Review full request" }));
   expect(screen.getByRole("dialog")).toHaveTextContent(archive.summary);
+  for (const [language, reason] of [
+    ["zh-CN", "归档此附件需要你的确认，在“完全访问”模式下也是如此。"],
+    ["zh-TW", "封存此附件需要你的確認，在「完整存取」模式下也是如此。"],
+    ["en", "Archiving this attachment requires your confirmation, including in Full access."],
+  ]) {
+    await act(async () => { await appI18n.changeLanguage(language); });
+    expect(screen.getByRole("dialog")).toHaveTextContent(reason!);
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("This machine's or saved login's confirmation setting asks.");
+  }
   expect(decide).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Allow" }));
   await waitFor(() => expect(decide).toHaveBeenCalledExactlyOnceWith("allow"));

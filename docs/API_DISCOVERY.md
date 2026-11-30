@@ -204,7 +204,8 @@ token. Denial, a stopped turn and changed authority prevent dispatch.
 Archive action cards carry `confirmation.mandatory: "zoho_lark_archive"` and
 remain visible and decidable in Full access. Full-access retirement preserves
 these cards, including legacy archive cards identified by their exact tool
-name. Normal expiry and one-use consumption still apply. The owner uses the
+name. The card explains that archiving the attachment requires the owner's
+confirmation in Full access. Normal expiry and one-use consumption still apply. The owner uses the
 card's existing full-review and Allow controls; agent, voice and chat-reply
 decisions cannot approve the archive card. Clients load the updated frontend
 to apply this classification; an already loaded older bundle needs a refresh.
