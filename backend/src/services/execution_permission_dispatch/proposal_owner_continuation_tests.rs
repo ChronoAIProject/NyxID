@@ -291,7 +291,7 @@ async fn controlled_model(
                 assert!(!input.contains("receipt-secret"));
             }
             let independent = !retained && input.contains(DEFERRED_TASK);
-            if !(independent || budget && number > 2 || scripted) {
+            if !(independent || budget && number > 2 || scripted || input.contains(crate::services::assistant_continuation::INSTRUCTION)) {
                 assert!(input.contains(TASK), "original human task must reach the normal model turn");
             }
             let text = if scripted {

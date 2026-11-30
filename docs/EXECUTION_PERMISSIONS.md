@@ -789,8 +789,11 @@ retains the stricter unaccepted/no-running-response requirements. Database proof
 and confirmation each have their own bounded deadline; their timeout retains
 operational disposition. The three-second upstream lookup deadline starts at the real HTTP dispatch
 barrier, after local catalog, authorization and route preparation. Pre-dispatch
-catalog/DB failures and their separate preparation deadline remain operational;
-they do not establish an upstream lookup or authorize cleanup cancellation.
+catalog/DB failures and their separate preparation deadline remain operational
+for retained permission work; they do not establish an upstream lookup or
+authorize cleanup cancellation. Ordinary enrolled recovery retries transient
+local preparation failures within its existing recovery bound and can settle
+after a healthy lookup, without treating the failed preparation as a dispatch.
 Dispatched transport uncertainty may use authorized cancellation of the captured
 request.
 Neither an outstanding model card nor a foreground/persisted optional-image base
@@ -806,7 +809,11 @@ message as its own. Terminal publication uses the exact durable reply text and i
 claim. Settlement also commits versioned pending post-turn work on that same
 owner-owned message. Its explicit routing view contains only hook scope: it
 omits encrypted replay input, session bindings, stream text/cursors and private
-event contents. Event records retain only their source identifiers. Existing
+event contents. Event records retain their resolved reply destinations and
+source identifiers together, so a reclaimed hook selects each followed or
+coalesced destination with its own source association. The dedicated original
+channel permission-result path keeps its admitted source instead of using
+generic destinations. Existing
 owner/conversation erasure removes the message and its pending view together;
 normal DTOs and account export keep their existing projections.
 Normal runner, direct survivor, orphan settlement and shutdown share this work.
@@ -818,9 +825,17 @@ while awaiting work, and qualifies acknowledgement by the exact still-live
 claim. Ownership loss drops the awaited hook. Ambiguous claim or completion
 acknowledgements resolve against that same logical message and physical claim;
 a committed completion does not invoke the hook again. Each sorted orphan row
-runs its post-turn handoff before advancing, so later operational failures cannot
-discard earlier completed rows. Shutdown reads canonical saved text/error instead
-of supplying an empty answer for retained work.
+runs its ordinary post-turn handoff before advancing, so later operational
+failures cannot discard earlier completed rows. Retained receipt recovery has
+an independent worker; its scan failure or stalled hook does not gate ordinary
+orphan selection or ordinary per-row shutdown hooks. Stopped enrolled snapshots
+still request their rightful window cleanup at settlement. Shutdown reads
+canonical saved text/error instead of supplying an empty answer for retained
+work. A retained invocation handoff is complete only when the matching durable
+invocation-turn receipt has acknowledged its required hooks and exact result
+message. A returned hook future without that acknowledgement leaves pending
+work retryable. Deferral releases only the current still-live claim; it cannot
+release a replacement claim.
 A process loss between hook effects and their completion acknowledgement can
 repeat the hook after lease recovery. Its existing per-turn/source delivery,
 invocation and report identities remain the deduplication boundary; this work
@@ -834,15 +849,26 @@ that policy fact is retained independently as message metadata.
 Model callback markers carry a physical generation plus the admitted authority
 and actual request key. Finalization requires the captured generation and
 original/current window proof in the same transaction that deactivates it.
-Callbacks use the authenticated snapshot's authority and key; a predecessor
-cannot clear a replacement's refusal card. Authorized authoring, key rotation,
-downgrade and survivor claim transfer marker scope with their own transaction.
-A current normal or survivor finalizer consumes its own pending refusal once.
+An external HTTP model callback authenticated only by the conversation key
+does not prove its producing generation. It cannot set or clear a generation's
+refusal-card association from the currently loaded window or authority. Its
+normal durable action card and refusal remain available through authenticated
+owner history and the owner decision route. Automatic card-specific model
+fallback uses only an already correlated compatible marker; the HTTP callback
+contract supplies no producer-generation carrier for a new association.
+Authorized authoring, key rotation, downgrade, restart offer and survivor claim
+transfer live marker scope with their own transaction. Inactive markers stay
+consumed. A live historical ordinary marker with the pre-generation layout is
+normalized only under its exact owner, conversation, turn, credential, claim and
+unexpired lifetime; retained or partially marked ambiguous records do not take
+that compatibility path. A current normal or survivor finalizer consumes its
+own pending refusal once.
 Capacity acceptance audits only the actual positive wait transition. Repeated
 acknowledgement and immediate later continuations do not re-audit accumulated
 historical wait time.
 Ordinary stream checkpoint and restart behavior remains governed by the chat
-engine contract.
+engine contract. A stale predecessor checkpoint loses its request-key CAS
+without terminating the writer needed by an authorized successor request.
 
 Marker authoring, joining and release require the optional fleet capability
 `permissions:execution-owner-continuation-v3`. It requires observed support from

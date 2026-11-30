@@ -899,8 +899,6 @@ fn authority(
 ) -> crate::services::assistant_acknowledgement_service::ChatAuthority {
     let turn = row.active_turn.as_ref().unwrap();
     crate::services::assistant_acknowledgement_service::ChatAuthority {
-        model_callback_window: None,
-        model_callback_authority: None,
         key_version: 0,
         voice_parent_conversation_id: None,
         channel_guest: None,

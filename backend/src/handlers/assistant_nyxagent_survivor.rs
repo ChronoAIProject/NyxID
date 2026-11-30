@@ -194,7 +194,7 @@ pub(crate) async fn cancel(state: &AppState, row: &AssistantConversation) {
                 response: row
                     .active_turn
                     .as_ref()
-                    .and_then(|turn| turn.running_response.clone()),
+                    .and_then(|turn| turn.running_response.as_deref().cloned()),
             },
         )
         .await;

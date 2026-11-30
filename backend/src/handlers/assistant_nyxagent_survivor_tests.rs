@@ -1325,12 +1325,13 @@ async fn survivor_recovers_before_created_and_after_checkpoint_with_one_executio
                     .unwrap()
                     .is_none()
             );
-            assert_eq!(
+            // The original matched finalizer consumed this marker before the
+            // restart. Claim transfer cannot reactivate that already-used card.
+            assert!(
                 finish_callback_attempt(&db, &reply_id, &claimed)
                     .await
                     .unwrap()
-                    .as_deref(),
-                Some("review the connection")
+                    .is_none()
             );
             assert!(
                 restart::offer(&db, &claimed, restart::Loss::Shutdown(&intermediate.id))

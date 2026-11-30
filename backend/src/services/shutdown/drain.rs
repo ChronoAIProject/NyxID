@@ -312,6 +312,24 @@ pub async fn settle_remaining(
         crate::services::assistant_nyxagent::TurnError,
     )>,
 > {
+    settle_remaining_with(state, |_, _| async {}).await
+}
+
+/// Run the caller's ordinary post-turn hook as each row commits. No retained
+/// pending scan participates in collecting or returning these settlements.
+pub(crate) async fn settle_remaining_with<F, Fut>(
+    state: &AppState,
+    completed: F,
+) -> AppResult<
+    Vec<(
+        AssistantConversation,
+        crate::services::assistant_nyxagent::TurnError,
+    )>,
+>
+where
+    F: Fn(AssistantConversation, crate::services::assistant_nyxagent::TurnError) -> Fut + Sync,
+    Fut: Future<Output = ()>,
+{
     let worker = crate::services::assistant_engine_worker::instance();
     let conversations = state.db.collection::<AssistantConversation>(
         crate::models::assistant_conversation::COLLECTION_NAME,
@@ -341,12 +359,21 @@ pub async fn settle_remaining(
             rows.insert(row.id.clone(), row);
         }
     }
+    let completed = &completed;
     let mut pending = futures::stream::iter(rows.into_values())
         .map(|row| async move {
             let result = crate::services::assistant_nyxagent::settle_shutdown_turn(
                 &state.db, &row, &worker.id,
             )
             .await;
+            if let Ok(Some(error)) = &result {
+                if let Some(turn) = &row.active_turn {
+                    state
+                        .shutdown
+                        .record_settlement(&turn.turn_id, error.stage == "shutdown");
+                }
+                completed(row.clone(), error.clone()).await;
+            }
             if matches!(&result, Ok(Some(_)))
                 && row
                     .active_turn
@@ -362,11 +389,6 @@ pub async fn settle_remaining(
     while let Some((row, result)) = pending.next().await {
         match result {
             Ok(Some(error)) => {
-                if let Some(turn) = &row.active_turn {
-                    state
-                        .shutdown
-                        .record_settlement(&turn.turn_id, error.stage == "shutdown");
-                }
                 settled.push((row, error));
             }
             Ok(None) => {}
@@ -375,9 +397,6 @@ pub async fn settle_remaining(
             }
         }
     }
-    // The message transaction owns canonical retained output and pending hooks,
-    // including receipts committed by another shutdown/sweep contender.
-    crate::handlers::assistant_team::recover_completion_handoffs(state).await?;
     Ok(settled)
 }
 

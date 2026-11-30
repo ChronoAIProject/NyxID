@@ -38,14 +38,20 @@ pub use pools::pinned_pool_member;
 mod bootstrap;
 mod card_binding;
 pub use bootstrap::{begin_model_attempt, finish_model_attempt};
-pub(crate) use bootstrap::{bind_model_window_in_session, model_attempt_for_recovery};
+pub(crate) use bootstrap::{
+    bind_model_window_in_session, model_attempt_for_recovery, transfer_model_attempt_in_session,
+};
 #[cfg(test)]
-pub(crate) async fn observe_model_refusal_for_test(
+#[path = "assistant_model_callback_legacy_fixture.rs"]
+pub(crate) mod legacy_callback_fixture;
+
+#[cfg(test)]
+pub(crate) async fn observe_legacy_model_refusal_for_test(
     db: &Database,
     chat: &acks::ChatAuthority,
     card: &crate::models::assistant_acknowledgement::AssistantAcknowledgement,
 ) -> AppResult<()> {
-    bootstrap::observe_model_callback(db, chat, Some(&acks::refusal(card))).await
+    legacy_callback_fixture::observe_model_callback(db, chat, Some(&acks::refusal(card))).await
 }
 #[cfg(test)]
 pub(crate) use card_binding::publish as publish_card_binding;

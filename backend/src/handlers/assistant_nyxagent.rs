@@ -2268,7 +2268,7 @@ async fn proxy_raw(
 ) -> AppResult<Response> {
     #[cfg(test)]
     if method == "GET" && path == "v1/responses/lookup" {
-        if let Ok(row) = runtime::LOOKUP_OWNER.try_with(Clone::clone) {
+        if let Ok(row) = crate::services::assistant_nyxagent_runtime::LOOKUP_OWNER.try_with(Clone::clone) {
             crate::services::execution_permission_dispatch::proposals::resume_boundary(
                 &state.db,
                 &row,

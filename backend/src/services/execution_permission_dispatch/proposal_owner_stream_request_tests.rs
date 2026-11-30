@@ -33,7 +33,10 @@ async fn start_driver(
         .try_with(Clone::clone)
         .unwrap_or_else(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let claim_deadline = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let task = tokio::spawn(engine::FAIL_OWNER_COMPLETION_CLAIM_ACK.scope(claim_failure,engine::OWNER_SETTLEMENT_DEADLINE_EXPIRED.scope(claim_deadline,workers::TEST_WORKER.scope(
+    let before_write = crate::services::assistant_stream_checkpoint::BEFORE_CHECKPOINT_WRITE
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| Arc::new(|_| Box::pin(async {})));
+    let task = tokio::spawn(crate::services::assistant_stream_checkpoint::BEFORE_CHECKPOINT_WRITE.scope(before_write,engine::FAIL_OWNER_COMPLETION_CLAIM_ACK.scope(claim_failure,engine::OWNER_SETTLEMENT_DEADLINE_EXPIRED.scope(claim_deadline,workers::TEST_WORKER.scope(
         worker,
         engine::FAIL_AFTER_OWNER_SETTLEMENT.scope(
             settlement_failure,
@@ -66,7 +69,7 @@ async fn start_driver(
                 ),
             ),
         ),
-    ))));
+    )))));
     StreamDriver {
         task,
         writes: checkpoints,
@@ -981,9 +984,11 @@ async fn pending_model_card(db: &Database, row: &AssistantConversation) -> Strin
     .await
     .unwrap();
     assert_eq!(card.status, "pending");
-    crate::services::assistant_service_execution::observe_model_refusal_for_test(db, &chat, &card)
-        .await
-        .unwrap();
+    crate::services::assistant_service_execution::observe_legacy_model_refusal_for_test(
+        db, &chat, &card,
+    )
+    .await
+    .unwrap();
     assert!(db.collection::<Document>(crate::services::assistant_service_execution::COLLECTION).find_one(doc! {
         "conversation_id": &row.id, "turn_id": chat.turn_id.as_deref(), "kind":"model_attempt", "active":true, "refused_card_id": &card.id,
     }).await.unwrap().is_some());
@@ -2007,21 +2012,17 @@ async fn retained_shutdown_and_orphan_sweep_share_canonical_handoff_in_both_orde
                 workers::TEST_WORKER.scope(f.worker, async {
                     if shutdown_first {
                         assert_eq!(
-                            crate::services::shutdown::drain::settle_remaining(&f.f.state)
+                            crate::settle_shutdown_turns(&f.f.state)
                                 .await
                                 .unwrap()
                                 .len(),
                             1
                         );
-                        crate::handlers::assistant_team::sweep_orphans_for_test(&f.f.state)
-                            .await
-                            .unwrap();
+                        orphan_and_retained_passes(&f.f.state).await.unwrap();
                     } else {
-                        crate::handlers::assistant_team::sweep_orphans_for_test(&f.f.state)
-                            .await
-                            .unwrap();
+                        orphan_and_retained_passes(&f.f.state).await.unwrap();
                         assert!(
-                            crate::services::shutdown::drain::settle_remaining(&f.f.state)
+                            crate::settle_shutdown_turns(&f.f.state)
                                 .await
                                 .unwrap()
                                 .is_empty()
@@ -2578,12 +2579,8 @@ async fn retained_direct_survivor_postcommit_read_failure_keeps_canonical_handof
                     assert!(result.unwrap());
                 }
                 // This is the normal recovery caller after active-turn removal.
-                crate::handlers::assistant_team::sweep_orphans_for_test(&f.f.state)
-                    .await
-                    .unwrap();
-                crate::handlers::assistant_team::sweep_orphans_for_test(&f.f.state)
-                    .await
-                    .unwrap();
+                orphan_and_retained_passes(&f.f.state).await.unwrap();
+                orphan_and_retained_passes(&f.f.state).await.unwrap();
             })
             .await;
         let saved = final_for_window(&f).await;
@@ -2642,21 +2639,17 @@ async fn retained_enrolled_stop_shutdown_and_sweep_share_deterministic_receipt_i
             workers::TEST_WORKER.scope(f.worker, async {
                 if shutdown_first {
                     assert_eq!(
-                        crate::services::shutdown::drain::settle_remaining(&f.f.state)
+                        crate::settle_shutdown_turns(&f.f.state)
                             .await
                             .unwrap()
                             .len(),
                         1
                     );
-                    crate::handlers::assistant_team::sweep_orphans_for_test(&f.f.state)
-                        .await
-                        .unwrap();
+                    orphan_and_retained_passes(&f.f.state).await.unwrap();
                 } else {
-                    crate::handlers::assistant_team::sweep_orphans_for_test(&f.f.state)
-                        .await
-                        .unwrap();
+                    orphan_and_retained_passes(&f.f.state).await.unwrap();
                     assert!(
-                        crate::services::shutdown::drain::settle_remaining(&f.f.state)
+                        crate::settle_shutdown_turns(&f.f.state)
                             .await
                             .unwrap()
                             .is_empty()
@@ -2705,6 +2698,10 @@ async fn retained_enrolled_stop_shutdown_and_sweep_share_deterministic_receipt_i
             .await
             .unwrap();
         assert_eq!(final_for_window(&f).await.text, saved.text);
+        assert_eq!(
+            f.control.cancels.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
         assert_eq!(f.model.calls.lock().unwrap().len(), 2);
         assert_eq!(f.f.server.received_requests().await.unwrap().len(), 1);
         drop(f.model);
@@ -2771,10 +2768,7 @@ async fn retained_orphan_postcommit_failure_preserves_earlier_middle_later_hooks
             witness,
             crate::handlers::assistant_team::ORPHAN_AFTER_TURN.scope(orphan, async {
                 let first = engine::FAIL_OWNER_COMPLETION_READ
-                    .scope(
-                        fault.clone(),
-                        crate::handlers::assistant_team::sweep_orphans_for_test(&f.f.state),
-                    )
+                    .scope(fault.clone(), orphan_and_retained_passes(&f.f.state))
                     .await;
                 assert!(first.is_err());
                 assert!(!fault.load(std::sync::atomic::Ordering::SeqCst));
@@ -2786,9 +2780,7 @@ async fn retained_orphan_postcommit_failure_preserves_earlier_middle_later_hooks
                         .active_turn
                         .is_some()
                 );
-                crate::handlers::assistant_team::sweep_orphans_for_test(&f.f.state)
-                    .await
-                    .unwrap();
+                orphan_and_retained_passes(&f.f.state).await.unwrap();
                 assert_eq!(swept.try_recv().unwrap(), others[1].id);
                 assert!(swept.try_recv().is_err());
             }),
@@ -2813,3 +2805,12 @@ async fn retained_orphan_postcommit_failure_preserves_earlier_middle_later_hooks
     drop(f.model);
     f.f.cleanup().await;
 }
+
+async fn orphan_and_retained_passes(state: &crate::AppState) -> AppResult<()> {
+    let ordinary = crate::handlers::assistant_team::sweep_orphans_for_test(state).await;
+    crate::handlers::assistant_team::recover_completion_handoffs(state).await?;
+    ordinary
+}
+
+#[path = "proposal_owner_recovery_isolation_tests.rs"]
+mod recovery_isolation;

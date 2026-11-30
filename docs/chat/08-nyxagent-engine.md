@@ -1885,13 +1885,32 @@ completion; pending post-turn routing work on that message lets normal, survivor
 shutdown and per-row orphan recovery share canonical text/error and leased hook
 ownership independently of transport delivery. The routing view contains no
 private replay input or event text. Ordinary enrolled key transitions preserve
-authorized prefix text while clearing the predecessor's cursor. Model callback
-finalization also binds its captured generation and actual request key. See the
+authorized prefix text while clearing the predecessor's cursor. The checkpoint
+writer keeps accepting authorized successor output after a predecessor write
+loses its request-key comparison. Ordinary lookup preparation can retry a
+transient local failure within the existing recovery bound; retained preparation
+failure keeps its operational disposition and does not order cancellation.
+Model callback finalization binds its captured generation and actual request
+key. Authorized offers, claims and foreground downgrade transfer only live
+marker scope; a consumed marker stays inactive. Compatible pre-generation
+ordinary markers can retain a historically correlated pending card under exact
+scope and claim checks. Conversation-key HTTP callback authentication alone
+cannot establish a new producing-generation association; the durable pending
+card remains visible and decidable by the owner. See the
 exact recovery contract below for claim, crash and idempotent hook semantics. Retained scope survives downgrade and event classification loss only to
 require stricter proof, never to grant model execution. A sorted orphan row that
 loses ownership between scan and offer is skipped without losing earlier or later
 completed rows' post-turn hooks; operational read failures remain errors. See
 [exact resume and recovery](../EXECUTION_PERMISSIONS.md#exact-resume-and-recovery).
+
+Ordinary shutdown hooks run at each committed row before optional retained
+receipt recovery. Ordinary orphan selection and post-turn hooks have a separate
+worker from retained receipt recovery, so an unrelated scan failure or stalled
+retained hook cannot hold them. Stopped enrolled rows still cancel their
+admitted upstream window from the committed snapshot. A reclaimed routing view
+keeps each event's destinations joined to its source identifiers without private
+event text. Required invocation hooks acknowledge their exact result message
+durably before a retained post-turn handoff is marked complete.
 
 Turn survival keeps the no-replay guarantee. The survivor sends the request again
 only when NyxAgent's answer proves the original was never admitted or never

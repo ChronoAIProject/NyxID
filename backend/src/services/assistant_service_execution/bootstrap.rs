@@ -78,29 +78,6 @@ pub async fn begin_model_attempt(
     Ok(generation)
 }
 
-pub(super) async fn observe_model_callback(
-    db: &Database,
-    chat: &acks::ChatAuthority,
-    refusal: Option<&Value>,
-) -> AppResult<()> {
-    let mut filter = scope(chat)?;
-    filter.extend(
-        doc! {"kind":"model_attempt","active":true,"window_key": &chat.model_callback_window,"authority":&chat.model_callback_authority},
-    );
-    let update = if let Some(id) = refusal
-        .filter(|value| value["error"] == "acknowledgement_required")
-        .and_then(|value| value["acknowledgement_id"].as_str())
-    {
-        doc! {"$set":{"refused_card_id":id}}
-    } else {
-        doc! {"$unset":{"refused_card_id":""}}
-    };
-    db.collection::<Document>(COLLECTION)
-        .update_one(filter, update)
-        .await?;
-    Ok(())
-}
-
 pub async fn finish_model_attempt(
     db: &Database,
     attempt: &str,
@@ -225,12 +202,12 @@ pub(crate) async fn model_attempt_for_recovery(
         .active_turn
         .as_ref()
         .ok_or(AppError::AssistantTurnRequired)?;
-    let source = active
+    active
         .restart_admission
         .as_ref()
         .ok_or(AppError::AssistantTurnRequired)?;
-    let context = (db, row, key, &source.reply_id);
-    crate::services::transaction_service::run_db_only(db, &context, |tx, (db, row, key, reply)| {
+    let context = (db, row, key);
+    crate::services::transaction_service::run_db_only(db, &context, |tx, (db, row, key)| {
         Box::pin(async move {
             if crate::services::execution_permission_dispatch::proposals::retained_turn(row) {
                 crate::services::assistant_turn_restart::fence_recovery_in_session(
@@ -255,14 +232,7 @@ pub(crate) async fn model_attempt_for_recovery(
                     return Err(AppError::AssistantTurnRequired);
                 }
             }
-            Ok(db
-                .collection::<Document>(COLLECTION)
-                .find_one(
-                    doc! {"_id":*reply,"kind":"model_attempt","active":true,"window_key":*key},
-                )
-                .session(tx)
-                .await?
-                .and_then(|marker| marker.get_str("generation").ok().map(str::to_owned)))
+            bind_live_model_marker(db, tx, row, row, key).await
         })
     })
     .await
@@ -298,4 +268,112 @@ pub(crate) async fn bind_model_window_in_session(
         .session(tx)
         .await?;
     Ok(())
+}
+
+/// Only an authorized offer or exact successor claim transfers a live marker.
+/// Consumed markers stay consumed even when their reply has not settled yet.
+pub(crate) async fn transfer_model_attempt_in_session(
+    db: &Database,
+    tx: &mut mongodb::ClientSession,
+    previous: &crate::models::assistant_conversation::AssistantConversation,
+    current: &crate::models::assistant_conversation::AssistantConversation,
+) -> AppResult<()> {
+    let Some(key) = previous
+        .active_turn
+        .as_ref()
+        .and_then(|turn| turn.restart_admission.as_ref())
+        .and_then(|source| source.window.as_ref())
+        .map(|window| window.key.as_str())
+    else {
+        return Ok(());
+    };
+    bind_live_model_marker(db, tx, previous, current, key).await?;
+    Ok(())
+}
+
+async fn bind_live_model_marker(
+    db: &Database,
+    tx: &mut mongodb::ClientSession,
+    previous: &crate::models::assistant_conversation::AssistantConversation,
+    current: &crate::models::assistant_conversation::AssistantConversation,
+    key: &str,
+) -> AppResult<Option<String>> {
+    let active = previous
+        .active_turn
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let source = active
+        .restart_admission
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let old_claim = active
+        .execution_attempt
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let current_turn = current
+        .active_turn
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let current_claim = current_turn
+        .execution_attempt
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let scope = doc! {"_id":&source.reply_id,"kind":"model_attempt","active":true,
+    "user_id":&previous.user_id,"conversation_id":&previous.id,"turn_id":&active.turn_id,
+    "api_key_id":&previous.credential_api_key_id,"claim_id":&old_claim.claim_id,
+    "expires_at":{"$gt":bson::DateTime::now()}};
+    let markers = db.collection::<Document>(COLLECTION);
+    let Some(marker) = markers.find_one(scope.clone()).session(&mut *tx).await? else {
+        return Ok(None);
+    };
+    let retained =
+        crate::services::execution_permission_dispatch::proposals::retained_turn(previous);
+    let authority = crate::services::execution_permission_dispatch::proposals::checkpoint_identity(
+        previous, active,
+    )?;
+    let generation = marker
+        .get_str("generation")
+        .ok()
+        .filter(|generation| !generation.is_empty());
+    let legacy = generation.is_none()
+        && !retained
+        && (1..=3).contains(&source.version)
+        && marker.get("generation").is_none_or(|value| matches!(value, bson::Bson::Null))
+        && marker.get("window_key").is_none_or(|value| matches!(value, bson::Bson::Null))
+        && marker.get("authority").is_none_or(|value| matches!(value, bson::Bson::Null));
+    if !legacy
+        && (generation.is_none()
+            || marker.get_str("window_key").ok() != Some(key)
+            || marker.get_str("authority").ok() != authority.as_deref())
+    {
+        return Ok(None);
+    };
+    let generation = generation
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut filter = scope;
+    for field in ["generation", "window_key", "authority"] {
+        filter.insert(
+            field,
+            marker.get(field).cloned().unwrap_or(bson::Bson::Null),
+        );
+    }
+    let current_authority =
+        crate::services::execution_permission_dispatch::proposals::checkpoint_identity(
+            current,
+            current_turn,
+        )?;
+    let changed = markers
+        .update_one(
+            filter,
+            doc! {"$set":{
+                "generation":&generation,"window_key":key,"claim_id":&current_claim.claim_id,
+                "authority":current_authority,
+            }},
+        )
+        .session(tx)
+        .await?
+        .matched_count
+        == 1;
+    Ok(changed.then_some(generation))
 }

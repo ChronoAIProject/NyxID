@@ -213,12 +213,22 @@ async fn confirm(
     }
 }
 
+fn lookup_preparation_error(row: &AssistantConversation, error: AppError) -> TurnError {
+    if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
+        retained_guard_error(error, "lookup_preparation")
+    } else {
+        // No lookup was dispatched. Ordinary recovery retains its existing
+        // bounded retry; this local failure cannot itself order cancellation.
+        unknown()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn lookup_envelope(
     state: &AppState,
     egress: &dyn contract::NyxAgentEgress,
     authority: &contract::NyxAgentExecutionContext,
-    _row: &AssistantConversation,
+    row: &AssistantConversation,
     credential: &AssistantCredential,
     key: &str,
     destination: Option<contract::NyxAgentDestination>,
@@ -249,17 +259,17 @@ async fn lookup_envelope(
             .map_err(|_| AppError::Internal("Subscriber lookup was unreadable".into()))
     });
     #[cfg(test)]
-    let lookup = super::LOOKUP_OWNER.scope(_row.clone(), lookup);
+    let lookup = super::LOOKUP_OWNER.scope(row.clone(), lookup);
     tokio::pin!(lookup);
     // Do not conflate local authorization/catalog IO with a dispatched lookup.
     // In particular a local timeout cannot authorize cleanup cancellation.
     let value = tokio::select! {
         result = &mut lookup => result.map_err(|error| {
-            if *dispatch.borrow() { unknown() } else { retained_guard_error(error,"lookup_preparation") }
+            if *dispatch.borrow() { unknown() } else { lookup_preparation_error(row,error) }
         })?,
         phase = tokio::time::timeout(Duration::from_secs(3), dispatch.changed()) => {
             if !matches!(phase, Ok(Ok(()))) || !*dispatch.borrow() {
-                return Err(retained_guard_error(AppError::Internal("Subscriber preparation timed out".into()),"lookup_preparation"));
+                return Err(lookup_preparation_error(row,AppError::Internal("Subscriber preparation timed out".into())));
             }
             tokio::time::timeout(Duration::from_secs(3), &mut lookup).await
                 .map_err(|_| unknown())?.map_err(|_| unknown())?
@@ -459,7 +469,7 @@ fn require_request(row: &AssistantConversation, target: &InflightWindow) -> Resu
         || target.response.as_ref().is_some_and(|response| {
             active
                 .running_response
-                .as_ref()
+                .as_deref()
                 .is_some_and(|current| current != response)
                 || cursor.is_some_and(|cursor| cursor.response_id != response.response_id)
         })
@@ -925,7 +935,7 @@ pub(super) async fn recover(
     let active = row.active_turn.as_ref().ok_or_else(unknown)?;
     let target = events.inflight.clone().unwrap_or_else(|| InflightWindow {
         key: window.key.clone(),
-        response: active.running_response.clone(),
+        response: active.running_response.as_deref().cloned(),
     });
     if target.key != window.key {
         return Err(window_guard_error(row, AppError::AssistantTurnRequired));

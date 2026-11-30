@@ -6458,7 +6458,18 @@ where
         .await;
         match result {
             Ok(error) => {
-                let text = if super::execution_permission_dispatch::proposals::retained_turn(&row) {
+                let retained = super::execution_permission_dispatch::proposals::retained_turn(&row);
+                if retained {
+                    // The caller needs the committed stopped snapshot for
+                    // cleanup even if reading its canonical receipt later fails.
+                    completed(OrphanTurnSettlement {
+                        row: row.clone(),
+                        text: String::new(),
+                        error: error.clone(),
+                    })
+                    .await;
+                }
+                let text = if retained {
                     let key = row
                         .active_turn
                         .as_ref()
@@ -6479,12 +6490,14 @@ where
                 } else {
                     None
                 };
-                completed(OrphanTurnSettlement {
-                    row: row.clone(),
-                    text: text.clone(),
-                    error: error.clone(),
-                })
-                .await;
+                if !retained {
+                    completed(OrphanTurnSettlement {
+                        row: row.clone(),
+                        text: text.clone(),
+                        error: error.clone(),
+                    })
+                    .await;
+                }
                 settled.push(OrphanTurnSettlement { row, text, error });
             }
             Err(AppError::NotFound(_)) => {}

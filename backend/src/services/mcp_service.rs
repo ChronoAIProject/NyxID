@@ -11260,8 +11260,6 @@ mod tests {
         role: crate::models::assistant_conversation::AgentRole,
     ) -> crate::services::assistant_acknowledgement_service::ChatAuthority {
         crate::services::assistant_acknowledgement_service::ChatAuthority {
-            model_callback_window: None,
-            model_callback_authority: None,
             key_version: 0,
             voice_parent_conversation_id: None,
             channel_guest: None,

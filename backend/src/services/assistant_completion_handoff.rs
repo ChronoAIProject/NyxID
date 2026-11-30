@@ -10,7 +10,7 @@ use mongodb::{
 };
 
 #[cfg(test)]
-tokio::task_local! { pub(crate) static FAIL_CLAIM_ACK: std::sync::Arc<std::sync::atomic::AtomicBool>; pub(crate) static FAIL_DONE_ACK: std::sync::Arc<std::sync::atomic::AtomicBool>; }
+tokio::task_local! { pub(crate) static FAIL_PENDING_SCAN: std::sync::Arc<std::sync::atomic::AtomicBool>; pub(crate) static FAIL_CLAIM_ACK: std::sync::Arc<std::sync::atomic::AtomicBool>; pub(crate) static FAIL_DONE_ACK: std::sync::Arc<std::sync::atomic::AtomicBool>; }
 
 const MESSAGES: &str = crate::models::assistant_message::COLLECTION_NAME;
 
@@ -105,7 +105,7 @@ pub(crate) fn context(row: &AssistantConversation) -> AppResult<Document> {
         .filter_map(|event| event.as_document())
         .map(|event| {
             let mut source = doc! {"text":""};
-            for field in ["id", "kind", "created_at", "source_event_ids"] {
+            for field in ["id", "kind", "created_at", "reply_to", "source_event_ids"] {
                 if let Some(value) = event.get(field) {
                     source.insert(field, value.clone());
                 }
@@ -266,9 +266,50 @@ pub(crate) async fn done(db: &Database, pending: &Pending) -> AppResult<()> {
         "$expr",
         doc! {"$gt":["$retained_completion.handoff.lease_until","$$NOW"]},
     );
-    let result:AppResult<_>=db.collection::<Document>(MESSAGES).update_one(owned,
-        doc! {"$set":{"retained_completion.handoff.done":true},"$unset":{"retained_completion.handoff.context":"","retained_completion.handoff.lease_until":"","retained_completion.handoff.available_at":""}})
-        .write_concern(mongodb::options::WriteConcern::majority()).await.map_err(Into::into);
+    let context = (db, pending, &owned);
+    let result: AppResult<_> =
+        super::transaction_service::run_db_only(db, &context, |tx, (db, pending, owned)| {
+            Box::pin(async move {
+                if let Some(turn) = pending.row.active_turn.as_ref()
+                    && let Some(invocation) = &turn.invocation_id
+                {
+                    // A returned hook is not an acknowledgement. The actual
+                    // invocation row proves its required durable work.
+                    let acknowledged = db
+                        .collection::<Document>(crate::models::assistant_invocation::TURNS)
+                        .find_one(doc! {
+                            "_id": &turn.turn_id, "user_id": &pending.row.user_id,
+                            "invocation_id": invocation, "conversation_id": &pending.row.id,
+                            "result_message_id": &pending.message.id, "hooks_pending": false,
+                            "state": {"$in": ["completed", "failed", "cancelled"]},
+                        })
+                        .session(&mut *tx)
+                        .await?
+                        .is_some();
+                    if !acknowledged {
+                        return Err(AppError::Conflict(
+                            "Invocation hooks are not acknowledged".into(),
+                        ));
+                    }
+                }
+                db.collection::<Document>(MESSAGES)
+                    .update_one(
+                        (*owned).clone(),
+                        doc! {
+                            "$set": {"retained_completion.handoff.done": true},
+                            "$unset": {
+                                "retained_completion.handoff.context": "",
+                                "retained_completion.handoff.lease_until": "",
+                                "retained_completion.handoff.available_at": "",
+                            },
+                        },
+                    )
+                    .session(tx)
+                    .await
+                    .map_err(Into::into)
+            })
+        })
+        .await;
     #[cfg(test)]
     let result = if result
         .as_ref()
@@ -312,6 +353,14 @@ pub(crate) async fn done(db: &Database, pending: &Pending) -> AppResult<()> {
 
 pub(crate) async fn pending(db: &Database) -> AppResult<Vec<(String, String, String)>> {
     use futures::TryStreamExt;
+    #[cfg(test)]
+    if FAIL_PENDING_SCAN
+        .try_with(|failure| failure.swap(false, std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(false)
+    {
+        // Actual one-shot Mongo failure, confined to this consumer task.
+        db.run_command(doc! {"find":"","filter":{}}).await?;
+    }
     let rows: Vec<Document> = db
         .collection::<Document>(MESSAGES)
         .find(
@@ -333,4 +382,25 @@ pub(crate) async fn pending(db: &Database) -> AppResult<Vec<(String, String, Str
             ))
         })
         .collect())
+}
+
+/// The hook future has ended, but its required durable acknowledgement did not.
+/// Make only this still-owned claim retryable; never release a successor's lease.
+pub(crate) async fn defer(db: &Database, pending: &Pending) -> AppResult<()> {
+    db.collection::<Document>(MESSAGES)
+        .update_one(
+            doc! {
+                "_id": &pending.id, "user_id": &pending.row.user_id,
+                "retained_completion.handoff.claim": &pending.claim,
+                "retained_completion.handoff.done": false,
+                "$expr": {"$gt": ["$retained_completion.handoff.lease_until", "$$NOW"]},
+            },
+            vec![doc! {"$set": {
+                "retained_completion.handoff.lease_until": "$$NOW",
+                "retained_completion.handoff.available_at": "$$NOW",
+            }}],
+        )
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .await?;
+    Ok(())
 }

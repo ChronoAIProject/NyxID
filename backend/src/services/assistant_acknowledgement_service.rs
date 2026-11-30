@@ -1148,8 +1148,6 @@ mod access_mode_tests {
     #[test]
     fn webhook_policy_floor_remains_independent_of_owner_mode() {
         let mut chat = ChatAuthority {
-            model_callback_window: None,
-            model_callback_authority: None,
             key_version: 0,
             voice_parent_conversation_id: None,
             channel_guest: None,
@@ -1194,8 +1192,6 @@ mod access_mode_tests {
 
 #[derive(Clone)]
 pub struct ChatAuthority {
-    pub(crate) model_callback_window: Option<String>,
-    pub(crate) model_callback_authority: Option<String>,
     pub(crate) key_version: i64,
     pub(crate) voice_parent_conversation_id: Option<String>,
     pub channel_guest: Option<crate::models::channel_guest_access::GuestTurn>,
@@ -1923,18 +1919,6 @@ pub(crate) async fn chat_for_key_version(
         .map(|turn| (turn.report_to.clone(), turn.with_nyxbot))
         .unwrap_or((None, false));
     Ok(Some(ChatAuthority {
-        model_callback_authority: live.and_then(|turn| {
-            super::execution_permission_dispatch::proposals::checkpoint_identity(
-                &conversation,
-                turn,
-            )
-            .ok()
-            .flatten()
-        }),
-        model_callback_window: live
-            .and_then(|turn| turn.restart_admission.as_ref())
-            .and_then(|source| source.window.as_ref())
-            .map(|window| window.key.clone()),
         key_version: version,
         voice_parent_conversation_id: conversation.voice_parent_conversation_id.clone(),
         channel_guest,
@@ -3851,8 +3835,6 @@ pub(crate) async fn decide_in_session(
             .await?;
     }
     let chat = ChatAuthority {
-        model_callback_window: None,
-        model_callback_authority: None,
         key_version: target.credential_version_floor(),
         voice_parent_conversation_id: target.voice_parent_conversation_id.clone(),
         channel_guest: None,

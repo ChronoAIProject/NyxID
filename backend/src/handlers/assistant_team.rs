@@ -464,6 +464,32 @@ tokio::task_local! { pub(crate) static OWNER_AFTER_TURN_FACTS: tokio::sync::mpsc
 #[cfg(test)]
 tokio::task_local! { pub(crate) static OWNER_AFTER_TURN: tokio::sync::mpsc::UnboundedSender<(String, String, String)>; }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static AFTER_TURN_ROUTING: tokio::sync::mpsc::UnboundedSender<(String,bool,Vec<(crate::models::assistant_conversation::ChannelOrigin,serde_json::Value)>)>; }
+
+#[cfg(test)]
+fn observe_after_turn_routing(
+    turn: &crate::models::assistant_conversation::ActiveTurn,
+    dedicated: bool,
+    destinations: Vec<crate::models::assistant_conversation::ChannelOrigin>,
+) {
+    if let Ok(witness) = AFTER_TURN_ROUTING.try_with(Clone::clone) {
+        let selected = destinations
+            .into_iter()
+            .map(|origin| {
+                let source = crate::services::channel_supplemental_delivery::ResultSource::capture(
+                    turn, &origin,
+                );
+                (
+                    origin,
+                    serde_json::to_value(source).expect("source metadata"),
+                )
+            })
+            .collect();
+        let _ = witness.send((turn.turn_id.clone(), dedicated, selected));
+    }
+}
+
 pub(crate) fn after_turn_boxed(
     state: AppState,
     row: AssistantConversation,
@@ -525,6 +551,12 @@ async fn run_pending_completion(state: &AppState, owner: &str, conversation: &st
             error_code = error.error_code(),
             "Post-turn receipt acknowledgement deferred"
         );
+        if let Err(error) = handoff::defer(&state.db, &pending).await {
+            tracing::warn!(
+                error_code = error.error_code(),
+                "Post-turn claim deferral unavailable"
+            );
+        }
     }
 }
 
@@ -633,6 +665,8 @@ pub(crate) async fn after_turn(
         .and_then(|task| task.channel_source.as_ref())
         .is_some_and(|source| source.original_turn_id != turn.turn_id)
     {
+        #[cfg(test)]
+        observe_after_turn_routing(turn, true, Vec::new());
         // This settled continuation has its own fenced occurrence. Never send
         // it through a mutable home-thread target or the original stream claim.
         if crate::services::execution_permission_channel::deliveries::owns_result(row, turn) {
@@ -712,6 +746,17 @@ async fn deliver_settled_channel_result(
                 attachments: Vec::new(),
                 delegated: Vec::new(),
             });
+    #[cfg(test)]
+    {
+        // Observe the actual destinations consumed below, after reading the
+        // committed receipt, rather than an in-memory routing approximation.
+        let mut destinations = match &primary {
+            engine::PrimaryDestination::ChatUpdate { origins } => origins.clone(),
+            _ => Vec::new(),
+        };
+        destinations.extend(reply.post_turn_deliver_also.iter().cloned());
+        observe_after_turn_routing(turn, false, destinations);
+    }
     // Keep the answer destination in lockstep with the model note and image
     // delivery. Channel turns answer their admitted event; event turns wake
     // their bound chats (or the configured home chat).
@@ -4598,13 +4643,10 @@ pub(crate) async fn sweep_orphans_for_test(state: &AppState) -> AppResult<()> {
 }
 
 async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
-    recover_completion_handoffs(state).await?;
     let result = crate::services::assistant_nyxagent::sweep_orphaned_turn_rows_with(
         &state.db,
         |settled| async move {
             let row = settled.row;
-            #[cfg(test)]
-            let swept_id = row.id.clone();
             let stopped = row
                 .active_turn
                 .as_ref()
@@ -4612,6 +4654,13 @@ async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
             if stopped {
                 super::assistant_nyxagent::survivor::cancel(state, &row).await;
             }
+            if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {
+                // Cancellation uses the actual committed snapshot. Only its
+                // pending post-turn hook is delegated to the independent pass.
+                return;
+            }
+            #[cfg(test)]
+            let swept_id = row.id.clone();
             after_turn_boxed(
                 state.clone(),
                 row,
@@ -4633,10 +4682,29 @@ async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
         },
     )
     .await;
-    // Each earlier row has already reached its hook. Committed retained work
-    // remains independently recoverable even if a later cursor/DB read fails.
-    recover_completion_handoffs(state).await?;
+    // Ordinary rows have reached their hooks before the cursor advances.
+    // Retained receipts remain durable for the independent recovery worker.
     result.map(|_| ())
+}
+
+// Receipt recovery has its own worker so scan failures and slow retained hooks
+// cannot hold the ordinary orphan scheduler or its post-commit hooks.
+fn spawn_completion_handoff_sweep(state: AppState) {
+    state.shutdown.clone().spawn_worker(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(SWEEP_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let Some(_work) = state.shutdown.tick(&mut interval).await else {
+                break;
+            };
+            if let Err(error) = recover_completion_handoffs(&state).await {
+                tracing::warn!(
+                    error_code = error.error_code(),
+                    "Retained handoff recovery deferred"
+                );
+            }
+        }
+    });
 }
 
 /// Background task: resolve watches (bots created from setup links, finished
@@ -4645,6 +4713,7 @@ async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
 /// is destroyed automatically.
 pub fn spawn_sweeps(state: AppState) {
     spawn_orphan_turn_sweep(state.clone());
+    spawn_completion_handoff_sweep(state.clone());
     super::assistant_nyxagent::survivor::spawn(state.clone());
     crate::services::assistant_cma_reservation_recovery::spawn_worker(state.clone());
     crate::services::assistant_notification_service::spawn_worker(state.clone());

@@ -17,6 +17,7 @@ use crate::models::assistant_conversation::{
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static CHECKPOINT_WRITES: tokio::sync::mpsc::UnboundedSender<bool>;
+    pub(crate) static BEFORE_CHECKPOINT_WRITE: std::sync::Arc<dyn Fn(StreamReply)->futures::future::BoxFuture<'static,()>+Send+Sync>;
 }
 
 /// Validate the complete saved snapshot, including ordinary/retained proof
@@ -139,6 +140,8 @@ fn start_inner(
 ) -> (watch::Sender<StreamReply>, AbortOnDropHandle<()>) {
     #[cfg(test)]
     let writes = CHECKPOINT_WRITES.try_with(Clone::clone).ok();
+    #[cfg(test)]
+    let before_write = BEFORE_CHECKPOINT_WRITE.try_with(Clone::clone).ok();
     let (sender, mut receiver) = watch::channel(StreamReply {
         window_key: retained
             .as_ref()
@@ -174,6 +177,8 @@ fn start_inner(
                 let Ok(value) = bson::to_bson(&reply) else {
                     continue;
                 };
+                #[cfg(test)]
+                if let Some(before_write)=&before_write {before_write(reply.clone()).await;}
                 let mut filter = worker_filter.clone();
                 filter.extend(doc! {"active_turn.stop_requested": false,
                 "$or": [
@@ -229,7 +234,7 @@ fn start_inner(
                 }
                 match result {
                     Ok(Ok(result)) if result.matched_count == 0 => {
-                        if retained.is_some() || reply.upstream.is_some() && saved_cursor == 0 {
+                        if retained.is_some() || reply.window_key.is_some() || reply.upstream.is_some() && saved_cursor == 0 {
                             saved_cursor = reply.cursor;
                         } else {
                             break;

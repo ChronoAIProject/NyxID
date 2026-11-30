@@ -2213,6 +2213,13 @@ async fn model_card_fallback(
             TurnError::internal("assistant_unavailable", "recovery")
         }
     })?;
+    #[cfg(test)]
+    super::execution_permission_dispatch::proposals::resume_boundary(
+        &state.db,
+        row,
+        "after_model_callback_finish",
+    )
+    .await;
     let failure = match outcome {
         Err(error) => Some(error),
         Ok(result) => result.error.as_ref(),
@@ -3442,15 +3449,6 @@ async fn execute_turn_inner(
                 && status == 400
                 && matches!(code, "background_disabled" | "idempotency_key_required")
             {
-                let filter = engine::WorkerFence::matching(
-                    row,
-                    doc! {
-                        "active_turn.restart_admission.window.key": &request_key,
-                        "active_turn.restart_admission.credential_ended": {"$ne":true},
-                        "active_turn.stop_requested":false,
-                    },
-                )
-                .map_err(|_| TurnError::new("cancelled"))?;
                 let mut fields =
                     doc! {"active_turn.restart_eligibility":"upstream_refused_background"};
                 if let Some(source) = super::channel_supplemental_delivery::managed_source(turn) {
@@ -3461,44 +3459,31 @@ async fn execute_turn_inner(
                     );
                 }
                 #[cfg(test)]
-                if originally_retained {
-                    super::execution_permission_dispatch::proposals::resume_boundary(
+                super::execution_permission_dispatch::proposals::resume_boundary(
+                    &state.db,
+                    original_row,
+                    "before_background_downgrade",
+                )
+                .await;
+                let saved = Some(
+                    super::assistant_turn_restart::downgrade_window(
                         &state.db,
                         original_row,
-                        "before_background_downgrade",
+                        &request_key,
+                        status,
+                        code,
+                        &fields,
+                        credential,
                     )
-                    .await;
-                }
-                let saved = if originally_retained {
-                    Some(
-                        super::assistant_turn_restart::downgrade_window(
-                            &state.db,
-                            original_row,
-                            &request_key,
-                            status,
-                            code,
-                            &fields,
-                            credential,
-                        )
-                        .await
-                        .map_err(|error| retained_guard_error(error, "permission_release"))?,
-                    )
-                } else {
-                    state
-                        .db
-                        .collection::<AssistantConversation>(
-                            crate::models::assistant_conversation::COLLECTION_NAME,
-                        )
-                        .find_one_and_update(
-                            filter,
-                            doc! {"$unset":{"active_turn.restart_admission":""},
-                            "$set":fields},
-                        )
-                        .return_document(mongodb::options::ReturnDocument::After)
-                        .write_concern(mongodb::options::WriteConcern::majority())
-                        .await
-                        .map_err(|_| TurnError::new("outcome_unknown"))?
-                };
+                    .await
+                    .map_err(|error| {
+                        if originally_retained {
+                            retained_guard_error(error, "permission_release")
+                        } else {
+                            proxy_turn_error(error).at_stage("recovery")
+                        }
+                    })?,
+                );
                 drop(attempt);
                 foreground = Some(saved.ok_or_else(|| TurnError::new("cancelled"))?);
                 expected_window = None;

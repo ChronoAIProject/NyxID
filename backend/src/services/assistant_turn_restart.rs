@@ -332,10 +332,13 @@ pub(crate) async fn downgrade_window(
         |session, (db, row, key, status, code, fields, credential)| {
             Box::pin(async move {
                 let current = fence_recovery_in_session(db, session, row, Some(key)).await?;
-                super::execution_permission_dispatch::proposals::fence_verified_actor(
-                    db, session, row, credential,
-                )
-                .await?;
+                let retained = super::execution_permission_dispatch::proposals::retained_turn(row);
+                if retained {
+                    super::execution_permission_dispatch::proposals::fence_verified_actor(
+                        db, session, row, credential,
+                    )
+                    .await?;
+                }
                 let active = current
                     .active_turn
                     .as_ref()
@@ -361,7 +364,9 @@ pub(crate) async fn downgrade_window(
                     },
                 )?;
                 let mut fields = (*fields).clone();
-                fields.insert("active_turn.execution_permission_resume", true);
+                if retained {
+                    fields.insert("active_turn.execution_permission_resume", true);
+                }
                 fields.insert(
                     "active_turn.background_refusal",
                     doc! {
@@ -687,6 +692,10 @@ async fn save_offer(
     if let Some(material) = prior {
         rebind_retained_material(db, session, &mut row, material).await?;
     }
+    super::assistant_service_execution::transfer_model_attempt_in_session(
+        db, session, original, &row,
+    )
+    .await?;
     let turn = row
         .active_turn
         .ok_or(crate::errors::AppError::AssistantTurnRequired)?;
@@ -1047,13 +1056,16 @@ pub(crate) async fn claim_capacity(
         rebind_retained_material(db, session, row, material).await?;
     }
     if let Some(active) = claimed.as_ref().and_then(|row| row.active_turn.as_ref()) {
-        if let (Some(source), Some(attempt)) =
-            (&active.restart_admission, &active.execution_attempt)
-        {
-            db.collection::<bson::Document>(super::assistant_service_execution::COLLECTION)
-                .update_one(doc! {"_id":&source.reply_id,"user_id":&offered.user_id,"conversation_id":&offered.id,"turn_id":&turn.turn_id,"kind":"model_attempt"},
-                    doc! {"$set":{"active":true,"claim_id":&attempt.claim_id,"authority":super::execution_permission_dispatch::proposals::checkpoint_identity(claimed.as_ref().ok_or(crate::errors::AppError::AssistantTurnRequired)?,active)?,"window_key":source.window.as_ref().map(|window|&window.key),"expires_at":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::minutes(35))}})
-                .session(&mut *session).await?;
+        if active.restart_admission.is_some() && active.execution_attempt.is_some() {
+            super::assistant_service_execution::transfer_model_attempt_in_session(
+                db,
+                session,
+                offered,
+                claimed
+                    .as_ref()
+                    .ok_or(crate::errors::AppError::AssistantTurnRequired)?,
+            )
+            .await?;
         }
         audit(
             db,

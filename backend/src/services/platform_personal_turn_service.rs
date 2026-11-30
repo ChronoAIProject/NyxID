@@ -845,7 +845,7 @@ async fn apply_exact_stop(
                         let window = active.restart_admission.as_ref()?.window.as_ref()?;
                         runtime::cancel_background(&state, egress.as_ref(), &target, &key,
                             Some(super::billing::route_inventory::BillingRoutePolicy::Metered(super::billing::route_inventory::BillingIngress::Proxy)),
-                            &runtime::InflightWindow { key: window.key.clone(), response: active.running_response.clone() }).await;
+                            &runtime::InflightWindow { key: window.key.clone(), response: active.running_response.as_deref().cloned() }).await;
                         Some(())
                     };
                     if !matches!(tokio::time::timeout(Duration::from_secs(4), work).await, Ok(Some(()))) {
