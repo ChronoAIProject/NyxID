@@ -609,12 +609,59 @@ Use maintained, pure-Rust `lopdf` for PDF parsing/text and `zip` plus `quick-xml
 for DOCX. Text extraction avoids external converters, shell commands and Office execution;
 the opt-in PDF image fallback below separately uses the packaged Poppler worker.
 DOCX extraction needs only bounded ZIP entries and WordprocessingML paragraphs.
-UTF-8 text, CSV and JSON receive bounded structural validation. Pin compatible
+It preserves run tabs as tabs, run breaks and carriage returns as newlines, and
+CDATA inside text elements as literal text. Paragraph endings add newlines;
+tab-stop settings do not add text. ZIP detection checks the four-byte local-file,
+empty-archive and spanned-archive signatures, so ordinary UTF-8 text beginning
+with `PK` remains eligible for text validation. UTF-8 text, CSV and JSON receive
+bounded structural validation. Pin compatible
 versions in Cargo.lock. `lopdf` 0.38 is a compatible release in this workspace:
 newer releases require `rand_core` 0.10 stable, which conflicts with the existing
 `russh` prerelease pin. The parser runs only behind the worker limits; upgrade
 it with that dependency when the pins converge. PDF pages and DOCX paragraphs
 provide section offsets.
+
+On PDF pages with explicit ToUnicode maps, text extraction gives those maps
+precedence over glyph encodings and honors marked-content `ActualText`, including
+named page properties. Positioned text objects on the same baseline form one
+line; changes of baseline and text-line operators preserve line boundaries.
+TJ arrays do not automatically add trailing spaces. Position-based word
+separators require a measured same-baseline gap greater than 0.2 of the larger
+rendered font size.
+Advances use declared simple-font `/Widths` or Identity-H CID `/W` and `/DW`,
+character/word spacing, horizontal scaling, TJ adjustments, text matrices and the
+current transformation matrix. Missing, malformed or unsupported advance
+information disables position-based word separators for that font and preserves
+its decoded text. This includes missing FirstChar and overlapping CID width
+ranges; an unused font's invalid metrics do not make the page unread. Metrics
+do not supply guessed widths or relax CMap/encoding validation and hard resource
+bounds. With no declared advances, numeric TJ gaps retain
+the ordinary text-separator convention; inside an ActualText replacement they
+change position without inserting replacement text. Contiguous glyphs and
+adjacent CJK text do not gain position-based word separators. A partial ToUnicode map can fall back only to explicitly named
+WinAnsiEncoding or StandardEncoding on the standard Latin Type1 fonts; custom
+font names and Differences do not supply guessed characters.
+Missing mappings without that fallback, invalid Unicode, malformed marked
+content and nested TJ arrays make the affected physical page unread and discard
+all of its text. Other pages retain their text and section offsets, and PDF
+coverage includes the unread page. Decoded characters are bounded during
+mapping, counting a UTF-16 surrogate pair as one character. Decoded text on an
+unread page still consumes the document character budget.
+Invoked Form XObjects contribute text in drawing order, including nested Forms,
+with local resources or the invoking resources when a Form omits them. Font and
+named-property bindings follow that resource scope; Form matrices and graphics
+state are restored after each invocation. Reusing a Form through sibling aliases
+preserves each invocation. Active-path cycles make that page unread. Each page
+permits 32 nested Forms, 1,000 Form invocations, 40 MiB of actual decoded Form bytes and
+1,000,000 flattened operators, alongside the document character limit. Form
+streams support raw content, ASCII85Decode, FlateDecode, and ASCII85Decode followed
+by FlateDecode, without predictors. Each decoding stage consumes the cumulative
+byte budget, including intermediate output. Unsupported filters and malformed
+Form content make that page unread without returning partial text. Exhausted
+text or Form resource limits reject the entire document, including requests for
+earlier pages; they never become unread-page success. Raster-only Forms remain
+eligible for the existing OCR-required classification. Pages without ToUnicode
+maps or invoked Forms use lopdf's ordinary text extraction.
 
 Extraction runs off the async executor with `spawn_blocking`, a wall-clock
 limit and bounded concurrency. A separate worker process provides a killable

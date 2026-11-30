@@ -172,6 +172,7 @@ pub(crate) mod job_health;
 pub(crate) mod key_lifecycle;
 pub mod key_service;
 pub mod lark_attachment_tool;
+pub mod lark_base_attachment_read;
 pub mod lark_im_tool;
 pub mod lark_permission;
 pub mod llm_gateway_service;
