@@ -135,11 +135,44 @@ function ThinkingBlock({
 }
 
 function toolFailureCopy(
-  failure: { kind: string; status?: number; reason?: string } | null | undefined,
+  failure: { kind: string; status?: number; reason?: string; provider_detail?: string } | null | undefined,
   tool?: string,
 ): string {
   const reason = failure?.kind === "retry_duplicate_action" ? null : larkAttachmentFailureReason(tool, failure?.reason);
   if (reason) return translateUi("Lark attachment write: {{reason}}. Check the saved outcome before retrying.", { reason });
+  if (failure?.kind === "tool_error" && (tool === "nyxid__set_agent_operations" || tool === "nyxid__request_agent_operations")) {
+    switch (failure.reason) {
+      case "scope_revision_changed":
+      case "scope_conflict":
+        return translateUi("The operation scope changed. Read its current revision before retrying.");
+      case "scope_contract_changed":
+        return translateUi("The operation contract changed. Review the current operations before retrying.");
+      case "scope_endpoint_unavailable":
+        return translateUi("A selected endpoint is unavailable. Choose an endpoint from the current service.");
+      case "scope_inputs_invalid":
+        return translateUi("The input limits must match the selected endpoints and their path, query and body rules.");
+      case "scope_rules_invalid":
+        return translateUi("The operation rules must match the service’s supported method and path format.");
+      case "scope_selection_mixed":
+        return translateUi("Choose one selection mode: all operations, read-only, or an explicit selection.");
+      case "scope_size_limit":
+        return translateUi("The operation selection exceeds the allowed size.");
+      case "scope_revision_invalid":
+        return translateUi("The selection needs the nonnegative revision returned by operation discovery.");
+      case "scope_arguments_invalid":
+        return translateUi("Check the specialist, service ID and operation selection fields.");
+      case "scope_service_unavailable":
+        return translateUi("The specialist needs an available service grant for this selection.");
+      case "scope_access_denied":
+        return translateUi("This caller cannot manage the requested operation scope.");
+      case "scope_disabled":
+        return translateUi("Operation scope configuration is disabled.");
+      case "scope_acknowledgement_invalid":
+        return translateUi("This confirmation does not match an approved operation change.");
+      case "scope_write_unconfirmed":
+        return translateUi("NyxID could not confirm the operation change. Read the saved scope before retrying.");
+    }
+  }
   // Fixed native diagnostics only. Unknown/legacy reasons keep the generic copy;
   // neither note contents nor arbitrary tool error messages reach this panel.
   switch (failure?.reason) {
@@ -162,7 +195,7 @@ function toolFailureCopy(
     case "service_status":
       return failure.status == null
         ? translateUi("The service returned an error. No HTTP status is available.")
-        : `The service responded with HTTP ${failure.status}.`;
+        : [`The service responded with HTTP ${failure.status}.`, failure.provider_detail].filter(Boolean).join(" ");
     case "refused":
       return translateUi("NyxID refused this call.");
     case "internal":

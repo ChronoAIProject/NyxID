@@ -319,7 +319,7 @@ pub struct TurnActivity {
     /// `running`, `completed`, or `error`.
     pub status: String,
     #[serde(default)]
-    pub failure: Option<ToolFailure>,
+    pub failure: Option<ActivityFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_recovery: Option<MemoryRecovery>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
@@ -362,6 +362,23 @@ pub struct ActivityExecution {
     pub turn_id: String,
     pub activity_id: String,
     pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActivityFailure {
+    #[serde(flatten)]
+    pub classification: ToolFailure,
+    /// Fixed provider diagnostic text, with all request and response values removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_detail: Option<String>,
+}
+
+impl std::ops::Deref for ActivityFailure {
+    type Target = ToolFailure;
+
+    fn deref(&self) -> &ToolFailure {
+        &self.classification
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -498,6 +515,8 @@ pub struct OutputPartLength {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActiveTurn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_task_source: Option<super::assistant_group_task::ProposalSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_guest: Option<super::channel_guest_access::GuestTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

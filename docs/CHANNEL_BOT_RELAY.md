@@ -1817,7 +1817,9 @@ flowchart TD
     STATUS -->|202| DISPOSITION[Parse bounded admission disposition]
     DISPOSITION --> ASYNC[Mark callback_status = delivered]
     STATUS -->|200 legacy, body ignored| ASYNC
-    ASYNC --> WAIT[Agent calls /channel-relay/reply later]
+    ASYNC -->|Accepted| WAIT[Agent calls /channel-relay/reply later]
+    ASYNC -->|Typed Telegram media refusal| NOTICE[Check competing outcomes and live reply policies]
+    NOTICE -->|Authorized| CLAIM[Claim original message notice and send via Telegram]
     WAIT --> SEND[send_reply via adapter]
     SEND --> LOG_OUT[Store outbound routing metadata]
 

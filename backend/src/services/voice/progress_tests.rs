@@ -528,10 +528,13 @@ async fn voice_2083_progress_coalesces_latest_evidence_and_never_tool_errors_as_
             business_identity: None,
             status: "completed".into(),
             machine: None,
-            failure: Some(crate::models::assistant_conversation::ToolFailure {
-                reason: None,
-                kind: "upstream".into(),
-                status: Some(403),
+            failure: Some(crate::models::assistant_conversation::ActivityFailure {
+                classification: crate::models::assistant_conversation::ToolFailure {
+                    reason: None,
+                    kind: "upstream".into(),
+                    status: Some(403),
+                },
+                provider_detail: None,
             }),
             started_at: Utc::now(),
             ended_at: Some(Utc::now()),

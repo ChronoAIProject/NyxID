@@ -1,5 +1,8 @@
 //! Product presets sharing the existing Google OAuth client.
 
+mod sheets_error;
+pub(super) use sheets_error::sheets_bad_request;
+
 use crate::errors::{AppError, AppResult};
 use crate::models::downstream_service::ProxyOperationPolicy;
 

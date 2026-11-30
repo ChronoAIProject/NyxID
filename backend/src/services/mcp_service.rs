@@ -3475,6 +3475,11 @@ pub(crate) fn build_input_schema(endpoint: &McpToolEndpoint) -> serde_json::Valu
                     .and_then(|v| v.as_str())
                     .unwrap_or("string");
                 schema.insert("type".into(), serde_json::Value::String(typ.into()));
+                if typ == "array"
+                    && let Some(items) = param_schema.get("items")
+                {
+                    schema.insert("items".into(), items.clone());
+                }
 
                 if let Some(desc) = param_schema.get("description").and_then(|v| v.as_str()) {
                     schema.insert("description".into(), serde_json::Value::String(desc.into()));
@@ -3886,6 +3891,80 @@ type ProxyArgs = (
     Option<bytes::Bytes>,
 );
 
+fn append_query_parameter(
+    query: &mut Vec<String>,
+    name: &str,
+    parameter: &serde_json::Value,
+    value: &serde_json::Value,
+) -> AppResult<()> {
+    use serde_json::Value;
+    let key = urlencoding::encode(name);
+    let encode = |item: &Value| match item {
+        Value::String(s) => urlencoding::encode(s).into_owned(),
+        other => urlencoding::encode(&other.to_string()).into_owned(),
+    };
+    let schema_type = parameter["schema"]["type"].as_str();
+    if schema_type != Some("array") {
+        if schema_type == Some("boolean")
+            && !(value.is_boolean() || matches!(value.as_str(), Some("true" | "false")))
+        {
+            return Err(AppError::BadRequest(format!(
+                "Invalid query parameter `{name}`: expected true or false"
+            )));
+        }
+        if schema_type == Some("string") && (value.is_object() || value.is_array()) {
+            return Err(AppError::BadRequest(format!(
+                "Invalid query parameter `{name}`: expected a string"
+            )));
+        }
+        query.push(format!("{key}={}", encode(value)));
+        return Ok(());
+    }
+
+    // Older clients can still pass the single range advertised by the original overlay.
+    let items = value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(value));
+    let item_type = parameter["schema"]["items"]["type"].as_str();
+    for item in items {
+        let valid = match item_type {
+            Some("string") => item.is_string(),
+            Some("boolean") => item.is_boolean(),
+            Some("integer") => item.is_i64() || item.is_u64(),
+            Some("number") => item.is_number(),
+            _ => item.is_string() || item.is_boolean() || item.is_number(),
+        };
+        if !valid {
+            return Err(AppError::BadRequest(format!(
+                "Invalid query parameter `{name}`: expected {} items",
+                item_type.unwrap_or("scalar")
+            )));
+        }
+    }
+    let style = parameter["style"].as_str().unwrap_or("form");
+    let explode = parameter["explode"].as_bool().unwrap_or(style == "form");
+    let delimiter = match (style, explode) {
+        ("form", true) => {
+            query.extend(items.iter().map(|item| format!("{key}={}", encode(item))));
+            return Ok(());
+        }
+        ("form", false) => ",",
+        ("spaceDelimited", false) => "%20",
+        ("pipeDelimited", false) => "%7C",
+        _ => {
+            return Err(AppError::BadRequest(format!(
+                "Unsupported array style for query parameter `{name}`"
+            )));
+        }
+    };
+    query.push(format!(
+        "{key}={}",
+        items.iter().map(encode).collect::<Vec<_>>().join(delimiter)
+    ));
+    Ok(())
+}
+
 /// Build the HTTP method, path, query string, and body for a proxy request
 /// from the endpoint definition and the MCP tool call arguments.
 pub fn build_proxy_args(
@@ -3893,14 +3972,14 @@ pub fn build_proxy_args(
     args: &serde_json::Value,
 ) -> AppResult<ProxyArgs> {
     let mut path = endpoint.path.trim_start_matches('/').to_string();
-    let mut query_params: Vec<(String, String)> = Vec::new();
+    let mut query_params = Vec::new();
     let mut header_params: Vec<(String, String)> = Vec::new();
     let mut cookie_params: Vec<(String, String)> = Vec::new();
     let mut body_fields: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
 
     // Classify parameters
     let mut path_params = HashMap::new();
-    let mut query_param_names = HashSet::new();
+    let mut query_parameters = HashMap::new();
     let mut header_param_names = HashSet::new();
     let mut header_param_lookup: HashMap<String, String> = HashMap::new();
     let mut cookie_param_names = HashSet::new();
@@ -3947,7 +4026,7 @@ pub fn build_proxy_args(
                     }
                 }
                 "query" => {
-                    query_param_names.insert(name.to_string());
+                    query_parameters.insert(name, param);
                     if is_required {
                         required_query_params.insert(name.to_string());
                     }
@@ -3982,27 +4061,30 @@ pub fn build_proxy_args(
 
     if let Some(args_obj) = args.as_object() {
         for (key, value) in args_obj {
-            let str_value = match value {
+            let str_value = || match value {
                 serde_json::Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
             let normalized_header_key = normalize_header_name(key);
 
             if let Some(parameter) = path_params.get(key.as_str()) {
-                let encoded = super::operation_path::encode_parameter(parameter, &str_value)?;
+                let encoded = super::operation_path::encode_parameter(parameter, &str_value())?;
                 path = path.replace(&format!("{{{key}}}"), &encoded);
                 provided_path_params.insert(key.clone());
-            } else if query_param_names.contains(key.as_str()) {
-                query_params.push((key.clone(), str_value));
-                provided_query_params.insert(key.clone());
+            } else if let Some(parameter) = query_parameters.get(key.as_str()) {
+                let before = query_params.len();
+                append_query_parameter(&mut query_params, key, parameter, value)?;
+                if before != query_params.len() {
+                    provided_query_params.insert(key.clone());
+                }
             } else if header_param_names.contains(key.as_str()) {
-                header_params.push((key.clone(), str_value));
+                header_params.push((key.clone(), str_value()));
                 provided_header_params.insert(key.clone());
             } else if let Some(header_name) = header_param_lookup.get(&normalized_header_key) {
-                header_params.push((header_name.clone(), str_value));
+                header_params.push((header_name.clone(), str_value()));
                 provided_header_params.insert(header_name.clone());
             } else if cookie_param_names.contains(key.as_str()) {
-                cookie_params.push((key.clone(), str_value));
+                cookie_params.push((key.clone(), str_value()));
                 provided_cookie_params.insert(key.clone());
             } else if blocked_header_param_names.contains(&normalized_header_key) {
                 return Err(AppError::BadRequest(format!(
@@ -4014,15 +4096,7 @@ pub fn build_proxy_args(
         }
     }
 
-    let query = if query_params.is_empty() {
-        None
-    } else {
-        let qs: Vec<String> = query_params
-            .iter()
-            .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
-            .collect();
-        Some(qs.join("&"))
-    };
+    let query = (!query_params.is_empty()).then(|| query_params.join("&"));
 
     if let Some(error) = missing_required_parameter_error(
         endpoint,
@@ -4488,11 +4562,7 @@ impl PreparedProxyCall {
         {
             return Ok(false);
         }
-        let path = if self.is_generic_proxy_endpoint {
-            super::proxy_authorization::CanonicalPath::from_mcp_literal(&self.path)?
-        } else {
-            super::proxy_authorization::CanonicalPath::from_mcp_built(&self.path)?
-        };
+        let path = self.operation_scope_path()?;
         let endpoint_id = (!self.is_generic_proxy_endpoint
             && producer_operation_generation(service, endpoint).is_some())
         .then_some(endpoint.endpoint_id.as_str());
@@ -4553,6 +4623,16 @@ impl PreparedProxyCall {
 
     pub(crate) fn query(&self) -> Option<&str> {
         self.query.as_deref()
+    }
+
+    pub(crate) fn operation_scope_path(
+        &self,
+    ) -> AppResult<super::proxy_authorization::CanonicalPath> {
+        if self.is_generic_proxy_endpoint {
+            self.canonical_path()
+        } else {
+            super::proxy_authorization::CanonicalPath::from_typed_endpoint(&self.path)
+        }
     }
 
     pub(crate) fn canonical_path(&self) -> AppResult<super::proxy_authorization::CanonicalPath> {
@@ -6023,6 +6103,7 @@ impl std::fmt::Debug for ToolMedia {
 /// downstream status and provenance stay independent of body validity.
 #[derive(Debug)]
 pub struct ToolResponse {
+    pub(crate) provider_detail: Option<String>,
     pub resources: Option<Box<super::resource_adapter::ResourceRead>>,
     pub concurrency: Option<super::service_concurrency_service::Lease>,
     pub status: u16,
@@ -6048,6 +6129,7 @@ enum ToolResponseOrigin {
 impl ToolResponse {
     pub(crate) fn execution_receipt(status: u16, text: String) -> Self {
         Self {
+            provider_detail: None,
             resources: None,
             concurrency: None,
             status,
@@ -6063,6 +6145,7 @@ impl ToolResponse {
     /// Provider bodies are always downstream content, even if they resemble it.
     fn policy_refusal(refusal: impl std::fmt::Display) -> Self {
         Self {
+            provider_detail: None,
             resources: None,
             concurrency: None,
             status: 409,
@@ -6086,12 +6169,11 @@ impl ToolResponse {
         matches!(self.origin, ToolResponseOrigin::AssistantPolicy)
     }
 
-    pub(crate) fn service_error_text(&self) -> String {
-        const MAX_DETAIL_BYTES: usize = 2048;
+    fn has_html_error_page(&self) -> bool {
         let body = self
             .text
             .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{feff}');
-        if self.html_error_page
+        self.html_error_page
             || ["<!doctype html", "<html"].iter().any(|tag| {
                 body.get(..tag.len())
                     .is_some_and(|start| start.eq_ignore_ascii_case(tag))
@@ -6100,7 +6182,11 @@ impl ToolResponse {
                         .get(tag.len())
                         .is_some_and(|c| c.is_ascii_whitespace() || *c == b'>')
             })
-        {
+    }
+
+    pub(crate) fn service_error_text(&self) -> String {
+        const MAX_DETAIL_BYTES: usize = 2048;
+        if self.has_html_error_page() {
             let status = http::StatusCode::from_u16(self.status)
                 .map_or_else(|_| self.status.to_string(), |s| s.to_string());
             return format!(
@@ -6168,6 +6254,7 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 
 pub(crate) fn tool_response(status: u16, content_type: Option<&str>, body: &[u8]) -> ToolResponse {
     ToolResponse {
+        provider_detail: None,
         resources: None,
         concurrency: None,
         status,
@@ -6208,6 +6295,7 @@ fn owned_tool_response(
         }
     };
     ToolResponse {
+        provider_detail: None,
         resources: None,
         concurrency: None,
         status,
@@ -6468,6 +6556,11 @@ pub fn execute_tool_resolved<'a>(
         } else {
             proxy_service::Redirects::SameOrigin
         };
+        let sheets = catalog_service_slug == Some("api-google-sheets")
+            || (matches!(
+                catalog_service_slug,
+                Some("api-google-drive" | "api-google-workspace")
+            ) && target.target_id.as_deref() == Some("sheets"));
         let managed = super::telnyx_platform_service::contract(&target.service).is_some();
         // A connected human decision can outlive a service's capacity budget.
         // Acquire its slot only once the owner has decided.
@@ -6515,6 +6608,19 @@ pub fn execute_tool_resolved<'a>(
             return execution.await;
         }
         let mut outcome = hold_tool_capacity(lease, execution).await?;
+        if sheets
+            && let McpToolExecutionOutcome::Response(response) = &mut outcome
+            && response.status == 400
+            && !response.is_policy_refusal()
+        {
+            if response.has_html_error_page() {
+                response.html_error_page = true;
+                response.text.clear();
+            } else {
+                (response.text, response.provider_detail) =
+                    super::google_workspace::sheets_bad_request(&response.text);
+            }
+        }
         if let (Some(kind), McpToolExecutionOutcome::Response(response)) = (im_kind, &mut outcome)
             && matches!(response.origin, ToolResponseOrigin::Downstream)
         {
@@ -9709,6 +9815,46 @@ mod tests {
             request_body_required: endpoint.request_body_required,
             response: endpoint.response,
             ..make_endpoint(name, "Google editor")
+        }
+    }
+
+    #[test]
+    fn sheets_ranges_schema_and_query_array_styles() {
+        let mut endpoint = google_editor_endpoint("api-google-sheets", "sheets_get_spreadsheet");
+        let ranges = &build_input_schema(&endpoint)["properties"]["ranges"];
+        assert_eq!(ranges["type"], "array");
+        assert_eq!(ranges["items"]["type"], "string");
+        let arguments = serde_json::json!({"spreadsheetId":"example", "ranges":["A,B","C&D"]});
+        for (style, explode, expected) in [
+            (None, None, "ranges=A%2CB&ranges=C%26D"),
+            (Some("form"), Some(false), "ranges=A%2CB,C%26D"),
+            (Some("spaceDelimited"), None, "ranges=A%2CB%20C%26D"),
+            (Some("pipeDelimited"), None, "ranges=A%2CB%7CC%26D"),
+        ] {
+            let parameter = endpoint
+                .parameters
+                .as_mut()
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|p| p["name"] == "ranges")
+                .unwrap();
+            parameter["style"] = serde_json::json!(style);
+            parameter["explode"] = serde_json::json!(explode);
+            let (_, _, query, _, _) = build_proxy_args(&endpoint, &arguments).unwrap();
+            assert_eq!(query.as_deref(), Some(expected));
+        }
+        for bad in [
+            serde_json::json!(false),
+            serde_json::json!([42]),
+            serde_json::json!([{"private":"data"}]),
+        ] {
+            let args = serde_json::json!({"spreadsheetId":"example","ranges":bad});
+            let err = build_proxy_args(&endpoint, &args).unwrap_err();
+            assert!(
+                matches!(err, AppError::BadRequest(message) if message.contains("ranges") && !message.contains("private"))
+            );
         }
     }
 

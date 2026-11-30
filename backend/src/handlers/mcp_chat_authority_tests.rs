@@ -3289,7 +3289,6 @@ async fn assistant_operation_scopes_specialist_request_cannot_silently_widen() {
 
 #[tokio::test]
 async fn assistant_operation_scopes_rollout_gate_blocks_configuration_and_pending_requests() {
-    use crate::errors::AppError;
     use crate::models::{agent_operation_scope::OperationSelection, assistant_agent::AgentGrants};
     use crate::services::assistant_team_service as team;
     use crate::test_utils::set_agent_operation_scopes_enabled as rollout;
@@ -3321,7 +3320,7 @@ async fn assistant_operation_scopes_rollout_gate_blocks_configuration_and_pendin
     )
     .await;
     assert!(
-        matches!(denied, Err(AppError::ValidationError(message)) if message.contains("not enabled yet"))
+        matches!(denied, Err(error) if error.error_key() == "validation_error" && error.to_string().contains("not enabled yet"))
     );
     let nyxbot = authenticate_id(&f, &f.nyxbot_thread).await;
     let specialist = authenticate(&f).await;
@@ -4561,7 +4560,11 @@ async fn specialist_request_tool_is_denied_audited_and_routed_when_allowed() {
         true,
     )
     .await;
-    assert_eq!(denied, acks::access_request_denied());
+    let expected = acks::access_request_denied();
+    assert_eq!(denied["error"], expected["error"]);
+    assert_eq!(denied["instructions"], expected["instructions"]);
+    assert_eq!(denied["message"], expected["instructions"]);
+    assert_eq!(denied["details"]["reason"], "scope_access_denied");
     let audits = f
         .state
         .db
@@ -9505,4 +9508,100 @@ async fn authored_skill_registry_5xx_reports_the_failed_step() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn agent_operation_grant_discover_set_round_trips_query_limits_on_first_submission() {
+    let f = boxed_chat_fixture("operation_first_submission").await;
+    let db = &f.state.db;
+    crate::test_utils::set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+    set_access_mode(&f, crate::models::assistant_settings::AccessMode::Autopilot).await;
+    let service = connected(db, &f.owner, "google-sheets", "http://127.0.0.1:9").await;
+    let endpoint = uuid::Uuid::new_v4().to_string();
+    let now = mongodb::bson::DateTime::now();
+    db.collection::<mongodb::bson::Document>(crate::models::service_endpoint::COLLECTION_NAME)
+        .insert_one(
+            doc! {"_id": &endpoint, "service_id": &service, "name":"get_spreadsheet",
+            "method":"GET","path":"/v4/spreadsheets/{spreadsheetId}","is_active":true,
+            "created_at":now,"updated_at":now},
+        )
+        .await
+        .unwrap();
+    let auth = authenticate_id(&f, &f.nyxbot_thread).await;
+    result(
+        call(
+            &f,
+            &auth,
+            "nyxid__grant_subagent",
+            json!({"subagent":"worker","services":[service]}),
+        )
+        .await,
+        false,
+    )
+    .await;
+    let get = json!({"subagent":"worker","service_id":service});
+    let page = result(
+        call(&f, &auth, "nyxid__get_agent_operations", get.clone()).await,
+        false,
+    )
+    .await;
+    let row = &page["services"][0];
+    assert_eq!(row["revision"], 0);
+    assert_eq!(row["operations"][0]["endpoint_id"], endpoint);
+    let limits = json!({"query":{"fields":{"rule":{"type":"max_length","value":40},"required":true},
+        "limit":{"rule":{"type":"max_integer","value":10},"required":false}}});
+    let args = json!({"subagent":"worker","service_id":row["service_id"],"selection":{
+        "expected_revision":row["revision"],"endpoint_ids":[row["operations"][0]["endpoint_id"]],
+        "inputs":{(&endpoint):limits}}});
+    let saved = result(
+        call(&f, &auth, "nyxid__set_agent_operations", args.clone()).await,
+        false,
+    )
+    .await;
+    assert_eq!(saved["revision"], 1);
+    let page = result(
+        call(&f, &auth, "nyxid__get_agent_operations", get).await,
+        false,
+    )
+    .await;
+    let row = &page["services"][0];
+    assert_eq!(row["revision"], 1);
+    assert_eq!(row["expected_revision"], row["revision"]);
+    assert_eq!(row["endpoint_ids"], json!([endpoint]));
+    assert_eq!(row["inputs"][&endpoint], limits);
+    let retained = json!({"subagent":"worker","service_id":row["service_id"],"selection":{
+        "expected_revision":row["expected_revision"],"endpoint_ids":row["endpoint_ids"],"inputs":row["inputs"]}});
+    let saved = result(
+        call(&f, &auth, "nyxid__set_agent_operations", retained).await,
+        false,
+    )
+    .await;
+    assert_eq!(saved["revision"], 2);
+    let response = call(&f, &auth, "nyxid__set_agent_operations", args.clone()).await;
+    let refusal = result(response, true).await;
+    assert_eq!(refusal["details"]["reason"], "scope_revision_changed");
+    assert_eq!(refusal["details"]["expected_revision"], 0);
+    assert_eq!(refusal["details"]["current_revision"], 2);
+    assert_eq!(refusal["retry_tool"], "nyxid__get_agent_operations");
+    assert_eq!(
+        refusal["retry_arguments"],
+        json!({"subagent":"worker","service_id":service})
+    );
+    assert!(
+        refusal["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("get_agent_operations")
+    );
+    let mut invalid = args;
+    invalid["selection"] = json!({"expected_revision":2,"endpoint_ids":["private-sentinel"]});
+    let response = call(&f, &auth, "nyxid__set_agent_operations", invalid).await;
+    assert_eq!(
+        tool_failure(&response).unwrap().reason.as_deref(),
+        Some("scope_endpoint_unavailable")
+    );
+    let refusal = result(response, true).await;
+    assert_eq!(refusal["details"]["reason"], "scope_endpoint_unavailable");
+    assert!(!refusal.to_string().contains("private-sentinel"));
+    db.drop().await.unwrap();
 }

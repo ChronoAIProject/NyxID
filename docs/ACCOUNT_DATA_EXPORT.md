@@ -193,9 +193,10 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `assistant_group_agent_proposals` | `expires_at` |
 | `assistant` | `assistant_group_invites` | `created_at`, `expires_at` |
 | `assistant` | `assistant_group_mention_notifications` | `user_id`, `created_at` |
-| `assistant` | `assistant_group_messages` | `user_id`, `group_id`, `author_user_id`, `role`, `text`, `created_at` |
+| `assistant` | `assistant_group_messages` | `user_id`, `group_id`, `author_user_id`, `role`, `text`, `created_at`, `task_proposal.id`, `task_proposal.assignees.id`, `task_proposal.assignees.name`, `task_proposal.reviewer.id`, `task_proposal.reviewer.name`, `task_proposal.contract.deliverables`, `task_proposal.contract.completion_criteria`, `task_proposal.contract.due_at`, `task_proposal.contract.timezone`, `task_proposal.status`, `task_proposal.task_id`, `task_proposal.created_at`, `task_proposal.decided_at` |
 | `assistant` | `assistant_group_read_states` | `user_id` |
 | `assistant` | `assistant_group_requests` | `actor_user_id`, `created_at` |
+| `assistant` | `assistant_group_tasks` | `user_id`, `group_id`, `coordinator_agent_id`, `reviewer_agent_id`, `assignees.agent_id`, `assignees.delivery_message_id`, `deliverables`, `completion_criteria`, `due_at`, `timezone`, `status`, `source_message_id`, `review_message_id`, `terminal_message_id`, `terminal_actor`, `deadline_checked_at`, `deadline_disposition`, `created_at`, `updated_at` |
 | `assistant` | `assistant_groups` | `user_id`, `name`, `created_at`, `updated_at` |
 | `assistant` | `assistant_invocation_turns` | `user_id`, `conversation_id`, `state`, `created_at` |
 | `assistant` | `assistant_invocations` | `user_id`, `conversation_id`, `created_at` |
@@ -291,6 +292,10 @@ person's authored messages in groups they do not own, using
 `{author_user_id: account_id, user_id: {$ne: account_id}}`. It does not include
 other members' messages or the group's transcript. Both views sort newest first,
 have independent 10,000-row caps, and share the export's 32 MiB byte budget.
+Personal-group task proposals export their reviewed contract and decision with
+the owner's source message. Internal owner-source provenance and intent digests
+are excluded. Group deletion and personal erasure remove the entire embedded
+proposal with its transcript; no separate proposal collection is retained.
 
 The export omits password and authentication hashes, session/token hashes,
 OAuth codes and states, raw access or refresh tokens, API-key prefixes and

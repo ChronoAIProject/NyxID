@@ -272,6 +272,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "assistant_group_requests" => {
             roundtrip::<crate::models::assistant_group::GroupRequest>(row)
         }
+        "assistant_group_tasks" => roundtrip::<crate::models::assistant_group_task::GroupTask>(row),
         "assistant_groups" => roundtrip::<crate::models::assistant_group::AssistantGroup>(row),
         "assistant_invocation_turns" => {
             roundtrip::<crate::models::assistant_invocation::InvocationTurn>(row)

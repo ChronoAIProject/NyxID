@@ -1,4 +1,5 @@
 import { historyEnum, isolateHistoryItems } from "./assistant-history-compat";
+import { groupTaskProposalSchema } from "./group-task";
 import { discordIntakeSchema } from "./channel-bot-health";
 import { executionProposalSchema } from "./execution-proposal";
 import { collaborationGroupSchema, collaborationDecisionSchema } from "./collaboration-group";
@@ -25,7 +26,12 @@ export const nyxAgentTurnActivitySchema = z.object({
   status: historyEnum(["running", "completed", "error"]),
   started_at: z.string(),
   ended_at: z.string().nullable().default(null),
-  failure: z.object({ reason: z.string().max(64).nullish().transform((value) => value ?? undefined).optional(), kind: z.string(), status: z.number().int().nullish().transform((value) => value ?? undefined).optional() }).nullish(),
+  failure: z.object({
+    kind: z.string(),
+    reason: z.string().max(64).nullish().transform((value) => value ?? undefined).optional(),
+    status: z.number().int().nullish().transform((value) => value ?? undefined).optional(),
+    provider_detail: z.string().max(160).optional().catch(undefined),
+  }).nullish(),
   memory_recovery: z.object({
     failed_activity_id: z.uuid(),
     part: z.number().int().min(1).max(10),
@@ -990,6 +996,7 @@ export type AssistantGroup = z.infer<typeof assistantGroupSchema>;
 export const assistantGroupListSchema = z.object({ groups: z.array(assistantGroupSchema) });
 
 export const assistantGroupMessageSchema = z.object({
+  task_proposal: groupTaskProposalSchema.optional().catch(undefined),
   requester_user_id: z.string().optional(),
   execution_mode: z.enum(["owner", "org_member", "shared", "guest"]).optional(),
   feedback: z.object({ vote: z.enum(["up", "down"]), comment: z.string().nullable().optional(), updated_at: z.string().optional() }).nullable().optional(),
@@ -1030,6 +1037,7 @@ export const assistantGroupPendingActionSchema = z.object({
 export type AssistantGroupPendingAction = z.infer<typeof assistantGroupPendingActionSchema>;
 
 export const assistantGroupMessagesSchema = z.object({
+  task_proposal_messages: z.array(assistantGroupMessageSchema).optional(),
   collaboration_decisions: z.array(collaborationDecisionSchema).optional(),
   group: assistantGroupSchema,
   pending_actions: z.array(assistantGroupPendingActionSchema).default([]),

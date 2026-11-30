@@ -1,5 +1,8 @@
 //! Durable Sandbox effect consumer and bounded original-resource recovery loop.
-use super::{remote_machine_operation_service as operations, remote_machine_service as lifecycle};
+use super::{
+    remote_machine_create_recovery as create, remote_machine_operation_service as operations,
+    remote_machine_service as lifecycle,
+};
 use crate::{
     errors::{AppError, AppResult},
     models::{
@@ -261,8 +264,11 @@ impl Manager {
                         manager.record_native_investigation(&machine).await?;
                     }
                     if !matches!(
-                        tokio::time::timeout(Duration::from_secs(45), manager.observe(&machine))
-                            .await,
+                        tokio::time::timeout(
+                            create::OBSERVATION_TIMEOUT,
+                            manager.observe(&machine)
+                        )
+                        .await,
                         Ok(Ok(()))
                     ) && let Some(op) = &machine.active_operation_id
                     {
@@ -535,23 +541,14 @@ impl Manager {
             operations::get_operation(&self.db, &machine.owner_id, &effect.operation_id)
                 .await?
                 .ok_or_else(unavailable)?;
-        if matches!(
-            operation.action,
-            LifecycleAction::Create
-                | LifecycleAction::Resume
-                | LifecycleAction::Rekey
-                | LifecycleAction::Reconcile
-        ) && operation.terminal_at.is_none()
-            && operation
-                .deadline_at
-                .unwrap_or(operation.created_at + chrono::Duration::minutes(15))
-                <= Utc::now()
+        if let Some(reason) =
+            super::remote_machine_runtime::expansion_stop_reason(&machine, &operation, Utc::now())
         {
             super::remote_machine_runtime::safety_pause(
                 &self.db,
                 self.billing.clone(),
                 &machine,
-                "expansion_deadline_exceeded",
+                reason,
             )
             .await?;
             return Err(unavailable());
@@ -626,23 +623,30 @@ impl Manager {
         {
             return Ok(());
         }
-        let observation = if let Some(uid) = machine.sandbox_uid.clone() {
-            self.api
-                .apply_if_uid(&intent, &uid)
-                .await
-                .map_err(api_error)?
+        let result = if let Some(uid) = &machine.sandbox_uid {
+            self.api.apply_if_uid(&intent, uid).await
+        } else if let Some(current) = self.api.get_for_intent(&intent).await.map_err(api_error)? {
+            Ok(current)
         } else {
-            if let Some(current) = self.api.get_for_intent(&intent).await.map_err(api_error)? {
-                current
-            } else {
-                if let Some(dispatch) = &running_dispatch
-                    && !self
-                        .running_dispatch_is_live(&machine, &effect.id, dispatch)
-                        .await?
+            if let Some(dispatch) = &running_dispatch
+                && !self
+                    .running_dispatch_is_live(&machine, &effect.id, dispatch)
+                    .await?
+            {
+                return Ok(());
+            }
+            self.api.apply(&intent).await
+        };
+        let observation = match result {
+            Ok(observation) => observation,
+            Err(error) => {
+                if let Some(refusal) =
+                    error.downcast_ref::<nyxid_machine_updater::sandbox::ProvisioningRefusal>()
                 {
-                    return Ok(());
+                    self.record_create_refusal(&machine, &operation, *refusal)
+                        .await?;
                 }
-                self.api.apply(&intent).await.map_err(api_error)?
+                return Err(api_error(error));
             }
         };
         if let Some(dispatch) = &running_dispatch {
@@ -652,6 +656,38 @@ impl Manager {
         self.record_observation(&machine, &observation).await?;
         self.progress(&effect.operation_id, "runtime_evidence_pending")
             .await?;
+        Ok(())
+    }
+
+    async fn record_create_refusal(
+        &self,
+        machine: &ManagedMachine,
+        operation: &crate::models::remote_machine_operation::MachineOperation,
+        refusal: nyxid_machine_updater::sandbox::ProvisioningRefusal,
+    ) -> AppResult<()> {
+        if create::pending(machine, operation) {
+            // Keep the specific response across progress writes by older
+            // workers and a revision race with the stop transaction.
+            self.db.collection::<Document>(OPERATIONS).update_one(
+                doc! {"_id":&operation.id,"owner_id":&machine.owner_id,"machine_id":&machine.node_id,
+                    "action":"create","terminal_at":bson::Bson::Null,"create_refusal":bson::Bson::Null},
+                doc! {"$set":{"create_refusal":refusal.code()}},
+            ).await?;
+            let saved = operations::get_operation(&self.db, &machine.owner_id, &operation.id)
+                .await?
+                .ok_or_else(unavailable)?;
+            if create::pending(machine, &saved)
+                && let Some(reason) = create::refusal_code(&saved)
+            {
+                super::remote_machine_runtime::safety_pause(
+                    &self.db,
+                    self.billing.clone(),
+                    machine,
+                    reason,
+                )
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -951,6 +987,13 @@ impl Manager {
         if operation.machine_id.as_deref() != Some(machine.node_id.as_str())
             || operation.created_at > now
         {
+            return Err(unavailable());
+        }
+        if create::pending(&machine, &operation)
+            && let Some(refusal) = observed.provisioning_refusal()
+        {
+            self.record_create_refusal(&machine, &operation, refusal)
+                .await?;
             return Err(unavailable());
         }
         let pods = self
@@ -1390,10 +1433,17 @@ impl Manager {
                             }
                         })?
                 } else {
-                    self.api
-                        .apply_if_uid(&intent, &uid)
-                        .await
-                        .map_err(api_error)?
+                    match self.api.apply_if_uid(&intent, &uid).await {
+                        Ok(observation) => observation,
+                        Err(error) => {
+                            if let Some(refusal) = error.downcast_ref::<nyxid_machine_updater::sandbox::ProvisioningRefusal>()
+                                && let Some(operation) = operations::get_operation(&self.db, &current.owner_id, &operation_id).await?
+                            {
+                                self.record_create_refusal(&current, &operation, *refusal).await?;
+                            }
+                            return Err(api_error(error));
+                        }
+                    }
                 };
                 if let Some((effect, dispatch)) = &running_dispatch {
                     operations::finish_submission(&self.db, effect, dispatch, Some(&observed))
@@ -1446,30 +1496,34 @@ impl Manager {
         if current.resource_state == ResourceState::Deleted {
             return self.complete_if_final(&current).await;
         }
-        if let Some(operation_id) = &current.active_operation_id
-            && let Some(op) =
-                operations::get_operation(&self.db, &current.owner_id, operation_id).await?
-            && matches!(
-                op.action,
-                LifecycleAction::Create
-                    | LifecycleAction::Resume
-                    | LifecycleAction::Rekey
-                    | LifecycleAction::Reconcile
-            )
-            && op.terminal_at.is_none()
-            && op
-                .deadline_at
-                .unwrap_or(op.created_at + chrono::Duration::minutes(15))
-                <= Utc::now()
+        if let Some(id) = &current.active_operation_id
+            && let Some(op) = operations::get_operation(&self.db, &current.owner_id, id).await?
         {
-            super::remote_machine_runtime::safety_pause(
-                &self.db,
-                self.billing.clone(),
-                &current,
-                "expansion_deadline_exceeded",
-            )
-            .await?;
-            return Err(unavailable());
+            let now = Utc::now();
+            if let Some(reason) =
+                super::remote_machine_runtime::expansion_stop_reason(&current, &op, now)
+            {
+                super::remote_machine_runtime::safety_pause(
+                    &self.db,
+                    self.billing.clone(),
+                    &current,
+                    reason,
+                )
+                .await?;
+                return Err(unavailable());
+            }
+            if create::pending(&current, &op) && !current.writer_admitted {
+                if current.native_uncertainty.is_some() {
+                    return Err(unavailable());
+                }
+                // An expired funded window needs its safety pause even between
+                // checks. Only defer the work of acquiring runtime evidence.
+                if super::remote_machine_runtime::funding_is_live(&current, now)
+                    && !create::admit(&self.db, &op, now).await?
+                {
+                    return Ok(());
+                }
+            }
         }
         if !current.free_slot
             && matches!(
@@ -1647,7 +1701,11 @@ impl Manager {
                 "updated_at":bson::DateTime::now()},
         }).await?;
         self.db.collection::<Document>(OPERATIONS).update_one(
-            doc! {"_id":operation,"action":{"$ne":"delete"},"state":{"$in":["accepted","applying","reconciling"]}}, doc! {
+            doc! {"_id":operation,"action":"create","state":{"$in":["accepted","applying","reconciling"]}},
+            doc! {"$set":{"state":"reconciling","error_code":code,"updated_at":bson::DateTime::now()}},
+        ).await?;
+        self.db.collection::<Document>(OPERATIONS).update_one(
+            doc! {"_id":operation,"action":{"$nin":["delete","create"]},"state":{"$in":["accepted","applying","reconciling"]}}, doc! {
             "$set":{"state":"reconciling","error_code":code,
                 "error_message":"Awaiting verified lifecycle responsibilities; work data remains retained",
                 "updated_at":bson::DateTime::now()},
