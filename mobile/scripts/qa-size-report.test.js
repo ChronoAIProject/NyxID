@@ -220,14 +220,14 @@ test("rejects credential-bearing, insecure or placeholder API targets and unsafe
 test("renders untrusted data as text inside the table and escapes distribution attributes", async (t) => {
   const qa = await fixture(t);
   const result = qa.run({
-    version: "</td></tr><script>x</script>",
+    version: '</td></tr><Qa-Label title="A&B">preview</Qa-Label>',
     link: "https://example.com/download?a=x&b=y",
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.doesNotMatch(result.stdout, /<script>/);
-  assert.match(result.stdout, /&lt;script&gt;x&lt;\/script&gt;/);
-  assert.match(
-    result.stdout,
-    /href="https:\/\/example.com\/download\?a=x&amp;b=y"/,
+  const summary = await fs.readFile(qa.summary, "utf8");
+  assert.equal(
+    summary.split("\n").find((line) => line.startsWith("<tr><th>Version</th>")),
+    "<tr><th>Version</th><td>&lt;/td&gt;&lt;/tr&gt;&lt;Qa-Label title=&quot;A&amp;B&quot;&gt;preview&lt;/Qa-Label&gt; (build 100)</td></tr>",
   );
+  assert.match(summary, /href="https:\/\/example.com\/download\?a=x&amp;b=y"/);
 });

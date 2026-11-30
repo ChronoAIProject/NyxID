@@ -165,6 +165,8 @@ Configure **Settings → Environments → mobile-qa** on GitHub before the first
 | Android | `QA_ANDROID_PACKAGE`, a dedicated QA application ID | `QA_ANDROID_KEYSTORE_BASE64`, `QA_ANDROID_KEYSTORE_PASSWORD`, `QA_ANDROID_KEY_ALIAS`, `QA_ANDROID_KEY_PASSWORD`. Keep the signing identity stable for updates. Optional `QA_ANDROID_GOOGLE_SERVICES_BASE64` enables FCM with Firebase configuration matching the QA package. |
 | iOS | `QA_IOS_BUNDLE_ID`, `QA_TESTFLIGHT_URL` (the group's `https://testflight.apple.com/join/…` invitation), `APPLE_TEAM_ID`, `ASC_API_KEY_ID`, `ASC_API_KEY_ISSUER_ID` | `IOS_SIGNING_P12_BASE64` (distribution certificate with its private key), `IOS_SIGNING_P12_PASSWORD`, `ASC_API_KEY_P8_BASE64`. Configure the app and its Watch extension for signing with this team. |
 
+For a pre-merge device test, add a line such as `[qa-preview 1.0.7 65]` to the PR head commit message. The preview run builds that commit on GitHub and links the Android ARM64 APK and the iOS device archive in the run summary. The Android preview uses its own application ID and a disposable signer. Open the downloaded iOS archive with Xcode and export a signed IPA using a profile for the tester's device.
+
 For a size investigation, open **Actions → Mobile reference size comparison → Run workflow**. Supply `base_ref` and `head_ref` as branches, tags, full commits or PR head refs such as `refs/pull/123/head`. The comparison builds both revisions and displays AAB, ARM64 APK and unsigned iOS reference IPA sizes with their byte deltas. [Performance handbook](docs/RN_PERFORMANCE_HANDBOOK.zh-CN.md#包大小与稳定性)
 
 ### Build flow (iOS)
