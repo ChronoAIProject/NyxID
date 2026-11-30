@@ -715,6 +715,9 @@ prevent an old button's second click from deciding the next card.
 Allowed, used, denied, expired, bypassed and orchestrator-owned requests remain
 in history. Publication recovery belongs there too; it is not a new pending
 decision. Full access retains the organization-instruction and delegation floors.
+The personal attachment archive also retains its typed mandatory owner card;
+its visibility, legacy-card compatibility and decision floor are specified in
+[Archive one Zoho Mail attachment in Lark Drive](../API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive).
 Settled proxy approvals return to their creation timestamp, so old denials do not
 follow later replies. Deep links reveal pending cards in the stack and settled
 cards through the existing transcript navigation. This changes presentation only;
@@ -725,7 +728,7 @@ projected reads only when the page holds such a message. Full-access
 authored publication uses the same leased publication-and-pin core, under the
 chat owner's signed identity, and links the persisted proposal for inspection or discard.
 Switching to Full access retires ordinary pending owner confirmations, respecting agent
-overrides; org_connection and shared delegation cards remain pending. Policy writes and an idempotent startup sweep visit only pending owner
+overrides; org_connection, shared delegation and mandatory archive cards remain pending. Policy writes and an idempotent startup sweep visit only pending owner
 action rows and chat-key approvals in bounded batches, resolving each user/agent's
 mode once. History, group and voice reads do not retire asks or re-read mode policy
 for retirement. Approval expiry uses the approval service's pending status guard,

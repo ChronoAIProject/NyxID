@@ -201,6 +201,14 @@ same selection and its `acknowledgement_id`. The card binds the stored review
 and both credential bindings. NyxBot receives the status and successful file
 token. Denial, a stopped turn and changed authority prevent dispatch.
 
+Archive action cards carry `confirmation.mandatory: "zoho_lark_archive"` and
+remain visible and decidable in Full access. Full-access retirement preserves
+these cards, including legacy archive cards identified by their exact tool
+name. Normal expiry and one-use consumption still apply. The owner uses the
+card's existing full-review and Allow controls; agent, voice and chat-reply
+decisions cannot approve the archive card. Clients load the updated frontend
+to apply this classification; an already loaded older bundle needs a refresh.
+
 A first-party user runs `nyxid service archive-zoho-attachment --help` for the
 required selectors. Supply the two personal service connection IDs shown by
 `nyxid keys`, the Zoho account, folder, message and attachment IDs, and the

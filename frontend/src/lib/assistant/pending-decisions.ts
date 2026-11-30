@@ -15,7 +15,9 @@ export type PendingChatDecision =
   | { readonly id: string; readonly kind: "consent"; readonly request: SharedConsent };
 
 export function ownerConfirmationBypassed(row: NyxAgentAcknowledgement, accessMode?: NyxAgentAccessMode): boolean {
-  return !row.confirmation?.image_publication && accessMode === "autopilot" && row.decider === "user" &&
+  const archive = row.kind === "action" && (row.confirmation?.mandatory === "zoho_lark_archive" ||
+    row.tool_name === "nyx__archive_zoho_attachment");
+  return !archive && !row.confirmation?.image_publication && accessMode === "autopilot" && row.decider === "user" &&
     !["org_connection", "delegation"].includes(row.confirmation?.reason ?? "");
 }
 

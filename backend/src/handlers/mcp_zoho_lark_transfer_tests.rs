@@ -1,6 +1,220 @@
 use super::*;
 use crate::services::zoho_lark_transfer::{chat::TOOL, provider::tests as vendors};
 
+// The real owner routes must expose and decide the card in Full access. Calling
+// acks::decide alone misses both the HTTP authority check and client projection.
+async fn mounted_archive_owner_review(f: &Fixture, card_id: &str) {
+    use crate::models::assistant_acknowledgement::{AssistantAcknowledgement, COLLECTION_NAME};
+    use axum::{
+        body::Body,
+        http::{Method, Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let token = crate::crypto::jwt::generate_access_token(
+        &f.state.jwt_keys,
+        &f.state.config,
+        &uuid::Uuid::parse_str(&f.owner).unwrap(),
+        "openid profile proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let (public, private) = crate::routes::build_router_with_state(f.state.clone());
+    let router = public.merge(private).with_state(f.state.clone());
+    let request = |method: Method, path: String, body: Value| {
+        let router = router.clone();
+        let token = token.clone();
+        async move {
+            let response = Box::pin(
+                router.oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(if body.is_null() {
+                            Body::empty()
+                        } else {
+                            Body::from(body.to_string())
+                        })
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    };
+    let cards = f
+        .state
+        .db
+        .collection::<AssistantAcknowledgement>(COLLECTION_NAME);
+    let original = cards.find_one(doc! {"_id":card_id}).await.unwrap().unwrap();
+    assert_eq!(
+        original.confirmation.as_ref().unwrap().mandatory,
+        Some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive)
+    );
+    let mut legacy = original.clone();
+    legacy.id = uuid::Uuid::new_v4().to_string();
+    legacy.confirmation.as_mut().unwrap().mandatory = None;
+    let mut ordinary = legacy.clone();
+    ordinary.id = uuid::Uuid::new_v4().to_string();
+    ordinary.tool_name = Some("synthetic_ordinary_policy_action".into());
+    let mut expired = original.clone();
+    expired.id = uuid::Uuid::new_v4().to_string();
+    expired.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    cards
+        .insert_many([legacy.clone(), ordinary.clone(), expired.clone()])
+        .await
+        .unwrap();
+
+    let history_path = |id: &str| {
+        format!(
+            "/api/v1/assistant/nyxagent/conversations/{}?card={id}",
+            f.row.id
+        )
+    };
+    let decision_path = |id: &str| {
+        format!(
+            "/api/v1/assistant/nyxagent/conversations/{}/acknowledgements/{id}",
+            f.row.id
+        )
+    };
+    let (status, body) = request(
+        Method::PUT,
+        "/api/v1/assistant/nyxagent/settings".into(),
+        json!({"access_mode":"ask_every_time"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for sweep in [false, true] {
+        if sweep {
+            acks::retire_full_access_confirmations(&f.state.db, None, None)
+                .await
+                .unwrap();
+        } else {
+            let (status, body) = request(
+                Method::PUT,
+                "/api/v1/assistant/nyxagent/settings".into(),
+                json!({"access_mode":"autopilot"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        for id in [card_id, legacy.id.as_str()] {
+            let (status, body) = request(Method::GET, history_path(id), Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let shown = body["acknowledgements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap();
+            assert_eq!(shown["status"], "pending");
+            assert_eq!(shown["confirmation"]["mandatory"], "zoho_lark_archive");
+            assert_eq!(shown["confirmation"]["reason"], "policy");
+        }
+    }
+    let ordinary = cards
+        .find_one(doc! {"_id":&ordinary.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ordinary.status, "expired",
+        "ordinary policy retirement stays intact"
+    );
+    assert!(ordinary.decided_by.is_none());
+    assert!(
+        acks::decide_reply(&f.state.db, &f.owner, &[f.row.id.clone()], "allow", None)
+            .await
+            .unwrap()
+            .is_none(),
+        "a chat reply cannot replace the mandatory owner card"
+    );
+    let (status, body) = request(Method::GET, history_path(&expired.id), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["acknowledgements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == expired.id)
+            .unwrap()["status"],
+        "expired"
+    );
+    let (status, _) = request(
+        Method::POST,
+        decision_path(&expired.id),
+        json!({"decision":"allow"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // An assistant key cannot use the owner HTTP endpoint to approve the floor.
+    let credential = credentials::load_for_conversation(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &f.row.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let response = Box::pin(
+        router.clone().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(decision_path(card_id))
+                .header("x-api-key", credential.raw_key.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"decision":"allow"}"#))
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    for id in [card_id, legacy.id.as_str()] {
+        let (status, body) =
+            request(Method::POST, decision_path(id), json!({"decision":"allow"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "allowed");
+        assert_eq!(body["decided_by"], "user");
+    }
+    // Exercise the legacy row's exact one-use digest without a vendor dispatch;
+    // the original typed row is consumed by the real MCP transfer below.
+    let transfer = f
+        .state
+        .db
+        .collection::<crate::models::zoho_lark_transfer::Transfer>(
+            crate::models::zoho_lark_transfer::COLLECTION_NAME,
+        )
+        .find_one(doc! {"user_id":&f.owner})
+        .await
+        .unwrap()
+        .unwrap();
+    let binding = json!({"transfer_id":transfer.id,"confirmation":transfer.confirmation,"selection":transfer.scope});
+    assert!(
+        acks::consume_action(&f.state.db, &f.chat, &legacy.id, TOOL, &binding)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !acks::consume_action(&f.state.db, &f.chat, &legacy.id, TOOL, &binding)
+            .await
+            .unwrap()
+    );
+}
+
 #[tokio::test]
 async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt() {
     let _budget_guard = crate::services::assistant_upload_service::byte_budget::test_guard().await;
@@ -110,15 +324,9 @@ async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt(
         assert!(card.summary.contains(selector));
     }
     assert!(card.summary.contains(vendors::NAME));
-    acks::decide(
-        &f.state.db,
-        &f.owner,
-        &f.row.id,
-        card_id.as_str().unwrap(),
-        true,
-    )
-    .await
-    .unwrap();
+    Box::pin(mounted_archive_owner_review(&f, card_id.as_str().unwrap())).await;
+    assert_eq!(vendor.downloads.load(Ordering::SeqCst), 0);
+    assert!(vendor.uploads.lock().unwrap().is_empty());
     let mut approved = args;
     approved["acknowledgement_id"] = card_id;
     let mut other = approved.clone();
@@ -142,6 +350,19 @@ async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt(
     );
     assert_eq!(vendor.downloads.load(Ordering::SeqCst), 1);
     assert_eq!(vendor.uploads.lock().unwrap().len(), 1);
+    assert_eq!(
+        f.state
+            .db
+            .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
+                crate::models::assistant_acknowledgement::COLLECTION_NAME
+            )
+            .find_one(doc! {"_id":&card.id})
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "used"
+    );
     let mut denied = json!({"selection":selection});
     denied["selection"]["destination_folder_token"] = json!("folder_denied");
     let pending = result(direct_call(&f, &auth, TOOL, denied.clone()).await, true).await;
