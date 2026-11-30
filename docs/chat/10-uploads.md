@@ -570,7 +570,12 @@ Use maintained, pure-Rust `lopdf` for PDF parsing/text and `zip` plus `quick-xml
 for DOCX. Text extraction avoids external converters, shell commands and Office execution;
 the opt-in PDF image fallback below separately uses the packaged Poppler worker.
 DOCX extraction needs only bounded ZIP entries and WordprocessingML paragraphs.
-UTF-8 text, CSV and JSON receive bounded structural validation. Pin compatible
+It preserves run tabs as tabs, run breaks and carriage returns as newlines, and
+CDATA inside text elements as literal text. Paragraph endings add newlines;
+tab-stop settings do not add text. ZIP detection checks the four-byte local-file,
+empty-archive and spanned-archive signatures, so ordinary UTF-8 text beginning
+with `PK` remains eligible for text validation. UTF-8 text, CSV and JSON receive
+bounded structural validation. Pin compatible
 versions in Cargo.lock. `lopdf` 0.38 is a compatible release in this workspace:
 newer releases require `rand_core` 0.10 stable, which conflicts with the existing
 `russh` prerelease pin. The parser runs only behind the worker limits; upgrade

@@ -90,9 +90,7 @@ pub(super) fn read(
     if bytes.is_empty() && extension == "txt" {
         return Err(bad("NO_TEXT_FOUND"));
     }
-    if (is_pdf(bytes) && extension != "pdf")
-        || (bytes.starts_with(b"PK\x03\x04") && extension != "docx")
-    {
+    if (is_pdf(bytes) && extension != "pdf") || (is_zip(bytes) && extension != "docx") {
         return Err(bad("UNSUPPORTED_MEDIA_TYPE"));
     }
     let parsed = parse_document(bytes, extension, Some(page))?;
@@ -151,6 +149,82 @@ mod tests {
             Err(AppError::BadRequest(code)) => code,
             _ => panic!("expected a sanitized extraction error"),
         }
+    }
+
+    #[tokio::test]
+    async fn word_run_fixtures_preserve_order_and_unicode_across_worker_pages() {
+        let (bytes, expected) = word_run_fixture(24);
+        let pages = expected.chars().count().div_ceil(CHARS_PER_CHUNK);
+        assert!(pages > 1);
+        let mut actual = String::new();
+        for page in 1..=pages {
+            let result = extract_ephemeral(bytes.clone(), "docx".into(), page, 1)
+                .await
+                .unwrap();
+            assert_eq!((result.page, result.total_pages), (page, pages));
+            assert_eq!((result.chunk, result.total_chunks), (1, 1));
+            assert_eq!(result.has_more, page < pages);
+            assert!(result.text.chars().count() <= CHARS_PER_CHUNK);
+            actual.push_str(&result.text);
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn pk_text_and_zip_signatures_keep_typed_worker_errors() {
+        for source in ["PK", "PK résumé 中文\n"] {
+            assert_eq!(
+                extract_ephemeral(source.as_bytes().to_vec(), "txt".into(), 1, 1)
+                    .await
+                    .unwrap()
+                    .text,
+                source
+            );
+            for extension in ["docx", "pdf"] {
+                assert_eq!(
+                    error_code(
+                        extract_ephemeral(source.as_bytes().to_vec(), extension.into(), 1, 1).await
+                    ),
+                    "TEXT_EXTRACTION_FAILED"
+                );
+            }
+        }
+        for signature in [b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"] {
+            assert_eq!(
+                error_code(read(signature, "txt", 1, 1)),
+                "UNSUPPORTED_MEDIA_TYPE"
+            );
+            assert_eq!(
+                error_code(extract_ephemeral(signature.to_vec(), "docx".into(), 1, 1).await),
+                "TEXT_EXTRACTION_FAILED"
+            );
+        }
+        for source in ["", " \n\t"] {
+            assert_eq!(
+                error_code(extract_ephemeral(source.as_bytes().to_vec(), "txt".into(), 1, 1).await),
+                "NO_TEXT_FOUND"
+            );
+        }
+        let empty = docx_fixture(b"<w:document><w:body><w:p><w:r><w:tab/><w:br/><w:cr/></w:r></w:p></w:body></w:document>");
+        assert_eq!(
+            error_code(extract_ephemeral(empty, "docx".into(), 1, 1).await),
+            "NO_TEXT_FOUND"
+        );
+        let (word, _) = word_run_fixture(1);
+        assert_eq!(
+            error_code(extract_ephemeral(word, "txt".into(), 1, 1).await),
+            "UNSUPPORTED_MEDIA_TYPE"
+        );
+        let document = format!(
+            "<w:document><w:p><w:r><w:t><![CDATA[{}]]></w:t><w:tab/></w:r></w:p></w:document>",
+            "中".repeat(MAX_TEXT - 1)
+        );
+        assert_eq!(
+            error_code(
+                extract_ephemeral(docx_fixture(document.as_bytes()), "docx".into(), 1, 1).await
+            ),
+            "TEXT_LIMIT_EXCEEDED"
+        );
     }
 
     #[tokio::test]

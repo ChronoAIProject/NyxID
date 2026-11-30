@@ -60,6 +60,14 @@ pub(crate) fn is_pdf(bytes: &[u8]) -> bool {
     bytes.starts_with(b"%PDF-")
 }
 
+// ZIP local-file, empty-archive and spanned-archive signatures. A two-byte
+// prefix also matches ordinary UTF-8 text beginning with "PK".
+fn is_zip(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+}
+
 /// Filename is only a hint for text dialects; every hinted structure is validated.
 #[cfg(test)]
 fn parse(bytes: &[u8], extension: &str) -> AppResult<Extracted> {
@@ -154,7 +162,7 @@ fn parse_document(
         out.pdf = Some(coverage);
         return Ok(out);
     }
-    if bytes.starts_with(b"PK") {
+    if is_zip(bytes) {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| malformed())?;
         if archive.len() > 1000 {
             return Err(bad("DOCX contains too many ZIP entries."));
@@ -234,6 +242,7 @@ fn parse_document(
             label: "Document".into(),
         }];
         let mut document = false;
+        let mut in_run = false;
         let mut in_text = false;
         let mut chars = 0;
         let mut structure = XmlStructure::default();
@@ -249,9 +258,26 @@ fn parse_document(
                     }
                     document = true;
                 }
+                Event::Start(e) if e.local_name().as_ref() == b"r" => in_run = true,
+                Event::End(e) if e.local_name().as_ref() == b"r" => in_run = false,
                 Event::Start(e) if e.local_name().as_ref() == b"t" => in_text = true,
                 Event::End(e) if e.local_name().as_ref() == b"t" => in_text = false,
+                Event::Start(e) | Event::Empty(e)
+                    if in_run && matches!(e.local_name().as_ref(), b"tab" | b"br" | b"cr") =>
+                {
+                    text.push(if e.local_name().as_ref() == b"tab" {
+                        '\t'
+                    } else {
+                        '\n'
+                    });
+                    chars += 1;
+                }
                 Event::Text(e) if in_text => {
+                    let decoded = e.xml10_content().map_err(|_| malformed())?;
+                    chars += decoded.chars().count();
+                    text.push_str(&decoded);
+                }
+                Event::CData(e) if in_text => {
                     let decoded = e.xml10_content().map_err(|_| malformed())?;
                     chars += decoded.chars().count();
                     text.push_str(&decoded);
@@ -558,6 +584,34 @@ async fn run_worker<T: serde::de::DeserializeOwned + Send + 'static>(
 }
 
 #[cfg(test)]
+fn docx_fixture(data: &[u8]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    writer.start_file("[Content_Types].xml", options).unwrap();
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).unwrap();
+    writer.start_file("_rels/.rels", options).unwrap();
+    writer.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).unwrap();
+    writer.start_file("word/document.xml", options).unwrap();
+    writer.write_all(data).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+#[cfg(test)]
+fn word_run_fixture(repetitions: usize) -> (Vec<u8>, String) {
+    let paragraphs = r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr><w:r><w:t xml:space="preserve">  Alpha &amp; 中文</w:t><w:tab/><w:t>Beta</w:t><w:br/><w:t>Gamma</w:t><w:cr/><w:t>Delta <![CDATA[<&amp;> 中文]]></w:t></w:r><w:r><w:instrText><![CDATA[ignored instruction]]></w:instrText></w:r></w:p><w:p><w:r><w:t>Second</w:t><w:tab></w:tab><w:t>line</w:t><w:br></w:br><w:t>next</w:t><w:cr></w:cr><w:t>last</w:t></w:r></w:p>"#;
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{}</w:body></w:document>"#,
+        paragraphs.repeat(repetitions)
+    );
+    (
+        docx_fixture(document.as_bytes()),
+        "  Alpha & 中文\tBeta\nGamma\nDelta <&amp;> 中文\nSecond\tline\nnext\nlast\n"
+            .repeat(repetitions),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -573,6 +627,76 @@ mod tests {
         assert!(parse(b"a\0b", "txt").is_err());
         assert!(parse(b"{no}", "json").is_err());
         assert!(parse(b"<svg/>", "svg").is_err());
+    }
+
+    #[tokio::test]
+    async fn word_runs_preserve_separators_and_literal_cdata_in_shared_worker() {
+        let (bytes, expected) = word_run_fixture(1);
+        let result = extract(bytes, "docx".into()).await.unwrap();
+        assert_eq!(result.text, expected);
+        assert_eq!(result.sections.len(), 1);
+        assert_eq!(result.sections[0].offset, 0);
+    }
+
+    #[tokio::test]
+    async fn pk_prefixed_text_keeps_dialect_and_declared_format_validation() {
+        let source = "PK résumé 中文\n";
+        for (extension, mime) in [
+            ("", "text/plain"),
+            ("txt", "text/plain"),
+            ("text", "text/plain"),
+            ("md", "text/markdown"),
+            ("markdown", "text/markdown"),
+            ("csv", "text/csv"),
+        ] {
+            let parsed = parse(source.as_bytes(), extension).unwrap();
+            assert_eq!(parsed.content_type, mime);
+            assert_eq!(parsed.text, source);
+        }
+        assert_eq!(parse(b"PK", "txt").unwrap().text, "PK");
+        assert_eq!(
+            extract(source.as_bytes().to_vec(), "txt".into())
+                .await
+                .unwrap()
+                .text,
+            source
+        );
+        for extension in ["docx", "pdf", "png", "json", "unknown"] {
+            assert!(parse(source.as_bytes(), extension).is_err());
+        }
+        for signature in [b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"] {
+            assert!(parse(signature, "docx").is_err());
+            assert!(parse(signature, "txt").is_err());
+        }
+    }
+
+    #[test]
+    fn word_separators_and_cdata_count_toward_unicode_limits_and_section_offsets() {
+        let prefix = "中".repeat(4997);
+        let document = format!(
+            "<w:document><w:p><w:r><w:t>{prefix}</w:t><w:tab/><w:t><![CDATA[甲]]></w:t></w:r></w:p><w:p><w:r><w:t>end</w:t></w:r></w:p></w:document>"
+        );
+        let parsed = parse(&docx_fixture(document.as_bytes()), "docx").unwrap();
+        assert_eq!(parsed.text, format!("{prefix}\t甲\nend\n"));
+        assert_eq!(parsed.sections.len(), 2);
+        assert_eq!(parsed.sections[1].offset, 5000);
+
+        let prefix = "中".repeat(MAX_TEXT - 4);
+        for (extra, accepted) in [
+            ("", true),
+            ("<w:tab/>", false),
+            ("<w:t><![CDATA[甲]]></w:t>", false),
+        ] {
+            let document = format!(
+                "<w:document><w:p><w:r><w:t><![CDATA[{prefix}]]></w:t><w:tab/><w:br/><w:cr/>{extra}</w:r></w:p></w:document>"
+            );
+            let result = parse(&docx_fixture(document.as_bytes()), "docx");
+            if accepted {
+                assert_eq!(result.unwrap().text.chars().count(), MAX_TEXT);
+            } else {
+                assert!(result.err().unwrap().to_string().contains("one million"));
+            }
+        }
     }
     #[tokio::test]
     async fn isolated_extraction_and_timeout_release_worker() {
@@ -667,23 +791,31 @@ mod tests {
     }
     #[test]
     fn docx_expansion_is_bounded_and_entities_are_not_resolved() {
-        fn zip(data: &[u8]) -> Vec<u8> {
-            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            writer.start_file("[Content_Types].xml", options).unwrap();
-            writer.write_all(br#"<Types><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).unwrap();
-            writer.start_file("word/document.xml", options).unwrap();
-            writer.write_all(data).unwrap();
-            writer.finish().unwrap().into_inner()
-        }
-        assert!(parse(&zip(&vec![b'a'; MAX_EXPANDED as usize + 1]), "docx").is_err());
-        assert!(parse(&zip(b"<!DOCTYPE a SYSTEM 'file:///private'><a/>"), "docx").is_err());
-        assert!(parse(&zip(b"<w:document><w:p><w:t>unclosed"), "docx").is_err());
-        assert!(parse(&zip(b"<w:document></w:document><w:document/>"), "docx").is_err());
+        assert!(
+            parse(
+                &docx_fixture(&vec![b'a'; MAX_EXPANDED as usize + 1]),
+                "docx"
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &docx_fixture(b"<!DOCTYPE a SYSTEM 'file:///private'><a/>"),
+                "docx"
+            )
+            .is_err()
+        );
+        assert!(parse(&docx_fixture(b"<w:document><w:p><w:t>unclosed"), "docx").is_err());
+        assert!(
+            parse(
+                &docx_fixture(b"<w:document></w:document><w:document/>"),
+                "docx"
+            )
+            .is_err()
+        );
         assert_eq!(
             parse(
-                &zip(b"<w:document><w:p><w:t>Hello &amp; bye</w:t></w:p></w:document>"),
+                &docx_fixture(b"<w:document><w:p><w:t>Hello &amp; bye</w:t></w:p></w:document>"),
                 "docx"
             )
             .unwrap()
