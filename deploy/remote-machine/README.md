@@ -277,6 +277,8 @@ funded runtime/credential leases provide the MVP’s existing deadline behavior.
 Paid admission and renewal still require atomically reserved exact funds and
 accepted rates. Funds exhaustion pauses; top-up requires a manual resume.
 
+The [pending create recovery contract](../../docs/REMOTE_NYX_MACHINE_FINAL_READ_CONTRACTS.md#pending-create-recovery) specifies the provisioning deadline, observation budget, refusal reasons and owner actions.
+
 ## Fault and deletion boundaries
 
 Native observations do not establish an independent physical stop bound during

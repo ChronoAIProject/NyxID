@@ -527,6 +527,8 @@ pub(crate) async fn publish_reply(
         }
     }
     let public = GroupMessage {
+        owner_task_source: false,
+        task_proposal: None,
         collaboration: Some(model::MessageBinding {
             version: model::VERSION,
             original_requester_id: Some(b.original_requester_id.clone()),

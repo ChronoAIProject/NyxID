@@ -1,4 +1,6 @@
 use super::*;
+#[path = "trigger_group_task_route_tests.rs"]
+mod group_task_routes;
 #[path = "trigger_model_scope_tests.rs"]
 mod model_scope_tests;
 #[path = "trigger_notification_tests.rs"]
@@ -673,33 +675,47 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
             .unwrap(),
         10000
     );
+    state
+        .db
+        .collection::<Document>(schedules::WORK)
+        .insert_one(
+            doc! { "_id": "group-task:due", schedules::GROUP_TASK_AT: schedules::date(now) },
+        )
+        .await
+        .unwrap();
     let explain = state
         .db
         .run_command(doc! {
             "explain": {
-                "find": schedules::WORK,
-                "filter": { "at": {"$lte":schedules::date(now)} },
-                "projection": { "_id": 1, "at": 1 },
-                "sort": { "at": 1, "_id": 1 },
+                "aggregate": schedules::WORK,
+                "pipeline": schedules::due_pipeline(now),
+                "cursor": {},
                 "hint": "trigger_work_due",
             },
             "verbosity": "executionStats",
         })
         .await
         .unwrap();
-    let stats = explain.get_document("executionStats").unwrap();
-    assert_eq!(stats.get_i32("totalDocsExamined").unwrap(), 0);
-    assert!(stats.get_i32("totalKeysExamined").unwrap() <= 2);
-    eprintln!(
-        "S7 covering explain: {}",
-        serde_json::to_string(stats).unwrap()
-    );
+    let explain = serde_json::to_value(explain).unwrap();
+    for cursor in [
+        "/stages/0/$cursor",
+        "/stages/1/$unionWith/pipeline/0/$cursor",
+    ] {
+        let cursor = explain.pointer(cursor).expect("discovery cursor");
+        let plan = &cursor["queryPlanner"]["winningPlan"];
+        assert!(plan.to_string().contains("PROJECTION_COVERED"));
+        let stats = &cursor["executionStats"];
+        assert_eq!(stats["nReturned"], 1);
+        assert_eq!(stats["totalDocsExamined"], 0);
+        assert_eq!(stats["totalKeysExamined"], 1);
+        eprintln!("S7 covering explain: {stats}");
+    }
     let start = std::time::Instant::now();
     for _ in 0..100 {
-        assert_eq!(schedules::due(&state.db, now).await.unwrap().len(), 1);
+        assert_eq!(schedules::due(&state.db, now).await.unwrap().len(), 2);
     }
     eprintln!(
-        "S7 discovery at 10000 active schedules / 1 due: {:.3} ms/query",
+        "S7 discovery at 10000 active schedules / 1 due schedule and 1 due group task: {:.3} ms/query",
         start.elapsed().as_secs_f64() * 10.0
     );
     let start = std::time::Instant::now();
@@ -741,6 +757,12 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
     schedules::reschedule(&state.db, &claim, Some(now + Duration::days(1)))
         .await
         .unwrap();
+    state
+        .db
+        .collection::<Document>(schedules::WORK)
+        .delete_one(doc! { "_id": "group-task:due" })
+        .await
+        .unwrap();
     let start = std::time::Instant::now();
     for _ in 0..100 {
         assert_eq!(tick(&state).await.unwrap(), 0);
@@ -748,16 +770,6 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
     eprintln!(
         "S7 idle tick at 10000 schedules: {:.3} ms/tick (one covered query)",
         start.elapsed().as_secs_f64() * 10.0
-    );
-    let plan = explain
-        .get_document("queryPlanner")
-        .unwrap()
-        .get_document("winningPlan")
-        .unwrap();
-    assert!(
-        serde_json::to_string(plan)
-            .unwrap()
-            .contains("PROJECTION_COVERED")
     );
     server.abort();
 }
@@ -2982,6 +2994,16 @@ async fn nyxagent_route_group_rejects_developer_apps_and_accepts_first_party_cli
             "POST",
             "/api/v1/assistant/nyxagent/agents",
             json!({ "name": "untrusted", "description": "No authority" }),
+        ),
+        (
+            "GET",
+            "/api/v1/assistant/nyxagent/groups/nyxg-fixture/tasks",
+            Value::Null,
+        ),
+        (
+            "PATCH",
+            "/api/v1/assistant/nyxagent/groups/nyxg-fixture/tasks/example",
+            json!({ "action": "complete" }),
         ),
     ] {
         for scheme in ["Bearer", "DPoP"] {

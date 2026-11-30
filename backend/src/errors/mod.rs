@@ -1,5 +1,6 @@
 pub mod access_denial;
 pub mod memory_write;
+pub mod operation_scope;
 pub mod refresh;
 mod refusal_throttle;
 pub mod skill_draft;
@@ -267,6 +268,13 @@ pub enum AppError {
 
     #[error("{0}")]
     MemoryWrite(memory_write::MemoryWriteReason),
+
+    #[error("{source}")]
+    OperationScope {
+        reason: operation_scope::ScopeReason,
+        source: Box<AppError>,
+        revisions: Option<(i64, i64)>,
+    },
 
     /// Owner selection diagnostics keep the validation_error / 1008 contract.
     #[error("{reason}: {message}")]
@@ -921,6 +929,9 @@ impl AppError {
     /// Generic policy refusals, with or without additive recovery guidance.
     /// Specialized 403 errors retain their own control-flow semantics.
     pub fn is_forbidden(&self) -> bool {
+        if let Self::OperationScope { source, .. } = self {
+            return source.is_forbidden();
+        }
         if let Self::SkillRead(reason) = self {
             return reason.legacy_error().is_forbidden();
         }
@@ -938,7 +949,9 @@ impl AppError {
             | Self::BillingRecoveryWaiting { source } => source.status_code(),
             Self::SkillRead(reason) => reason.legacy_error().status_code(),
             Self::MemoryWrite(reason) => reason.legacy_error().status_code(),
-            Self::RefreshRefused { source, .. } => source.status_code(),
+            Self::OperationScope { source, .. } | Self::RefreshRefused { source, .. } => {
+                source.status_code()
+            }
             Self::VoiceStartFailed(failure) => failure.source.status_code(),
             Self::InvocationDiagnostic { source, .. } => source.status_code(),
             Self::BadRequest(_)
@@ -1198,7 +1211,9 @@ impl AppError {
             Self::MemoryWrite(memory_write::MemoryWriteReason::MemoryStorageError) => 1007,
             Self::SkillRead(reason) => reason.legacy_error().error_code(),
             Self::MemoryWrite(reason) => reason.legacy_error().error_code(),
-            Self::RefreshRefused { source, .. } => source.error_code(),
+            Self::OperationScope { source, .. } | Self::RefreshRefused { source, .. } => {
+                source.error_code()
+            }
             Self::VoiceStartFailed(failure) => failure.source.error_code(),
             Self::InvocationDiagnostic { source, .. } => source.error_code(),
             Self::BadRequest(_)
@@ -1501,7 +1516,9 @@ impl AppError {
             | Self::BillingRecoveryWaiting { source } => source.error_key(),
             Self::SkillRead(reason) => reason.error_key(),
             Self::MemoryWrite(reason) => reason.error_key(),
-            Self::RefreshRefused { source, .. } => source.error_key(),
+            Self::OperationScope { source, .. } | Self::RefreshRefused { source, .. } => {
+                source.error_key()
+            }
             Self::VoiceStartFailed(failure) => failure.source.error_key(),
             Self::InvocationDiagnostic { source, .. } => source.error_key(),
             Self::BadRequest(_)
@@ -1844,6 +1861,9 @@ impl AppError {
             AppError::MemoryWrite(reason) => {
                 Some(serde_json::json!({"reason": reason, "category": reason.category()}))
             }
+            AppError::OperationScope {
+                reason, revisions, ..
+            } => Some(reason.details(*revisions)),
             AppError::ServiceSelectionInvalid { reason, .. } => {
                 Some(serde_json::json!({"reason": reason}))
             }

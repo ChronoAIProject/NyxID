@@ -148,6 +148,65 @@ pub enum OAuthMachineStatus {
     Valid,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAuthorizationStatus {
+    Authorized,
+    PartiallyAuthorized,
+    MachineReauthorizationRequired,
+    ReauthorizationRequired,
+    MachineUnavailable,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RequiredAction {
+    Reauthorize { start: ConsentStart },
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsentStart {
+    FromApplication,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct AppAuthorization {
+    pub status: AppAuthorizationStatus,
+    pub machine_reason: OAuthMachineStatus,
+    pub required_action: Option<RequiredAction>,
+}
+
+impl From<OAuthMachineStatus> for AppAuthorization {
+    fn from(machine_reason: OAuthMachineStatus) -> Self {
+        use AppAuthorizationStatus::*;
+        use OAuthMachineStatus::*;
+        let reconnect = Some(RequiredAction::Reauthorize {
+            start: ConsentStart::FromApplication,
+        });
+        let (status, required_action) = match machine_reason {
+            Valid => (Authorized, None),
+            OwnerUnavailable | ClientMissing | ClientDisabled => (Unavailable, None),
+            ClientMachineScopeMissing | ClientProxyScopeMissing => (MachineUnavailable, None),
+            ConsentMissing | ConsentExpired | ConsentRevisionMissing => {
+                (ReauthorizationRequired, reconnect)
+            }
+            ConsentMachineScopeMissing | ConsentProxyScopeMissing => {
+                (PartiallyAuthorized, reconnect)
+            }
+            GrantMissing | GrantStale | GrantRevoked | GrantExpired => {
+                (MachineReauthorizationRequired, reconnect)
+            }
+        };
+        Self {
+            status,
+            machine_reason,
+            required_action,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidityStatus {
     pub valid: bool,
@@ -1814,30 +1873,40 @@ fn invalid_status(reason: ValidityReason) -> ValidityStatus {
     }
 }
 
-fn grant_status(
-    snapshot: Option<&MachineExternalGrant>,
-    current: Option<&MachineExternalGrant>,
-) -> ValidityStatus {
-    let Some(snapshot) = snapshot else {
-        return invalid_status(ValidityReason::Missing);
-    };
-    let Some(current) = current else {
-        return invalid_status(ValidityReason::Missing);
-    };
-    if current.user_id != snapshot.user_id || current.revision != snapshot.revision {
-        return invalid_status(ValidityReason::Changed);
+#[derive(Deserialize)]
+struct GrantAuthority {
+    user_id: String,
+    revision: i64,
+    status: GrantStatus,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    expires_at: DateTime<Utc>,
+    binding: ExternalGrantBinding,
+    user_security_revision: i64,
+    client_security_revision: Option<i64>,
+}
+
+impl From<&MachineExternalGrant> for GrantAuthority {
+    fn from(grant: &MachineExternalGrant) -> Self {
+        Self {
+            user_id: grant.user_id.clone(),
+            revision: grant.revision,
+            status: grant.status,
+            expires_at: grant.expires_at,
+            binding: grant.binding.clone(),
+            user_security_revision: grant.user_security_revision,
+            client_security_revision: grant.client_security_revision,
+        }
     }
-    if current.status == GrantStatus::Revoked {
-        return invalid_status(ValidityReason::Revoked);
-    }
-    if current.expires_at <= Utc::now() {
-        return invalid_status(ValidityReason::Expired);
-    }
-    valid_status()
+}
+
+fn grant_authority_projection() -> Document {
+    doc! {"created_at": 1, "user_id": 1, "revision": 1, "status": 1, "expires_at": 1, "binding": 1,
+    "user_security_revision": 1, "client_security_revision": 1}
 }
 
 /// Evidence read in one database snapshot. These fields are never returned as
 /// authentication material; they only relate the live source to a grant.
+#[derive(Clone)]
 struct LiveSourceStatus {
     status: ValidityStatus,
     oauth_failure: Option<OAuthMachineStatus>,
@@ -1860,16 +1929,59 @@ impl LiveSourceStatus {
         }
     }
 
+    fn check_client(&mut self, active: bool, scopes: &str, epoch: i64) {
+        use OAuthMachineStatus::*;
+        self.client_epoch = Some(epoch);
+        if !active {
+            self.oauth_failure(ValidityReason::Disabled, ClientDisabled);
+        } else if !has_scope(scopes, "machine") {
+            self.oauth_failure(ValidityReason::Ineligible, ClientMachineScopeMissing);
+        } else if !crate::mw::auth::scope_allows_rest_proxy(scopes) {
+            self.oauth_failure(ValidityReason::Ineligible, ClientProxyScopeMissing);
+        }
+    }
+
+    fn check_consent(&mut self, live_consent: Option<&Consent>) {
+        use OAuthMachineStatus::*;
+        self.oauth_consent_exists = Some(live_consent.is_some());
+        let Some(live_consent) = live_consent else {
+            self.oauth_failure(ValidityReason::Missing, ConsentMissing);
+            return;
+        };
+        self.consent = live_consent
+            .revision
+            .as_ref()
+            .filter(|revision| !revision.is_empty())
+            .map(|revision| ProtectedConsentRef {
+                consent_id: live_consent.id.clone(),
+                consent_revision: revision.clone(),
+            });
+        if live_consent
+            .expires_at
+            .is_some_and(|expires_at| expires_at <= Utc::now())
+        {
+            self.oauth_failure(ValidityReason::Expired, ConsentExpired);
+        } else if self.consent.is_none() {
+            self.oauth_failure(ValidityReason::Ineligible, ConsentRevisionMissing);
+        } else if !has_scope(&live_consent.scopes, "machine") {
+            self.oauth_failure(ValidityReason::Ineligible, ConsentMachineScopeMissing);
+        } else if !crate::mw::auth::scope_allows_rest_proxy(&live_consent.scopes) {
+            self.oauth_failure(ValidityReason::Ineligible, ConsentProxyScopeMissing);
+        } else if !live_consent.allow_all_services {
+            self.oauth_service_ceiling =
+                Some(live_consent.allowed_service_ids.clone().unwrap_or_default());
+        }
+    }
+
     fn oauth_failure(&mut self, reason: ValidityReason, detail: OAuthMachineStatus) {
         self.status = invalid_status(reason);
         self.oauth_failure = Some(detail);
     }
 }
 
-async fn source_status_in_session(
+async fn owner_status_in_session(
     db: &Database,
     user: &str,
-    source: &SourceReference,
     session: &mut ClientSession,
 ) -> AppResult<LiveSourceStatus> {
     let owner_row = db
@@ -1897,6 +2009,19 @@ async fn source_status_in_session(
     }
     if !owner.user_type.is_person() {
         result.status = invalid_status(ValidityReason::Ineligible);
+        return Ok(result);
+    }
+    Ok(result)
+}
+
+async fn source_status_in_session(
+    db: &Database,
+    user: &str,
+    source: &SourceReference,
+    session: &mut ClientSession,
+) -> AppResult<LiveSourceStatus> {
+    let mut result = owner_status_in_session(db, user, session).await?;
+    if !result.status.valid {
         return Ok(result);
     }
     match source {
@@ -1938,19 +2063,11 @@ async fn source_status_in_session(
                 result.oauth_failure(ValidityReason::Missing, ClientMissing);
                 return Ok(result);
             };
-            result.client_epoch = Some(source_epoch(&client_row)?);
+            let epoch = source_epoch(&client_row)?;
             let client: OauthClient =
                 bson::from_document(client_row).map_err(|_| AppError::MachineAuthorityStale)?;
-            if !client.is_active {
-                result.oauth_failure(ValidityReason::Disabled, ClientDisabled);
-                return Ok(result);
-            }
-            if !has_scope(&client.allowed_scopes, "machine") {
-                result.oauth_failure(ValidityReason::Ineligible, ClientMachineScopeMissing);
-                return Ok(result);
-            }
-            if !crate::mw::auth::scope_allows_rest_proxy(&client.allowed_scopes) {
-                result.oauth_failure(ValidityReason::Ineligible, ClientProxyScopeMissing);
+            result.check_client(client.is_active, &client.allowed_scopes, epoch);
+            if !result.status.valid {
                 return Ok(result);
             }
             // Current source authentication is independent of the old grant's
@@ -1960,34 +2077,7 @@ async fn source_status_in_session(
                 .find_one(doc! {"user_id": user, "client_id": oauth_client_id})
                 .session(&mut *session)
                 .await?;
-            result.oauth_consent_exists = Some(live_consent.is_some());
-            let Some(live_consent) = live_consent else {
-                result.oauth_failure(ValidityReason::Missing, ConsentMissing);
-                return Ok(result);
-            };
-            result.consent = live_consent
-                .revision
-                .as_ref()
-                .filter(|revision| !revision.is_empty())
-                .map(|revision| ProtectedConsentRef {
-                    consent_id: live_consent.id.clone(),
-                    consent_revision: revision.clone(),
-                });
-            if live_consent
-                .expires_at
-                .is_some_and(|expires_at| expires_at <= Utc::now())
-            {
-                result.oauth_failure(ValidityReason::Expired, ConsentExpired);
-            } else if result.consent.is_none() {
-                result.oauth_failure(ValidityReason::Ineligible, ConsentRevisionMissing);
-            } else if !has_scope(&live_consent.scopes, "machine") {
-                result.oauth_failure(ValidityReason::Ineligible, ConsentMachineScopeMissing);
-            } else if !crate::mw::auth::scope_allows_rest_proxy(&live_consent.scopes) {
-                result.oauth_failure(ValidityReason::Ineligible, ConsentProxyScopeMissing);
-            } else if !live_consent.allow_all_services {
-                result.oauth_service_ceiling =
-                    Some(live_consent.allowed_service_ids.unwrap_or_default());
-            }
+            result.check_consent(live_consent.as_ref());
         }
     }
     Ok(result)
@@ -2083,22 +2173,11 @@ pub async fn read_oauth_grant(
     let service_ceiling = live.oauth_service_ceiling.take();
     let validity = snapshot_validity(
         &source,
-        grant_status(row.as_ref(), row.as_ref()),
-        row.as_ref(),
+        row.as_ref().map(GrantAuthority::from).as_ref(),
+        None,
         live,
     );
-    use OAuthMachineStatus::*;
-    let status = if !validity.source.valid {
-        status.unwrap_or(OwnerUnavailable)
-    } else {
-        match validity.grant.reason {
-            None => Valid,
-            Some(ValidityReason::Missing) => GrantMissing,
-            Some(ValidityReason::Expired) => GrantExpired,
-            Some(ValidityReason::Revoked) => GrantRevoked,
-            Some(_) => GrantStale,
-        }
-    };
+    let status = oauth_machine_status(status, &validity);
     let services = match row.as_ref() {
         Some(row) if validity.source.valid => {
             oauth_grant_services_in_session(db, user, row, service_ceiling.as_deref(), &mut session)
@@ -2115,8 +2194,100 @@ pub async fn read_oauth_grant(
     })
 }
 
+fn oauth_machine_status(
+    failure: Option<OAuthMachineStatus>,
+    validity: &GrantValidity,
+) -> OAuthMachineStatus {
+    use OAuthMachineStatus::*;
+    if !validity.source.valid {
+        failure.unwrap_or(OwnerUnavailable)
+    } else {
+        match validity.grant.reason {
+            None => Valid,
+            Some(ValidityReason::Missing) => GrantMissing,
+            Some(ValidityReason::Expired) => GrantExpired,
+            Some(ValidityReason::Revoked) => GrantRevoked,
+            Some(_) => GrantStale,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ConsentClientDisplay {
+    #[serde(rename = "_id")]
+    pub id: String,
+    pub client_name: String,
+    is_active: bool,
+    allowed_scopes: String,
+    #[serde(default)]
+    machine_external_security_revision: i64,
+}
+
+/// One retained grant per client in the consent inventory's snapshot. No
+/// per-card reads or assignment/service disclosure queries are needed.
+pub(super) async fn app_authorizations_in_session(
+    db: &Database,
+    user: &str,
+    consents: &[Consent],
+    clients: &BTreeMap<String, ConsentClientDisplay>,
+    session: &mut ClientSession,
+) -> AppResult<BTreeMap<String, AppAuthorization>> {
+    let owner = owner_status_in_session(db, user, session).await?;
+    let ids: Vec<_> = consents.iter().map(|c| &c.client_id).collect();
+    let mut cursor = db.collection::<Document>(COLLECTION_NAME).aggregate([
+        doc! {"$match": {"user_id": user, "binding.kind": "oauth", "binding.oauth_client_id": {"$in": ids}}},
+        doc! {"$project": grant_authority_projection()},
+        doc! {"$group": {"_id": "$binding.oauth_client_id", "grant": {"$top": {
+            "sortBy": {"status": 1, "created_at": -1, "_id": -1}, "output": "$$ROOT"
+        }}}},
+        doc! {"$replaceWith": "$grant"},
+    ]).with_type::<GrantAuthority>().session(&mut *session).await?;
+    let mut grants = BTreeMap::new();
+    while let Some(grant) = cursor.next(&mut *session).await.transpose()? {
+        if let ExternalGrantBinding::OAuth {
+            oauth_client_id, ..
+        } = &grant.binding
+        {
+            grants.insert(oauth_client_id.clone(), grant);
+        }
+    }
+    let mut authorizations = BTreeMap::new();
+    for consent in consents {
+        let mut live = owner.clone();
+        if live.status.valid {
+            if let Some(client) = clients.get(&consent.client_id) {
+                if client.machine_external_security_revision < 0 {
+                    return Err(AppError::MachineAuthorityStale);
+                }
+                live.check_client(
+                    client.is_active,
+                    &client.allowed_scopes,
+                    client.machine_external_security_revision,
+                );
+                if live.status.valid {
+                    live.check_consent(Some(consent));
+                }
+            } else {
+                live.oauth_failure(ValidityReason::Missing, OAuthMachineStatus::ClientMissing);
+            }
+        }
+        let source = SourceReference::OAuth {
+            oauth_client_id: consent.client_id.clone(),
+            consent: None,
+        };
+        let row = grants.get(&consent.client_id);
+        let failure = live.oauth_failure;
+        let validity = snapshot_validity(&source, row, None, live);
+        authorizations.insert(
+            consent.client_id.clone(),
+            oauth_machine_status(failure, &validity).into(),
+        );
+    }
+    Ok(authorizations)
+}
+
 fn source_binding_matches(
-    grant: &MachineExternalGrant,
+    grant: &GrantAuthority,
     source: &SourceReference,
     live: &LiveSourceStatus,
 ) -> bool {
@@ -2176,30 +2347,41 @@ pub async fn evaluate_validity(
         .read_concern(mongodb::options::ReadConcern::snapshot())
         .await?;
     let current = if let Some(grant) = grant {
-        db.collection::<MachineExternalGrant>(COLLECTION_NAME)
+        db.collection::<GrantAuthority>(COLLECTION_NAME)
             .find_one(doc! {"_id": &grant.id, "user_id": user})
+            .projection(grant_authority_projection())
             .session(&mut session)
             .await?
     } else {
         None
     };
-    let grant_status = grant_status(grant, current.as_ref());
     let live = source_status_in_session(db, user, source, &mut session).await?;
-    let validity = snapshot_validity(source, grant_status, current.as_ref(), live);
+    let validity = snapshot_validity(source, current.as_ref(), grant, live);
     session.abort_transaction().await?;
     Ok(validity)
 }
 
 fn snapshot_validity(
     source: &SourceReference,
-    mut grant_status: ValidityStatus,
-    current: Option<&MachineExternalGrant>,
+    current: Option<&GrantAuthority>,
+    expected: Option<&MachineExternalGrant>,
     live: LiveSourceStatus,
 ) -> GrantValidity {
-    if grant_status.valid && current.is_some_and(|row| !source_binding_matches(row, source, &live))
-    {
-        grant_status = invalid_status(ValidityReason::Changed);
-    }
+    let grant_status = match current {
+        None => invalid_status(ValidityReason::Missing),
+        Some(row)
+            if expected
+                .is_some_and(|old| old.user_id != row.user_id || old.revision != row.revision) =>
+        {
+            invalid_status(ValidityReason::Changed)
+        }
+        Some(row) if row.status == GrantStatus::Revoked => invalid_status(ValidityReason::Revoked),
+        Some(row) if row.expires_at <= Utc::now() => invalid_status(ValidityReason::Expired),
+        Some(row) if !source_binding_matches(row, source, &live) => {
+            invalid_status(ValidityReason::Changed)
+        }
+        Some(_) => valid_status(),
+    };
     let combined = live.status.valid && grant_status.valid;
     GrantValidity {
         source: live.status,

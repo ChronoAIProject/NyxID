@@ -1319,10 +1319,17 @@ async fn oauth_machine_status_distinguishes_source_capability_and_grant_lifecycl
     let client = oauth_client(&f).await;
     let (consent, grant, _) = approve_oauth(&f, &client).await;
     let status = async || {
-        read_oauth_grant(&f.db, &f.user, &client)
-            .await
-            .unwrap()
-            .status
+        let read = read_oauth_grant(&f.db, &f.user, &client).await.unwrap();
+        let list =
+            crate::services::consent_service::list_user_consent_displays(&f.db, &f.user, true)
+                .await
+                .unwrap();
+        if let Some(summary) = list.authorizations.get(&client) {
+            assert_eq!(Some(summary.machine_reason), read.status);
+        } else {
+            assert!(!list.consents.iter().any(|row| row.client_id == client));
+        }
+        read.status
     };
     let clients = f.db.collection::<OauthClient>(CLIENTS);
     let original_client = clients
@@ -1841,6 +1848,7 @@ async fn oauth_machine_service_labels_respect_live_org_access_in_one_snapshot() 
     )
     .await
     .unwrap();
+    assert!(nonhuman.0.consents[0].authorization.is_none());
     assert!(
         nonhuman.0.consents[0]
             .allowed_services

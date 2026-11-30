@@ -1,6 +1,7 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
+import { AppAuthorizationSummary } from "@/components/shared/oauth-machine-status";
 import { MachineGrantCard } from "@/components/shared/machine-grant-card";
 import { useState } from "react";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
@@ -226,6 +227,7 @@ function AuthorizedAppsTab({ viewMode }: { readonly viewMode: ViewMode }) {
             <p className="pr-10 type-card-title">
               {consent.client_name}
             </p>
+            {consent.authorization && <AppAuthorizationSummary authorization={consent.authorization} />}
             <div className="mt-2 flex flex-wrap gap-1">
               {consent.scopes.split(" ").map((scope) => (
                 <Badge key={scope} variant="secondary" className="text-12">
@@ -273,6 +275,7 @@ function AuthorizedAppsTab({ viewMode }: { readonly viewMode: ViewMode }) {
                 <TableRow key={consent.id}>
                   <TableCell className="font-normal">
                     {consent.client_name}
+                    {consent.authorization && <AppAuthorizationSummary authorization={consent.authorization} />}
                   </TableCell>
                   <TableCell>
                     <div className="flex flex-wrap gap-1">

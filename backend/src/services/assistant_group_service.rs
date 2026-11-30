@@ -818,6 +818,7 @@ pub(crate) async fn delete_prepared(
         {
             return Err(AppError::AssistantTurnActive);
         }
+        super::assistant_group_task::delete_in_session(db, owner, id, &mut session).await?;
         super::trigger_schedule::group::deleted_in_session(db, &group, &mut session).await?;
     }
     let mut attachment_cursor = db
@@ -1019,6 +1020,8 @@ async fn append_following_bound(
                     if thread.matched_count != 1 { return Err(not_found()); }
                 }
                 let message = GroupMessage {
+                    owner_task_source: role == "user" && super::assistant_group_task::proposal::is_owner_post(),
+                    task_proposal: None,
                     collaboration: None,
                     activities: Vec::new(),
                     org_group: false,
@@ -1141,6 +1144,8 @@ pub async fn append_with_recipients(
     ))
     .await?;
     let message = GroupMessage {
+        owner_task_source: role == "user" && super::assistant_group_task::proposal::is_owner_post(),
+        task_proposal: None,
         collaboration: None,
         activities: Vec::new(),
         org_group: false,

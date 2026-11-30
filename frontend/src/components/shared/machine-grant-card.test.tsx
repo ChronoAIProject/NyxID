@@ -583,6 +583,21 @@ describe("Machine grant owner management", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Machine access omitted from consent");
     expect(screen.queryByText("No Machine grant")).toBeNull();
   });
+  it("shows one app status and application-started recovery for a missing Machine grant", async () => {
+    mocks.data = {
+      grant: null, source_and_grant_valid: false, oauth_machine_status: "grant_missing",
+      authorization: {
+        status: "machine_reauthorization_required", machine_reason: "grant_missing",
+        required_action: { kind: "reauthorize", start: "from_application" },
+      },
+    };
+    render(<MachineGrantCard source={{ kind: "oauth", id: "client" }} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Machine access needs reauthorization");
+    expect(screen.getByRole("status")).toHaveTextContent("No Machine grant");
+    await userEvent.click(screen.getByText("How to reconnect"));
+    expect(screen.getByText(/Only the application can start this sign-in/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Approve Machine permissions" })).toBeNull();
+  });
   it("shows current assignment names and safe placeholders on all-services OAuth grants", () => {
     const serviceIds = ["active-id", "deleted-id", "unavailable-id", "disabled-id", "disabled-without-name"];
     const read = {

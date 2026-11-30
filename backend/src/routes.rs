@@ -3275,6 +3275,20 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .delete(handlers::assistant_group::delete_group),
         )
         .route(
+            "/nyxagent/groups/{id}/task-proposals/{source}/decision",
+            post(handlers::assistant_group_tasks::decide_proposal),
+        )
+        .route(
+            "/nyxagent/groups/{id}/tasks",
+            get(handlers::assistant_group_tasks::list)
+                .post(handlers::assistant_group_tasks::create),
+        )
+        .route(
+            "/nyxagent/groups/{id}/tasks/{task}",
+            get(handlers::assistant_group_tasks::get)
+                .patch(handlers::assistant_group_tasks::update),
+        )
+        .route(
             "/nyxagent/groups/{id}/messages",
             get(handlers::assistant_group::list_messages)
                 .post(handlers::assistant_group::post_message),
@@ -3580,6 +3594,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/remote-machine-operations/{operation_id}",
             get(handlers::remote_machine::operation),
+        )
+        .route(
+            "/remote-machine-operations/{operation_id}/retry-create",
+            post(handlers::remote_machine::retry_create),
+        )
+        .route(
+            "/remote-machine-operations/{operation_id}/cancel-create",
+            post(handlers::remote_machine::cancel_create),
         )
         .route(
             "/remote-machine-operations/{operation_id}/retry-delete",
