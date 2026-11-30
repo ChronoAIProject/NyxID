@@ -2939,12 +2939,11 @@ mod scheduling_tests {
                 .unwrap(),
             1
         );
-        // Empty inventory collections still consume bounded worker steps.
-        // Allow both local passes plus the fixed domain/telemetry phases.
-        let max_steps = 2 * super::super::local::inventory(&owner).len() + 128;
-        for _ in 0..max_steps {
+        for _ in 0..240 {
             db.collection::<Document>(JOBS)
-                .update_many(doc! {}, doc! {"$set":{"retry_at":bson::DateTime::now()}})
+                // The worker claims against MongoDB's clock. Host timestamps
+                // can remain ahead of $$NOW on a local replica and starve it.
+                .update_many(doc! {}, vec![doc! {"$set":{"retry_at":"$$NOW"}}])
                 .await
                 .unwrap();
             super::super::process_one(&state).await.unwrap();
