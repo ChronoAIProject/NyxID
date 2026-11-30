@@ -24,7 +24,7 @@ const Notifications = lazy(() => import("./notifications-panel").then((m) => ({ 
 const panels: Record<Exclude<AccountPanel, "notifications">, { title: string; description: string; width: string }> = {
   settings: { title: "Account Settings", description: "Manage your account settings and preferences.", width: "md:max-w-3xl" },
   billing: { title: "Billing & Usage", description: "Your balance, benefits, and usage in one place.", width: "md:max-w-5xl" },
-  nyxbot: { title: "NyxBot settings", description: "NyxBot runs with full access to your connected services and account; specialists use only what you or NyxBot grant them. Personal preferences apply to your agents; organization specialist limits are managed separately below.", width: "md:max-w-2xl" },
+  nyxbot: { title: "NyxBot settings", description: "NyxBot runs with full access to your connected services and account; specialists use only what you or NyxBot grant them. Manage preferences for your personal agents and specialist limits for your organizations below.", width: "md:max-w-2xl" },
 };
 
 export function AssistantAccountPanel() {

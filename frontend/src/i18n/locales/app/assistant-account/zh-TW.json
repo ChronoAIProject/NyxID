@@ -48,7 +48,7 @@
   "Names and descriptions cannot contain secret-shaped values.": "名稱和說明不能包含疑似金鑰的值。",
   "No setup request is sent until you click Start setup.": "在按一下「開始設定」之前，不會傳送設定請求。",
   "NyxBot preferences": "NyxBot 偏好設定",
-  "NyxBot runs with full access to your connected services and account; specialists use only what you or NyxBot grant them. Personal preferences apply to your agents; organization specialist limits are managed separately below.": "NyxBot 擁有對你已連接的服務和帳戶的完整存取權限；專業助理僅使用你或 NyxBot 授予的權限。個人偏好設定適用於你的助理；組織專業助理的上限在下方單獨管理。",
+  "NyxBot runs with full access to your connected services and account; specialists use only what you or NyxBot grant them. Manage preferences for your personal agents and specialist limits for your organizations below.": "NyxBot 擁有對你已連接的服務和帳戶的完整存取權限；專業助理僅使用你或 NyxBot 授予的權限。在下方管理個人助理的偏好設定及組織專業助理的數量上限。",
   "NyxBot runs with full access to your connected services and account; specialists use only what you or NyxBot grant them. These settings apply to all of your agents.": "NyxBot 擁有你已連線服務和帳號的完整存取權限；專屬代理程式僅能使用你或 NyxBot 授予的權限。這些設定適用於你的所有代理程式。",
   "NyxID accepted account deletion and closed sign-in. Local and remote cleanup continues until verified. Continue to clear your session.": "NyxID 已受理帳號刪除並關閉登入。本機和遠端清理會持續進行，直到驗證完成。請繼續以清除你的工作階段。",
   "NyxID keeps the service-account secret out of chat.": "NyxID 不會讓服務帳號金鑰進入聊天。",

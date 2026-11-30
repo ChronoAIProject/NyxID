@@ -71,6 +71,7 @@ const FIXTURE_BOTS: Readonly<Record<string, { platform: string; label: string; u
   };
 
 interface AgentRecord {
+  org?: string;
   id: string;
   kind: AssistantAgentKind;
   name: string;
@@ -133,6 +134,7 @@ interface Settings {
 }
 
 interface State {
+  organizationLimits?: Record<string, number>;
   rows: [string, Row][];
   agents: AgentRecord[];
   settings: Settings;
@@ -225,6 +227,7 @@ export class NyxAgentHttpFixtures {
   private uploads = new Map<string, { item: NyxAgentAttachment; bytes: Blob }>();
   private agents: AgentRecord[] = [];
   private settings: Settings = { ...DEFAULT_SETTINGS };
+  private organizationLimits: Record<string, number> = { "org-0001": 8 };
   private channels: NyxAgentChannelAgent[] = [];
   private chats: NyxAgentChannelChat[] = [];
   private groups: GroupRecord[] = [];
@@ -237,6 +240,7 @@ export class NyxAgentHttpFixtures {
         this.rows = new Map(state.rows);
         this.agents = state.agents;
         this.settings = { ...DEFAULT_SETTINGS, ...state.settings };
+        this.organizationLimits = { ...this.organizationLimits, ...state.organizationLimits };
         this.channels = state.channels;
         this.chats = state.chats ?? [];
         this.groups = state.groups ?? [];
@@ -323,6 +327,7 @@ export class NyxAgentHttpFixtures {
       rows: [...this.rows],
       agents: this.agents,
       settings: this.settings,
+      organizationLimits: this.organizationLimits,
       channels: this.channels,
       chats: this.chats,
       groups: this.groups,
@@ -403,6 +408,7 @@ export class NyxAgentHttpFixtures {
     const nyxbotId = this.nyxbot().id;
     return {
       id: agent.id,
+      ...(agent.org ? {owner_id:agent.org,owner_kind:"org" as const,owner_name:"ChronoAI",org_role:"admin" as const,can_maintain:true,can_use:true} : {}),
       kind: agent.kind,
       name: agent.name,
       display_name: agent.display_name ?? null,
@@ -673,6 +679,12 @@ export class NyxAgentHttpFixtures {
     }
   }
 
+  private organizationLimit(org: string) {
+    return {org_id:org,name:"ChronoAI",slug:"chronoai",role:"admin",can_edit:true,
+      live_specialists:this.agents.filter((agent) => agent.org === org && agent.kind === "specialist" && !agent.destroyed_at).length,
+      max_live_subagents:this.organizationLimits[org]};
+  }
+
   private settingsResponse() {
     return { ...this.settings, access_mode: this.settings.access_mode ?? (this.settings.skip_destructive_confirmation ? "autopilot" : "nyxmode"), ...LIMITS };
   }
@@ -851,7 +863,7 @@ export class NyxAgentHttpFixtures {
       if (style) return style;
       if (update.name !== undefined && update.name !== agent.name) {
         if (agent.kind === "nyxbot") return failure(400, "NyxBot's name cannot be changed");
-        const refusal = this.nameRefusal(update.name);
+        const refusal = this.nameRefusal(update.name, agent.org);
         if (refusal) return refusal;
         agent.name = update.name;
       }
@@ -902,9 +914,9 @@ export class NyxAgentHttpFixtures {
     return undefined;
   }
 
-  private nameRefusal(name: string) {
+  private nameRefusal(name: string, org?: string) {
     if (!ASSISTANT_AGENT_NAME.test(name)) return failure(400, "Invalid agent name");
-    if (this.agents.some((agent) => agent.name === name && !agent.destroyed_at)) {
+    if (this.agents.some((agent) => agent.name === name && !agent.destroyed_at && agent.org === org)) {
       return failure(409, "A live agent already uses that name");
     }
     return undefined;
@@ -913,19 +925,25 @@ export class NyxAgentHttpFixtures {
   private createAgent(body: Record<string, unknown>) {
     const name = String(body.name ?? "");
     const description = String(body.description ?? "").trim();
-    const refusal = this.nameRefusal(name) ?? this.styleRefusal(body);
+    const org = typeof body.org === "string" ? body.org : undefined;
+    if (org && !Object.hasOwn(this.organizationLimits, org)) return failure(404, "Organization not found");
+    const refusal = this.nameRefusal(name, org) ?? this.styleRefusal(body);
     if (refusal) return refusal;
     if (!description || description.length > 2048) {
       return failure(400, "Describe what this agent does");
     }
-    const live = this.agents.filter((agent) => agent.kind === "specialist" && !agent.destroyed_at);
-    if (live.length >= this.settings.max_live_subagents) {
+    const live = this.agents.filter((agent) => agent.kind === "specialist" && !agent.destroyed_at && agent.org === org);
+    const limit = org ? this.organizationLimits[org]! : this.settings.max_live_subagents;
+    if (live.length >= limit) {
       return failure(
         409,
-        `You already have ${String(this.settings.max_live_subagents)} live specialists. Destroy one, or raise your limit in NyxBot settings.`,
+        org
+          ? `ChronoAI already has ${String(limit)} live specialists. An organization admin can raise the organization's limit in NyxBot settings, or destroy one.`
+          : `You already have ${String(limit)} live specialists. Destroy one, or raise your limit in NyxBot settings.`,
       );
     }
     const agent: AgentRecord = {
+      org,
       id: crypto.randomUUID(),
       kind: "specialist",
       name,
@@ -1593,12 +1611,22 @@ export class NyxAgentHttpFixtures {
         next_cursor: null,
       });
     }
-    // This personal-only fixture has no organization memberships or org agents.
     if (url.pathname === `${ROOT}/settings/organizations` && method === "GET") {
-      return json({organizations:[],max_live_subagents_limit:LIMITS.max_live_subagents_limit});
+      return json({organizations:Object.keys(this.organizationLimits).map((id) => this.organizationLimit(id)),max_live_subagents_limit:LIMITS.max_live_subagents_limit});
     }
-    if (url.pathname.startsWith(`${ROOT}/settings/organizations/`) && method === "PUT") {
-      return failure(404,"Organization not found");
+    const organizationSettings = /^\/assistant\/nyxagent\/settings\/organizations\/([^/]+)$/.exec(url.pathname);
+    if (organizationSettings && method === "PUT") {
+      const org = organizationSettings[1]!;
+      if (!Object.hasOwn(this.organizationLimits, org)) return failure(404,"Organization not found");
+      const update = body();
+      const limit = update.max_live_subagents;
+      if (Object.keys(update).some((key) => key !== "max_live_subagents") ||
+          typeof limit !== "number" || !Number.isInteger(limit) || limit < 0 || limit > LIMITS.max_live_subagents_limit) {
+        return failure(400,"max_live_subagents must be between 0 and 32");
+      }
+      this.organizationLimits[org] = limit;
+      this.save();
+      return json(this.organizationLimit(org));
     }
     if (url.pathname === `${ROOT}/settings`) {
       if (method === "PUT") {
