@@ -31,11 +31,13 @@ async fn person(state: &AppState) -> (String, String) {
         .insert_one(test_user(&id.to_string(), UserType::Person))
         .await
         .unwrap();
+    // Both principals pass the proxy scope gate, so spec-route denials below
+    // come from the catalog read policy, not from token scope.
     let token = jwt::generate_access_token(
         &state.jwt_keys,
         &state.config,
         &id,
-        "",
+        "openid profile email proxy",
         None,
         None,
         None,
