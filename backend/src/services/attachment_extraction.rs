@@ -13,6 +13,7 @@ use tokio::{
 };
 
 mod ephemeral;
+mod pdf_text;
 pub(crate) use ephemeral::extract_ephemeral;
 
 pub const MAX_BYTES: usize = nyxid_machine::MAX_ATTACHMENT_UPLOAD_BYTES;
@@ -131,7 +132,7 @@ fn parse_document(
         let mut coverage = crate::models::assistant_upload::PdfCoverage::default();
         let mut chars = 0;
         for (page, object_id) in &pages {
-            let text = document.extract_text(&[*page]).map_err(|_| malformed())?;
+            let text = pdf_text::page_text(&document, *page, *object_id)?;
             if text.chars().any(|c| !c.is_whitespace()) {
                 coverage.text_pages.push(*page);
             } else {

@@ -582,6 +582,15 @@ newer releases require `rand_core` 0.10 stable, which conflicts with the existin
 it with that dependency when the pins converge. PDF pages and DOCX paragraphs
 provide section offsets.
 
+On PDF pages with explicit ToUnicode maps, text extraction gives those maps
+precedence over glyph encodings and honors marked-content `ActualText`, including
+named page properties. Positioned text objects on the same baseline form one
+line; changes of baseline and text-line operators preserve line boundaries.
+TJ arrays do not add trailing spaces. Missing mappings, invalid Unicode, malformed
+marked content and nested TJ arrays fail extraction. Decoded characters are
+bounded during mapping, counting a UTF-16 surrogate pair as one character.
+Pages without ToUnicode maps use lopdf's ordinary text extraction.
+
 Extraction runs off the async executor with `spawn_blocking`, a wall-clock
 limit and bounded concurrency. A separate worker process provides a killable
 boundary for parsers, with CPU/address-space limits where supported, no inherited
