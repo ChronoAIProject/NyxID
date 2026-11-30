@@ -789,8 +789,10 @@ pub(crate) async fn receipt(
                 .find_one(doc! {"_id": &chat.api_key_id, "user_id": &chat.user_id, "is_active": true,
                     "$or": [{"expires_at": null}, {"expires_at": {"$gt": date(now)}}]})
                 .session(&mut *session).await?;
-            let key_version = key.as_ref().and_then(|key| key.get_i64("state_version").ok()).unwrap_or(0);
-            if key.is_none() || key_version != chat.key_version {
+            // Authentication's last-used touch advances state_version after
+            // its verified snapshot. Credential identity and the thread's
+            // security floor, rather than unrelated touches, fence rotation.
+            if key.is_none() {
                 return Err(receipt_refusal());
             }
             super::erasure_admission::fence_in_session(db, &task.user_id, session).await?;
@@ -1178,9 +1180,9 @@ pub(crate) async fn receipt_tool_visible(
             doc! {"_id": &chat.api_key_id, "user_id": &chat.user_id, "is_active": true,
             "$or": [{"expires_at": null}, {"expires_at": {"$gt": date(now_ms())}}]},
         )
-        .projection(doc! {"_id": 1, "state_version": 1})
+        .projection(doc! {"_id": 1})
         .await?;
-    Ok(key.is_some_and(|key| key.get_i64("state_version").unwrap_or(0) == chat.key_version))
+    Ok(key.is_some())
 }
 
 fn record_deadline(task: &mut GroupTask, disposition: DeadlineDisposition, now: DateTime<Utc>) {
