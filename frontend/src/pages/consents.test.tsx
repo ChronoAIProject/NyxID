@@ -91,15 +91,18 @@ it.each(["grid", "table"])("keeps the restricted staging label and disconnect al
   expect(labels).toHaveLength(mode === "grid" ? 1 : 2);
   expect(screen.getAllByText("Partially authorized")).toHaveLength(mode === "grid" ? 1 : 2);
   for (const label of labels) {
-    const entry = label.closest("tr") ?? label.parentElement!;
+    const entry = label.closest("tr") ?? label.parentElement;
+    if (!entry) throw new Error("The staging label must belong to an app entry");
     expect(within(entry).queryByText("Unavailable")).not.toBeInTheDocument();
     expect(within(entry).queryByText("Partially authorized")).not.toBeInTheDocument();
     expect(within(entry).queryByText("How to reconnect")).not.toBeInTheDocument();
   }
-  const card = labels[0].parentElement!;
-  fireEvent.click(within(card).getByRole("button", { name: "", exact: true }));
+  const [label] = labels;
+  const card = label?.parentElement;
+  if (!card) throw new Error("The staging app card must exist");
+  fireEvent.click(within(card).getByRole("button", { name: "" }));
   const dialog = await screen.findByRole("dialog");
   expect(within(dialog).getByText(/NyxID staging/)).toBeInTheDocument();
-  fireEvent.click(within(dialog).getByRole("button", { name: "Revoke Access", exact: true }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Revoke Access" }));
   expect(fixtures.revoke).toHaveBeenCalledWith("restricted-client");
 });
