@@ -167,6 +167,15 @@ Configure **Settings → Environments → mobile-qa** on GitHub before the first
 
 For a pre-merge device test, add a line such as `[qa-preview 1.0.7 65]` to the PR head commit message. The preview run builds that commit on GitHub and links the Android ARM64 APK and the iOS device archive in the run summary. The Android preview uses its own application ID and a disposable signer. Open the downloaded iOS archive with Xcode and export a signed IPA using a profile for the tester's device.
 
+After a local iOS export, measure the signed IPA on the signing Mac. Supply the previous comparable device IPA to include its size change. The command verifies the signatures and checks the current executable and JavaScript bundle against the downloaded archive.
+
+```sh
+node scripts/ios-ipa-receipt.js measure --ipa current.ipa --previous previous.ipa \
+  --archive NyxID.xcarchive.zip --run-id 46374489474
+```
+
+Run this command from `mobile/` with your actual file paths and run ID. Include its one-line `NyxID-iOS-Size:` output in the next PR head commit message. For a report-only update, an empty commit carrying that line also works. The ensuing **Mobile PR preview → Summary → iOS signed IPA size** table shows the signed package bytes, budget, delta, and digest. The job checks the cited archive against GitHub. The IPA stays on the signing Mac. The native preview run also reports the Xcode archive size in its own table.
+
 For a size investigation, open **Actions → Mobile reference size comparison → Run workflow**. Supply `base_ref` and `head_ref` as branches, tags, full commits or PR head refs such as `refs/pull/123/head`. The comparison builds both revisions and displays AAB, ARM64 APK and unsigned iOS reference IPA sizes with their byte deltas. [Performance handbook](docs/RN_PERFORMANCE_HANDBOOK.zh-CN.md#包大小与稳定性)
 
 ### Build flow (iOS)

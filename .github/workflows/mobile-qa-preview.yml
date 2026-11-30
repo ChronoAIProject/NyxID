@@ -19,6 +19,7 @@ jobs:
     outputs:
       version: ${{ steps.marker.outputs.version }}
       build: ${{ steps.marker.outputs.build }}
+      ios_receipt: ${{ steps.marker.outputs.ios_receipt }}
     steps:
       - name: Read the explicit preview request from the head commit
         id: marker
@@ -34,8 +35,54 @@ jobs:
               core.setOutput('version', request[1]);
               core.setOutput('build', request[2]);
             }
+            const receipts = data.commit.message.split(/\r?\n/).filter(line => line.startsWith('NyxID-iOS-Size: '));
+            if (receipts.length) {
+              if (receipts.length !== 1 || receipts[0].length > 2048) throw new Error('Expected one iOS size receipt.');
+              core.setOutput('ios_receipt', JSON.stringify(JSON.parse(receipts[0].slice('NyxID-iOS-Size: '.length))));
+            }
+
+  signed-ipa:
+    name: iOS signed IPA size
+    needs: request
+    if: needs.request.outputs.ios_receipt != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    env:
+      IOS_SIZE_RECEIPT: ${{ needs.request.outputs.ios_receipt }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check the local export's source archive on GitHub
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const receipt = JSON.parse(process.env.IOS_SIZE_RECEIPT);
+            if (!Number.isSafeInteger(receipt.runId) || receipt.runId < 1 || !/^[a-f0-9]{40}$/.test(receipt.commit)) {
+              throw new Error('Invalid preview source.');
+            }
+            const pr = context.payload.pull_request;
+            const args = { ...context.repo, run_id: receipt.runId };
+            const { data: run } = await github.rest.actions.getWorkflowRun(args);
+            if (run.event !== 'pull_request' || run.path !== '.github/workflows/mobile-qa-preview.yml' ||
+                run.head_repository?.id !== pr.head.repo.id || run.head_branch !== pr.head.ref || run.head_sha !== receipt.commit) {
+              throw new Error('The receipt must identify a preview from this pull request.');
+            }
+            const name = `NyxID-PR${pr.number}-${receipt.version}-${receipt.build}-${run.head_sha.slice(0, 8)}.xcarchive.zip`;
+            const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, { ...args, name });
+            if (!artifacts.some(a => a.name === name && a.digest === 'sha256:' + receipt.archiveSha256)) {
+              throw new Error('The local source archive must match the uploaded iOS preview artifact.');
+            }
+      - name: Report the locally signed iOS package
+        run: node mobile/scripts/ios-ipa-receipt.js render
 
   preview:
+    permissions:
+      contents: read
+      actions: read
     needs: request
     if: needs.request.outputs.version != ''
     name: ${{ matrix.platform }} preview
@@ -152,17 +199,11 @@ jobs:
           sha256sum "$PREVIEW_FILE" | cut -d ' ' -f1 | xargs -I{} echo 'SHA-256 `{}`' >> "$GITHUB_STEP_SUMMARY"
       - name: Report the archive for iOS signing
         if: runner.os == 'macOS'
+        uses: actions/github-script@v8
         env:
-          LINK: ${{ steps.upload.outputs.artifact-url }}
-        run: |
-          {
-            echo '### iOS device archive for local signing'
-            echo
-            echo "Version $APP_VERSION (build $DEV_IOS_BUILD_NUMBER), commit \`$SOURCE_SHA\`, API \`$DEV_API_BASE_URL\`."
-            echo
-            echo "[Download the unsigned Xcode archive]($LINK) and export a signed IPA with the tester’s device profile."
-            echo
-            echo "Archive size $(stat -f %z "$PREVIEW_FILE") bytes. The final IPA size is measured after signing."
-            echo
-            echo "SHA-256 \`$(shasum -a 256 "$PREVIEW_FILE" | cut -d ' ' -f1)\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          ARCHIVE_URL: ${{ steps.upload.outputs.artifact-url }}
+          ARCHIVE_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        with:
+          script: |
+            const { reportIosPreview } = require('./mobile/scripts/ios-preview-summary');
+            await reportIosPreview(github, context, core);

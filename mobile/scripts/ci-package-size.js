@@ -1,13 +1,18 @@
 const { appendFile } = require("node:fs/promises");
 const { measureArtifact } = require("./lib/artifact-size");
 
+const IOS_IPA_LIMIT_MIB = 25;
+
 const profiles = new Map([
   ["android-aab", { label: "Android release AAB", kind: "aab", limitMiB: 110 }],
   [
     "android-arm64-apk",
     { label: "Android ARM64 QA APK", kind: "apk", limitMiB: 70 },
   ],
-  ["ios-ipa", { label: "iOS signed IPA", kind: "ipa", limitMiB: 25 }],
+  [
+    "ios-ipa",
+    { label: "iOS signed IPA", kind: "ipa", limitMiB: IOS_IPA_LIMIT_MIB },
+  ],
   [
     "ios-reference-ipa",
     {
@@ -66,7 +71,12 @@ async function reportPackageSize(profile, file) {
   }
 }
 
-module.exports = { describePackageSize, packageSize, reportPackageSize };
+module.exports = {
+  IOS_IPA_LIMIT_MIB,
+  describePackageSize,
+  packageSize,
+  reportPackageSize,
+};
 
 if (require.main === module) {
   reportPackageSize(process.argv[2], process.argv[3]).catch((error) => {
