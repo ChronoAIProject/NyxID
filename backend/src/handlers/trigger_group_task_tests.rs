@@ -779,7 +779,7 @@ async fn group_task_quiet_ordinary_replies_keep_one_deadline_across_worker_resta
     assert!(edited.due_at < waiting.due_at);
     assert_eq!(job_count(&state, &task.id).await, 1);
     force_deadline(&state, &task.id).await;
-    let job = schedules::due_group_tasks(&state.db, Utc::now())
+    let job = schedules::due(&state.db, Utc::now())
         .await
         .unwrap()
         .pop()
