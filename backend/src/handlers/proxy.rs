@@ -6707,6 +6707,9 @@ async fn execute_resolved_proxy_inner<'a>(
                         auth_user,
                     ) && let Err(error) = guard.revalidate().await
                     {
+                        if !had_dispatched_failure && let Some(transfer) = &exact_transfer {
+                            transfer.reject_before_dispatch();
+                        }
                         if let Some(reservation) = durable_reservation.as_ref() {
                             durable_operation_grant_service::mark_send_rejected(
                                 &state.db,
@@ -6843,6 +6846,13 @@ async fn execute_resolved_proxy_inner<'a>(
                             )
                             .await
                     };
+                    if let Err(failure) = &result
+                        && !failure.dispatched
+                        && !had_dispatched_failure
+                        && let Some(transfer) = &exact_transfer
+                    {
+                        transfer.reject_before_dispatch();
+                    }
                     if let (Some(dispatch), Err(failure)) = (&publication_dispatch, &result)
                         && !failure.dispatched
                         && !had_dispatched_failure
@@ -8120,6 +8130,17 @@ async fn execute_resolved_proxy_inner<'a>(
                 }),
             )
             .await;
+            if !had_dispatched_failure
+                && matches!(
+                    &downstream_result,
+                    Ok(Err(
+                        proxy_service::ForwardRequestError::PreDispatchRejected(_)
+                    ))
+                )
+                && let Some(transfer) = &exact_transfer
+            {
+                transfer.reject_before_dispatch();
+            }
             if let (Some(dispatch), Ok(Err(error))) = (&publication_dispatch, &downstream_result)
                 && !had_dispatched_failure
                 && (matches!(
@@ -13635,18 +13656,38 @@ pub(crate) mod proxy_resolution_integration_tests {
         tokio::task::JoinHandle<()>,
         tokio::task::JoinHandle<()>,
     ) {
-        let node = insert_online_node(state, owner, "Transfer fixture node").await;
         let credentials = nyxid_node_proxy_test::bearer_credentials(
             "api-lark",
             destination,
             "synthetic-node-credential",
         )
         .unwrap();
+        start_transfer_test_node_with_credentials(state, owner, credentials, 3, client_builder)
+            .await
+    }
+
+    pub(crate) async fn start_transfer_test_node_with_credentials(
+        state: &AppState,
+        owner: &str,
+        credentials: nyxid_node_proxy_test::CredentialStore,
+        request_count: usize,
+        client_builder: NodeTestHttpClientBuilder,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let node = insert_online_node(
+            state,
+            owner,
+            &format!("Transfer fixture node {}", Uuid::new_v4()),
+        )
+        .await;
         let (executor, server) = start_node_executor_with_credentials(
             state.clone(),
             &node,
             credentials,
-            3,
+            request_count,
             Some(client_builder),
         )
         .await;

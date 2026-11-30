@@ -3,6 +3,7 @@ use crate::services::zoho_lark_transfer::{chat::TOOL, provider::tests as vendors
 
 #[tokio::test]
 async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt() {
+    let _budget_guard = crate::services::assistant_upload_service::byte_budget::test_guard().await;
     let f = Box::pin(orchestrator_fixture("zoho_lark_chat_card")).await;
     crate::db::ensure_zoho_lark_transfer_indexes(&f.state.db)
         .await
@@ -26,13 +27,29 @@ async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt(
         .await
         .unwrap();
     let list: Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(
-        list["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["name"] == TOOL)
-    );
+    let expected_schema = json!({
+        "type":"object", "additionalProperties":false, "required":["selection"],
+        "properties": {
+            "selection": {
+                "type":"object", "additionalProperties":false,
+                "required":["source_connection_id","account_id","folder_id","message_id","attachment_id","destination_connection_id","destination_folder_token"],
+                "properties": {
+                    "source_connection_id":{"type":"string"}, "account_id":{"type":"string"},
+                    "folder_id":{"type":"string"}, "message_id":{"type":"string"},
+                    "attachment_id":{"type":"string"}, "destination_connection_id":{"type":"string"},
+                    "destination_folder_token":{"type":"string"}
+                }
+            },
+            "acknowledgement_id":{"type":"string"}
+        }
+    });
+    let published = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == TOOL)
+        .unwrap();
+    assert_eq!(published["inputSchema"], expected_schema);
     let search = result(
         direct_call(
             &f,
@@ -44,13 +61,21 @@ async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt(
         false,
     )
     .await;
-    assert!(
-        search["matches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["name"] == TOOL)
-    );
+    let found = search["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == TOOL)
+        .unwrap();
+    assert_eq!(found["inputSchema"], expected_schema);
+    let mut malformed_ack = args.clone();
+    malformed_ack["acknowledgement_id"] = json!("synthetic-invalid-uuid");
+    let rejected = direct_call(&f, &auth, TOOL, malformed_ack).await;
+    let rejected = axum::body::to_bytes(rejected.into_body(), 8192)
+        .await
+        .unwrap();
+    let rejected: Value = serde_json::from_slice(&rejected).unwrap();
+    assert!(rejected.get("error").is_some() || rejected["result"]["isError"] == true);
 
     let mut card_id = Value::Null;
     use crate::models::assistant_settings::AccessMode;
@@ -127,6 +152,77 @@ async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt(
     denied["acknowledgement_id"] = json!(denied_id);
     let denied_reply = result(call(&f, &auth, TOOL, denied).await, true).await;
     assert_eq!(denied_reply["status"], "denied");
+    let mut guarded = json!({"selection":selection});
+    guarded["selection"]["destination_folder_token"] = json!("folder_final_turn_denied");
+    let pending = result(call(&f, &auth, TOOL, guarded.clone()).await, true).await;
+    let guarded_id = pending["acknowledgement_id"].as_str().unwrap();
+    acks::decide(&f.state.db, &f.owner, &f.row.id, guarded_id, true)
+        .await
+        .unwrap();
+    guarded["acknowledgement_id"] = json!(guarded_id);
+    let db = f.state.db.clone();
+    let conversation = f.row.id.clone();
+    let final_guard_reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reached = final_guard_reached.clone();
+    let refused = vendors::at_upload_guard(
+        Box::pin(async move {
+            db.collection::<mongodb::bson::Document>(
+                crate::models::assistant_conversation::COLLECTION_NAME,
+            )
+            .update_one(
+                doc! {"_id":conversation},
+                doc! {"$set":{"active_turn.stop_requested":true}},
+            )
+            .await
+            .unwrap();
+            reached.store(true, Ordering::SeqCst);
+        }),
+        call(&f, &auth, TOOL, guarded.clone()),
+    )
+    .await;
+    let refused = axum::body::to_bytes(refused.into_body(), 8192)
+        .await
+        .unwrap();
+    let refused: Value = serde_json::from_slice(&refused).unwrap();
+    assert!(final_guard_reached.load(Ordering::SeqCst));
+    assert!(refused.get("error").is_some() || refused["result"]["isError"] == true);
+    assert_eq!(vendor.uploads.lock().unwrap().len(), 1);
+    let row = f
+        .state
+        .db
+        .collection::<crate::models::zoho_lark_transfer::Transfer>(
+            crate::models::zoho_lark_transfer::COLLECTION_NAME,
+        )
+        .find_one(
+            doc! {"user_id":&f.owner,"scope.destination_folder_token":"folder_final_turn_denied"},
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.state,
+        crate::models::zoho_lark_transfer::TransferState::Reviewed
+    );
+    assert!(row.file_token.is_none());
+    f.state
+        .db
+        .collection::<mongodb::bson::Document>(
+            crate::models::assistant_conversation::COLLECTION_NAME,
+        )
+        .update_one(
+            doc! {"_id":&f.row.id},
+            doc! {"$set":{"active_turn.stop_requested":false}},
+        )
+        .await
+        .unwrap();
+    guarded
+        .as_object_mut()
+        .unwrap()
+        .remove("acknowledgement_id");
+    let fresh = result(call(&f, &auth, TOOL, guarded).await, true).await;
+    assert_eq!(fresh["error"], "acknowledgement_required");
+    assert_ne!(fresh["acknowledgement_id"], guarded_id);
+
     let mut halted = json!({"selection":selection});
     halted["selection"]["destination_folder_token"] = json!("folder_lost");
     let pending = result(call(&f, &auth, TOOL, halted.clone()).await, true).await;
@@ -175,7 +271,7 @@ async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt(
                     .unwrap();
             assert_eq!(error["error"], "assistant_turn_required");
         }
-        assert_eq!(vendor.downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(vendor.downloads.load(Ordering::SeqCst), 2);
         assert_eq!(vendor.uploads.lock().unwrap().len(), 1);
     }
     for collection in [

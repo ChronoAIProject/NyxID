@@ -6,7 +6,13 @@ use axum::{
 use bytes::Bytes;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use crate::{
     AppState,
@@ -144,9 +150,18 @@ struct DispatchAttempt {
     owner: String,
     id: String,
     attempt: String,
+    rejected_before_dispatch: Arc<AtomicBool>,
 }
 
 impl ExactRequest {
+    pub(crate) fn reject_before_dispatch(&self) {
+        if let Some(dispatch) = &self.dispatch {
+            dispatch
+                .rejected_before_dispatch
+                .store(true, Ordering::Release);
+        }
+    }
+
     pub(crate) fn verify_resolution(&self, resolution: &UserServiceResolution) -> AppResult<()> {
         if resolution.user_service_id != self.connection
             || connection_binding(self.leg, resolution)? != self.binding
@@ -208,6 +223,10 @@ impl ExactRequest {
         auth: &'a AuthUser,
     ) -> futures::future::BoxFuture<'a, AppResult<()>> {
         Box::pin(async move {
+            #[cfg(test)]
+            if self.dispatch.is_some() {
+                tests::before_upload_guard().await;
+            }
             require_actor(auth)?;
             if let Some((id, binding)) = &self.source
                 && BoundConnection::resolve(state, auth, Leg::Zoho, id)
@@ -273,7 +292,7 @@ impl BoundConnection {
         .await
         .map_err(|error| leg.refusal(error))?
         .ok_or_else(|| leg.denied())?;
-        if auth.assistant_chat.is_some() && resolved.org_routing.is_some() {
+        if resolved.org_routing.is_some() {
             return Err(leg.denied());
         }
         Ok(Self {
@@ -437,7 +456,7 @@ struct ZohoStatus {
 #[derive(Deserialize)]
 struct ZohoMetadata {
     status: ZohoStatus,
-    data: Option<ZohoMessage>,
+    data: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -471,10 +490,11 @@ fn parse_zoho_metadata(body: &[u8], scope: &TransferScope) -> AppResult<(String,
     if result.status.code != 200 {
         return Err(Leg::Zoho.unavailable());
     }
-    let data = result
-        .data
-        .filter(|data| data.message_id == scope.message_id)
-        .ok_or_else(|| Leg::Zoho.denied())?;
+    let data = result.data.ok_or_else(|| Leg::Zoho.denied())?;
+    let data: ZohoMessage = serde_json::from_value(data).map_err(|_| Leg::Zoho.unavailable())?;
+    if data.message_id != scope.message_id {
+        return Err(Leg::Zoho.denied());
+    }
     let mut matches = data
         .attachments
         .into_iter()
@@ -493,18 +513,33 @@ fn parse_zoho_metadata(body: &[u8], scope: &TransferScope) -> AppResult<(String,
 
 async fn metadata_body(leg: Leg, result: AppResult<Response>, limit: usize) -> AppResult<Bytes> {
     let response = result.map_err(|error| leg.refusal(error))?;
+    let status = response.status();
     if matches!(
         response.status(),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
     ) {
         return Err(leg.denied());
     }
-    if response.status() != StatusCode::OK {
-        return Err(leg.unavailable());
-    }
-    to_bytes(response.into_body(), limit)
+    let bytes = to_bytes(response.into_body(), limit)
         .await
-        .map_err(|_| leg.unavailable())
+        .map_err(|_| leg.unavailable())?;
+    if status != StatusCode::OK {
+        let denied = match leg {
+            Leg::Lark => serde_json::from_slice::<LarkResult>(&bytes)
+                .is_ok_and(|result| lark_permission_denied(status, result.code)),
+            Leg::Zoho if status == StatusCode::BAD_REQUEST => {
+                serde_json::from_slice::<ZohoMetadata>(&bytes)
+                    .is_ok_and(|result| matches!(result.status.code, 400 | 401 | 403 | 404))
+            }
+            Leg::Zoho => false,
+        };
+        return Err(if denied {
+            leg.denied()
+        } else {
+            leg.unavailable()
+        });
+    }
+    Ok(bytes)
 }
 
 async fn attachment_metadata(
@@ -529,16 +564,29 @@ async fn attachment_metadata(
 }
 
 #[derive(Deserialize)]
-struct LarkResult<T> {
+struct LarkResult {
     code: i64,
-    data: Option<T>,
+    data: Option<serde_json::Value>,
 }
 
-impl<T> LarkResult<T> {
-    fn permitted(self) -> AppResult<T> {
+fn lark_permission_denied(status: StatusCode, code: i64) -> bool {
+    let documented = match code {
+        1061003 => StatusCode::NOT_FOUND,
+        1061041 | 1061044 => StatusCode::BAD_REQUEST,
+        1061004 | 1061073 | 1061500 => StatusCode::FORBIDDEN,
+        _ => return false,
+    };
+    status == StatusCode::OK || status == documented
+}
+
+impl LarkResult {
+    fn permitted<T: serde::de::DeserializeOwned>(self) -> AppResult<T> {
         match self.code {
-            0 => self.data.ok_or_else(|| Leg::Lark.unavailable()),
-            1061003 | 1061004 | 1061041 | 1061044 | 1061073 | 1061500 => Err(Leg::Lark.denied()),
+            0 => self
+                .data
+                .and_then(|data| serde_json::from_value(data).ok())
+                .ok_or_else(|| Leg::Lark.unavailable()),
+            code if lark_permission_denied(StatusCode::OK, code) => Err(Leg::Lark.denied()),
             _ => Err(Leg::Lark.unavailable()),
         }
     }
@@ -576,9 +624,8 @@ async fn folder_visible(
         )
         .await;
     let bytes = metadata_body(Leg::Lark, response, MAX_METADATA_BYTES).await?;
-    let result: LarkResult<serde::de::IgnoredAny> =
-        serde_json::from_slice(&bytes).map_err(|_| Leg::Lark.unavailable())?;
-    result.permitted()?;
+    let result: LarkResult = serde_json::from_slice(&bytes).map_err(|_| Leg::Lark.unavailable())?;
+    result.permitted::<serde::de::IgnoredAny>()?;
     Ok(())
 }
 
@@ -631,9 +678,8 @@ async fn verify_upload_permission(
         )
         .await;
     let bytes = metadata_body(Leg::Lark, response, MAX_RECEIPT_BYTES).await?;
-    let result: LarkResult<LarkPreparation> =
-        serde_json::from_slice(&bytes).map_err(|_| Leg::Lark.unavailable())?;
-    if !valid_token(&result.permitted()?.upload_id) {
+    let result: LarkResult = serde_json::from_slice(&bytes).map_err(|_| Leg::Lark.unavailable())?;
+    if !valid_token(&result.permitted::<LarkPreparation>()?.upload_id) {
         return Err(Leg::Lark.unavailable());
     }
     Ok(())
@@ -774,6 +820,7 @@ impl PreparedUpload {
         auth: &AuthUser,
         attempt: &Transfer,
     ) -> UploadOutcome {
+        let rejected_before_dispatch = Arc::new(AtomicBool::new(false));
         let checked = async {
             require_actor(auth)?;
             let source =
@@ -813,6 +860,7 @@ impl PreparedUpload {
                 attempt: attempt.attempt.clone().ok_or_else(|| {
                     AppError::Conflict("Transfer dispatch is no longer active".into())
                 })?,
+                rejected_before_dispatch: rejected_before_dispatch.clone(),
             });
             Ok(destination)
         }
@@ -833,7 +881,12 @@ impl PreparedUpload {
                 Body::from(self.body),
             )
             .await;
-        interpret_upload(response).await
+        match response {
+            Err(error) if rejected_before_dispatch.load(Ordering::Acquire) => {
+                UploadOutcome::Rejected(error)
+            }
+            response => interpret_upload(response).await,
+        }
     }
 }
 
@@ -845,17 +898,21 @@ async fn interpret_upload(response: AppResult<Response>) -> UploadOutcome {
     let Ok(bytes) = to_bytes(response.into_body(), MAX_RECEIPT_BYTES).await else {
         return UploadOutcome::Uncertain;
     };
-    let Ok(result) = serde_json::from_slice::<LarkResult<LarkReceipt>>(&bytes) else {
+    let Ok(result) = serde_json::from_slice::<LarkResult>(&bytes) else {
         return UploadOutcome::Uncertain;
     };
-    if status == StatusCode::FORBIDDEN && matches!(result.code, 1061004 | 1061073 | 1061500) {
+    if lark_permission_denied(status, result.code)
+        && result
+            .data
+            .as_ref()
+            .is_none_or(|data| data.is_object() && data.get("file_token").is_none())
+    {
         return UploadOutcome::Rejected(Leg::Lark.denied());
     }
     if status == StatusCode::OK
         && result.code == 0
-        && let Some(receipt) = result
-            .data
-            .filter(|receipt| valid_token(&receipt.file_token))
+        && let Ok(receipt) = result.permitted::<LarkReceipt>()
+        && valid_token(&receipt.file_token)
     {
         return UploadOutcome::Succeeded {
             file_token: receipt.file_token,

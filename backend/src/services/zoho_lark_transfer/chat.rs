@@ -39,7 +39,7 @@ pub(crate) fn definition() -> McpToolDefinition {
         description: "Archive one Zoho Mail attachment to the exact Lark Drive folder without reading its contents. Use personal service IDs from connected services. The owner reviews the file and folder in a card. After Allow, retry the identical selection with its acknowledgement_id. Returns only status and the destination file token.".into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["selection"],"properties":{
             "selection":{"type":"object","additionalProperties":false,"properties":properties,"required":fields},
-            "acknowledgement_id":{"type":"string","format":"uuid"}
+            "acknowledgement_id":{"type":"string"}
         }}),
     }
 }

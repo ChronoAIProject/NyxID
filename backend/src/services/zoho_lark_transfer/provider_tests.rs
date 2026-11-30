@@ -36,6 +36,437 @@ use crate::{
     test_utils,
 };
 
+tokio::task_local! {
+    static BEFORE_UPLOAD_GUARD: std::cell::RefCell<Option<futures::future::BoxFuture<'static, ()>>>;
+}
+
+pub(super) async fn before_upload_guard() {
+    let action = BEFORE_UPLOAD_GUARD
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten();
+    if let Some(action) = action {
+        action.await;
+    }
+}
+
+pub(crate) async fn at_upload_guard<F: std::future::Future>(
+    action: futures::future::BoxFuture<'static, ()>,
+    future: F,
+) -> F::Output {
+    BEFORE_UPLOAD_GUARD
+        .scope(std::cell::RefCell::new(Some(action)), future)
+        .await
+}
+
+#[tokio::test]
+async fn documented_metadata_error_statuses_keep_safe_denial_projection() {
+    for (leg, status, body) in [
+        (
+            Leg::Zoho,
+            StatusCode::BAD_REQUEST,
+            json!({"status":{"code":400},"data":{"moreInfo":"synthetic upstream private denial"}}),
+        ),
+        (
+            Leg::Lark,
+            StatusCode::BAD_REQUEST,
+            json!({"code":1061041,"data":{}}),
+        ),
+        (
+            Leg::Lark,
+            StatusCode::BAD_REQUEST,
+            json!({"code":1061044,"data":{"diagnostic":"synthetic upstream private denial"}}),
+        ),
+    ] {
+        let response = Response::builder()
+            .status(status)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let error = metadata_body(leg, Ok(response), MAX_METADATA_BYTES)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), leg.denied().to_string());
+    }
+    let response = Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .body(Body::from(r#"{"code":9999999}"#))
+        .unwrap();
+    assert_eq!(
+        metadata_body(Leg::Lark, Ok(response), MAX_METADATA_BYTES)
+            .await
+            .unwrap_err()
+            .status_code(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn upload_all_permission_denials_never_report_write_receipts() {
+    for (code, documented_status) in [
+        (1061003, StatusCode::NOT_FOUND),
+        (1061004, StatusCode::FORBIDDEN),
+        (1061041, StatusCode::BAD_REQUEST),
+        (1061044, StatusCode::BAD_REQUEST),
+        (1061073, StatusCode::FORBIDDEN),
+        (1061500, StatusCode::FORBIDDEN),
+    ] {
+        for status in [StatusCode::OK, documented_status] {
+            for data in [
+                Value::Null,
+                json!({}),
+                json!({"diagnostic":"synthetic private denial"}),
+            ] {
+                let response = Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"code":code,"data":data}).to_string()))
+                    .unwrap();
+                match interpret_upload(Ok(response)).await {
+                    UploadOutcome::Rejected(error) => {
+                        assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+                        assert_eq!(error.to_string(), Leg::Lark.denied().to_string());
+                    }
+                    UploadOutcome::Succeeded { .. } => {
+                        panic!("permission denial {code} in HTTP {status} reported a write receipt")
+                    }
+                    UploadOutcome::Uncertain => {
+                        panic!(
+                            "permission denial {code} in HTTP {status} reported an uncertain receipt"
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn upload_all_unproven_responses_remain_uncertain() {
+    for (status, body) in [
+        (StatusCode::OK, "synthetic malformed response"),
+        (StatusCode::OK, r#"{"code":9999999}"#),
+        (StatusCode::FORBIDDEN, r#"{"code":9999999}"#),
+        (StatusCode::OK, r#"{"code":0}"#),
+        (StatusCode::OK, r#"{"code":0,"data":{"file_token":""}}"#),
+        (StatusCode::OK, r#"{"code":1061044,"data":false}"#),
+        (StatusCode::BAD_GATEWAY, r#"{"code":1061004}"#),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"code":1061044,"data":{}}"#,
+        ),
+        (StatusCode::FORBIDDEN, r#"{"code":1061003}"#),
+        (
+            StatusCode::OK,
+            r#"{"code":1061004,"data":{"file_token":"synthetic_file_1"}}"#,
+        ),
+        (
+            StatusCode::BAD_GATEWAY,
+            r#"{"code":0,"data":{"file_token":"synthetic_file_1"}}"#,
+        ),
+    ] {
+        let response = Response::builder()
+            .status(status)
+            .body(Body::from(body))
+            .unwrap();
+        assert!(matches!(
+            interpret_upload(Ok(response)).await,
+            UploadOutcome::Uncertain
+        ));
+    }
+    for error in [AppError::NodeProxyTimeout, Leg::Lark.denied()] {
+        assert!(matches!(
+            interpret_upload(Err(error)).await,
+            UploadOutcome::Uncertain
+        ));
+    }
+}
+
+#[tokio::test]
+async fn zoho_metadata_errors_are_projected_before_success_decoding() {
+    let scope = metadata_scope();
+    for code in [400, 401, 403, 404] {
+        let body = json!({
+            "status":{"code":code,"description":"synthetic upstream private denial"},
+            "data":{"moreInfo":"synthetic upstream private denial"}
+        });
+        let error = parse_zoho_metadata(&serde_json::to_vec(&body).unwrap(), &scope).unwrap_err();
+        assert_eq!(error.to_string(), Leg::Zoho.denied().to_string());
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+        assert_private_bytes_absent(std::str::from_utf8(&bytes).unwrap());
+    }
+    for body in [
+        b"synthetic malformed JSON".as_slice(),
+        br#"{"status":{"code":500},"data":{"moreInfo":"synthetic upstream private denial"}}"#,
+        br#"{"status":{"code":200},"data":{}}"#,
+    ] {
+        let error = parse_zoho_metadata(body, &scope).unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        assert_private_bytes_absent(&error.to_string());
+    }
+}
+
+fn metadata_scope() -> TransferScope {
+    TransferScope {
+        source_connection_id: Uuid::new_v4().to_string(),
+        account_id: "1".into(),
+        folder_id: "2".into(),
+        message_id: "3".into(),
+        attachment_id: "4".into(),
+        destination_connection_id: Uuid::new_v4().to_string(),
+        destination_folder_token: "synthetic_folder".into(),
+    }
+}
+
+fn zoho_metadata(name: &str, size: usize) -> Value {
+    json!({"status":{"code":200},"data":{"messageId":"3","attachments":[
+        {"attachmentId":"4","attachmentName":name,"attachmentSize":size}
+    ]}})
+}
+
+#[test]
+fn zoho_metadata_enforces_exact_selection_and_name_byte_limits() {
+    let scope = metadata_scope();
+    for size in [0, MAX_FILE_BYTES] {
+        let name = "界".repeat(250);
+        let body = serde_json::to_vec(&zoho_metadata(&name, size)).unwrap();
+        assert_eq!(parse_zoho_metadata(&body, &scope).unwrap(), (name, size));
+    }
+    for (name, size) in [
+        ("synthetic.bin".into(), MAX_FILE_BYTES + 1),
+        ("x".repeat(251), 1),
+        ("".into(), 0),
+        (" ".into(), 1),
+        ("..".into(), 1),
+        ("dir/file".into(), 1),
+        ("dir\\file".into(), 1),
+        ("line\r\nname".into(), 1),
+        ("nul\0name".into(), 1),
+    ] {
+        let body = serde_json::to_vec(&zoho_metadata(&name, size)).unwrap();
+        assert!(matches!(
+            parse_zoho_metadata(&body, &scope),
+            Err(AppError::BadRequest(_))
+        ));
+    }
+    let good = zoho_metadata("synthetic.bin", 1);
+    let mut duplicate = good.clone();
+    duplicate["data"]["attachments"]
+        .as_array_mut()
+        .unwrap()
+        .push(good["data"]["attachments"][0].clone());
+    let mut wrong_message = good.clone();
+    wrong_message["data"]["messageId"] = json!("5");
+    let mut missing = good.clone();
+    missing["data"]["attachments"] = json!([]);
+    for body in [duplicate, wrong_message, missing] {
+        assert!(matches!(
+            parse_zoho_metadata(&serde_json::to_vec(&body).unwrap(), &scope),
+            Err(AppError::Forbidden(_))
+        ));
+    }
+    let mut malformed = good;
+    malformed["data"]["attachments"][0]["attachmentSize"] = json!(-1);
+    assert!(matches!(
+        parse_zoho_metadata(&serde_json::to_vec(&malformed).unwrap(), &scope),
+        Err(AppError::BadRequest(_))
+    ));
+}
+
+#[tokio::test]
+async fn transfer_download_requires_exact_bytes_and_handles_empty_files() {
+    for (body, declared, valid) in [
+        ("", 0, true),
+        ("synthetic", 9, true),
+        ("synthetic", 8, false),
+        ("synthetic", 10, false),
+    ] {
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(body))
+            .unwrap();
+        let actual = download_bytes(Ok(response), declared).await;
+        assert_eq!(actual.is_ok(), valid);
+        if valid {
+            assert_eq!(actual.unwrap().as_ref(), body.as_bytes());
+        }
+    }
+    let scope = metadata_scope();
+    let preview = Preview {
+        filename: "synthetic.bin".into(),
+        size: 0,
+        source_binding: "source".into(),
+        destination_binding: "destination".into(),
+    };
+    let (body, content_type) = multipart(&scope, &preview, &[]).unwrap();
+    assert!(content_type.starts_with("multipart/form-data; boundary="));
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("name=\"size\"\r\n\r\n0\r\n")
+    );
+}
+
+#[tokio::test]
+async fn human_transfer_rejects_org_connections_before_provider_dispatch() {
+    use crate::{
+        models::org_membership::{self, OrgMembership, OrgRole},
+        mw::auth::AuthMethod,
+    };
+
+    // This is a label: the helper adds a unique run ID and sequence to the database name.
+    let db = test_utils::connect_transaction_test_database("zoho_lark_personal_only").await;
+    crate::db::ensure_zoho_lark_transfer_indexes(&db)
+        .await
+        .unwrap();
+    let owner = Uuid::new_v4().to_string();
+    let org = Uuid::new_v4().to_string();
+    db.collection::<user::User>(user::COLLECTION_NAME)
+        .insert_many([
+            test_utils::test_user(&owner, UserType::Person),
+            test_utils::test_user(&org, UserType::Org),
+        ])
+        .await
+        .unwrap();
+    let memberships = db.collection::<OrgMembership>(org_membership::COLLECTION_NAME);
+    memberships
+        .insert_one(test_utils::test_membership(
+            &org,
+            &owner,
+            OrgRole::Member,
+            None,
+        ))
+        .await
+        .unwrap();
+    let state = test_utils::test_app_state(db.clone());
+    let token = jwt::generate_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &Uuid::parse_str(&owner).unwrap(),
+        "openid profile proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let (public, private) = crate::routes::build_router_with_state(state.clone());
+    let router = public.merge(private).with_state(state.clone());
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let mock = Router::new()
+        .fallback(|State(count): State<Arc<AtomicUsize>>| async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+        .with_state(dispatches.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let personal_source =
+        fixture_connection(&state, &owner, Leg::Zoho, format!("{base}/api")).await;
+    let personal_destination =
+        fixture_connection(&state, &owner, Leg::Lark, format!("{base}/open-apis")).await;
+    let auth = test_utils::test_auth_user(&owner);
+    let source_binding = BoundConnection::resolve(&state, &auth, Leg::Zoho, &personal_source)
+        .await
+        .unwrap()
+        .binding;
+    let destination_binding =
+        BoundConnection::resolve(&state, &auth, Leg::Lark, &personal_destination)
+            .await
+            .unwrap()
+            .binding;
+    for (leg, path) in [(Leg::Zoho, "api"), (Leg::Lark, "open-apis")] {
+        let connection = fixture_connection(&state, &org, leg, format!("{base}/{path}")).await;
+        for role in [OrgRole::Member, OrgRole::Admin] {
+            memberships
+                .update_one(
+                    doc! {"org_user_id":&org},
+                    doc! {"$set":{"role":role.as_str()}},
+                )
+                .await
+                .unwrap();
+            let resolved = proxy_service::read_proxy_authority_snapshot_by_user_service_id(
+                &db,
+                &state.encryption_keys,
+                &owner,
+                &connection,
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("ordinary proxy authority permits this org connection");
+            assert_eq!(resolved.org_routing.as_ref().unwrap().org_user_id, org);
+            for method in [AuthMethod::Session, AuthMethod::AccessToken] {
+                let mut auth = test_utils::test_auth_user(&owner);
+                auth.auth_method = method;
+                assert!(matches!(
+                    BoundConnection::resolve(&state, &auth, leg, &connection).await,
+                    Err(AppError::Forbidden(_))
+                ));
+                let scope = TransferScope {
+                    source_connection_id: match leg {
+                        Leg::Zoho => connection.clone(),
+                        Leg::Lark => personal_source.clone(),
+                    },
+                    account_id: "1".into(),
+                    folder_id: "2".into(),
+                    message_id: "3".into(),
+                    attachment_id: "4".into(),
+                    destination_connection_id: match leg {
+                        Leg::Zoho => personal_destination.clone(),
+                        Leg::Lark => connection.clone(),
+                    },
+                    destination_folder_token: "synthetic_folder".into(),
+                };
+                let (status, refusal) = http_call(
+                    &router,
+                    &token,
+                    "/api/v1/zoho-lark-transfers/review",
+                    serde_json::to_value(&scope).unwrap(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{refusal}");
+                // A review stored before this guard must also fail at confirmation.
+                let binding = connection_binding(leg, &resolved).unwrap();
+                let review = super::super::save_review(
+                    &db,
+                    &owner,
+                    scope,
+                    Preview {
+                        filename: "synthetic.bin".into(),
+                        size: 17,
+                        source_binding: match leg {
+                            Leg::Zoho => binding.clone(),
+                            Leg::Lark => source_binding.clone(),
+                        },
+                        destination_binding: match leg {
+                            Leg::Zoho => destination_binding.clone(),
+                            Leg::Lark => binding,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+                let (status, refusal) = http_call(
+                    &router,
+                    &token,
+                    &format!("/api/v1/zoho-lark-transfers/{}/confirm", review.id),
+                    json!({"confirmation":review.confirmation}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{refusal}");
+                assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+    server.abort();
+    db.drop().await.unwrap();
+}
+
 #[test]
 fn fixed_transfer_refuses_promoted_node_and_discards_fallbacks() {
     let request = ExactRequest {
@@ -70,6 +501,7 @@ fn fixed_transfer_refuses_promoted_node_and_discards_fallbacks() {
 pub(crate) const ATTACHMENT: &[u8] = b"synthetic-private-record-marker\0\xff\xf0\r\n";
 pub(crate) const NAME: &str = "虚构-onboarding.bin";
 const LARK_NODE_BASE: &str = "https://open.larksuite.com/open-apis";
+const ZOHO_NODE_BASE: &str = "https://mail.zoho.eu/api";
 
 #[derive(Clone, Default)]
 struct TraceOutput(Arc<Mutex<Vec<u8>>>);
@@ -91,6 +523,8 @@ pub(crate) struct Vendor {
     denied_destination: AtomicBool,
     lose_receipt: AtomicBool,
     node_dispatches: AtomicUsize,
+    source_node: AtomicBool,
+    source_node_dispatches: AtomicUsize,
     late_preflight_reached: Notify,
     late_preflight_continue: Notify,
     pub(crate) downloads: AtomicUsize,
@@ -215,24 +649,35 @@ fn take_text_field<'a>(form: &'a [u8], next: &str) -> (String, &'a [u8]) {
 }
 
 fn check_lark_credential(vendor: &Vendor, headers: &HeaderMap, folder: &str) {
-    let expected = if folder == "folder_node" {
+    let node = matches!(folder, "folder_node" | "folder_node_final_source_denied");
+    let expected = if node {
         "Bearer synthetic-node-credential"
     } else {
         "Bearer synthetic-test-credential"
     };
     assert_eq!(headers["authorization"], expected);
-    if folder == "folder_node" {
+    if node {
         vendor.node_dispatches.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+fn check_zoho_credential(vendor: &Vendor, headers: &HeaderMap) {
+    let expected = if vendor.source_node.load(Ordering::SeqCst) {
+        vendor.source_node_dispatches.fetch_add(1, Ordering::SeqCst);
+        "Zoho-oauthtoken synthetic-node-credential"
+    } else {
+        "Zoho-oauthtoken synthetic-test-credential"
+    };
+    assert_eq!(headers["authorization"], expected);
 }
 
 fn vendor_router(vendor: Arc<Vendor>) -> Router {
     Router::new()
         .route("/api/accounts/1/folders/2/messages/3/attachmentinfo", get(
             |State(vendor): State<Arc<Vendor>>, headers: HeaderMap| async move {
-                assert_eq!(headers["authorization"], "Zoho-oauthtoken synthetic-test-credential");
+                check_zoho_credential(&vendor, &headers);
                 if vendor.denied_source.load(Ordering::SeqCst) {
-                    return (StatusCode::FORBIDDEN, "synthetic upstream private denial").into_response();
+                    return (StatusCode::BAD_REQUEST, Json(json!({"status":{"code":400},"data":{"moreInfo":"synthetic upstream private denial"}}))).into_response();
                 }
                 Json(json!({"status":{"code":200},"data":{"messageId":"3","attachments":[
                     {"attachmentId":"4","attachmentName":NAME,"attachmentSize":ATTACHMENT.len()}
@@ -241,7 +686,7 @@ fn vendor_router(vendor: Arc<Vendor>) -> Router {
         ))
         .route("/api/accounts/1/folders/2/messages/3/attachments/4", get(
             |State(vendor): State<Arc<Vendor>>, headers: HeaderMap| async move {
-                assert_eq!(headers["authorization"], "Zoho-oauthtoken synthetic-test-credential");
+                check_zoho_credential(&vendor, &headers);
                 vendor.downloads.fetch_add(1, Ordering::SeqCst);
                 ([(header::CONTENT_TYPE, "application/octet-stream")], ATTACHMENT)
             },
@@ -249,7 +694,7 @@ fn vendor_router(vendor: Arc<Vendor>) -> Router {
         .route("/open-apis/drive/v1/files", get(
             |State(vendor): State<Arc<Vendor>>, Query(query): Query<HashMap<String, String>>, headers: HeaderMap| async move {
                 check_lark_credential(&vendor, &headers, &query["folder_token"]);
-                assert!(matches!(query["folder_token"].as_str(), "folder_ok" | "folder_lost" | "folder_denied" | "folder_revoked" | "folder_source_denied" | "folder_node" | "folder_late_revocation"));
+                assert!(matches!(query["folder_token"].as_str(), "folder_ok" | "folder_lost" | "folder_denied" | "folder_upload_denied" | "folder_revoked" | "folder_source_denied" | "folder_node" | "folder_source_node" | "folder_late_revocation" | "folder_final_source_denied" | "folder_final_destination_denied" | "folder_node_final_source_denied" | "folder_final_turn_denied" | "folder_conflicting_status" | "folder_conflicting_token"));
                 assert_eq!(query["page_size"], "1");
                 Json(json!({"code":0,"data":{"files":[]}}))
             },
@@ -263,7 +708,7 @@ fn vendor_router(vendor: Arc<Vendor>) -> Router {
                 assert_eq!(body["size"], ATTACHMENT.len());
                 assert!(body.get("file").is_none());
                 if vendor.denied_destination.load(Ordering::SeqCst) {
-                    return (StatusCode::FORBIDDEN, Json(json!({"code":1061004}))).into_response();
+                    return (StatusCode::BAD_REQUEST, Json(json!({"code":1061044,"data":{}}))).into_response();
                 }
                 if folder == "folder_late_revocation" {
                     vendor.late_preflight_reached.notify_one();
@@ -283,6 +728,9 @@ fn vendor_router(vendor: Arc<Vendor>) -> Router {
                 let (parent_type, form) = take_text_field(form, &expected_text[2]);
                 let (folder, form) = take_text_field(form, &expected_text[3]);
                 check_lark_credential(&vendor, &headers, &folder);
+                if folder == "folder_upload_denied" {
+                    return Json(json!({"code":1061044,"data":{}})).into_response();
+                }
                 assert_eq!(name, NAME);
                 assert_eq!(parent_type, "explorer");
                 let file_header = format!(
@@ -291,7 +739,15 @@ fn vendor_router(vendor: Arc<Vendor>) -> Router {
                 let (size, file) = take_text_field(form, &file_header);
                 assert_eq!(size, ATTACHMENT.len().to_string());
                 let file = file.strip_suffix(format!("\r\n--{boundary}--\r\n").as_bytes()).unwrap();
+                let conflicting_status = folder == "folder_conflicting_status";
+                let conflicting_token = folder == "folder_conflicting_token";
                 vendor.uploads.lock().unwrap().push((folder, name, Bytes::copy_from_slice(file)));
+                if conflicting_status {
+                    return (StatusCode::BAD_GATEWAY, Json(json!({"code":1061004,"data":{}}))).into_response();
+                }
+                if conflicting_token {
+                    return Json(json!({"code":1061004,"data":{"file_token":"synthetic_file_1"}})).into_response();
+                }
                 if vendor.lose_receipt.load(Ordering::SeqCst) {
                     // The write happened. The response carries no usable identity.
                     return (StatusCode::BAD_GATEWAY, "lost response after writing").into_response();
@@ -304,11 +760,13 @@ fn vendor_router(vendor: Arc<Vendor>) -> Router {
 
 async fn signed_node_vendor(
     router: Router,
+    host: &str,
 ) -> (NodeTestHttpClientBuilder, tokio::task::JoinHandle<()>) {
     use tokio_rustls::rustls;
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let key = rcgen::generate_simple_self_signed(vec!["open.larksuite.com".into()]).unwrap();
+    let host = host.to_owned();
+    let key = rcgen::generate_simple_self_signed(vec![host.clone()]).unwrap();
     let certificate = reqwest::Certificate::from_der(key.cert.der()).unwrap();
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -323,7 +781,7 @@ async fn signed_node_vendor(
     let client_builder: NodeTestHttpClientBuilder = Arc::new(move || {
         reqwest::Client::builder()
             .no_proxy()
-            .resolve("open.larksuite.com", address)
+            .resolve(&host, address)
             .add_root_certificate(certificate.clone())
     });
     let server = tokio::spawn(async move {
@@ -363,6 +821,7 @@ async fn http_call(router: &Router, bearer: &str, path: &str, body: Value) -> (S
 
 #[tokio::test]
 async fn real_transfer_http_keeps_bytes_inside_proxy_and_fences_lost_receipt() {
+    let _budget_guard = byte_budget::test_guard().await;
     let trace = TraceOutput::default();
     let writer = trace.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -434,22 +893,52 @@ async fn exercise_provider_routes() {
         .unwrap();
     let server_key = destination_service.api_key_id.unwrap();
     let endpoint_id = destination_service.endpoint_id;
+    let source_service = services
+        .find_one(doc! {"_id":&source})
+        .await
+        .unwrap()
+        .unwrap();
+    let source_server_key = source_service.api_key_id.unwrap();
+    let source_endpoint_id = source_service.endpoint_id;
     let endpoints = db.collection::<UserEndpoint>(user_endpoint::COLLECTION_NAME);
     for (folder, result) in [
         ("folder_source_denied", "source_denied"),
         ("folder_ok", "succeeded"),
         ("folder_node", "succeeded"),
+        ("folder_source_node", "succeeded"),
         ("folder_lost", "uncertain"),
         ("folder_denied", "destination_denied"),
+        ("folder_upload_denied", "upload_denied"),
+        ("folder_conflicting_status", "uncertain"),
+        ("folder_conflicting_token", "uncertain"),
+        ("folder_final_source_denied", "final_source_denied"),
+        (
+            "folder_final_destination_denied",
+            "final_destination_denied",
+        ),
+        ("folder_node_final_source_denied", "final_source_denied"),
         ("folder_late_revocation", "source_revoked_after_download"),
         ("folder_revoked", "connection_revoked"),
     ] {
-        let node = if folder == "folder_node" {
+        let node_dispatches_before = vendor.node_dispatches.load(Ordering::SeqCst);
+        let node = if matches!(folder, "folder_node" | "folder_node_final_source_denied") {
             let (client_builder, tls_server) =
-                signed_node_vendor(vendor_router(vendor.clone())).await;
-            let node = crate::handlers::proxy::proxy_resolution_integration_tests::start_transfer_test_node(
-                &state, &owner, LARK_NODE_BASE, client_builder,
-            ).await;
+                signed_node_vendor(vendor_router(vendor.clone()), "open.larksuite.com").await;
+            let node = if folder == "folder_node" {
+                crate::handlers::proxy::proxy_resolution_integration_tests::start_transfer_test_node(
+                    &state, &owner, LARK_NODE_BASE, client_builder,
+                ).await
+            } else {
+                let credentials = nyxid_node_proxy_test::bearer_credentials(
+                    "api-lark",
+                    LARK_NODE_BASE,
+                    "synthetic-node-credential",
+                )
+                .unwrap();
+                crate::handlers::proxy::proxy_resolution_integration_tests::start_transfer_test_node_with_credentials(
+                    &state, &owner, credentials, 3, client_builder,
+                ).await
+            };
             let node_key = fixture_credential(&state, &owner, "node_managed", "").await;
             endpoints
                 .update_one(
@@ -465,6 +954,39 @@ async fn exercise_provider_routes() {
                 )
                 .await
                 .unwrap();
+            Some((node, tls_server))
+        } else {
+            None
+        };
+        let source_node = if folder == "folder_source_node" {
+            let (client_builder, tls_server) =
+                signed_node_vendor(vendor_router(vendor.clone()), "mail.zoho.eu").await;
+            let credentials = nyxid_node_proxy_test::header_credentials(
+                "api-zoho-mail",
+                ZOHO_NODE_BASE,
+                "Authorization",
+                "Zoho-oauthtoken synthetic-node-credential",
+            )
+            .unwrap();
+            let node = crate::handlers::proxy::proxy_resolution_integration_tests::start_transfer_test_node_with_credentials(
+                &state, &owner, credentials, 4, client_builder,
+            ).await;
+            let key = fixture_credential(&state, &owner, "node_managed", "").await;
+            endpoints
+                .update_one(
+                    doc! {"_id":&source_endpoint_id},
+                    doc! {"$set":{"url":ZOHO_NODE_BASE}},
+                )
+                .await
+                .unwrap();
+            services
+                .update_one(
+                    doc! {"_id":&source},
+                    doc! {"$set":{"node_id":&node.0,"api_key_id":key}},
+                )
+                .await
+                .unwrap();
+            vendor.source_node.store(true, Ordering::SeqCst);
             Some((node, tls_server))
         } else {
             None
@@ -499,6 +1021,7 @@ async fn exercise_provider_routes() {
             review["id"].as_str().unwrap()
         );
         let confirmation = json!({"confirmation":review["confirmation"]});
+        let final_guard_reached = Arc::new(AtomicBool::new(false));
         let call = http_call(&router, &token, &path, confirmation.clone());
         let (status, receipt) = if result == "source_revoked_after_download" {
             let revoke = async {
@@ -524,6 +1047,25 @@ async fn exercise_provider_routes() {
                 .await
                 .unwrap();
             response
+        } else if matches!(result, "final_source_denied" | "final_destination_denied") {
+            let db = db.clone();
+            let reached = final_guard_reached.clone();
+            let connection = if result == "final_source_denied" {
+                source.clone()
+            } else {
+                destination.clone()
+            };
+            at_upload_guard(
+                Box::pin(async move {
+                    db.collection::<UserService>(user_service::COLLECTION_NAME)
+                        .update_one(doc! {"_id":connection}, doc! {"$set":{"is_active":false}})
+                        .await
+                        .unwrap();
+                    reached.store(true, Ordering::SeqCst);
+                }),
+                call,
+            )
+            .await
         } else {
             call.await
         };
@@ -560,18 +1102,63 @@ async fn exercise_provider_routes() {
             assert_eq!(vendor.uploads.lock().unwrap().len(), uploads_before);
             let downloaded = usize::from(matches!(
                 result,
-                "destination_denied" | "source_revoked_after_download"
+                "destination_denied"
+                    | "upload_denied"
+                    | "source_revoked_after_download"
+                    | "final_source_denied"
+                    | "final_destination_denied"
             ));
             assert_eq!(
                 vendor.downloads.load(Ordering::SeqCst),
                 downloads_before + downloaded
             );
+            if result == "upload_denied" {
+                let row = super::super::owned(&db, &owner, review["id"].as_str().unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    row.state,
+                    crate::models::zoho_lark_transfer::TransferState::Reviewed
+                );
+                assert!(row.file_token.is_none());
+                assert_eq!(
+                    serde_json::to_value(super::super::receipt(&row).unwrap()).unwrap(),
+                    json!({"status":"confirmation_required"})
+                );
+            }
+            if matches!(result, "final_source_denied" | "final_destination_denied") {
+                assert!(final_guard_reached.load(Ordering::SeqCst));
+                let connection = if result == "final_source_denied" {
+                    &source
+                } else {
+                    &destination
+                };
+                services
+                    .update_one(doc! {"_id":connection}, doc! {"$set":{"is_active":true}})
+                    .await
+                    .unwrap();
+                let row = super::super::owned(&db, &owner, review["id"].as_str().unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    row.state,
+                    crate::models::zoho_lark_transfer::TransferState::Reviewed
+                );
+                assert!(row.file_token.is_none());
+            }
         }
         vendor.denied_source.store(false, Ordering::SeqCst);
         vendor.denied_destination.store(false, Ordering::SeqCst);
         if let Some(((_, executor, server), tls_server)) = node {
-            executor.await.unwrap();
-            assert_eq!(vendor.node_dispatches.load(Ordering::SeqCst), 3);
+            if folder == "folder_node" {
+                executor.await.unwrap();
+            } else {
+                executor.abort();
+            }
+            assert_eq!(
+                vendor.node_dispatches.load(Ordering::SeqCst) - node_dispatches_before,
+                if folder == "folder_node" { 3 } else { 2 }
+            );
             server.abort();
             tls_server.abort();
             endpoints
@@ -588,6 +1175,37 @@ async fn exercise_provider_routes() {
                 )
                 .await
                 .unwrap();
+        }
+        if let Some(((_, executor, server), tls_server)) = source_node {
+            executor.await.unwrap();
+            assert_eq!(vendor.source_node_dispatches.load(Ordering::SeqCst), 4);
+            server.abort();
+            tls_server.abort();
+            endpoints
+                .update_one(
+                    doc! {"_id":&source_endpoint_id},
+                    doc! {"$set":{"url":format!("{base}/api")}},
+                )
+                .await
+                .unwrap();
+            services
+                .update_one(
+                    doc! {"_id":&source},
+                    doc! {"$unset":{"node_id":""},"$set":{"api_key_id":&source_server_key}},
+                )
+                .await
+                .unwrap();
+            vendor.source_node.store(false, Ordering::SeqCst);
+        }
+        if matches!(result, "final_source_denied" | "final_destination_denied") {
+            let (status, fresh) = http_call(&router, &token, "/api/v1/zoho-lark-transfers/review", json!({
+                "source_connection_id":source, "account_id":"1", "folder_id":"2", "message_id":"3", "attachment_id":"4",
+                "destination_connection_id":destination, "destination_folder_token":folder,
+            })).await;
+            assert_eq!(status, StatusCode::OK, "{fresh}");
+            assert_eq!(fresh["status"], "confirmation_required");
+            assert_ne!(fresh["confirmation"], review["confirmation"]);
+            assert_eq!(vendor.uploads.lock().unwrap().len(), uploads_before);
         }
     }
     assert_eq!(
