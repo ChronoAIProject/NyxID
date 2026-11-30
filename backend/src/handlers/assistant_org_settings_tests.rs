@@ -532,7 +532,7 @@ async fn organization_limits_atomic_audit_rollback_exact_previous_and_concurrent
     };
     f.state
         .db
-        .collection(SETTINGS)
+        .collection::<AssistantSettings>(SETTINGS)
         .insert_one(&seeded)
         .await
         .unwrap();
