@@ -871,6 +871,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Status awaits a bounded local HMAC keyset read and commitment calculation. The blocking task owns no database writes or provider requests.",
     ),
     (
+        "services/job_health/metrics.rs",
+        "serve",
+        "tokio::spawn",
+        1,
+        "Memory-only metrics listener: Listener retains its handle through intentional drain and aborts it on server-scope exit. No durable work or ownership; scrapes must not hold the drain open.",
+    ),
+    (
         "services/key_lifecycle/load_gate.rs",
         "executable",
         "tokio::task::spawn_blocking",
