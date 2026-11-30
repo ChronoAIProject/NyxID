@@ -1,3 +1,4 @@
+import { ErrorBanner } from "@/components/shared/error-banner";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useState } from "react";
@@ -60,17 +61,15 @@ export function SavedLoginsPage() {
         <OrgScopeSelect value={owner} onChange={setOwner} />
       </div>
       <p className="rounded-lg border border-border p-4 text-14 text-muted-foreground">
-        {SAVED_LOGIN_RESIDUAL}
+        {translateUi(SAVED_LOGIN_RESIDUAL)}
       </p>
       {logins.isLoading ? (
         <p className="text-14">{translateUi("Loading saved logins…")}</p>
       ) : null}
       {logins.error || remove.error ? (
-        <p role="alert" className="text-14 text-destructive">
-          {(logins.error ?? remove.error)?.message}
-        </p>
+        <ErrorBanner message={(logins.error ?? remove.error)?.message ?? translateUi("Saved logins could not be loaded.")} onRetry={logins.error ? () => void logins.refetch() : undefined} />
       ) : null}
-      {!logins.isLoading && !logins.data?.length ? (
+      {!logins.isLoading && !logins.error && !logins.data?.length ? (
         <p className="text-14 text-muted-foreground">{translateUi("No saved logins in this account.")}</p>
       ) : null}
       <div className="grid gap-4 sm:grid-cols-2">

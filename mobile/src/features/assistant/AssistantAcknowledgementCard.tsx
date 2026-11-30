@@ -42,6 +42,8 @@ export function acknowledgementHelp(row: AssistantAcknowledgement): string {
   );
 }
 function confirmationReason(row: AssistantAcknowledgement): string {
+  if (row.kind === "action" && (row.confirmation?.mandatory === "zoho_lark_archive" || row.tool_name === "nyx__archive_zoho_attachment"))
+    return translateApp("Archiving this attachment requires your confirmation, including in Full access.");
   if (row.confirmation?.reason === "webhook")
     return translateApp("This automation's confirmation policy asks.");
   if (row.confirmation?.reason === "policy")

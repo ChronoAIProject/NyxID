@@ -173,6 +173,7 @@ pub(crate) mod job_health;
 pub(crate) mod key_lifecycle;
 pub mod key_service;
 pub mod lark_attachment_tool;
+pub mod lark_base_attachment_read;
 pub mod lark_im_tool;
 pub mod lark_permission;
 pub mod llm_gateway_service;
@@ -687,3 +688,5 @@ pub(crate) mod nyxbot_channel_setup_service;
 pub mod assistant_avatar_service;
 pub(crate) mod channel_meta_journal_erasure;
 pub mod channel_meta_management_service;
+
+pub mod zoho_lark_transfer;

@@ -23,7 +23,8 @@ it("uses a primary submit, ghost Discard and an opaque separated dirty-only bar"
   const bar = screen.getByRole("region", { name: "Unsaved changes" });
   expect(bar).toHaveClass("border-t", "border-border/50", "bg-background", "py-2");
   expect(bar).toHaveClass("flex-wrap");
-  expect(within(bar).getByText("Unsaved: profile")).toHaveClass("sr-only");
+  expect(within(bar).getByText("Unsaved: profile")).not.toHaveClass("sr-only");
+  expect(within(bar).getByText("Unsaved: profile")).toHaveClass("break-words");
   expect(within(bar).getByText("Unsaved: profile")).toHaveAttribute("aria-live", "polite");
   expect(screen.getByRole("button", { name: "Save changes" })).toHaveClass("nyx-gradient-vivid");
   expect(screen.getByRole("button", { name: "Discard" })).not.toHaveClass("nyx-gradient-vivid");
@@ -109,4 +110,21 @@ it("uses sentence-case section labels and separate list additions and removals",
   expect(screen.getByText("+ Office Mac")).toBeVisible();
   expect(screen.getByText("− Old laptop")).toBeVisible();
   expect(screen.queryByText("Before:")).toBeNull();
+});
+
+it("names blocked drafts and restores saving for independent forms after recovery", async () => {
+  function Forms() {
+    const [dirty, setDirty] = useState(true);
+    return <GroupedFormScope>
+      <Draft name="profile" initiallyDirty save={vi.fn()} />
+      <GroupedFormActions label="Work Mac capabilities" dirty={dirty} disabled changes={() => []} save={vi.fn()} discard={() => setDirty(false)} />
+      <button onClick={() => setDirty(false)}>Discard machine edits and reload</button>
+      <GroupedFormBar />
+    </GroupedFormScope>;
+  }
+  render(<Forms />);
+  expect(screen.getByRole("region", { name: "Unsaved changes" })).toHaveTextContent("Resolve or discard blocked changes in Work Mac capabilities before saving.");
+  expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  await userEvent.click(screen.getByRole("button", { name: "Discard machine edits and reload" }));
+  expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
 });

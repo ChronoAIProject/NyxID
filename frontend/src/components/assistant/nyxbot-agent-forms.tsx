@@ -1,3 +1,4 @@
+import { restorePanelFocus } from "@/lib/assistant/panel-focus";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { Button } from "@/components/ui/button";
@@ -5,7 +6,7 @@ import { usePlatformModels } from "@/hooks/use-platform-models";
 import { Label } from "@/components/ui/label";
 import { useDrawerSearchEntries } from "@/lib/drawer-search";
 import { flushSync } from "react-dom";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useOrgs } from "@/hooks/use-orgs";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
@@ -114,7 +115,7 @@ export function ServiceGrantPicker({
     ...value.filter((slug) => !known.has(slug)).map((slug) => ({ slug, label: slug, unavailable: undefined })),
   ];
   useDrawerSearchEntries(keys.isPending ? [] : rows.map((service) => ({
-    id: `service-${service.slug}`, title: service.label, breadcrumb: `Access › Services › ${service.slug}`,
+    id: `service-${service.slug}`, title: service.label, breadcrumb: `${translateUi("Access")} › ${translateUi("Services")} › ${service.slug}`,
     keywords: `${service.slug} ${value.includes(service.slug) ? "Granted" : "Available"}`,
     reveal: () => setSearch(""),
   })));
@@ -203,7 +204,7 @@ export function ServiceGrantPicker({
                   aria-hidden
                   className={
                     value.includes(service.slug)
-                      ? "size-[1.125em] shrink-0 text-primary"
+                      ? "size-[1.125em] shrink-0 text-current"
                       : "invisible size-[1.125em] shrink-0"
                   }
                 />
@@ -283,11 +284,13 @@ function ChangeLimitAction({organization,onOpen}: {readonly organization:boolean
 export function NewAgentDialog({
   owner = "personal",
   onClose,
+  returnFocus,
   onCreated,
 }: {
   /** "org" starts on the first organization the person can create agents for. */
   readonly owner?: "personal" | "org";
   readonly onClose: () => void;
+  readonly returnFocus?: HTMLElement | null;
   readonly onCreated: (created: {
     id: string;
     home_conversation_id: string;
@@ -296,6 +299,7 @@ export function NewAgentDialog({
   useUiTranslation();
   const create = useCreateNyxBotAgent();
   const actorId = useAuthStore((state) => state.user?.id);
+  const created = useRef(false);
   const orgAgentsEnabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
   const form = useAppForm<AssistantAgentCreate>({
     mode: "onChange",
@@ -331,9 +335,10 @@ export function NewAgentDialog({
     if (atLimit) return;
     setError(undefined);
     try {
-      const created = await create.mutateAsync(values);
+      const agent = await create.mutateAsync(values);
       flushSync(() => form.reset(values));
-      onCreated(created);
+      created.current = true;
+      onCreated(agent);
     } catch (cause) {
       setError(errorMessage(cause, translateUi("Could not create the agent. Try again.")));
     }
@@ -347,13 +352,25 @@ export function NewAgentDialog({
         if (!open && !create.isPending) onClose();
       }}
     >
-      <GroupedDialogContent data-retains-account-panels="" scrollMode="body" className="md:max-w-lg">
+      <GroupedDialogContent
+        data-retains-account-panels=""
+        onCloseAutoFocus={event => {
+          if (created.current) {
+            event.preventDefault();
+          } else if (returnFocus) {
+            event.preventDefault();
+            restorePanelFocus(returnFocus);
+          }
+        }}
+        scrollMode="body"
+        className="md:max-w-lg"
+      >
         <DialogHeader className="shrink-0 pr-6">
           <DialogTitle>{translateUi("New agent")}</DialogTitle>
           <DialogDescription>{translateUi("A specialist keeps its own memory and threads and uses only the services you grant here. When you talk to it directly it handles the work itself and tells you what it is missing; you add grants in its details.")}</DialogDescription>
         </DialogHeader>
         <Form {...form}>
-          <form noValidate onSubmit={form.handleSubmit(submit)}>
+          <form noValidate onSubmit={event => void form.handleSubmit(submit)(event)}>
             <DialogBody className="space-y-6 pb-4">
               {orgAgentsEnabled ? (
                 <AgentOwnerPicker
@@ -539,7 +556,7 @@ export function NewAgentDialog({
               dirty={form.formState.isDirty}
               pending={create.isPending}
               disabled={!form.formState.isValid || atLimit}
-              save={form.handleSubmit(submit)}
+              save={() => form.handleSubmit(submit)()}
               discard={() => {
                 form.reset();
                 setError(undefined);

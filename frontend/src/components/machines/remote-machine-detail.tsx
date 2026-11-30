@@ -19,7 +19,7 @@ import {
   useRemoteMachineAdmission,
 } from "@/hooks/use-remote-machine-admission";
 import { RemoteMachineServiceUsage } from "@/components/machines/remote-machine-service-usage";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RemoteMachineQuota } from "./remote-machine-preflight";
 import { RemoteMachinePlatformReadiness } from "./remote-machine-platform-readiness";
 import { Link } from "@tanstack/react-router";
@@ -109,7 +109,7 @@ const capabilityLabels = {
 } as const;
 
 function readable(value: string) {
-  return value.replaceAll("_", " ");
+  return translateUi(value.replaceAll("_", " ").replace(/^./, c => c.toUpperCase()));
 }
 function time(value: string | null | undefined) {
   return value ? new Date(value).toLocaleString(getFormattingLocale()) : translateUi("Not reported");
@@ -150,6 +150,7 @@ type RemoteMachineDetailProps = {
   readonly operationId?: string;
   readonly confirmationId?: string;
   readonly accessPanel?: React.ReactNode;
+  readonly inSheet?: boolean;
 };
 
 export function RemoteMachineDetail(props: RemoteMachineDetailProps) {
@@ -169,6 +170,7 @@ function RemoteMachineDetailView({
   operationId: linkedOperationId,
   confirmationId,
   accessPanel,
+  inSheet = false,
 }: RemoteMachineDetailProps) {
   useUiTranslation();
   const draftGuard = useGroupedDraftGuard();
@@ -216,6 +218,21 @@ function RemoteMachineDetailView({
         ? selectedQuery.data
         : undefined;
   const [tab, setTab] = useState(confirmationId ? "confirmations" : "overview");
+  const tabList = useRef<HTMLDivElement>(null);
+  const [moreTabs, setMoreTabs] = useState(false);
+  const hasMachine = Boolean(machine);
+  useEffect(() => {
+    const list = tabList.current;
+    if (!list) return;
+    const measure = () => setMoreTabs(list.scrollWidth - list.clientWidth - list.scrollLeft > 1);
+    measure();
+    const resize = new ResizeObserver(measure);
+    resize.observe(list);
+    list.querySelectorAll("[role=tab]").forEach(item => resize.observe(item));
+    list.addEventListener("scroll", measure);
+    return () => { resize.disconnect(); list.removeEventListener("scroll", measure); };
+  }, [hasMachine]);
+  useEffect(() => { tabList.current?.querySelector<HTMLElement>("[data-state=active]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" }); }, [tab, hasMachine]);
   const [reviewAction, setReviewAction] = useState<OwnerAction | null>(null);
   const [paidResumeOpen, setPaidResumeOpen] = useState(false);
   const [acceptedAction, setAcceptedAction] = useState<OwnerAction | null>(
@@ -238,27 +255,27 @@ function RemoteMachineDetailView({
       : undefined;
   const accounting: MachineAccountingView = freeSlot
     ? {
-        label: "Free runtime · no paid contract",
-        detail: "Downstream services are charged independently.",
+        label: translateUi("Free runtime · no paid contract"),
+        detail: translateUi("Downstream services are charged independently."),
         closed: true,
       }
     : billingData
       ? {
           label:
             billingData.state === "closed"
-              ? "Runtime contract closed"
-              : `Runtime contract ${readable(billingData.state)}`,
+              ? translateUi("Runtime contract closed")
+              : translateUi("Runtime contract {{state}}", { state: readable(billingData.state) }),
           detail:
             billingData.state === "closed"
-              ? "The runtime billing read confirms accounting closure."
-              : "Accounting closure has not been confirmed.",
+              ? translateUi("The runtime billing read confirms accounting closure.")
+              : translateUi("Accounting closure has not been confirmed."),
           closed: billingData.state === "closed",
         }
       : {
-          label: "Accounting finality unknown",
+          label: translateUi("Accounting finality unknown"),
           detail: billing.isPending
-            ? "Reading the runtime billing contract…"
-            : "The runtime contract could not be confirmed. Open Billing to review or retry.",
+            ? translateUi("Reading the runtime billing contract…")
+            : translateUi("The runtime contract could not be confirmed. Open Billing to review or retry."),
           closed: false,
         };
   const notifications = useRemoteMachineEvents(machine?.node_id);
@@ -357,7 +374,7 @@ function RemoteMachineDetailView({
           : ["provisioning", "resuming", "stopping"].includes(
                 machine.resource_state,
               )
-            ? `${readable(machine.resource_state)} · awaiting confirmation`
+            ? translateUi("{{state}} · awaiting confirmation", { state: readable(machine.resource_state) })
             : node && !node.is_connected
               ? "Machine connection unavailable"
               : null;
@@ -428,7 +445,7 @@ function RemoteMachineDetailView({
           {machine.capabilities?.length ? (
             machine.capabilities.map((capability) => (
               <Badge key={capability} variant="secondary">
-                {capabilityLabels[capability]}
+                {translateUi(capabilityLabels[capability])}
               </Badge>
             ))
           ) : (
@@ -436,7 +453,7 @@ function RemoteMachineDetailView({
           )}
         </div>
         <Badge variant="secondary">{translateUi("Shared environment")}</Badge>
-        {onClose && (
+        {onClose && !inSheet && (
           <Button variant="ghost" onClick={onClose}>{translateUi("Back to machines")}</Button>
         )}
       </div>
@@ -451,8 +468,8 @@ function RemoteMachineDetailView({
         >
           {title && (
             <div className="space-y-1">
-              <h3 className="type-card-title">{title}</h3>
-              <p className="text-14 text-muted-foreground">{attention}</p>
+              <h3 className="type-card-title">{translateUi(title)}</h3>
+              <p className="text-14 text-muted-foreground">{translateUi(attention)}</p>
             </div>
           )}
           {createStopMessage && (
@@ -510,8 +527,10 @@ function RemoteMachineDetailView({
         }}
         className="min-w-0"
       >
+        <div className="relative min-w-0">
         <TabsList
-          className="w-full justify-start"
+          ref={tabList}
+          className="w-full justify-start pr-5"
           aria-label={translateUi("Machine detail sections")}
         >
           <TabsTrigger value="overview">{translateUi("Overview")}</TabsTrigger>
@@ -522,6 +541,8 @@ function RemoteMachineDetailView({
           <TabsTrigger value="timeline">{translateUi("Events")}</TabsTrigger>
           <TabsTrigger value="policy">{translateUi("Settings and rules")}</TabsTrigger>
         </TabsList>
+        {moreTabs ? <span aria-hidden className="pointer-events-none absolute inset-y-0 right-0 w-5 bg-gradient-to-l from-background to-transparent" /> : null}
+        </div>
         <TabsContent value="overview" className="mt-6 space-y-6">
           <section
             aria-label={translateUi("Independent machine status")}
@@ -564,7 +585,7 @@ function RemoteMachineDetailView({
             />
             <DetailRow
               label={translateUi("Temporary capacity policy")}
-              value="No fixed capacity declared"
+              value={translateUi("No fixed capacity declared")}
             />
             <RemoteMachineUsage machineId={machineId} />
             <details className="text-14">
@@ -579,14 +600,14 @@ function RemoteMachineDetailView({
             <div className="space-y-3 px-4 py-3 text-14 text-muted-foreground">
               <p className="font-medium text-foreground">
                 {machine.specialist_assignment_state
-                  ? {
+                  ? translateUi({
                       none: "No specialist assigned",
                       pending: "Specialist assignment is pending",
                       assigned: "Specialist assigned",
                       permissions_required:
                         "Specialist permissions need configuration",
                       failed: "Specialist assignment could not be completed",
-                    }[machine.specialist_assignment_state]
+                    }[machine.specialist_assignment_state])
                   : translateUi("Specialist assignment status is unavailable")}
               </p>
               <p>{translateUi("Agent permissions are configured separately. External OAuth and Agent Key tools remain limited to authorized Commands and Files. All granted clients share the OS user and workspace; file roots do not isolate shell commands.")}</p>
@@ -606,14 +627,14 @@ function RemoteMachineDetailView({
                 {machine.specialist_id && (
                   <Button asChild>
                     <Link
-                      to="/assistant/automations"
-                      search={{ agent: machine.specialist_id }}
+                      to="/assistant"
+                      search={{ agent: machine.specialist_id, details: "grants", machine: machineId }}
                     >{translateUi("Open specialist settings")}</Link>
                   </Button>
                 )}
               </div>
               {desktopUnavailable ? (
-                <p role="status">{desktopUnavailable}</p>
+                <p role="status">{translateUi(desktopUnavailable)}</p>
               ) : desktopNode && !desktopNode.machine?.computer_ready ? (
                 <p role="status">{translateUi("Computer permissions or display unavailable")}</p>
               ) : null}
@@ -623,7 +644,7 @@ function RemoteMachineDetailView({
         </TabsContent>
         <TabsContent value="access" className="mt-6 space-y-6">
           {accessPanel ?? (
-            <RemoteMachineAgentAccess machineId={machineId} node={node} />
+            <RemoteMachineAgentAccess machineId={machineId} node={node} initialAgentId={machine.specialist_id ?? undefined} />
           )}
           <MachineGrantList machineId={machineId} />
         </TabsContent>

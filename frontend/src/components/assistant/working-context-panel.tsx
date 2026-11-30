@@ -96,6 +96,12 @@ export function WorkingContextPanel({
               <div>{translateUi("Failed or interrupted: ")}{labels(checkpoint?.failed_actions)}</div>
               <div>{translateUi("Running now: ")}{context.pending_actions.join(", ") || translateUi("None")}</div>
               <div>{translateUi("Live context: ")}{context.binding_state === "bound" ? translateUi("kept") : translateUi("starts fresh next turn")}</div>
+              <div>{context.session_input_chars == null
+                ? translateUi("Session input length unavailable")
+                : translateUi("{{size}} characters of NyxID input in this session", {
+                  size: context.session_input_chars.toLocaleString(getFormattingLocale()),
+                })}</div>
+              <p>{translateUi("Counts initial instructions and text sent through the last settled turn. NyxAgent also manages replies, tool results and compaction.")}</p>
               {context.reset_reason ? <div>{translateUi("Last reset: ")}{contextResetCopy(context.reset_reason)}</div> : null}
               {reset.isError ? (
                 <p role="alert" className="text-destructive">

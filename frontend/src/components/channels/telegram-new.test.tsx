@@ -47,7 +47,7 @@ const configuration = (value: TelegramNewRequest | null) => ({
 const replace = vi.fn();
 const close = vi.fn();
 
-function setup(requestId?: string) {
+function setup(requestId?: string, expectedOwnerId?: string) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -58,7 +58,8 @@ function setup(requestId?: string) {
     <QueryClientProvider client={client}>
       <TelegramNew
         label="Support"
-        orgId={null}
+        orgId={expectedOwnerId ?? null}
+        expectedOwnerId={expectedOwnerId}
         requestId={requestId}
         onStarted={onStarted}
         onCancelled={onCancelled}
@@ -581,6 +582,41 @@ it("keeps the primary form usable when an older replica omits username alternati
   expect(replace).toHaveBeenCalledWith(creationUrl);
 });
 
+it.each(["waiting_telegram", "waiting_bot", "ready", "connected"] as const)("refuses another owner's %s request in organization registration", async (status) => {
+  mockGet.mockResolvedValue(configuration({ ...ready, status, channel_bot_id: status === "connected" ? "wrong-bot" : null }));
+  const view = setup(undefined, "org-a");
+  expect(await screen.findByText(/belongs to a different account or organization/)).toHaveAttribute("role", "status");
+  expect(screen.getByRole("link", { name: "Open existing Telegram setup" })).toHaveAttribute("href", "/channel-bots?connect=telegram-new");
+  expect(screen.queryByRole("button", { name: /Reopen Telegram|Continue in Telegram|Cancel setup|Finish saved connection/ })).toBeNull();
+  expect(mockPost).not.toHaveBeenCalled();
+  expect(mockDelete).not.toHaveBeenCalled();
+  expect(view.onConnected).not.toHaveBeenCalled();
+});
+
+it("resumes a matching organization request without creating another request", async () => {
+  const owned = { ...request, owner_user_id: "org-a" };
+  mockGet.mockResolvedValue(configuration(owned));
+  mockPost.mockResolvedValue({ request: owned, launch_url: "https://t.me/NyxSetupBot?start=matching" });
+  setup(undefined, "org-a");
+  fireEvent.click(await screen.findByRole("button", { name: "Reopen Telegram" }));
+  await waitFor(() => expect(replace).toHaveBeenCalledWith("https://t.me/NyxSetupBot?start=matching"));
+  expect(mockPost.mock.calls[0]?.[0]).toContain(`${request.id}/launch`);
+});
+
+it("rejects a mismatched owner returned by a new request before handoff or completion", async () => {
+  mockGet.mockResolvedValue(configuration(null));
+  mockPost.mockResolvedValue({ request, launch_url: "https://t.me/NyxSetupBot?start=wrong" });
+  const orgId = "11111111-1111-4111-8111-111111111111";
+  const view = setup(undefined, orgId);
+  fireEvent.click(await screen.findByRole("button", { name: "Continue in Telegram" }));
+  await screen.findByText(/belongs to a different account or organization/);
+  expect(mockPost).toHaveBeenCalledWith("/channel-bots/telegram-new", { label: "Support", target_org_id: orgId, auto_connect: true });
+  expect(replace).not.toHaveBeenCalled();
+  expect(close).toHaveBeenCalled();
+  expect(view.onStarted).not.toHaveBeenCalled();
+  expect(view.onConnected).not.toHaveBeenCalled();
+});
+
 const closedSetup = {
   reason: "context_changed",
   message: "Review this saved setup in NyxID.",
@@ -588,6 +624,50 @@ const closedSetup = {
   new_setup_url: "https://app.nyxid.test/channel-bots",
   agent_url: null,
 };
+
+it("hides a foreign setup notice and recovery links in organization registration", async () => {
+  mockGet.mockResolvedValue(configuration({ ...recoverable, setup_notice: closedSetup }));
+  setup(request.id, "org-a");
+  expect(await screen.findByText(/belongs to a different account or organization/)).toHaveAttribute("role", "status");
+  expect(screen.queryByText(closedSetup.message)).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "Check status" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Open creation form" })).not.toBeInTheDocument();
+});
+
+it("blocks starting organization setup when a foreign request enters an invalidated cache before render", async () => {
+  mockGet.mockResolvedValue(configuration(null));
+  const view = setup(undefined, "org-a");
+  const start = await screen.findByRole("button", { name: "Continue in Telegram" });
+  act(() => {
+    view.client.setQueryData(["telegram-new", mockActor.id, undefined, undefined], configuration(request));
+    void view.client.invalidateQueries({ queryKey: ["telegram-new"], refetchType: "none" });
+    fireEvent.click(start);
+  });
+  expect(window.open).not.toHaveBeenCalled();
+  expect(mockPost).not.toHaveBeenCalled();
+});
+
+it.each(["cancel", "connect"])("permits %s on a matching organization request while recovery configuration is invalidated", async (action) => {
+  const owned = { ...ready, owner_user_id: "org-a", auto_connect: false };
+  mockGet.mockResolvedValue(configuration(owned));
+  mockDelete.mockResolvedValue(undefined);
+  mockPost.mockResolvedValue({ ...owned, status: "connected", channel_bot_id: "saved-bot" });
+  const view = setup(undefined, "org-a");
+  const button = await screen.findByRole("button", { name: action === "cancel" ? "Cancel setup" : "Finish saved connection" });
+  act(() => {
+    void view.client.invalidateQueries({ queryKey: ["telegram-new"], refetchType: "none" });
+    fireEvent.click(button);
+  });
+  if (action === "cancel") {
+    await waitFor(() => expect(mockDelete).toHaveBeenCalledWith(`/channel-bots/telegram-new/requests/${request.id}`));
+    await waitFor(() => expect(view.onCancelled).toHaveBeenCalledOnce());
+  } else {
+    await waitFor(() => expect(mockPost).toHaveBeenCalledWith(`/channel-bots/telegram-new/requests/${request.id}/connect`, {
+      telegram_bot_id: owned.telegram_bot_id, revision: owned.revision,
+    }));
+    await waitFor(() => expect(view.onConnected).toHaveBeenCalledWith("saved-bot", owned.bot_username));
+  }
+});
 
 it.each(["polled notice", "returned notice", "returned refusal", "failed refresh", "different request", "polled destination", "returned destination", "returned request", "returned revision", "returned expiry", "returned status"])(
   "suppresses an outstanding creation form after %s",

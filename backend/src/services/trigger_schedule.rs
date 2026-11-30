@@ -160,32 +160,33 @@ pub async fn indexes(db: &Database) -> mongodb::error::Result<()> {
     Ok(())
 }
 
-/// The only discovery query in a tick. Both the predicate and projection are
-/// covered by trigger_work_due; fetching/mutating a claimed document follows.
+const SCHEDULE_BATCH: u32 = 100;
+const GROUP_TASK_BATCH: u32 = 32;
+
+pub(crate) fn due_pipeline(now: DateTime<Utc>) -> Vec<Document> {
+    let cutoff = date(now);
+    vec![
+        doc! { "$match": { "at": { "$lte": cutoff } } },
+        doc! { "$sort": { "at": 1, "_id": 1 } },
+        doc! { "$limit": SCHEDULE_BATCH },
+        doc! { "$project": { "_id": 1, "at": 1 } },
+        // A separate due key keeps group tasks invisible to older workers.
+        doc! { "$unionWith": { "coll": WORK, "pipeline": [
+            { "$match": { GROUP_TASK_AT: { "$type": "date", "$lte": cutoff } } },
+            { "$sort": { GROUP_TASK_AT: 1, "_id": 1 } },
+            { "$limit": GROUP_TASK_BATCH },
+            { "$project": { "_id": 1, GROUP_TASK_AT: 1 } },
+        ] } },
+    ]
+}
+
 pub async fn due(db: &Database, now: DateTime<Utc>) -> AppResult<Vec<Document>> {
     Ok(db
         .collection::<Document>(WORK)
-        .find(doc! { "at": {"$lte":date(now)} })
-        .projection(doc! { "_id": 1, "at": 1 })
-        .sort(doc! { "at": 1, "_id": 1 })
-        .limit(100)
+        .aggregate(due_pipeline(now))
         .hint(mongodb::options::Hint::Name("trigger_work_due".into()))
-        .await?
-        .try_collect()
-        .await?)
-}
-
-/// Group tasks use a separate due key so older replicas skip their jobs.
-pub(crate) async fn due_group_tasks(db: &Database, now: DateTime<Utc>) -> AppResult<Vec<Document>> {
-    Ok(db
-        .collection::<Document>(WORK)
-        .find(doc! { GROUP_TASK_AT: {"$type": "date", "$lte": date(now)} })
-        .projection(doc! { "_id": 1, GROUP_TASK_AT: 1 })
-        .sort(doc! { GROUP_TASK_AT: 1, "_id": 1 })
-        .limit(32)
-        .hint(mongodb::options::Hint::Name(
-            "trigger_group_task_due".into(),
-        ))
+        // Leave room to exhaust the cursor even when both queues fill their batch.
+        .batch_size(SCHEDULE_BATCH + GROUP_TASK_BATCH + 1)
         .await?
         .try_collect()
         .await?)
@@ -327,6 +328,13 @@ pub async fn set_schedule_job(
 
 pub fn new_run(trigger: &Trigger, at: DateTime<Utc>, deadline: DateTime<Utc>) -> TriggerRun {
     TriggerRun {
+        source: Some(trigger.source),
+        configured_agent_id: match &trigger.delivery {
+            crate::models::trigger::TriggerDelivery::Assistant { agent_id, .. } => {
+                Some(agent_id.clone())
+            }
+            _ => None,
+        },
         org_specialist_owner_id: None,
         member_use: Default::default(),
         coordinator: None,
@@ -1195,6 +1203,11 @@ pub async fn audit(db: &Database, owner: &str, event: &str, metadata: Document) 
     .await;
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_BUDGET_NOW: DateTime<Utc>;
+}
+
 /// Debit one automation admission while committing its owned turn.
 pub(crate) async fn charge_owner_budget_in_session(
     db: &Database,
@@ -1202,6 +1215,8 @@ pub(crate) async fn charge_owner_budget_in_session(
     now: DateTime<Utc>,
     session: &mut ClientSession,
 ) -> AppResult<()> {
+    #[cfg(test)]
+    let now = TEST_BUDGET_NOW.try_with(|at| *at).unwrap_or(now);
     let settings = db
         .collection::<crate::models::assistant_settings::AssistantSettings>(
             crate::models::assistant_settings::COLLECTION_NAME,
