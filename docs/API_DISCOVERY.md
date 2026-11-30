@@ -191,6 +191,128 @@ separate `assistant:attachment-writes` gate. Confirmed binary files captured wit
 byte and memory limits return compact file handles in owner turns without a flag.
 Textual candidates and unavailable capture preserve the legacy response reader.
 
+### Archive one Zoho Mail attachment in Lark Drive
+
+In a live personal NyxBot turn, `nyx__archive_zoho_attachment` takes a closed
+`selection` of the seven IDs below. Tool listing, search, direct calls and
+`nyx__call_tool` use the same contract. A human action card displays the exact
+selection, filename and size in every access mode. After Allow, retry with the
+same selection and its `acknowledgement_id`. The card binds the stored review
+and both credential bindings. NyxBot receives the status and successful file
+token. Denial, a stopped turn and changed authority prevent dispatch.
+
+The mandatory archive card preserves ordinary personal service approval policy.
+With the absent/default Writes-only preference in Nyxmode, Allow on that card
+can be followed by separate ordinary approvals for Lark `upload_prepare` and
+`upload_all`. Each request evaluates its own policy once through the normal
+proxy pipeline. Explicit deny effects, grants and live user/turn gates still
+apply; both selected legs recheck current Deny rules at egress, including a
+Deny installed while a POST waits for its owner. The archive card does not
+bypass them. First-party session execution
+keeps its ordinary personal approval semantics.
+
+Archive action cards carry `confirmation.mandatory: "zoho_lark_archive"` and
+remain visible and decidable in Full access. Full-access retirement preserves
+these cards, including legacy archive cards identified by their exact tool
+name. The card explains that archiving the attachment requires the owner's
+confirmation in Full access. Normal expiry and one-use consumption still apply. The owner uses the
+card's existing full-review and Allow controls; agent, voice and chat-reply
+decisions cannot approve the archive card. Clients load the updated frontend
+to apply this classification; an already loaded older bundle needs a refresh.
+
+A first-party user runs `nyxid service archive-zoho-attachment --help` for the
+required selectors. Supply the two personal service connection IDs shown by
+`nyxid keys`, the Zoho account, folder, message and attachment IDs, and the
+Lark Drive folder token. The CLI displays the exact source, filename, byte
+count and destination for confirmation. The terminal review is separate from
+standard output, which carries the status and, on success, the Drive file token.
+
+`POST /api/v1/zoho-lark-transfers/review` checks the two selected connections
+and provider metadata. The response binds a short-lived confirmation to those
+resources and their credential bindings. `POST /api/v1/zoho-lark-transfers/{id}/confirm`
+accepts only the confirmation. After approval the server rechecks the source
+and folder, reads bounded bytes into private memory and uploads the original
+file to the selected Drive folder. No operation exposes those bytes, a
+download URL, a chat attachment or a readable temporary handle.
+
+The helper supports personal `api-zoho-mail` and `api-lark` connections. It
+uses the selected message's attachment metadata and content APIs. Lark's
+metadata-only upload preparation checks edit access to the selected folder.
+The file upload uses `/drive/v1/files/upload_all`, parent type `explorer` and
+the exact folder token. The attachment must fit both Lark's 20 MiB single-file
+limit and the configured proxy request limit including multipart framing.
+The selected node must be online and support signed HTTP v2. The node loads its
+operator-managed credential from the service's slug slot and applies the local
+destination policy. The transfer uses the same logical node across replicas and
+reconnects.
+
+One durable intent per owner and provider resource serializes the external
+write. Its unique key includes the authorized Zoho regional API base, account,
+message and attachment IDs, and the authorized Lark API base and absolute
+folder token. Zoho folder ID addresses and re-authorizes the selected message;
+it does not define the duplicate key. A moved message must still pass fresh
+metadata verification at the selected folder. Regional hosts and different
+accounts/resources remain independent, even when numeric IDs coincide. Lark
+[defines each folder token as its unique identifier](https://open.larksuite.com/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/files/guide/introduction);
+the relative `root` alias is refused. No profile lookup or extra profile OAuth
+permission is required. Provider behavior for moving a selected message is
+part of restricted live acceptance.
+
+Connection aliases, deletion/re-addition and credential epoch rotation do not
+create a second intent for the same proved resource. Every review still binds
+all seven selectors and both current credential bindings. Changing a pending
+selection rotates its confirmation. Concurrent aliases share the same unique
+resource mutex; an active attempt retains its exact reviewed connections and
+node, and cannot adopt another alias's approval. Successful and uncertain
+replays require fresh authorized source and destination metadata, including
+when confirming a duplicate or waiting for an active attempt. The server never
+returns a historical token merely from a transfer ID or an unproved route.
+
+Human approval waits retain a renewable preparing admission while the caller
+and active turn remain live. The three-minute dispatch lease begins only at
+the final direct HTTP send or signed node dispatch barrier, after request
+preparation and live authority checks. A proven failure, denial, expiry or
+credential-target refusal before a possible send expires that confirmation
+and permits a fresh owner review. Cancellation, Stop and live authority checks
+remain effective during waiting. A crash or failure after possible dispatch
+preserves uncertainty; it never permits blind resend. A successful
+acknowledgement stores the provider file token. A lost acknowledgement or
+interrupted dispatch with no durable provider identity reports `uncertain`.
+A filename match does not resolve it.
+
+The fixed Lark Upload All POST uses a fresh client with automatic retries,
+connection reuse and redirects disabled on both direct and signed-node paths.
+The backend retains its checked DNS, TLS and no-proxy destination policy. The
+node retains its existing local TLS trust and proxy configuration. Metadata
+reads, upload preparation and ordinary proxy clients keep their existing
+transport policies. Only a direct first-hop transport error classified as a
+connect failure proves that no upload body was sent and releases the
+confirmation. REST returns HTTP 503 with `error: "lark_transfer_unavailable"`,
+`error_code: 13500` and the fixed message "Lark Drive is temporarily unavailable.
+No file was uploaded. Review the transfer again before retrying." NyxBot returns
+a tool error with the same key and message; a fresh identical selection can
+obtain a new owner card. This temporary provider refusal contains no host, IP
+or transport detail and is excluded from internal proxy-fault accounting.
+Other transport failures, timeouts without that proof,
+disconnects after the body and uncertain provider responses keep the write
+fence. Node transport errors retain their existing conservative classification.
+
+Released installations have no older archive writer and require no rollout
+acknowledgement. An installation that ran an earlier unreleased draft stops
+and drains those draft writers before executing this resource-key protocol;
+older draft writers do not participate in its alias mutex. Matching historical
+rows without provider namespace proof refuse before provider access unless
+`ZOHO_LARK_TRANSFER_PRERELEASE_DRAINED=true` acknowledges that drain. The
+server then requires the exact historical selection and unchanged credential
+bindings plus fresh matching metadata to adopt a row. Unknown realms, changed
+historical bindings and duplicate legacy groups remain conflicts without an
+upload or receipt disclosure; acknowledgement does not select a winning token.
+The nonunique raw-resource lookup covers legacy `scope_key` rows in every state,
+including success, uncertainty and dispatching, across mailbox folders. Proven
+distinct modern realms coexist. The final wire guard also checks for matching
+ambiguous legacy history. Existing owner erasure and the metadata-only export
+projection apply to these internal resource identity fields.
+
 The Lark/Feishu `bitable_media_upload` operation has a separate live-chat
 capability. It appears in MCP `tools/list`, search and `nyx__call_tool` only for
 owner chat keys with `assistant:attachment-writes` enabled (default off). Both

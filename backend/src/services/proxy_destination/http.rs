@@ -151,6 +151,18 @@ impl Clients {
         .cloned()
     }
 
+    pub(crate) fn single_attempt(&self) -> AppResult<Client> {
+        // Retain the checked resolver and destination policy, with a fresh
+        // transport so a connect error cannot follow an earlier wire attempt.
+        self.get(&OnceLock::new(), Duration::from_secs(10), |builder| {
+            builder
+                .retry(reqwest::retry::never())
+                .pool_max_idle_per_host(0)
+                .build()
+        })
+        .cloned()
+    }
+
     pub(crate) fn media(&self) -> AppResult<Client> {
         self.get(&self.media, Duration::from_secs(10), |builder| {
             builder.timeout(Duration::from_secs(30)).build()

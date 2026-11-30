@@ -299,9 +299,21 @@ async fn execute_proxy_request_inner(
         .await;
         return;
     }
+    let fixed_transfer = request["target_id"].as_str() == Some("nyxid:zoho-lark-transfer");
+    let zoho_transfer = fixed_transfer && is_zoho_transfer_read(request, base_url);
+    if fixed_transfer && !zoho_transfer && !is_lark_transfer_request(request, base_url) {
+        metrics.record_error();
+        let _ = send_ws_message(tx, destination_refusal(request_id)).await;
+        return;
+    }
     if target_selected
         && !cred.header().is_some_and(|(name, value)| {
-            name.eq_ignore_ascii_case("Authorization") && value.starts_with("Bearer ")
+            name.eq_ignore_ascii_case("Authorization")
+                && if zoho_transfer {
+                    value.starts_with("Zoho-oauthtoken ")
+                } else {
+                    value.starts_with("Bearer ")
+                }
         })
     {
         metrics.record_error();
@@ -460,7 +472,11 @@ async fn execute_proxy_request_inner(
     let method = reqwest::Method::from_bytes(method_str.as_bytes()).unwrap_or(reqwest::Method::GET);
     let destination_client;
     let http_client = if target_selected || upload.as_ref().is_some_and(|upload| upload.git()) {
-        destination_client = match target_http_client() {
+        destination_client = match target_http_client(
+            fixed_transfer
+                && method_str == "POST"
+                && path == "/open-apis/drive/v1/files/upload_all",
+        ) {
             Ok(client) => client,
             Err(error) => {
                 let _ = send_ws_message(
@@ -653,7 +669,8 @@ async fn execute_proxy_request_inner(
                 }
             }
             let status = response.status().as_u16();
-            let is_streaming = streamed_request || should_stream_response(&response, status);
+            let is_streaming =
+                fixed_transfer || streamed_request || should_stream_response(&response, status);
 
             if is_streaming {
                 stream_proxy_response(
@@ -711,30 +728,120 @@ async fn execute_proxy_request_inner(
     }
 }
 
+fn is_zoho_transfer_read(request: &serde_json::Value, origin: &str) -> bool {
+    if !matches!(
+        origin,
+        "https://mail.zoho.com"
+            | "https://mail.zoho.eu"
+            | "https://mail.zoho.in"
+            | "https://mail.zoho.com.au"
+            | "https://mail.zoho.jp"
+            | "https://mail.zohocloud.ca"
+            | "https://mail.zoho.sa"
+            | "https://mail.zoho.com.cn"
+    ) || request["method"].as_str() != Some("GET")
+        || !request["query"].is_null()
+    {
+        return false;
+    }
+    let Some(path) = request["path"].as_str() else {
+        return false;
+    };
+    let segments: Vec<&str> = path.split('/').collect();
+    let id = |segment: &str| {
+        segment
+            .parse::<u64>()
+            .is_ok_and(|value| value > 0 && value.to_string() == segment)
+    };
+    match segments.as_slice() {
+        [
+            "",
+            "api",
+            "accounts",
+            account,
+            "folders",
+            folder,
+            "messages",
+            message,
+            "attachmentinfo",
+        ] => [account, folder, message]
+            .into_iter()
+            .all(|segment| id(segment)),
+        [
+            "",
+            "api",
+            "accounts",
+            account,
+            "folders",
+            folder,
+            "messages",
+            message,
+            "attachments",
+            attachment,
+        ] => [account, folder, message, attachment]
+            .into_iter()
+            .all(|segment| id(segment)),
+        _ => false,
+    }
+}
+
+fn is_lark_transfer_request(request: &serde_json::Value, origin: &str) -> bool {
+    origin == "https://open.larksuite.com"
+        && match (request["method"].as_str(), request["path"].as_str()) {
+            (Some("GET"), Some("/open-apis/drive/v1/files")) => true,
+            (
+                Some("POST"),
+                Some(
+                    "/open-apis/drive/v1/files/upload_prepare"
+                    | "/open-apis/drive/v1/files/upload_all",
+                ),
+            ) => request["query"].is_null(),
+            _ => false,
+        }
+}
+
 #[cfg(any(test, feature = "node-proxy-test"))]
 tokio::task_local! { pub static TARGET_HTTP_CLIENT_BUILDER: std::sync::Arc<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>; }
 
-fn target_http_client() -> std::result::Result<Client, String> {
+fn target_http_client(fixed_upload: bool) -> std::result::Result<Client, String> {
     #[cfg(any(test, feature = "node-proxy-test"))]
     if let Ok(builder) = TARGET_HTTP_CLIENT_BUILDER.try_with(|build| build()) {
-        return Ok(build_target_http_client(builder));
+        return build_target_http_client(builder, fixed_upload).map_err(|e| e.to_string());
+    }
+    if fixed_upload {
+        return crate::tls::client_builder()
+            .map_err(|e| e.to_string())
+            .and_then(|builder| {
+                build_target_http_client(builder, true).map_err(|e| e.to_string())
+            });
     }
     static CLIENT: std::sync::LazyLock<std::result::Result<Client, String>> =
         std::sync::LazyLock::new(|| {
             crate::tls::client_builder()
-                .map(build_target_http_client)
                 .map_err(|e| e.to_string())
+                .and_then(|builder| {
+                    build_target_http_client(builder, false).map_err(|e| e.to_string())
+                })
         });
     CLIENT.clone()
 }
 
-fn build_target_http_client(builder: reqwest::ClientBuilder) -> Client {
+fn build_target_http_client(
+    builder: reqwest::ClientBuilder,
+    fixed_upload: bool,
+) -> std::result::Result<Client, reqwest::Error> {
+    let builder = if fixed_upload {
+        builder
+            .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(0)
+    } else {
+        builder
+    };
     builder
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(10))
         .pool_idle_timeout(std::time::Duration::from_secs(90))
         .build()
-        .expect("target HTTP client")
 }
 
 // reqwest evaluates its client-wide redirect policy while polling the individual request.

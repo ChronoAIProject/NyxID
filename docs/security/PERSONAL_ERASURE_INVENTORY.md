@@ -234,10 +234,16 @@ per-effect reconciliation disclosure.
 ### Upgrade compatibility and repair cadence
 
 An in-flight job whose `local_inventory` checkpoint was completed by an older
-binary re-runs that domain when `local_inventory_revision` is below 6, before
-continuing to source cleanup. This binary stamps the current revision when its
-local-inventory checkpoint completes; its newly completed jobs need no repair
-scan.
+binary re-runs that domain when `local_inventory_revision` is below the
+effective current revision, before continuing to source cleanup. This binary
+stamps the current revision when its local-inventory checkpoint completes; its
+newly completed jobs need no repair scan.
+
+The base local inventory revision is 6 and includes personal group tasks.
+The effective revision is 7. It adds one to the base revision for
+personal `zoho_lark_transfers` receipts. Completed jobs below that revision
+receive local inventory repair under their surviving admission barrier;
+removal of a receipt leaves the external Drive file with its owner.
 
 Each worker scans for old completed jobs immediately on process start. Finding
 a candidate keeps the one-second scan cadence; finding none pauses only this
@@ -590,6 +596,7 @@ backend/src/models/user_provider_credentials.rs: COLLECTION_NAME=user_provider_c
 backend/src/models/user_provider_token.rs: COLLECTION_NAME=user_provider_tokens | credential_user_id, user_id
 backend/src/models/user_service.rs: COLLECTION_NAME=user_services | created_by, identity_include_email, identity_include_user_id, user_id
 backend/src/models/user_service_connection.rs: COLLECTION_NAME=user_service_connections | user_id
+backend/src/models/zoho_lark_transfer.rs: COLLECTION_NAME=zoho_lark_transfers | user_id
 ```
 
 Targeted organization invitations expire after 24 hours. The local inventory deletes pending invitations for the departing issuer or target user ID. The export includes the existing metadata projection for invitations the account redeemed.
@@ -890,7 +897,7 @@ exports still retain their query timeouts and report unavailable subsections.
 ## Crash diagnostics collections
 
 `client_error_reports` is owner-linked by `user_id` and is deleted by the local
-personal-erasure inventory. Revision 5 reopens revision-4 and earlier local
+personal-erasure inventory. The effective current revision reopens older local
 checkpoints, including completed jobs, to remove these reports. Admission uses
 the existing owner erasure barrier.
 `client_error_report_counters` contains only anonymous hourly platform/outcome

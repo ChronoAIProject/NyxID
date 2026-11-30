@@ -3434,6 +3434,14 @@ pub static ENTRIES: &[Entry] = &[
         export_selector: ExportSelector::Person("_id"),
         why: "users is cleaned by the source lifecycle, which applies the domain-specific external-effect and ownership fences.",
     },
+    Entry {
+        collection: "zoho_lark_transfers",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("account"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "zoho_lark_transfers holds personal archive consent and receipts. Owner erasure removes local records while leaving external Drive files with their owner.",
+    },
 ];
 
 pub fn entries() -> &'static [Entry] {

@@ -145,6 +145,41 @@ And a new **delivery**:
   dedup claims and payload limits. Event payloads are never persisted beyond
   what the turn transcript naturally stores (existing ADR-013 rules).
 
+#### Context across scheduled runs
+
+Use `new` for a recurring report that reads its sources afresh, such as a daily
+inbox digest. Each occurrence gets its own conversation, transcript, checkpoint
+and live session. Its first request contains the current instructions, agent
+memory notes and this run's input. It contains no previous run's recap.
+A retry or continuation of that same occurrence keeps its assigned thread.
+
+Use `dedicated` when the next run needs to build on the last one. While the
+session binding is valid, NyxID sends the saved conversation ID and the new
+input. NyxAgent resumes the session with earlier exchanges already in context.
+The transcript grows, and the input used for inference can grow with it. NyxID
+sets no schedule-specific compaction threshold or periodic reset. NyxAgent
+manages compaction within the live session.
+
+A lost session, changed stable instructions (including the specialist's role),
+model or credential change, Stop, or a failure that discards the session starts
+a fresh session on the same thread. NyxID supplies current instructions and a
+bounded recap of that thread. For the owner this includes the latest checkpoint
+(goal, action outcomes and output excerpt), earlier owner requests, recent
+messages and attachment references. The checkpoint and recap together use at
+most 16 KiB. Current agent memory notes accompany the first request of each
+owner turn and fresh-session recovery. Editing memory alone keeps an established
+instruction binding. **Reset context** on an idle thread clears the live session
+and checkpoint. The next run skips the recap. Its transcript and agent memory
+notes remain available. [Working context and recovery](chat/08-nyxagent-engine.md#turn-diagnostics-and-context-continuity)
+
+Open **Working context** in the conversation to see how many characters NyxID
+has contributed to the current session through the last settled turn. The count
+includes initial instructions (and any recovery recap) once and the text inputs
+sent on accepted requests. It excludes image data, generated replies, internal
+tool results and the effects of upstream compaction. Billing uses measured
+tokens. An unbound session shows zero. A session whose earlier inputs were
+never counted shows an unavailable length.
+
 ### Notification result delivery
 
 `deliver_to: {"type":"notification"}` selects **mobile push (FCM/APNs)**.
