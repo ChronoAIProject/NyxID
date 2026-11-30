@@ -1149,15 +1149,33 @@ async fn exercise_provider_routes() {
         }
         vendor.denied_source.store(false, Ordering::SeqCst);
         vendor.denied_destination.store(false, Ordering::SeqCst);
-        if let Some(((_, executor, server), tls_server)) = node {
-            if folder == "folder_node" {
-                executor.await.unwrap();
-            } else {
-                executor.abort();
+        if matches!(result, "final_source_denied" | "final_destination_denied") {
+            if let Some(((node_id, _, _), _)) = &node {
+                let connection = services
+                    .find_one(doc! {"_id":&destination})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(connection.node_id.as_deref(), Some(node_id.as_str()));
+                assert_eq!(
+                    vendor.node_dispatches.load(Ordering::SeqCst) - node_dispatches_before,
+                    2
+                );
             }
+            let (status, fresh) = http_call(&router, &token, "/api/v1/zoho-lark-transfers/review", json!({
+                "source_connection_id":source, "account_id":"1", "folder_id":"2", "message_id":"3", "attachment_id":"4",
+                "destination_connection_id":destination, "destination_folder_token":folder,
+            })).await;
+            assert_eq!(status, StatusCode::OK, "{fresh}");
+            assert_eq!(fresh["status"], "confirmation_required");
+            assert_ne!(fresh["confirmation"], review["confirmation"]);
+            assert_eq!(vendor.uploads.lock().unwrap().len(), uploads_before);
+        }
+        if let Some(((_, executor, server), tls_server)) = node {
+            executor.await.unwrap();
             assert_eq!(
                 vendor.node_dispatches.load(Ordering::SeqCst) - node_dispatches_before,
-                if folder == "folder_node" { 3 } else { 2 }
+                3
             );
             server.abort();
             tls_server.abort();
@@ -1196,16 +1214,6 @@ async fn exercise_provider_routes() {
                 .await
                 .unwrap();
             vendor.source_node.store(false, Ordering::SeqCst);
-        }
-        if matches!(result, "final_source_denied" | "final_destination_denied") {
-            let (status, fresh) = http_call(&router, &token, "/api/v1/zoho-lark-transfers/review", json!({
-                "source_connection_id":source, "account_id":"1", "folder_id":"2", "message_id":"3", "attachment_id":"4",
-                "destination_connection_id":destination, "destination_folder_token":folder,
-            })).await;
-            assert_eq!(status, StatusCode::OK, "{fresh}");
-            assert_eq!(fresh["status"], "confirmation_required");
-            assert_ne!(fresh["confirmation"], review["confirmation"]);
-            assert_eq!(vendor.uploads.lock().unwrap().len(), uploads_before);
         }
     }
     assert_eq!(
