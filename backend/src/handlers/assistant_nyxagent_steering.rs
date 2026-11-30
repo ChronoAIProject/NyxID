@@ -40,7 +40,7 @@ pub(super) async fn upstream_capabilities(
     let Ok(authority) = crate::services::assistant_nyxagent_runtime::owner_context(row) else {
         return Value::Null;
     };
-    let egress = http_egress(state.clone(), auth.clone());
+    let egress = turn_http_egress(row, state.clone(), auth.clone());
     crate::services::assistant_nyxagent_runtime::upstream_capabilities(
         state,
         egress.as_ref(),

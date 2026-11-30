@@ -965,6 +965,7 @@ async fn unscoped_services_keep_guest_and_webhook_limits_on_raw_routes() {
     let guest = as_chat(
         crate::services::assistant_acknowledgement_service::ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,
@@ -1020,6 +1021,7 @@ async fn unscoped_services_keep_guest_and_webhook_limits_on_raw_routes() {
     let webhook = as_chat(
         crate::services::assistant_acknowledgement_service::ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,

@@ -30,6 +30,8 @@ pub(super) fn meter(owner: &str, quantity: i64) -> UsageMeterRow {
         actor_user_id: owner.to_string(),
         api_key_id: None,
         assistant_source: None,
+        turn_usage: None,
+        requested_model_label: None,
         user_service_id: None,
         service_id: Some("service".into()),
         service_slug: Some("llm-test".into()),
@@ -76,6 +78,7 @@ async fn read_usage(state: &crate::AppState, actor: &str) -> BillingUsageRespons
             job_id: None,
             period: None,
             bucket: None,
+            ..Default::default()
         }),
     )
     .await
@@ -1042,6 +1045,7 @@ async fn day_buckets_split_usage_by_utc_day_without_changing_totals() {
             job_id: None,
             period: Some("7d".into()),
             bucket: Some("day".into()),
+            ..Default::default()
         }),
     )
     .await
@@ -1072,6 +1076,7 @@ async fn day_buckets_split_usage_by_utc_day_without_changing_totals() {
             job_id: None,
             period: None,
             bucket: Some("hour".into()),
+            ..Default::default()
         }),
     )
     .await;
@@ -1181,6 +1186,7 @@ async fn machine_job_usage_filters_are_applied_before_totals_and_keep_owner_scop
                 bucket: None,
                 machine_id: Some(machine.clone()),
                 job_id: job_filter.clone(),
+                ..Default::default()
             }),
         )
         .await
@@ -1207,6 +1213,7 @@ async fn machine_job_usage_filters_are_applied_before_totals_and_keep_owner_scop
                 bucket: None,
                 machine_id: Some("not-a-uuid".into()),
                 job_id: None,
+                ..Default::default()
             })
         )
         .await
@@ -1256,6 +1263,7 @@ async fn long_usage_matches_raw_and_daily_rollup_and_survives_raw_expiry() {
             job_id: None,
             period: Some("90d".into()),
             bucket: None,
+            ..Default::default()
         }),
     )
     .await
@@ -1271,6 +1279,7 @@ async fn long_usage_matches_raw_and_daily_rollup_and_survives_raw_expiry() {
             job_id: None,
             period: Some("all".into()),
             bucket: None,
+            ..Default::default()
         }),
     )
     .await
@@ -1374,6 +1383,7 @@ async fn long_usage_matches_raw_and_daily_rollup_and_survives_raw_expiry() {
             job_id: None,
             period: Some("90d".into()),
             bucket: None,
+            ..Default::default()
         }),
     )
     .await;
@@ -1507,6 +1517,7 @@ async fn long_usage_rollup_parity_preserves_funding_tokens_and_unknowns() {
             job_id: None,
             period: Some("90d".into()),
             bucket: None,
+            ..Default::default()
         }),
     )
     .await
@@ -1553,11 +1564,37 @@ async fn long_usage_rollup_parity_preserves_funding_tokens_and_unknowns() {
             job_id: None,
             period: Some("90d".into()),
             bucket: None,
+            ..Default::default()
         }),
     )
     .await
     .unwrap()
     .0;
+
+    let hour = crate::services::billing::usage_rollup::hour(old);
+    let historical = |from: chrono::DateTime<Utc>| {
+        billing::get_usage(
+            State(state.clone()),
+            test_auth_user(&owner),
+            Query(UsageQuery {
+                from: Some(from.to_rfc3339()),
+                to: Some((hour + chrono::Duration::hours(1)).to_rfc3339()),
+                group_by: Some("day".into()),
+                ..Default::default()
+            }),
+        )
+    };
+    let hourly = historical(hour).await.unwrap().0;
+    assert_eq!(
+        hourly.totals.estimated_credits,
+        rollup_answer.totals.estimated_credits
+    );
+    assert_eq!(hourly.totals.quantity, rollup_answer.totals.quantity);
+    assert!(hourly.rows.iter().all(|r| r.model_label.is_none()));
+    assert!(matches!(
+        historical(hour + chrono::Duration::minutes(1)).await,
+        Err(crate::errors::AppError::ValidationError(_))
+    ));
 
     let numeric = |answer: &BillingUsageResponse| {
         let mut rows = answer
@@ -1650,6 +1687,7 @@ async fn long_usage_rollup_parity_preserves_funding_tokens_and_unknowns() {
                 job_id: None,
                 period: Some("90d".into()),
                 bucket: None,
+                ..Default::default()
             }),
         )
     };
@@ -1735,6 +1773,7 @@ async fn long_usage_active_fold_and_handover_preserve_rows() {
                 job_id: None,
                 period: Some("90d".into()),
                 bucket: None,
+                ..Default::default()
             }),
         )
     };
@@ -1833,4 +1872,199 @@ async fn long_usage_active_fold_and_handover_preserve_rows() {
         2
     );
     db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_turn_usage_reconciles_exact_cost_and_counts_primary_model_calls_once() {
+    let Some(db) = connect_test_database("billing_owner_turn_usage").await else {
+        return;
+    };
+    let owner = insert_owner(&db).await;
+    let state = billing_route_state(db.clone(), Arc::new(FakeLago::default()), 0);
+    let at = bson::DateTime::now().to_chrono() - chrono::Duration::hours(1);
+    let end = at + chrono::Duration::minutes(1);
+    let identity = crate::models::usage_meter::TurnUsageIdentity {
+        conversation_id: "thread".into(),
+        turn_id: "turn".into(),
+        agent_id: Some("agent".into()),
+        model_label: Some("research".into()),
+        run_id: Some("run".into()),
+    };
+    db.collection::<bson::Document>("trigger_runs")
+        .insert_one(doc! {"_id":"run","user_id":&owner,"trigger_id":"scheduled-task"})
+        .await
+        .unwrap();
+    for (source, primary, actor, date) in [
+        ("model", true, owner.as_str(), at),
+        ("model", false, &owner, at),
+        ("tool", true, &owner, at),
+        ("orchestration", true, &owner, at),
+        ("model", true, &owner, end),
+        ("model", true, "different-owner", at),
+    ] {
+        let mut row = meter(actor, 3);
+        row.created_at = date;
+        if primary {
+            row.transaction_id = format!("{}:platform", row.billing_request_id);
+        }
+        row.model = Some("private-pricing-identifier".into());
+        row.reported_model = Some("private-response-identifier".into());
+        row.turn_usage = Some(Box::new(identity.clone()));
+        row.assistant_source = Some(source.into());
+        row.token_breakdown = Some(crate::models::service_billing::TokenBreakdown {
+            prompt_tokens: 10,
+            cached_tokens: 3,
+            completion_tokens: 2,
+            cache_creation_tokens: 0,
+        });
+        row.funding = Some(UsageFunding {
+            settled: true,
+            total_charge: Some(Credits::from_pico(1).unwrap()),
+            wallet_funded: Some(Credits::from_pico(1).unwrap()),
+            ..Default::default()
+        });
+        db.collection::<UsageMeterRow>(USAGE_METER)
+            .insert_one(row)
+            .await
+            .unwrap();
+    }
+    let read = |group: Option<&str>| {
+        billing::get_usage(
+            State(state.clone()),
+            test_auth_user(&owner),
+            Query(UsageQuery {
+                from: Some(at.to_rfc3339()),
+                to: Some(end.to_rfc3339()),
+                group_by: group.map(str::to_owned),
+                ..Default::default()
+            }),
+        )
+    };
+    let flat = read(None).await.unwrap().0;
+    let grouped = read(Some("turn,day,trigger")).await.unwrap().0;
+    assert_eq!(
+        grouped.totals.estimated_credits,
+        flat.totals.estimated_credits
+    );
+    let doc = serde_json::to_value(grouped).unwrap();
+    assert!(!doc.to_string().contains("private-"));
+    let groups = doc["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    let g = &groups[0];
+    assert_eq!(g["conversation_id"], "thread");
+    assert_eq!(g["trigger_id"], "scheduled-task");
+    assert_eq!(g["agent_id"], "agent");
+    assert_eq!(g["model_label"], "research");
+    assert_eq!(g["model_calls"], 1);
+    assert_eq!(g["input_tokens"], 10);
+    assert_eq!(g["cached_tokens"], 3);
+    assert_eq!(g["output_tokens"], 2);
+    assert_eq!(g["tool_calls_by_service"]["llm-test"], 1);
+    assert_eq!(
+        g["credits"],
+        serde_json::to_value(Credits::from_pico(4).unwrap()).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn owner_model_label_requires_recorded_selection_even_on_a_tariff_meter() {
+    let Some(db) = connect_test_database("billing_owner_model_selection").await else {
+        return;
+    };
+    let owner = insert_owner(&db).await;
+    let state = billing_route_state(db.clone(), Arc::new(FakeLago::default()), 0);
+    for selected in [None, Some("owner-choice")] {
+        let mut row = meter(&owner, 1);
+        row.assistant_source = Some("other".into());
+        row.requested_model_label = selected.map(str::to_owned);
+        let mut stored = bson::to_document(&row).unwrap();
+        stored.insert("model_tariff", doc! { "public_model": "pricing-only" });
+        db.collection::<bson::Document>(USAGE_METER)
+            .insert_one(stored)
+            .await
+            .unwrap();
+    }
+    let response = read_usage(&state, &owner).await;
+    assert_eq!(response.rows.len(), 2);
+    let mut labels = response
+        .rows
+        .iter()
+        .map(|r| r.model_label.as_deref())
+        .collect::<Vec<_>>();
+    labels.sort();
+    assert_eq!(labels, [None, Some("owner-choice")]);
+    assert!(
+        !serde_json::to_string(&response)
+            .unwrap()
+            .contains("pricing-only")
+    );
+}
+
+#[tokio::test]
+async fn weekly_work_export_deduplicates_turns_and_excludes_other_accounts_and_content() {
+    let Some(db) = connect_test_database("billing_owner_work_export").await else {
+        return;
+    };
+    let at = bson::DateTime::now();
+    let from = at.to_chrono();
+    let to = from + chrono::Duration::days(7);
+    let chats = db.collection::<bson::Document>("assistant_conversations");
+    chats
+        .insert_one(doc! {"_id":"thread","user_id":"owner","agent_id":"agent"})
+        .await
+        .unwrap();
+    for (id, actor, turn, status, automation) in [
+        ("a", "owner", "chat", "completed", false),
+        ("b", "owner", "chat", "cancelled", false),
+        ("c", "owner", "child", "completed", true),
+        ("d", "other", "private", "completed", false),
+    ] {
+        let mut row = doc! {"_id":id,"user_id":actor,"role":"assistant","status":status,"conversation_id":"thread","turn_id":turn,
+        "turn_metadata":{"work":{"settled_at":at}},"text":"private-content"};
+        if automation {
+            row.insert("automation_work", doc! {"run_id":"run"});
+        }
+        db.collection::<bson::Document>("assistant_messages")
+            .insert_one(row)
+            .await
+            .unwrap();
+    }
+    for (id, source, outcome, date) in [
+        ("run", "schedule", "completed", at),
+        ("event", "webhook", "completed", at),
+        ("pending", "schedule", "started", at),
+        (
+            "outside",
+            "schedule",
+            "completed",
+            bson::DateTime::from_chrono(to),
+        ),
+    ] {
+        db.collection::<bson::Document>("trigger_runs")
+            .insert_one(
+                doc! {"_id":id,"source":source,"outcome":outcome,"user_id":"owner",
+                "finished_at":date,"agent_id":"agent","label":"private-content"},
+            )
+            .await
+            .unwrap();
+    }
+    let rows = crate::services::billing::work_export::page(&db, "owner", from, to, None)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, "chat");
+    assert!(!rows[0].success);
+    assert_eq!(rows[1].source, "schedule");
+    assert!(rows[1].success);
+    assert!(
+        !serde_json::to_string(&rows)
+            .unwrap()
+            .contains("private-content")
+    );
+    let after =
+        crate::services::billing::work_export::page(&db, "owner", from, to, Some(("chat", "chat")))
+            .await
+            .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, "run");
 }

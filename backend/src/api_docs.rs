@@ -157,6 +157,8 @@
         crate::handlers::api_keys::reauthorize_durable_grants,
         // Billing
         crate::handlers::billing::get_usage,
+        crate::handlers::billing::get_turn_usage,
+        crate::handlers::billing::work_export::export,
         crate::handlers::billing::get_wallet,
         crate::handlers::billing::view_wallet,
         crate::handlers::billing::provision_wallet,

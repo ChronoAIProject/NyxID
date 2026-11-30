@@ -1174,6 +1174,7 @@ mod access_mode_tests {
     fn webhook_policy_floor_remains_independent_of_owner_mode() {
         let mut chat = ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,
@@ -1217,6 +1218,7 @@ mod access_mode_tests {
 
 #[derive(Clone)]
 pub struct ChatAuthority {
+    pub(crate) turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
     pub(crate) key_version: i64,
     pub(crate) voice_parent_conversation_id: Option<String>,
     pub channel_guest: Option<crate::models::channel_guest_access::GuestTurn>,
@@ -1945,6 +1947,7 @@ pub(crate) async fn chat_for_key_version(
         .unwrap_or((None, false));
     Ok(Some(ChatAuthority {
         key_version: version,
+        turn_usage: live.and_then(|_| super::billing::turn_usage_identity(&conversation)),
         voice_parent_conversation_id: conversation.voice_parent_conversation_id.clone(),
         channel_guest,
         platform_model_context: live.and_then(|t| t.platform_model_context.clone()),
@@ -3869,6 +3872,7 @@ pub(crate) async fn decide_in_session(
     }
     let chat = ChatAuthority {
         key_version: target.credential_version_floor(),
+        turn_usage: None,
         voice_parent_conversation_id: target.voice_parent_conversation_id.clone(),
         channel_guest: None,
         platform_model_context: None,
