@@ -20,6 +20,8 @@ async fn fixture(suffix: &str, legacy: bool) -> (Fixture, String, String) {
     issue_grants(
         &f.db,
         IssueCreditGrantInput {
+            allow_org_transfer: false,
+
             amount_credits: 1,
             target_kind: crate::models::billing_target::BillingTargetKind::SelectedUsers,
             target_user_ids: vec![f.owner.clone()],

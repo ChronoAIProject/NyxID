@@ -1,0 +1,11 @@
+FROM getlago/api:v1.50.0@sha256:8f0c7997c4fb1a891f5cfcb364849250ca3b659bfe2b7ef7e82be62c7bfc83b8
+COPY app/ /app/app/
+COPY db/ /app/db/
+RUN sed -i '/resources :wallet_transactions, only: %i\[create show\] do/i\      resources :wallet_transfers, controller: :nyxid_wallet_transfers, only: %i[create show]' /app/config/routes.rb
+RUN sed -i '/resources :wallet_transactions, only: %i\[create show\] do/i\      resources :wallet_expirations, controller: :nyxid_wallet_expirations, only: %i[create show]' /app/config/routes.rb
+RUN sed -i '/resources :wallet_transactions, only: %i\[create show\] do/i\      resources :wallet_transfer_capabilities, controller: :nyxid_wallet_transfer_capabilities, only: %i[show]' /app/config/routes.rb
+COPY contract_test.rb /app/contract_test.rb
+
+RUN grep -q "resources :wallet_transfers, controller: :nyxid_wallet_transfers" /app/config/routes.rb && \
+    grep -q "resources :wallet_expirations, controller: :nyxid_wallet_expirations" /app/config/routes.rb && \
+    grep -q "resources :wallet_transfer_capabilities, controller: :nyxid_wallet_transfer_capabilities" /app/config/routes.rb

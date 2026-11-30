@@ -749,6 +749,7 @@ pub struct AppConfig {
     pub billing_allocations_enabled: bool,
     /// Lago API URL for later phases. Empty means no Lago sink configured.
     pub lago_api_url: Option<String>,
+    pub lago_wallet_transfer_v1: bool,
     /// Lago API key for later phases. Redacted from Debug.
     pub lago_api_key: Option<String>,
     /// Default Lago plan code used when provisioning an owner subscription.
@@ -1845,6 +1846,7 @@ impl AppConfig {
                 .unwrap_or(crate::services::cloud_response_cache::DEFAULT_MAX_ENTRIES),
             billing_enabled: parse_bool_env("BILLING_ENABLED", false),
             billing_allocations_enabled: parse_bool_env("BILLING_ALLOCATIONS_ENABLED", false),
+            lago_wallet_transfer_v1: env::var("LAGO_WALLET_TRANSFER_CAPABILITY").is_ok_and(|value| value == "v1"),
             lago_api_url: env::var("LAGO_API_URL")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -2482,6 +2484,7 @@ mod tests {
             billing_enabled: false,
             billing_allocations_enabled: false,
             lago_api_url: None,
+            lago_wallet_transfer_v1: false,
             lago_api_key: None,
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,

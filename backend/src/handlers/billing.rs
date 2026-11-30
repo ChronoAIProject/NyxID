@@ -121,6 +121,7 @@ pub struct BillingUsageTotals {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BillingReadOnlyBlock {
+    pub org_credit_funding_available: bool,
     pub charging_enabled: bool,
     pub lago_configured: bool,
     pub source: String,
@@ -148,6 +149,7 @@ pub struct BillingWalletResponse {
     pub reserved_credits: i64,
     pub pending_lago_debits: i64,
     pub pending_topup_expiry_credits: i64,
+    pub pending_transfer_out_credits: i64,
     pub available_credits: i64,
     pub available_with_overdraft_credits: i64,
     pub has_payment_instrument: bool,
@@ -164,6 +166,7 @@ pub struct BillingWalletResponse {
     pub reserved: Credits,
     pub pending_debits: Credits,
     pub pending_expiry: Credits,
+    pub pending_transfers: Credits,
     pub available: Credits,
     pub available_with_overdraft: Credits,
     pub overdraft_cap: Credits,
@@ -176,6 +179,7 @@ pub struct WalletViewResponse {
     pub reserved: Credits,
     pub pending_debits: Credits,
     pub pending_expiry: Credits,
+    pub pending_transfers: Credits,
     pub available: Credits,
     pub overdraft_cap: Credits,
     pub unit: &'static str,
@@ -217,6 +221,7 @@ pub struct TopUpHistoryEntry {
     pub credits_expire_at: Option<chrono::DateTime<Utc>>,
     pub expired_credits_micros: i64,
     pub expired_credits: Credits,
+    pub transferred_out_credits: Credits,
     pub credits_expired_at: Option<chrono::DateTime<Utc>>,
 }
 
@@ -271,7 +276,7 @@ pub async fn get_usage(
         ensure_billing_rollout(&state, &owner.owner_id, &actor_id).await?;
         owner.owner_id
     } else {
-        actor_id
+        actor_id.clone()
     };
     let period = query.period.unwrap_or_else(|| "30d".to_string());
     let machine_id = query
@@ -379,6 +384,35 @@ pub async fn get_usage(
         allowance_quantity: rows.iter().map(|row| row.allowance_quantity).sum(),
     };
 
+    let org_credit_funding_available = if crate::mw::auth::require_first_party_human(&auth_user)
+        .is_ok()
+        && state.billing.billing_enabled()
+    {
+        use crate::services::billing::transfers;
+        if owner_id == actor_id {
+            crate::services::feature_flag_service::personal_flag_enabled(
+                &state.db,
+                &actor_id,
+                transfers::FLAG,
+            )
+            .await
+            .unwrap_or(false)
+                && crate::services::security_readiness_service::require_serving(
+                    &state.db,
+                    transfers::READINESS,
+                )
+                .await
+                .is_ok()
+        } else if let Ok(role) = transfers::member_role(&state.db, &actor_id, &owner_id).await {
+            transfers::check_rollout(&state.db, &actor_id, &owner_id, role)
+                .await
+                .is_ok()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     Ok(Json(BillingUsageResponse {
         machine_id,
         job_id,
@@ -394,6 +428,7 @@ pub async fn get_usage(
         rows,
         totals,
         billing: BillingReadOnlyBlock {
+            org_credit_funding_available,
             charging_enabled: state.billing.billing_enabled() && state.billing.lago_configured(),
             lago_configured: state.billing.lago_configured(),
             source: "usage_meter".to_string(),
@@ -990,6 +1025,7 @@ pub async fn list_topups(
                 credits_expire_at: session.credits_expire_at,
                 expired_credits_micros: session.expired_credits.display_micros(),
                 expired_credits: session.expired_credits,
+                transferred_out_credits: session.transferred_out_credits,
                 credits_expired_at: session.credits_expired_at,
             }
         })
@@ -1691,6 +1727,7 @@ impl WalletViewResponse {
             reserved: wallet.reserved_credits,
             pending_debits: wallet.pending_lago_debits,
             pending_expiry: wallet.pending_topup_expiry_credits,
+            pending_transfers: wallet.pending_transfer_out_credits,
             overdraft_cap: wallet.overdraft_cap_credits,
             unit: "credits",
         })
@@ -1708,6 +1745,7 @@ impl BillingWalletResponse {
             reserved: wallet.reserved_credits,
             pending_debits: wallet.pending_lago_debits,
             pending_expiry: wallet.pending_topup_expiry_credits,
+            pending_transfers: wallet.pending_transfer_out_credits,
             available: available_credits,
             available_with_overdraft: available_with_overdraft_credits,
             overdraft_cap: wallet.overdraft_cap_credits,
@@ -1718,6 +1756,7 @@ impl BillingWalletResponse {
             reserved_credits: wallet.reserved_credits.display_whole(),
             pending_lago_debits: wallet.pending_lago_debits.display_whole(),
             pending_topup_expiry_credits: wallet.pending_topup_expiry_credits.display_whole(),
+            pending_transfer_out_credits: wallet.pending_transfer_out_credits.display_whole(),
             available_credits: available_credits.display_whole(),
             available_with_overdraft_credits: available_with_overdraft_credits.display_whole(),
             has_payment_instrument: wallet.has_payment_instrument,

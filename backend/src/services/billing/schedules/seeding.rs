@@ -105,6 +105,7 @@ pub async fn seed_missing(
         return Ok(result);
     }
     let mut grants = grants_for_recipients(&schedule, &period, ids, now);
+    super::super::grants::disable_org_transfer_for_org_recipients(db, &mut grants).await?;
     if let Some(actor) = input.actor {
         for grant in &mut grants {
             grant.granted_by.clone_from(&actor.user_id);

@@ -256,6 +256,7 @@ impl AppError {
             | Self::InsufficientCredits
             | Self::BillingNotConfigured(_)
             | Self::BillingProviderUnavailable(_)
+            | Self::CreditTransferUnsupported(_)
             | Self::ManagedExecutionPending(_)
             | Self::ErasurePreparing
             | Self::PlanEntitlementRequired(_)
