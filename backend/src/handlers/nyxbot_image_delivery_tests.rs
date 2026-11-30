@@ -75,15 +75,13 @@ pub(super) async fn image_fixture(platform: &str, transport: &str) -> (Fixture, 
     } else {
         "token"
     };
-    let encrypted = f
-        .state
-        .encryption_keys
-        .encrypt(token.as_bytes())
-        .await
-        .unwrap();
-    f.state.db.collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME).update_one(doc! {"_id":&f.channel.channel_bot_id},doc! {"$set":{
-        "platform":platform,"bot_token_encrypted":bson::Binary {subtype:bson::spec::BinarySubtype::Generic,bytes:encrypted},
-    }}).await.unwrap();
+    set_bot_secrets(
+        &f.state,
+        &f.channel,
+        doc! {"platform":platform},
+        &[(BotSecret::Token, token.as_bytes())],
+    )
+    .await;
     let adapter: std::sync::Arc<dyn PlatformAdapter> = if platform == "lark" {
         Mock::given(path("/open-apis/auth/v3/tenant_access_token/internal"))
             .respond_with(
@@ -129,7 +127,7 @@ async fn add_images(f: &Fixture) -> Vec<TurnAttachment> {
     let mut attachments = Vec::new();
     for index in 0..2 {
         let bytes = format!("pixels-{index}");
-        let row = AssistantAttachment {
+        let mut row = AssistantAttachment {
             artifact: Default::default(),
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
@@ -140,14 +138,10 @@ async fn add_images(f: &Fixture) -> Vec<TurnAttachment> {
             content_type: "image/png".into(),
             size: bytes.len() as i64,
             chunks: 0,
-            data_encrypted: f
-                .state
-                .encryption_keys
-                .encrypt(bytes.as_bytes())
-                .await
-                .unwrap(),
+            data_encrypted: Vec::new(),
             created_at: Utc::now(),
         };
+        set_image_data(&f.state.encryption_keys, &mut row, bytes.as_bytes()).await;
         f.state
             .db
             .collection::<AssistantAttachment>(crate::models::assistant_attachment::COLLECTION_NAME)
@@ -165,6 +159,7 @@ async fn add_images(f: &Fixture) -> Vec<TurnAttachment> {
             chat_delivery: None,
             image_input: None,
             image_input_reason: None,
+            pdf: None,
             image_inspection: None,
         });
     }
@@ -374,8 +369,8 @@ async fn attachment_normal_send_command_counts() {
 #[tokio::test]
 async fn nyxbot_non_image_tool_files_never_enter_channel_image_delivery() {
     let (f, server) = image_fixture("telegram", "direct").await;
-    let attachments = [None, Some(true), Some(false)]
-        .into_iter()
+    let attachments = (0..16)
+        .map(|index| [None, Some(true), Some(false)][index % 3])
         .map(|delivery| TurnAttachment {
             image_input_reason: None,
             artifact: Default::default(),
@@ -386,6 +381,7 @@ async fn nyxbot_non_image_tool_files_never_enter_channel_image_delivery() {
             size: 100,
             pages: None,
             chat_delivery: delivery,
+            pdf: None,
             image_input: None,
             image_inspection: None,
         })
@@ -606,7 +602,10 @@ async fn nyxbot_gateway_stream_keeps_alive_while_images_precede_committed_text()
         f.event.id.clone(),
         "response".into(),
         json!({"type":"response.created"}),
-        receiver,
+        InboundTurn {
+            receiver,
+            hosted_reply: None,
+        },
         Utc::now(),
     );
     let text = body_text(response).await;
@@ -748,16 +747,14 @@ async fn nyxbot_gateway_expired_event_reference_keeps_images_before_local_result
     let attachments = add_images(&f).await;
     mock_sends(&server, "telegram", false, std::time::Duration::ZERO).await;
     let ciphertext = f
-        .state
-        .encryption_keys
-        .encrypt(b"expired-reference")
-        .await
-        .unwrap();
+        .seal_reference(&f.state.encryption_keys, b"expired-reference")
+        .await;
     f.state.db.collection::<bson::Document>(THREADS).update_one(
-        doc! {"channel_id":&f.channel.id},
+        doc! {"_id":&f.thread_id},
         doc! {"$set":{
             "last_message_id":bson::Bson::Null,
             "event_ref_ciphertext":bson::Binary {subtype:bson::spec::BinarySubtype::Generic,bytes:ciphertext},
+            "event_ref_context_version": event_record::version(&f.state.encryption_keys).map(i32::from),
             "event_ref_expires_at":bson::DateTime::from_chrono(Utc::now()-ChronoDuration::seconds(1)),
         }},
     ).await.unwrap();
@@ -858,19 +855,12 @@ async fn nyxbot_x_image_billing_refusal_suspends_bot_and_skips_remaining_images(
         "created_at": bson::DateTime::now(), "updated_at": bson::DateTime::now(),
     }).await.unwrap();
     let connection_id = Uuid::new_v4().to_string();
-    let access_token = f
-        .state
-        .encryption_keys
-        .encrypt(b"test-access-token")
-        .await
-        .unwrap();
-    f.state.db.collection::<bson::Document>(crate::models::user_api_key::COLLECTION_NAME).insert_one(doc! {
-        "_id": &connection_id, "user_id": OWNER, "label": "X account", "credential_type": "oauth2", "credential_source": "platform",
-        "provider_config_id": &provider_id, "status": "active",
-        "token_scopes": crate::services::channel_adapters::x::REQUIRED_SCOPES.join(" "),
-        "access_token_encrypted": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: access_token },
-        "created_at": bson::DateTime::now(), "updated_at": bson::DateTime::now(),
-    }).await.unwrap();
+    KeySecret::AccessToken.insert(&f.state.db, &f.state.encryption_keys, doc! {
+    "_id": &connection_id, "user_id": OWNER, "label": "X account", "credential_type": "oauth2", "credential_source": "platform",
+    "provider_config_id": &provider_id, "status": "active",
+    "token_scopes": crate::services::channel_adapters::x::REQUIRED_SCOPES.join(" "),
+    "created_at": bson::DateTime::now(), "updated_at": bson::DateTime::now(),
+    },b"test-access-token").await;
     f.state
         .db
         .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
@@ -1242,9 +1232,19 @@ async fn nyxbot_home_event_also_delivers_images_to_each_chat_and_errors_only_apo
             .await
             .unwrap();
         f.state.db.collection::<bson::Document>(CONVERSATIONS).update_one(doc! {"_id":&f.event.conversation_id},doc! {"$set":{
-            "channel":bson::Bson::Null,"reply_channel":bson::to_bson(&primary).unwrap(),"deliver_also":[bson::to_bson(&extra).unwrap()],
+            "channel":bson::Bson::Null,"reply_channel":bson::to_bson(&primary).unwrap(),
             "active_turn":{"turn_id":&f.event.turn_id,"origin":"event","started_at":bson::DateTime::now(),"stop_requested":false},
         }}).await.unwrap();
+        f.state.db.collection::<bson::Document>(crate::models::assistant_message::COLLECTION_NAME)
+            .update_one(
+                doc! {"conversation_id":&f.event.conversation_id,"turn_id":&f.event.turn_id,"role":"assistant"},
+                doc! {"$set":{
+                    "post_turn_deliver_also":[bson::to_bson(&extra).unwrap()],
+                    "status":if failed {"failed"} else {"completed"},
+                }},
+            )
+            .await
+            .unwrap();
         let row = engine::get(
             &f.state.db,
             OWNER,
@@ -1252,12 +1252,11 @@ async fn nyxbot_home_event_also_delivers_images_to_each_chat_and_errors_only_apo
         )
         .await
         .unwrap();
-        let error = engine::TurnError::internal("upstream_failed", "upstream");
         crate::handlers::assistant_team::after_turn_boxed(
             f.state.clone(),
             row.clone(),
-            "Useful answer".into(),
-            failed.then_some(error),
+            "Uncommitted answer".into(),
+            None,
         )
         .await;
         let requests = server.received_requests().await.unwrap();
@@ -1275,6 +1274,13 @@ async fn nyxbot_home_event_also_delivers_images_to_each_chat_and_errors_only_apo
                     "/bottoken/sendMessage"
                 ]
             );
+            for request in requests
+                .iter()
+                .filter(|r| r.url.path().ends_with("sendMessage"))
+            {
+                let body: Value = request.body_json().unwrap();
+                assert_eq!(body["text"], "Useful answer");
+            }
             let count = f
                 .state
                 .db
@@ -1286,12 +1292,6 @@ async fn nyxbot_home_event_also_delivers_images_to_each_chat_and_errors_only_apo
                 .unwrap();
             assert_eq!(count, 2);
         }
-        assert!(
-            engine::take_deliveries(&f.state.db, OWNER, &row.id)
-                .await
-                .unwrap()
-                .is_empty()
-        );
         f.state.db.drop().await.unwrap();
     }
 }
@@ -2492,6 +2492,7 @@ async fn nyxbot_cancelled_image_post_releases_claims_for_automation_result() {
         &f.state,
         ImageSendContext {
             source: crate::models::image_preparation::Source::Post {
+                key_version: chat.key_version,
                 api_key_id: chat.api_key_id.clone(),
             },
             owner: OWNER,
@@ -2663,7 +2664,7 @@ async fn nyxbot_queued_direct_source_admission_preserves_original_anchor_for_tex
         work.source_event_ids = vec![f.event.id.clone()];
         work.reply_to = vec![f.event.delivery.as_ref().unwrap().origin.clone()];
         assert!(
-            delivery::enqueue(&f.state.db, OWNER, &conversation, work, None)
+            delivery::enqueue(&f.state.db, OWNER, &conversation, work, None, false)
                 .await
                 .unwrap()
         );
@@ -2802,7 +2803,8 @@ async fn full_direct_owner_queue_refuses_truthfully_without_accepting_another_so
                 OWNER,
                 conversation,
                 super::source_queue_tests::work(&source, &format!("question {i}")),
-                None
+                None,
+                false
             )
             .await
             .unwrap()
@@ -3773,15 +3775,13 @@ async fn shared_transports_security_posts_reject_org_bots_even_for_live_admin() 
         ))
         .await
         .unwrap();
-    f.state
-        .db
-        .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
-        .update_one(
-            doc! {"_id":&f.channel.channel_bot_id},
-            doc! {"$set":{"user_id":&org}},
-        )
-        .await
-        .unwrap();
+    set_bot_secrets(
+        &f.state,
+        &f.channel,
+        doc! {"user_id":&org},
+        &[(BotSecret::Token, b"token")],
+    )
+    .await;
     assert!(
         chats::post_current_turn(
             &f.state,
@@ -3894,7 +3894,7 @@ async fn relay_recovery_keeps_images_and_replays_without_resending_them() {
     add_images(&f).await;
     mock_sends(&server, "telegram", false, Duration::ZERO).await;
     let payload = recovery::Payload::new("resp_images", "nyxbot_images", Default::default());
-    let stored = GatewayResponse {
+    let mut stored = GatewayResponse {
         id: Uuid::new_v4().to_string(),
         response_id: "resp_images".into(),
         user_id: OWNER.into(),
@@ -3905,11 +3905,16 @@ async fn relay_recovery_keeps_images_and_replays_without_resending_them() {
         request_hash: "images".into(),
         conversation_id: f.event.conversation_id.clone(),
         terminal: false,
+        answer_delivery: None,
         revision: 0,
-        payload_ciphertext: payload.seal(&f.state.encryption_keys).await.unwrap(),
+        payload_context_version: None,
+        payload_ciphertext: Vec::new(),
         created_at: Utc::now(),
         expires_at: Utc::now() + ChronoDuration::hours(1),
     };
+    recovery::storage::install(&f.state.encryption_keys, &mut stored, &payload)
+        .await
+        .unwrap();
     f.state
         .db
         .collection::<GatewayResponse>(RESPONSES)

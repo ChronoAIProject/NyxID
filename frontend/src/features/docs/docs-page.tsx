@@ -101,10 +101,10 @@ export function DocsPage() {
   // matches the current slug, and "loading" until it catches up.
   const status: Status = !known
     ? "missing"
-    : loaded?.slug === slug
+    : loaded !== null && loaded.slug === slug
       ? loaded.status
       : "loading";
-  const doc = known && loaded?.slug === slug ? loaded.doc : null;
+  const doc = known && loaded !== null && loaded.slug === slug ? loaded.doc : null;
 
   // Build the on-page TOC from rendered h2 headings (ids come from rehype-slug).
   useEffect(() => {
@@ -195,17 +195,13 @@ export function DocsPage() {
     }
   }, [rawTab]);
 
-  // Title + description + canonical + Open Graph/Twitter tags for SEO & sharing.
+  // Description + canonical + Open Graph/Twitter tags for SEO & sharing.
   // Tags we create are removed on unmount; tags we only edit are restored.
   useEffect(() => {
     if (status !== "ok" || !doc) return;
-    const fullTitle = "nyxid - docs";
     const ogTitle = `${doc.title || known?.title || "Docs"} · NyxID Docs`;
     const description = doc.description;
     const url = `${window.location.origin}/docs/${slug}`;
-
-    const prevTitle = document.title;
-    document.title = fullTitle;
 
     const cleanups: Array<() => void> = [];
     const upsert = (
@@ -258,7 +254,6 @@ export function DocsPage() {
     upsert('meta[name="twitter:card"]', meta("twitter:card"), "content", "summary");
 
     return () => {
-      document.title = prevTitle;
       for (const cleanup of cleanups) cleanup();
     };
   }, [status, doc, known, slug]);

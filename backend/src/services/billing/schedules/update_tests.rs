@@ -14,11 +14,13 @@ async fn stale_schedule_update_returns_conflict_without_overwriting_winner() {
     let schedule = create_schedule(
         &db,
         CreateScheduleInput {
+            allow_org_transfer: false,
             amount: None,
             service_limits: Vec::new(),
             request_id: None,
             amount_credits: 25,
             recurrence: ScheduleRecurrence::Monthly,
+            timing: crate::models::credit_schedule::ScheduleTiming::Calendar,
             expiry: CreditExpiryPolicy::EndOfPeriod,
             target_kind: BillingTargetKind::AllUsers,
             target_user_ids: Vec::new(),
@@ -55,6 +57,7 @@ async fn stale_schedule_update_returns_conflict_without_overwriting_winner() {
         &db,
         &schedule.id,
         UpdateScheduleInput {
+            allow_org_transfer: None,
             is_active: Some(false),
             ..Default::default()
         },

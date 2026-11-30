@@ -200,7 +200,7 @@ pub enum Commands {
     },
     /// Update the CLI and installed skills
     Update(UpdateArgs),
-    /// Manage channel bot relay (Telegram/Discord/Lark/Feishu/Slack/WhatsApp)
+    /// Manage messaging channel bots, relay delivery, and inbox connections
     ChannelBot {
         #[command(subcommand)]
         command: ChannelBotCommands,
@@ -357,6 +357,11 @@ pub enum AdminCommands {
         #[command(subcommand)]
         command: crate::commands::models::AdminModelCommands,
     },
+    /// Configure assistant defaults
+    Assistant {
+        #[command(subcommand)]
+        command: AdminAssistantCommands,
+    },
     /// Configure billing, exact rates and ledger integrity
     Billing {
         #[command(subcommand)]
@@ -398,6 +403,33 @@ pub enum AdminCommands {
     Catalog {
         #[command(subcommand)]
         command: AdminCatalogCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AdminAssistantCommands {
+    /// Admin-selected public built-in skills for every agent
+    SystemSkills {
+        #[command(subcommand)]
+        command: SystemSkillsCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SystemSkillsCommands {
+    /// Show the current exact pins and revision
+    Show {
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Replace the built-in set with exact Ornn versions
+    Set {
+        #[arg(long, required_unless_present = "clear", conflicts_with = "clear", value_parser = crate::commands::admin_assistant::parse_skill)]
+        skill: Vec<String>,
+        #[arg(long)]
+        clear: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
     },
 }
 
@@ -496,6 +528,30 @@ pub struct ManifestArgs {
 
 #[derive(Subcommand)]
 pub enum AdminCatalogCommands {
+    /// Approve or revoke caller-token forwarding to one exact catalog destination.
+    CallerTokenDestination {
+        /// Catalog service ID or slug.
+        service: String,
+        /// Exact current URL of the catalog base or selected target.
+        #[arg(long)]
+        destination_url: String,
+        /// Select a named destination target. Omit to select the base URL.
+        #[arg(long)]
+        target_id: Option<String>,
+        /// Revoke the existing approval.
+        #[arg(long)]
+        revoke: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Approve or revoke private direct access to the service's current catalog base URL
+    PrivateDestination {
+        service_id: uuid::Uuid,
+        #[arg(long)]
+        revoke: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
     /// Upload a static SVG and set the linked provider's catalog icon
     Icon {
         /// Provider ID or slug (all linked services inherit this icon)
@@ -1360,6 +1416,27 @@ pub enum ServicePreferenceCommands {
     },
 }
 
+#[derive(clap::Args, Debug, serde::Serialize)]
+pub struct ArchiveZohoSelection {
+    /// Personal Zoho Mail service ID from nyxid keys
+    #[arg(long)]
+    pub source_connection_id: String,
+    #[arg(long)]
+    pub account_id: String,
+    #[arg(long)]
+    pub folder_id: String,
+    #[arg(long)]
+    pub message_id: String,
+    #[arg(long)]
+    pub attachment_id: String,
+    /// Personal Lark service ID from nyxid keys
+    #[arg(long)]
+    pub destination_connection_id: String,
+    /// Exact Lark Drive folder token
+    #[arg(long)]
+    pub destination_folder_token: String,
+}
+
 #[derive(Subcommand)]
 // The `Add` variant has accreted a lot of flags as catalog adds have
 // gained capabilities (org targeting, OpenAPI spec URL, WS frame
@@ -1372,6 +1449,13 @@ pub enum ServicePreferenceCommands {
 // not load-bearing — accept the lint here.
 #[allow(clippy::large_enum_variant)]
 pub enum ServiceCommands {
+    /// Archive one Zoho Mail attachment in a Lark Drive folder after reviewing both resources
+    ArchiveZohoAttachment {
+        #[command(flatten)]
+        selection: ArchiveZohoSelection,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
     /// Set per-service agent order (enforced for NyxBot, advisory for other clients)
     Preference {
         #[command(subcommand)]
@@ -2205,6 +2289,58 @@ impl BillingUsagePeriodArg {
 
 #[derive(Subcommand)]
 pub enum BillingCommands {
+    /// Preview your eligible personal contributions
+    TransferSources {
+        #[arg(long)]
+        org: String,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Contribute existing personal credits to an organization
+    Transfer {
+        #[arg(long)]
+        to_org: String,
+        #[arg(long, value_parser = ["grant", "wallet"])]
+        source: String,
+        #[arg(long)]
+        grant_id: Option<String>,
+        #[arg(long)]
+        amount: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Read a contribution receipt, including pending recovery status
+    TransferShow {
+        id: String,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// List contribution receipts
+    Transfers {
+        #[arg(long)]
+        owner_id: Option<String>,
+        #[arg(long, requires = "owner_id")]
+        mine_only: bool,
+        #[arg(long, default_value = "30d", value_parser = ["24h", "7d", "30d", "90d", "all"])]
+        period: String,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        #[arg(long, default_value_t = 20)]
+        per_page: u32,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Manage bounded personal sponsorship
+    FundingLink {
+        #[command(subcommand)]
+        command: FundingLinkCommands,
+    },
     /// Inspect self-scoped managed execution metadata
     Executions {
         #[command(subcommand)]
@@ -2224,15 +2360,38 @@ pub enum BillingCommands {
     /// Show billing usage and estimated cost
     Usage {
         /// Usage period
-        #[arg(long, value_enum, default_value = "30d")]
+        #[arg(long, value_enum, conflicts_with = "from")]
         period: Option<BillingUsagePeriodArg>,
+        /// Inclusive RFC3339 start
+        #[arg(long, requires = "to")]
+        from: Option<String>,
+        /// Exclusive RFC3339 end (maximum window of 31 days)
+        #[arg(long, requires = "from")]
+        to: Option<String>,
+        /// Comma-separated day, conversation, agent, trigger or turn
+        #[arg(long)]
+        group_by: Option<String>,
+        /// Organization billing owner (requires org admin)
+        #[arg(long)]
+        owner_id: Option<String>,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Export completed chat turns and scheduled run outcomes as JSON
+    WorkExport {
+        /// Inclusive RFC3339 start
+        #[arg(long)]
+        from: chrono::DateTime<chrono::Utc>,
+        /// Exclusive RFC3339 end (defaults to seven days after the start)
+        #[arg(long)]
+        to: Option<chrono::DateTime<chrono::Utc>>,
         #[command(flatten)]
         auth: AuthArgs,
     },
     /// Create a hosted wallet top-up checkout
     Topup {
-        /// Credits to add (10–10,000,000 for new orders)
-        #[arg(long)]
+        /// Whole credits to add (USD 1 each; 10–10,000,000 for new purchases)
+        #[arg(long, allow_negative_numbers = true)]
         amount_credits: i64,
         /// Retry-safe idempotency key
         #[arg(long)]
@@ -2246,10 +2405,10 @@ pub enum BillingCommands {
         #[command(flatten)]
         auth: AuthArgs,
     },
-    /// Start a purchase and verify that payment increases the wallet balance
+    /// Verify the deployed Lago + Stripe wallet top-up flow
     VerifyTopupFlow {
-        /// Credits to add in the verification top-up
-        #[arg(long, default_value_t = 10)]
+        /// Whole credits to add in the verification top-up (USD 1 each)
+        #[arg(long, default_value_t = 20, allow_negative_numbers = true)]
         amount_credits: i64,
         /// Fresh retry-safe idempotency key; omit to generate one
         #[arg(long)]
@@ -2605,7 +2764,7 @@ pub enum OrgMemberCommands {
         #[command(flatten)]
         auth: AuthArgs,
     },
-    /// Add a member directly by user ID (admin only). Prefer `org invite create`.
+    /// Invite a person by user ID. Membership starts when they accept.
     Add {
         /// Org ID
         org_id: String,
@@ -2918,14 +3077,26 @@ pub enum NodeCommands {
         #[arg(long, env = "NYXID_PROFILE")]
         profile: Option<String>,
     },
-    /// Update the node's auth token and signing secret after a server-side rotation
+    /// Update rotated credentials. Omitted secrets are prompted for with hidden input
     Rekey {
         /// Replacement auth token (nyx_nauth_...)
-        #[arg(long)]
-        auth_token: String,
+        #[arg(long, group = "rekey_auth_token")]
+        auth_token: Option<String>,
+        /// Read the replacement auth token from a file
+        #[arg(long, group = "rekey_auth_token", value_name = "PATH")]
+        auth_token_file: Option<std::path::PathBuf>,
+        /// Read the replacement auth token from this environment variable
+        #[arg(long, group = "rekey_auth_token", value_name = "NAME")]
+        auth_token_env: Option<String>,
         /// Replacement HMAC signing secret (64 hex chars)
-        #[arg(long)]
-        signing_secret: String,
+        #[arg(long, group = "rekey_signing_secret")]
+        signing_secret: Option<String>,
+        /// Read the replacement signing secret from a file
+        #[arg(long, group = "rekey_signing_secret", value_name = "PATH")]
+        signing_secret_file: Option<std::path::PathBuf>,
+        /// Read the replacement signing secret from this environment variable
+        #[arg(long, group = "rekey_signing_secret", value_name = "NAME")]
+        signing_secret_env: Option<String>,
         /// Path to config directory
         #[arg(long)]
         config: Option<String>,
@@ -3317,6 +3488,65 @@ pub enum NodeDaemonCommands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn billing_topup_parses_signed_boundaries_and_verifier_defaults_to_twenty() {
+        for amount in [
+            "-1",
+            "0",
+            "9",
+            "10",
+            "11",
+            "20",
+            "50",
+            "100",
+            "500",
+            "10000000",
+            "10000001",
+            "9223372036854775807",
+        ] {
+            let cli =
+                Cli::try_parse_from(["nyxid", "billing", "topup", "--amount-credits", amount])
+                    .unwrap();
+            let Commands::Billing {
+                command: BillingCommands::Topup { amount_credits, .. },
+            } = cli.command
+            else {
+                panic!("topup command");
+            };
+            assert_eq!(amount_credits, amount.parse::<i64>().unwrap());
+        }
+        assert!(
+            Cli::try_parse_from([
+                "nyxid",
+                "billing",
+                "topup",
+                "--amount-credits",
+                "9223372036854775808"
+            ])
+            .is_err()
+        );
+        for args in [
+            vec!["nyxid", "billing", "verify-topup-flow"],
+            vec![
+                "nyxid",
+                "billing",
+                "verify-topup-flow",
+                "--amount-credits",
+                "-1",
+            ],
+        ] {
+            let expected = if args.len() == 3 { 20 } else { -1 };
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Commands::Billing {
+                command: BillingCommands::VerifyTopupFlow { amount_credits, .. },
+            } = cli.command
+            else {
+                panic!("verifier command");
+            };
+            assert_eq!(amount_credits, expected);
+        }
+    }
 
     #[test]
     fn docker_machine_start_and_restart_parse_explicit_separation_only_for_machine() {
@@ -4681,6 +4911,17 @@ pub enum NodeCredentialCommands {
         #[arg(long, hide = true)]
         value: Option<String>,
     },
+    /// Replace the destinations approved locally for this service
+    Rebind {
+        /// Select a node-key SSH credential by principal
+        #[arg(long)]
+        principal: Option<String>,
+        #[arg(long)]
+        service: String,
+        /// Allowed base URL, including an optional path prefix (repeatable)
+        #[arg(long, required = true)]
+        url: Vec<String>,
+    },
     /// Change a node-managed service's endpoint using your owner login, preserving its secret
     SetUrl {
         /// Existing service slug on this node
@@ -4973,7 +5214,7 @@ pub enum ProxyCommands {
         #[command(flatten)]
         auth: AuthArgs,
     },
-    /// Send a request through the NyxID proxy
+    /// Send a proxy request. Eligible approvals return a pending ID (exit 2) for approval status.
     Request {
         /// Service slug or UUID
         service: String,
@@ -4989,6 +5230,12 @@ pub enum ProxyCommands {
         /// Extra headers (repeatable, format: Key:Value)
         #[arg(long = "header", short = 'H')]
         headers: Vec<String>,
+        /// Connected approval wait budget in seconds (10–300, default 80).
+        #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u32).range(10..=300))]
+        approval_wait: Option<u32>,
+        /// Omit the connected wait budget and use the server's configured timeout.
+        #[arg(long, conflicts_with = "approval_wait")]
+        no_approval_wait: bool,
         /// Stream the response (for SSE, video, audio, large files)
         #[arg(long)]
         stream: bool,
@@ -5195,8 +5442,55 @@ pub enum NotificationCommands {
 
 // ---- Approval (I15-I20) ----
 
+#[derive(clap::Args)]
+pub struct ApproverTarget {
+    /// Organization UUID, slug or exact display name
+    #[arg(long)]
+    pub org: String,
+    /// Owned connection ID or catalog service ID
+    #[arg(long)]
+    pub service: String,
+    #[command(flatten)]
+    pub auth: AuthArgs,
+}
+
+#[derive(clap::Args)]
+#[group(required = true, multiple = true)]
+pub struct ApproverEdit {
+    /// Restore automatic selection of all eligible Admins
+    #[arg(long, conflicts_with_all = ["set", "add", "remove"])]
+    pub inherit: bool,
+    /// Replace the entire list with these person UUIDs
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["add", "remove"])]
+    pub set: Vec<uuid::Uuid>,
+    /// Include these person UUIDs
+    #[arg(long, value_delimiter = ',')]
+    pub add: Vec<uuid::Uuid>,
+    /// Exclude these person UUIDs
+    #[arg(long, value_delimiter = ',')]
+    pub remove: Vec<uuid::Uuid>,
+}
+
+#[derive(Subcommand)]
+pub enum ApproverCommands {
+    /// Show saved policy and eligible Admins
+    Show(ApproverTarget),
+    /// Update the saved policy
+    Set {
+        #[command(flatten)]
+        target: ApproverTarget,
+        #[command(flatten)]
+        edit: ApproverEdit,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum ApprovalCommands {
+    /// Manage approvers for an organization service
+    Approvers {
+        #[command(subcommand)]
+        command: ApproverCommands,
+    },
     /// List approval requests
     List {
         /// List approval history scoped to the given org instead of your
@@ -5217,6 +5511,13 @@ pub enum ApprovalCommands {
         #[command(flatten)]
         auth: AuthArgs,
     },
+    /// Read the decision and any retained execution result using the original requester credentials
+    Status {
+        /// Approval request ID returned by the proxy
+        id: String,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
     /// Approve a request
     Approve {
         /// Request ID
@@ -5228,7 +5529,7 @@ pub enum ApprovalCommands {
     Deny {
         /// Request ID
         id: String,
-        /// Reason for denial
+        /// Optional denial text (not stored by the server)
         #[arg(long)]
         reason: Option<String>,
         #[command(flatten)]
@@ -5330,7 +5631,7 @@ pub enum ApprovalCommands {
         /// scope. You must be an admin of that org. The org's policy is
         /// authoritative for org-shared services -- it overrides any
         /// personal policy each member may have set, and notifications
-        /// fan out to every active org admin.
+        /// reach the eligible approvers for that service.
         #[arg(
             long,
             value_name = "ID|SLUG|NAME",
@@ -5829,6 +6130,26 @@ pub enum AiSetupCommands {
 
 #[derive(Subcommand)]
 pub enum ChannelBotCommands {
+    /// Suspend or verify and resume a Messenger/Instagram inbox without deleting its identity
+    Delivery {
+        id: String,
+        #[arg(long, conflicts_with = "resume", required_unless_present = "resume")]
+        suspend: bool,
+        #[arg(long, conflicts_with = "suspend")]
+        resume: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Suspend or restore a Meta platform's delivery gate (platform admin)
+    PlatformDelivery {
+        platform: String,
+        #[arg(long, conflicts_with = "resume", required_unless_present = "resume")]
+        suspend: bool,
+        #[arg(long, conflicts_with = "suspend")]
+        resume: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
     /// Create a one-time hosted setup link, optionally with a completion webhook
     ConnectLink {
         /// Platform ID from channel-bot platforms
@@ -5879,7 +6200,7 @@ pub enum ChannelBotCommands {
         after_help = "Discover required fields and capabilities with: nyxid channel-bot platforms --output json"
     )]
     Register {
-        /// Platform: telegram, telegram-new (use --managed), discord, lark, feishu, slack, whatsapp, aurinko (email)
+        /// Platform ID from channel-bot platforms, including messenger and instagram
         #[arg(long)]
         platform: String,
         /// Complete managed onboarding in your browser
@@ -5895,7 +6216,7 @@ pub enum ChannelBotCommands {
         /// Label for this bot
         #[arg(long, required_unless_present = "managed")]
         label: Option<String>,
-        /// Platform app ID (required for Lark/Feishu)
+        /// Platform app ID for manual Lark, Feishu, Messenger, or Instagram setup
         #[arg(long)]
         app_id: Option<String>,
         /// App secret (hidden from help -- use --app-secret-env instead).
@@ -5905,7 +6226,8 @@ pub enum ChannelBotCommands {
         /// Read app secret from this environment variable
         #[arg(long)]
         app_secret_env: Option<String>,
-        /// Lark/Feishu verification token. Falls back to
+        /// For manual Messenger and Instagram setup, pass "exclusive" after verifying routing.
+        /// Lark/Feishu verification token falls back to
         /// NYXID_LARK_VERIFICATION_TOKEN when omitted.
         #[arg(long)]
         verification_token: Option<String>,

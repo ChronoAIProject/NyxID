@@ -733,6 +733,8 @@ impl BillingService {
             actor_user_id: run.owner_id.clone(),
             api_key_id: None,
             assistant_source: None,
+            turn_usage: None,
+            requested_model_label: None,
             service_id: None,
             user_service_id: None,
             service_slug: Some(SKU.into()),

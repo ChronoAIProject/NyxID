@@ -1,9 +1,11 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { agentOwnerSections } from "@/lib/assistant/nyxbot-labels";
-import { useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { MessageSquare, NotebookPen, Plus } from "lucide-react";
 import { AgentAvatar, AgentAvatarStack } from "@/components/assistant/nyxbot-agent-avatar";
+import { rosterMoodFor, type AgentActivityMood } from "@/hooks/use-agent-activity";
+import type { AgentRosterMood } from "../../../../shared/agent-avatars/activity";
 import { AgentStatusDot } from "@/components/assistant/nyxbot-agent-panels";
 import { Button } from "@/components/ui/button";
 import { nyxBotOf, useNyxBotAgent } from "@/hooks/use-nyxbot-agents";
@@ -20,6 +22,7 @@ import type { NextStep } from "@/schemas/assistant-onboarding";
 import { NextStepCards } from "./onboarding/next-step-cards";
 
 const MEMORY_PREVIEW = 3;
+const SUGGESTION_FOCUS_CLASS = "focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-input-focus focus-visible:outline-offset-2 aria-disabled:cursor-not-allowed aria-disabled:opacity-35";
 
 
 function Section({
@@ -90,7 +93,7 @@ function HomeListRow({
 }) {
   useUiTranslation();
   return (
-    <li className="flex items-start gap-3 px-4 py-3">
+    <li className="flex items-start gap-4 px-4 py-4">
       {lead}
       <div className="min-w-0 flex-1 space-y-0.5">
         <div className="flex items-center gap-2 text-14">{title}</div>
@@ -151,7 +154,7 @@ export function AwayList({
       {items.slice(0, shown).map((item) => (
         <HomeListRow
           key={item.key}
-          lead={<AgentAvatar agent={item.agent} size="lg" />}
+          lead={<AgentAvatar agent={item.agent} size="xl" />}
           title={
             <>
               <span className="font-medium text-foreground">{agentTitle(item.agent)}</span>
@@ -243,18 +246,20 @@ function MemoryPreview({
 
 function RosterCard({
   agent,
+  mood,
   onChat,
 }: {
   readonly agent: AssistantAgent;
+  readonly mood: AgentRosterMood;
   readonly onChat: (agent: AssistantAgent) => void;
 }) {
   useUiTranslation();
   const nyxbot = agent.kind === "nyxbot";
   const handle = agentHandle(agent);
   return (
-    <li className="flex flex-col gap-3 rounded-xl border border-border/50 bg-card p-4">
-      <div className="flex items-start gap-3">
-        <AgentAvatar agent={agent} size="lg" />
+    <li className="flex flex-col gap-4 rounded-xl border border-border/50 bg-card p-5">
+      <div className="flex items-center gap-4">
+        <AgentAvatar agent={agent} size="2xl" mood={mood} />
         <div className="min-w-0 flex-1">
           <p className="flex min-w-0 items-baseline gap-1.5">
             <span className="truncate type-card-title text-foreground">
@@ -350,6 +355,7 @@ function GroupCard({
 export function NyxBotHome({
   userName,
   agents,
+  activityMood = rosterMoodFor,
   agentsLoading,
   groups,
   bottomInset,
@@ -360,12 +366,16 @@ export function NyxBotHome({
   onNewAgent,
   onManageMemory,
   nextSteps,
+  suggestionsHidden = false,
+  suggestionsPending = false,
+  suggestionsError,
   onStartNextStep,
   onHideNextSteps,
-  onReplayIntro,
+  onShowNextSteps,
 }: {
   readonly userName: string | undefined;
   readonly agents: readonly AssistantAgent[];
+  readonly activityMood?: AgentActivityMood;
   readonly agentsLoading: boolean;
   readonly groups: readonly AssistantGroup[];
   readonly bottomInset: number;
@@ -377,13 +387,77 @@ export function NyxBotHome({
   readonly onManageMemory: () => void;
   /** Suggested next steps; the section is hidden when there are none. */
   readonly nextSteps?: readonly NextStep[];
+  readonly suggestionsHidden?: boolean;
+  readonly suggestionsPending?: boolean;
+  readonly suggestionsError?: "hide" | "show";
   readonly onStartNextStep?: (step: NextStep) => void;
-  /** Hides the whole section until the intro is retaken. */
+  /** Hides the whole section, leaving a direct restore control. */
   readonly onHideNextSteps?: () => void;
-  readonly onReplayIntro?: () => void;
+  readonly onShowNextSteps?: () => void;
 }) {
   useUiTranslation();
   const [now] = useState(() => new Date());
+  const [hiddenThisSession, setHiddenThisSession] = useState(false);
+  const [suggestionNotice, setSuggestionNotice] = useState<{
+    pending: boolean;
+    requestedHidden: boolean | null;
+    announcedHidden: boolean | null;
+  }>({ pending: suggestionsPending, requestedHidden: null, announcedHidden: null });
+  const requestSucceeded = suggestionNotice.requestedHidden !== null
+    && !suggestionsPending && !suggestionsError
+    && suggestionNotice.requestedHidden === suggestionsHidden;
+  const announcementStale = suggestionNotice.requestedHidden === null && !suggestionsPending
+    && suggestionNotice.announcedHidden !== null
+    && suggestionNotice.announcedHidden !== suggestionsHidden;
+  if (suggestionNotice.pending !== suggestionsPending || requestSucceeded || announcementStale) {
+    setSuggestionNotice({
+      pending: suggestionsPending,
+      requestedHidden: suggestionsPending ? suggestionNotice.requestedHidden : null,
+      announcedHidden: requestSucceeded ? suggestionNotice.requestedHidden : announcementStale ? null : suggestionNotice.announcedHidden,
+    });
+  }
+  const restoreButton = useRef<HTMLButtonElement>(null);
+  const hideButton = useRef<HTMLButtonElement>(null);
+  const focusedVisibilityControl = useRef<HTMLButtonElement | null>(null);
+  const focusSuggestions = useRef(false);
+  useEffect(() => {
+    const rememberFocus = () => {
+      const active = document.activeElement;
+      focusedVisibilityControl.current = active === restoreButton.current
+        ? restoreButton.current
+        : active === hideButton.current ? hideButton.current : null;
+      if (!focusedVisibilityControl.current && active && active !== document.body) {
+        focusSuggestions.current = false;
+      }
+    };
+    document.addEventListener("focusin", rememberFocus);
+    return () => document.removeEventListener("focusin", rememberFocus);
+  }, []);
+  const hideSuggestions = () => {
+    if (suggestionsPending) return;
+    setHiddenThisSession(true);
+    setSuggestionNotice({ pending: false, requestedHidden: true, announcedHidden: null });
+    focusSuggestions.current = true;
+    onHideNextSteps?.();
+  };
+  const showSuggestions = () => {
+    if (suggestionsPending) return;
+    setSuggestionNotice({ pending: false, requestedHidden: false, announcedHidden: null });
+    focusSuggestions.current = true;
+    onShowNextSteps?.();
+  };
+  useLayoutEffect(() => {
+    const previous = focusedVisibilityControl.current;
+    const lostControlFocus = previous && !previous.isConnected
+      && (!document.activeElement || document.activeElement === document.body);
+    if (!focusSuggestions.current && !lostControlFocus) return;
+    const target = suggestionsHidden ? restoreButton.current : hideButton.current;
+    if (target) {
+      if (focusSuggestions.current) target.focus();
+      else target.focus({ preventScroll: true });
+      focusSuggestions.current = suggestionsPending;
+    }
+  }, [suggestionsHidden, suggestionsPending]);
   const firstName = userName?.trim().split(/\s+/)[0];
   const nyxbot = nyxBotOf(agents);
   const roster = agents
@@ -395,8 +469,8 @@ export function NyxBotHome({
         className="mx-auto flex w-full max-w-[var(--chat-content-width,758px)] flex-col gap-8 pt-8"
         style={{ paddingBottom: Math.max(bottomInset + 24, 96) }}
       >
-        <header className="flex items-center gap-4">
-          <AgentAvatar agent={{ id: "nyxbot", name: "NyxBot", kind: "nyxbot" }} size="lg" />
+        <header className="flex items-center gap-5 py-2">
+          <AgentAvatar agent={nyxbot ?? { id: "nyxbot", name: "NyxBot", kind: "nyxbot" }} size="3xl" animated mood="idle" />
           <div className="min-w-0 space-y-1">
             <h1
               className="type-compact-page-title text-foreground sm:type-page-title"
@@ -409,20 +483,29 @@ export function NyxBotHome({
           </div>
         </header>
 
-        {nextSteps?.length && onStartNextStep ? (
+        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {nextSteps?.length && !suggestionsPending && !suggestionsError
+            ? suggestionNotice.announcedHidden === null
+              ? null
+              : suggestionNotice.announcedHidden ? translateUi("Suggestions hidden.") : translateUi("Suggestions shown.")
+            : null}
+        </div>
+        {nextSteps?.length && suggestionsHidden && onShowNextSteps ? (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+            <p className="type-secondary">
+              {hiddenThisSession ? translateUi("Suggestions hidden.") : translateUi("Suggestions are hidden.")}
+            </p>
+            <Button ref={restoreButton} size="sm" variant="ghost" className={SUGGESTION_FOCUS_CLASS} aria-disabled={suggestionsPending} onClick={showSuggestions}>
+              {hiddenThisSession ? translateUi("Undo") : translateUi("Show suggestions")}
+            </Button>
+          </div>
+        ) : nextSteps?.length && !suggestionsHidden && onStartNextStep ? (
           <Section
             id="nyxbot-home-next-steps"
             title={translateUi("Suggested for you")}
-            action={
-              <div className="flex items-center gap-1">
-                {onReplayIntro ? (
-                  <Button size="sm" variant="ghost" onClick={onReplayIntro}>{translateUi("Replay intro")}</Button>
-                ) : null}
-                {onHideNextSteps ? (
-                  <Button size="sm" variant="ghost" onClick={onHideNextSteps}>{translateUi("Hide")}</Button>
-                ) : null}
-              </div>
-            }
+            action={onHideNextSteps ? (
+              <Button ref={hideButton} size="sm" variant="ghost" className={SUGGESTION_FOCUS_CLASS} aria-disabled={suggestionsPending} onClick={hideSuggestions}>{translateUi("Hide")}</Button>
+            ) : null}
           >
             <NextStepCards
               steps={nextSteps}
@@ -430,6 +513,14 @@ export function NyxBotHome({
               className="sm:grid-cols-2"
             />
           </Section>
+        ) : null}
+        {nextSteps?.length && suggestionsError ? (
+          <div role="alert" className="flex flex-wrap items-center gap-2 type-secondary text-destructive">
+            <p>{suggestionsError === "hide" ? translateUi("Couldn't hide suggestions. Try again.") : translateUi("Couldn't show suggestions. Try again.")}</p>
+            <Button size="sm" variant="ghost" className={SUGGESTION_FOCUS_CLASS} aria-disabled={suggestionsPending} onClick={suggestionsError === "hide" ? hideSuggestions : showSuggestions}>
+              {translateUi("Retry")}
+            </Button>
+          </div>
         ) : null}
 
         <Section id="nyxbot-home-away" title={translateUi("While you were away")}>
@@ -467,7 +558,7 @@ export function NyxBotHome({
                   </h3>
                   <ul className="grid gap-3 sm:grid-cols-2">
               {section.agents.map((agent) => (
-                <RosterCard key={agent.id} agent={agent} onChat={onChat} />
+                <RosterCard key={agent.id} agent={agent} mood={activityMood(agent)} onChat={onChat} />
               ))}
             </ul>
                 </section>

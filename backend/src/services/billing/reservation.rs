@@ -176,7 +176,8 @@ pub async fn try_reserve_prepaid(
                                 {
                                     "$add": [
                                         "$pending_lago_debits",
-                                        { "$ifNull": ["$pending_topup_expiry_credits", 0_i64] }
+                                        { "$ifNull": ["$pending_topup_expiry_credits", 0_i64] },
+                                        { "$ifNull": ["$pending_transfer_out_credits", 0_i64] }
                                     ]
                                 }
                             ]
@@ -1436,6 +1437,8 @@ mod tests {
             reserved_credits: crate::models::credits::Credits::from_whole(0),
             pending_lago_debits: crate::models::credits::Credits::from_whole(0),
             pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+            pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+            active_wallet_transfer: None,
             has_payment_instrument: false,
             overdraft_cap_credits: crate::models::credits::Credits::from_whole(0),
             suspended: false,

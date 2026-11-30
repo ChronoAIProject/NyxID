@@ -14,6 +14,38 @@ use crate::errors::AppError;
 use super::key_provider::{KeyProvider, WrappedKey, derive_key_id};
 use super::local_key_provider::LocalKeyProvider;
 
+use super::key_provider::Unwrapped;
+use super::record_field::authenticated::{Authenticated, Format, Slot};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadPurpose {
+    Traffic,
+    Observation,
+}
+
+impl ReadPurpose {
+    async fn unwrap(
+        self,
+        provider: &dyn KeyProvider,
+        wrapped: &WrappedKey,
+    ) -> Result<Unwrapped, AppError> {
+        match self {
+            Self::Traffic => Ok(Unwrapped {
+                dek: provider.unwrap_dek(wrapped).await?,
+                key: None,
+            }),
+            Self::Observation => provider.unwrap_for_observation(wrapped).await,
+        }
+    }
+}
+
+struct AuthenticatedV2<'a> {
+    dek: Zeroizing<Vec<u8>>,
+    data_portion: &'a [u8],
+    size: usize,
+    is_current: bool,
+}
+
 mod record;
 pub use record::RecordContext;
 
@@ -284,7 +316,7 @@ impl EncryptionKeys {
     /// after use.
     ///
     /// Output: `0x02 || kek_id(1) || wrapped_dek_len(2 BE) || wrapped_dek(N) || data_nonce(12) || data_ciphertext || data_tag(16)`
-    pub async fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, AppError> {
+    pub(super) async fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, AppError> {
         // Generate random 32-byte DEK
         let mut dek = Zeroizing::new([0u8; 32]);
         rand::thread_rng().fill_bytes(dek.as_mut());
@@ -330,7 +362,7 @@ impl EncryptionKeys {
     /// Used by the OAuth broker to bind each `refresh_token_encrypted` blob
     /// to its owning `binding_hash`, preventing ciphertext-substitution
     /// attacks from a database-write adversary.
-    pub async fn encrypt_with_aad(
+    pub(super) async fn encrypt_with_aad(
         &self,
         plaintext: &[u8],
         aad: &[u8],
@@ -386,344 +418,183 @@ impl EncryptionKeys {
     /// 3. Try v0 (raw `nonce || ciphertext || tag`) with current key
     /// 4. Try v0 with previous key
     /// 5. Return error if all fail
-    pub async fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, AppError> {
-        let mut unknown_key_id = None;
-        let current_key_id = self.provider.current_key_id();
-
-        // -- v2 envelope encryption --
-        if looks_like_v2(ciphertext) {
-            let kek_id = ciphertext[1];
-            let wrapped_dek_len = u16::from_be_bytes([ciphertext[2], ciphertext[3]]) as usize;
-            let required_len = V2_HEADER_SIZE + wrapped_dek_len + NONCE_SIZE + TAG_SIZE;
-
-            // Treat oversized wrapped-DEK lengths as a malformed v2 parse and
-            // fall through to the legacy v1/v0 chain. Random nonce bytes from
-            // valid v0 ciphertexts can look like a v2 header.
-            if wrapped_dek_len <= MAX_WRAPPED_DEK_SIZE
-                && wrapped_dek_len > 0
-                && ciphertext.len() >= required_len
-            {
-                let wrapped_dek = &ciphertext[V2_HEADER_SIZE..V2_HEADER_SIZE + wrapped_dek_len];
-                let data_payload = &ciphertext[V2_HEADER_SIZE + wrapped_dek_len..];
-
-                let wrapped = WrappedKey {
-                    key_id: kek_id,
-                    ciphertext: Zeroizing::new(wrapped_dek.to_vec()),
-                };
-
-                match self.provider.unwrap_dek(&wrapped).await {
-                    Ok(dek_bytes) => {
-                        // dek_bytes is Zeroizing<Vec<u8>> -- automatically
-                        // scrubbed from memory when this scope exits.
-
-                        // Track which counter to bump based on kek_id
-                        if kek_id == current_key_id {
-                            self.counters.v2_current.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            self.counters.v2_previous.fetch_add(1, Ordering::Relaxed);
-                            self.log_once(
-                                &self.counters.logged_v2_previous,
-                                "Decrypted v2 envelope with ENCRYPTION_KEY_PREVIOUS; old-key ciphertexts are still in active use",
-                            );
-                        }
-
-                        // Decrypt data with DEK
-                        let dek =
-                            Zeroizing::new(<[u8; 32]>::try_from(dek_bytes.as_slice()).map_err(
-                                |_| AppError::Internal("Unwrapped DEK is not 32 bytes".to_string()),
-                            )?);
-                        return decrypt_raw(data_payload, dek.as_ref());
-                    }
-                    Err(_) => {
-                        // Primary provider could not unwrap; try fallback provider
-                        if let Some(ref fallback) = self.fallback_provider
-                            && fallback.has_key_id(kek_id)
-                            && let Ok(dek_bytes) = fallback.unwrap_dek(&wrapped).await
-                        {
-                            self.counters.v2_fallback.fetch_add(1, Ordering::Relaxed);
-                            self.log_once(
-                                &self.counters.logged_v2_fallback,
-                                "Decrypted v2 envelope via fallback provider; migration from previous provider is still in progress",
-                            );
-
-                            let dek = Zeroizing::new(
-                                <[u8; 32]>::try_from(dek_bytes.as_slice()).map_err(|_| {
-                                    AppError::Internal("Unwrapped DEK is not 32 bytes".to_string())
-                                })?,
-                            );
-                            return decrypt_raw(data_payload, dek.as_ref());
-                        }
-
-                        // Provider could not unwrap; if it is not the current or
-                        // previous key, record the unknown key id for the error
-                        // message later.
-                        if !self.provider.has_key_id(kek_id) {
-                            unknown_key_id = Some(kek_id);
-                        }
-                        // Fall through to v1/v0 fallback
-                    }
-                }
-            }
-        }
-
-        // -- v1 versioned format --
-        if looks_like_v1(ciphertext) {
-            let key_id = ciphertext[1];
-            let payload = &ciphertext[V1_HEADER_SIZE..];
-
-            if let Some(legacy) = self.legacy.as_ref() {
-                if key_id == legacy.current_id {
-                    if let Ok(plain) = decrypt_raw(payload, legacy.current.as_ref()) {
-                        self.counters.v1_current.fetch_add(1, Ordering::Relaxed);
-                        return Ok(plain);
-                    }
-                } else if legacy.previous_id == Some(key_id) {
-                    if let Some(ref prev) = legacy.previous
-                        && let Ok(plain) = decrypt_raw(payload, prev.as_ref())
-                    {
-                        self.counters.v1_previous.fetch_add(1, Ordering::Relaxed);
-                        self.log_once(
-                            &self.counters.logged_v1_previous,
-                            "Decrypted ciphertext with ENCRYPTION_KEY_PREVIOUS; old-key ciphertexts are still in active use",
-                        );
-                        return Ok(plain);
-                    }
-                } else if key_id == DRAFT_KEY_ID_CURRENT || key_id == DRAFT_KEY_ID_PREVIOUS {
-                    if let Ok(plain) = decrypt_raw(payload, legacy.current.as_ref()) {
-                        self.counters.v1_current.fetch_add(1, Ordering::Relaxed);
-                        return Ok(plain);
-                    }
-
-                    if let Some(ref prev) = legacy.previous
-                        && let Ok(plain) = decrypt_raw(payload, prev.as_ref())
-                    {
-                        self.counters.v1_previous.fetch_add(1, Ordering::Relaxed);
-                        self.log_once(
-                            &self.counters.logged_v1_previous,
-                            "Decrypted draft Phase 1 ciphertext with ENCRYPTION_KEY_PREVIOUS; old-key ciphertexts are still in active use",
-                        );
-                        return Ok(plain);
-                    }
-                } else {
-                    unknown_key_id = Some(key_id);
-                }
-            } else {
-                unknown_key_id = Some(key_id);
-            }
-        }
-
-        if let Some(legacy) = self.legacy.as_ref() {
-            // Try v0 format (full ciphertext is nonce || encrypted || tag) with current key
-            if let Ok(plain) = decrypt_raw(ciphertext, legacy.current.as_ref()) {
-                self.counters.v0_current.fetch_add(1, Ordering::Relaxed);
-                self.log_once(
-                    &self.counters.logged_v0_current,
-                    "Decrypted legacy v0 ciphertext with ENCRYPTION_KEY; re-encryption is still pending",
-                );
-                return Ok(plain);
-            }
-
-            // Try v0 with previous key
-            if let Some(ref prev) = legacy.previous
-                && let Ok(plain) = decrypt_raw(ciphertext, prev.as_ref())
-            {
-                self.counters.v0_previous.fetch_add(1, Ordering::Relaxed);
-                self.log_once(
-                    &self.counters.logged_v0_previous,
-                    "Decrypted legacy v0 ciphertext with ENCRYPTION_KEY_PREVIOUS; old-key ciphertexts are still in active use",
-                );
-                return Ok(plain);
-            }
-        }
-
-        if unknown_key_id.is_some() {
-            self.counters
-                .unknown_key_id_failures
-                .fetch_add(1, Ordering::Relaxed);
-            self.log_once(
-                &self.counters.logged_unknown_key_id,
-                "Encountered versioned ciphertext requiring an unavailable wrapping key",
-            );
-        }
-
-        self.counters
-            .decrypt_failures
-            .fetch_add(1, Ordering::Relaxed);
-        Err(AppError::Internal(
-            "AES decryption failed: no key could decrypt the data".to_string(),
-        ))
+    pub(super) async fn decrypt(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, AppError> {
+        self.decrypt_with_aad(ciphertext, &[]).await
     }
 
     /// Like `decrypt` but verifies the ciphertext was produced with the same
     /// `aad`. Returns an error if AAD doesn't match (indistinguishable from
     /// any other tag failure to the caller -- by design).
-    pub async fn decrypt_with_aad(
+    pub(super) async fn decrypt_with_aad(
         &self,
         ciphertext: &[u8],
         aad: &[u8],
-    ) -> Result<Vec<u8>, AppError> {
-        let mut unknown_key_id = None;
+    ) -> Result<Zeroizing<Vec<u8>>, AppError> {
+        Ok(self
+            .open_historical(ciphertext, aad, ReadPurpose::Traffic)
+            .await?
+            .into_parts()
+            .0)
+    }
+
+    pub(super) async fn open_historical(
+        &self,
+        ciphertext: &[u8],
+        aad: &[u8],
+        purpose: ReadPurpose,
+    ) -> Result<Authenticated, AppError> {
+        let traffic = purpose == ReadPurpose::Traffic;
         let current_key_id = self.provider.current_key_id();
+        let mut unknown_selector = false;
 
-        // -- v2 envelope encryption --
         if looks_like_v2(ciphertext) {
-            let kek_id = ciphertext[1];
-            let wrapped_dek_len = u16::from_be_bytes([ciphertext[2], ciphertext[3]]) as usize;
-            let required_len = V2_HEADER_SIZE + wrapped_dek_len + NONCE_SIZE + TAG_SIZE;
-
-            // Treat oversized wrapped-DEK lengths as a malformed v2 parse and
-            // fall through to the legacy v1/v0 chain. Random nonce bytes from
-            // valid v0 ciphertexts can look like a v2 header.
-            if wrapped_dek_len <= MAX_WRAPPED_DEK_SIZE
-                && wrapped_dek_len > 0
-                && ciphertext.len() >= required_len
+            let id = ciphertext[1];
+            let len = usize::from(u16::from_be_bytes([ciphertext[2], ciphertext[3]]));
+            let end = V2_HEADER_SIZE + len;
+            if (1..=MAX_WRAPPED_DEK_SIZE).contains(&len)
+                && ciphertext.len() >= end + NONCE_SIZE + TAG_SIZE
             {
-                let wrapped_dek = &ciphertext[V2_HEADER_SIZE..V2_HEADER_SIZE + wrapped_dek_len];
-                let data_payload = &ciphertext[V2_HEADER_SIZE + wrapped_dek_len..];
-
                 let wrapped = WrappedKey {
-                    key_id: kek_id,
-                    ciphertext: Zeroizing::new(wrapped_dek.to_vec()),
+                    key_id: id,
+                    ciphertext: Zeroizing::new(ciphertext[V2_HEADER_SIZE..end].to_vec()),
                 };
-
-                match self.provider.unwrap_dek(&wrapped).await {
-                    Ok(dek_bytes) => {
-                        // dek_bytes is Zeroizing<Vec<u8>> -- automatically
-                        // scrubbed from memory when this scope exits.
-
-                        // Track which counter to bump based on kek_id
-                        if kek_id == current_key_id {
+                let unwrapped = match purpose.unwrap(self.provider.as_ref(), &wrapped).await {
+                    Ok(open) => Some((open, false)),
+                    Err(_) => match self.fallback_provider.as_deref() {
+                        Some(provider) if provider.has_key_id(id) => purpose
+                            .unwrap(provider, &wrapped)
+                            .await
+                            .ok()
+                            .map(|open| (open, true)),
+                        _ => None,
+                    },
+                };
+                if let Some((open, fallback)) = unwrapped {
+                    if traffic {
+                        // The existing traffic metric counts an unwrap even if payload authentication fails.
+                        if fallback {
+                            self.counters.v2_fallback.fetch_add(1, Ordering::Relaxed);
+                            self.log_once(&self.counters.logged_v2_fallback, "Decrypted v2 envelope via fallback provider; migration from previous provider is still in progress");
+                        } else if id == current_key_id {
                             self.counters.v2_current.fetch_add(1, Ordering::Relaxed);
                         } else {
                             self.counters.v2_previous.fetch_add(1, Ordering::Relaxed);
-                            self.log_once(
-                                &self.counters.logged_v2_previous,
-                                "Decrypted v2 envelope with ENCRYPTION_KEY_PREVIOUS; old-key ciphertexts are still in active use",
-                            );
+                            self.log_once(&self.counters.logged_v2_previous, "Decrypted v2 envelope with ENCRYPTION_KEY_PREVIOUS; old-key ciphertexts are still in active use");
                         }
-
-                        // Decrypt data with DEK
-                        let dek =
-                            Zeroizing::new(<[u8; 32]>::try_from(dek_bytes.as_slice()).map_err(
-                                |_| AppError::Internal("Unwrapped DEK is not 32 bytes".to_string()),
-                            )?);
-                        return decrypt_raw_with_aad(data_payload, dek.as_ref(), aad);
                     }
-                    Err(_) => {
-                        // Primary provider could not unwrap; try fallback provider
-                        if let Some(ref fallback) = self.fallback_provider
-                            && fallback.has_key_id(kek_id)
-                            && let Ok(dek_bytes) = fallback.unwrap_dek(&wrapped).await
-                        {
-                            self.counters.v2_fallback.fetch_add(1, Ordering::Relaxed);
-                            self.log_once(
-                                &self.counters.logged_v2_fallback,
-                                "Decrypted v2 envelope via fallback provider; migration from previous provider is still in progress",
-                            );
-
-                            let dek = Zeroizing::new(
-                                <[u8; 32]>::try_from(dek_bytes.as_slice()).map_err(|_| {
-                                    AppError::Internal("Unwrapped DEK is not 32 bytes".to_string())
-                                })?,
-                            );
-                            return decrypt_raw_with_aad(data_payload, dek.as_ref(), aad);
-                        }
-
-                        // Provider could not unwrap; if it is not the current or
-                        // previous key, record the unknown key id for the error
-                        // message later.
-                        if !self.provider.has_key_id(kek_id) {
-                            unknown_key_id = Some(kek_id);
-                        }
-                        // Fall through to v1/v0 fallback
+                    if open.dek.len() != 32 {
+                        return Err(AppError::Internal(
+                            "Unwrapped DEK is not 32 bytes".to_string(),
+                        ));
                     }
+                    let plaintext = decrypt_raw_with_aad(&ciphertext[end..], &open.dek, aad)?;
+                    return Ok(Authenticated::envelope(
+                        plaintext,
+                        Format::V2,
+                        id,
+                        open.key,
+                        fallback,
+                    ));
                 }
+                unknown_selector = !self.provider.has_key_id(id);
             }
         }
 
-        // -- v1 versioned format --
         if looks_like_v1(ciphertext) {
-            let key_id = ciphertext[1];
-            let payload = &ciphertext[V1_HEADER_SIZE..];
-
-            if let Some(legacy) = self.legacy.as_ref() {
-                if key_id == legacy.current_id {
-                    if let Ok(plain) = decrypt_raw_with_aad(payload, legacy.current.as_ref(), aad) {
-                        self.counters.v1_current.fetch_add(1, Ordering::Relaxed);
-                        return Ok(plain);
-                    }
-                } else if legacy.previous_id == Some(key_id) {
-                    if let Some(ref prev) = legacy.previous
-                        && let Ok(plain) = decrypt_raw_with_aad(payload, prev.as_ref(), aad)
-                    {
-                        self.counters.v1_previous.fetch_add(1, Ordering::Relaxed);
-                        self.log_once(
-                            &self.counters.logged_v1_previous,
-                            "Decrypted ciphertext with ENCRYPTION_KEY_PREVIOUS; old-key ciphertexts are still in active use",
-                        );
-                        return Ok(plain);
-                    }
-                } else if key_id == DRAFT_KEY_ID_CURRENT || key_id == DRAFT_KEY_ID_PREVIOUS {
-                    if let Ok(plain) = decrypt_raw_with_aad(payload, legacy.current.as_ref(), aad) {
-                        self.counters.v1_current.fetch_add(1, Ordering::Relaxed);
-                        return Ok(plain);
-                    }
-
-                    if let Some(ref prev) = legacy.previous
-                        && let Ok(plain) = decrypt_raw_with_aad(payload, prev.as_ref(), aad)
-                    {
-                        self.counters.v1_previous.fetch_add(1, Ordering::Relaxed);
-                        self.log_once(
-                            &self.counters.logged_v1_previous,
-                            "Decrypted draft Phase 1 ciphertext with ENCRYPTION_KEY_PREVIOUS; old-key ciphertexts are still in active use",
-                        );
-                        return Ok(plain);
-                    }
+            let id = ciphertext[1];
+            if let Some(legacy) = &self.legacy {
+                let (format, current, previous) = if id == legacy.current_id {
+                    (Format::V1, true, false)
+                } else if Some(id) == legacy.previous_id {
+                    (Format::V1, false, true)
+                } else if matches!(id, DRAFT_KEY_ID_CURRENT | DRAFT_KEY_ID_PREVIOUS) {
+                    (Format::V1Draft, true, true)
                 } else {
-                    unknown_key_id = Some(key_id);
+                    unknown_selector = true;
+                    (Format::V1, false, false)
+                };
+                let payload = &ciphertext[V1_HEADER_SIZE..];
+                if current
+                    && let Ok(plaintext) =
+                        decrypt_raw_with_aad(payload, legacy.current.as_ref(), aad)
+                {
+                    if traffic {
+                        self.counters.v1_current.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Ok(Authenticated::direct(
+                        plaintext,
+                        format,
+                        Some(id),
+                        Slot::Current,
+                    ));
+                }
+                if previous
+                    && let Some(key) = &legacy.previous
+                    && let Ok(plaintext) = decrypt_raw_with_aad(payload, key.as_ref(), aad)
+                {
+                    if traffic {
+                        self.counters.v1_previous.fetch_add(1, Ordering::Relaxed);
+                        let message = if format == Format::V1Draft {
+                            "Decrypted draft Phase 1 ciphertext with ENCRYPTION_KEY_PREVIOUS; old-key ciphertexts are still in active use"
+                        } else {
+                            "Decrypted ciphertext with ENCRYPTION_KEY_PREVIOUS; old-key ciphertexts are still in active use"
+                        };
+                        self.log_once(&self.counters.logged_v1_previous, message);
+                    }
+                    return Ok(Authenticated::direct(
+                        plaintext,
+                        format,
+                        Some(id),
+                        Slot::Previous,
+                    ));
                 }
             } else {
-                unknown_key_id = Some(key_id);
+                unknown_selector = true;
             }
         }
 
-        if let Some(legacy) = self.legacy.as_ref() {
-            // Try v0 format (full ciphertext is nonce || encrypted || tag) with current key
-            if let Ok(plain) = decrypt_raw_with_aad(ciphertext, legacy.current.as_ref(), aad) {
-                self.counters.v0_current.fetch_add(1, Ordering::Relaxed);
-                self.log_once(
-                    &self.counters.logged_v0_current,
-                    "Decrypted legacy v0 ciphertext with ENCRYPTION_KEY; re-encryption is still pending",
-                );
-                return Ok(plain);
+        if let Some(legacy) = &self.legacy {
+            if let Ok(plaintext) = decrypt_raw_with_aad(ciphertext, legacy.current.as_ref(), aad) {
+                if traffic {
+                    self.counters.v0_current.fetch_add(1, Ordering::Relaxed);
+                    self.log_once(&self.counters.logged_v0_current, "Decrypted legacy v0 ciphertext with ENCRYPTION_KEY; re-encryption is still pending");
+                }
+                return Ok(Authenticated::direct(
+                    plaintext,
+                    Format::V0,
+                    None,
+                    Slot::Current,
+                ));
             }
-
-            // Try v0 with previous key
-            if let Some(ref prev) = legacy.previous
-                && let Ok(plain) = decrypt_raw_with_aad(ciphertext, prev.as_ref(), aad)
+            if let Some(key) = &legacy.previous
+                && let Ok(plaintext) = decrypt_raw_with_aad(ciphertext, key.as_ref(), aad)
             {
-                self.counters.v0_previous.fetch_add(1, Ordering::Relaxed);
-                self.log_once(
-                    &self.counters.logged_v0_previous,
-                    "Decrypted legacy v0 ciphertext with ENCRYPTION_KEY_PREVIOUS; old-key ciphertexts are still in active use",
-                );
-                return Ok(plain);
+                if traffic {
+                    self.counters.v0_previous.fetch_add(1, Ordering::Relaxed);
+                    self.log_once(&self.counters.logged_v0_previous, "Decrypted legacy v0 ciphertext with ENCRYPTION_KEY_PREVIOUS; old-key ciphertexts are still in active use");
+                }
+                return Ok(Authenticated::direct(
+                    plaintext,
+                    Format::V0,
+                    None,
+                    Slot::Previous,
+                ));
             }
         }
-
-        if unknown_key_id.is_some() {
+        if traffic {
+            if unknown_selector {
+                self.counters
+                    .unknown_key_id_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                self.log_once(
+                    &self.counters.logged_unknown_key_id,
+                    "Encountered versioned ciphertext requiring an unavailable wrapping key",
+                );
+            }
             self.counters
-                .unknown_key_id_failures
+                .decrypt_failures
                 .fetch_add(1, Ordering::Relaxed);
-            self.log_once(
-                &self.counters.logged_unknown_key_id,
-                "Encountered versioned ciphertext requiring an unavailable wrapping key",
-            );
         }
-
-        self.counters
-            .decrypt_failures
-            .fetch_add(1, Ordering::Relaxed);
         Err(AppError::Internal(
             "AES decryption failed: no key could decrypt the data".to_string(),
         ))
@@ -735,18 +606,69 @@ impl EncryptionKeys {
     /// Authenticates the data before returning, including when already wrapped
     /// with the current KEK. For an AAD-bound legacy field use
     /// `rewrap_with_aad` with its original binding.
-    pub async fn rewrap(&self, ciphertext: &[u8]) -> Result<Vec<u8>, AppError> {
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "Exercised by the unbound v2 codec tests")
+    )]
+    async fn rewrap(&self, ciphertext: &[u8]) -> Result<Vec<u8>, AppError> {
         self.rewrap_with_aad(ciphertext, &[]).await
     }
 
     /// Rewrap a legacy v2 envelope after authenticating its original AAD.
     /// This method does not change the field's binding contract or convert it
     /// to a contextual envelope; readiness requires successful authentication.
-    pub async fn rewrap_with_aad(
+    pub(super) async fn rewrap_with_aad(
         &self,
         ciphertext: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, AppError> {
+        let authenticated = self.authenticate_v2(ciphertext, aad).await?;
+        if authenticated.is_current {
+            return Ok(ciphertext.to_vec());
+        }
+        let data_portion = authenticated.data_portion;
+
+        // Wrap the authenticated DEK with the current provider.
+        let new_wrapped = self.provider.wrap_dek(&authenticated.dek).await?;
+        if new_wrapped.ciphertext.is_empty() || new_wrapped.ciphertext.len() > MAX_WRAPPED_DEK_SIZE
+        {
+            return Err(AppError::Internal("Invalid wrapped DEK size".into()));
+        }
+        let new_wrapped_len = u16::try_from(new_wrapped.ciphertext.len())
+            .map_err(|_| AppError::Internal("Invalid wrapped DEK size".into()))?;
+
+        // Assemble new v2 envelope with current KEK.
+        let total = V2_HEADER_SIZE + new_wrapped_len as usize + data_portion.len();
+        let mut result = Vec::with_capacity(total);
+        result.push(VERSION_V2);
+        result.push(new_wrapped.key_id);
+        result.extend_from_slice(&new_wrapped_len.to_be_bytes());
+        result.extend_from_slice(&new_wrapped.ciphertext);
+        result.extend_from_slice(data_portion);
+
+        Ok(result)
+    }
+
+    pub(super) async fn authenticated_current_v2_size(
+        &self,
+        ciphertext: &[u8],
+        aad: &[u8],
+    ) -> Result<Option<usize>, AppError> {
+        let verified = self.authenticate_v2(ciphertext, aad).await?;
+        if verified.is_current {
+            // Verification previously opened the current envelope to check its size.
+            self.counters.v2_current.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(verified.size))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn authenticate_v2<'a>(
+        &self,
+        ciphertext: &'a [u8],
+        aad: &[u8],
+    ) -> Result<AuthenticatedV2<'a>, AppError> {
         if !looks_like_v2(ciphertext) {
             return Err(AppError::Internal(
                 "rewrap() only supports v2 envelope format".to_string(),
@@ -791,31 +713,13 @@ impl EncryptionKeys {
         // Never count a recognizable header/current key selector as verified
         // data. Authenticate the exact v2 payload, without a legacy fallback,
         // before either the no-op or wrapping a new envelope.
-        let plaintext = Zeroizing::new(decrypt_raw_with_aad(data_portion, &plaintext_dek, aad)?);
-        drop(plaintext);
-        if primary_unwrapped && kek_id == self.provider.current_key_id() {
-            return Ok(ciphertext.to_vec());
-        }
-
-        // Wrap with current key via provider (plaintext_dek is Zeroizing<Vec<u8>>).
-        let new_wrapped = self.provider.wrap_dek(&plaintext_dek).await?;
-        if new_wrapped.ciphertext.is_empty() || new_wrapped.ciphertext.len() > MAX_WRAPPED_DEK_SIZE
-        {
-            return Err(AppError::Internal("Invalid wrapped DEK size".into()));
-        }
-        let new_wrapped_len = u16::try_from(new_wrapped.ciphertext.len())
-            .map_err(|_| AppError::Internal("Invalid wrapped DEK size".into()))?;
-
-        // Assemble new v2 envelope with current KEK.
-        let total = V2_HEADER_SIZE + new_wrapped_len as usize + data_portion.len();
-        let mut result = Vec::with_capacity(total);
-        result.push(VERSION_V2);
-        result.push(new_wrapped.key_id);
-        result.extend_from_slice(&new_wrapped_len.to_be_bytes());
-        result.extend_from_slice(&new_wrapped.ciphertext);
-        result.extend_from_slice(data_portion);
-
-        Ok(result)
+        let plaintext = decrypt_raw_with_aad(data_portion, &plaintext_dek, aad)?;
+        Ok(AuthenticatedV2 {
+            dek: plaintext_dek,
+            data_portion,
+            size: plaintext.len(),
+            is_current: primary_unwrapped && kek_id == self.provider.current_key_id(),
+        })
     }
 
     fn log_once(&self, flag: &AtomicBool, message: &str) {
@@ -836,26 +740,12 @@ fn looks_like_v1(data: &[u8]) -> bool {
 }
 
 /// Low-level AES-256-GCM decryption: expects `nonce(12) || ciphertext || tag`.
-fn decrypt_raw(data: &[u8], key: &[u8]) -> Result<Vec<u8>, AppError> {
-    if data.len() < NONCE_SIZE {
-        return Err(AppError::Internal(
-            "Ciphertext too short to contain nonce".to_string(),
-        ));
-    }
-
-    let (nonce_bytes, encrypted) = data.split_at(NONCE_SIZE);
-    let nonce = Nonce::from_slice(nonce_bytes);
-
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| AppError::Internal(format!("Failed to create AES cipher: {e}")))?;
-
-    cipher
-        .decrypt(nonce, encrypted)
-        .map_err(|e| AppError::Internal(format!("AES decryption failed: {e}")))
-}
-
 /// Low-level AES-256-GCM decryption with AAD: expects `nonce(12) || ciphertext || tag`.
-fn decrypt_raw_with_aad(data: &[u8], key: &[u8], aad: &[u8]) -> Result<Vec<u8>, AppError> {
+fn decrypt_raw_with_aad(
+    data: &[u8],
+    key: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
     if data.len() < NONCE_SIZE {
         return Err(AppError::Internal(
             "Ciphertext too short to contain nonce".to_string(),
@@ -876,6 +766,7 @@ fn decrypt_raw_with_aad(data: &[u8], key: &[u8], aad: &[u8]) -> Result<Vec<u8>, 
                 aad,
             },
         )
+        .map(Zeroizing::new)
         .map_err(|e| AppError::Internal(format!("AES decryption failed: {e}")))
 }
 
@@ -886,7 +777,7 @@ fn decrypt_raw_with_aad(data: &[u8], key: &[u8], aad: &[u8]) -> Result<Vec<u8>, 
 ///
 /// Returns: `nonce || ciphertext || tag` (all concatenated).
 #[cfg(test)]
-pub fn encrypt(plaintext: &[u8], key: &[u8]) -> Result<Vec<u8>, AppError> {
+fn encrypt(plaintext: &[u8], key: &[u8]) -> Result<Vec<u8>, AppError> {
     if key.len() != 32 {
         return Err(AppError::Internal(
             "AES key must be exactly 32 bytes".to_string(),
@@ -916,28 +807,14 @@ pub fn encrypt(plaintext: &[u8], key: &[u8]) -> Result<Vec<u8>, AppError> {
 ///
 /// Expects the input to be `nonce (12 bytes) || ciphertext || tag`.
 #[cfg(test)]
-pub fn decrypt(ciphertext: &[u8], key: &[u8]) -> Result<Vec<u8>, AppError> {
+fn decrypt(ciphertext: &[u8], key: &[u8]) -> Result<Zeroizing<Vec<u8>>, AppError> {
     if key.len() != 32 {
         return Err(AppError::Internal(
             "AES key must be exactly 32 bytes".to_string(),
         ));
     }
 
-    if ciphertext.len() < NONCE_SIZE {
-        return Err(AppError::Internal(
-            "Ciphertext too short to contain nonce".to_string(),
-        ));
-    }
-
-    let (nonce_bytes, encrypted) = ciphertext.split_at(NONCE_SIZE);
-    let nonce = Nonce::from_slice(nonce_bytes);
-
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| AppError::Internal(format!("Failed to create AES cipher: {e}")))?;
-
-    cipher
-        .decrypt(nonce, encrypted)
-        .map_err(|e| AppError::Internal(format!("AES decryption failed: {e}")))
+    decrypt_raw_with_aad(ciphertext, key, &[])
 }
 
 /// Encrypt plaintext using AES-256-GCM with the v1 format (kept for tests).
@@ -985,8 +862,10 @@ mod tests {
 
     fn test_config(key_hex: &str, prev_hex: Option<&str>) -> AppConfig {
         AppConfig {
+            crash_reporting: Default::default(),
             port: 3001,
             shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+            admin_setup_secret_hash: None,
             auth_device_eight_char_codes: false,
             resource_request_proof_enabled: false,
             base_url: "http://localhost:3001".to_string(),
@@ -1066,6 +945,7 @@ mod tests {
             android_app_package: None,
             android_app_sha256_cert_fingerprints: Vec::new(),
             mobile_app_return_schemes: Vec::new(),
+            mobile_social_redirect_uris: Vec::new(),
             apns_sandbox: true,
             key_provider: "local".to_string(),
             aws_kms_key_arn: None,
@@ -1075,6 +955,8 @@ mod tests {
             instance_name: "test-backend".to_string(),
             automation_continuation_v2_enabled: false,
             security_rollout: Default::default(),
+            admin_mfa_enforcement: Default::default(),
+            auth_verification_legacy_cutoff_at: None,
             internal_bind_addr: "127.0.0.1:3002".to_string(),
             internal_advertise_url: "http://127.0.0.1:3002".to_string(),
             internal_dispatch_hmac_key: None,
@@ -1100,6 +982,7 @@ mod tests {
             node_max_ws_connections: 100,
             node_max_stream_duration_secs: 300,
             node_hmac_signing_enabled: true,
+            zoho_lark_transfer_prerelease_drained: false,
             proxy_max_body_size: 100 * 1024 * 1024,
             llm_max_body_size: 10 * 1024 * 1024,
             proxy_stream_idle_timeout_secs: 60,
@@ -1137,6 +1020,7 @@ mod tests {
             billing_allocations_enabled: false,
             billing_stripe_purchases: None,
             lago_api_url: None,
+            lago_wallet_transfer_v1: false,
             lago_api_key: None,
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,
@@ -1154,6 +1038,7 @@ mod tests {
 
     #[derive(Debug)]
     struct MockKeyProvider {
+        wraps: AtomicU64,
         current_key_id: u8,
         current_mask: u8,
         previous: Option<(u8, u8)>,
@@ -1162,6 +1047,7 @@ mod tests {
     impl MockKeyProvider {
         fn new(current_key_id: u8, current_mask: u8, previous: Option<(u8, u8)>) -> Self {
             Self {
+                wraps: AtomicU64::new(0),
                 current_key_id,
                 current_mask,
                 previous,
@@ -1172,6 +1058,7 @@ mod tests {
     #[async_trait]
     impl KeyProvider for MockKeyProvider {
         async fn wrap_dek(&self, plaintext_dek: &[u8]) -> Result<WrappedKey, AppError> {
+            self.wraps.fetch_add(1, Ordering::Relaxed);
             let mut ciphertext = Vec::with_capacity(3 + plaintext_dek.len());
             ciphertext.push(self.current_mask);
             ciphertext.push(0xA5);
@@ -1245,9 +1132,9 @@ mod tests {
         let plaintext = b"sensitive credential data";
 
         let encrypted = encrypt(plaintext, &key).unwrap();
-        let decrypted = decrypt(&encrypted, &key).unwrap();
+        let decrypted: Zeroizing<Vec<u8>> = decrypt(&encrypted, &key).unwrap();
 
-        assert_eq!(decrypted, plaintext);
+        assert_eq!(decrypted.as_slice(), plaintext);
     }
 
     #[test]
@@ -1262,8 +1149,8 @@ mod tests {
         assert_ne!(enc1, enc2);
 
         // Both should decrypt to the same plaintext
-        assert_eq!(decrypt(&enc1, &key).unwrap(), plaintext);
-        assert_eq!(decrypt(&enc2, &key).unwrap(), plaintext);
+        assert_eq!(decrypt(&enc1, &key).unwrap().as_slice(), plaintext);
+        assert_eq!(decrypt(&enc2, &key).unwrap().as_slice(), plaintext);
     }
 
     #[test]
@@ -1314,7 +1201,7 @@ mod tests {
         let plaintext = vec![0x42u8; 10_000];
         let encrypted = encrypt(&plaintext, &key).unwrap();
         let decrypted = decrypt(&encrypted, &key).unwrap();
-        assert_eq!(decrypted, plaintext);
+        assert_eq!(decrypted.as_slice(), plaintext);
     }
 
     #[test]
@@ -1359,8 +1246,8 @@ mod tests {
         assert_eq!(encrypted[0], VERSION_V2);
         assert_eq!(encrypted[1], keys.provider.current_key_id());
 
-        let decrypted = keys.decrypt(&encrypted).await.unwrap();
-        assert_eq!(decrypted, plaintext);
+        let decrypted: Zeroizing<Vec<u8>> = keys.decrypt(&encrypted).await.unwrap();
+        assert_eq!(decrypted.as_slice(), plaintext);
     }
 
     #[tokio::test]
@@ -1373,8 +1260,8 @@ mod tests {
         let enc2 = keys.encrypt(plaintext).await.unwrap();
 
         assert_ne!(enc1, enc2);
-        assert_eq!(keys.decrypt(&enc1).await.unwrap(), plaintext);
-        assert_eq!(keys.decrypt(&enc2).await.unwrap(), plaintext);
+        assert_eq!(keys.decrypt(&enc1).await.unwrap().as_slice(), plaintext);
+        assert_eq!(keys.decrypt(&enc2).await.unwrap().as_slice(), plaintext);
     }
 
     #[tokio::test]
@@ -1395,7 +1282,7 @@ mod tests {
         let plaintext = vec![0x42u8; 10_000];
         let encrypted = keys.encrypt(&plaintext).await.unwrap();
         let decrypted = keys.decrypt(&encrypted).await.unwrap();
-        assert_eq!(decrypted, plaintext);
+        assert_eq!(decrypted.as_slice(), plaintext);
     }
 
     #[tokio::test]
@@ -1423,7 +1310,7 @@ mod tests {
 
         // EncryptionKeys should be able to decrypt v0 data
         let decrypted = keys.decrypt(&v0_encrypted).await.unwrap();
-        assert_eq!(decrypted, plaintext);
+        assert_eq!(decrypted.as_slice(), plaintext);
     }
 
     #[tokio::test]
@@ -1440,7 +1327,7 @@ mod tests {
 
         // Should decrypt using the previous key fallback
         let decrypted = keys.decrypt(&v0_encrypted).await.unwrap();
-        assert_eq!(decrypted, plaintext);
+        assert_eq!(decrypted.as_slice(), plaintext);
     }
 
     #[tokio::test]
@@ -1462,7 +1349,7 @@ mod tests {
 
         // Should still decrypt data encrypted under key A
         let decrypted = keys_rotated.decrypt(&encrypted).await.unwrap();
-        assert_eq!(decrypted, b"rotation test");
+        assert_eq!(decrypted.as_slice(), b"rotation test");
     }
 
     #[tokio::test]
@@ -1481,7 +1368,7 @@ mod tests {
         let keys_rollback = EncryptionKeys::from_config(&config_rollback);
 
         let decrypted = keys_rollback.decrypt(&encrypted).await.unwrap();
-        assert_eq!(decrypted, b"rollback test");
+        assert_eq!(decrypted.as_slice(), b"rollback test");
     }
 
     #[tokio::test]
@@ -1494,7 +1381,10 @@ mod tests {
         let encrypted = keys_a.encrypt(b"still on key a").await.unwrap();
 
         let keys_b = EncryptionKeys::from_config(&test_config(&key_b_hex, Some(&key_a_hex)));
-        assert_eq!(keys_b.decrypt(&encrypted).await.unwrap(), b"still on key a");
+        assert_eq!(
+            keys_b.decrypt(&encrypted).await.unwrap().as_slice(),
+            b"still on key a"
+        );
 
         let keys_c = EncryptionKeys::from_config(&test_config(&key_c_hex, Some(&key_b_hex)));
         assert!(keys_c.decrypt(&encrypted).await.is_err());
@@ -1511,7 +1401,10 @@ mod tests {
         encrypted.push(DRAFT_KEY_ID_CURRENT);
         encrypted.extend_from_slice(&encrypt(b"draft v1", &key_bytes).unwrap());
 
-        assert_eq!(keys.decrypt(&encrypted).await.unwrap(), b"draft v1");
+        assert_eq!(
+            keys.decrypt(&encrypted).await.unwrap().as_slice(),
+            b"draft v1"
+        );
     }
 
     #[tokio::test]
@@ -1549,7 +1442,7 @@ mod tests {
 
         let v0_previous = encrypt(b"legacy previous", &previous_bytes).unwrap();
         assert_eq!(
-            keys.decrypt(&v0_previous).await.unwrap(),
+            keys.decrypt(&v0_previous).await.unwrap().as_slice(),
             b"legacy previous"
         );
 
@@ -1595,7 +1488,7 @@ mod tests {
 
         // v0 -> EncryptionKeys decrypt
         let decrypted = keys.decrypt(&v0_encrypted).await.unwrap();
-        assert_eq!(decrypted, plaintext);
+        assert_eq!(decrypted.as_slice(), plaintext);
 
         // EncryptionKeys encrypt -> verify it's v2
         let v2_encrypted = keys.encrypt(plaintext).await.unwrap();
@@ -1603,7 +1496,7 @@ mod tests {
 
         // v2 -> EncryptionKeys decrypt
         let decrypted2 = keys.decrypt(&v2_encrypted).await.unwrap();
-        assert_eq!(decrypted2, plaintext);
+        assert_eq!(decrypted2.as_slice(), plaintext);
     }
 
     // -- v1 backward compatibility: decrypt v1-formatted ciphertexts --
@@ -1619,7 +1512,7 @@ mod tests {
         assert_eq!(v1_encrypted[0], VERSION_V1);
 
         let decrypted = keys.decrypt(&v1_encrypted).await.unwrap();
-        assert_eq!(decrypted, b"v1 format data");
+        assert_eq!(decrypted.as_slice(), b"v1 format data");
     }
 
     #[tokio::test]
@@ -1631,7 +1524,7 @@ mod tests {
 
         let v1_encrypted = encrypt_v1(b"v1 previous key", &previous_bytes).unwrap();
         let decrypted = keys.decrypt(&v1_encrypted).await.unwrap();
-        assert_eq!(decrypted, b"v1 previous key");
+        assert_eq!(decrypted.as_slice(), b"v1 previous key");
     }
 
     // -- v2 envelope encryption tests --
@@ -1651,7 +1544,7 @@ mod tests {
         assert_eq!(wrapped_dek_len, WRAPPED_DEK_SIZE);
 
         let decrypted = keys.decrypt(&encrypted).await.unwrap();
-        assert_eq!(decrypted, plaintext);
+        assert_eq!(decrypted.as_slice(), plaintext);
     }
 
     #[tokio::test]
@@ -1661,9 +1554,9 @@ mod tests {
         let aad = b"binding-hash-A";
 
         let blob = keys.encrypt_with_aad(b"secret-payload", aad).await.unwrap();
-        let plaintext = keys.decrypt_with_aad(&blob, aad).await.unwrap();
+        let plaintext: Zeroizing<Vec<u8>> = keys.decrypt_with_aad(&blob, aad).await.unwrap();
 
-        assert_eq!(plaintext, b"secret-payload");
+        assert_eq!(plaintext.as_slice(), b"secret-payload");
     }
 
     #[tokio::test]
@@ -1703,8 +1596,8 @@ mod tests {
         // Different DEKs and nonces means completely different output
         assert_ne!(enc1, enc2);
 
-        assert_eq!(keys.decrypt(&enc1).await.unwrap(), plaintext);
-        assert_eq!(keys.decrypt(&enc2).await.unwrap(), plaintext);
+        assert_eq!(keys.decrypt(&enc1).await.unwrap().as_slice(), plaintext);
+        assert_eq!(keys.decrypt(&enc2).await.unwrap().as_slice(), plaintext);
     }
 
     #[tokio::test]
@@ -1727,7 +1620,7 @@ mod tests {
         let plaintext = vec![0x42u8; 100_000];
         let encrypted = keys.encrypt(&plaintext).await.unwrap();
         let decrypted = keys.decrypt(&encrypted).await.unwrap();
-        assert_eq!(decrypted, plaintext);
+        assert_eq!(decrypted.as_slice(), plaintext);
     }
 
     #[tokio::test]
@@ -1779,7 +1672,7 @@ mod tests {
         // Rotate: KEK-B current, KEK-A previous
         let keys_rotated = EncryptionKeys::from_config(&test_config(&key_b_hex, Some(&key_a_hex)));
         let decrypted = keys_rotated.decrypt(&encrypted).await.unwrap();
-        assert_eq!(decrypted, b"kek rotation test");
+        assert_eq!(decrypted.as_slice(), b"kek rotation test");
 
         // Verify stats show v2_previous
         let stats = keys_rotated.decrypt_stats();
@@ -1810,7 +1703,7 @@ mod tests {
         // Decrypt rewrapped ciphertext with KEK-B only (no previous)
         let keys_b_only = EncryptionKeys::from_config(&test_config(&key_b_hex, None));
         let decrypted = keys_b_only.decrypt(&rewrapped).await.unwrap();
-        assert_eq!(decrypted, b"rewrap test");
+        assert_eq!(decrypted.as_slice(), b"rewrap test");
     }
 
     #[tokio::test]
@@ -1913,9 +1806,47 @@ mod tests {
         let primary_only = EncryptionKeys::with_provider(primary);
         assert!(primary_only.decrypt(&original).await.is_err());
         assert_eq!(
-            primary_only.decrypt(&rewritten).await.unwrap(),
+            primary_only.decrypt(&rewritten).await.unwrap().as_slice(),
             b"collision fixture"
         );
+    }
+
+    #[tokio::test]
+    async fn oracle_verification_authenticates_before_attributing_a_colliding_selector() {
+        use crate::crypto::record_field::oracle::OracleOuter;
+        let old = Arc::new(MockKeyProvider::new(0x11, 0x33, None));
+        let primary = Arc::new(MockKeyProvider::new(0x11, 0x77, None));
+        let old_keys = EncryptionKeys::with_provider(old.clone());
+        let keys = EncryptionKeys::with_provider_and_fallback(primary.clone(), Some(old));
+        let outer = OracleOuter::snapshot("pool:λ", "", 1);
+        let sealed = b"worker-sealed bytes";
+        let stored = outer.seal(&old_keys, sealed).await.unwrap();
+        assert_eq!(
+            outer.authenticate_current(&keys, &stored).await.unwrap(),
+            None
+        );
+        assert_eq!(primary.wraps.load(Ordering::Relaxed), 0);
+        let current = outer.rewrap(&keys, &stored).await.unwrap();
+        assert_eq!(
+            outer.authenticate_current(&keys, &current).await.unwrap(),
+            Some(sealed.len())
+        );
+        assert_eq!(primary.wraps.load(Ordering::Relaxed), 1);
+        assert_eq!(keys.decrypt_stats().v2_current, 1);
+        assert_eq!(keys.decrypt_stats().v2_fallback, 0);
+        let data = |v: &[u8]| 4 + usize::from(u16::from_be_bytes([v[2], v[3]]));
+        assert_eq!(stored[data(&stored)..], current[data(&current)..]);
+        assert_eq!(
+            outer.open(&keys, &current).await.unwrap().as_slice(),
+            sealed
+        );
+        let swapped = OracleOuter::snapshot("pool", ":λ", 1);
+        assert!(swapped.authenticate_current(&keys, &current).await.is_err());
+        for index in [0, 1, 2, 4, current.len() - 1] {
+            let mut damaged = current.clone();
+            damaged[index] ^= 0x80;
+            assert!(outer.authenticate_current(&keys, &damaged).await.is_err());
+        }
     }
 
     #[tokio::test]
@@ -1967,7 +1898,7 @@ mod tests {
         // Rollback: KEK-A current, KEK-B previous
         let keys_rollback = EncryptionKeys::from_config(&test_config(&key_a_hex, Some(&key_b_hex)));
         let decrypted = keys_rollback.decrypt(&encrypted).await.unwrap();
-        assert_eq!(decrypted, b"rollback v2 test");
+        assert_eq!(decrypted.as_slice(), b"rollback v2 test");
     }
 
     #[tokio::test]
@@ -2015,15 +1946,15 @@ mod tests {
 
         // v0 decrypt
         let v0 = encrypt(plaintext, &key_bytes).unwrap();
-        assert_eq!(keys.decrypt(&v0).await.unwrap(), plaintext);
+        assert_eq!(keys.decrypt(&v0).await.unwrap().as_slice(), plaintext);
 
         // v1 decrypt
         let v1 = encrypt_v1(plaintext, &key_bytes).unwrap();
-        assert_eq!(keys.decrypt(&v1).await.unwrap(), plaintext);
+        assert_eq!(keys.decrypt(&v1).await.unwrap().as_slice(), plaintext);
 
         // v2 decrypt (via encrypt)
         let v2 = keys.encrypt(plaintext).await.unwrap();
-        assert_eq!(keys.decrypt(&v2).await.unwrap(), plaintext);
+        assert_eq!(keys.decrypt(&v2).await.unwrap().as_slice(), plaintext);
 
         // Verify stats
         let stats = keys.decrypt_stats();
@@ -2093,7 +2024,10 @@ mod tests {
 
         // First rotation: B current, A previous -- still decryptable
         let keys_b = EncryptionKeys::from_config(&test_config(&key_b_hex, Some(&key_a_hex)));
-        assert_eq!(keys_b.decrypt(&encrypted).await.unwrap(), b"needs rewrap");
+        assert_eq!(
+            keys_b.decrypt(&encrypted).await.unwrap().as_slice(),
+            b"needs rewrap"
+        );
 
         // Second rotation without rewrap: C current, B previous -- KEK-A gone
         let keys_c = EncryptionKeys::from_config(&test_config(&key_c_hex, Some(&key_b_hex)));
@@ -2110,7 +2044,10 @@ mod tests {
         assert_eq!(encrypted[0], VERSION_V2);
         assert_eq!(encrypted[1], 0x7A);
         assert_eq!(wrapped_dek_len, 35);
-        assert_eq!(keys.decrypt(&encrypted).await.unwrap(), b"provider only");
+        assert_eq!(
+            keys.decrypt(&encrypted).await.unwrap().as_slice(),
+            b"provider only"
+        );
     }
 
     #[tokio::test]
@@ -2126,7 +2063,7 @@ mod tests {
         )));
 
         let decrypted = rotated_keys.decrypt(&encrypted).await.unwrap();
-        assert_eq!(decrypted, b"provider rewrap");
+        assert_eq!(decrypted.as_slice(), b"provider rewrap");
 
         let rewrapped = rotated_keys.rewrap(&encrypted).await.unwrap();
         let wrapped_dek_len = u16::from_be_bytes([rewrapped[2], rewrapped[3]]) as usize;
@@ -2137,7 +2074,7 @@ mod tests {
         let current_only =
             EncryptionKeys::with_provider(Arc::new(MockKeyProvider::new(0x9C, 0x77, None)));
         assert_eq!(
-            current_only.decrypt(&rewrapped).await.unwrap(),
+            current_only.decrypt(&rewrapped).await.unwrap().as_slice(),
             b"provider rewrap"
         );
     }
@@ -2159,7 +2096,7 @@ mod tests {
         // Second rotation: C current, B previous -- rewrapped data still works
         let keys_c = EncryptionKeys::from_config(&test_config(&key_c_hex, Some(&key_b_hex)));
         let decrypted = keys_c.decrypt(&rewrapped).await.unwrap();
-        assert_eq!(decrypted, b"rewrap chain");
+        assert_eq!(decrypted.as_slice(), b"rewrap chain");
     }
 
     #[tokio::test]
@@ -2194,7 +2131,7 @@ mod tests {
         v0.extend_from_slice(&encrypted);
 
         assert!(looks_like_v2(&v0));
-        assert_eq!(keys.decrypt(&v0).await.unwrap(), plaintext);
+        assert_eq!(keys.decrypt(&v0).await.unwrap().as_slice(), plaintext);
     }
 
     #[tokio::test]
@@ -2230,7 +2167,7 @@ mod tests {
         v0.extend_from_slice(&encrypted);
 
         assert!(looks_like_v2(&v0));
-        assert_eq!(keys.decrypt(&v0).await.unwrap(), plaintext);
+        assert_eq!(keys.decrypt(&v0).await.unwrap().as_slice(), plaintext);
     }
 
     #[tokio::test]
@@ -2276,7 +2213,7 @@ mod tests {
         );
 
         let decrypted = migration_keys.decrypt(&encrypted).await.unwrap();
-        assert_eq!(decrypted, b"fallback test data");
+        assert_eq!(decrypted.as_slice(), b"fallback test data");
 
         let stats = migration_keys.decrypt_stats();
         assert_eq!(stats.v2_fallback, 1);
@@ -2303,7 +2240,7 @@ mod tests {
         // Decrypt rewrapped with KMS only (no fallback)
         let kms_only = EncryptionKeys::with_provider(kms_mock);
         let decrypted = kms_only.decrypt(&rewrapped).await.unwrap();
-        assert_eq!(decrypted, b"rewrap via fallback");
+        assert_eq!(decrypted.as_slice(), b"rewrap via fallback");
     }
 
     #[tokio::test]

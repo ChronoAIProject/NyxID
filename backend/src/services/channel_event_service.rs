@@ -78,7 +78,6 @@ struct PreparedDeviceEvent {
 #[allow(clippy::too_many_arguments)]
 pub async fn forward_event(
     db: &mongodb::Database,
-    http_client: &reqwest::Client,
     config: &AppConfig,
     keys: &crate::crypto::jwt::JwtKeys,
     rate_limiter: &PerChannelEventLimiter,
@@ -258,10 +257,16 @@ pub async fn forward_event(
     // 8. Forward and measure latency.
     let started = std::time::Instant::now();
     let delivery = channel_relay_service::forward_to_agent(
-        http_client,
+        channel_relay_service::callback_request(
+            db,
+            config,
+            conversation.channel_bot_id.as_deref(),
+            &api_key.id,
+            &callback_url,
+        )
+        .await,
         config,
         keys,
-        &callback_url,
         payload,
         &api_key.id,
         &api_key.key_hash,
@@ -353,9 +358,13 @@ pub async fn forward_event(
             release_event_claim(db, &dedup_claim, conversation_id, &envelope.event_id).await;
             // Flip the ChannelMessage row from "pending" → "failed" so
             // retries don't accumulate phantom in-flight entries.
-            if let Err(update_err) =
-                channel_relay_service::update_callback_status(db, &stored_message.id, "failed")
-                    .await
+            if let Err(update_err) = super::channel_activity_service::record_callback_failure(
+                db,
+                &stored_message,
+                upstream_status,
+                &err,
+            )
+            .await
             {
                 tracing::warn!(
                     conversation_id = %conversation_id,
@@ -394,11 +403,14 @@ async fn prepare_device_event(
     api_key_id: &str,
     envelope: &EventEnvelope,
 ) -> AppResult<PreparedDeviceEvent> {
-    let api_key = db
-        .collection::<ApiKey>(API_KEYS)
+    use super::channel_guest_access::relay::RetainedRelayKey;
+    let retained = db
+        .collection::<RetainedRelayKey>(API_KEYS)
         .find_one(doc! { "_id": api_key_id, "is_active": true })
         .await?
         .ok_or_else(|| AppError::NotFound("API key not found".to_string()))?;
+    retained.require_broad_access(db).await?;
+    let api_key = retained.key;
     let callback_url = api_key.callback_url.clone().ok_or_else(|| {
         AppError::ChannelRelayFailed(
             "agent_callback_url_not_configured: target API key has no callback_url".to_string(),
@@ -451,7 +463,6 @@ async fn release_event_claim(
 #[allow(clippy::too_many_arguments)]
 pub async fn forward_trigger_event(
     db: &mongodb::Database,
-    http_client: &reqwest::Client,
     config: &AppConfig,
     keys: &crate::crypto::jwt::JwtKeys,
     rate_limiter: &PerChannelEventLimiter,
@@ -507,7 +518,6 @@ pub async fn forward_trigger_event(
     };
     forward_event(
         db,
-        http_client,
         config,
         keys,
         rate_limiter,
@@ -590,6 +600,7 @@ async fn lookup_recent_inbound_thread_id(
             "conversation_id": conversation_id,
             "direction": "inbound",
             "platform": { "$ne": "device" },
+            "guest_relay": null,
             "thread_id": { "$exists": true, "$ne": null },
         })
         .sort(doc! { "created_at": -1 })
@@ -643,6 +654,7 @@ fn build_device_callback_payload(
         correlation_id: String::new(),
         platform: "device".to_string(),
         reply_token: None,
+        guest_access_token: None,
         agent: CallbackAgent {
             api_key_id: api_key.id.clone(),
             name: api_key.name.clone(),
@@ -773,6 +785,24 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn channel_guest_device_event_cannot_mint_guest_identity_or_a_reply() {
+        let mut event = envelope();
+        event.source = "claimed-account".into();
+        event.payload = Some(serde_json::json!({
+            "actor_id": "claimed-account",
+            "conversation_type": "private",
+            "guest_access_token": "external assertion"
+        }));
+        let payload =
+            build_device_callback_payload(&conversation(), &api_key(), &event, "source").unwrap();
+        assert_eq!(payload.platform, "device");
+        assert!(payload.reply_token.is_none());
+        assert!(payload.guest_access_token.is_none());
+        assert!(payload.thread_id.is_none());
+        assert_eq!(payload.sender.platform_id, "claimed-account");
     }
 
     fn api_key() -> ApiKey {

@@ -133,6 +133,8 @@ crate::exact_credit_model! {
         #[serde(default)]
         #[serde(with = "crate::models::credits::whole")]
         pub expired_credits: Credits,
+        #[serde(default, serialize_with = "crate::models::credits::whole::serialize", deserialize_with = "nullable_credits")]
+        pub transferred_out_credits: Credits,
         #[serde(default, with = "crate::models::bson_datetime::optional")]
         pub credits_expired_at: Option<DateTime<Utc>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,4 +144,11 @@ crate::exact_credit_model! {
         #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
         pub updated_at: DateTime<Utc>,
     }
+}
+
+fn nullable_credits<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Credits, D::Error> {
+    super::credits::whole::optional::deserialize(deserializer)
+        .map(|value| value.unwrap_or(Credits::ZERO))
 }

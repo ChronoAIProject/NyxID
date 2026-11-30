@@ -46,6 +46,15 @@ pub struct CreditGrantScheduleOrigin {
     pub period_start: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreditGrantTransferOrigin {
+    pub transfer_id: String,
+    pub source_grant_id: String,
+    pub donor_user_id: String,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub transferred_at: DateTime<Utc>,
+}
+
 crate::exact_credit_model! {
     [
         ("amount", "amount_micros"),
@@ -62,6 +71,12 @@ crate::exact_credit_model! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub schedule_origin: Option<CreditGrantScheduleOrigin>,
         pub recipient_user_id: String,
+        #[serde(default)]
+        pub allow_org_transfer: bool,
+        #[serde(default)]
+        pub transfer_origin: Option<CreditGrantTransferOrigin>,
+        #[serde(default, with = "crate::models::credits::whole")]
+        pub transferred_out: Credits,
         pub target_kind: BillingTargetKind,
         #[serde(default)]
         pub target_org_ids: Vec<String>,

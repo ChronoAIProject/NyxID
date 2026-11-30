@@ -91,6 +91,9 @@ pub struct ConnectedServiceResponse {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ConnectLinkStatusResponse {
+    /// Present on hosted decline responses when this request's transition is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled_here: Option<bool>,
     pub id: String,
     pub status: String,
     pub service_name: String,
@@ -429,7 +432,7 @@ pub async fn cancel_hosted_connect_link(
     {
         return Err(AppError::ConnectLinkRateLimited);
     }
-    let view = match connect_link_service::cancel_by_token(
+    let (view, cancelled_here) = match connect_link_service::cancel_by_token(
         &state.db,
         &auth_user.user_id.to_string(),
         &body.token,
@@ -468,7 +471,9 @@ pub async fn cancel_hosted_connect_link(
         &view.link.id,
     )
     .await;
-    Ok(Json(status_response(view)?))
+    let mut response = status_response(view)?;
+    response.cancelled_here = Some(cancelled_here);
+    Ok(Json(response))
 }
 
 #[utoipa::path(
@@ -484,7 +489,7 @@ pub async fn complete_connect_link(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<CompleteConnectLinkRequest>,
-) -> AppResult<Json<CompleteConnectLinkResponse>> {
+) -> AppResult<(HeaderMap, Json<CompleteConnectLinkResponse>)> {
     let client_ip = resolve_client_ip(&headers, addr, &state)?;
     if !state
         .connect_link_complete_limiter
@@ -539,7 +544,7 @@ pub async fn complete_connect_link(
             };
             let mut response = completion_response(view, "completed")?;
             response.credential_verification = verification;
-            Ok(Json(response))
+            Ok((HeaderMap::new(), Json(response)))
         }
         connect_link_service::CompleteResult::OauthRequired {
             view,
@@ -573,8 +578,14 @@ pub async fn complete_connect_link(
             )
             .await?;
             let mut response = completion_response(view, "oauth_required")?;
+            let launch_headers = super::user_tokens::connector_launch_headers(
+                &state,
+                &auth_user,
+                &initiate_result.state_id,
+                &initiate_result.launch_proof,
+            )?;
             response.authorization_url = Some(initiate_result.authorization_url);
-            Ok(Json(response))
+            Ok((launch_headers, Json(response)))
         }
         connect_link_service::CompleteResult::DeviceCodeRequired {
             view,
@@ -618,14 +629,17 @@ pub async fn complete_connect_link(
                             &completed.link.id,
                         )
                         .await;
-                        Ok(Json(completion_response(completed, "completed")?))
+                        Ok((
+                            HeaderMap::new(),
+                            Json(completion_response(completed, "completed")?),
+                        ))
                     }
                     "pending" | "slow_down" => {
                         let mut response = completion_response(view, "device_code_required")?;
                         response.device_state = Some(device_state.to_string());
                         response.device_interval = poll.interval;
                         response.device_status = Some(poll.status);
-                        Ok(Json(response))
+                        Ok((HeaderMap::new(), Json(response)))
                     }
                     "expired" | "denied" => Err(AppError::BadRequest(format!(
                         "Provider device authorization {}",
@@ -655,7 +669,7 @@ pub async fn complete_connect_link(
             response.device_state = Some(device.state);
             response.device_interval = Some(device.interval);
             response.device_status = Some("pending".to_string());
-            Ok(Json(response))
+            Ok((HeaderMap::new(), Json(response)))
         }
     }
 }
@@ -711,6 +725,7 @@ fn status_response(view: connect_link_service::LinkView) -> AppResult<ConnectLin
         _ => None,
     };
     Ok(ConnectLinkStatusResponse {
+        cancelled_here: None,
         id: view.link.id,
         status: status_name(view.link.status).to_string(),
         service_name: view.service.service_name,
@@ -758,6 +773,7 @@ fn resolve_client_ip(headers: &HeaderMap, addr: SocketAddr, state: &AppState) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::credential_record_fixtures::set_catalog_credential;
     use crate::models::connect_link::{COLLECTION_NAME as CONNECT_LINKS, ConnectLink};
     use crate::models::downstream_service::{
         COLLECTION_NAME as DOWNSTREAM_SERVICES, DownstreamService, test_helpers::dummy_service,
@@ -835,12 +851,12 @@ mod tests {
             audience: crate::models::downstream_service::PlatformKeyAudience::Public,
             ..Default::default()
         });
-        catalog.credential_encrypted = f
-            .state
-            .encryption_keys
-            .encrypt(b"fixture-platform-key")
-            .await
-            .unwrap();
+        set_catalog_credential(
+            &f.state.encryption_keys,
+            &mut catalog,
+            b"fixture-platform-key",
+        )
+        .await;
         f.state
             .db
             .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
@@ -1021,11 +1037,13 @@ mod tests {
             delegation_scopes: String::new(),
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled: false,
+            first_party_management: false,
             revocation_webhook_url: None,
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,
             connection_webhook_secret_encrypted: None,
             connection_webhook_key_id: None,
+            secret_context_versions: Default::default(),
             connection_webhook_enabled: false,
             created_by: Some("test".to_string()),
             created_at: now,
@@ -1073,7 +1091,7 @@ mod tests {
             .next()
             .expect("raw token in connect URL")
             .to_string();
-        let Json(completed) = complete_connect_link(
+        let (_, Json(completed)) = complete_connect_link(
             State(state),
             test_auth_user(&actor_id),
             ConnectInfo("127.0.0.1:43129".parse().unwrap()),
@@ -1137,6 +1155,19 @@ mod tests {
         let state = test_app_state(db);
 
         let Json(cancelled) = cancel_hosted_connect_link(
+            State(state.clone()),
+            test_auth_user(&actor_id),
+            ConnectInfo("127.0.0.1:43127".parse().unwrap()),
+            HeaderMap::new(),
+            Json(CancelHostedConnectLinkRequest {
+                token: created.raw_token.clone(),
+            }),
+        )
+        .await
+        .expect("cancel hosted link");
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.cancelled_here, Some(true));
+        let Json(replayed) = cancel_hosted_connect_link(
             State(state),
             test_auth_user(&actor_id),
             ConnectInfo("127.0.0.1:43127".parse().unwrap()),
@@ -1146,8 +1177,9 @@ mod tests {
             }),
         )
         .await
-        .expect("cancel hosted link");
-        assert_eq!(cancelled.status, "cancelled");
+        .expect("read the previous decline");
+        assert_eq!(replayed.cancelled_here, Some(false));
+        assert_eq!(replayed.callback_url, cancelled.callback_url);
         let callback = url::Url::parse(cancelled.callback_url.as_deref().expect("callback"))
             .expect("parse callback");
         assert_eq!(
@@ -1223,7 +1255,7 @@ mod tests {
         .await;
         assert!(matches!(denied, Err(AppError::ConnectLinkNotFound)));
 
-        let Json(completed) = complete_connect_link(
+        let (_, Json(completed)) = complete_connect_link(
             State(state.clone()),
             test_auth_user(&actor_id),
             ConnectInfo("127.0.0.1:43125".parse().unwrap()),

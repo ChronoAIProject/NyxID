@@ -32,6 +32,7 @@ export interface OwnershipTransferRequest {
 }
 
 export interface OwnershipTransferResult {
+  readonly pending?: boolean;
   readonly transfer_id: string;
   readonly resource_kind: OwnershipResourceKind;
   readonly resource_id: string;
@@ -50,4 +51,15 @@ export interface OwnershipDestination {
   readonly display_name: string | null;
   readonly email: string;
   readonly is_active: boolean;
+}
+
+export interface IncomingOwnershipTransfer {
+  readonly invitation_id: string;
+  readonly resource_name: string;
+  readonly resource_id: string;
+  readonly resource_kind: OwnershipResourceKind;
+  readonly previous_owner_user_id: string;
+  readonly new_owner_user_id: string;
+  readonly routes_to_retire: number;
+  readonly expires_at: string;
 }

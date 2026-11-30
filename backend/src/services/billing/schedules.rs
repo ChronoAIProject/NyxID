@@ -16,7 +16,7 @@ use crate::models::credit_grant::{
 };
 use crate::models::credit_schedule::{
     COLLECTION_NAME as CREDIT_SCHEDULES, CreditExpiryPolicy, CreditSchedule, SchedulePeriod,
-    ScheduleRecurrence,
+    ScheduleRecurrence, ScheduleTiming,
 };
 use crate::models::credit_schedule_period::{
     COLLECTION_NAME as CREDIT_SCHEDULE_PERIODS, CreditSchedulePeriod, SchedulePeriodStatus,
@@ -25,7 +25,23 @@ use crate::models::user::{COLLECTION_NAME as USERS, User};
 
 use super::grants::{MAX_GRANT_CREDITS, MAX_GRANT_REASON_LEN};
 
+pub mod eligibility;
 mod progress;
+pub mod recipients;
+pub mod seeding;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_CALENDAR_NOW: DateTime<Utc>;
+}
+
+pub(crate) fn calendar_now() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Ok(now) = TEST_CALENDAR_NOW.try_with(|at| *at) {
+        return now;
+    }
+    Utc::now()
+}
 
 pub const DISBURSEMENT_CHUNK: usize = 200;
 pub const MAX_RECIPIENTS_PER_TICK: usize = 5_000;
@@ -34,8 +50,12 @@ const MAX_SCHEDULES_PER_TICK: i64 = 500;
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct CreateScheduleInput {
+    #[serde(skip_serializing_if = "super::grants::is_false")]
+    pub allow_org_transfer: bool,
     pub amount_credits: i64,
     pub recurrence: ScheduleRecurrence,
+    #[serde(skip_serializing_if = "calendar_timing")]
+    pub timing: ScheduleTiming,
     pub expiry: CreditExpiryPolicy,
     pub target_kind: BillingTargetKind,
     pub target_user_ids: Vec<String>,
@@ -52,6 +72,7 @@ pub struct CreateScheduleInput {
 
 #[derive(Clone, Debug, Default)]
 pub struct UpdateScheduleInput {
+    pub allow_org_transfer: Option<bool>,
     pub amount_credits: Option<i64>,
     pub amount: Option<Credits>,
     pub service_limits: Option<Vec<crate::models::credit_service_limit::CreditServiceLimitInput>>,
@@ -85,10 +106,18 @@ pub struct DisbursementStats {
     pub budget_exhausted: bool,
 }
 
+fn calendar_timing(timing: &ScheduleTiming) -> bool {
+    *timing == ScheduleTiming::Calendar
+}
+
 pub async fn create_schedule(
     db: &mongodb::Database,
     input: CreateScheduleInput,
 ) -> AppResult<CreditSchedule> {
+    if input.allow_org_transfer {
+        super::grants::validate_org_transfer_policy(db, input.target_kind, &input.target_user_ids)
+            .await?;
+    }
     let payload = serde_json::to_string(&input).map_err(|e| AppError::Internal(e.to_string()))?;
     if let Some(row) =
         super::submissions::existing(db, &input.created_by, input.request_id.as_deref(), &payload)
@@ -125,10 +154,12 @@ pub async fn create_schedule(
     let request_id = input.request_id.clone();
     let actor = input.created_by.clone();
     let schedule = CreditSchedule {
+        allow_org_transfer: input.allow_org_transfer,
         id: Uuid::new_v4().to_string(),
         amount_credits: amount.display_whole(),
         amount,
         recurrence: input.recurrence,
+        timing: input.timing,
         expiry: input.expiry,
         target_kind: input.target_kind,
         target_user_ids,
@@ -227,6 +258,9 @@ async fn update_schedule_with_current(
     input: UpdateScheduleInput,
     current: CreditSchedule,
 ) -> AppResult<CreditSchedule> {
+    let allow_org_transfer = input
+        .allow_org_transfer
+        .unwrap_or(current.allow_org_transfer);
     let amount = match (input.amount, input.amount_credits) {
         (Some(amount), _) => validate_exact_amount(amount)?,
         (None, Some(amount_credits)) => validate_amount(amount_credits)?,
@@ -249,6 +283,9 @@ async fn update_schedule_with_current(
             input.target_group_ids,
         ],
     )?;
+    if allow_org_transfer {
+        super::grants::validate_org_transfer_policy(db, target_kind, &requested_targets).await?;
+    }
     let target_user_ids = validate_targets(
         db,
         target_kind,
@@ -308,6 +345,7 @@ async fn update_schedule_with_current(
                 "updated_at": bson::DateTime::from_chrono(current.updated_at),
             },
             doc! { "$set": {
+                "allow_org_transfer": allow_org_transfer,
                 "amount_credits": amount.display_whole(),
                 "amount": amount,
                 "expiry": encode(&expiry, "schedule expiry")?,
@@ -421,6 +459,12 @@ pub async fn disburse_due(
             .unit(async {
                 let schedule: CreditSchedule = recovery_batch::decode(&raw)?;
                 stats.schedules_examined += 1;
+                if schedule.timing == ScheduleTiming::Recipient {
+                    recipients::disburse(db, &schedule, now, &mut remaining_budget, &mut stats)
+                        .await?;
+                    stats.budget_exhausted |= remaining_budget == 0;
+                    return Ok(());
+                }
                 let window = schedule_period(schedule.recurrence, now);
                 let claim = claim_period(db, &schedule, window, now, schedule.is_active).await?;
                 let mut period = match claim {
@@ -453,7 +497,9 @@ pub async fn disburse_due(
                         break;
                     }
                     let last_recipient = recipients.last().cloned().expect("chunk is non-empty");
-                    let grants = grants_for_recipients(&schedule, &period, recipients, Utc::now());
+                    let mut grants =
+                        grants_for_recipients(&schedule, &period, recipients, Utc::now());
+                    super::grants::disable_org_transfer_for_org_recipients(db, &mut grants).await?;
                     let outcome = insert_grant_chunk(db, &grants).await?;
                     stats.recipients_examined += grants.len();
                     stats.grants_created += outcome.inserted_indices.len();
@@ -484,19 +530,17 @@ pub async fn disburse_due(
                         // is deduplicated. Do not publish progress after losing ownership.
                         return Ok(());
                     }
-                    advance_cursor(
-                        db,
-                        &schedule.id,
-                        &period.id,
-                        &last_recipient,
-                        outcome.inserted_count,
-                        now,
-                    )
-                    .await?;
-                    period.cursor_user_id = Some(last_recipient);
+                    // The claim's count predates this walk's fresh inserts.
+                    // Another issuer may already have counted these inserts.
                     period.disbursed_count = period
                         .disbursed_count
                         .saturating_add(outcome.inserted_count as u64);
+                    let advanced =
+                        advance_cursor(db, &schedule.id, &period, &last_recipient, now).await?;
+                    if !advanced && outcome.inserted_count > 0 {
+                        progress::refresh_count(db, &period).await?;
+                    }
+                    period.cursor_user_id = Some(last_recipient);
                     remaining_budget -= grants.len();
                 }
                 Ok(())
@@ -559,10 +603,11 @@ async fn claim_period(
     allow_insert: bool,
 ) -> AppResult<PeriodClaim> {
     let id = period_id(&schedule.id, period.start);
-    let claim_time = Utc::now();
+    let claim_time = calendar_now();
     let update = doc! {
         "$setOnInsert": {
             "schedule_id": &schedule.id,
+            "allow_org_transfer": schedule.allow_org_transfer,
             "period_start": bson::DateTime::from_chrono(period.start),
             "period_end": bson::DateTime::from_chrono(period.end),
             "status": "disbursing",
@@ -710,6 +755,9 @@ fn grants_for_recipients(
             status: CreditGrantStatus::Active,
             issued_ledgered_at: None,
             terminal_ledgered_at: None,
+            allow_org_transfer: period.allow_org_transfer,
+            transfer_origin: None,
+            transferred_out: crate::models::credits::Credits::ZERO,
             terminal_amount: Credits::ZERO,
             active_settlement: None,
             created_at: now,
@@ -774,17 +822,18 @@ pub(super) async fn insert_grant_chunk(
 async fn advance_cursor(
     db: &mongodb::Database,
     schedule_id: &str,
-    period_id: &str,
+    period: &CreditSchedulePeriod,
     cursor: &str,
-    inserted_count: usize,
     now: DateTime<Utc>,
-) -> AppResult<()> {
-    db.collection::<CreditSchedulePeriod>(CREDIT_SCHEDULE_PERIODS)
+) -> AppResult<bool> {
+    let result = db.collection::<CreditSchedulePeriod>(CREDIT_SCHEDULE_PERIODS)
         .update_one(
-            doc! { "_id": period_id, "status": "disbursing" },
+            doc! { "_id": &period.id, "status": "disbursing" },
             doc! {
-                "$max": { "cursor_user_id": cursor },
-                "$inc": { "disbursed_count": inserted_count as i64 },
+                "$max": {
+                    "cursor_user_id": cursor,
+                    "disbursed_count": period.disbursed_count as i64,
+                },
                 "$set": {
                     "lease_expires_at": bson::DateTime::from_chrono(now + Duration::seconds(PERIOD_LEASE_SECS)),
                     "updated_at": bson::DateTime::from_chrono(now),
@@ -796,16 +845,12 @@ async fn advance_cursor(
         .update_one(
             doc! { "_id": schedule_id },
             doc! { "$set": {
-                "last_period_start": period_id
-                    .rsplit_once(':')
-                    .and_then(|(_, millis)| millis.parse::<i64>().ok())
-                    .and_then(DateTime::from_timestamp_millis)
-                    .map_or(Bson::Null, |value| bson::DateTime::from_chrono(value).into()),
+                "last_period_start": bson::DateTime::from_chrono(period.period_start),
                 "last_disbursed_at": bson::DateTime::from_chrono(now),
             } },
         )
         .await?;
-    Ok(())
+    Ok(result.matched_count != 0)
 }
 
 async fn complete_period(
@@ -819,9 +864,8 @@ async fn complete_period(
     db.collection::<CreditSchedulePeriod>(CREDIT_SCHEDULE_PERIODS)
         .update_one(
             doc! { "_id": &period.id, "status": "disbursing" },
-            doc! { "$set": {
+            doc! { "$max": { "disbursed_count": disbursed_count }, "$set": {
                 "status": "complete",
-                "disbursed_count": disbursed_count,
                 "lease_expires_at": Bson::Null,
                 "updated_at": bson::DateTime::from_chrono(now),
                 "completed_at": bson::DateTime::from_chrono(now),
@@ -885,9 +929,8 @@ async fn abandon_elapsed_periods(
                     .collection::<CreditSchedulePeriod>(CREDIT_SCHEDULE_PERIODS)
                     .update_one(
                         doc! { "_id": &period.id, "status": "disbursing" },
-                        doc! { "$set": {
+                        doc! { "$max": { "disbursed_count": disbursed_count }, "$set": {
                             "status": "complete",
-                            "disbursed_count": disbursed_count,
                             "lease_expires_at": Bson::Null,
                             "updated_at": bson::DateTime::from_chrono(now),
                             "completed_at": bson::DateTime::from_chrono(now),

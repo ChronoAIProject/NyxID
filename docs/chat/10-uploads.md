@@ -68,8 +68,9 @@ expires images at settlement.
 Successful binary service responses in a live, non-guest owner turn become
 encrypted attachments without a feature flag. NyxID selects the byte reader
 before consuming the response, using an explicitly binary, non-text content
-type. A candidate becomes a file only if its body is not valid UTF-8 or its
-Content-Disposition identifies an `attachment` or supplies `filename`/`filename*`.
+type. A candidate becomes a file if its bytes have a PDF signature, its body is
+not valid UTF-8, or its Content-Disposition identifies an `attachment` or supplies
+`filename`/`filename*`.
 Otherwise it keeps the exact existing text, including each transport's original
 charset and BOM handling. This preserves AWS JSON MIME types, JWT, JavaScript
 and JSON mislabeled as octet-stream. Missing content types, JSON, text and
@@ -84,8 +85,17 @@ chat results, including every legacy-reader fallback, continue through the
 ordinary large-tool-result paging path; short retained-file handles do not need
 paging.
 
-Retention is limited to 20 MiB and retained files share the eight tool-attachment
-slots per turn with tool images and machine screenshots. Candidate capture
+Retention is limited to 20 MiB. A live turn has eight tool-image slots and
+eight separate tool-file slots, so up to sixteen tool metadata entries can be
+present; file rows never reduce image or screenshot capacity. Settlement,
+transcript, recovery and notification readers tolerate the larger metadata
+vector; image and channel readers filter file rows before applying image
+delivery limits. During a rolling deploy, replicas still on the previous
+release count every entry against one eight-slot limit. In a turn already
+holding eight or more files and images, an image or file handled by such a
+replica is reported as not retained, the existing outcome, until that replica
+is upgraded. Older replicas also page only PDF, DOCX and supported-extension
+text tool files. Candidate capture
 reserves twice the 20 MiB maximum in the shared byte budget before buffering.
 If the budget is full or Content-Length exceeds 20 MiB, NyxID uses the unchanged
 legacy response reader. If an unknown-length body crosses 20 MiB, NyxID releases
@@ -99,9 +109,10 @@ legacy image replies keep their existing limits without a reservation. Complete
 node replies are already buffered by the WebSocket transport before their
 headers can be inspected and retain its frame limit.
 
-For retained files, the model receives only `{attachment_id, name, type, size}` and instructions to
-use the handle with an upload operation or `nyx__attachment_read`. It never
-receives file bytes or base64. The safe, bounded name comes from UTF-8 RFC 5987
+For retained binary files, the model receives `{attachment_id, name, type, size}` and instructions to
+use the handle with an upload operation or `nyx__attachment_read`; short UTF-8 files
+also preserve their inline text as described below. Raw binary bytes and base64
+never enter the model result. The safe, bounded name comes from UTF-8 RFC 5987
 `filename*`, then `filename`, then the operation identifier. Paths and control
 characters are removed. The name lives in `active_turn.attachments[].label`,
 alongside `chat_delivery: false`; the encrypted root retains `origin: tool`.
@@ -114,9 +125,31 @@ format and scope fields, without an origin or image metadata; root, chunks and
 turn slot commit atomically. Channel image delivery and
 image-input continuations ignore these file rows.
 
+PDF signatures take precedence over generic UTF-8 handling, including PDFs
+without Content-Disposition or with an unknown filename extension. Their initial
+result contains only the handle; reads use the bounded document extractor and
+preserve extracted page text and page labels. Malformed or encrypted PDFs return
+the existing unavailable-extraction result and remain forwardable as original
+bytes; their raw PDF syntax is never presented as extracted text.
+
+For a retained non-PDF file whose bytes are valid UTF-8 and whose decoded text is
+at most 8,000 characters, the legacy text is emitted first, followed by the handle and
+one upload/read hint. Larger UTF-8 files emit only the handle and can be paged
+with `nyx__attachment_read`. The read tool pages any valid-UTF-8 non-PDF tool file,
+regardless of filename extension; PDFs and non-UTF-8 files continue through the
+bounded PDF/DOCX/text extractor. If the shared byte budget is busy, reads wait at most
+100 ms and return a retryable `attachment_busy` result. Eligible discovery can
+also perform a catalog lookup and binary capture can spend up to 100 ms waiting
+for the shared budget. Retained-file usage is metered from the original downstream
+body bytes on both direct and node paths, independent of the model-facing handle.
+This matches legacy metering for ASCII and UTF-8 responses without BOM or charset
+conversion. Other files use their actual size rather than the decoded or
+replacement-character length.
+
 `nyx__attachment_read` runs the existing bounded subprocess extractor on demand
-for PDF, DOCX and supported UTF-8 text. Unsupported or malformed documents may
-still be forwarded as their original bytes; the read result explicitly reports
+for PDF, DOCX and supported text that did not take the generic UTF-8 path.
+Unsupported or malformed documents may still be forwarded as their original
+bytes; the read result explicitly reports
 unavailable extracted text. Reads and egress require the same owner, conversation,
 active key and credential, producing live turn, non-stopped state and retention
 authority, rechecked after extraction or decryption. Tool files cannot be read
@@ -124,6 +157,53 @@ or uploaded by a later turn or a guest. User uploads retain their existing
 conversation and message fences. Tool files use `tool_image_days` retention,
 including its conversation-lifetime default, and the existing conversation,
 group and owner purge paths remove roots and all their chunks.
+
+### CMA video files
+
+In a live, private Web owner turn, the resolved CMA catalog's `GET /api/v1/agents/{id}/files/download`
+with a single `.mp4` path returns an encrypted attachment in the requesting chat.
+The ordinary operation authorization and CMA owner authentication apply. The
+CMA-specific receipt and preview require the live `assistant:cma-sandboxes` feature
+and CMA grant. With the feature off, ordinary binary tool-file retention applies. The successful
+CMA response must be HTTP 200 with `application/octet-stream`, at most 20 MiB.
+An eligibility lookup failure returns a sanitized 503 attachment receipt before
+acquiring a byte reservation or reading the body; it does not use the ordinary
+file/text fallback. The 20 MiB ceiling applies to actual bytes for responses
+without a declared length as well, and an empty response is not retained.
+After reading and validating bytes, retention rechecks eligibility. A denied
+check returns 403; a failed lookup returns a retryable 503. Both use
+`cma_delivery_authority_unavailable` without retaining or exposing file bytes.
+NyxID validates files up to 8 MiB with the bounded Sandbox video parser. Supported
+AVC profiles play in the Web video card. Larger files and files without a confirmed
+preview remain downloadable as opaque files. File bytes stay out of model results,
+and the tool identifies the preview or delivery outcome. Retry the same download operation to
+retrieve the original output. The attachment follows tool-file retention and
+owner/conversation access. Conversation keys may read CMA attachments only in
+their bound conversation. Chat history supplies the current retention deadline
+when the tool-file policy sets one. The server marks these attachments with
+`source: cma`, including opaque files, so history and the private Web card can
+distinguish CMA recovery from ordinary tool-file recovery. An inline or opaque
+CMA card whose local deadline, persisted history marker or authorized GET has
+expired tells the owner to ask the agent for the existing saved worker file when
+it is still available. HTTP 410 and error code 12101 are terminal for that copy
+and hide retry controls for its expired endpoint; transient failures remain
+retryable. Non-expiry failures use the same localized retry, authorization or
+not-found guidance in inline and opaque CMA cards, without asking the owner to
+upload a worker file. An opaque card that is still readable keeps the ordinary
+download control. A CMA GET from a different bound conversation returns not
+found before expiry is evaluated,
+including after the payload has been purged; an authorized expired read returns
+HTTP 410. Expiry tombstones carry a boolean `private_file` scope bit and no
+producer metadata. Legacy tool tombstones without that bit are conservatively
+not found to a different bound conversation.
+
+## Publishing image attachments to LinkedIn company pages
+
+NyxBot uses the managed connector in the same conversation for image preview,
+caption edits, cancellation, explicit per-post approval and verified receipts.
+The original upload is reused across caption edits. See
+[Connector image publication](../API_DISCOVERY.md#connector-image-publication)
+for eligibility, immutable drafts, outcome recovery and provider egress.
 
 ## Raw file uploads from attachments
 
@@ -220,6 +300,36 @@ audio/video and Aurinko keep their existing behavior. By default, platform/chann
 create uploads; their admitted turn receives the fixed note
 `attachments from guests are not shared with the assistant`. The opt-in guest scope below is the only exception. Media-bearing messages cannot answer
 approval cards or text decisions and do not enter duplicate-question coalescing.
+
+Lark/Feishu native file callbacks and public history retain the same existing
+raw `file_name`/`name` labels. A private per-message projection retains effective
+download names, including a usable secondary name when the raw primary is null
+or unusable; it is omitted from public response DTOs. Image and rich-post selectors additionally retain usable `file_name`,
+`name` or `filename` metadata. Effective names are sanitized at download/upload.
+When no usable selector name exists, the authenticated
+resource download honors bounded `Content-Disposition` names, preferring UTF-8
+`filename*` over `filename`. Named originals, including extensionless names and
+Unicode, retain their identity within the upload limit; long stems are shortened
+while keeping their suffix. Authenticated relay downloads provide an ASCII
+`filename` fallback and RFC 8187 `filename*` whenever that fallback differs from
+the sanitized original, including Unicode and ASCII parentheses. Canonical callbacks
+without names keep their existing shape; provider-response names are not written
+back to channel source metadata.
+
+Fetch results retain original names only. Authenticated relay responses can derive
+a nameless image's presentation suffix from a bounded PNG/JPEG/GIF/WebP signature.
+Retained names always wait for upload validation: a resource's declared
+MIME type cannot invent a name that masks the validated type. Base egress adds a
+known type's canonical suffix to missing or legacy generic names, including
+`attachment.pdf` for validated PDFs. Signature-derived download metadata never
+replaces full raster validation before assistant model input; opaque originals
+receive no invented extension. New human/Lark uploads distinguish missing names
+from original names, including the literal `attachment`, through optional stored
+provenance. Only ambiguous legacy placeholders receive legacy repair. Names whose
+stem is removed by sanitization (such as `🧾.PDF`) use a verified type fallback.
+Leading sanitized spaces/dots are removed before applying filename budgets,
+preserving a meaningful stem and suffix within the cap. Display suffixes are independent of the extractor's bounded format hint; long
+Unicode suffixes cannot prevent byte validation or become an empty text hint.
 
 ### Personal channel guest media
 
@@ -496,14 +606,62 @@ untrusted data and every read is re-authorized against the active assistant
 turn.
 
 Use maintained, pure-Rust `lopdf` for PDF parsing/text and `zip` plus `quick-xml`
-for DOCX. They avoid external converters, shell commands and Office execution;
+for DOCX. Text extraction avoids external converters, shell commands and Office execution;
+the opt-in PDF image fallback below separately uses the packaged Poppler worker.
 DOCX extraction needs only bounded ZIP entries and WordprocessingML paragraphs.
-UTF-8 text, CSV and JSON receive bounded structural validation. Pin compatible
+It preserves run tabs as tabs, run breaks and carriage returns as newlines, and
+CDATA inside text elements as literal text. Paragraph endings add newlines;
+tab-stop settings do not add text. ZIP detection checks the four-byte local-file,
+empty-archive and spanned-archive signatures, so ordinary UTF-8 text beginning
+with `PK` remains eligible for text validation. UTF-8 text, CSV and JSON receive
+bounded structural validation. Pin compatible
 versions in Cargo.lock. `lopdf` 0.38 is a compatible release in this workspace:
 newer releases require `rand_core` 0.10 stable, which conflicts with the existing
 `russh` prerelease pin. The parser runs only behind the worker limits; upgrade
 it with that dependency when the pins converge. PDF pages and DOCX paragraphs
 provide section offsets.
+
+On PDF pages with explicit ToUnicode maps, text extraction gives those maps
+precedence over glyph encodings and honors marked-content `ActualText`, including
+named page properties. Positioned text objects on the same baseline form one
+line; changes of baseline and text-line operators preserve line boundaries.
+TJ arrays do not automatically add trailing spaces. Position-based word
+separators require a measured same-baseline gap greater than 0.2 of the larger
+rendered font size.
+Advances use declared simple-font `/Widths` or Identity-H CID `/W` and `/DW`,
+character/word spacing, horizontal scaling, TJ adjustments, text matrices and the
+current transformation matrix. Missing, malformed or unsupported advance
+information disables position-based word separators for that font and preserves
+its decoded text. This includes missing FirstChar and overlapping CID width
+ranges; an unused font's invalid metrics do not make the page unread. Metrics
+do not supply guessed widths or relax CMap/encoding validation and hard resource
+bounds. With no declared advances, numeric TJ gaps retain
+the ordinary text-separator convention; inside an ActualText replacement they
+change position without inserting replacement text. Contiguous glyphs and
+adjacent CJK text do not gain position-based word separators. A partial ToUnicode map can fall back only to explicitly named
+WinAnsiEncoding or StandardEncoding on the standard Latin Type1 fonts; custom
+font names and Differences do not supply guessed characters.
+Missing mappings without that fallback, invalid Unicode, malformed marked
+content and nested TJ arrays make the affected physical page unread and discard
+all of its text. Other pages retain their text and section offsets, and PDF
+coverage includes the unread page. Decoded characters are bounded during
+mapping, counting a UTF-16 surrogate pair as one character. Decoded text on an
+unread page still consumes the document character budget.
+Invoked Form XObjects contribute text in drawing order, including nested Forms,
+with local resources or the invoking resources when a Form omits them. Font and
+named-property bindings follow that resource scope; Form matrices and graphics
+state are restored after each invocation. Reusing a Form through sibling aliases
+preserves each invocation. Active-path cycles make that page unread. Each page
+permits 32 nested Forms, 1,000 Form invocations, 40 MiB of actual decoded Form bytes and
+1,000,000 flattened operators, alongside the document character limit. Form
+streams support raw content, ASCII85Decode, FlateDecode, and ASCII85Decode followed
+by FlateDecode, without predictors. Each decoding stage consumes the cumulative
+byte budget, including intermediate output. Unsupported filters and malformed
+Form content make that page unread without returning partial text. Exhausted
+text or Form resource limits reject the entire document, including requests for
+earlier pages; they never become unread-page success. Raster-only Forms remain
+eligible for the existing OCR-required classification. Pages without ToUnicode
+maps or invoked Forms use lopdf's ordinary text extraction.
 
 Extraction runs off the async executor with `spawn_blocking`, a wall-clock
 limit and bounded concurrency. A separate worker process provides a killable
@@ -556,6 +714,99 @@ extractions persist their character count; only legacy rows need decryption to
 compute it and back-fill the count once. Unreadable legacy text leaves that upload’s
 coverage unavailable without hiding the draft. A complete scope declaration is the author's
 claim, not a server guarantee; reduced scope needs separate owner acceptance.
+
+### Scanned PDF pages
+
+PDF extraction classifies each page using non-whitespace characters, preserving
+page numbers, extracted text and sections. The additive `pdf` metadata reports
+`no_text`, `mixed` or `text`, `text_pages`, `image_pages`, `unread_pages` and a
+bounded reason. `text_pages` lists pages with text available for the read tool.
+`image_pages` lists page images included in requests that completed without an
+image-input rejection. This records input delivery. The model still needs to
+inspect the content. A mixed PDF only renders pages without text. Legacy PDFs
+are classified from their encrypted page spans.
+If the preparation deadline expires while those spans are being decrypted,
+classification remains `unknown` and the authorized parent's pages remain unread.
+
+Every request identifies the PDF images it carries and the pages accepted in
+prior requests in that turn. Tool-image continuations carry their own input.
+The encrypted subscriber checkpoint preserves those facts across stream
+reconnects and worker replacement. Cancellation or an incomplete response
+leaves unconfirmed pages unavailable. A later request cannot erase delivery
+confirmed in an earlier request. Old transcript claims without confirmation
+are displayed as unconfirmed. A shared group post displays the common PDF
+attachment. Each specialist's own thread and turn store its coverage.
+
+The default-off `assistant:pdf-vision` personal/org/global feature flag enables
+this fallback. Upgrade every API replica and encrypted-record migration worker
+before enabling it. The renderer adapter uses Debian Bookworm `poppler-utils`
+(`pdftoppm`) in the backend runtime image on both linux/amd64 and linux/arm64;
+CI test execution installs it explicitly. Native development may set the absolute
+`NYXID_PDF_RENDERER` path; the default is `/usr/bin/pdftoppm`. No shell, inherited
+credentials, remote converter, OCR service or automatic downloads are used.
+Missing dependencies produce an explicit unread-page outcome and metadata-only
+logs keyed by conversation, turn, parent attachment and page, never parser stderr
+or document content.
+
+At most eight pages per PDF are rendered at 2048 pixels on the long edge, JPEG
+quality 85, at most 2 MiB per encoded page. Ordinary images and derived pages share
+the upstream/model image-count, per-image and total-byte limits (ten images and
+16 MiB maximum for PDF planning). A page gets eight wall seconds and six CPU
+seconds; a PDF gets twenty wall seconds from parent authorization lookup through
+coverage/source loading and decryption, memory/worker waits, rendering and page
+persistence. An authorization timeout fails closed. A later preparation timeout
+keeps already staged pages and reports the remaining pages as unread; it does
+not consume image capacity for an unstaged page. Linux workers have a 128 MiB
+address-space limit. Before loading the PDF, each render operation reserves 160 MiB of the
+existing 192 MiB byte budget, covering the worker, source and encoded/encrypted
+buffers. Two worker slots are additionally bounded by that shared byte budget.
+Stop/future cancellation and deadlines kill the converter process group and
+reap the direct child. Attachment HTTP buffers retain their byte reservation
+until consumed or dropped.
+
+A derived `pdf_page` is one inline encrypted row with `parent_attachment_id`,
+`page` and `render_version`, never a payload chunk or another user attachment.
+It has no children. Parent/page/version are bound in contextual encryption and
+the migration adapter distinguishes it from chunks. Creation serializes with
+parent deletion and live-turn changes. Reads and platform-model image proofs
+resolve the parent PDF through the same thread Agent Key, live turn, document
+ACL and current document-retention policy, including policy shortening before
+cleanup. Group/channel guests cannot turn a forbidden document into an allowed
+image. Parent cleanup and owner/conversation erasure remove direct page rows.
+Derived rows reserve string values of the form `pdf/<render_version>/<page>`
+in the legacy sparse `(parent_attachment_id, chunk_index)` index. The source
+reader addresses numeric chunk indexes. Startup also keeps a partial unique
+page index and upgrades earlier derived rows in batches of 100 before restoring
+the old sparse index if absent. It preserves each page ID and encryption
+context. Before upgrading a fleet that ran the earlier draft renderer, disable
+the flag and let existing PDF turns settle. This prevents old writers from
+inserting new rows during conversion.
+
+An older server can restart on the same database and read the original
+attachment. Older encryption integrity and key-retirement code needs the
+upgraded page reader to verify derived rows. If that maintenance must run on an
+older binary, disable PDF vision and drain in-flight PDF turns before removing
+the derived cache. In the intended NyxID database, run the following in
+`mongosh`. The filter selects only derived page rows. Original uploads, numeric
+payload chunks, and transcript coverage remain available.
+
+```javascript
+const derived = { origin: "pdf_page" };
+while (true) {
+  const ids = db.assistant_attachments.find(derived, { _id: 1 })
+    .limit(100).toArray().map(({ _id }) => _id);
+  if (!ids.length) break;
+  db.assistant_attachments.deleteMany({ ...derived, _id: { $in: ids } });
+}
+```
+
+When upgraded servers re-enable the flag, a later turn can render fresh page
+rows from a retained source. Flag-off, text-only models, unsupported image
+capabilities, and renderer or image limits report the pages still unavailable.
+`nyx__attachment_read` retains its text pagination contract. A terminal text
+page has `complete: true` and `next_offset: null`. The `pdf` field reports
+visual coverage. Fully scanned files return the no-extracted-text
+result with their page numbers.
 
 ## Images and upstream compatibility
 
@@ -651,7 +902,7 @@ shared byte budget described above.
 - `DELETE` the corresponding attachment URL removes only an unbound upload;
   owner `GET` serves bytes with `nosniff` and sandbox CSP.
 - `GET /assistant-attachments/{uuid}/content` accepts only the bound thread Agent
-  Key and only user-upload images. Delegated account-read credentials are denied.
+  Key and bound user-upload images or derived PDF pages. Delegated account-read credentials are denied.
 
 Paths above are relative to `/api/v1`. Deploy NyxID and the separate NyxAgent
 image PR independently: missing capability metadata is a supported fallback.
@@ -761,6 +1012,16 @@ nosniff and sandboxed, with safe UTF-8 Content-Disposition. Verified rasters and
 supported MP4 can render inline; other files download. A conversation key can read
 generated files only in its bound conversation. Existing uploads/tool images keep
 their exact legacy read and response path.
+The shared Web preview cache rechecks deadlines beyond the browser's maximum
+timer delay before revoking an active object URL. Its idle eviction and byte
+limits still apply independently.
+
+The generated-artifact prompt and `nyx__artifact_delivery` description scope
+saved-result recovery to the server-associated SandboxExecute result. The
+no-argument recovery action never chooses an identifier or submits another
+execution. Other producers follow their own guidance to retrieve an original
+saved file; the generated-artifact recovery tool does not claim authority for
+those files.
 
 An empty-body human-owner POST to
 `/api/v1/assistant/nyxagent/conversations/{id}/messages/{message_id}/artifact-delivery`

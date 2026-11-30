@@ -6,6 +6,19 @@ use super::org_membership::{MemberScopeSource, OrgRole, default_scope_source};
 
 pub const COLLECTION_NAME: &str = "org_invites";
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteRecipient {
+    UserId(String),
+    VerifiedEmail(String),
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetedInvite {
+    pub issuer_id: String,
+    pub recipient: InviteRecipient,
+}
+
 /// One-time invite token used to bring a person user into an org.
 ///
 /// Distinct from [`crate::models::invite_code::InviteCode`] which gates
@@ -15,6 +28,11 @@ pub const COLLECTION_NAME: &str = "org_invites";
 pub struct OrgInvite {
     #[serde(rename = "_id")]
     pub id: String,
+    /// Older replicas reject redemption when created_by is empty. Targeted
+    /// invitations keep their real issuer here so only recipient-aware readers
+    /// can redeem them, even when a legacy admin lists the bearer nonce.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targeted: Option<TargetedInvite>,
     /// FK to User where `user_type = Org`.
     pub org_user_id: String,
     /// URL-safe single-use token. Indexed unique.
@@ -32,6 +50,7 @@ pub struct OrgInvite {
     #[serde(default)]
     pub allowed_service_ids: Option<Vec<String>>,
     /// User id of the org admin who issued this invite.
+    #[serde(default, deserialize_with = "deserialize_issuer")]
     pub created_by: String,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub expires_at: DateTime<Utc>,
@@ -43,6 +62,10 @@ pub struct OrgInvite {
     pub redeemed_at: Option<DateTime<Utc>>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub created_at: DateTime<Utc>,
+}
+
+fn deserialize_issuer<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    Option::<String>::deserialize(input).map(Option::unwrap_or_default)
 }
 
 impl std::fmt::Debug for OrgInvite {
@@ -76,6 +99,7 @@ mod tests {
 
     fn make_invite() -> OrgInvite {
         OrgInvite {
+            targeted: None,
             id: uuid::Uuid::new_v4().to_string(),
             org_user_id: uuid::Uuid::new_v4().to_string(),
             nonce: "INV-ABCDEFGH".to_string(),

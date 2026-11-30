@@ -2,7 +2,10 @@
 //! requesting person. Bind the selected service and exact retained public key;
 //! user/node principals and certificate admission remain with ssh_service.
 use crate::{
-    crypto::aes::{EncryptionKeys, RecordContext},
+    crypto::{
+        aes::EncryptionKeys,
+        record_field::{self, RecordContext},
+    },
     errors::{AppError, AppResult},
     models::downstream_service::{COLLECTION_NAME, DownstreamService, SshServiceConfig},
 };
@@ -12,7 +15,7 @@ const FIELD: &str = "ssh_config.ca_private_key_encrypted";
 fn invalid() -> AppError {
     AppError::Internal("SSH signing authority storage is invalid or unresolved".into())
 }
-fn validate_key(public: &str, private: &[u8]) -> AppResult<()> {
+pub(super) fn validate_key(public: &str, private: &[u8]) -> AppResult<()> {
     if private.is_empty() || private.len() > 65_536 || public.is_empty() || public.len() > 8192 {
         return Err(invalid());
     }
@@ -23,7 +26,7 @@ fn validate_key(public: &str, private: &[u8]) -> AppResult<()> {
     }
     Ok(())
 }
-fn public_digest(public: &str) -> String {
+pub(super) fn public_digest(public: &str) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(public.as_bytes()))
 }
@@ -35,7 +38,7 @@ pub(crate) async fn encrypt(
 ) -> AppResult<Vec<u8>> {
     validate_key(public, private)?;
     let digest = public_digest(public);
-    super::record_field_service::encrypt_context(
+    record_field::encrypt_context(
         keys,
         &RecordContext::new(
             COLLECTION_NAME,
@@ -54,7 +57,7 @@ pub(crate) async fn private_key(
 ) -> AppResult<Zeroizing<Vec<u8>>> {
     let public = row.ca_public_key.as_deref().ok_or_else(invalid)?;
     let digest = public_digest(public);
-    let private = super::record_field_service::decrypt_context(
+    let private = record_field::decrypt_context(
         keys,
         &RecordContext::new(
             COLLECTION_NAME,

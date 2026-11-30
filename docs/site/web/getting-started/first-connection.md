@@ -11,11 +11,9 @@ This is the web console flow. If you want the CLI instead, see [CLI: first conne
 
 Console URL: **https://nyx.chrono-ai.fun**
 
-If you don't have an account yet, see [Sign up & sign in](/docs/web/getting-started/sign-up) — you need an invite code.
-
 ### 1. Sign in
 
-Register at [nyx.chrono-ai.fun/register](https://nyx.chrono-ai.fun/register) with invite code `NYX-FGNY85AF` if you haven't already, then sign in.
+Sign in with Google, GitHub, or Apple. If this is your first visit, follow [Sign up & sign in](/docs/web/getting-started/sign-up).
 
 ### 2. Add an AI Service
 
@@ -56,7 +54,8 @@ The example curl on the service detail page authenticates to NyxID with `X-API-K
 
 3. Give it a name (anything — `quickstart-test` is fine).
 4. Under **Scopes**, click the `proxy` badge so it is highlighted. The `proxy` scope is required for `/api/v1/proxy/...` requests; without it the proxy returns 403.
-5. Click **Create key**. The dialog shows your `nyx_...` key **once** — copy it now.
+5. Select the OpenAI service you just connected as an allowed service. New keys start with an empty service list.
+6. Click **Create key**. The dialog shows your `nyx_...` key **once** — copy it now.
 
 :::warning
 The key is shown only once at creation time. If you lose it, rotate the key from the Agent Keys tab to get a new one.
@@ -74,7 +73,7 @@ The key is shown only once at creation time. If you lose it, rotate the key from
 3. Paste it in your terminal. **Replace the literal `nyx_...` placeholder with the Agent Key you just copied** — the example block is a template.
 4. Run it.
 
-You should see a chat-completion JSON response from OpenAI with `"choices": [...]` and a generated message. That is your first proxied call. The same Agent Key works for every service you add later (as long as it has the `proxy` scope).
+You should see a chat-completion JSON response from OpenAI with `"choices": [...]` and a generated message. That is your first proxied call. To use this key with another service later, add that service to the key’s allowed services.
 
 :::tip
 **Windows users:** Run this curl from WSL Ubuntu or Git Bash. PowerShell and CMD will not parse the JSON body correctly.
@@ -89,7 +88,7 @@ Same steps as hosted. Sign in with the account you registered against your local
 ## Troubleshooting
 
 - **401 Unauthorized from OpenAI** (downstream): the external credential you pasted in step 2 is wrong or revoked. Open the service detail page and update the credential.
-- **403 Forbidden from NyxID**: your Agent Key is missing the `proxy` scope. Go to **Agent Keys**, edit the key (or create a new one), and add `proxy`.
+- **403 Forbidden from NyxID**: check that your Agent Key has the `proxy` scope and allows the OpenAI service you connected.
 - **401 from NyxID with `Missing API key`**: you forgot to replace the literal `nyx_...` placeholder with your real Agent Key.
 - **5xx from NyxID**: check `docker logs nyxid-backend` (self-host) or the status page (hosted).
 

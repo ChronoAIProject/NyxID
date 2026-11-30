@@ -344,7 +344,7 @@ it("confirms destructive actions by default and saves only a changed access mode
   expect(mode).toHaveTextContent("Full access");
   expect(
     within(page).getByText(
-      /deletes keys, channel bots, services and\s+nodes and changes access without asking you first/,
+      "Automatically approves actions within the agent's existing permissions and records them in chat. Protected organization connections can still require your instruction or approval.",
     ),
   ).toBeVisible();
   const save = within(page).getByRole("button", { name: "Save changes" });
@@ -392,7 +392,7 @@ it("asks before every change in Ask every time and explains the specialist reque
   );
   expect(
     within(page).getByText(
-      "Asks before every action that changes something. Reading never asks.",
+      "Asks before every action that changes something. Protected organization connections can also require your instruction or approval for reads.",
     ),
   ).toBeVisible();
   await user.click(requests);
@@ -843,4 +843,41 @@ it("keeps the posting switch unchanged and exposes a save failure", async () => 
     ),
   );
   expect(toggle).not.toBeChecked();
+});
+
+it("gates built-in specialist settings and saves only the selected mode", async () => {
+  const user = renderPage();
+  await screen.findByRole("combobox", { name: "Access mode" });
+  expect(
+    screen.queryByRole("combobox", { name: "Built-in skills for specialists" }),
+  ).not.toBeInTheDocument();
+  act(() =>
+    useAuthStore.getState().setUser({
+      ...useAuthStore.getState().user!,
+      capabilities: { enabled_features: [FEATURE_FLAG.SYSTEM_SKILLS] },
+    }),
+  );
+  const choice = await screen.findByRole("combobox", {
+    name: "Built-in skills for specialists",
+  });
+  expect(choice).toHaveTextContent("Use NyxBot’s choices as the default");
+  await user.click(choice);
+  await user.click(
+    await screen.findByRole("option", {
+      name: "Apply NyxBot’s choices to all specialists",
+    }),
+  );
+  const save = screen.getByRole("button", { name: "Save changes" });
+  expect(save).toBeEnabled();
+  await user.click(save);
+  await confirmChanges();
+  await waitFor(() =>
+    expect(
+      writes.some(
+        (write) =>
+          JSON.stringify(write.body) ===
+          JSON.stringify({ system_skills_for_specialists: "override" }),
+      ),
+    ).toBe(true),
+  );
 });

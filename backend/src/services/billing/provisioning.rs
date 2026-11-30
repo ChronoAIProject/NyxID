@@ -12,6 +12,7 @@ use crate::models::billing_wallet::{
     BillingWallet, COLLECTION_NAME as BILLING_WALLET, CollectionState, PlanKind,
 };
 use crate::models::coordination::LEASE_COLLECTION_NAME as COORDINATION_LEASES;
+use crate::models::credits::Credits;
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 
 use super::lago_client::{
@@ -279,6 +280,8 @@ async fn provision_under_lease(
         reserved_credits: crate::models::credits::Credits::from_whole(0),
         pending_lago_debits: crate::models::credits::Credits::from_whole(0),
         pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+        pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+        active_wallet_transfer: None,
         has_payment_instrument: false,
         overdraft_cap_credits: crate::models::credits::Credits::from_whole(
             default_overdraft_cap_credits,
@@ -435,6 +438,7 @@ pub async fn create_topup_checkout(
         paid_at: None,
         credits_expire_at: None,
         expired_credits: crate::models::credits::Credits::ZERO,
+        transferred_out_credits: Credits::ZERO,
         credits_expired_at: None,
         expiry_void_transaction_id: None,
         created_at: now,
@@ -764,7 +768,7 @@ mod tests {
 
     use super::{
         WalletProvisioningOptions, create_topup_checkout, deterministic_topup_session_id,
-        ensure_owner_wallet, normalize_idempotency_key,
+        ensure_owner_wallet, normalize_idempotency_key, validate_new_topup_amount,
     };
 
     #[test]
@@ -781,6 +785,16 @@ mod tests {
 
         assert_eq!(first, second);
         assert!(first.starts_with("btu_"));
+    }
+
+    #[test]
+    fn topup_amount_boundaries_match_the_whole_usd_wallet() {
+        for amount in [i64::MIN, -100, 0, 1, 9, 10_000_001, i64::MAX] {
+            assert!(validate_new_topup_amount(amount).is_err(), "{amount}");
+        }
+        for amount in [10, 11, 20, 50, 100, 500, 10_000_000] {
+            assert!(validate_new_topup_amount(amount).is_ok(), "{amount}");
+        }
     }
 
     fn wallet_options(cap: i64) -> WalletProvisioningOptions<'static> {
@@ -1472,7 +1486,7 @@ mod tests {
         let owner_id = insert_owner(&db, "nonpositive@example.com").await;
         let lago = FakeLago::default();
 
-        for amount in [-100, 0, 9, 10_000_001] {
+        for amount in [i64::MIN, -100, 0, 1, 9, 10_000_001, i64::MAX] {
             let error =
                 create_topup_checkout(&db, &lago, &owner_id, wallet_options(0), amount, "topup-np")
                     .await
@@ -1491,6 +1505,16 @@ mod tests {
         }
         // Guard rejects before any Lago call or top-up session write.
         assert_eq!(lago.topup_creates.load(Ordering::SeqCst), 0);
+        assert_eq!(lago.customer_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(lago.subscription_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(lago.wallet_creates.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            db.collection::<BillingWallet>(BILLING_WALLET)
+                .count_documents(doc! { "owner_id": &owner_id })
+                .await
+                .unwrap(),
+            0
+        );
         let session_count = db
             .collection::<BillingTopUpSession>(BILLING_TOPUP_SESSIONS)
             .count_documents(doc! { "owner_id": &owner_id })
@@ -1504,7 +1528,7 @@ mod tests {
         let db = connect_test_database("billing_topup_limits").await.unwrap();
         let owner_id = insert_owner(&db, "purchase-limits@example.com").await;
         let lago = FakeLago::default();
-        for amount in [10, 20, 50, 100, 500, 10_000_000] {
+        for amount in [10, 11, 20, 50, 100, 500, 10_000_000] {
             let key = format!("purchase-{amount}");
             let checkout =
                 create_topup_checkout(&db, &lago, &owner_id, wallet_options(0), amount, &key)
@@ -1513,7 +1537,20 @@ mod tests {
             assert_eq!(checkout.session.amount_credits, amount);
             assert!(!checkout.reused);
         }
-        assert_eq!(lago.topup_creates.load(Ordering::SeqCst), 6);
+        assert_eq!(lago.topup_creates.load(Ordering::SeqCst), 7);
+        let inputs = lago.topup_inputs.lock().unwrap();
+        for ((external_id, quantity), amount) in
+            inputs.iter().zip([10, 11, 20, 50, 100, 500, 10_000_000])
+        {
+            assert_eq!(*quantity, amount);
+            assert_eq!(
+                external_id,
+                &format!(
+                    "nyxid-topup:{}",
+                    deterministic_topup_session_id(&owner_id, &format!("purchase-{amount}"))
+                )
+            );
+        }
     }
 
     #[tokio::test]
@@ -1627,6 +1664,7 @@ mod tests {
         enforce_code_uniqueness: bool,
         accepted_wallets: Arc<AtomicUsize>,
         topup_creates: Arc<AtomicUsize>,
+        topup_inputs: Arc<std::sync::Mutex<Vec<(String, i64)>>>,
         wallet_barrier: Option<Arc<Barrier>>,
         wallet_entered: Arc<tokio::sync::Notify>,
         wallet_failures_remaining: Arc<AtomicUsize>,
@@ -1749,8 +1787,12 @@ mod tests {
         async fn create_wallet_topup(
             &self,
             _wallet_id: &str,
-            _request: &WalletTopUpInput,
+            request: &WalletTopUpInput,
         ) -> crate::errors::AppResult<WalletTopUpCheckout> {
+            self.topup_inputs
+                .lock()
+                .unwrap()
+                .push((request.external_id.clone(), request.amount_credits));
             self.topup_creates.fetch_add(1, Ordering::SeqCst);
             if take_failure(&self.topup_failures_remaining) {
                 return Err(crate::errors::AppError::BillingProviderUnavailable(
@@ -1808,6 +1850,10 @@ mod tests {
         }
     }
 
+    #[allow(
+        deprecated,
+        reason = "fetch_update supports the pinned Rust 1.98.1 CI toolchain"
+    )]
     fn take_failure(remaining: &AtomicUsize) -> bool {
         remaining
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
@@ -1829,6 +1875,7 @@ mod tests {
             avatar_url: None,
             email_verified: true,
             email_verification_token: None,
+            email_verification_expires_at: None,
             password_reset_token: None,
             password_reset_expires_at: None,
             is_active: true,

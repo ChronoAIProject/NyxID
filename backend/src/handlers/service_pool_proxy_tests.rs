@@ -673,17 +673,50 @@ async fn pool_proxy_exhaustion_preserves_the_last_upstream_response() {
         true,
     )
     .await;
+    fixture.state.config.invocation_diagnostics_enabled = true;
+    fixture.state.config.chrono_probe_url = Some("http://127.0.0.1:9".into());
+    fixture.auth.auth_method = crate::mw::auth::AuthMethod::ApiKey;
+    fixture.auth.scope = "proxy".into();
+    let api_key_id = Uuid::new_v4().to_string();
+    fixture.auth.api_key_id = Some(api_key_id.clone());
+    crate::test_utils::set_test_approval_preference(
+        &fixture.state.db,
+        &fixture.auth.user_id.to_string(),
+        false,
+    )
+    .await;
     replace_second_status(&mut fixture, StatusCode::SERVICE_UNAVAILABLE).await;
     let response = call(&fixture, "{}").await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()["x-nyxid-pool-attempts"], "2");
     assert_eq!(response.headers()["x-nyxid-pool-member"], "review-second");
+    assert!(
+        response
+            .headers()
+            .contains_key(super::invocation_diagnostics::HANDLE_HEADER)
+    );
     assert_eq!(
         to_bytes(response.into_body(), 1024).await.unwrap(),
         "{\"member\":\"second\"}"
     );
     assert_eq!(fixture.first.requests.lock().await.len(), 1);
     assert_eq!(fixture.second.requests.lock().await.len(), 1);
+    let diagnostic = fixture
+        .state
+        .db
+        .collection::<crate::models::invocation_diagnostic::InvocationDiagnostic>(
+            crate::models::invocation_diagnostic::COLLECTION_NAME,
+        )
+        .find_one(doc! {"actor_user_id":fixture.auth.user_id.to_string()})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(diagnostic.exact_user_service_id, fixture.second_member_id);
+    assert_ne!(diagnostic.exact_user_service_id, fixture.pool_id);
+    assert_eq!(
+        diagnostic.original_api_key_id.as_deref(),
+        Some(api_key_id.as_str())
+    );
     fixture.state.db.drop().await.unwrap();
 }
 
@@ -1046,6 +1079,55 @@ async fn pool_proxy_org_viewer_cannot_execute_any_member() {
     fixture.state.db.drop().await.unwrap();
 }
 
+// Pool selection tests observe credential opens through the v2 decrypt counters.
+fn pool_credential_writer() -> crate::crypto::aes::EncryptionKeys {
+    let mut keys = crate::test_utils::test_encryption_keys();
+    keys.set_contextual_record_writes(false);
+    keys
+}
+
+async fn insert_pool_bearer_key(
+    fixture: &Fixture,
+    owner: &str,
+    label: &str,
+    secret: &[u8],
+) -> String {
+    use crate::models::user_api_key::COLLECTION_NAME;
+    use crate::services::credential_record_service as records;
+    let id = Uuid::new_v4().to_string();
+    let now = mongodb::bson::DateTime::now();
+    let field = "credential_encrypted";
+    let encrypted = records::encrypt(
+        &pool_credential_writer(),
+        COLLECTION_NAME,
+        &id,
+        owner,
+        field,
+        secret,
+    )
+    .await
+    .unwrap();
+    let document = doc! {
+        "_id": &id,
+        "user_id": owner,
+        "label": label,
+        "credential_type": "bearer",
+        "status": "active",
+        "credential_epoch": 1_i64,
+        field: mongodb::bson::Binary { subtype: mongodb::bson::spec::BinarySubtype::Generic, bytes: encrypted },
+        "created_at": now,
+        "updated_at": now,
+    };
+    fixture
+        .state
+        .db
+        .collection::<Document>(COLLECTION_NAME)
+        .insert_one(document)
+        .await
+        .unwrap();
+    id
+}
+
 async fn bind_first_credential(fixture: &Fixture) {
     let service = fixture
         .state
@@ -1055,23 +1137,13 @@ async fn bind_first_credential(fixture: &Fixture) {
         .await
         .unwrap()
         .unwrap();
-    let key_id = Uuid::new_v4().to_string();
-    let encrypted = fixture
-        .state
-        .encryption_keys
-        .encrypt(b"pool-review-fixture")
-        .await
-        .unwrap();
-    fixture.state.db.collection::<Document>("user_api_keys")
-        .insert_one(doc! {
-            "_id": &key_id, "user_id": service.get_str("user_id").unwrap(),
-            "label": "Review credential", "credential_type": "bearer", "status": "active",
-            "credential_encrypted": mongodb::bson::Binary {
-                subtype: mongodb::bson::spec::BinarySubtype::Generic, bytes: encrypted,
-            },
-            "credential_epoch": 1_i64,
-            "created_at": mongodb::bson::DateTime::now(), "updated_at": mongodb::bson::DateTime::now(),
-        }).await.unwrap();
+    let key_id = insert_pool_bearer_key(
+        fixture,
+        service.get_str("user_id").unwrap(),
+        "Review credential",
+        b"pool-review-fixture",
+    )
+    .await;
     fixture
         .state
         .db

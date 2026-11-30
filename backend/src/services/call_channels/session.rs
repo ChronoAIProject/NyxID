@@ -17,6 +17,26 @@ use mongodb::{
     bson::{self, doc},
 };
 use sha2::{Digest, Sha256};
+
+pub(super) async fn require_legacy_guest_lane(db: &Database, binding: &Binding) -> AppResult<()> {
+    use crate::services::channel_guest_access::{GuestMode, select_mode_for_bot};
+    let Some(parent) = &binding.parent_channel_bot_id else {
+        return Ok(());
+    };
+    let bot = crate::services::channel_bot_service::get_bot(db, parent).await?;
+    if bot.user_id != binding.user_id || !bot.is_active {
+        return Err(AppError::Forbidden(
+            "Call adapter parent is unavailable".into(),
+        ));
+    }
+    if select_mode_for_bot(db, &bot).await? == GuestMode::Legacy {
+        return Ok(());
+    }
+    Err(AppError::Forbidden(
+        "Guest authority is unavailable for this call adapter".into(),
+    ))
+}
+
 pub fn identity(parts: &[&str]) -> String {
     let mut h = Sha256::new();
     for p in parts {
@@ -391,6 +411,7 @@ pub async fn admit(
     if text.is_empty() || text.len() > 8192 {
         return Err(AppError::ValidationError("Utterance exceeds limit".into()));
     }
+    require_legacy_guest_lane(&state.db, b).await?;
     super::binding::live(state, b).await?;
     let mut tx = state.db.client().start_session().await?;
     let db = state.db.clone();
@@ -430,12 +451,13 @@ pub async fn admit(
         execution_enrollment: false,
         execution_parent: None,
         channel_context: None,
+        capacity: None,
         owner_instruction_source: None,channel_uploads:Vec::new(),invocation_id:None,
                 media_event_ids: Vec::new(),acknowledgement_id:None,retry_of:None,channel_event_id:None,org_access:None,attachment_ids:vec![],group_attachments:vec![],group_request_id:None,trigger:None,conversation_id:existing.then(||s.conversation_id.clone()),text:text.clone(),model:None,origin:TurnOrigin::Channel,channel:Some(ChannelOrigin{org_execution:None,native_event_id:None,thread:None,nyxbot_channel_id:b.id.clone(),partition:s.id.clone(),platform:super::profiles::id(b.profile).into()}),title:Some("External guest conversation".into()),note:None,new_id:Some(s.conversation_id.clone()),agent_id:Some(b.agent_id.clone()),report_to:None,group_id:None,guest:true,question_key:None,question:Some(text.clone()),reply_channel:None};
             // Provider playback differs from model generation. Rebuild context from
             // retained transcript evidence instead of reusing unconfirmed audio history.
             db.collection::<AssistantConversation>(THREADS).update_one(doc!{"_id":&s.conversation_id,"user_id":&b.user_id},doc!{"$set":{"nyxagent_session_id":bson::Bson::Null,"nyxagent_last_response_id":bson::Bson::Null,"nyxagent_instruction_binding":bson::Bson::Null,"context_reset_at":bson::DateTime::now(),"context_reset_reason":"channel_delivery"}}).session(&mut *tx).await?;
-            let mut claim=Box::pin(engine::begin_owner_turn_in_session(&db,tx,&keys,&b.user_id,&start,&ids,&agent,None,None,None)).await?.into_started()?;
+            let mut claim=Box::pin(engine::begin_owner_turn_in_session(&db,tx,&keys,&b.user_id,&start,&ids,&agent,None,None,None, None)).await?.into_started()?;
             let authority=TurnAuthority{binding_id:b.id.clone(),session_id:s.id.clone(),binding_revision:b.revision,generation:s.generation,credential_identity:s.credential_identity.clone()};
             db.collection::<AssistantConversation>(THREADS).update_one(doc!{"_id":&ids.conversation_id,"active_turn.turn_id":&ids.turn_id},doc!{"$set":{"active_turn.channel_adapter_origin":bson::to_bson(&authority).map_err(|_|AppError::AssistantTurnRequired)?}}).session(&mut *tx).await?;
             if let Some(turn)=claim.conversation.active_turn.as_mut(){turn.channel_adapter_origin=Some(authority);}
@@ -458,6 +480,7 @@ pub async fn fence(state: &AppState, s: &CallSession) -> AppResult<()> {
         return Err(AppError::AssistantTurnRequired);
     }
     let b = super::binding::load(state, &s.binding_id).await?;
+    require_legacy_guest_lane(&state.db, &b).await?;
     if b.revision != row.binding_revision
         || b.verified_credential_identity != row.credential_identity
         || b.agent_id.is_empty()
@@ -500,6 +523,7 @@ pub async fn fence_tool(
     let now = bson::DateTime::from_chrono(Utc::now());
     let _session=db.collection::<CallSession>(SESSIONS).find_one(doc!{"_id":&a.session_id,"user_id":owner,"binding_id":&a.binding_id,"binding_revision":a.binding_revision,"credential_identity":&a.credential_identity,"generation":a.generation,"active_turn_id":turn,"conversation_id":conversation,"state":{"$in":["prepared","active"]},"expires_at":{"$gt":now},"lease_expires_at":{"$gt":now}}).await?.ok_or(AppError::AssistantTurnRequired)?;
     let b=db.collection::<Binding>(BINDINGS).find_one(doc!{"_id":&a.binding_id,"user_id":owner,"enabled":true,"revision":a.binding_revision,"verified_credential_identity":&a.credential_identity}).await?.ok_or(AppError::AssistantTurnRequired)?;
+    require_legacy_guest_lane(db, &b).await?;
     super::binding::read_authority(db, &b).await?;
     let row=db.collection::<AssistantConversation>(THREADS).find_one(doc!{"_id":conversation,"user_id":owner,"active_turn.turn_id":turn,"active_turn.stop_requested":{"$ne":true}}).await?.ok_or(AppError::AssistantTurnRequired)?;
     if row

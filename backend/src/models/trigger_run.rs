@@ -32,6 +32,14 @@ impl RunOutcome {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TriggerRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<super::trigger_schedule::TriggerSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_specialist_owner_id: Option<String>,
+    #[serde(flatten)]
+    pub member_use: super::org_membership::MemberUse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator: Option<CoordinatorState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<super::assistant_message::WorkEvidence>,
@@ -60,7 +68,10 @@ pub struct TriggerRun {
     /// Includes upstream assistant error codes as well as scheduler reasons;
     /// this is deliberately an open diagnostic namespace.
     pub reason: Option<String>,
-    /// Sanitized model callback failure from the latest settled run turn.
+    /// Run observed blocking this occurrence when the scheduler applied Skip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_run_id: Option<String>,
+    /// Metadata-only failure of the settled turn or the scheduler.
     #[serde(default)]
     pub failure_reason: Option<Box<super::assistant_message::TurnFailureReason>>,
     #[serde(default, with = "crate::models::bson_datetime::optional")]

@@ -182,6 +182,19 @@ retry either observes the entire committed split or recomputes both together.
 A worker that outlives its claim returns the committed wallet share together
 with its committed Lago quantity, never its stale computed share.
 
+### Owner usage windows and exact group totals
+
+Owner usage groups sum the same exact credit values as the billing rows.
+`credits` is the known subtotal and `unpriced_rows` counts detail rows with an
+unknown price. Model requests, input, cached input, output and tool calls use
+the primary platform event. Every settled component, resale and orchestration
+row still contributes its own charge. The raw owner and creation-time index
+bounds explicit reads. New detailed requests accept up to 10,000 grouped raw
+rows and return a range error above the cap. Historical explicit windows read full UTC hours from permanent totals and
+partial boundary hours from retained meters. When part of a boundary hour has
+expired, the server requests an hour-aligned boundary. A permanent row has no turn
+or schedule association. The existing relative periods remain available.
+
 ### Allocation-local service ceilings and reclaim
 
 An allocation remains one `CreditGrant` and one journal account. Optional disjoint `service_limits` contain server-resolved catalog IDs, compatibility slugs, a stable key, and exact `limit`, `consumed`, and `reserved` Decimal128 credit counters. A shared total of 10,000 with Twitter up to 500 and OpenAI+Anthropic up to 300 does not earmark 800 credits: unspecified eligible services may use the shared total. Other allocations and purchased credits fund excess independently. Canonical IDs take precedence over slugs; a historical user-connection ID is not treated as a catalog identity. Missing policy fields mean uncapped, not pending reclaim.
@@ -194,7 +207,41 @@ Resource lock acquisition checks durable operation history and writes the usage 
 
 Optional actor-scoped UUID submission keys freeze exact payloads and recipient/policy snapshots. Deterministic per-recipient IDs resume partial/concurrent retries without resetting spent, held or reclaimed state; a changed payload conflicts. Schedule periods preserve their existing deterministic identities, recipient cutoffs and frozen policies; every issuance gets fresh counters. Sparse pause/note edits do not re-resolve unchanged rules after catalog retirement.
 
+### Recipient credit schedules
+
+Schedules may specify immutable `timing: recipient` instead of the legacy default `calendar`. Calendar schedule periods and their identities are preserved. Recipient schedules continuously discover new eligible owners and keep one durable `credit_schedule_recipients` row per schedule/owner, with an immutable UTC `anchor_at` and indexed `next_due_at`. Recipient reads and writes use primary/majority concerns so anchors survive failover before grants use them. These anchors are financial identity metadata and must be retained alongside their grants and journal history; only `credit_schedule_recipient_scans` is disposable progress. Leaving and rejoining does not reset an anchor. Discovery pages are bounded by the existing disbursement budget; account creation, successful human sign-in and organization/group joins can enroll and issue directly, while discovery repairs missed enrollment writes. Eligibility is checked live before each issuance. Ineligible rows stop being due until discovery, sign-in or a qualifying join restores eligibility. Organization and group joins advance an eligibility version even when the row still appears eligible; workers compare the version before marking a row ineligible, preserving concurrent rejoins. Joining while paused records the original anchor but issues nothing until resume. Discovery anchors use the page observation time. Older all-users and org members, selected users, and missed hooks may take a complete discovery cursor pass (population divided by available per-tick budget); a tick with exhausted issuance budget defers discovery. The signup, sign-in and join hooks avoid that cursor delay for the person they process.
+
+Personal-account export includes only the requesting person's cycle metadata under `billing.credit_schedule_recipients`, using a recipient-leading index. Account erasure retains anchors as financial evidence, as it retains grants; deleted accounts fail live eligibility. The schedule-owned discovery cursor is transient coordination, contains only an opaque user ordering boundary, advances or resets on each pass, and is excluded from personal export.
+
+Daily/weekly windows are durations from the anchor. Monthly windows are calculated from the original anchor, clamping short months without drifting the original day. Each issuance retains UUID v5 `{schedule_id}:{period_start_ms}:{recipient_user_id}` and ledger dedupe `grant-issued:{grant_id}`. Concurrent/retried inserts retain the original persisted amount and policy. Journal recovery reads the persisted grant rather than a newly computed candidate. `next_due_at` advances monotonically after the grant is durable; failed posting is recovered through the existing unledgered-grant sweep. Pending grants remain unspendable. A delayed or resumed schedule issues the current window only. Expiry is resolved against the individual window; existing grants keep their rules after edits.
+
+New recipient authoring requires both `BILLING_ALLOCATIONS_ENABLED` and fleet readiness for `billing:recipient-schedules-v1`; the admin allocation overview advertises `recipient_schedules` only when both pass. The readiness gate requires durable capability activation and live serving support from every observed generation. Roster and drain declarations are advisory under the shared readiness protocol; they do not prove invisible old workers have stopped. Operators must still upgrade and drain every API replica and billing worker before authoring recipient schedules. Allocations being enabled alone cannot open recipient authoring during a mixed rollout. Upgrade **all** API replicas and billing workers before creating recipient schedules; old workers ignore the additive timing field and cannot safely process these rows. Before rolling back to old workers, pause **every** recipient schedule, stop and drain all upgraded billing workers and in-flight disbursements, then verify no active recipient schedule remains. Keep these schedules paused on old binaries. Resuming a paused recipient schedule is gated like authoring (allocations enabled plus this readiness), so an upgraded replica refuses it while any observed generation lacks support; an old replica cannot enforce that gate. Disabling authoring alone is not a rollback. Omitted timing preserves calendar behavior, and PATCH rejects timing changes. No existing schedule or grant is converted automatically.
+
 Enable `BILLING_ALLOCATIONS_ENABLED` only after every API replica and billing worker is upgraded and old writers drained. Dedicated authoring routes prevent old servers silently ignoring policy fields; the flag does not attest worker versions. Disabling authoring cannot make already-persisted policies safe for old binaries. No migration invents allocation balances.
+
+### Seeding missed calendar-schedule recipients
+
+Recipient schedules already enroll existing eligible owners automatically, regardless of signup age. For legacy calendar schedules, admins can explicitly catch up currently eligible owners through `POST /api/v1/admin/credits/schedules/{schedule_id}/seed`. Ordinary calendar disbursement keeps its frozen signup/join cutoff. Seeding uses the current calendar period's frozen recipient policy, exact amount, limits and expiry with live eligibility, including owners behind the completed walk's cursor. No historical periods are backfilled and no one-time grant is converted.
+
+Each request examines at most 50 owners and returns `period_start`, `next_user_id`, `created_count`, `existing_count` and `pending_activation_count`. Subsequent requests supply that `period_start` and `after_user_id`; an elapsed period is rejected rather than silently starting a new one. Optional `expected_updated_at` rejects stale authoring snapshots; the admin UI sends it on every page. Paused schedules and expired period benefits are rejected. The overview advertises optional `schedule_seeding`; older servers never display the action.
+
+Seeding uses the ordinary deterministic grant identity and `grant-issued:{id}` dedupe. Any existing current-period grant counts as received, including consumed, expired, revoked and pending grants. Retrying or racing the billing worker never refills that identity. Journal recovery uses the persisted grant amount, and unjournaled money remains unspendable until the existing recovery sweep succeeds. Partial success is durable; retrying the open dialog resumes from the last successful page. Reopening the dialog starts a safe scan from the beginning. Each page durably audits the acting admin and intended grant IDs before insertion, so partial failures remain attributable; new grants record that admin as `granted_by`. Active organization membership is required for org-targeted catch-up. Period counts are derived from durable grants and updated monotonically. This action writes no new schedule policy that a legacy worker could reinterpret.
+
+### Scheduled credits at signup, sign-in and membership changes
+
+Post-commit credit loading works on one active person and that person's live memberships.
+
+- Account creation covers email registration with or without an invite, social signup and admin creation. Completed human sign-in covers password and MFA in browser and token clients, social web and mobile callbacks, native social token exchange, the first-party CLI browser handoff, one-time login code and device account delivery, and approval flows that establish a browser session. Signup and sign-in match all-users, selected-user, current active-organization memberships and direct group targets. Refresh, pending or failed proof, and Agent Key-only delivery are outside this hook.
+- Organization creation processes the founder after the organization and membership commit. Admin additions, invite acceptance and rejoins match schedules targeting that organization. Direct group additions match that group. The account and the event's membership must still qualify when read.
+- A committed organization exit has no billing side effects. It preserves existing grants and anchors. Future issuance checks live eligibility, and a rejoin retains the original recipient anchor.
+
+An active recipient schedule enrolls the person and issues a due current-cycle grant inline, even before the discovery worker reaches them. A signup or join records the eligibility time, bounded by schedule creation. Sign-in discovers missing anchors at observation time. Joining while paused records the anchor for use on resume. Already-enrolled recipients keep their anchor when matched again.
+
+Calendar periods may be opened only by the ordinary worker or admin seeding. Signup, sign-in and joins can issue from an active schedule's already-open current period, including a completed walk. They match the period's frozen targets against live eligibility and use the frozen amount, limits and expiry despite subsequent edits. Before a period opens, its ordinary walk handles issuance. The login query batches matching period, schedule and grant reads and avoids a recipient walk or count on an already-funded sign-in.
+
+Both timings use ordinary deterministic grant and ledger identities. Credits are spendable after their issuance posting is durable. Existing spent, reclaimed or expired grants are never refilled. Progress publications use monotonic counts derived from durable grant identities so an overlapping walk, seed or lifecycle insert cannot count a grant twice. The foreground check waits up to three seconds after the account, sign-in or membership commits. If it times out, the client can still receive its credentials and durable partial work remains recoverable. Another eligible sign-in, worker discovery and journal recovery, or **Grant missing credits** for calendar schedules can recover deferred work.
+
+There is no in-place calendar-to-recipient conversion. Creating a replacement schedule creates a separate financial identity and can grant another full allocation to members who already received calendar credits, even if the old schedule is paused. Do not use pause-and-recreate as a duplicate-free migration. Keep the existing schedule and use current-period seeding until an administrator has explicitly chosen a transition policy for existing recipients. Calendar joins continue to use the current frozen period rather than starting an independent cycle.
 
 ## D3. Balanced journal and account verification
 
@@ -865,3 +912,72 @@ retention and are never discarded while unsettled. Every executing replica must
 support the typed lane before exposure is enabled; its observed-support
 readiness converges automatically without roster/drain declarations. Independent
 billing migration and rollback requirements above remain unchanged.
+support the typed lane before exposure is enabled; use the existing security
+readiness roster and drain controls, not a new environment variable.
+
+## Organization credit funding
+
+Personal account holders who actively belong to an organization may contribute
+eligible unheld credits. Grant transfers use a single MongoDB majority
+transaction for both grant accounts, the receipt, the exact journal posting,
+and account checkpoints. Issuers explicitly opt in through
+`allow_org_transfer`, with a legacy default of false. Organization-member
+grants may only fund one of the issuing target organizations. Recurring grants
+freeze the policy at period creation. Full transfers of grants with service
+ceilings rebase remaining rule capacity, preserving exhausted rules. Original
+expiration and issuer reclaim cascade to transferred children, including when
+the parent has no remaining balance.
+
+Purchased transfers require the versioned Lago atomic wallet transfer and
+targeted expiry extension. An unavailable or unsupported atomic capability
+returns HTTP 501, `credit_transfer_unsupported` (code `13600`).
+The immutable operation is held in both NyxID
+wallets before dispatch. Source availability subtracts the transfer hold.
+Completion posts a balanced wallet-to-wallet journal movement and preserves
+each purchase fragment's settlement date. Provider snapshots are fenced while
+transfer locks are present and refreshed after completion. Received purchased
+funds remain wallet-funded for usage taxation. The provider rejects a
+wallet-wide expiry, untraceable purchase histories, and fractional amounts
+that cannot round-trip through the cent boundary.
+
+A linked personal funding policy records donor consent and organization
+administrator acceptance. Automatic replenishment contributes through the
+same financial operations, bounded by exact per-contribution, lifetime and
+optional UTC period limits. Consent changes require renewed acceptance.
+Membership or account authority loss closes future contributions.
+
+See [the provider extension runbook](../integrations/lago-wallet-transfer/README.md)
+and [the implementation contract](plans/org-credit-funding.md).
+
+Multiple members may propose linked funding. Each donor may have one non-revoked link for an organization, and each organization may have only one active or paused sponsor. Administrators must disconnect that sponsor before accepting another donor.
+
+### Organization credit contributions in Billing
+
+An org administrator selects the organization in **Billing & Usage** (including
+the Assistant billing panel) to inspect its wallet, available funding and
+incoming contribution receipts. **Add credits** offers the existing hosted
+payment checkout, a transfer from eligible personal credits, and linked
+funding when organization credit funding is enabled. Existing hosted card and
+crypto payment paths retain their ordinary checkout behavior.
+
+Members can use **Contribute credits** and **Link my credits** on the
+organization detail page. They can review their own receipts and funding offers
+without access to the organization’s financial history or other donors’ offers.
+Viewers have neither contribution entry. An administrator must accept a member
+offer at its current consent revision before any automatic contributions can
+occur. Personal Billing shows outgoing receipts and linked organizations.
+
+The main feature is default-off (`experimental:org-credit-funding`). Purchased
+wallet credits require the pinned atomic extension deployed to Lago, and
+`LAGO_WALLET_TRANSFER_CAPABILITY=v1`. The service otherwise refuses purchased
+transfers and wallet-backed sponsorship. Transferable issuer grants require
+explicit issuer opt-in and serving readiness. Completed contributions belong
+to the organization.
+
+CLI users can inspect eligible sources with
+`nyxid billing transfer-sources --org <org>`, contribute via
+`nyxid billing transfer --to-org <org> --source grant --grant-id <id> --amount <exact>`,
+and list personal or authorized organization receipts with
+`nyxid billing transfers`. Funding offers are managed under
+`nyxid billing funding-link`; the acceptance command requires the donor's
+current consent revision.

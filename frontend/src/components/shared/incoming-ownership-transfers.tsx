@@ -1,0 +1,32 @@
+import { useAcceptTransfer, useIncomingTransfers } from "@/hooks/use-ownership-transfers";
+import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
+import { ErrorBanner } from "@/components/shared/error-banner";
+import { Button } from "@/components/ui/button";
+
+export function IncomingOwnershipTransfers() {
+  useUiTranslation();
+  const incoming = useIncomingTransfers();
+  const acceptTransfer = useAcceptTransfer();
+  return (
+    <>
+      {incoming.error && <ErrorBanner message={incoming.error.message} onRetry={incoming.refetch} />}
+      {incoming.data && incoming.data.length > 0 && (
+        <section className="space-y-3">
+          <h2 className="type-card-title">{translateUi("Incoming ownership transfers")}</h2>
+          {incoming.data.map((transfer) => (
+            <div key={transfer.invitation_id} className="space-y-2 rounded-lg border p-3">
+              <h3 className="type-row-title">{transfer.resource_name}</h3>
+              <p className="text-13 text-muted-foreground">
+                {transfer.resource_kind === "service" ? translateUi("Service") : translateUi("Channel bot")} · {transfer.resource_id}
+              </p>
+              <p>{translateUi("From {{sender}} to {{recipient}}", { sender: transfer.previous_owner_user_id, recipient: transfer.new_owner_user_id })}</p>
+              {transfer.routes_to_retire > 0 && <p>{translateUi("Routes to retire: {{count}}", { count: transfer.routes_to_retire })}</p>}
+              <Button disabled={acceptTransfer.isPending} onClick={() => acceptTransfer.mutate(transfer.invitation_id)}>{translateUi("Accept transfer")}</Button>
+            </div>
+          ))}
+        </section>
+      )}
+      {acceptTransfer.error && <p role="alert">{acceptTransfer.error.message}</p>}
+    </>
+  );
+}

@@ -151,8 +151,16 @@ pub mod fields {
 // Feature flag
 // ---------------------------------------------------------------------------
 
-fn flag_cache() -> &'static Mutex<HashMap<String, (Instant, bool)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+struct AdmissionFeatures {
+    notifications: bool,
+    turn_handoff: bool,
+}
+
+type FlagCache = Mutex<HashMap<String, (Instant, AdmissionFeatures)>>;
+
+fn flag_cache() -> &'static FlagCache {
+    static CACHE: OnceLock<FlagCache> = OnceLock::new();
     CACHE.get_or_init(Mutex::default)
 }
 
@@ -166,25 +174,30 @@ fn flag_cache_key(db: &Database, user_id: &str) -> String {
 /// cache so producers without an admission snapshot add no database reads
 /// on hot paths. Admin flag changes apply within [`FLAG_CACHE_TTL`].
 pub async fn enabled(db: &Database, user_id: &str) -> AppResult<bool> {
+    if let Some(features) = cached_features(db, user_id) {
+        return Ok(features.notifications);
+    }
+    let features = feature_flag_service::resolve_personal_features(db, user_id).await?;
+    cache_features(db, user_id, &features);
+    Ok(enabled_in(&features))
+}
+
+pub(crate) fn turn_handoff_enabled(db: &Database, user_id: &str) -> bool {
+    cached_features(db, user_id).is_some_and(|features| features.turn_handoff)
+}
+
+pub(crate) fn has_admission_features(db: &Database, user_id: &str) -> bool {
+    cached_features(db, user_id).is_some()
+}
+
+fn cached_features(db: &Database, user_id: &str) -> Option<AdmissionFeatures> {
     let key = flag_cache_key(db, user_id);
-    if let Some(value) = flag_cache()
+    flag_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&key)
         .filter(|(at, _)| at.elapsed() < FLAG_CACHE_TTL)
         .map(|(_, value)| *value)
-    {
-        return Ok(value);
-    }
-    let value = feature_flag_service::personal_flag_enabled(db, user_id, FLAG_KEY).await?;
-    let mut cache = flag_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.len() >= FLAG_CACHE_CAPACITY {
-        cache.clear();
-    }
-    cache.insert(key, (Instant::now(), value));
-    Ok(value)
 }
 
 /// The same decision from an already-resolved feature snapshot (HTTP
@@ -204,7 +217,18 @@ pub fn cache_features(db: &Database, user_id: &str, features: &[String]) {
     if cache.len() >= FLAG_CACHE_CAPACITY && !cache.contains_key(&key) {
         cache.clear();
     }
-    cache.insert(key, (Instant::now(), enabled_in(features)));
+    cache.insert(
+        key,
+        (
+            Instant::now(),
+            AdmissionFeatures {
+                notifications: enabled_in(features),
+                turn_handoff: features
+                    .iter()
+                    .any(|key| key == feature_flag_service::TURN_HANDOFF_FLAG_KEY),
+            },
+        ),
+    );
 }
 
 /// Forget this database's cached decisions (tests flip the flag mid-run;
@@ -674,6 +698,7 @@ pub async fn record_turn_settled_in_session(
         .and_then(|channel| channel.org_execution.as_ref())
         .is_some_and(|execution| execution.guest);
     if (turn.notifications_enabled != Some(true) && !org_guest)
+        || super::channel_guest_access::is_hosted_conversation_namespace(&row.id)
         || row.guest_model_setup
         || row.collaboration.is_some()
         || row.group_id.is_some()
@@ -949,7 +974,9 @@ pub async fn record_card_pending_in_session(
     card: &AssistantAcknowledgement,
     conversation: &AssistantConversation,
 ) -> AppResult<()> {
-    if card.status != "pending" {
+    if card.status != "pending"
+        || super::channel_guest_access::is_hosted_conversation_namespace(&conversation.id)
+    {
         return Ok(());
     }
     let audience = conversation
@@ -1452,6 +1479,9 @@ pub struct NotificationActor {
     pub id: Option<String>,
     pub name: String,
     pub display_name: Option<String>,
+    /// Agent actors only; absent means clients derive the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<super::assistant_avatar_service::AvatarView>,
     pub kind: Option<String>,
 }
 
@@ -1462,6 +1492,7 @@ impl NotificationActor {
             id: None,
             name: "NyxID".into(),
             display_name: None,
+            avatar: None,
             kind: None,
         }
     }
@@ -1531,6 +1562,7 @@ pub async fn list(state: &AppState, user_id: &str, query: &ListQuery) -> AppResu
     let as_of = Utc::now();
     let limit = query.limit.clamp(1, MAX_LIST_LIMIT);
     let mut filter = doc! {fields::USER_ID: user_id};
+    filter.extend(public_notification_sources());
     if query.unread_only {
         filter.insert("unread", true);
     }
@@ -1912,7 +1944,7 @@ async fn load_lookups(
                 db,
                 AGENTS,
                 doc! {"_id": {"$in": ids(&agent_ids)}},
-                doc! {"_id": 1, "name": 1, "display_name": 1, "kind": 1, "destroyed_at": 1},
+                doc! {"_id": 1, "name": 1, "display_name": 1, "avatar": 1, "kind": 1, "destroyed_at": 1},
             )
             .await?,
         )
@@ -2618,6 +2650,11 @@ fn agent_identity(lookups: &Lookups, id: &str) -> Option<NotificationActor> {
             .ok()
             .filter(|name| !name.trim().is_empty())
             .map(|name| label(name, 80)),
+        avatar: agent
+            .get_document("avatar")
+            .ok()
+            .and_then(|avatar| bson::from_document(avatar.clone()).ok())
+            .map(|avatar| super::assistant_avatar_service::AvatarView::from(&avatar)),
         kind: Some(kind.to_owned()),
     })
 }
@@ -2630,6 +2667,15 @@ fn build(
     lookups: &Lookups,
     now: DateTime<Utc>,
 ) -> Built {
+    if super::channel_guest_access::is_hosted_conversation_namespace(&row.source.id)
+        || row
+            .source
+            .conversation_id
+            .as_deref()
+            .is_some_and(super::channel_guest_access::is_hosted_conversation_namespace)
+    {
+        return Built::Hidden;
+    }
     let mut built = build_source(user_id, frontend, row, lookups, now);
     if let Built::Item { item, .. } = &mut built {
         let source = &row.source;
@@ -2676,6 +2722,7 @@ fn build(
                 id: source.trigger_id.clone(),
                 name: item.title.clone(),
                 display_name: None,
+                avatar: None,
                 kind: None,
             }
         } else {
@@ -2703,6 +2750,7 @@ fn build(
                             id: message.get_str("author_user_id").ok().map(str::to_owned),
                             name: label(name, 80),
                             display_name: None,
+                            avatar: None,
                             kind: None,
                         };
                     }
@@ -2795,6 +2843,13 @@ fn lookup_by_id(from: &str, local: &str, as_: &str, projection: Document) -> Doc
         "from": from, "localField": local, "foreignField": "_id",
         "pipeline": [{"$project": projection}], "as": as_,
     }}
+}
+
+fn public_notification_sources() -> Document {
+    doc! {
+        fields::SOURCE_CONVERSATION_ID: super::channel_guest_access::exclude_hosted_conversations(),
+        fields::SOURCE_ID: super::channel_guest_access::exclude_hosted_conversations(),
+    }
 }
 
 /// The summary's live access check, mirroring [`Lookups`] inside the single
@@ -2911,14 +2966,16 @@ fn summary_pipeline(user_id: &str, now: bson::DateTime) -> Vec<Document> {
         "$conv0.agent_owner_id",
         {"$ifNull": ["$grp0.user_id", "$chan0.org_specialist.org_id"]},
     ]};
+    let mut filter = public_notification_sources();
+    filter.extend(doc! {
+        fields::USER_ID: user_id, "unread": true, "resolved_at": bson::Bson::Null,
+        "$or": [
+            {fields::KIND: {"$ne": needs_decision}},
+            {"card_expires_at": {"$gt": now}},
+        ],
+    });
     vec![
-        doc! {"$match": {
-            fields::USER_ID: user_id, "unread": true, "resolved_at": bson::Bson::Null,
-            "$or": [
-                {fields::KIND: {"$ne": needs_decision}},
-                {"card_expires_at": {"$gt": now}},
-            ],
-        }},
+        doc! {"$match": filter},
         lookup_by_id(
             CONVERSATIONS,
             fields::SOURCE_CONVERSATION_ID,
@@ -3113,6 +3170,7 @@ pub enum ReadScope {
 pub async fn mark_read(db: &Database, user_id: &str, scope: ReadScope) -> AppResult<u64> {
     let now = Utc::now();
     let mut filter = doc! {fields::USER_ID: user_id, "unread": true};
+    filter.extend(public_notification_sources());
     match scope {
         ReadScope::Ids(ids) => {
             if ids.is_empty() || ids.len() > MAX_READ_IDS {

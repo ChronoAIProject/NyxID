@@ -168,6 +168,9 @@ struct OrgMessage {
 
 fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> {
     match collection {
+        "client_error_reports" => {
+            roundtrip::<crate::models::client_error_report::ClientErrorReport>(row)
+        }
         "agent_key_login_requests" => {
             roundtrip::<crate::models::agent_key_login_request::AgentKeyLoginRequest>(row)
         }
@@ -269,6 +272,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "assistant_group_requests" => {
             roundtrip::<crate::models::assistant_group::GroupRequest>(row)
         }
+        "assistant_group_tasks" => roundtrip::<crate::models::assistant_group_task::GroupTask>(row),
         "assistant_groups" => roundtrip::<crate::models::assistant_group::AssistantGroup>(row),
         "assistant_invocation_turns" => {
             roundtrip::<crate::models::assistant_invocation::InvocationTurn>(row)
@@ -360,6 +364,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "channel_email_subscriptions" => {
             roundtrip::<crate::models::channel_email::EmailSubscription>(row)
         }
+        "channel_guest_setup" => roundtrip::<crate::models::channel_guest_setup::GuestSetup>(row),
         "channel_messages" => roundtrip::<crate::models::channel_message::ChannelMessage>(row),
         "channel_reply_deliveries" => {
             roundtrip::<crate::models::channel_reply_delivery::ChannelReplyDelivery>(row)
@@ -374,6 +379,9 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "connect_links" => roundtrip::<crate::models::connect_link::ConnectLink>(row),
         "consents" => roundtrip::<crate::models::consent::Consent>(row),
         "credit_grants" => roundtrip::<crate::models::credit_grant::CreditGrant>(row),
+        "credit_schedule_recipients" => {
+            roundtrip::<crate::models::credit_schedule_recipient::CreditScheduleRecipient>(row)
+        }
         "device_codes" => roundtrip::<crate::models::device_code::DeviceCode>(row),
         "device_onboard_credentials" => {
             roundtrip::<crate::models::device_onboard_credential::DeviceOnboardCredential>(row)
@@ -386,6 +394,9 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "feature_flag_overrides" => {
             roundtrip::<crate::models::feature_flag_override::FeatureFlagOverride>(row)
         }
+        "image_publications" => {
+            roundtrip::<crate::models::image_publication::ImagePublication>(row)
+        }
         "invite_codes" => roundtrip::<crate::models::invite_code::InviteCode>(row),
         "invocation_diagnostics" => {
             roundtrip::<crate::models::invocation_diagnostic::InvocationDiagnostic>(row)
@@ -393,6 +404,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "lark_base_write_photos" => {
             roundtrip::<crate::models::lark_base_write_photo::LarkBaseWritePhoto>(row)
         }
+        "zoho_lark_transfers" => roundtrip::<crate::models::zoho_lark_transfer::Transfer>(row),
         "lark_base_writes" => roundtrip::<crate::models::lark_base_write::LarkBaseWrite>(row),
         "login_approvals" => roundtrip::<crate::models::login_approval::LoginApproval>(row),
         "login_codes" => roundtrip::<crate::models::login_code::LoginCode>(row),
@@ -652,6 +664,76 @@ fn every_export_path_exists_in_serialized_storage_models() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[tokio::test]
+async fn recipient_schedule_export_is_person_scoped_and_anchors_are_financially_retained() {
+    use crate::models::credit_schedule_recipient::{
+        COLLECTION_NAME, CreditScheduleRecipient, CreditScheduleRecipientScan, SCAN_COLLECTION_NAME,
+    };
+    use personal_data_registry::{Erasure, ExclusionReason, Export, RetainedCategory};
+
+    let db = crate::test_utils::connect_transaction_test_database("export_recipient_cycles").await;
+    let owner = uuid::Uuid::new_v4().to_string();
+    db.collection::<crate::models::user::User>("users")
+        .insert_one(crate::test_utils::test_user(
+            &owner,
+            crate::models::user::UserType::Person,
+        ))
+        .await
+        .unwrap();
+    let mut own: CreditScheduleRecipient =
+        bson::from_document(model_fixture(COLLECTION_NAME)).unwrap();
+    own.recipient_user_id.clone_from(&owner);
+    own.schedule_id = "own-cycle".into();
+    let mut other = own.clone();
+    other.id = "other-cycle".into();
+    other.recipient_user_id = "other-person".into();
+    other.schedule_id = "other-schedule".into();
+    db.collection::<CreditScheduleRecipient>(COLLECTION_NAME)
+        .insert_many([own.clone(), other])
+        .await
+        .unwrap();
+    db.collection::<CreditScheduleRecipientScan>(SCAN_COLLECTION_NAME)
+        .insert_one(CreditScheduleRecipientScan {
+            id: "own-cycle".into(),
+            cursor_user_id: Some(owner.clone()),
+        })
+        .await
+        .unwrap();
+
+    let export = build(&db, &owner).await.unwrap();
+    let cycles = &export.sections["billing"][COLLECTION_NAME];
+    assert_eq!(cycles.total_count, 1);
+    assert_eq!(cycles.items.len(), 1);
+    assert_eq!(cycles.items[0]["schedule_id"], "own-cycle");
+    assert_eq!(cycles.items[0]["recipient_user_id"], owner);
+    assert_eq!(cycles.items[0]["anchor_at"], own.anchor_at.to_rfc3339());
+    assert!(cycles.items[0].get("eligibility_version").is_none());
+    assert!(
+        export
+            .sections
+            .values()
+            .all(|section| !section.contains_key(SCAN_COLLECTION_NAME))
+    );
+    assert_eq!(
+        personal_data_registry::find(COLLECTION_NAME)
+            .unwrap()
+            .erasure,
+        Erasure::Retained(RetainedCategory::FinancialBilling)
+    );
+    assert_eq!(
+        personal_data_registry::find(SCAN_COLLECTION_NAME)
+            .unwrap()
+            .export,
+        Export::Excluded(ExclusionReason::TransientCoordination)
+    );
+    // Removing the anchor would change future deterministic grant identities.
+    assert!(
+        crate::services::personal_erasure_service::local::inventory(&owner)
+            .iter()
+            .all(|(collection, _)| *collection != COLLECTION_NAME)
+    );
 }
 
 #[tokio::test]
@@ -1232,4 +1314,78 @@ async fn personal_group_owner_inputs_from_the_real_writer_are_exported() {
     assert!(text.contains("MY_PERSONAL_GROUP_INPUT"));
     assert!(!text.contains("OTHER_ORG_MEMBER_INPUT"));
     db.drop().await.unwrap();
+}
+
+#[test]
+fn crash_reports_export_metadata_without_frames_or_delivery_state() {
+    let row = model_fixture("client_error_reports");
+    let item = safe_item(&row, fields_for("client_error_reports").unwrap());
+    assert_eq!(item["report"]["platform"], "ios");
+    assert_eq!(item["report"]["app_version"], "1.2.3");
+    assert_eq!(item["report"]["runtime"]["name"], "hermes");
+    assert_eq!(item["report"]["native_signal"], "SIGSEGV");
+    let serialized = serde_json::to_string(&item).unwrap();
+    for forbidden in [
+        "js_frames",
+        "native_frames",
+        "native_images",
+        "fingerprint",
+        "consent_revision",
+        "artifact_id",
+        "destination_id",
+        "frame-sentinel",
+        "delivery-sentinel",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "unexpected diagnostic field: {forbidden}"
+        );
+    }
+    assert_eq!(item.as_object().unwrap().len(), 5);
+    assert_eq!(item["report"].as_object().unwrap().len(), 8);
+}
+
+#[test]
+fn zoho_lark_transfer_modern_and_legacy_exports_keep_only_four_owner_fields() {
+    const COLLECTION: &str = "zoho_lark_transfers";
+    let fields = fields_for(COLLECTION).unwrap();
+    assert_eq!(fields, &["user_id", "state", "created_at", "updated_at"]);
+    assert!(matches!(
+        personal_data_registry::find(COLLECTION)
+            .unwrap()
+            .export_selector,
+        personal_data_registry::ExportSelector::Person("user_id")
+    ));
+    let rows = &inputs()[COLLECTION];
+    assert!(rows.iter().any(|row| !row.contains_key("resource_key")));
+    assert!(
+        rows.iter()
+            .any(|row| row.get_document("resource_identity").is_ok()
+                && row.get_str("resource_key").is_ok())
+    );
+    for input in rows {
+        let stored = stored_fixture(COLLECTION, input).unwrap();
+        let exported = safe_item(&stored, fields);
+        let object = exported.as_object().unwrap();
+        assert_eq!(object.len(), 4);
+        for field in fields {
+            assert!(object.contains_key(*field));
+        }
+        assert_eq!(exported["user_id"], stored.get_str("user_id").unwrap());
+        for omitted in [
+            "resource_identity",
+            "resource_key",
+            "scope_key",
+            "scope",
+            "review",
+            "confirmation",
+            "attempt",
+            "file_token",
+        ] {
+            assert!(
+                !object.contains_key(omitted),
+                "internal archive field {omitted} must stay private"
+            );
+        }
+    }
 }

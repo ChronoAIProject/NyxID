@@ -29,6 +29,8 @@ crate::exact_credit_model! {
     pub struct PurchasedCreditExpiryItem {
         pub lago_purchase_transaction_id: String,
         pub reference_id: String,
+        #[serde(default)]
+        pub transferred_lot_id: Option<String>,
         #[serde(with = "crate::models::credits::whole")]
         pub amount: Credits,
         #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
@@ -47,6 +49,8 @@ crate::exact_credit_model! {
     #[derive(Clone, Debug, Serialize, ToSchema, PartialEq, Eq)]
     pub struct PurchasedCreditExpiryOperation {
         pub operation_id: String,
+        #[serde(default)]
+        pub provider_targeted: bool,
         pub processing_token: String,
         #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
         pub lease_until: DateTime<Utc>,
@@ -100,6 +104,15 @@ pub struct StripeWalletEnrollment {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct WalletTransferLock {
+    pub transfer_id: String,
+    #[serde(with = "super::credits::whole")]
+    pub amount: Credits,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 pub struct BillingWallet {
     #[serde(rename = "_id")]
     pub id: String,
@@ -138,6 +151,11 @@ pub struct BillingWallet {
     #[serde(default)]
     #[serde(with = "crate::models::credits::whole")]
     pub pending_topup_expiry_credits: Credits,
+    #[serde(default, with = "super::credits::whole")]
+    pub pending_transfer_out_credits: Credits,
+    #[serde(default)]
+    #[schema(ignore)]
+    pub active_wallet_transfer: Option<WalletTransferLock>,
     #[serde(default)]
     pub has_payment_instrument: bool,
     #[serde(default)]
@@ -165,7 +183,8 @@ impl BillingWallet {
         self.balance_credits
             .checked_sub(self.reserved_credits)?
             .checked_sub(self.pending_lago_debits)?
-            .checked_sub(self.pending_topup_expiry_credits)
+            .checked_sub(self.pending_topup_expiry_credits)?
+            .checked_sub(self.pending_transfer_out_credits)
     }
 
     pub fn available_with_overdraft_credits(
@@ -175,7 +194,8 @@ impl BillingWallet {
             .checked_add(self.overdraft_cap_credits)?
             .checked_sub(self.reserved_credits)?
             .checked_sub(self.pending_lago_debits)?
-            .checked_sub(self.pending_topup_expiry_credits)
+            .checked_sub(self.pending_topup_expiry_credits)?
+            .checked_sub(self.pending_transfer_out_credits)
     }
 
     pub fn is_suspended(&self) -> bool {
@@ -207,6 +227,8 @@ mod tests {
             reserved_credits: crate::models::credits::Credits::from_whole(30),
             pending_lago_debits: crate::models::credits::Credits::from_whole(25),
             pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(5),
+            pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+            active_wallet_transfer: None,
             has_payment_instrument: false,
             overdraft_cap_credits: crate::models::credits::Credits::from_whole(0),
             suspended: false,

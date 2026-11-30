@@ -25,6 +25,8 @@ use crate::services::{audit_service, billing};
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct IssueGrantRequest {
+    #[serde(default)]
+    pub allow_org_transfer: bool,
     /// Legacy whole-credit input. Exact `amount`, when present, takes precedence.
     #[serde(default)]
     pub amount_credits: i64,
@@ -108,6 +110,10 @@ pub struct CreditGrantResponse {
     pub target_org_ids: Vec<String>,
     pub target_group_ids: Vec<String>,
     pub amount_credits: i64,
+    pub allow_org_transfer: bool,
+    pub transferred_out: String,
+    pub active_transferred_children_count: u64,
+    pub transfer_source_grant_id: Option<String>,
     pub amount: String,
     pub remaining: String,
     pub reserved: String,
@@ -274,6 +280,7 @@ pub async fn issue_grant(
     let grants = billing::grants::issue_grants(
         &state.db,
         billing::grants::IssueCreditGrantInput {
+            allow_org_transfer: body.allow_org_transfer,
             amount: body.amount,
             service_limits: body.service_limits,
             request_id: body.request_id,
@@ -376,6 +383,21 @@ pub async fn admin_list_grants(
     .await?;
     let users = users_for_grants(&state.db, &grants).await?;
     let rollout_by_recipient = rollout_for_users(&state.db, &users).await?;
+    let parent_ids: Vec<_> = grants
+        .iter()
+        .filter(|grant| grant.transferred_out > crate::models::credits::Credits::ZERO)
+        .map(|grant| grant.id.clone())
+        .collect();
+    let mut child_counts = HashMap::new();
+    if !parent_ids.is_empty() {
+        let mut cursor=state.db.collection::<mongodb::bson::Document>(crate::models::credit_grant::COLLECTION_NAME)
+            .aggregate([doc! {"$match":{"transfer_origin.source_grant_id":{"$in":parent_ids},"status":"active"}},doc! {"$group":{"_id":"$transfer_origin.source_grant_id","count":{"$sum":1_i64}}}]).await?;
+        while let Some(row) = cursor.try_next().await? {
+            if let (Ok(id), Ok(count)) = (row.get_str("_id"), row.get_i64("count")) {
+                child_counts.insert(id.to_owned(), count as u64);
+            }
+        }
+    }
     Ok(Json(CreditGrantListResponse {
         grants: grants
             .into_iter()
@@ -387,7 +409,10 @@ pub async fn admin_list_grants(
                         .copied()
                         .unwrap_or(false),
                 );
-                grant_response(grant, user, recipient_billing_enabled)
+                let count = child_counts.get(&grant.id).copied().unwrap_or(0);
+                let mut response = grant_response(grant, user, recipient_billing_enabled)?;
+                response.active_transferred_children_count = count;
+                Ok(response)
             })
             .collect::<AppResult<Vec<_>>>()?,
         page,
@@ -444,7 +469,14 @@ pub async fn revoke_grant(
             "revoke_requested_at": grant.revoke_requested_at, "requested_by": grant.revoke_requested_by }),
         ),
     );
-    Ok(Json(grant_response(grant, None, None)?))
+    let count = state
+        .db
+        .collection::<CreditGrant>(crate::models::credit_grant::COLLECTION_NAME)
+        .count_documents(doc! {"transfer_origin.source_grant_id":&grant.id,"status":"active"})
+        .await?;
+    let mut response = grant_response(grant, None, None)?;
+    response.active_transferred_children_count = count;
+    Ok(Json(response))
 }
 
 #[utoipa::path(
@@ -787,6 +819,13 @@ pub(super) fn grant_response(
         target_org_ids: grant.target_org_ids,
         target_group_ids: grant.target_group_ids,
         amount_credits: grant.amount_credits,
+        allow_org_transfer: grant.allow_org_transfer,
+        transferred_out: grant.transferred_out.to_string(),
+        active_transferred_children_count: 0,
+        transfer_source_grant_id: grant
+            .transfer_origin
+            .as_ref()
+            .map(|origin| origin.source_grant_id.clone()),
         reclaimed: if grant.status == CreditGrantStatus::Revoked {
             grant.terminal_amount.to_string()
         } else {
@@ -1084,6 +1123,7 @@ mod tests {
             State(state.clone()),
             operator.clone(),
             Json(IssueGrantRequest {
+                allow_org_transfer: false,
                 amount: None,
                 service_limits: Vec::new(),
                 request_id: None,
@@ -1164,6 +1204,7 @@ mod tests {
         // amount 0 passes authorization and then fails validation.
         let issue_body = || {
             Json(IssueGrantRequest {
+                allow_org_transfer: false,
                 amount: None,
                 service_limits: Vec::new(),
                 request_id: None,
@@ -1272,6 +1313,7 @@ mod tests {
             State(state.clone()),
             admin.clone(),
             Json(IssueGrantRequest {
+                allow_org_transfer: false,
                 amount: None,
                 service_limits: Vec::new(),
                 request_id: None,
@@ -1351,6 +1393,8 @@ pub(super) fn require_allocation_capability(state: &AppState) -> AppResult<()> {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AllocationOverviewResponse {
     pub allocations_v1: bool,
+    pub recipient_schedules: bool,
+    pub schedule_seeding: bool,
     pub summary: billing::summaries::AllocationSummary,
 }
 #[utoipa::path(get, path = "/api/v1/admin/credits/allocations/summary", tag = "Admin Credits", responses((status = 200, body = AllocationOverviewResponse)), security(("bearer_auth" = [])))]
@@ -1361,6 +1405,14 @@ pub async fn allocation_summary(
     require_admin_or_operator(&state, &auth, "admin.credits.allocations.summary").await?;
     Ok(Json(AllocationOverviewResponse {
         allocations_v1: state.config.billing_allocations_enabled,
+        recipient_schedules: state.config.billing_allocations_enabled
+            && crate::services::security_readiness_service::require_serving(
+                &state.db,
+                billing::schedules::recipients::READINESS,
+            )
+            .await
+            .is_ok(),
+        schedule_seeding: true,
         summary: billing::summaries::allocations(&state.db, None, Utc::now()).await?,
     }))
 }

@@ -106,6 +106,8 @@ async fn insert_wallet(db: &mongodb::Database, owner: &str) -> BillingWallet {
         reserved_credits: "1.000000000001".parse().unwrap(),
         pending_lago_debits: "2.000000000002".parse().unwrap(),
         pending_topup_expiry_credits: "0.000000000003".parse().unwrap(),
+        pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+        active_wallet_transfer: None,
         has_payment_instrument: false,
         overdraft_cap_credits: Credits::from_whole(5),
         suspended: false,
@@ -137,7 +139,7 @@ fn assert_balances(body: &Value) {
         body,
         &json!({
             "balance": "10.123456789012", "available": "7.123456789006", "overdraft_cap": "5",
-            "reserved": "1.000000000001", "pending_debits": "2.000000000002", "pending_expiry": "0.000000000003",
+            "reserved": "1.000000000001", "pending_debits": "2.000000000002", "pending_expiry": "0.000000000003", "pending_transfers": "0",
             "unit": "credits"
         }),
         "dedicated balance DTO must contain no provider or operational fields"
@@ -171,6 +173,7 @@ async fn billing_wallet_view_existing_returns_only_exact_balances_without_mutati
         "reserved",
         "pending_debits",
         "pending_expiry",
+        "pending_transfers",
     ] {
         assert_eq!(legacy[field], body[field]);
     }

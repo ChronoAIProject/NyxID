@@ -31,7 +31,7 @@ pub async fn seed(db: &Database) -> AppResult<()> {
     // an edit racing startup. Other platform settings are never replaced.
     rows.update_one(doc! {"_id": PLATFORM_SETTINGS_ID, "utility_inference": bson::Bson::Null,
         "utility_inference_admin_modified": {"$ne": true}},
-        doc! {"$set": {"utility_inference": {"service_slug": "chrono-llm-public", "model": "gpt-6-luna"}}})
+        doc! {"$set": {"utility_inference": {"service_slug": "chrono-llm-public", "model": "gpt-6.2-sol"}}})
         .await?;
     Ok(())
 }
@@ -64,7 +64,9 @@ pub async fn set(db: &Database, config: Option<UtilityInference>) -> AppResult<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::assistant_oneshot_inference::tests::utility_fixture;
+    use crate::services::assistant_oneshot_inference::tests::{
+        set_platform_credential, utility_fixture,
+    };
     use mongodb::bson::Document;
 
     #[tokio::test]
@@ -72,12 +74,24 @@ mod tests {
         let (state, service, _) = utility_fixture().await;
         let expected = UtilityInference {
             service_slug: "chrono-llm-public".into(),
-            model: "gpt-6-luna".into(),
+            model: "gpt-6.2-sol".into(),
         };
         assert_eq!(load(&state.db).await.unwrap(), Some(expected));
+        state
+            .db
+            .collection::<Document>(COLLECTION_NAME)
+            .update_one(
+                doc! {"_id": PLATFORM_SETTINGS_ID},
+                doc! {"$set": {"utility_inference.model": "gpt-6-luna"}},
+            )
+            .await
+            .unwrap();
+        seed(&state.db).await.unwrap();
+        assert_eq!(load(&state.db).await.unwrap().unwrap().model, "gpt-6-luna");
         let mut alternate = service.clone();
         alternate.id = uuid::Uuid::new_v4().to_string();
         alternate.slug = "custom-utility".into();
+        set_platform_credential(&state, &mut alternate).await;
         state
             .db
             .collection::<DownstreamService>(SERVICES)
@@ -121,7 +135,7 @@ mod tests {
     async fn utility_inference_validates_catalog_and_model() {
         let (state, service, _) = utility_fixture().await;
         for (slug, model) in [
-            ("missing", "gpt-6-luna"),
+            ("missing", "gpt-6.2-sol"),
             (service.slug.as_str(), ""),
             (service.slug.as_str(), "model\nunsafe"),
             (service.slug.as_str(), &"x".repeat(257)),
@@ -149,7 +163,7 @@ mod tests {
                 &state.db,
                 Some(UtilityInference {
                     service_slug: service.slug,
-                    model: "gpt-6-luna".into()
+                    model: "gpt-6.2-sol".into()
                 })
             )
             .await

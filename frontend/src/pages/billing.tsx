@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/select";
 import { rememberBillingCheckout } from "@/lib/billing-checkout-return";
 import { useAuthStore } from "@/stores/auth-store";
+import { isBillingAvailable } from "@/types/api";
 import { BillingBill } from "@/components/billing/billing-bill";
 import { useAccountPanel } from "@/hooks/use-account-panel";
 import {
@@ -34,6 +35,7 @@ import {
 import { useCatalog } from "@/hooks/use-keys";
 import { AvailableBenefits } from "@/components/billing/available-benefits";
 import { BillingMachines } from "@/components/billing/billing-machines";
+import { TransferHistory, FundingLinkPanel } from "@/components/billing/billing-org-funding";
 import { BillingWalletActions } from "@/components/billing/billing-wallet-card";
 import { BillingTopUpHistory } from "@/components/billing/billing-topup-history";
 import { BillingUsageSummary } from "@/components/billing/billing-usage-summary";
@@ -139,6 +141,7 @@ export function BillingPage({
           key={ownerId ?? "personal"}
           presentation={presentation}
           ownerId={ownerId}
+          orgNames={Object.fromEntries((orgs.data ?? []).map((org) => [org.id, org.display_name ?? org.slug]))}
         />
       )}
     </div>
@@ -148,9 +151,11 @@ export function BillingPage({
 function BillingContent({
   presentation,
   ownerId,
+  orgNames,
 }: {
   presentation: "page" | "panel";
   ownerId?: string;
+  orgNames: Readonly<Record<string, string>>;
 }) {
   useUiTranslation();
   const account = useAccountPanel();
@@ -164,7 +169,7 @@ function BillingContent({
   const { tab, period } = search;
   const [topUpOpen, setTopUpOpen] = useState(false);
   const walletQuery = useBillingWallet(ownerId);
-  const actorId = useAuthStore((state) => state.user?.id);
+  const user = useAuthStore((state) => state.user);
   const usageQuery = useBillingUsage(period, undefined, ownerId);
   const catalogQuery = useCatalog({ includeAll: true });
   const provisionWallet = useProvisionBillingWallet();
@@ -187,9 +192,14 @@ function BillingContent({
     ownerId && wallet && !wallet.lago_subscription_id,
   );
   const billingCapability = usageQuery.data?.billing;
-  const billingReady = Boolean(
-    billingCapability?.charging_enabled && billingCapability?.lago_configured,
-  );
+  const fundingEnabled = Boolean(billingCapability?.org_credit_funding_available);
+  // /users/me already checks charging, Lago and personal rollout. An available
+  // personal wallet can use that answer while usage history is slow or offline.
+  const usageDenied = usageQuery.error instanceof ApiError &&
+    (usageQuery.error.status === 401 || usageQuery.error.status === 403);
+  const billingReady = !usageDenied && (billingCapability
+    ? billingCapability.charging_enabled && billingCapability.lago_configured
+    : !ownerId && walletQuery.isSuccess && Boolean(wallet) && isBillingAvailable(user));
 
   // Automatic replace cleanup preserves `action`, so filter cleanup that
   // settles before the wallet cannot swallow the deep link. A user-initiated
@@ -251,7 +261,7 @@ function BillingContent({
   ]);
   const topUpReady = Boolean(wallet) && billingReady && !needsSubscription && (!wallet?.stripe_funded || !!wallet.stripe_purchase_offer);
   const topUpSettled =
-    !walletQuery.isLoading && (!usageQuery.isLoading || !wallet);
+    !walletQuery.isLoading && (topUpReady || !usageQuery.isLoading || !wallet);
   // `action=topup` opens Add credits once the wallet can take a top-up (else
   // it just lands on the Billing tab), then leaves the URL so refresh or Back
   // never reopens it.
@@ -299,7 +309,7 @@ function BillingContent({
         amount_credits: amountCredits,
         idempotency_key: crypto.randomUUID(),
       });
-      rememberBillingCheckout(actorId, ownerId, presentation);
+      rememberBillingCheckout(user?.id, ownerId, presentation);
       openExternal(checkout.checkout_url);
     } catch (error) {
       toast.error(translateErrorMessage(errorMessage(error, "Failed to create top-up checkout")));
@@ -325,6 +335,7 @@ function BillingContent({
           ownerId={ownerId}
           actions={
             <BillingWalletActions
+              fundingOrgId={fundingEnabled ? ownerId : undefined}
               wallet={wallet}
               loading={walletQuery.isLoading}
               unavailable={walletUnavailable}
@@ -353,7 +364,7 @@ function BillingContent({
           </div>
         )}
         <TabsContent value="billing" className="mt-6 space-y-6">
-          {usageQuery.isError && (
+          {usageQuery.isError && !billingReady && (
             <ErrorBanner
               message={translateUi("Billing availability could not be verified. Retry to enable wallet actions.")}
               onRetry={() => void usageQuery.refetch()}
@@ -372,6 +383,7 @@ function BillingContent({
             }
             ownerId={ownerId}
           />}
+          {fundingEnabled && <><FundingLinkPanel orgId={ownerId} orgNames={orgNames} /><TransferHistory orgId={ownerId} /></>}
           <BillingTopUpHistory ownerId={ownerId} presentation={presentation} />
         </TabsContent>
         <TabsContent value="usage" className="mt-6 space-y-6">

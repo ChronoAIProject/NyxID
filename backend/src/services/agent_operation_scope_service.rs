@@ -12,7 +12,7 @@ mod discovery;
 pub(crate) use discovery::PageRequest;
 
 use crate::{
-    errors::{AppError, AppResult},
+    errors::{AppError, AppResult, operation_scope::ScopeReason},
     models::{
         agent_operation_scope::{
             AgentOperationScope, OperationScopes, OperationSelection, ScopedOperation,
@@ -25,7 +25,9 @@ use crate::{
         user_service::{COLLECTION_NAME as SERVICES, UserService},
     },
     services::{
-        api_key_mutation_service as transactions, assistant_team_service as team, mcp_service,
+        api_key_mutation_service as transactions,
+        assistant_acknowledgement_service::{OwnerActionClass, service_action_class},
+        assistant_team_service as team, mcp_service,
         proxy_authorization::{self, CanonicalPath},
     },
 };
@@ -60,9 +62,9 @@ fn ensure_reviewed(
         .as_deref()
         .is_some_and(|expected| expected != contract_digest(scope))
     {
-        return Err(AppError::Conflict(
-            "Operations changed since this selection was reviewed; review it again".into(),
-        ));
+        return Err(
+            ScopeReason::ContractChanged.conflict(input.expected_revision, input.expected_revision)
+        );
     }
     Ok(())
 }
@@ -128,11 +130,7 @@ pub async fn require_configuration_enabled(db: &Database, owner: &str) -> AppRes
     )
     .await?
     {
-        // Keep this separate from Forbidden, which the native tool translates
-        // into an owner widening card.
-        return Err(AppError::ValidationError(
-            "Operation scope configuration is not enabled yet. Existing operation limits still apply.".into(),
-        ));
+        return Err(ScopeReason::Disabled.invalid("Operation scope configuration is not enabled yet. Existing operation limits still apply."));
     }
     Ok(())
 }
@@ -196,8 +194,40 @@ pub fn check_inputs(
     body: &[u8],
     content_type: Option<&str>,
 ) -> AppResult<()> {
+    evaluate_inputs(
+        scopes,
+        service_id,
+        catalog_id,
+        endpoint_id,
+        method,
+        path,
+        query,
+        InputBody::Request(body, content_type),
+    )
+    .map(|_| ())
+}
+
+pub(super) enum InputBody<'a> {
+    Request(&'a [u8], Option<&'a str>),
+    /// Find whether admission requires a body schema. Defer only those rules.
+    BeforeUpload,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_inputs(
+    scopes: &OperationScopes,
+    service_id: &str,
+    catalog_id: Option<&str>,
+    endpoint_id: Option<&str>,
+    method: &str,
+    path: &CanonicalPath,
+    query: Option<&str>,
+    input: InputBody<'_>,
+) -> AppResult<bool> {
+    let mut needs_body = false;
     for scope in applicable(scopes, service_id, catalog_id) {
         let mut refusal = None;
+        let mut deferred = false;
         let accepted = scope
             .operations
             .iter()
@@ -213,6 +243,14 @@ pub fn check_inputs(
                 let Some(inputs) = &operation.inputs else {
                     return true;
                 };
+                let (body, content_type) = match input {
+                    InputBody::Request(bytes, mime) => (bytes, mime),
+                    InputBody::BeforeUpload if inputs.body.is_some() => {
+                        deferred = true;
+                        return false;
+                    }
+                    InputBody::BeforeUpload => (&[][..], None),
+                };
                 let arguments = proxy_authorization::match_path_arguments(&operation.rule, path)
                     .unwrap_or_default();
                 match inputs.check(&arguments, query, body, content_type) {
@@ -223,14 +261,16 @@ pub fn check_inputs(
                     }
                 }
             });
-        if !accepted {
+        if !accepted && deferred {
+            needs_body = true;
+        } else if !accepted {
             return Err(AppError::ApiKeyScopeForbidden(match refusal {
                 Some(error) => format!("Operation scope input limit: {error}"),
                 None => "Operation scope denied this call".into(),
             }));
         }
     }
-    Ok(())
+    Ok(needs_body)
 }
 
 pub fn mcp_catalog_id(service: &mcp_service::McpToolService) -> Option<&str> {
@@ -366,11 +406,26 @@ struct Holder<'a> {
     revision: i64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SpecialistSelection<'a> {
+    pub input: &'a OperationSelection,
+    pub read_only: bool,
+}
+
+impl<'a> From<&'a OperationSelection> for SpecialistSelection<'a> {
+    fn from(input: &'a OperationSelection) -> Self {
+        Self {
+            input,
+            read_only: false,
+        }
+    }
+}
+
 async fn compile(
     db: &Database,
     agent: &AssistantAgent,
     service: &str,
-    input: &OperationSelection,
+    edit: SpecialistSelection<'_>,
     session: &mut ClientSession,
 ) -> AppResult<Option<AgentOperationScope>> {
     let holder = Holder {
@@ -378,7 +433,20 @@ async fn compile(
         platform_service_ids: &agent.grants.platform_service_ids,
         revision: revision(agent, service),
     };
-    Box::pin(compile_for(db, &holder, service, input, session)).await
+    let snapshot = if edit.read_only {
+        EndpointChoice::ReadOnly(agent.operation_scopes.get(service))
+    } else {
+        EndpointChoice::Explicit
+    };
+    Box::pin(compile_for(
+        db, &holder, service, edit.input, snapshot, session,
+    ))
+    .await
+}
+
+enum EndpointChoice<'a> {
+    Explicit,
+    ReadOnly(Option<&'a AgentOperationScope>),
 }
 
 async fn compile_for(
@@ -386,6 +454,7 @@ async fn compile_for(
     holder: &Holder<'_>,
     service: &str,
     input: &OperationSelection,
+    choice: EndpointChoice<'_>,
     session: &mut ClientSession,
 ) -> AppResult<Option<AgentOperationScope>> {
     if !holder
@@ -394,25 +463,22 @@ async fn compile_for(
         .chain(holder.platform_service_ids)
         .any(|id| id == service)
     {
-        return Err(AppError::ValidationError(
-            "Operation scopes require an existing service grant".into(),
-        ));
+        return Err(ScopeReason::ServiceUnavailable
+            .invalid("Operation scopes require an existing service grant"));
     }
     if input.expected_revision != holder.revision {
-        return Err(AppError::Conflict(
-            "Operation scope changed; reload its revision".into(),
-        ));
+        return Err(ScopeReason::RevisionChanged.conflict(input.expected_revision, holder.revision));
     }
     if input.endpoint_ids.len() + input.rules.len() > 256 || input.expected_revision < 0 {
-        return Err(AppError::ValidationError(
-            "Select at most 256 operations and a valid revision".into(),
-        ));
+        return Err(
+            ScopeReason::SizeLimit.invalid("Select at most 256 operations and a valid revision")
+        );
     }
     if input.all_operations {
         if !input.endpoint_ids.is_empty() || !input.rules.is_empty() {
-            return Err(AppError::ValidationError(
-                "All operations cannot include a selection".into(),
-            ));
+            return Err(
+                ScopeReason::SelectionMixed.invalid("All operations cannot include a selection")
+            );
         }
         return Ok(None);
     }
@@ -437,9 +503,8 @@ async fn compile_for(
         .await?;
     let endpoints: Vec<ServiceEndpoint> = cursor.stream(&mut *session).try_collect().await?;
     if !input.rules.is_empty() && !endpoints.is_empty() {
-        return Err(AppError::ValidationError(
-            "Select stable endpoint IDs when endpoint rows exist".into(),
-        ));
+        return Err(ScopeReason::RulesInvalid
+            .invalid("Select stable endpoint IDs when endpoint rows exist"));
     }
     let catalog_slug = if let Some(id) = &catalog_service_id {
         db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
@@ -450,9 +515,16 @@ async fn compile_for(
     } else {
         None
     };
+    let snapshot;
+    let input = if let EndpointChoice::ReadOnly(previous) = choice {
+        snapshot = read_only_selection(input, previous, &endpoints, catalog_slug.as_deref())?;
+        &snapshot
+    } else {
+        input
+    };
     let mut operations = Vec::new();
     let mut ids = BTreeSet::new();
-    for id in &input.endpoint_ids {
+    for (index, id) in input.endpoint_ids.iter().enumerate() {
         if !ids.insert(id) {
             continue;
         }
@@ -460,34 +532,35 @@ async fn compile_for(
             .iter()
             .find(|row| &row.id == id && row.is_active)
             .ok_or_else(|| {
-                AppError::ValidationError(
-                    "Selected endpoint is unavailable for this service".into(),
-                )
+                ScopeReason::EndpointUnavailable.invalid(format!(
+                    "selection.endpoint_ids[{index}] is unavailable for this service."
+                ))
             })?;
+        let invalid_contract = |_| {
+            ScopeReason::RulesInvalid.invalid(format!(
+                "selection.endpoint_ids[{index}] has an unsupported method or path contract."
+            ))
+        };
         let rule = proxy_authorization::rule_from_endpoint(
             &endpoint.method,
             &endpoint.path,
             endpoint.parameters.as_ref(),
-        )?;
+        )
+        .map_err(invalid_contract)?;
         let policy =
-            proxy_authorization::normalize_policy(ProxyOperationPolicy { rules: vec![rule] })?;
-        let marks = catalog_slug
-            .as_deref()
-            .map(|slug| {
-                super::catalog_spec_registry::operation_marks(
-                    slug,
-                    &endpoint.method,
-                    &endpoint.path,
-                    &endpoint.name,
-                )
-            })
-            .unwrap_or_default();
+            proxy_authorization::normalize_policy(ProxyOperationPolicy { rules: vec![rule] })
+                .map_err(invalid_contract)?;
+        let metadata = mcp_service::stored_endpoint_metadata(endpoint, catalog_slug.as_deref());
         let rule = policy.rules[0].clone();
         let inputs = match input.inputs.get(id) {
             Some(inputs) if !inputs.is_empty() => {
                 inputs
                     .validate(&rule.method, &template_variables(&rule.path_template))
-                    .map_err(|error| AppError::ValidationError(error.to_string()))?;
+                    .map_err(|error| {
+                        ScopeReason::InputsInvalid.invalid(format!(
+                            "Input limits for selection.endpoint_ids[{index}]: {error}"
+                        ))
+                    })?;
                 Some(inputs.clone())
             }
             _ => None,
@@ -496,25 +569,29 @@ async fn compile_for(
             endpoint_id: Some(id.clone()),
             rule,
             risk: endpoint.risk,
-            destructive: marks.destructive,
-            changes_existing: marks.changes_existing,
+            destructive: metadata.destructive,
+            changes_existing: metadata.changes_existing,
             inputs,
         });
     }
     if input.inputs.keys().any(|id| !ids.contains(id)) {
-        return Err(AppError::ValidationError(
-            "Input limits must name selected endpoint IDs".into(),
-        ));
+        return Err(
+            ScopeReason::InputsInvalid.invalid("Input limits must name selected endpoint IDs")
+        );
     }
     for rule in &input.rules {
         if rule.target_id.is_some() || !rule.path_parameter_constraints.is_empty() {
-            return Err(AppError::ValidationError(
-                "Operation scope rules cannot select targets or parameter grammars".into(),
-            ));
+            return Err(ScopeReason::RulesInvalid
+                .invalid("Operation scope rules cannot select targets or parameter grammars"));
         }
     }
     let policy = proxy_authorization::normalize_policy(ProxyOperationPolicy {
         rules: input.rules.clone(),
+    })
+    .map_err(|_| {
+        ScopeReason::RulesInvalid.invalid(
+            "selection.rules must use a supported HTTP method and a root-anchored path template.",
+        )
     })?;
     for rule in policy.rules {
         let operation = ScopedOperation {
@@ -527,13 +604,62 @@ async fn compile_for(
         }
     }
     Ok(Some(AgentOperationScope {
-        revision: input
-            .expected_revision
-            .checked_add(1)
-            .ok_or_else(|| AppError::Conflict("Operation revision exhausted".into()))?,
+        revision: input.expected_revision.checked_add(1).ok_or_else(|| {
+            ScopeReason::Conflict.conflict(input.expected_revision, input.expected_revision)
+        })?,
         catalog_service_id,
         operations,
     }))
+}
+
+fn published_effect_class(
+    endpoint: &ServiceEndpoint,
+    slug: Option<&str>,
+) -> Option<OwnerActionClass> {
+    if !endpoint.is_active
+        || endpoint.publication != crate::models::service_endpoint::PublicationState::Published
+    {
+        return None;
+    }
+    let method = reqwest::Method::from_bytes(endpoint.method.as_bytes()).ok()?;
+    let effects = mcp_service::operation_effects(
+        &method,
+        mcp_service::stored_endpoint_metadata(endpoint, slug),
+    );
+    Some(service_action_class(effects.reads, effects.destructive))
+}
+
+fn read_only_selection(
+    input: &OperationSelection,
+    previous: Option<&AgentOperationScope>,
+    endpoints: &[ServiceEndpoint],
+    catalog_slug: Option<&str>,
+) -> AppResult<OperationSelection> {
+    let mut selected = input.clone();
+    for endpoint in endpoints {
+        if published_effect_class(endpoint, catalog_slug) != Some(OwnerActionClass::Read) {
+            continue;
+        }
+        if let Some(scope) = previous {
+            let Some(saved) = scope
+                .operations
+                .iter()
+                .find(|op| op.endpoint_id.as_ref() == Some(&endpoint.id))
+            else {
+                continue;
+            };
+            if let Some(inputs) = &saved.inputs {
+                selected.inputs.insert(endpoint.id.clone(), inputs.clone());
+            }
+        }
+        selected.endpoint_ids.push(endpoint.id.clone());
+    }
+    if selected.endpoint_ids.len() > 256 {
+        return Err(ScopeReason::SizeLimit
+            .invalid("Read-only snapshot exceeds 256 operations. Select explicit endpoint IDs."));
+    }
+    selected.endpoint_ids.sort();
+    Ok(selected)
 }
 
 /// Digest of the compiled contract a selection resolves to, excluding its
@@ -546,14 +672,16 @@ pub fn contract_digest(scope: Option<&AgentOperationScope>) -> String {
 }
 
 /// Compile a selection without saving it, returning the digest an owner card binds.
-pub async fn preview_digest(
+pub(crate) async fn preview_digest(
     db: &Database,
     owner: &str,
     agent_id: &str,
     service: &str,
-    input: &OperationSelection,
+    input: SpecialistSelection<'_>,
 ) -> AppResult<String> {
     let agent = team::maintained_agent(db, owner, agent_id).await?;
+    super::org_agent_service::authorize_service(db, owner, Some(&agent.user_id), Some(service))
+        .await?;
     preview_agent_digest(db, &agent, service, input).await
 }
 
@@ -570,14 +698,14 @@ pub async fn preview_request_digest(
         .find_one(doc! {"_id": agent_id, "kind": "specialist", "destroyed_at": bson::Bson::Null})
         .await?
         .ok_or_else(|| AppError::NotFound("Specialist not found".into()))?;
-    preview_agent_digest(db, &agent, service, input).await
+    preview_agent_digest(db, &agent, service, input.into()).await
 }
 
 async fn preview_agent_digest(
     db: &Database,
     agent: &AssistantAgent,
     service: &str,
-    input: &OperationSelection,
+    input: SpecialistSelection<'_>,
 ) -> AppResult<String> {
     let mut session = db.client().start_session().await?;
     let scope = Box::pin(compile(db, agent, service, input, &mut session)).await?;
@@ -586,12 +714,12 @@ async fn preview_agent_digest(
 
 /// `allow_widening` is supplied only by a human handler or after a digest-bound
 /// owner action card. Agent writes always use false until that card is consumed.
-pub async fn set(
+pub async fn set<'a>(
     db: &Database,
     owner: &str,
     agent_id: &str,
     service: &str,
-    input: &OperationSelection,
+    edit: impl Into<SpecialistSelection<'a>>,
     allow_widening: bool,
 ) -> AppResult<AssistantAgent> {
     let mut session = db.client().start_session().await?;
@@ -599,7 +727,9 @@ pub async fn set(
     let owner_owned = owner.to_owned();
     let agent_id = agent_id.to_owned();
     let service_owned = service.to_owned();
-    let input = input.clone();
+    let edit = edit.into();
+    let read_only = edit.read_only;
+    let input = edit.input.clone();
     let agent = session
         .start_transaction()
         .and_run2(async move |session| {
@@ -609,7 +739,10 @@ pub async fn set(
                     &owner_owned,
                     &agent_id,
                     &service_owned,
-                    &input,
+                    SpecialistSelection {
+                        input: &input,
+                        read_only,
+                    },
                     allow_widening,
                     session,
                 ))
@@ -657,7 +790,7 @@ pub async fn options(
     owner: &str,
     agent_id: &str,
 ) -> AppResult<Vec<ServiceOptions>> {
-    options_for(db, owner, agent_id, false, None).await
+    options_for(db, owner, agent_id, false, None, None).await
 }
 
 pub async fn guest_options(
@@ -665,7 +798,7 @@ pub async fn guest_options(
     owner: &str,
     agent_id: &str,
 ) -> AppResult<Vec<ServiceOptions>> {
-    options_for(db, owner, agent_id, true, None).await
+    options_for(db, owner, agent_id, true, None, None).await
 }
 
 /// Native discovery uses the same live management ACL as REST. Cursors are
@@ -682,6 +815,7 @@ pub(crate) async fn options_page(
         agent_id,
         request.guests,
         request.service_id.as_deref(),
+        request.effect_class,
     )
     .await?;
     discovery::page(
@@ -703,6 +837,7 @@ async fn options_for(
     agent_id: &str,
     guests: bool,
     service_filter: Option<&str>,
+    effect_class: Option<OwnerActionClass>,
 ) -> AppResult<Vec<ServiceOptions>> {
     let mut agent = team::live_specialist(db, owner, agent_id).await?;
     super::org_agent_service::require_maintain(db, owner, &agent).await?;
@@ -751,6 +886,7 @@ async fn options_for(
         &platform_ids,
         &agent.operation_scopes,
         |service| revision(&agent, service),
+        effect_class,
     ))
     .await?;
     if guests {
@@ -768,6 +904,7 @@ async fn build_options(
     platform_ids: &[String],
     scopes: &OperationScopes,
     revision_of: impl Fn(&str) -> i64,
+    effect_class: Option<OwnerActionClass>,
 ) -> AppResult<Vec<ServiceOptions>> {
     let catalog_ids: Vec<&str> = platform_ids
         .iter()
@@ -827,28 +964,17 @@ async fn build_options(
         let allows_explicit_rules = endpoints.is_empty();
         let mut operations = Vec::new();
         for endpoint in endpoints.into_iter().filter(|row| row.is_active) {
-            let marks = catalog_slug
-                .map(|slug| {
-                    super::catalog_spec_registry::operation_marks(
-                        slug,
-                        &endpoint.method,
-                        &endpoint.path,
-                        &endpoint.name,
-                    )
-                })
-                .unwrap_or_default();
-            let metadata = mcp_service::McpDurableEndpointMetadata {
-                risk: endpoint.risk,
-                catalog_contract: true,
-                destructive: marks.destructive,
-                changes_existing: marks.changes_existing,
-                append_only: marks.append_only,
-                append_only_query: marks.append_only_query,
-                ..Default::default()
-            };
+            if effect_class
+                .is_some_and(|class| published_effect_class(endpoint, catalog_slug) != Some(class))
+            {
+                continue;
+            }
             let method = reqwest::Method::from_bytes(endpoint.method.as_bytes())
                 .map_err(|_| AppError::Internal("Invalid endpoint method".into()))?;
-            let effects = mcp_service::operation_effects(&method, metadata);
+            let effects = mcp_service::possible_operation_effects(
+                &method,
+                mcp_service::stored_endpoint_metadata(endpoint, catalog_slug),
+            );
             operations.push(OperationOption {
                 endpoint_id: endpoint.id.clone(),
                 method: endpoint.method.clone(),
@@ -858,7 +984,7 @@ async fn build_options(
                 changes_existing: !effects.uses,
             });
         }
-        result.push(ServiceOptions {
+        let mut row = ServiceOptions {
             revision: revision_of(service_id),
             service_id: service_id.clone(),
             service_slug: service_slug.to_owned(),
@@ -891,7 +1017,15 @@ async fn build_options(
                 })
                 .unwrap_or_default(),
             operations,
-        });
+        };
+        if effect_class.is_some() {
+            let visible: BTreeSet<_> = row.operations.iter().map(|op| &op.endpoint_id).collect();
+            row.endpoint_ids.retain(|id| visible.contains(id));
+            row.inputs.retain(|id, _| visible.contains(id));
+            row.rules.clear();
+            row.allows_explicit_rules = false;
+        }
+        result.push(row);
     }
     Ok(result)
 }
@@ -937,6 +1071,7 @@ pub async fn check_non_mcp_context(
         db,
         &auth.user_id.to_string(),
         auth.api_key_id.as_deref(),
+        auth.thread_key_version(),
         auth.org_agent_access.as_ref(),
         &auth.assistant_operation_scopes,
         service,
@@ -952,6 +1087,7 @@ pub async fn check_non_mcp_key_context(
     db: &Database,
     actor: &str,
     key: Option<&str>,
+    key_version: i64,
     access: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
     scopes: &OperationScopes,
     service: &str,
@@ -959,9 +1095,14 @@ pub async fn check_non_mcp_key_context(
     method: &str,
     path: &CanonicalPath,
 ) -> AppResult<bool> {
-    let Some(chat) =
-        super::assistant_acknowledgement_service::for_key_with_access(db, actor, key, access)
-            .await?
+    let Some(chat) = super::assistant_acknowledgement_service::chat_for_key_version(
+        db,
+        actor,
+        key,
+        key_version,
+        access,
+    )
+    .await?
     else {
         return Err(AppError::ApiKeyScopeForbidden(
             "Specialist operation authority requires a live conversation".into(),
@@ -986,12 +1127,19 @@ pub async fn key_is_guest(
     db: &Database,
     actor: &str,
     key: Option<&str>,
+    key_version: i64,
     access: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
 ) -> AppResult<bool> {
     Ok(
-        super::assistant_acknowledgement_service::for_key_with_access(db, actor, key, access)
-            .await?
-            .is_some_and(|chat| chat.guest),
+        super::assistant_acknowledgement_service::chat_for_key_version(
+            db,
+            actor,
+            key,
+            key_version,
+            access,
+        )
+        .await?
+        .is_some_and(|chat| chat.guest),
     )
 }
 
@@ -1017,15 +1165,30 @@ async fn check_non_mcp_chat_context(
                 .iter()
                 .filter(|op| proxy_authorization::rule_matches(&op.rule, method, path))
             {
-                let effects = mcp_service::operation_effects(
+                let marks = request
+                    .catalog_slug
+                    .map(|slug| {
+                        super::catalog_spec_registry::operation_marks(
+                            slug,
+                            method,
+                            &operation.rule.path_template,
+                            "",
+                        )
+                    })
+                    .unwrap_or_default();
+                let effects = mcp_service::request_effects(
                     &method_value,
                     mcp_service::McpDurableEndpointMetadata {
                         risk: operation.risk,
-                        destructive: operation.destructive,
+                        destructive: operation.destructive || marks.destructive,
                         changes_existing: operation.changes_existing,
+                        append_only: marks.append_only && marks.changes_existing != Some(true),
+                        append_only_query: marks.append_only_query,
                         catalog_contract: operation.endpoint_id.is_some(),
                         ..Default::default()
                     },
+                    request.query,
+                    false,
                 );
                 matched = Some(intersect_effects(matched, effects));
             }
@@ -1209,55 +1372,16 @@ async fn raw_effects(
         .projection(doc! {"slug": 1})
         .await?
         .and_then(|row| row.get_str("slug").ok().map(str::to_owned));
-    let mut effects = None;
-    if compiled_floor
-        && let Some(slug) = catalog_slug.as_deref()
-        && let Some(spec) = super::catalog_spec_registry::spec_for_slug(slug)
-    {
-        let verb = method.as_str().to_ascii_lowercase();
-        for (template, item) in spec["paths"].as_object().into_iter().flatten() {
-            let Some(operation) = item.get(&verb) else {
-                continue;
-            };
-            let Ok(rule) = proxy_authorization::rule_from_endpoint(
-                method.as_str(),
-                template,
-                operation.get("parameters"),
-            ) else {
-                continue;
-            };
-            if !proxy_authorization::rule_matches(&rule, method.as_str(), path) {
-                continue;
-            }
-            let marks =
-                super::catalog_spec_registry::operation_marks(slug, method.as_str(), template, "");
-            let risk = operation["x-aevatar-tool"]["readOnly"]
-                .as_bool()
-                .map(|read| {
-                    if read {
-                        crate::models::service_endpoint::EndpointRisk::Read
-                    } else {
-                        crate::models::service_endpoint::EndpointRisk::Write
-                    }
-                });
-            effects = Some(intersect_effects(
-                effects,
-                mcp_service::operation_effects(
-                    method,
-                    mcp_service::McpDurableEndpointMetadata {
-                        catalog_contract: true,
-                        risk,
-                        destructive: marks.destructive,
-                        changes_existing: marks.changes_existing,
-                        append_only: marks.append_only
-                            && mcp_service::append_query_allowed(marks.append_only_query, query),
-                        append_only_query: marks.append_only_query,
-                        ..Default::default()
-                    },
-                ),
-            ));
-        }
-    }
+    let mut effects = if compiled_floor {
+        catalog_slug
+            .as_deref()
+            .and_then(super::catalog_spec_registry::spec_key_for_slug)
+            .and_then(|key| {
+                super::catalog_spec_registry::compiled_effects(key, method, path, query, false)
+            })
+    } else {
+        None
+    };
     for endpoint in candidates {
         let marks = catalog_slug
             .as_deref()
@@ -1272,18 +1396,19 @@ async fn raw_effects(
             .unwrap_or_default();
         effects = Some(intersect_effects(
             effects,
-            mcp_service::operation_effects(
+            mcp_service::request_effects(
                 method,
                 mcp_service::McpDurableEndpointMetadata {
                     risk: endpoint.risk,
                     catalog_contract: true,
                     destructive: marks.destructive,
                     changes_existing: marks.changes_existing,
-                    append_only: marks.append_only
-                        && mcp_service::append_query_allowed(marks.append_only_query, query),
+                    append_only: marks.append_only,
                     append_only_query: marks.append_only_query,
                     ..Default::default()
                 },
+                query,
+                false,
             ),
         ));
     }
@@ -1309,12 +1434,12 @@ pub fn check_guest_approval(
     Ok(())
 }
 
-pub(crate) async fn apply_in_session(
+pub(crate) async fn apply_in_session<'a>(
     db: &Database,
     owner: &str,
     agent_id: &str,
     service: &str,
-    input: &OperationSelection,
+    edit: impl Into<SpecialistSelection<'a>>,
     allow_widening: bool,
     session: &mut ClientSession,
 ) -> AppResult<AssistantAgent> {
@@ -1329,17 +1454,27 @@ pub(crate) async fn apply_in_session(
         .session(&mut *session)
         .await?
         .ok_or_else(|| AppError::NotFound("Specialist not found".into()))?;
-    let scope = Box::pin(compile(db, &agent, service, input, session)).await?;
+    super::org_agent_service::fence_maintenance(db, session, owner, &agent).await?;
+    let edit = edit.into();
+    let input = edit.input;
+    let scope = Box::pin(compile(db, &agent, service, edit, session)).await?;
     ensure_reviewed(input, scope.as_ref())?;
-    if !allow_widening && widens(agent.operation_scopes.get(service), scope.as_ref()) {
-        return Err(AppError::Forbidden(
-            "Widening operation access requires an owner action card".into(),
-        ));
+    if widens(agent.operation_scopes.get(service), scope.as_ref()) {
+        if edit.read_only {
+            return Err(ScopeReason::ContractChanged
+                .conflict(input.expected_revision, revision(&agent, service)));
+        }
+        if !allow_widening {
+            return Err(AppError::OperationScope {
+                reason: ScopeReason::Widening,
+                source: Box::new(AppError::Forbidden(ScopeReason::Widening.to_string())),
+                revisions: None,
+            });
+        }
     }
-    let next = input
-        .expected_revision
-        .checked_add(1)
-        .ok_or_else(|| AppError::Conflict("Operation revision exhausted".into()))?;
+    let next = input.expected_revision.checked_add(1).ok_or_else(|| {
+        ScopeReason::Conflict.conflict(input.expected_revision, input.expected_revision)
+    })?;
     agent
         .operation_scope_revisions
         .insert(service.to_owned(), next);
@@ -1352,9 +1487,7 @@ pub(crate) async fn apply_in_session(
         }
     }
     if agent.operation_scope_revisions.len() > 256 {
-        return Err(AppError::ValidationError(
-            "At most 256 scoped services per agent".into(),
-        ));
+        return Err(ScopeReason::SizeLimit.invalid("At most 256 scoped services per agent"));
     }
     let encode = |value| {
         bson::to_bson(value)
@@ -1388,14 +1521,16 @@ pub fn route_visible(
     })
 }
 
-pub async fn selection_summary(
+pub async fn selection_summary<'a>(
     db: &Database,
     nodes: &super::node_ws_manager::NodeWsManager,
     owner: &str,
     agent: &str,
     service: &str,
-    selection: &OperationSelection,
+    edit: impl Into<SpecialistSelection<'a>>,
 ) -> AppResult<String> {
+    let edit = edit.into();
+    let selection = edit.input;
     let services = options(db, nodes, owner, agent).await?;
     let current = services
         .iter()
@@ -1409,6 +1544,12 @@ pub async fn selection_summary(
             current.endpoint_ids.len() + current.rules.len()
         )
     };
+    if edit.read_only {
+        return Ok(format!(
+            "{}: keep only currently allowed published read operations with their saved input limits (revision {}).",
+            current.service_name, selection.expected_revision
+        ));
+    }
     let after = if selection.all_operations {
         "all operations".to_owned()
     } else {
@@ -1419,7 +1560,7 @@ pub async fn selection_summary(
                 .iter()
                 .find(|op| &op.endpoint_id == id)
                 .ok_or_else(|| {
-                    AppError::ValidationError("Selected operation is unavailable".into())
+                    ScopeReason::EndpointUnavailable.invalid("Selected operation is unavailable")
                 })?;
             labels.push(format!("{} {}", endpoint.method, endpoint.path));
         }
@@ -1504,6 +1645,7 @@ pub fn validate_target(target: &super::proxy_service::ProxyTarget, method: &str)
     let mut headers = axum::http::HeaderMap::new();
     for name in target
         .catalog_default_headers
+        .configured()
         .iter()
         .chain(&target.user_service_default_headers)
         .map(|header| header.name.as_str())
@@ -1668,6 +1810,7 @@ pub async fn key_options(
         &[],
         &key.assistant_operation_scopes,
         |service| key_revision(&key, &revisions, service),
+        None,
     ))
     .await
 }
@@ -1693,7 +1836,15 @@ pub async fn set_key(
         revision: current,
     };
     let mut session = db.client().start_session().await?;
-    let scope = Box::pin(compile_for(db, &holder, service, input, &mut session)).await?;
+    let scope = Box::pin(compile_for(
+        db,
+        &holder,
+        service,
+        input,
+        EndpointChoice::Explicit,
+        &mut session,
+    ))
+    .await?;
     ensure_reviewed(input, scope.as_ref())?;
     if scope.is_some()
         && !key.assistant_operation_scopes.contains_key(service)
@@ -1720,9 +1871,9 @@ pub async fn set_key(
             filter.insert(format!("{field}.revision"), current);
         }
     }
-    let next = current
-        .checked_add(1)
-        .ok_or_else(|| AppError::Conflict("Operation revision exhausted".into()))?;
+    let next = current.checked_add(1).ok_or_else(|| {
+        ScopeReason::Conflict.conflict(input.expected_revision, input.expected_revision)
+    })?;
     let update = match &scope {
         Some(scope) => doc! {"$set": {
             &field: bson::to_bson(scope)
@@ -1825,7 +1976,15 @@ pub(crate) async fn apply_guest_selection(
         platform_service_ids: &agent.grants.platform_service_ids,
         revision: current_revision,
     };
-    let scope = Box::pin(compile_for(db, &holder, service, selection, session)).await?;
+    let scope = Box::pin(compile_for(
+        db,
+        &holder,
+        service,
+        selection,
+        EndpointChoice::Explicit,
+        session,
+    ))
+    .await?;
     ensure_reviewed(selection, scope.as_ref())?;
     let next = current_revision
         .checked_add(1)
@@ -1876,19 +2035,38 @@ pub async fn filter_guest_catalog(
             continue;
         }
         let access = guest_level(&agent, &service.service_id, mcp_catalog_id(service));
-        service.endpoints.retain(|endpoint| {
+        service.endpoints.retain_mut(|endpoint| {
             let Ok(method) = reqwest::Method::from_bytes(endpoint.method.as_bytes()) else {
                 return false;
             };
-            let effects = mcp_service::operation_effects(
-                &method,
-                service
-                    .durable_endpoint_metadata
-                    .get(&endpoint.endpoint_id)
-                    .copied()
-                    .unwrap_or_default(),
-            );
-            guest_level_allows(access, effects)
+            let metadata = service
+                .durable_endpoint_metadata
+                .get(&endpoint.endpoint_id)
+                .copied()
+                .unwrap_or_default();
+            let effects = mcp_service::possible_operation_effects(&method, metadata);
+            if !guest_level_allows(access, effects) {
+                return false;
+            }
+            if access == crate::models::assistant_agent::GuestAccess::Use
+                && metadata.destructive
+                && metadata.append_only
+                && let Some(query) = metadata.append_only_query.filter(|query| !query.is_empty())
+            {
+                // Chat search can truncate long descriptions when it omits the schema.
+                let mut description = String::new();
+                for (name, value) in query.iter().filter_map(|(name, value)| {
+                    value.as_str().map(|value| (name, value))
+                }) {
+                    description.push_str(&format!(
+                        "Guest access requires the query argument {name}={value}. Supply it once per request. "
+                    ));
+                }
+                description.push_str("The effective approval policy must also allow the write. ");
+                description.push_str(endpoint.description.as_deref().unwrap_or(&endpoint.name));
+                endpoint.description = Some(description);
+            }
+            true
         });
     }
     services.retain(|service| !service.endpoints.is_empty());
@@ -1924,6 +2102,7 @@ pub fn guest_level_allows(
 pub struct GuestHttpContext<'a> {
     pub query: Option<&'a str>,
     pub websocket: bool,
+    pub catalog_slug: Option<&'a str>,
     /// Server-computed closed inference contract on the actual outbound body.
     /// Only relaxes the webhook confirmation floor; never guest or share ACLs.
     /// Callers must reject method overrides before supplying this evidence.

@@ -1,10 +1,11 @@
+import { restorePanelFocus } from "@/lib/assistant/panel-focus";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { Label, FieldHelp } from "@/components/ui/label";
 import { describeChanges, changeList } from "@/lib/grouped-form-changes";
 import { flushSync } from "react-dom";
 import { useCollaborationAvailable } from "@/hooks/use-collaboration-groups";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
 import { Button } from "@/components/ui/button";
@@ -369,14 +370,17 @@ function GroupFields({
 export function NewGroupDialog({
   agents,
   onClose,
+  returnFocus,
   onCreated,
 }: {
   readonly agents: readonly AssistantAgent[];
   readonly onClose: () => void;
+  readonly returnFocus?: HTMLElement | null;
   readonly onCreated: (group: AssistantGroup) => void;
 }) {
   useUiTranslation();
   const create = useCreateNyxBotGroup();
+  const created = useRef(false);
   const collaborationAvailable = useCollaborationAvailable();
   const userId = useAuthStore((state) => state.user?.id);
   const nyxbotId = nyxBotOf(agents)?.id;
@@ -398,9 +402,10 @@ export function NewGroupDialog({
   async function submit(values: AssistantGroupForm) {
     setError(undefined);
     try {
-      const created = await create.mutateAsync(values);
+      const group = await create.mutateAsync(values);
       flushSync(() => form.reset(values));
-      onCreated(created);
+      created.current = true;
+      onCreated(group);
     } catch (cause) {
       setError(errorMessage(cause, translateUi("Could not create the group. Try again.")));
     }
@@ -413,14 +418,25 @@ export function NewGroupDialog({
         if (!open && !create.isPending) onClose();
       }}
     >
-      <GroupedDialogContent scrollMode="body" className="md:max-w-md">
+      <GroupedDialogContent
+        onCloseAutoFocus={event => {
+          if (created.current) {
+            event.preventDefault();
+          } else if (returnFocus) {
+            event.preventDefault();
+            restorePanelFocus(returnFocus);
+          }
+        }}
+        scrollMode="body"
+        className="md:max-w-md"
+      >
         <DialogHeader className="shrink-0 pr-6">
           <DialogTitle>{translateUi("New crew")}</DialogTitle>
           <DialogDescription>{translateUi("Chat with up to ")}{ASSISTANT_GROUP_MAX_MEMBERS}{translateUi(" of your agents at once. ")}{translateUi(GROUP_ROUTING_COPY)}
           </DialogDescription>
         </DialogHeader>
         <Form {...form}>
-          <form noValidate onSubmit={form.handleSubmit(submit)}>
+          <form noValidate onSubmit={event => void form.handleSubmit(submit)(event)}>
             <DialogBody className="space-y-6 pb-4">
               <GroupOwnerPicker value={org} onChange={(id) => {
                 form.setValue("org", id);
@@ -472,7 +488,7 @@ export function NewGroupDialog({
               dirty={form.formState.isDirty}
               pending={create.isPending}
               disabled={!form.formState.isValid}
-              save={form.handleSubmit(submit)}
+              save={() => form.handleSubmit(submit)()}
               discard={() => {
                 form.reset();
                 setError(undefined);

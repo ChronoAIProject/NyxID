@@ -6,6 +6,7 @@ impl AppError {
     pub(crate) fn counts_for_refusal_throttle(&self) -> bool {
         let counted = match self {
             Self::BadRequest(_)
+            | Self::CmaJsonContentTypeRequired
             | Self::CredentialUnavailable(_)
             | Self::RequestBodyTooLarge { .. }
             | Self::Forbidden(_)
@@ -65,22 +66,31 @@ impl AppError {
             | Self::ServicePoolSlugTaken(_)
             | Self::ServicePoolMemberInvalid(_)
             | Self::AnonymousIncompatibleBilling(_) => true,
-            Self::InvocationDiagnostic { source, .. } => source.counts_for_refusal_throttle(),
+            Self::OperationScope { source, .. } | Self::InvocationDiagnostic { source, .. } => {
+                source.counts_for_refusal_throttle()
+            }
             Self::Unauthorized(_)
             | Self::OAuthAuthorityUnavailable
             | Self::SkillRead(_)
             | Self::AssistantMissingAccess(_)
             | Self::Conflict(_)
+            | Self::CmaSandboxSlotOccupied { .. }
+            | Self::SkillPublication(_)
+            | Self::TriggerOverlapSkip { .. }
             | Self::AssistantTurnActive
             | Self::VoiceQueueFull
             | Self::VoiceProviderUnavailable
             | Self::MonitoringUnavailable
             | Self::MonitoringNotConfigured
             | Self::DiagnosticNotReady
+            // Crash reporting is a first-party diagnostics surface, not a proxy refusal.
+            | Self::CrashReportingUnavailable
+            | Self::CrashReportConsentRequired
             | Self::BillingRecoveryWaiting { .. }
             | Self::BillingRecoveryFailed { .. }
             | Self::VoiceStartFailed(_)
             | Self::AssistantTurnRequired
+            | Self::OrgAgentAccessAuthoringUnavailable
             | Self::AssistantModelAuthorityChanged
             | Self::GrantCascadeConfirmationRequired(_)
             | Self::RateLimited
@@ -134,8 +144,10 @@ impl AppError {
             | Self::NodeOffline(_)
             | Self::NodeProxyTimeout
             | Self::NodeCredentialMissing(_)
+            | Self::NodeCredentialDestinationMismatch
             | Self::NodeHttpSignatureUnsupported
             | Self::WorkspaceDestinationsNotActivated
+            | Self::LarkTransferUnavailable
             | Self::WsProxyDownstream(_)
             | Self::ClientDisconnected
             | Self::PendingCredentialPubkeyAwaiting(_)
@@ -245,6 +257,7 @@ impl AppError {
             | Self::InsufficientCredits
             | Self::BillingNotConfigured(_)
             | Self::BillingProviderUnavailable(_)
+            | Self::CreditTransferUnsupported(_)
             | Self::ManagedExecutionPending(_)
             | Self::ErasurePreparing
             | Self::PlanEntitlementRequired(_)
@@ -276,6 +289,8 @@ mod tests {
             AppError::MonitoringUnavailable,
             AppError::MonitoringNotConfigured,
             AppError::DiagnosticNotReady,
+            AppError::CrashReportingUnavailable,
+            AppError::CrashReportConsentRequired,
             AppError::AssistantTurnRequired,
             AppError::AssistantModelAuthorityChanged,
             AppError::RateLimited,
@@ -319,7 +334,9 @@ mod tests {
             AppError::NodeProxyTimeout,
             AppError::NodeCredentialMissing("synthetic".into()),
             AppError::NodeHttpSignatureUnsupported,
+            AppError::NodeCredentialDestinationMismatch,
             AppError::WorkspaceDestinationsNotActivated,
+            AppError::LarkTransferUnavailable,
             AppError::WsProxyDownstream("synthetic".into()),
             AppError::ClientDisconnected,
             AppError::PendingCredentialPubkeyAwaiting("synthetic".into()),

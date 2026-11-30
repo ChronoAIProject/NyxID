@@ -3,9 +3,12 @@ use super::lago_client::{
     purchased_credit_expiry_transaction_name,
 };
 use super::recovery_batch::{self, Failures};
-use crate::errors::AppResult;
+use crate::errors::{AppError, AppResult};
 use crate::models::billing_topup_session::{
     BillingTopUpSession, COLLECTION_NAME as BILLING_TOPUP_SESSIONS,
+};
+use crate::models::billing_transferred_purchase_lot::{
+    BillingTransferredPurchaseLot, COLLECTION_NAME as PURCHASE_LOTS,
 };
 use crate::models::billing_wallet::{
     BillingWallet, COLLECTION_NAME as BILLING_WALLETS, PurchasedCreditExpiryItem,
@@ -27,10 +30,10 @@ const EXPIRY_OPERATION_LEASE_SECS: i64 = 600;
 // day before retrying empty history is conservative protection against a double void.
 const EXPIRY_REDISPATCH_QUIET_SECS: i64 = 24 * 60 * 60;
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ExpiringPurchase {
-    transaction_id: String,
-    settled_at: DateTime<Utc>,
-    remaining: Credits,
+pub(super) struct ExpiringPurchase {
+    pub(super) transaction_id: String,
+    pub(super) settled_at: DateTime<Utc>,
+    pub(super) remaining: Credits,
 }
 
 /// Expire the unused FIFO remainder of paid wallet transactions after one
@@ -75,7 +78,7 @@ pub async fn expire_purchased_credits(
             if let Some(operation) = wallet.active_topup_expiry.clone() {
                 match acquire_expiry_operation(db, &wallet, operation, now).await? {
                     Some(operation) => {
-                        match complete_expiry_operation(db, lago, &wallet, operation, now).await {
+                        match complete_expiry_operation(db, lago, &wallet, operation.clone(), now).await {
                             Ok(completed) => expired_transactions += completed,
                             Err(error) => {
                                 tracing::warn!(
@@ -83,6 +86,7 @@ pub async fn expire_purchased_credits(
                                     %error,
                                     "failed to recover purchased-credit expiry operation"
                                 );
+                                mark_expiry_blocked(db, &operation, Utc::now()).await?;
                                 return Err(error);
                             }
                         }
@@ -111,9 +115,11 @@ pub async fn expire_purchased_credits(
             if !transactions.iter().any(is_settled_purchase) {
                 return Ok(());
             }
-            let protected = wallet
+            if wallet.active_wallet_transfer.is_some() { return Ok(()); }
+            let mut protected = wallet
                 .pending_lago_debits
                 .checked_add(wallet.reserved_credits)?
+                .checked_add(wallet.pending_transfer_out_credits)?
                 .max(Credits::ZERO);
             let wallet_balance = if has_traceable_purchase_balances(&transactions) {
                 Credits::ZERO
@@ -128,6 +134,84 @@ pub async fn expire_purchased_credits(
                     }
                 }
             };
+        let transferred: Vec<BillingTransferredPurchaseLot> = db
+            .collection::<BillingTransferredPurchaseLot>(PURCHASE_LOTS)
+            .find(doc! {"owner_id": &wallet.owner_id})
+            .await?
+            .try_collect()
+            .await?;
+        let eligible = if lago.supports_wallet_transfers()
+            && has_traceable_purchase_balances(&transactions)
+        {
+            match lago.wallet_transfer_eligible(wallet_id).await {
+                Ok(eligible) => eligible,
+                Err(error) => {
+                    tracing::warn!(owner_id=%wallet.owner_id,%error,"Provider targeted expiry eligibility unavailable");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if !transferred.is_empty() && !eligible {
+            let remaining_ids: Vec<_> = transactions
+                .iter()
+                .filter(|row| {
+                    is_settled_purchase(row)
+                        && row
+                            .remaining_credit
+                            .is_none_or(|remaining| remaining > Credits::ZERO)
+                })
+                .map(|row| &row.id)
+                .collect();
+            db.collection::<BillingTransferredPurchaseLot>(PURCHASE_LOTS).update_many(
+                doc! {"owner_id":&wallet.owner_id,"dest_lago_txn_id":{"$in":remaining_ids},"expires_at":{"$lte":bson::DateTime::from_chrono(now)}},
+                doc! {"$set":{"expiry_blocked_reason":"targeted_provider_unavailable","expiry_blocked_at":bson::DateTime::from_chrono(now)}}).await?;
+            tracing::error!(owner_id=%wallet.owner_id,"Transferred purchase expiry requires atomic provider capability");
+            return Ok(());
+        }
+        if eligible && !transferred.is_empty() {
+            db.collection::<BillingTransferredPurchaseLot>(PURCHASE_LOTS)
+                .update_many(
+                    doc! {"owner_id":&wallet.owner_id,"expiry_blocked_reason":{"$ne":null}},
+                    doc! {"$unset":{"expiry_blocked_reason":"","expiry_blocked_at":""}},
+                )
+                .await?;
+        }
+        let targeted = eligible;
+        if targeted {
+            let effective = match super::webhook::provider_effective_balance(lago, &wallet).await {
+                Ok(balance) => balance,
+                Err(error) => {
+                    tracing::warn!(owner_id=%wallet.owner_id,%error,"Provider expiry effective balance unavailable");
+                    return Ok(());
+                }
+            };
+            let remaining = Credits::checked_sum(
+                transactions
+                    .iter()
+                    .filter(|row| is_settled_purchase(row))
+                    .map(|row| {
+                        row.remaining_credit
+                            .unwrap_or(Credits::ZERO)
+                            .max(Credits::ZERO)
+                    }),
+            )?;
+            protected = protected.checked_add(
+                remaining
+                    .checked_sub(effective.max(Credits::ZERO))?
+                    .max(Credits::ZERO),
+            )?;
+        }
+        let mut transactions = transactions;
+        for transaction in &mut transactions {
+            if let Some(lot) = transferred
+                .iter()
+                .find(|lot| lot.dest_lago_txn_id.eq_ignore_ascii_case(&transaction.id))
+            {
+                transaction.settled_at = Some(lot.original_settled_at);
+            }
+        }
             let purchases = purchased_remaining(transactions, wallet_balance, protected)?;
             // Populate the paid/expiry timestamps well before credits become due,
             // so history surfaces remain truthful without waiting for the expiry
@@ -139,7 +223,7 @@ pub async fn expire_purchased_credits(
             if !super::reconcile::continue_reconcile() {
                 return Ok(());
             }
-            let expired = prepare_expired_purchases(db, &wallet.owner_id, purchases, now).await?;
+            let expired = prepare_expired_purchases(db, &wallet.owner_id, purchases, now, if targeted { 10_000_000_000 } else { 10_000_000 }).await?;
             let amount = expired
                 .iter()
                 .map(|purchase| purchase.remaining)
@@ -150,6 +234,7 @@ pub async fn expire_purchased_credits(
             let operation_id = Uuid::new_v4().to_string();
             let processing_token = Uuid::new_v4().to_string();
             let operation = PurchasedCreditExpiryOperation {
+                provider_targeted: targeted,
                 operation_id,
                 processing_token,
                 lease_until: now + Duration::seconds(EXPIRY_OPERATION_LEASE_SECS),
@@ -157,6 +242,13 @@ pub async fn expire_purchased_credits(
                 items: expired
                     .iter()
                     .map(|purchase| PurchasedCreditExpiryItem {
+                    transferred_lot_id: transferred
+                        .iter()
+                        .find(|lot| {
+                            lot.dest_lago_txn_id
+                                .eq_ignore_ascii_case(&purchase.transaction_id)
+                        })
+                        .map(|lot| lot.id.clone()),
                         lago_purchase_transaction_id: purchase.transaction_id.clone(),
                         reference_id: sessions.get(&purchase.transaction_id).map_or_else(
                             || purchase.transaction_id.clone(),
@@ -194,6 +286,8 @@ pub async fn expire_purchased_credits(
                         ],
                         "pending_topup_expiry_credits": { "$in": [0_i64, null] },
                         "stripe_enrollment.reversal_holds.0": { "$exists": false },
+                        "active_wallet_transfer": null,
+                        "pending_transfer_out_credits": { "$in": [0_i64, null] },
                         // Recompute if a concurrent request changed protected funds.
                         "$expr": { "$and": [
                             { "$eq": [{ "$ifNull": ["$reserved_credits", 0_i64] }, wallet.reserved_credits] },
@@ -221,7 +315,7 @@ pub async fn expire_purchased_credits(
             let Some(operation) = claim.and_then(|wallet| wallet.active_topup_expiry) else {
                 return Ok(());
             };
-            match complete_expiry_operation(db, lago, &wallet, operation, now).await {
+            match complete_expiry_operation(db, lago, &wallet, operation.clone(), now).await {
                 Ok(completed) => expired_transactions += completed,
                 Err(error) => {
                     tracing::warn!(
@@ -230,6 +324,7 @@ pub async fn expire_purchased_credits(
                         %error,
                         "failed to complete purchased-credit expiry operation"
                     );
+                    mark_expiry_blocked(db, &operation, Utc::now()).await?;
                     return Err(error);
                 }
             }
@@ -245,18 +340,44 @@ pub async fn expire_purchased_credits(
     failures.finish(expired_transactions)
 }
 
+async fn mark_expiry_blocked(
+    db: &mongodb::Database,
+    operation: &PurchasedCreditExpiryOperation,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    if operation.provider_targeted {
+        let ids: Vec<_> = operation
+            .items
+            .iter()
+            .filter_map(|item| item.transferred_lot_id.as_deref())
+            .collect();
+        if !ids.is_empty() {
+            db.collection::<BillingTransferredPurchaseLot>(PURCHASE_LOTS).update_many(
+                doc! {"_id":{"$in":ids}},doc! {"$set":{"expiry_blocked_reason":"targeted_expiry_recovery_pending","expiry_blocked_at":bson::DateTime::from_chrono(now)}}).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn prepare_expired_purchases(
     db: &mongodb::Database,
     owner_id: &str,
     purchases: Vec<ExpiringPurchase>,
     now: DateTime<Utc>,
+    step: i128,
 ) -> AppResult<Vec<ExpiringPurchase>> {
     let _ = (db, owner_id);
     // No local carry: provider remainder is authoritative.
-    let cutoff = now - Duration::days(PURCHASED_CREDIT_LIFETIME_DAYS);
+    let cutoff = now
+        - Duration::days(PURCHASED_CREDIT_LIFETIME_DAYS)
+        - if step == 10_000_000_000 {
+            Duration::seconds(1)
+        } else {
+            Duration::zero()
+        };
     let mut expired = Vec::new();
     for mut purchase in purchases.into_iter().filter(|p| p.settled_at <= cutoff) {
-        let residue = Credits::from_pico(purchase.remaining.pico() % 10_000_000)?;
+        let residue = Credits::from_pico(purchase.remaining.pico() % step)?;
         purchase.remaining = purchase.remaining.checked_sub(residue)?;
         if purchase.remaining > Credits::ZERO && expired.len() < EXPIRY_PURCHASE_BATCH {
             expired.push(purchase);
@@ -425,38 +546,102 @@ async fn complete_expiry_operation_inner(
     let void_transaction_id = match operation.lago_void_transaction_id.clone() {
         Some(transaction_id) => transaction_id,
         None => {
-            // Names are receipt labels, not provider idempotency keys.
-            let operation_name = purchased_credit_expiry_transaction_name(&operation.operation_id);
-            let transactions = match lago.wallet_transactions(wallet_id).await {
-                Ok(transactions) => transactions,
-                Err(error) => {
-                    report_unresolved(db, wallet, &operation).await?;
-                    return Err(error);
-                }
-            };
-            let recovered = transactions
-                .iter()
-                .find(|transaction| transaction.name.as_deref() == Some(operation_name.as_str()))
-                .map(|transaction| transaction.id.clone());
-            let transaction_id = match recovered {
-                Some(transaction_id) => transaction_id,
-                None => {
-                    let Some(window) = start_dispatch(db, wallet, &operation).await? else {
-                        report_unresolved(db, wallet, &operation).await?;
+            let transaction_id = if operation.provider_targeted {
+                let input = super::lago_client::WalletExpiryInput {
+                    operation_id: operation.operation_id.clone(),
+                    wallet_id: wallet_id.into(),
+                    lots: operation
+                        .items
+                        .iter()
+                        .map(|item| super::lago_client::WalletTransferLotInput {
+                            source_transaction_id: item.lago_purchase_transaction_id.clone(),
+                            amount_credits: item.amount,
+                        })
+                        .collect(),
+                };
+                let receipt = match lago.wallet_expiration_receipt(&input.operation_id).await {
+                    Ok(Some(receipt)) => Ok(receipt),
+                    Ok(None) => lago.expire_wallet_lots(&input).await,
+                    Err(error) => Err(error),
+                };
+                let receipt = match receipt {
+                    Ok(receipt) => receipt,
+                    Err(AppError::ValidationError(_)) => {
+                        // The versioned provider persisted a terminal rejected
+                        // receipt, so the operation identity cannot later debit.
+                        db.collection::<BillingWallet>(BILLING_WALLETS).update_one(operation_filter(wallet,&operation),
+                            doc! {"$unset":{"active_topup_expiry":""},"$set":{"pending_topup_expiry_credits":Credits::ZERO}})
+                            .await?;
                         return Ok(0);
-                    };
-                    match lago
-                        .dispatch_wallet_void(
-                            wallet_id,
-                            operation.amount,
-                            &operation.operation_id,
-                            &window,
-                        )
-                        .await
-                    {
-                        ProviderDispatch::Applied(receipt) => receipt,
-                        ProviderDispatch::Refused(error) => {
-                            db.collection::<BillingWallet>(BILLING_WALLETS).update_one(
+                    }
+                    Err(error @ AppError::BillingProviderUnavailable(_)) => {
+                        // The atomic provider may have committed before losing
+                        // its response. Retain the hold and replay this same
+                        // operation identity during the next recovery pass.
+                        return Err(recovery_batch::waiting(error));
+                    }
+                    Err(error) => return Err(error),
+                };
+                if !receipt
+                    .operation_id
+                    .eq_ignore_ascii_case(&input.operation_id)
+                    || !receipt.wallet_id.eq_ignore_ascii_case(&input.wallet_id)
+                    || receipt.status != "committed"
+                    || receipt.amount_credits != operation.amount
+                    || receipt.transaction_id.is_empty()
+                    || receipt.lots.len() != input.lots.len()
+                    || !receipt
+                        .lots
+                        .iter()
+                        .zip(&input.lots)
+                        .all(|(received, expected)| {
+                            received
+                                .source_transaction_id
+                                .eq_ignore_ascii_case(&expected.source_transaction_id)
+                                && received.amount_credits == expected.amount_credits
+                        })
+                {
+                    return Err(AppError::Conflict(
+                        "Provider expiry receipt does not match its immutable request".into(),
+                    ));
+                }
+                receipt.transaction_id
+            } else {
+                // Names are receipt labels, not provider idempotency keys.
+                let operation_name =
+                    purchased_credit_expiry_transaction_name(&operation.operation_id);
+                let transactions = match lago.wallet_transactions(wallet_id).await {
+                    Ok(transactions) => transactions,
+                    Err(error) => {
+                        report_unresolved(db, wallet, &operation).await?;
+                        return Err(error);
+                    }
+                };
+                let recovered = transactions
+                    .iter()
+                    .find(|transaction| {
+                        transaction.name.as_deref() == Some(operation_name.as_str())
+                    })
+                    .map(|transaction| transaction.id.clone());
+                match recovered {
+                    Some(transaction_id) => transaction_id,
+                    None => {
+                        let Some(window) = start_dispatch(db, wallet, &operation).await? else {
+                            report_unresolved(db, wallet, &operation).await?;
+                            return Ok(0);
+                        };
+                        match lago
+                            .dispatch_wallet_void(
+                                wallet_id,
+                                operation.amount,
+                                &operation.operation_id,
+                                &window,
+                            )
+                            .await
+                        {
+                            ProviderDispatch::Applied(receipt) => receipt,
+                            ProviderDispatch::Refused(error) => {
+                                db.collection::<BillingWallet>(BILLING_WALLETS).update_one(
                                 operation_filter(wallet, &operation),
                                 doc! { "$set": {
                                     "active_topup_expiry.dispatch_started_at": bson::Bson::Null,
@@ -464,12 +649,13 @@ async fn complete_expiry_operation_inner(
                                     "active_topup_expiry.lease_until": bson::DateTime::from_millis(0),
                                 }},
                             ).await?;
-                            return Err(error);
-                        }
-                        ProviderDispatch::AlreadyExists(error)
-                        | ProviderDispatch::Ambiguous(error) => {
-                            report_unresolved(db, wallet, &operation).await?;
-                            return Err(recovery_batch::waiting(error));
+                                return Err(error);
+                            }
+                            ProviderDispatch::AlreadyExists(error)
+                            | ProviderDispatch::Ambiguous(error) => {
+                                report_unresolved(db, wallet, &operation).await?;
+                                return Err(recovery_batch::waiting(error));
+                            }
                         }
                     }
                 }
@@ -823,7 +1009,7 @@ fn is_settled_purchase(transaction: &LagoWalletTransaction) -> bool {
         && transaction.credit_amount > Credits::ZERO
 }
 
-fn purchased_remaining(
+pub(super) fn purchased_remaining(
     transactions: Vec<LagoWalletTransaction>,
     wallet_balance: Credits,
     protected_credits: Credits,
@@ -1014,6 +1200,14 @@ async fn finalize_history_in_session(
     }
     let collection = database.collection::<BillingTopUpSession>(BILLING_TOPUP_SESSIONS);
     for item in &operation.items {
+        if let Some(id) = &item.transferred_lot_id {
+            database.collection::<BillingTransferredPurchaseLot>(PURCHASE_LOTS).update_one(
+                doc! {"_id":id,"owner_id":owner,"expiry_void_transaction_id":{"$ne":void_id}},
+                doc! {"$inc":{"expired_credits":item.amount},"$unset":{"expiry_blocked_reason":"","expiry_blocked_at":""},"$set":{"expiry_void_transaction_id":void_id,
+                    "credits_expired_at":bson::DateTime::from_chrono(operation.created_at)}})
+                .session(&mut *session).await?;
+            continue;
+        }
         let mut cursor = collection
             .find(doc! {
                 "owner_id": &owner,
@@ -1021,7 +1215,8 @@ async fn finalize_history_in_session(
             })
             .session(&mut *session)
             .await?;
-        let rows: Vec<BillingTopUpSession> = cursor.stream(&mut *session).try_collect().await?;
+        let rows: Vec<BillingTopUpSession> =
+            crate::db::read_documents(&mut cursor, session).await?;
         for row in rows {
             // Old operations lack history_applied. Their receipt
             // already identifies a history write completed before
@@ -1151,7 +1346,7 @@ mod tests {
             settled_at,
             remaining: "1.000000123456".parse().unwrap(),
         });
-        let expired = prepare_expired_purchases(&db, "owner", purchases.clone(), now)
+        let expired = prepare_expired_purchases(&db, "owner", purchases.clone(), now, 10_000_000)
             .await
             .unwrap();
         assert_eq!(expired.len(), 1);
@@ -1172,7 +1367,7 @@ mod tests {
             purchase.remaining = Credits::ZERO;
         }
         assert!(
-            prepare_expired_purchases(&db, "owner", purchases, now)
+            prepare_expired_purchases(&db, "owner", purchases, now, 10_000_000)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1190,11 +1385,13 @@ mod tests {
         let db = connect_test_database("expiry_history_exact").await.unwrap();
         let now = Utc::now();
         let mut operation = PurchasedCreditExpiryOperation {
+            provider_targeted: false,
             operation_id: "first".into(),
             processing_token: "worker-first".into(),
             lease_until: now + Duration::minutes(1),
             amount: "0.125".parse().unwrap(),
             items: vec![PurchasedCreditExpiryItem {
+                transferred_lot_id: None,
                 lago_purchase_transaction_id: "purchase".into(),
                 reference_id: "topup".into(),
                 amount: "0.125".parse().unwrap(),
@@ -1295,7 +1492,14 @@ mod tests {
             "2.12501"
         );
     }
+    struct TargetedFixture {
+        transactions: Vec<LagoWalletTransaction>,
+        enabled: AtomicBool,
+        receipts: std::sync::Mutex<Option<super::super::lago_client::WalletExpiryReceipt>>,
+        calls: AtomicUsize,
+    }
     struct ExpiryLago {
+        targeted: Option<TargetedFixture>,
         transaction: LagoWalletTransaction,
         current_usage_cents: i64,
         void_calls: AtomicUsize,
@@ -1304,6 +1508,45 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl LagoApi for ExpiryLago {
+        fn supports_wallet_transfers(&self) -> bool {
+            self.targeted
+                .as_ref()
+                .is_some_and(|value| value.enabled.load(Ordering::SeqCst))
+        }
+        async fn wallet_transfer_eligible(&self, _: &str) -> AppResult<bool> {
+            Ok(self.supports_wallet_transfers())
+        }
+        async fn wallet_expiration_receipt(
+            &self,
+            _: &str,
+        ) -> AppResult<Option<super::super::lago_client::WalletExpiryReceipt>> {
+            Ok(self
+                .targeted
+                .as_ref()
+                .and_then(|fixture| fixture.receipts.lock().unwrap().clone()))
+        }
+        async fn expire_wallet_lots(
+            &self,
+            input: &super::super::lago_client::WalletExpiryInput,
+        ) -> AppResult<super::super::lago_client::WalletExpiryReceipt> {
+            let fixture = self.targeted.as_ref().expect("targeted fixture");
+            fixture.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(input.lots.len(), 1);
+            assert_eq!(input.lots[0].source_transaction_id, "received");
+            assert_eq!(input.lots[0].amount_credits, Credits::from_whole(2));
+            let result = super::super::lago_client::WalletExpiryReceipt {
+                operation_id: input.operation_id.clone(),
+                wallet_id: input.wallet_id.clone(),
+                status: "committed".into(),
+                transaction_id: "targeted-expiry-transaction".into(),
+                amount_credits: Credits::from_whole(2),
+                lots: input.lots.clone(),
+            };
+            *fixture.receipts.lock().unwrap() = Some(result);
+            Err(AppError::BillingProviderUnavailable(
+                "simulated committed targeted expiry response loss".into(),
+            ))
+        }
         async fn ensure_customer(&self, owner: &OwnerProvisionInput) -> AppResult<String> {
             Ok(owner.external_customer_id.clone())
         }
@@ -1357,7 +1600,16 @@ mod tests {
             Ok(7)
         }
         async fn wallet_balance_credits(&self, _customer_id: &str) -> AppResult<Credits> {
-            Ok(Credits::from_whole(7))
+            let balance = if self
+                .targeted
+                .as_ref()
+                .is_some_and(|fixture| fixture.receipts.lock().unwrap().is_some())
+            {
+                5
+            } else {
+                7
+            };
+            Ok(Credits::from_whole(balance))
         }
         async fn entitlements(&self, _subscription_id: &str) -> AppResult<Vec<Entitlement>> {
             Ok(Vec::new())
@@ -1376,6 +1628,16 @@ mod tests {
                     )
                     .await?;
             }
+            if let Some(targeted) = &self.targeted {
+                let mut rows = targeted.transactions.clone();
+                if targeted.receipts.lock().unwrap().is_some() {
+                    rows.iter_mut()
+                        .find(|row| row.id == "received")
+                        .unwrap()
+                        .remaining_credit = Some(Credits::from_whole(1));
+                }
+                return Ok(rows);
+            }
             Ok(vec![self.transaction.clone()])
         }
         async fn void_wallet_credits(
@@ -1390,6 +1652,206 @@ mod tests {
             Ok("void-transaction-1".to_string())
         }
     }
+    #[tokio::test]
+    async fn targeted_expiry_recovers_receipt_preserves_mixed_lots_and_reports_unavailable() {
+        use crate::test_utils::connect_transaction_test_database;
+        let db = connect_transaction_test_database("targeted_expiry_mixed").await;
+        let now = Utc::now();
+        let old = now - Duration::days(366);
+        let mut granted = transaction("granted", 2_000_000, Some(2_000_000), now);
+        granted.transaction_status = "granted".into();
+        let lago = ExpiryLago {
+            targeted: Some(TargetedFixture {
+                transactions: vec![
+                    transaction("received", 4_000_000, Some(3_000_000), now),
+                    transaction("direct", 2_000_000, Some(2_000_000), now),
+                    granted,
+                ],
+                enabled: AtomicBool::new(false),
+                receipts: std::sync::Mutex::new(None),
+                calls: AtomicUsize::new(0),
+            }),
+            transaction: transaction("unused", 1_000_000, Some(1_000_000), now),
+            current_usage_cents: 100,
+            void_calls: AtomicUsize::new(0),
+            reserve_before_return: None,
+            reservation_applied: AtomicBool::new(false),
+        };
+        db.collection::<bson::Document>(BILLING_WALLETS).insert_one(doc! {
+            "_id":"wallet-targeted","owner_id":"owner-targeted","lago_customer_id":"owner-targeted",
+            "lago_wallet_id":"lago-wallet-targeted","lago_subscription_id":"subscription","plan_kind":"prepaid",
+            "balance_credits":Credits::from_whole(6),"reserved_credits":Credits::from_whole(1),
+            "pending_lago_debits":Credits::ZERO,"overdraft_cap_credits":Credits::ZERO,"has_payment_instrument":false,
+            "collection_state":"good","exact_accounting_version":2,"created_at":bson::DateTime::from_chrono(now),"updated_at":bson::DateTime::from_chrono(now),
+            "balance_synced_at":bson::DateTime::from_chrono(now)
+        }).await.unwrap();
+        let ledger_key = &super::super::ledger::TEST_BILLING_LEDGER_HMAC_KEY;
+        super::super::ledger::append_chained_entry(
+            &db,
+            super::super::ledger::exact_entry(
+                "owner-targeted",
+                "targeted-opening",
+                "opening_balance",
+                "targeted-opening".into(),
+                super::super::ledger::transfer(
+                    "wallet:owner-targeted".into(),
+                    "external:lago".into(),
+                    Credits::from_whole(6),
+                ),
+                None,
+            ),
+            ledger_key,
+        )
+        .await
+        .unwrap();
+        let lots = db.collection::<BillingTransferredPurchaseLot>(PURCHASE_LOTS);
+        lots.insert_one(BillingTransferredPurchaseLot {
+            id: "received-lot".into(),
+            transfer_id: "transfer".into(),
+            owner_id: "owner-targeted".into(),
+            source_owner_id: "donor".into(),
+            source_lago_purchase_txn_id: "source".into(),
+            dest_lago_txn_id: "received".into(),
+            lago_wallet_id: "lago-wallet-targeted".into(),
+            original_settled_at: old,
+            expires_at: old + Duration::days(365),
+            amount: Credits::from_whole(4),
+            expired_credits: Credits::ZERO,
+            expiry_void_transaction_id: None,
+            credits_expired_at: None,
+            expiry_blocked_reason: None,
+            expiry_blocked_at: None,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+        assert_eq!(expire_purchased_credits(&db, &lago, now).await.unwrap(), 0);
+        assert!(
+            super::super::startup_diagnostics(&db)
+                .await
+                .unwrap()
+                .iter()
+                .any(|item| item.code == "billing_transferred_purchase_expiry")
+        );
+        let targeted = lago.targeted.as_ref().unwrap();
+        targeted.enabled.store(true, Ordering::SeqCst);
+        assert_eq!(
+            expire_purchased_credits(&db, &lago, now + Duration::seconds(1))
+                .await
+                .unwrap(),
+            0
+        );
+        let wallet = db
+            .collection::<BillingWallet>(BILLING_WALLETS)
+            .find_one(doc! {"_id":"wallet-targeted"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wallet.pending_topup_expiry_credits, Credits::from_whole(2));
+        assert!(
+            wallet
+                .active_topup_expiry
+                .as_ref()
+                .is_some_and(|op| op.provider_targeted)
+        );
+        assert_eq!(
+            expire_purchased_credits(&db, &lago, now + Duration::minutes(11))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(targeted.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(lago.void_calls.load(Ordering::SeqCst), 0);
+        let lot = lots
+            .find_one(doc! {"_id":"received-lot"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lot.expired_credits, Credits::from_whole(2));
+        assert!(lot.expiry_blocked_at.is_none());
+        let wallet = db
+            .collection::<BillingWallet>(BILLING_WALLETS)
+            .find_one(doc! {"_id":"wallet-targeted"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wallet.pending_topup_expiry_credits, Credits::ZERO);
+        assert!(wallet.active_topup_expiry.is_none());
+        assert_eq!(wallet.balance_credits, Credits::from_whole(4));
+        assert_eq!(wallet.reserved_credits, Credits::from_whole(1));
+        let provider_rows = lago
+            .wallet_transactions("lago-wallet-targeted")
+            .await
+            .unwrap();
+        for (id, expected) in [("received", 1), ("direct", 2), ("granted", 2)] {
+            let row = provider_rows.iter().find(|row| row.id == id).unwrap();
+            assert_eq!(row.remaining_credit, Some(Credits::from_whole(expected)));
+        }
+        let posting = db
+            .collection::<BillingLedgerEntry>(BILLING_LEDGER)
+            .find_one(doc! {"movement":"topup_expired"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            posting
+                .postings
+                .iter()
+                .all(|posting| posting.amount == Credits::from_whole(2))
+        );
+        let report = super::super::ledger::verify_chain(&db, ledger_key, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(report.status, super::super::ledger::BillingLedgerStatus::Ok);
+        super::super::account_reconciliation::run_once(&db)
+            .await
+            .unwrap();
+        let integrity = db
+            .collection::<crate::models::chain_verify_status::ChainVerifyStatus>(
+                crate::models::chain_verify_status::COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id":super::super::account_reconciliation::CHECK_ID})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            integrity.outcome,
+            crate::models::chain_verify_status::ChainVerifyOutcome::Ok
+        );
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn targeted_cent_residues_do_not_starve_newer_due_lots() {
+        let db = connect_test_database("targeted_residues").await.unwrap();
+        let now = Utc::now();
+        let old = now - Duration::days(366);
+        let mut purchases = (0..EXPIRY_PURCHASE_BATCH)
+            .map(|i| ExpiringPurchase {
+                transaction_id: format!("residue-{i}"),
+                settled_at: old,
+                remaining: "0.0099".parse().unwrap(),
+            })
+            .collect::<Vec<_>>();
+        purchases.push(ExpiringPurchase {
+            transaction_id: "actionable".into(),
+            settled_at: old,
+            remaining: "1.019".parse().unwrap(),
+        });
+        purchases.push(ExpiringPurchase {
+            transaction_id: "truncated-timestamp".into(),
+            settled_at: now - Duration::days(365),
+            remaining: Credits::from_whole(1),
+        });
+        let expired = prepare_expired_purchases(&db, "owner", purchases, now, 10_000_000_000)
+            .await
+            .unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].transaction_id, "actionable");
+        assert_eq!(expired[0].remaining, "1.01".parse().unwrap());
+        db.drop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn expiry_sweep_voids_updates_history_and_ledgers() {
         let Some(db) = connect_test_database("topup_expiry_full_sweep").await else {
@@ -1416,6 +1878,8 @@ mod tests {
                 reserved_credits: crate::models::credits::Credits::from_whole(0),
                 pending_lago_debits: crate::models::credits::Credits::from_whole(0),
                 pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+                pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+                active_wallet_transfer: None,
                 has_payment_instrument: false,
                 overdraft_cap_credits: crate::models::credits::Credits::from_whole(0),
                 suspended: false,
@@ -1444,6 +1908,7 @@ mod tests {
                 paid_at: None,
                 credits_expire_at: None,
                 expired_credits: crate::models::credits::Credits::from_micros(0),
+                transferred_out_credits: Credits::ZERO,
                 credits_expired_at: None,
                 expiry_void_transaction_id: None,
                 created_at: paid_at,
@@ -1452,6 +1917,7 @@ mod tests {
             .await
             .expect("insert top-up session");
         let lago = ExpiryLago {
+            targeted: None,
             transaction: transaction("purchase-1", 5_000_000, Some(3_000_000), paid_at),
             current_usage_cents: 100,
             void_calls: AtomicUsize::new(0),
@@ -1516,11 +1982,13 @@ mod tests {
         let paid_at = now - Duration::days(PURCHASED_CREDIT_LIFETIME_DAYS + 1);
         let operation_id = "expiry-operation-recover";
         let operation = PurchasedCreditExpiryOperation {
+            provider_targeted: false,
             operation_id: operation_id.to_string(),
             processing_token: "dead-process".to_string(),
             lease_until: now - Duration::seconds(1),
             amount: crate::models::credits::Credits::from_micros(3_000_000),
             items: vec![PurchasedCreditExpiryItem {
+                transferred_lot_id: None,
                 lago_purchase_transaction_id: "purchase-recover".to_string(),
                 reference_id: "topup-recover".to_string(),
                 amount: crate::models::credits::Credits::from_micros(3_000_000),
@@ -1553,6 +2021,8 @@ mod tests {
                 reserved_credits: crate::models::credits::Credits::from_whole(0),
                 pending_lago_debits: crate::models::credits::Credits::from_whole(0),
                 pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(3),
+                pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+                active_wallet_transfer: None,
                 has_payment_instrument: false,
                 overdraft_cap_credits: crate::models::credits::Credits::from_whole(0),
                 suspended: false,
@@ -1571,6 +2041,7 @@ mod tests {
         recovered_transaction.transaction_type = "outbound".to_string();
         recovered_transaction.name = Some(purchased_credit_expiry_transaction_name(operation_id));
         let lago = ExpiryLago {
+            targeted: None,
             transaction: recovered_transaction,
             current_usage_cents: 0,
             void_calls: AtomicUsize::new(0),
@@ -1628,6 +2099,8 @@ mod tests {
                 reserved_credits: crate::models::credits::Credits::from_whole(0),
                 pending_lago_debits: crate::models::credits::Credits::from_whole(0),
                 pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+                pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+                active_wallet_transfer: None,
                 has_payment_instrument: false,
                 overdraft_cap_credits: crate::models::credits::Credits::from_whole(0),
                 suspended: false,
@@ -1641,6 +2114,7 @@ mod tests {
             .await
             .expect("insert wallet");
         let lago = ExpiryLago {
+            targeted: None,
             transaction: transaction("purchase-race", 3_000_000, Some(3_000_000), paid_at),
             current_usage_cents: 0,
             void_calls: AtomicUsize::new(0),

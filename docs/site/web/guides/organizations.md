@@ -45,12 +45,11 @@ The invitee opens the link while signed into NyxID and clicks **Join**. Their me
 Invite links expire after the TTL you set (default 24 hours, max 30 days). Create a new link if the old one expires.
 :::
 
-## Add a member directly (admin path)
+## Accept an invitation or leave
 
-If you know the invitee's NyxID user ID:
+Open **Organizations** to review invitations addressed to you. **Accept** joins the organization with the displayed role. **Decline** dismisses the invitation.
 
-1. Go to the org's **Members** tab.
-2. Click **Add member**, enter the user ID, and choose a role.
+Open the organization and choose **Leave organization** to give up its shared services. If you are its last active administrator, promote another active member first.
 
 ## Manage member scope
 

@@ -5,6 +5,7 @@ const {
   loadEnv,
   resolveProfile,
   appIdentity,
+  performanceLaunchBinding,
 } = require("./scripts/lib/load-env");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { buildNativeLinks } = require("./scripts/lib/native-links");
@@ -16,6 +17,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     warnOnFrontendUrlFallback: true,
   });
   const ident = appIdentity(env);
+  const launchBinding = performanceLaunchBinding(r);
 
   // Keep public env inputs covered by the profile/identity cache key in metro.config.js.
   process.env.EXPO_PUBLIC_API_BASE_URL = r.apiBaseUrl;
@@ -30,7 +32,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
   process.env.EXPO_PUBLIC_DEV_MODE = appEnv === "dev" ? "true" : "false";
 
   const { associatedDomains, androidIntentFilters } = buildNativeLinks({
-    associatedUrls: [r.apiBaseUrl, r.newApiBaseUrl],
+    associatedUrls: r.associatedUrls,
     androidHttpsAppLinks: r.androidHttpsAppLinks,
     universalLinkHost: r.universalLinkHost,
     universalLinkPathPrefix: r.universalLinkPathPrefix,
@@ -46,6 +48,10 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     orientation: "portrait",
     icon: "./assets/icon.png",
     userInterfaceStyle: "automatic",
+    locales: {
+      "zh-Hans": "./locales/zh-Hans.json",
+      "zh-Hant": "./locales/zh-Hant.json",
+    },
     assetBundlePatterns: ["**/*"],
     ios: {
       supportsTablet: true,
@@ -54,6 +60,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       buildNumber: r.iosBuildNumber,
       associatedDomains,
       infoPlist: {
+        NyxPerformanceLaunchBinding: launchBinding,
         UIBackgroundModes: ["audio", "fetch", "remote-notification"],
         ITSAppUsesNonExemptEncryption: false,
         UISupportedInterfaceOrientations: [
@@ -101,7 +108,11 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       intentFilters: androidIntentFilters,
     },
     plugins: [
+      "./plugins/withFontScaleChanges",
+      ["./plugins/withPerformanceLaunchBinding", { binding: launchBinding }],
       "./plugins/withVoiceAudio",
+      "./plugins/withSceneLifecycle",
+      "./plugins/withWatchCompanion",
       [
         "./plugins/withAndroidGoogleServicesValidation",
         {
@@ -165,7 +176,11 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       ],
     ],
     extra: {
+      crashArtifactId: process.env.NYXID_CRASH_ARTIFACT_ID,
       APP_ENV: appEnv,
+      PERFORMANCE_LAUNCH_BINDING: launchBinding,
+      PERFORMANCE_POSTHOG_TOKEN: r.performanceToken,
+      PERFORMANCE_POSTHOG_HOST: r.performanceHost,
       TELEMETRY_DSN: r.telemetryDsn,
       TELEMETRY_HOST: r.telemetryHost,
       NYXID_SHARE_ANALYTICS: r.shareAnalytics,

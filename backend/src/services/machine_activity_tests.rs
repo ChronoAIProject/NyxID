@@ -125,8 +125,10 @@ async fn machine_receipt_jobs_finish_cancel_and_do_not_resurrect_late_outcomes()
         ["finished", "error", "cancelled", "unknown"]
     );
     let mut activity = TurnActivity {
+        memory_recovery: None,
         decision: None,
         retry_identity: None,
+        business_identity: None,
         id: Uuid::new_v4().to_string(),
         digest: None,
         label: "nyx__machine_exec".into(),
@@ -382,23 +384,30 @@ async fn machine_preview_consent_encryption_acl_expiry_and_late_result() {
         0
     );
     // Purge uses the same collection regardless of attachment origin.
+    let mut preview = AssistantAttachment {
+        artifact: Default::default(),
+        secret_context_versions: Default::default(),
+        id: Uuid::new_v4().to_string(),
+        origin: "machine_preview".into(),
+        user_id: f.owner.clone(),
+        conversation_id: f.nyxbot_thread.clone(),
+        turn_id: Uuid::new_v4().to_string(),
+        content_type: "text/plain".into(),
+        size: 4,
+        chunks: 0,
+        data_encrypted: vec![],
+        created_at: Utc::now(),
+    };
+    crate::services::assistant_record_service::set_fixture_image_data(
+        &f.state.encryption_keys,
+        &mut preview,
+        b"test",
+    )
+    .await;
     f.state
         .db
         .collection::<AssistantAttachment>(ATTACHMENTS)
-        .insert_one(AssistantAttachment {
-            artifact: Default::default(),
-            secret_context_versions: Default::default(),
-            id: Uuid::new_v4().to_string(),
-            origin: "machine_preview".into(),
-            user_id: f.owner.clone(),
-            conversation_id: f.nyxbot_thread.clone(),
-            turn_id: Uuid::new_v4().to_string(),
-            content_type: "text/plain".into(),
-            size: 4,
-            chunks: 0,
-            data_encrypted: f.state.encryption_keys.encrypt(b"test").await.unwrap(),
-            created_at: Utc::now(),
-        })
+        .insert_one(preview)
         .await
         .unwrap();
     Box::pin(crate::test_utils::accept_and_process_owner_erasure(
@@ -678,8 +687,10 @@ async fn machine_group_receipts_strip_private_refs_and_refuse_preview_consent() 
     receipt.preview_enabled = true;
     row.active_turn.as_mut().unwrap().activities.push(
         crate::models::assistant_conversation::TurnActivity {
+            memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             machine: Some(Box::new(receipt)),
             id: Uuid::new_v4().to_string(),
             digest: None,
@@ -691,6 +702,8 @@ async fn machine_group_receipts_strip_private_refs_and_refuse_preview_consent() 
         },
     );
     let message = GroupMessage {
+        owner_task_source: false,
+        task_proposal: None,
         collaboration: None,
         activities: vec![],
         org_group: false,
@@ -882,4 +895,23 @@ async fn machine_names_batch_respects_node_read_acl_and_enriches_transcript_dtos
         .unwrap();
     assert!(!format!("{stored:?}").contains("Renamed computer"));
     f.state.db.drop().await.unwrap();
+}
+
+/// Agent rows read with the avatar projection serialize the client view;
+/// rows from before avatars existed serialize `null`.
+#[test]
+fn activity_agents_project_avatars() {
+    let row: ActivityAgent = mongodb::bson::from_document(mongodb::bson::doc! {
+        "_id": "a1", "name": "ops", "display_name": null, "kind": "specialist",
+        "avatar": {"template":"face-v1","choices":{"head":"tall","eyes":"visor","palette":"deep-ink"}},
+    })
+    .unwrap();
+    let value = serde_json::to_value(&row).unwrap();
+    assert_eq!(value["avatar"]["choices"]["eyes"], "visor");
+    assert_eq!(value["id"], "a1");
+    let legacy: ActivityAgent = mongodb::bson::from_document(
+        mongodb::bson::doc! {"_id": "a2", "name": "old", "display_name": null, "kind": "nyxbot"},
+    )
+    .unwrap();
+    assert!(serde_json::to_value(&legacy).unwrap()["avatar"].is_null());
 }

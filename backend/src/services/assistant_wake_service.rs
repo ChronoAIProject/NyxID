@@ -48,7 +48,7 @@ pub async fn materialize(
     super::security_readiness_service::require_serving(db, READINESS).await?;
     for event in events {
         if let Some(reference) = &event.wake {
-            event.text = render(db, owner, reference, tx).await?;
+            event.text = render(db, owner, reference, &mut event.channel_bot, tx).await?;
         }
     }
     Ok(())
@@ -71,6 +71,7 @@ async fn render(
     db: &Database,
     owner: &str,
     reference: &WakeReference,
+    notice: &mut Option<Box<crate::models::assistant_conversation::ChannelBotNotice>>,
     tx: &mut ClientSession,
 ) -> AppResult<String> {
     match reference {
@@ -97,7 +98,7 @@ async fn render(
             let mut cursor = db.collection::<GroupMessage>(MESSAGES_COLLECTION_NAME)
                 .find(doc! {"group_id":group_id,"user_id":owner,"seq":{"$gt":since_seq,"$lte":upper_seq},"role":{"$ne":"user"}})
                 .sort(doc! {"seq":-1}).limit(12).session(&mut *tx).await?;
-            let rows: Vec<_> = cursor.stream(tx).try_collect().await?;
+            let rows: Vec<_> = crate::db::read_documents(&mut cursor, tx).await?;
             let mut lines: Vec<_> = rows
                 .iter()
                 .map(|row| {
@@ -133,6 +134,7 @@ async fn render(
                 source_id,
                 bot_id,
                 channel_id,
+                expected_callback,
                 agent_id,
                 reason,
                 source_status,
@@ -183,11 +185,27 @@ async fn render(
                     })
                 }
                 "channel_bot" => {
+                    let bot = document(
+                        db,
+                        crate::models::channel_bot::COLLECTION_NAME,
+                        doc! {"_id":bot_id,"user_id":owner},
+                        tx,
+                    )
+                    .await?;
                     if let Some(reason) = reason {
                         return Ok(match reason.as_str() {
                             "cancelled"=>"The user declined this bot creation request. No bot was linked by this request.".into(),
                             "expired"=>"This bot creation request expired. No bot was linked by this request. Offer a new setup link if the user wants to continue.".into(),
                             _=> {
+                                if let Some(bot) = &bot {
+                                    *notice = Some(super::assistant_nyxagent::channel_bot_notice(
+                                        "channel_bot_link_failed",
+                                        bot.get_str("platform").unwrap_or("channel"),
+                                        bot.get_str("label").unwrap_or_default(),
+                                        bot.get_str("platform_bot_username").ok(),
+                                        None,
+                                    ));
+                                }
                                 let context = super::nyxbot_watch_service::onboarding_reference(
                                     db, owner, conversation_id, source_turn_id.as_deref(),
                                     source_connect_link_id.as_deref(), source_id.as_deref(), *created_at,
@@ -196,13 +214,6 @@ async fn render(
                             },
                         });
                     }
-                    let bot = document(
-                        db,
-                        crate::models::channel_bot::COLLECTION_NAME,
-                        doc! {"_id":bot_id,"user_id":owner},
-                        tx,
-                    )
-                    .await?;
                     let agent_row = document(
                         db,
                         crate::models::assistant_agent::COLLECTION_NAME,
@@ -210,11 +221,6 @@ async fn render(
                         tx,
                     )
                     .await?;
-                    let name = identifier(
-                        bot.as_ref()
-                            .and_then(|row| row.get_str("label").ok())
-                            .unwrap_or("channel bot"),
-                    );
                     let agent = identifier(
                         agent_row
                             .as_ref()
@@ -231,20 +237,30 @@ async fn render(
                         *created_at,
                     )
                     .await?;
-                    if bot.is_none() || agent_row.is_none() {
+                    let (Some(bot), Some(_)) = (bot, agent_row) else {
                         return Ok(format!(
                             "Channel bot setup finished, but its bot or agent is no longer available. Check current status before continuing.\n{context}"
                         ));
-                    }
+                    };
                     let step=match (channel_id.as_deref(),bot_id.as_deref(),agent_id.as_deref()) {
-                        (Some(channel),Some(bot),Some(agent))=>watch::verification(db,owner,channel,bot,agent,tx).await?,
+                        (Some(channel),Some(bot),Some(agent))=>watch::verification(db,owner,channel,bot,agent,tx,expected_callback.as_deref()).await?,
                         _=>"Check current channel status before continuing; linking was not confirmed.".into(),
                     };
-                    let platform = identifier(
-                        bot.as_ref()
-                            .and_then(|row| row.get_str("platform").ok())
-                            .unwrap_or("chat app"),
+                    let label = bot.get_str("label").unwrap_or_default();
+                    let username = bot.get_str("platform_bot_username").ok();
+                    let platform = identifier(bot.get_str("platform").unwrap_or("channel"));
+                    let name = super::assistant_nyxagent::bot_reference(
+                        label,
+                        username,
+                        bot.get_str("_id").unwrap_or("bot"),
                     );
+                    *notice = Some(super::assistant_nyxagent::channel_bot_notice(
+                        "channel_bot_linked",
+                        &platform,
+                        label,
+                        username,
+                        Some(&agent),
+                    ));
                     Ok(format!(
                         "The {platform} channel bot {name} the user just created is now linked to {agent}. {step}\n{context}"
                     ))
@@ -274,17 +290,28 @@ async fn render(
                 tx,
             )
             .await?;
-            let label = identifier(
-                channel
-                    .as_ref()
-                    .and_then(|row| row.get_str("bot_label").ok())
-                    .unwrap_or("channel bot"),
-            );
             let agent = identifier(
                 agent
                     .as_ref()
                     .and_then(|row| row.get_str("name").ok())
                     .unwrap_or("agent"),
+            );
+            let label = channel.as_ref().map_or_else(
+                || "channel bot".into(),
+                |row| {
+                    *notice = Some(super::assistant_nyxagent::channel_bot_notice(
+                        "channel_delivery_failing",
+                        row.get_str("platform").unwrap_or("channel"),
+                        row.get_str("bot_label").unwrap_or_default(),
+                        row.get_str("bot_username").ok(),
+                        Some(&agent),
+                    ));
+                    super::assistant_nyxagent::bot_reference(
+                        row.get_str("bot_label").unwrap_or_default(),
+                        row.get_str("bot_username").ok(),
+                        row.get_str("channel_bot_id").unwrap_or("bot"),
+                    )
+                },
             );
             let remedy = if reason == "routed_elsewhere" {
                 "List the bot's routes with nyxid__list_channel_routes, show the user which one takes their chat, and with their OK remove it with nyxid__delete_channel_route; then ask them to send their message (or code) again."
@@ -347,7 +374,7 @@ pub async fn partition_in_session(
         .projection(doc! {"_id":1,"wake_claim.id":1})
         .session(&mut *tx)
         .await?;
-    let live: Vec<_> = rows.stream(tx).try_collect().await?;
+    let live: Vec<_> = crate::db::read_documents(&mut rows, tx).await?;
     Ok(events.into_iter().partition(|event| match &event.wake {
         Some(WakeReference::Watch(watch)) => {
             watch.ready_at <= now

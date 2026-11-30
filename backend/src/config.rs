@@ -1,9 +1,122 @@
 pub mod domain_aliases;
+pub mod mobile_app_links;
 
 use std::{
     env,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
 };
+
+/// Validated operator destination. Debug never exposes its authentication key.
+#[derive(Clone)]
+pub struct CrashDestinationConfig {
+    pub endpoint: url::Url,
+    pub auth: String,
+}
+impl std::fmt::Debug for CrashDestinationConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CrashDestinationConfig([REDACTED])")
+    }
+}
+impl CrashDestinationConfig {
+    pub fn parse(dsn: &str) -> Result<Self, &'static str> {
+        Self::parse_inner(dsn, false)
+    }
+    #[cfg(test)]
+    pub(crate) fn for_test(dsn: &str) -> Result<Self, &'static str> {
+        Self::parse_inner(dsn, true)
+    }
+    fn parse_inner(dsn: &str, test_http: bool) -> Result<Self, &'static str> {
+        let mut endpoint = url::Url::parse(dsn).map_err(|_| "Invalid crash DSN")?;
+        let project = endpoint
+            .path()
+            .strip_prefix('/')
+            .ok_or("Invalid crash DSN")?
+            .to_owned();
+        let key = endpoint.username().to_owned();
+        if (endpoint.scheme() != "https"
+            && !(test_http
+                && endpoint.scheme() == "http"
+                && endpoint.host_str() == Some("127.0.0.1")))
+            || endpoint.host_str().is_none()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+            || project.is_empty()
+            || !project.bytes().all(|b| b.is_ascii_digit())
+            || key.is_empty()
+            || key.len() > 128
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err("Invalid crash DSN");
+        }
+        endpoint.set_username("").map_err(|_| "Invalid crash DSN")?;
+        endpoint.set_path(&format!("/api/{project}/envelope/"));
+        Ok(Self {
+            endpoint,
+            auth: format!("Sentry sentry_version=7,sentry_key={key}"),
+        })
+    }
+}
+#[derive(Clone, Debug)]
+pub struct CrashReportingConfig {
+    pub web: Option<CrashDestinationConfig>,
+    pub mobile: Option<CrashDestinationConfig>,
+    pub retention_days: u32,
+    pub export_interval_secs: u64,
+}
+impl Default for CrashReportingConfig {
+    fn default() -> Self {
+        Self {
+            web: None,
+            mobile: None,
+            retention_days: 30,
+            export_interval_secs: 10,
+        }
+    }
+}
+impl CrashReportingConfig {
+    fn load(
+        mut read: impl FnMut(&str) -> Result<String, env::VarError>,
+    ) -> Result<Self, &'static str> {
+        let mut value = |key| match read(key) {
+            Ok(v) if v.trim().is_empty() => Ok(None),
+            Ok(v) => Ok(Some(v)),
+            Err(env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err("Invalid crash configuration"),
+        };
+        let web = value("CRASH_REPORTS_SENTRY_DSN_WEB")?;
+        let mobile = value("CRASH_REPORTS_SENTRY_DSN_MOBILE")?;
+        let retention = value("CRASH_REPORTS_RETENTION_DAYS")?;
+        let interval = value("CRASH_REPORTS_EXPORT_INTERVAL_SECS")?;
+        let retention_days = retention
+            .as_deref()
+            .unwrap_or("30")
+            .parse::<u32>()
+            .map_err(|_| "Invalid crash retention")?;
+        if !(1..=30).contains(&retention_days) {
+            return Err("Crash retention must be 1–30 days");
+        }
+        let export_interval_secs = interval
+            .as_deref()
+            .unwrap_or("10")
+            .parse::<u64>()
+            .map_err(|_| "Invalid crash export interval")?;
+        if export_interval_secs > 86400 {
+            return Err("Crash export interval exceeds one day");
+        }
+        let destination = |v: Option<String>| {
+            v.filter(|s| !s.is_empty())
+                .map(|s| CrashDestinationConfig::parse(&s))
+                .transpose()
+        };
+        Ok(Self {
+            web: destination(web)?,
+            mobile: destination(mobile)?,
+            retention_days,
+            export_interval_secs,
+        })
+    }
+}
 
 pub const DEFAULT_CHANNEL_MEDIA_MAX_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -190,9 +303,33 @@ impl std::str::FromStr for TrustedProxyRange {
     }
 }
 
+/// Rollout mode for platform administration MFA.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdminMfaEnforcement {
+    #[default]
+    Off,
+    Audit,
+    Enforce,
+}
+
+impl AdminMfaEnforcement {
+    fn from_env() -> Self {
+        match std::env::var("ADMIN_MFA_ENFORCEMENT")
+            .unwrap_or_default()
+            .trim()
+        {
+            "" | "off" => Self::Off,
+            "audit" => Self::Audit,
+            "enforce" => Self::Enforce,
+            _ => panic!("ADMIN_MFA_ENFORCEMENT must be off, audit, or enforce"),
+        }
+    }
+}
+
 /// Application configuration loaded from environment variables.
 #[derive(Clone)]
 pub struct AppConfig {
+    pub crash_reporting: CrashReportingConfig,
     /// Server port (default: 3001)
     pub port: u16,
     /// Work-drain deadline after SIGTERM/ctrl-c; zero preserves immediate shutdown.
@@ -206,6 +343,8 @@ pub struct AppConfig {
     pub domain_aliases: domain_aliases::DomainAliases,
     /// Frontend URL for CORS and redirects (e.g. https://nyxid.dev)
     pub frontend_url: String,
+    /// Digest of the operator credential for initial administrator setup.
+    pub admin_setup_secret_hash: Option<String>,
     /// Eight-character public codes; false retains the old v2 marker for rollout rollback.
     pub auth_device_eight_char_codes: bool,
     /// Opt-in request-bound read identity proofs for registered resource servers.
@@ -455,6 +594,7 @@ pub struct AppConfig {
     /// Additional lowercase URL schemes accepted for mobile OAuth returns.
     /// `nyxid` is always accepted implicitly.
     pub mobile_app_return_schemes: Vec<String>,
+    pub mobile_social_redirect_uris: Vec<String>,
 
     /// Use APNs sandbox instead of production.
     /// Default: true in development, false otherwise.
@@ -482,6 +622,8 @@ pub struct AppConfig {
     /// Enroll new assistant automation runs only after fleet readiness.
     pub automation_continuation_v2_enabled: bool,
     pub security_rollout: crate::services::security_readiness_service::RolloutConfig,
+    pub admin_mfa_enforcement: AdminMfaEnforcement,
+    pub auth_verification_legacy_cutoff_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Dedicated private listener for inter-replica traffic.
     pub internal_bind_addr: String,
     /// Peer-reachable base URL for this exact replica.
@@ -521,6 +663,9 @@ pub struct AppConfig {
     // Proxy streaming
     /// Maximum request body size for proxy routes in bytes (default: 100 MB)
     pub proxy_max_body_size: usize,
+    /// Only acknowledges drain of older, unreleased archive draft writers.
+    /// An empty/new ledger requires no acknowledgement.
+    pub zoho_lark_transfer_prerelease_drained: bool,
     /// Maximum request body size for LLM gateway routes in bytes (default: 10 MiB)
     pub llm_max_body_size: usize,
     /// Idle timeout for proxy streaming responses in seconds (default: 60).
@@ -608,6 +753,7 @@ pub struct AppConfig {
     pub billing_allocations_enabled: bool,
     /// Lago API URL for later phases. Empty means no Lago sink configured.
     pub lago_api_url: Option<String>,
+    pub lago_wallet_transfer_v1: bool,
     /// Lago API key for later phases. Redacted from Debug.
     pub lago_api_key: Option<String>,
     /// Default Lago plan code used when provisioning an owner subscription.
@@ -1098,6 +1244,40 @@ fn parse_android_fingerprints(raw: Option<&str>) -> Result<Vec<String>, &'static
     Ok(result)
 }
 
+fn parse_mobile_social_redirect_uris(raw: Option<&str>) -> Result<Vec<String>, &'static str> {
+    let mut uris = Vec::new();
+    for uri in raw
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        let invalid = "expected an exact mobile social callback URI";
+        let url = url::Url::parse(uri).map_err(|_| invalid)?;
+        if uri.len() > 512
+            || url.as_str() != uri
+            || url.host_str().is_none()
+            || uri.contains('@')
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid);
+        }
+        if url.scheme() == "exp" {
+            if url.path() != "/--/auth/social/callback" {
+                return Err(invalid);
+            }
+        } else {
+            parse_mobile_app_return_schemes(Some(url.scheme()))?;
+            if uri != format!("{}://auth/social/callback", url.scheme()) {
+                return Err(invalid);
+            }
+        }
+        uris.push(uri.to_owned());
+    }
+    Ok(uris)
+}
+
 fn parse_mobile_app_return_schemes(raw: Option<&str>) -> Result<Vec<String>, &'static str> {
     const RESERVED: &[&str] = &[
         "http",
@@ -1183,7 +1363,13 @@ impl AppConfig {
         .unwrap_or_else(|message| panic!("{message}"));
 
         Self {
+            crash_reporting: CrashReportingConfig::load(|key| env::var(key))
+                .unwrap_or_else(|message| panic!("{message}")),
             resource_request_proof_enabled: parse_bool_env("NYXID_RESOURCE_REQUEST_PROOF_ENABLED", false),
+            admin_setup_secret_hash: env::var("NYXID_ADMIN_SETUP_SECRET").ok()
+                .map(zeroize::Zeroizing::new)
+                .filter(|secret| !secret.trim().is_empty())
+                .map(|secret| crate::crypto::token::hash_token(&secret)),
             auth_device_eight_char_codes: env::var("AUTH_DEVICE_EIGHT_CHAR_CODES")
                 .map(|v| v.parse::<bool>().expect("AUTH_DEVICE_EIGHT_CHAR_CODES must be true or false"))
                 .unwrap_or(true),
@@ -1415,6 +1601,7 @@ impl AppConfig {
             apns_topic: env::var("APNS_TOPIC").ok().filter(|s| !s.is_empty()),
             android_app_package: parse_android_package(env::var("ANDROID_APP_PACKAGE").ok().as_deref()).expect("invalid ANDROID_APP_PACKAGE"),
             android_app_sha256_cert_fingerprints: parse_android_fingerprints(env::var("ANDROID_APP_SHA256_CERT_FINGERPRINTS").ok().as_deref()).expect("invalid ANDROID_APP_SHA256_CERT_FINGERPRINTS"),
+            mobile_social_redirect_uris: parse_mobile_social_redirect_uris(env::var("MOBILE_SOCIAL_REDIRECT_URIS").ok().as_deref()).expect("invalid MOBILE_SOCIAL_REDIRECT_URIS"),
             mobile_app_return_schemes: parse_mobile_app_return_schemes(env::var("MOBILE_APP_RETURN_SCHEMES").ok().as_deref()).expect("invalid MOBILE_APP_RETURN_SCHEMES"),
             apns_sandbox: env::var("APNS_SANDBOX")
                 .ok()
@@ -1437,6 +1624,13 @@ impl AppConfig {
                 .or_else(|_| env::var("HOSTNAME"))
                 .unwrap_or_else(|_| "nyxid-backend".to_string()),
             automation_continuation_v2_enabled: env::var("AUTOMATION_CONTINUATION_V2_ENABLED").is_ok_and(|v| v == "true"),
+            admin_mfa_enforcement: AdminMfaEnforcement::from_env(),
+            auth_verification_legacy_cutoff_at: env::var("AUTH_VERIFICATION_LEGACY_CUTOFF_AT")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| chrono::DateTime::parse_from_rfc3339(value.trim())
+                    .expect("AUTH_VERIFICATION_LEGACY_CUTOFF_AT must be an RFC 3339 timestamp")
+                    .to_utc()),
             security_rollout: crate::services::security_readiness_service::RolloutConfig::parse(
                 &env::var("SECURITY_ROLLOUT_REPLICAS").unwrap_or_default(),
                 env::var("SECURITY_ROLLOUT_DRAINED").is_ok_and(|v| v == "true"),
@@ -1528,6 +1722,10 @@ impl AppConfig {
                 .ok()
                 .map(|v| v != "false" && v != "0")
                 .unwrap_or(true),
+            zoho_lark_transfer_prerelease_drained: parse_bool_env(
+                "ZOHO_LARK_TRANSFER_PRERELEASE_DRAINED",
+                false,
+            ),
             proxy_max_body_size: env::var("PROXY_MAX_BODY_SIZE")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1658,6 +1856,7 @@ impl AppConfig {
             billing_enabled: parse_bool_env("BILLING_ENABLED", false),
             billing_stripe_purchases,
             billing_allocations_enabled: parse_bool_env("BILLING_ALLOCATIONS_ENABLED", false),
+            lago_wallet_transfer_v1: env::var("LAGO_WALLET_TRANSFER_CAPABILITY").is_ok_and(|value| value == "v1"),
             lago_api_url: env::var("LAGO_API_URL")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -1995,6 +2194,63 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crash_configuration_bounds_destinations_and_redacts_secrets() {
+        let load = |key: &str, value: &str| {
+            CrashReportingConfig::load(|name| {
+                if name == key {
+                    Ok(value.into())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            })
+        };
+        let default = CrashReportingConfig::load(|_| Err(env::VarError::NotPresent)).unwrap();
+        assert_eq!(default.retention_days, 30);
+        assert_eq!(default.export_interval_secs, 10);
+        for value in ["0", "31", "bad"] {
+            assert!(load("CRASH_REPORTS_RETENTION_DAYS", value).is_err());
+        }
+        for value in ["86401", "-1", "bad"] {
+            assert!(load("CRASH_REPORTS_EXPORT_INTERVAL_SECS", value).is_err());
+        }
+        assert_eq!(
+            load("CRASH_REPORTS_EXPORT_INTERVAL_SECS", "0")
+                .unwrap()
+                .export_interval_secs,
+            0
+        );
+        assert!(
+            load(
+                "CRASH_REPORTS_SENTRY_DSN_WEB",
+                "http://secret@example.test/1"
+            )
+            .is_err()
+        );
+        let config = load(
+            "CRASH_REPORTS_SENTRY_DSN_WEB",
+            "https://SECRETSENTINEL@example.test/1",
+        )
+        .unwrap();
+        assert!(!format!("{config:?}").contains("SECRETSENTINEL"));
+        assert!(
+            CrashReportingConfig::load(|_| Err(env::VarError::NotUnicode(
+                std::ffi::OsString::from("secret")
+            )))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn crash_configuration_empty_and_whitespace_values_use_defaults() {
+        for blank in ["", " ", "\t\n"] {
+            let config = CrashReportingConfig::load(|_| Ok(blank.into())).unwrap();
+            assert_eq!(config.retention_days, 30);
+            assert_eq!(config.export_interval_secs, 10);
+            assert!(config.web.is_none());
+            assert!(config.mobile.is_none());
+        }
+    }
 
     #[test]
     fn shutdown_default_fits_kubernetes_and_explicit_budgets_are_preserved() {
@@ -2080,8 +2336,10 @@ mod tests {
     /// Create a minimal AppConfig for testing pure methods.
     fn make_config(base_url: &str, environment: &str, encryption_key: &str) -> AppConfig {
         AppConfig {
+            crash_reporting: CrashReportingConfig::default(),
             port: 3001,
             shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+            admin_setup_secret_hash: None,
             auth_device_eight_char_codes: true,
             resource_request_proof_enabled: false,
             base_url: base_url.to_string(),
@@ -2163,6 +2421,7 @@ mod tests {
             android_app_package: None,
             android_app_sha256_cert_fingerprints: Vec::new(),
             mobile_app_return_schemes: Vec::new(),
+            mobile_social_redirect_uris: Vec::new(),
             apns_sandbox: true,
             key_provider: "local".to_string(),
             aws_kms_key_arn: None,
@@ -2172,6 +2431,8 @@ mod tests {
             instance_name: "test-backend".to_string(),
             automation_continuation_v2_enabled: false,
             security_rollout: Default::default(),
+            admin_mfa_enforcement: Default::default(),
+            auth_verification_legacy_cutoff_at: None,
             internal_bind_addr: "127.0.0.1:3002".to_string(),
             internal_advertise_url: "http://127.0.0.1:3002".to_string(),
             internal_dispatch_hmac_key: None,
@@ -2195,6 +2456,7 @@ mod tests {
             node_max_ws_connections: 100,
             node_max_stream_duration_secs: 300,
             node_hmac_signing_enabled: true,
+            zoho_lark_transfer_prerelease_drained: false,
             proxy_max_body_size: 100 * 1024 * 1024,
             llm_max_body_size: 10 * 1024 * 1024,
             proxy_stream_idle_timeout_secs: 60,
@@ -2234,6 +2496,7 @@ mod tests {
             billing_allocations_enabled: false,
             billing_stripe_purchases: None,
             lago_api_url: None,
+            lago_wallet_transfer_v1: false,
             lago_api_key: None,
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,
@@ -2721,6 +2984,26 @@ mod android_app_link_tests {
 
 #[cfg(test)]
 mod mobile_app_return_scheme_tests {
+    #[test]
+    fn mobile_social_redirect_configuration_accepts_canonical_callbacks() {
+        let parse = super::parse_mobile_social_redirect_uris;
+        let native = "custom-app://auth/social/callback";
+        let expo = "exp://127.0.0.1:8081/--/auth/social/callback";
+        assert_eq!(
+            parse(Some(&format!("{native}, {expo}"))).unwrap(),
+            [native, expo]
+        );
+        for value in [
+            "https://auth/social/callback",
+            "custom-app://auth/social/callback?",
+            "custom-app://user@auth/social/callback",
+            "custom-app://auth/social/callback#x",
+            "exp://localhost:8081/--/other",
+        ] {
+            assert!(parse(Some(value)).is_err());
+        }
+    }
+
     use super::parse_mobile_app_return_schemes;
 
     #[test]

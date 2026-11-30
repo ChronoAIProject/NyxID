@@ -80,6 +80,19 @@ fn inference_defaults_and_legacy_binding_are_additive() {
     assert!(old.platform_key_pricing.is_none());
 }
 
+async fn set_catalog_credential(
+    keys: &crate::crypto::aes::EncryptionKeys,
+    service: &mut DownstreamService,
+    value: &[u8],
+) {
+    use crate::services::catalog_credential_record_service as catalog;
+    service.credential_encrypted =
+        catalog::encrypt(keys, &service.id, catalog::owner(service).unwrap(), value)
+            .await
+            .unwrap();
+    service.secret_context_versions = catalog::initial_versions(keys, true);
+}
+
 #[tokio::test]
 async fn platform_acl_checks_people_org_roles_activity_and_revocation() {
     let db = connect_transaction_test_database("platform_acl").await;
@@ -227,7 +240,7 @@ async fn seeded_provider_platform_binding_resolves_proxy_gateway_and_realtime() 
             .unwrap();
         assert_eq!(provider.provider_type, "api_key");
         service.platform_key = platform_service().platform_key;
-        service.credential_encrypted = enc.encrypt(b"test-platform-secret").await.unwrap();
+        set_catalog_credential(&enc, &mut service, b"test-platform-secret").await;
         db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
             .replace_one(doc! {"_id": &service.id}, &service)
             .await
@@ -289,7 +302,7 @@ async fn seeded_provider_platform_binding_resolves_proxy_gateway_and_realtime() 
                 &[],
             )
             .unwrap();
-            assert_eq!(url, format!("wss://{host}/v1/realtime"));
+            assert_eq!(url.as_str(), format!("wss://{host}/v1/realtime"));
             let request = crate::handlers::proxy::build_downstream_ws_request(
                 &url,
                 &resolution.target,
@@ -434,7 +447,7 @@ async fn platform_auto_connections_reconcile_and_hosted_links_complete_once() {
     let other = owner(&db, UserType::Person).await;
     let enc = test_encryption_keys();
     let mut catalog = platform_service();
-    catalog.credential_encrypted = enc.encrypt(b"platform-secret").await.unwrap();
+    set_catalog_credential(&enc, &mut catalog, b"platform-secret").await;
     catalog.platform_key.as_mut().unwrap().audience = PlatformKeyAudience::Restricted;
     catalog.platform_key.as_mut().unwrap().allowed_owner_ids = vec![user.clone()];
     db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
@@ -600,11 +613,7 @@ async fn platform_key_http_llm_gateway_and_mcp_use_server_credential_and_live_ac
         .unwrap();
     catalog.base_url = format!("{}/v1", upstream.uri());
     catalog.platform_key = platform_service().platform_key;
-    catalog.credential_encrypted = state
-        .encryption_keys
-        .encrypt(b"platform-secret")
-        .await
-        .unwrap();
+    set_catalog_credential(&state.encryption_keys, &mut catalog, b"platform-secret").await;
     db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
         .replace_one(doc! {"_id":&catalog.id}, &catalog)
         .await
@@ -792,7 +801,7 @@ async fn org_auto_platform_rows_inherit_acl_and_agent_union_tracks_binding() {
         .await
         .unwrap();
     let mut service = platform_service();
-    service.credential_encrypted = enc.encrypt(b"platform-secret").await.unwrap();
+    set_catalog_credential(&enc, &mut service, b"platform-secret").await;
     service.platform_key.as_mut().unwrap().audience = PlatformKeyAudience::Restricted;
     service.platform_key.as_mut().unwrap().allowed_owner_ids = vec![org.clone()];
     db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
@@ -902,7 +911,7 @@ async fn public_platform_auto_connection_is_personal_only_and_reconciles_org_row
         .unwrap();
 
     let mut catalog = platform_service();
-    catalog.credential_encrypted = enc.encrypt(b"platform-secret").await.unwrap();
+    set_catalog_credential(&enc, &mut catalog, b"platform-secret").await;
     catalog.platform_key.as_mut().unwrap().audience = PlatformKeyAudience::Public;
     db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
         .insert_one(&catalog)
@@ -1263,7 +1272,7 @@ async fn public_platform_explicit_org_binding_keeps_execution_and_agent_access()
         .await
         .unwrap();
     let mut catalog = platform_service();
-    catalog.credential_encrypted = enc.encrypt(b"platform-secret").await.unwrap();
+    set_catalog_credential(&enc, &mut catalog, b"platform-secret").await;
     db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
         .insert_one(&catalog)
         .await
@@ -1334,7 +1343,7 @@ async fn platform_audience_switch_reconciles_org_auto_rows_in_both_directions() 
         .unwrap();
 
     let mut catalog = platform_service();
-    catalog.credential_encrypted = enc.encrypt(b"platform-secret").await.unwrap();
+    set_catalog_credential(&enc, &mut catalog, b"platform-secret").await;
     catalog.platform_key.as_mut().unwrap().audience = PlatformKeyAudience::Restricted;
     catalog.platform_key.as_mut().unwrap().allowed_owner_ids = vec![org.clone()];
     db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
@@ -1451,7 +1460,7 @@ async fn platform_to_oauth_uses_existing_unified_placeholder_flow() {
         .unwrap();
     let mut service = platform_service();
     service.provider_config_id = Some(provider.id);
-    service.credential_encrypted = enc.encrypt(b"platform-secret").await.unwrap();
+    set_catalog_credential(&enc, &mut service, b"platform-secret").await;
     db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
         .insert_one(&service)
         .await
@@ -1681,11 +1690,7 @@ async fn explicit_platform_connections_allow_cosmetics_and_name_locked_fields() 
     let user = owner(&db, UserType::Person).await;
     let state = crate::test_utils::test_app_state(db.clone());
     let mut catalog = platform_service();
-    catalog.credential_encrypted = state
-        .encryption_keys
-        .encrypt(b"platform-secret")
-        .await
-        .unwrap();
+    set_catalog_credential(&state.encryption_keys, &mut catalog, b"platform-secret").await;
     db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
         .insert_one(&catalog)
         .await
@@ -1813,11 +1818,7 @@ async fn byok_create_response_reports_available_platform_key_for_both_create_pat
     let user = owner(&db, UserType::Person).await;
     let state = crate::test_utils::test_app_state(db.clone());
     let mut catalog = platform_service();
-    catalog.credential_encrypted = state
-        .encryption_keys
-        .encrypt(b"platform-secret")
-        .await
-        .unwrap();
+    set_catalog_credential(&state.encryption_keys, &mut catalog, b"platform-secret").await;
     db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
         .insert_one(&catalog)
         .await
@@ -1850,28 +1851,68 @@ async fn non_llm_slug_token_lane_settles_reported_json_and_sse_usage() {
         BillingMetric, LanePricing, PricingSyncStatus, ServiceBilling,
     };
     use crate::models::usage_meter::{COLLECTION_NAME as METER, UsageMeterRow};
+    use axum::http::{HeaderMap, Response};
     use axum::{
         body::{Body, to_bytes},
         extract::{Path, State},
     };
-    use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{header, method, path},
-    };
+    use std::io::{Read, Seek, Write};
+    use tracing::instrument::WithSubscriber;
+
+    const JSON: &str = r#"{"choices":[],"usage":{"prompt_tokens":1234,"completion_tokens":321,"total_tokens":1555}}"#;
+    const SSE: &str = "data: {\"usage\":{\"prompt_tokens\":1234,\"completion_tokens\":321,\"total_tokens\":1555}}\n\ndata: [DONE]\n\n";
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(JSON.as_bytes()).unwrap();
+    gzip.write_all(&vec![b' '; crate::services::proxy_http_response::USAGE_CAPTURE_MAX_BYTES])
+        .unwrap();
+    let encoded = bytes::Bytes::from(gzip.finish().unwrap());
+    let encoded_reply = encoded.clone();
+    let mock = axum::Router::new().route(
+        "/{route}",
+        axum::routing::post(move |Path(route): Path<String>, headers: HeaderMap| {
+            let encoded = encoded_reply.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Bearer platform-secret");
+                let mut reply = Response::builder().header(
+                    "content-type",
+                    if route == "sse" {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    },
+                );
+                let body = if route == "encoded"
+                    || headers.get("accept-encoding").is_some_and(|v| v == "gzip")
+                {
+                    reply = reply.header("content-encoding", "gzip");
+                    Body::from(encoded)
+                } else {
+                    assert_eq!(headers["accept-encoding"], "identity");
+                    match route.as_str() {
+                        "sse" => Body::from(SSE),
+                        "chunked" => Body::from_stream(futures::stream::iter([
+                            Ok::<_, std::io::Error>(&JSON[..12]),
+                            Ok(&JSON[12..]),
+                        ])),
+                        _ => Body::from(JSON),
+                    }
+                };
+                reply.body(body).unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let db = connect_transaction_test_database("review_non_llm_token_lane").await;
     let user = owner(&db, UserType::Person).await;
     let mut config = crate::test_utils::test_app_config();
     config.billing_enabled = true;
     let state = crate::test_utils::test_app_state_with_config(db.clone(), config);
-    let upstream = MockServer::start().await;
     let mut catalog = platform_service();
     catalog.slug = "chrono-llm-public".into();
-    catalog.base_url = upstream.uri();
-    catalog.credential_encrypted = state
-        .encryption_keys
-        .encrypt(b"platform-secret")
-        .await
-        .unwrap();
+    catalog.base_url = url;
+    set_catalog_credential(&state.encryption_keys, &mut catalog, b"platform-secret").await;
     catalog.billing = Some(ServiceBilling {
         platform_key_pricing: Some(LanePricing {
             model_prices: Vec::new(),
@@ -1901,25 +1942,16 @@ async fn non_llm_slug_token_lane_settles_reported_json_and_sse_usage() {
     )
     .await
     .unwrap();
-    for (route, content_type, response_body) in [
-        (
-            "json",
-            "application/json",
-            r#"{"choices":[],"usage":{"prompt_tokens":1234,"completion_tokens":321,"total_tokens":1555}}"#,
-        ),
-        (
-            "sse",
-            "text/event-stream",
-            "data: {\"usage\":{\"prompt_tokens\":1234,\"completion_tokens\":321,\"total_tokens\":1555}}\n\ndata: [DONE]\n\n",
-        ),
-    ] {
-        Mock::given(method("POST"))
-            .and(path(format!("/{route}")))
-            .and(header("authorization", "Bearer platform-secret"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(response_body, content_type))
-            .expect(1)
-            .mount(&upstream)
-            .await;
+    let mut log = tempfile::tempfile().unwrap();
+    let writer = log.try_clone().unwrap();
+    let subscriber = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish(),
+    );
+    for route in ["json", "chunked", "sse", "encoded"] {
         let mut request = axum::http::Request::builder()
             .method("POST")
             .uri(format!(
@@ -1927,6 +1959,7 @@ async fn non_llm_slug_token_lane_settles_reported_json_and_sse_usage() {
                 connection.service.slug
             ))
             .header("content-type", "application/json")
+            .header("accept-encoding", "gzip")
             .body(Body::from(r#"{"model":"test","messages":[]}"#))
             .unwrap();
         request.extensions_mut().insert(
@@ -1941,11 +1974,52 @@ async fn non_llm_slug_token_lane_settles_reported_json_and_sse_usage() {
             Path((connection.service.slug.clone(), route.into())),
             request,
         ))
+        .with_subscriber(subscriber.clone())
         .await
         .unwrap();
         assert_eq!(response.status(), 200);
-        to_bytes(response.into_body(), 10_000).await.unwrap();
+        match route {
+            "encoded" => {
+                assert_eq!(response.headers()["content-encoding"], "gzip");
+                assert_eq!(
+                    response.headers()["content-length"],
+                    encoded.len().to_string()
+                );
+                assert_eq!(
+                    to_bytes(response.into_body(), 10_000).await.unwrap(),
+                    encoded
+                );
+            }
+            _ => {
+                assert!(!response.headers().contains_key("content-encoding"));
+                assert_eq!(
+                    response.headers().contains_key("content-length"),
+                    route == "json"
+                );
+                assert_eq!(
+                    to_bytes(response.into_body(), 10_000).await.unwrap(),
+                    if route == "sse" { SSE } else { JSON }
+                );
+            }
+        }
     }
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    log.rewind().unwrap();
+    let mut warnings = String::new();
+    log.read_to_string(&mut warnings).unwrap();
+    let encoded_warnings: Vec<_> = warnings
+        .lines()
+        .filter(|l| l.contains("Encoded response received for usage capture"))
+        .collect();
+    assert_eq!(encoded_warnings.len(), 1);
+    let warning = encoded_warnings[0];
+    assert!(
+        warning.contains("service_id=")
+            && warning.contains("status=200")
+            && warning.contains("gzip")
+    );
+    assert!(!warning.contains("prompt_tokens"));
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let rows: Vec<UsageMeterRow> = db
@@ -1956,9 +2030,12 @@ async fn non_llm_slug_token_lane_settles_reported_json_and_sse_usage() {
                 .try_collect()
                 .await
                 .unwrap();
-            if rows.len() == 2 {
+            if rows.len() == 4 {
+                assert_eq!(
+                    rows.iter().filter(|row| row.quantity == Some(1555)).count(),
+                    3
+                );
                 for row in rows {
-                    assert_eq!(row.quantity, Some(1555));
                     assert_eq!(row.metric, BillingMetric::Tokens);
                     assert_eq!(row.lago_metric_code, "platform_svc_chrono-llm-public_pk");
                     assert_eq!(
@@ -1996,10 +2073,21 @@ async fn llm_status_fetches_memberships_once_for_many_providers_and_owners() {
     provider_service::seed_default_services(&db, &enc)
         .await
         .unwrap();
-    db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME).update_many(doc! {"slug":{"$in":["llm-openai","llm-xai","llm-deepseek"]}}, doc! {"$set": {
-        "platform_key": {"enabled":true,"audience":"restricted","allowed_owner_ids": &orgs},
-        "credential_encrypted": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: enc.encrypt(b"secret").await.unwrap() },
-    }}).await.unwrap();
+    let catalogs =
+        db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME);
+    for slug in ["llm-openai", "llm-xai", "llm-deepseek"] {
+        let mut row = catalogs
+            .find_one(doc! {"slug":slug})
+            .await
+            .unwrap()
+            .unwrap();
+        set_catalog_credential(&enc, &mut row, b"secret").await;
+        catalogs.clone_with_type::<bson::Document>().update_one(doc! {"_id":&row.id}, doc! {"$set":{
+            "platform_key":{"enabled":true,"audience":"restricted","allowed_owner_ids": &orgs},
+            "secret_context_versions":bson::to_bson(&row.secret_context_versions).unwrap(),
+            "credential_encrypted":bson::Binary {subtype:bson::spec::BinarySubtype::Generic,bytes:row.credential_encrypted},
+        }}).await.unwrap();
+    }
     let statuses = assert_listing_queries(
         &counts,
         llm_gateway_service::get_llm_status(&db, &person, "https://nyx.example"),
@@ -2036,7 +2124,7 @@ fn legacy_and_explicit_master_credentials_cannot_use_owner_node_routes() {
         auth_key_name: "Authorization".into(),
         credential: "server-secret".to_owned().into(),
         service,
-        catalog_default_headers: vec![],
+        catalog_default_headers: Default::default(),
         user_service_default_headers: vec![],
         ws_frame_injections: vec![],
         connection_id: None,

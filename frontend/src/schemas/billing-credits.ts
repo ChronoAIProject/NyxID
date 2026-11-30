@@ -26,6 +26,7 @@ export const allowanceRecurrenceSchema = z.enum([
   "monthly",
 ]);
 export const scheduleRecurrenceSchema = z.enum(["daily", "weekly", "monthly"]);
+export const scheduleTimingSchema = z.enum(["calendar", "recipient"]);
 export const creditExpiryPolicySchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("end_of_period") }),
   z.object({
@@ -53,6 +54,10 @@ export const serviceLimitSchema = z.object({
 });
 
 export const creditGrantSchema = z.object({
+  allow_org_transfer: z.boolean().optional(),
+  transferred_out: creditsSchema.optional(),
+  transfer_source_grant_id: z.string().nullable().optional(),
+  active_transferred_children_count: z.number().int().nonnegative().optional(),
   service_limits: z.array(serviceLimitSchema).optional(),
   id: z.string(),
   batch_id: z.string(),
@@ -106,6 +111,7 @@ export const adminCreditGrantListSchema = creditGrantListSchema.extend({
 });
 
 export const creditSchedulePeriodSchema = z.object({
+  allow_org_transfer: z.boolean().optional(),
   service_limits: z.array(serviceLimitSchema).optional(),
   target_user_ids: z.array(z.string()).optional(),
   target_kind: billingTargetKindSchema.optional(),
@@ -129,12 +135,14 @@ export const creditScheduleRecipientSchema = z.object({
 });
 
 export const creditScheduleSchema = z.object({
+  allow_org_transfer: z.boolean().optional(),
   service_limits: z.array(serviceLimitSchema).optional(),
   id: z.string(),
   amount_credits: z.number().int().nonnegative(),
   amount: creditsSchema.optional(),
   amount_micros: z.number().int().nonnegative(),
   recurrence: scheduleRecurrenceSchema,
+  timing: scheduleTimingSchema.optional(),
   expiry: creditExpiryPolicySchema,
   target_kind: billingTargetKindSchema,
   target_org_ids: z.array(z.string()).optional(),
@@ -179,10 +187,12 @@ export const serviceLimitInputSchema = z.object({
 });
 export const scheduleFormSchema = z
   .object({
+    allow_org_transfer: z.boolean().optional(),
     amount: creditsSchema.optional(),
     service_limits: z.array(serviceLimitInputSchema).optional(),
     amount_credits: z.number().int().min(0).max(1_000_000),
     recurrence: scheduleRecurrenceSchema,
+    timing: scheduleTimingSchema.optional(),
     expiry: scheduleFormExpiryPolicySchema,
     target_kind: billingTargetKindSchema,
     target_org_ids: z.array(z.string()).optional(),
@@ -245,6 +255,7 @@ export const scheduleFormSchema = z
 
 export const issueGrantFormSchema = z
   .object({
+    allow_org_transfer: z.boolean().optional(),
     amount_credits: z.number().int().min(1).max(1_000_000),
     target_kind: billingTargetKindSchema,
     target_org_ids: z.array(z.string()).optional(),
@@ -368,12 +379,21 @@ export type BillingTargetKind = z.infer<typeof billingTargetKindSchema>;
 function refineBillingTargets(
   value: {
     target_kind: BillingTargetKind;
+    allow_org_transfer?: boolean;
     target_user_ids: string[];
     target_org_ids?: string[];
     target_group_ids?: string[];
   },
   ctx: z.RefinementCtx,
 ) {
+  if (value.allow_org_transfer && value.target_kind !== "selected_users") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["allow_org_transfer"],
+      message:
+        "Only individually selected people may receive transferable credits",
+    });
+  }
   for (const [kind, field, label] of [
     ["selected_users", "target_user_ids", "owner"],
     ["org_members", "target_org_ids", "organization"],
@@ -440,6 +460,7 @@ export type AllowanceBundleForm = z.infer<typeof allowanceBundleFormSchema>;
 
 export const allocationFormSchema = z
   .object({
+    allow_org_transfer: z.boolean().optional(),
     amount: creditsSchema.refine(
       (v) =>
         creditsSchema.safeParse(v).success &&
@@ -448,6 +469,7 @@ export const allocationFormSchema = z
       "Enter more than zero and at most 1,000,000 credits",
     ),
     recurrence: z.enum(["one_time", "daily", "weekly", "monthly"]),
+    timing: scheduleTimingSchema.optional(),
     expires_at: z.string(),
     expiry: scheduleFormExpiryPolicySchema,
     target_kind: billingTargetKindSchema,
@@ -534,6 +556,8 @@ function refineServiceLimits(
 }
 export const allocationSummarySchema = z.object({
   allocations_v1: z.boolean(),
+  recipient_schedules: z.boolean().optional(),
+  schedule_seeding: z.boolean().optional(),
   summary: z.object({
     remaining: creditsSchema,
     unreserved: creditsSchema,
@@ -544,6 +568,14 @@ export const allocationSummarySchema = z.object({
     restricted: creditsSchema,
     generated_at: z.string(),
   }),
+});
+
+export const seedScheduleResponseSchema = z.object({
+  period_start: z.string(),
+  created_count: z.number().int().nonnegative(),
+  existing_count: z.number().int().nonnegative(),
+  pending_activation_count: z.number().int().nonnegative(),
+  next_user_id: z.string().nullable(),
 });
 
 export const billingBenefitsSchema = z.object({

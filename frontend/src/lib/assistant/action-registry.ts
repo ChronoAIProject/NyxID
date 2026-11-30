@@ -1603,9 +1603,9 @@ const orgDeleteDescriptor = createDialogDescriptor({
 
 const orgMemberAddDescriptor = createDialogDescriptor({
   variant: "org_member_add",
-  get title() { return translateUi("Add organization member"); },
-  get body() { return translateUi("NyxID will add this user with the role reviewed in the dialog."); },
-  get cta() { return translateUi("Add member"); },
+  get title() { return translateUi("Invite a member"); },
+  get body() { return translateUi("The recipient can accept or decline the invitation in Organizations."); },
+  get cta() { return translateUi("Invite a member"); },
   icon: "org",
   normalize: normalizeOrgMemberAdd,
   resourceKind: "org",

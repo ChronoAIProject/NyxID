@@ -9,6 +9,7 @@ use crate::models::{
     platform_public_session::{COLLECTION_NAME as SESSIONS, PlatformPublicSession},
     usage_meter::{COLLECTION_NAME as METERS, UsageMeterRow},
 };
+use crate::services::catalog_credential_record_service as catalog_record;
 use crate::services::{
     audit_service::AuditActor, platform_bot_runtime_control_service as controls,
     platform_public_credential_service as credentials,
@@ -401,11 +402,16 @@ impl Handshake {
         outer.base_url = runtime_base;
         let mut service = model();
         service.base_url = format!("{}/v1", provider.uri());
-        service.credential_encrypted = state
-            .encryption_keys
-            .encrypt(b"local-test-provider-key")
-            .await
-            .unwrap();
+        service.credential_encrypted = catalog_record::encrypt(
+            &state.encryption_keys,
+            &service.id,
+            catalog_record::owner(&service).unwrap(),
+            b"local-test-provider-key",
+        )
+        .await
+        .unwrap();
+        service.secret_context_versions =
+            catalog_record::initial_versions(&state.encryption_keys, true);
         service.billing = Some(serde_json::from_value(json!({"platform_billable":true,"platform_key_pricing":{
             "metric":"input_tokens","credits_per_unit":"0.000005","lago_metric_code":"public_input","sync_status":"synced","components":[
             {"metric":"output_tokens","credits_per_unit":"0.00002","lago_metric_code":"public_output","sync_status":"synced"},
@@ -525,7 +531,7 @@ impl Handshake {
         let runtime_task = tokio::spawn(async move {
             axum::serve(runtime_listener, runtime_app).await.unwrap();
         });
-        Mock::given(method("POST")).and(path("/v1/responses"))
+        Mock::given(method("POST")).and(path("/v1/responses")).and(wiremock::matchers::header("accept-encoding", "identity"))
             .respond_with(ResponseTemplate::new(provider_status).set_body_json(json!({"id":"resp_handshake_probe","object":"response","status":"completed","model":provider_model,
                 "output":[{"id":"msg_handshake_probe","type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],
                 "usage":{"input_tokens":20,"output_tokens":3,"total_tokens":23,"input_tokens_details":{"cached_tokens":4}}})))
@@ -1711,7 +1717,7 @@ async fn actual_upstream_discovery_readiness_and_four_call_default_budget_settle
         Credits::from_whole(10)
     );
     fixture.provider.reset().await;
-    Mock::given(method("POST")).and(path("/v1/responses")).respond_with(ResponseTemplate::new(200)
+    Mock::given(method("POST")).and(path("/v1/responses")).and(wiremock::matchers::header("accept-encoding", "identity")).respond_with(ResponseTemplate::new(200)
         .set_body_json(json!({"model":op.model_id,"output":[{"type":"message","content":[{"type":"output_text","text":"Bounded answer"}]}],
             "usage":{"input_tokens":8192,"output_tokens":512,"output_tokens_details":{"reasoning_tokens":128}}})))
         .mount(&fixture.provider).await;

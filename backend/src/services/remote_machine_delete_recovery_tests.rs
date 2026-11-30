@@ -1893,6 +1893,7 @@ async fn private_paid_delete_consumer_preserves_uncertainty_and_first_stop_upper
         billing_allocations_enabled: false,
         billing_stripe_purchases: None,
         lago_api_url: None,
+        lago_wallet_transfer_v1: false,
         lago_api_key: None,
         ..crate::test_utils::test_app_config()
     };
@@ -3122,6 +3123,7 @@ async fn initially_absent_paid_unready_workload_closes_zero_usage_from_real_quer
         billing_allocations_enabled: false,
         billing_stripe_purchases: None,
         lago_api_url: None,
+        lago_wallet_transfer_v1: false,
         lago_api_key: None,
         ..crate::test_utils::test_app_config()
     };

@@ -970,6 +970,8 @@ pub(super) fn reserved_row(
         actor_user_id: ctx.actor_user_id.clone(),
         api_key_id: ctx.api_key_id.clone(),
         assistant_source: ctx.assistant_source.clone(),
+        turn_usage: ctx.turn_usage.clone(),
+        requested_model_label: ctx.requested_model_label.clone(),
         user_service_id: ctx.user_service_id.clone(),
         service_id: ctx
             .catalog_service_id
@@ -2720,6 +2722,8 @@ mod tests {
                 reserved_credits: crate::models::credits::Credits::from_whole(0),
                 pending_lago_debits: crate::models::credits::Credits::from_whole(0),
                 pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+                pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+                active_wallet_transfer: None,
                 has_payment_instrument: false,
                 overdraft_cap_credits: crate::models::credits::Credits::from_whole(
                     overdraft_cap_credits,

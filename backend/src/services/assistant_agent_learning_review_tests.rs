@@ -1,3 +1,6 @@
+#[path = "assistant_agent_learning_review_tests/historical.rs"]
+mod historical;
+
 use super::*;
 use crate::models::{
     assistant_acknowledgement::AssistantAcknowledgement,
@@ -29,6 +32,7 @@ use wiremock::{
 fn proposal(started: bool) -> AssistantAgentLearningProposal {
     let now = Utc::now();
     AssistantAgentLearningProposal {
+        authoring_origin: None,
         source: Default::default(),
         id: Uuid::new_v4().to_string(),
         agent_id: "agent".into(),
@@ -59,9 +63,11 @@ fn proposal(started: bool) -> AssistantAgentLearningProposal {
         failure_code: None,
         failure_rules: Vec::new(),
         scope_encrypted: None,
+        scope_context_version: None,
         scope_digest: None,
         evidence: Vec::new(),
         body_encrypted: Vec::new(),
+        body_context_version: None,
         body_bytes: 0,
         created_at: now,
         updated_at: now,
@@ -453,19 +459,21 @@ async fn migration_reserves_started_update_even_if_invalidated_and_is_idempotent
 #[tokio::test]
 async fn migration_uses_original_encrypted_base_after_current_pin_changes() {
     let fixture = orchestrator_fixture("learning_migration_original_base").await;
-    let original_id = Uuid::new_v4().to_string();
+    let original_id = historical::ORIGINAL_BASE_SKILL_ID;
     let replacement_id = Uuid::new_v4().to_string();
     let body = json!({"schema_version":1,"kind":"improve","name":"original","description":"safe guidance",
         "skill_md":"# Guidance","files":[],"base_skill":{"source":"ornn","skill_id":original_id,
         "name":"original","version":"1.0","sha256":"a".repeat(64)},"rationale":"","safety_notes":""});
     let mut row = proposal(true);
     row.publication.as_mut().unwrap().version = "1.1".into();
-    row.body_encrypted = fixture
-        .state
-        .encryption_keys
-        .encrypt(&serde_json::to_vec(&body).unwrap())
-        .await
-        .unwrap();
+    row.body_encrypted = hex::decode(historical::ORIGINAL_BASE).unwrap();
+    assert_eq!(
+        crate::services::assistant_learning_record::body(&fixture.state.encryption_keys, &row)
+            .await
+            .unwrap()
+            .as_slice(),
+        serde_json::to_vec(&body).unwrap()
+    );
     fixture
         .state
         .db
@@ -846,7 +854,10 @@ async fn stale_evidence_never_deletes_an_effective_operation_body() {
 #[test]
 fn approval_refuses_non_owner_guest_and_non_orchestrator() {
     let mut chat = crate::services::assistant_acknowledgement_service::ChatAuthority {
+        key_version: 0,
+        turn_usage: None,
         voice_parent_conversation_id: None,
+        channel_guest: None,
         platform_model_context: None,
         automation_work: None,
         execution_group_id: None,
@@ -879,6 +890,11 @@ fn approval_refuses_non_owner_guest_and_non_orchestrator() {
         with_nyxbot: false,
     };
     let agent = crate::models::assistant_agent::AssistantAgent {
+        org_maintainer_user_ids: None,
+        org_user_ids: None,
+        org_access_revision: 0,
+        org_use_revision: 0,
+        org_maintain_revision: 0,
         channel_checking_notice: false,
         id: "agent".into(),
         user_id: "owner".into(),
@@ -893,6 +909,7 @@ fn approval_refuses_non_owner_guest_and_non_orchestrator() {
         operation_scopes: Default::default(),
         skills: Vec::new(),
         skills_revision: 0,
+        system_skill_overrides: Default::default(),
         skill_metadata: Default::default(),
         operation_scope_revisions: Default::default(),
         machine_node_ids: Vec::new(),
@@ -906,6 +923,7 @@ fn approval_refuses_non_owner_guest_and_non_orchestrator() {
         home_conversation_id: None,
         memory: Vec::new(),
         display_name: None,
+        avatar: None,
         persona: None,
         voice_instructions: None,
         destroyed_at: None,
@@ -1011,6 +1029,43 @@ async fn org_review_fixture(
         .await
         .unwrap();
     (fixture, agent, proposal_id, member)
+}
+
+#[tokio::test]
+async fn pin_fences_claimed_revision_after_maintenance_is_restored() {
+    let (fixture, agent, _, member) = org_review_fixture("learning_pin_maintain_revision").await;
+    let db = &fixture.state.db;
+    let publication = LearningPublication {
+        approved_by: Some(member.clone()),
+        org_maintain_revision: agent.org_maintain_revision,
+        ..Default::default()
+    };
+    let agents = db.collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME);
+    agents
+        .update_one(
+            doc! {"_id":&agent.id},
+            doc! {"$inc":{"org_maintain_revision":1_i64},
+            "$set":{"org_maintainer_user_ids":[&member]}},
+        )
+        .await
+        .unwrap();
+    let mut session = db.client().start_session().await.unwrap();
+    session.start_transaction().await.unwrap();
+    assert!(matches!(
+        fence_pin_authority(db, &mut session, &agent, &publication).await,
+        Err(AppError::Forbidden(_))
+    ));
+    session.abort_transaction().await.unwrap();
+    let fresh = team::maintained_agent(db, &member, &agent.id)
+        .await
+        .unwrap();
+    session.start_transaction().await.unwrap();
+    assert!(matches!(
+        fence_pin_authority(db, &mut session, &fresh, &publication).await,
+        Err(AppError::Conflict(_))
+    ));
+    session.abort_transaction().await.unwrap();
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]
@@ -1370,7 +1425,13 @@ async fn wiremock_publish_failure_is_ambiguous_and_reconcile_accepts_one_match()
         ..Default::default()
     };
     assert!(matches!(
-        publication::publish_classified(&reader, None, bytes.clone()).await,
+        publication::publish_classified(
+            &reader,
+            None,
+            bytes.clone(),
+            crate::services::agent_skill_service::PublicationDispatch::for_test()
+        )
+        .await,
         publication::PublishOutcome::Uncertain { .. }
     ));
     server.reset().await;
@@ -1487,7 +1548,13 @@ async fn version_exists_reconciles_exact_zip_and_refuses_mismatch_without_anothe
         .mount(&server)
         .await;
     assert!(matches!(
-        publication::publish_classified(&reader, Some(&base), bytes.clone()).await,
+        publication::publish_classified(
+            &reader,
+            Some(&base),
+            bytes.clone(),
+            crate::services::agent_skill_service::PublicationDispatch::for_test()
+        )
+        .await,
         publication::PublishOutcome::VersionConflict { status: 409 }
     ));
     Mock::given(method("GET"))
@@ -1637,6 +1704,7 @@ async fn seed_learned_proposal(name: &str) -> SeededLearned {
             .unwrap();
     }
     let evidence = LearningEvidence {
+        eligibility_revision: 0,
         label: "teaching task".into(),
         conversation_id: fixture.row.id.clone(),
         turn_id: turn_id.clone(),
@@ -1649,6 +1717,7 @@ async fn seed_learned_proposal(name: &str) -> SeededLearned {
         .db
         .collection::<AssistantAgentLearning>(CONFIG_COLLECTION_NAME)
         .insert_one(AssistantAgentLearning {
+            eligibility_revision: 0,
             agent_id: agent.id.clone(),
             owner_id: fixture.owner.clone(),
             enabled: true,
@@ -1675,6 +1744,8 @@ async fn seed_learned_proposal(name: &str) -> SeededLearned {
         .db
         .collection::<AssistantAgentLearningRun>(RUNS_COLLECTION_NAME)
         .insert_one(AssistantAgentLearningRun {
+            eligibility_revision: 0,
+            org_maintain_revision: 0,
             id: "run".into(),
             agent_id: agent.id.clone(),
             owner_id: fixture.owner.clone(),
@@ -1710,12 +1781,22 @@ async fn seed_learned_proposal(name: &str) -> SeededLearned {
     };
     let body = serde_json::to_vec(&generated).unwrap();
     let id = Uuid::new_v4().to_string();
-    let encrypted = fixture.state.encryption_keys.encrypt(&body).await.unwrap();
+    let (encrypted, body_context_version) = crate::services::assistant_learning_record::Field::Body
+        .seal(
+            &fixture.state.encryption_keys,
+            &id,
+            &fixture.owner,
+            &agent.id,
+            &body,
+        )
+        .await
+        .unwrap();
     fixture
         .state
         .db
         .collection::<AssistantAgentLearningProposal>(PROPOSALS_COLLECTION_NAME)
         .insert_one(AssistantAgentLearningProposal {
+            authoring_origin: None,
             source: Default::default(),
             id: id.clone(),
             agent_id: agent.id.clone(),
@@ -1732,9 +1813,11 @@ async fn seed_learned_proposal(name: &str) -> SeededLearned {
             failure_code: None,
             failure_rules: Vec::new(),
             scope_encrypted: None,
+            scope_context_version: None,
             scope_digest: None,
             evidence: vec![evidence],
             body_encrypted: encrypted,
+            body_context_version,
             body_bytes: body.len() as i64,
             created_at: now,
             updated_at: now,
@@ -1851,6 +1934,11 @@ async fn started_learned_publication(name: &str) -> StartedLearned {
             crate::models::assistant_acknowledgement::COLLECTION_NAME,
         )
         .insert_one(AssistantAcknowledgement {
+            meta_contexts: Vec::new(),
+            eligibility_revision: 0,
+            target_eligibility_revisions: Default::default(),
+            org_maintenance_targets: Default::default(),
+            org_maintain_revision: 0,
             activity_execution: None,
             automation_work: None,
             execution_task: None,
@@ -2237,6 +2325,11 @@ async fn approval_card_is_consumed_once_and_replay_cannot_consume_again() {
             crate::models::assistant_acknowledgement::COLLECTION_NAME,
         )
         .insert_one(AssistantAcknowledgement {
+            meta_contexts: Vec::new(),
+            eligibility_revision: 0,
+            target_eligibility_revisions: Default::default(),
+            org_maintenance_targets: Default::default(),
+            org_maintain_revision: 0,
             activity_execution: None,
             automation_work: None,
             execution_task: None,
@@ -2572,12 +2665,7 @@ async fn migration_retries_undecryptable_drafts_without_reporting_them_unresolve
     assert_eq!(data.get_str("proposal_id").unwrap(), row.id);
     assert_eq!(audits.count_documents(unresolved.clone()).await.unwrap(), 1);
     // A draft that decrypts but does not decode needs an operator instead.
-    let encrypted = fixture
-        .state
-        .encryption_keys
-        .encrypt(b"not a draft")
-        .await
-        .unwrap();
+    let encrypted = hex::decode(historical::INVALID_DRAFT).unwrap();
     fixture
         .state
         .db
@@ -2633,7 +2721,7 @@ async fn recovery_learned_legacy_update_is_rebuilt_from_the_panel() {
             .unwrap();
     let base = SkillPin {
         source: "ornn".into(),
-        skill_id: Uuid::new_v4().to_string(),
+        skill_id: historical::LEGACY_UPDATE_SKILL_ID.into(),
         name: "resumable".into(),
         version: "1.0".into(),
         sha256: publication::hash(&base_bytes),
@@ -2709,7 +2797,7 @@ async fn recovery_learned_legacy_update_is_rebuilt_from_the_panel() {
     generated.base_skill = Some(base.clone());
     generated.skill_md = "# Guidance\nSearch first.".into();
     let body = serde_json::to_vec(&generated).unwrap();
-    let encrypted = f.state.encryption_keys.encrypt(&body).await.unwrap();
+    let encrypted = hex::decode(historical::LEGACY_UPDATE).unwrap();
     let legacy = publication::package_with_snapshot(
         &generated,
         "legacy-operation",
@@ -2725,7 +2813,7 @@ async fn recovery_learned_legacy_update_is_rebuilt_from_the_panel() {
     proposals
         .update_one(
             doc! {"_id":&id},
-            doc! {"$set":{"body_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:encrypted},
+            doc! {"$unset":{"body_context_version":""},"$set":{"body_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:encrypted},
             "body_bytes":body.len() as i64,"publication":{"operation_id":"legacy-operation","name":"resumable",
             "version":"1.1","sha256":publication::hash(&legacy),"skill_id":bson::Bson::Null,"started":false,
             "approved_by":bson::Bson::Null,"approval_digest":bson::Bson::Null,"acknowledgement_id":bson::Bson::Null,
@@ -2948,10 +3036,10 @@ async fn stored_legacy_learned_root_file_still_previews() {
         content: "Safe reusable guidance".into(),
     });
     let bytes = serde_json::to_vec(&generated).unwrap();
-    let encrypted = f.state.encryption_keys.encrypt(&bytes).await.unwrap();
+    let encrypted = hex::decode(historical::ROOT_FILE).unwrap();
     f.state.db.collection::<bson::Document>(PROPOSALS_COLLECTION_NAME).update_one(
         doc! {"_id":&id},
-        doc! {"$set":{"body_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:encrypted},"body_bytes":bytes.len() as i64}},
+        doc! {"$unset":{"body_context_version":""},"$set":{"body_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:encrypted},"body_bytes":bytes.len() as i64}},
     ).await.unwrap();
     let proposals = list(&f.state, &f.owner, &agent.id, true).await.unwrap();
     let preview = proposals
@@ -3027,6 +3115,8 @@ async fn publication_events_are_bounded_deduplicated_and_identifier_safe() {
         .insert_one(doc! {
             "_id": "card", "conversation_id": &f.row.id, "user_id": &f.owner,
             "api_key_id": &f.chat.api_key_id, "kind": "action", "summary": "Review skill",
+            "tool_name": TOOL, "authored_skill": {"proposal_id": &row.id, "agent_id": &row.agent_id,
+            "revision": row.revision, "skills_revision": row.agent_skills_revision},
             "status": "allowed", "created_at": bson::DateTime::now(),
             "expires_at": bson::DateTime::from_chrono(Utc::now() + Duration::hours(1)),
         })
@@ -3185,5 +3275,136 @@ async fn invocation_publication_queue_refusal_rolls_back_settlement_and_duplicat
         .is_err()
     );
     session.abort_transaction().await.unwrap();
+    db.drop().await.unwrap();
+}
+
+#[path = "assistant_learning_proposal_mixed_tests.rs"]
+mod mixed_records;
+
+#[tokio::test]
+async fn learning_proposal_context_selects_each_field_and_preserves_absent_and_erased_rows() {
+    use crate::services::assistant_skill_authoring::tests::recovery::mixed_authored_row;
+    let db = crate::test_utils::connect_transaction_test_database("proposal_reader_branches").await;
+    let state = crate::test_utils::test_app_state(db.clone());
+    let mut legacy_keys = crate::test_utils::test_encryption_keys();
+    legacy_keys.set_contextual_record_writes(false);
+    let bundle = Box::pin(mixed_authored_row(std::sync::Arc::new(legacy_keys))).await;
+    let staged = bundle.get_document("authored").unwrap();
+    let legacy: AssistantAgentLearningProposal = bson::from_document(staged.clone()).unwrap();
+    let rows = db.collection::<bson::Document>(PROPOSALS_COLLECTION_NAME);
+    rows.insert_one(staged).await.unwrap();
+    assert!(
+        crate::services::assistant_learning_record::storage::migrate(
+            &db,
+            &state.encryption_keys,
+            staged
+        )
+        .await
+        .unwrap()
+    );
+    let raw = rows
+        .find_one(doc! {"_id": &legacy.id})
+        .await
+        .unwrap()
+        .unwrap();
+    let bound: AssistantAgentLearningProposal = bson::from_document(raw.clone()).unwrap();
+    for identity in [
+        "owner",
+        "agent",
+        "proposal",
+        "field",
+        "unmarked",
+        "unknown",
+        "legacy-marked",
+    ] {
+        let mut row = bound.clone();
+        let p = row.publication.as_mut().unwrap();
+        match identity {
+            "owner" => row.owner_id = "other-owner".into(),
+            "agent" => row.agent_id = "other-agent".into(),
+            "proposal" => row.id = "other-proposal".into(),
+            "field" => {
+                row.scope_encrypted = Some(bound.body_encrypted.clone());
+                row.body_encrypted = p.interface_encrypted.clone().unwrap();
+                p.interface_encrypted = bound.scope_encrypted.clone();
+            }
+            "unmarked" | "unknown" => {
+                let marker = (identity == "unknown").then_some(4);
+                row.scope_context_version = marker;
+                row.body_context_version = marker;
+                p.interface_context_version = marker;
+            }
+            "legacy-marked" => {
+                row.scope_encrypted = legacy.scope_encrypted.clone();
+                row.body_encrypted = legacy.body_encrypted.clone();
+                p.interface_encrypted = legacy
+                    .publication
+                    .as_ref()
+                    .unwrap()
+                    .interface_encrypted
+                    .clone();
+            }
+            _ => unreachable!(),
+        }
+        assert!(draft(&state, &row).await.is_err(), "{identity}");
+        assert!(
+            original_target_from_body(&state, &row).await.is_err(),
+            "{identity}"
+        );
+        assert!(proposal_scope(&state, &row).await.is_err(), "{identity}");
+        assert!(
+            interface_snapshot(&state, &row, row.publication.as_ref().unwrap())
+                .await
+                .is_err(),
+            "{identity}"
+        );
+    }
+    let mut different_operation = bound.publication.clone().unwrap();
+    different_operation.operation_id = "other-operation".into();
+    assert!(
+        interface_snapshot(&state, &bound, &different_operation)
+            .await
+            .is_err()
+    );
+
+    let agent = bson::from_document(bundle.get_document("agent").unwrap().clone()).unwrap();
+    for status in ["rejected", "invalidated", "pinned"] {
+        let mut raw = raw.clone();
+        raw.insert("status", status);
+        raw.remove("body_encrypted");
+        raw.remove("scope_encrypted");
+        raw.get_document_mut("publication")
+            .unwrap()
+            .remove("interface_encrypted");
+        let orphan: AssistantAgentLearningProposal = bson::from_document(raw.clone()).unwrap();
+        assert!(original_target_from_body(&state, &orphan).await.is_err());
+        assert!(proposal_scope(&state, &orphan).await.is_err());
+        assert!(
+            interface_snapshot(&state, &orphan, orphan.publication.as_ref().unwrap())
+                .await
+                .is_err()
+        );
+        raw.remove("body_context_version");
+        raw.remove("scope_context_version");
+        raw.get_document_mut("publication")
+            .unwrap()
+            .remove("interface_context_version");
+        let erased: AssistantAgentLearningProposal = bson::from_document(raw).unwrap();
+        assert_eq!(
+            original_target_from_body(&state, &erased).await.unwrap(),
+            None
+        );
+        assert!(
+            interface_snapshot(&state, &erased, erased.publication.as_ref().unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let preview = preview_value(&state, &agent, &erased).await.unwrap().0;
+        assert!(preview["files"].as_array().unwrap().is_empty());
+        assert!(preview["scope"].is_null());
+        assert_eq!(preview["scope_unavailable"], false);
+        assert_ne!(preview["failure_code"], "draft_unavailable");
+    }
     db.drop().await.unwrap();
 }

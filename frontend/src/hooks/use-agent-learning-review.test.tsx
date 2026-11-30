@@ -3,6 +3,7 @@ import { renderHook } from "@testing-library/react";
 import type { PropsWithChildren } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { useAgentLearningReview } from "./use-agent-learning-review";
+import { useAuthStore } from "@/stores/auth-store";
 
 const { assistantJson } = vi.hoisted(() => ({ assistantJson: vi.fn() }));
 vi.mock("@/lib/assistant/assistant-http", () => ({ assistantJson }));
@@ -39,6 +40,20 @@ it("sends the revision and draft when editing a proposal", async () => {
   );
 });
 
+it("invalidates the authored card preview when the proposal is edited in the details sheet", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const key = ["authored-skill-review", useAuthStore.getState().user?.id, "proposal", "old-card"];
+  client.setQueryData(key, { state: "active", actions: ["publish"] });
+  const { result } = renderHook(() => useAgentLearningReview("agent", false), {
+    wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+  });
+  await result.current.edit.mutateAsync({ proposalId: "proposal", revision: 0, draft: {
+    schema_version: 1, kind: "new", name: "updated", description: "Updated", skill_md: "# Updated",
+    files: [], base_skill: null, rationale: "Reusable", safety_notes: "None",
+  } });
+  expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+});
+
 it("sends the enabled consent body", async () => {
   const { result } = renderHook(() => useAgentLearningReview("agent", false), { wrapper });
   await result.current.consent.mutateAsync(true);
@@ -60,4 +75,10 @@ it("posts the draft to the proposal's validate route and parses the result", asy
     "/assistant/nyxagent/agents/agent/learning/proposals/proposal/validate",
     { method: "POST", body: { draft } },
   );
+});
+
+it("returns authoritative readback when learning configuration changes concurrently", async () => {
+  assistantJson.mockImplementation(async (_path, init) => init?.method === "PUT" ? { enabled: true, threshold: 20 } : { enabled: true, threshold: 30 });
+  const { result } = renderHook(() => useAgentLearningReview("agent", false), { wrapper });
+  await expect(result.current.configure.mutateAsync({ enabled: true, threshold: 20 })).resolves.toEqual({ enabled: true, threshold: 30 });
 });

@@ -481,6 +481,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "handlers/assistant_team.rs",
         "spawn_sweeps",
+        "crate::services::assistant_cma_reservation_recovery::spawn_worker",
+        1,
+        "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
+    ),
+    (
+        "handlers/assistant_team.rs",
+        "spawn_sweeps",
         "crate::services::assistant_notification_service::spawn_worker",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
@@ -491,6 +498,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "crate::services::nyxbot_gateway_release_service::spawn_worker",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
+    ),
+    (
+        "handlers/assistant_team.rs",
+        "spawn_sweeps",
+        "super::assistant_nyxagent::survivor::spawn",
+        1,
+        "The change-stream listener and the offer scanner are tracked shutdown workers. Both stop on intake closure.",
     ),
     (
         "handlers/assistant_titles.rs",
@@ -780,6 +794,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Work (a): bounded result/transfer body; middleware retains work through EOF/Drop.",
     ),
     (
+        "services/assistant_upload_service/pdf_renderer.rs",
+        "render_with",
+        "method::spawn",
+        1,
+        "The turn awaits the renderer. Dropping the render future kills the process group, and the child uses kill_on_drop.",
+    ),
+    (
         "services/attachment_extraction.rs",
         "extract_deadline",
         "method::spawn",
@@ -841,6 +862,27 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "tokio::task::spawn_blocking",
         1,
         "Awaited CPU/parsing/hash work under its request or worker; no independent durable ownership or external effect. Hard deadline bounds runtime teardown.",
+    ),
+    (
+        "services/hmac_lifecycle_service.rs",
+        "independent_file_matches",
+        "tokio::task::spawn_blocking",
+        1,
+        "Status awaits a bounded local HMAC keyset read and commitment calculation. The blocking task owns no database writes or provider requests.",
+    ),
+    (
+        "services/key_lifecycle/load_gate.rs",
+        "executable",
+        "tokio::task::spawn_blocking",
+        1,
+        "Admission or evaluation awaits the hash of the running executable. The task reads one local file and returns its digest.",
+    ),
+    (
+        "services/key_lifecycle/load_gate.rs",
+        "verified",
+        "tokio::task::spawn_blocking",
+        1,
+        "Retirement evaluation and advancement await the bounded bootstrap calculation before they accept the recorded result.",
     ),
     (
         "services/machine_gateway_service.rs",

@@ -1,7 +1,9 @@
 //! Metadata-only administration of held CMA account-slot reservations.
 use super::{
     assistant_cma_admission::reservation_admin as admission,
-    assistant_cma_gateway::{CmaGateway, CmaGatewayError, CmaSandbox, validate_remote_id},
+    assistant_cma_gateway::{
+        CatalogCmaGateway, CmaGateway, CmaGatewayError, CmaSandbox, validate_remote_id,
+    },
     assistant_cma_sandbox_service as sandboxes,
     audit_service::AuditActor,
 };
@@ -72,6 +74,17 @@ pub struct Inspection {
 pub enum ResolveAction {
     Associate,
     Release,
+    ConfirmRetirement,
+}
+
+impl ResolveAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Associate => "associate",
+            Self::Release => "release",
+            Self::ConfirmRetirement => "confirm_retirement",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -216,7 +229,7 @@ fn unknown_reason(error: CmaGatewayError) -> InspectionOutcome {
         _ => "observation_unknown",
     })
 }
-async fn verify(
+pub(super) async fn verify(
     gateway: &dyn CmaGateway,
     parent: &AssistantCmaSandbox,
     creation: Option<&AssistantCmaCreation>,
@@ -235,7 +248,7 @@ async fn verify(
         Err(CmaGatewayError::ConfigurationRequired)
     }
 }
-async fn exact_sandbox(
+pub(super) async fn exact_sandbox(
     gateway: &dyn CmaGateway,
     owner: &str,
     id: &str,
@@ -254,7 +267,8 @@ async fn exact_sandbox(
 }
 
 fn has_non_creation_proof(creation: &AssistantCmaCreation) -> bool {
-    creation.submission_state == "confirmed_not_created"
+    !creation.released_by_inventory
+        && creation.submission_state == "confirmed_not_created"
         && creation.operation_id.is_none()
         && creation.cma_agent_id.is_none()
         && creation.cma_sandbox_id.is_none()
@@ -269,6 +283,9 @@ async fn observe(
     if let Err(error) = verify(gateway, parent, creation).await {
         return (unknown_reason(error), None);
     }
+    if creation.is_some_and(|c| c.released_by_inventory) {
+        return (unknown("released_after_inventory_check"), None);
+    }
     if parent.cma_sandbox_id.is_none() && creation.is_some_and(has_non_creation_proof) {
         return (
             InspectionOutcome::ProvenAbsent {
@@ -277,6 +294,7 @@ async fn observe(
             None,
         );
     }
+    let mut operation_reason = None;
     let result = async {
         if let Some(id) = parent
             .cma_sandbox_id
@@ -295,6 +313,7 @@ async fn observe(
             if value.get("id").and_then(serde_json::Value::as_str) != Some(operation) {
                 return Err(CmaGatewayError::InvalidResponse);
             }
+            operation_reason = Some(operation_without_resource(&value));
             if let Some(observed) = value.get("agent_id").filter(|v| !v.is_null()) {
                 let observed = observed.as_str().ok_or(CmaGatewayError::InvalidResponse)?;
                 validate_remote_id(observed)?;
@@ -336,7 +355,9 @@ async fn observe(
         Err(error) => (unknown_reason(error), None),
         Ok(None) => (
             unknown(match creation {
-                Some(c) if c.operation_id.is_some() => "operation_without_resource",
+                Some(c) if c.operation_id.is_some() => {
+                    operation_reason.unwrap_or("operation_without_resource")
+                }
                 Some(c) if c.submission_state == "pending" && c.first_dispatched_at.is_none() => {
                     "creation_not_dispatched"
                 }
@@ -365,6 +386,17 @@ async fn observe(
         ),
     }
 }
+/// Status alone never proves that a lifecycle created no resource. CMA may
+/// retain an internal sandbox identity which its public operation omits.
+pub(super) fn operation_without_resource(value: &serde_json::Value) -> &'static str {
+    match value.get("status").and_then(serde_json::Value::as_str) {
+        Some("queued" | "running" | "ready") => "operation_in_progress_without_resource",
+        Some("waiting_for_connection") => "operation_waiting_for_connection",
+        Some("failed") => "operation_failed_without_resource",
+        _ => "operation_without_resource",
+    }
+}
+
 fn audit_data(
     parent: &AssistantCmaSandbox,
     creation: Option<&AssistantCmaCreation>,
@@ -396,14 +428,165 @@ pub async fn inspect(
         Some(audit_data(&parent, creation.as_ref(), &outcome)),
     )
     .await?;
-    let next_step = matches!(outcome, InspectionOutcome::Unknown { reason: "owner_retry_will_recover" }).then_some(
-        "The owner's next allocating create or retry of the original request automatically attempts recovery inside the 23-hour window. If CMA remains unavailable or uncertain, the slot stays held."
-    );
+    let next_step = match &outcome {
+        InspectionOutcome::Unknown {
+            reason: "owner_retry_will_recover",
+        } => Some(
+            "The owner's next allocating create or retry of the original request automatically attempts recovery inside the 23-hour window. If CMA remains unavailable or uncertain, the slot stays held.",
+        ),
+        InspectionOutcome::Unknown {
+            reason: "operation_in_progress_without_resource",
+        } => Some(
+            "CMA is still creating the resource. NyxID automatically checks the saved operation; the account slot stays held until CMA provides an exact resource identity.",
+        ),
+        InspectionOutcome::Unknown {
+            reason: "operation_waiting_for_connection",
+        } => Some(
+            "The owner must complete the connection required by CMA and retry the original request. NyxID continues observing; it cannot resume this operation by reading it.",
+        ),
+        InspectionOutcome::Unknown {
+            reason: "operation_failed_without_resource" | "operation_without_resource",
+        } => Some(
+            "CMA has not provided a resource identity or proof of non-creation. NyxID keeps checking, but cannot release this slot from operation status alone; CMA must provide authoritative creation identity or absence evidence.",
+        ),
+        _ => None,
+    };
     Ok(Inspection {
         reservation: project(&parent, creation.as_ref()),
         outcome,
         next_step,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryReleaseRequest {
+    pub generation: i64,
+    pub revision: i64,
+    pub creation_revision: i64,
+    pub reason: String,
+}
+
+pub(super) fn require_inventory_release_candidate(
+    parent: &AssistantCmaSandbox,
+    creation: &AssistantCmaCreation,
+) -> AppResult<()> {
+    if parent.source != sandboxes::NYXID_CREATED_SOURCE
+        || !matches!(
+            holding(parent, Some(creation)),
+            "creation_unknown" | "creation_in_progress"
+        )
+        || !matches!(
+            parent.admission_state,
+            SandboxAdmissionState::Unknown
+                | SandboxAdmissionState::Creating
+                | SandboxAdmissionState::Reserved
+        )
+        || parent.operation_id.is_some()
+        || creation.operation_id.is_some()
+        || creation.cma_agent_id.is_some()
+        || !matches!(
+            creation.submission_state.as_str(),
+            "unknown" | "submitted" | "pending"
+        )
+        || creation.method != "POST"
+        || creation.path != "/api/v1/sandboxes"
+    {
+        return Err(AppError::Conflict(
+            "cma_inventory_release_ineligible".into(),
+        ));
+    }
+    if !creation.first_dispatched_at.is_some_and(|first| {
+        Utc::now().signed_duration_since(first)
+            >= chrono::Duration::hours(
+                super::assistant_cma_admission::GENERIC_CREATION_REPLAY_HOURS,
+            )
+    }) {
+        return Err(AppError::Conflict("cma_replay_window_not_expired".into()));
+    }
+    Ok(())
+}
+
+async fn owner_inventory(
+    gateway: &CatalogCmaGateway,
+    owner: &str,
+) -> Result<(usize, Vec<String>), CmaGatewayError> {
+    let mut cursors = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut live = Vec::new();
+    let mut cursor = None;
+    for _ in 0..100 {
+        let page = gateway
+            .sandbox_inventory_page(owner, cursor.as_deref())
+            .await?;
+        for (id, state) in page.items {
+            if !seen.insert(id.clone()) {
+                return Err(CmaGatewayError::InventoryIncomplete);
+            }
+            if state != SandboxObservationState::Retired {
+                live.push(id);
+            }
+        }
+        let Some(next) = page.next_cursor else {
+            return Ok((seen.len(), live));
+        };
+        if !cursors.insert(next.clone()) {
+            return Err(CmaGatewayError::InventoryIncomplete);
+        }
+        cursor = Some(next);
+    }
+    Err(CmaGatewayError::InventoryIncomplete)
+}
+
+pub async fn release_empty_inventory(
+    db: &Database,
+    gateway: &CatalogCmaGateway,
+    parent: &AssistantCmaSandbox,
+    request: &InventoryReleaseRequest,
+    actor: &AuditActor,
+) -> AppResult<ReservationRow> {
+    let reason = request.reason.trim();
+    if reason.is_empty() || request.reason.len() > 512 || reason.chars().any(char::is_control) {
+        return Err(AppError::ValidationError(
+            "An audit reason of 1 to 512 bytes is required".into(),
+        ));
+    }
+    sandboxes::require_generation(parent, request.generation)?;
+    if parent.agent_reference_version != request.revision {
+        return Err(drift());
+    }
+    let db = super::transaction_service::durable_database(db);
+    let creation = admission::creation_for_sandbox(&db, parent)
+        .await?
+        .ok_or_else(drift)?;
+    if creation.revision != request.creation_revision {
+        return Err(drift());
+    }
+    require_inventory_release_candidate(parent, &creation)?;
+    verify(gateway, parent, Some(&creation)).await?;
+    let (checked, live) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        owner_inventory(gateway, &parent.user_id),
+    )
+    .await
+    .map_err(|_| CmaGatewayError::InventoryIncomplete)?
+    .map_err(|_| CmaGatewayError::InventoryIncomplete)?;
+    let data = json!({
+        "reservation_id": parent.id, "owner_id": parent.user_id, "cma_service_id": parent.cma_service_id,
+        "generation": request.generation, "revision": request.revision, "creation_revision": request.creation_revision,
+        "action": "release_empty_inventory", "result": "resolved", "reason": reason,
+        "inventory_checked": checked, "inventory_live": live.len(), "unknown_live": 0
+    });
+    let (saved, creation) = admission::commit(
+        &db,
+        parent,
+        Some(&creation),
+        admission::Change::ReleaseEmptyInventory(live),
+        actor,
+        data,
+    )
+    .await?;
+    Ok(project(&saved, creation.as_ref()))
 }
 
 pub async fn resolve(
@@ -427,6 +610,38 @@ pub async fn resolve(
     if parent.source != sandboxes::NYXID_CREATED_SOURCE {
         return Err(drift());
     }
+    if request.action == ResolveAction::ConfirmRetirement {
+        let creation = admission::creation_for_sandbox(&db, &parent).await?;
+        if creation.as_ref().map(|c| c.revision) != request.creation_revision {
+            return Err(drift());
+        }
+        let id = parent.cma_sandbox_id.as_deref().ok_or_else(drift)?;
+        if request
+            .remote_sandbox_id
+            .as_deref()
+            .is_some_and(|named| named != id)
+        {
+            return Err(drift());
+        }
+        verify(gateway, &parent, creation.as_ref()).await?;
+        let remote = exact_sandbox(gateway, &parent.user_id, id).await?;
+        if remote.state != SandboxObservationState::Retired {
+            return Err(AppError::Conflict("cma_sandbox_retirement_proof_required: CMA has not confirmed retirement of this exact sandbox".into()));
+        }
+        let data = json!({"reservation_id":parent.id,"owner_id":parent.user_id,"cma_service_id":parent.cma_service_id,
+            "generation":parent.generation,"revision":parent.agent_reference_version,"creation_revision":request.creation_revision,
+            "action":"confirm_retirement","result":"resolved"});
+        let (parent, creation) = admission::commit(
+            &db,
+            &parent,
+            creation.as_ref(),
+            admission::Change::ConfirmRetirement(remote),
+            actor,
+            data,
+        )
+        .await?;
+        return Ok(project(&parent, creation.as_ref()));
+    }
     let creation = admission::creation_for_sandbox(&db, &parent)
         .await?
         .ok_or_else(|| AppError::Conflict("cma_creation_record_missing: no exact creation evidence is available; the reservation cannot be resolved".into()))?;
@@ -435,6 +650,7 @@ pub async fn resolve(
     }
     verify(gateway, &parent, Some(&creation)).await?;
     let change = match request.action {
+        ResolveAction::ConfirmRetirement => unreachable!("handled above"),
         ResolveAction::Release => {
             if !has_non_creation_proof(&creation) {
                 return Err(AppError::Conflict("cma_creation_absence_proof_required: CMA has not provided authoritative proof that this creation was never made".into()));
@@ -483,7 +699,7 @@ pub async fn resolve(
     };
     let data = json!({"reservation_id":parent.id,"owner_id":parent.user_id,"cma_service_id":parent.cma_service_id,
         "generation":parent.generation,"revision":parent.agent_reference_version,"creation_revision":creation.revision,
-        "action":if request.action==ResolveAction::Associate {"associate"} else {"release"},"result":"resolved"});
+        "action":request.action.as_str(),"result":"resolved"});
     let (parent, creation) =
         admission::commit(&db, &parent, Some(&creation), change, actor, data).await?;
     Ok(project(&parent, creation.as_ref()))
@@ -542,6 +758,7 @@ mod tests {
             sandbox_generation: 1,
             creates_sandbox: true,
             expected_workspace_id: None,
+            released_by_inventory: false,
             submission_state: submission_state.into(),
             operation_id: Some("operation".into()),
             cma_agent_id: None,

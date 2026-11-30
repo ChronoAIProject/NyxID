@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::{
     errors::{AppError, AppResult},
-    models::assistant_agent::{AssistantAgent, COLLECTION_NAME},
+    models::assistant_agent::AssistantAgent,
 };
 
 use super::{
@@ -111,6 +111,18 @@ pub async fn instructions(reader: &impl OrnnReader, agent: &AssistantAgent, gues
     if !enabled(agent, guest) {
         return String::new();
     }
+    instructions_by_pin(agent, |pin| Box::pin(skills::pinned_files(reader, pin))).await
+}
+
+pub(crate) async fn instructions_by_pin<'a>(
+    agent: &'a AssistantAgent,
+    mut load: impl FnMut(
+        &'a crate::models::catalog_skill_revision::SkillReference,
+    ) -> futures::future::BoxFuture<'a, AppResult<BTreeMap<String, Vec<u8>>>>,
+) -> String {
+    if !enabled(agent, false) {
+        return String::new();
+    }
     let mut remaining = MAX_PRELOAD_BYTES;
     let mut entries = Vec::new();
     for pin in agent.skills.iter().filter(|pin| !pin.disabled).take(16) {
@@ -123,7 +135,7 @@ pub async fn instructions(reader: &impl OrnnReader, agent: &AssistantAgent, gues
         };
         let result = async {
             validate_paths(&meta.preload_paths)?;
-            let files = skills::pinned_files(reader, pin).await?;
+            let files = load(pin).await?;
             selected_files(&files, &meta.preload_paths, remaining)
         }
         .await;
@@ -184,7 +196,7 @@ pub async fn set(
     let mut current_paths = current.preload_paths.clone();
     current_paths.sort();
     if paths == current_paths {
-        return Ok(agent.into());
+        return super::assistant_system_skills_service::response(db, actor, agent).await;
     }
     let other_bytes = agent
         .skill_metadata
@@ -220,11 +232,11 @@ pub async fn set(
     } else {
         vec![doc! {"skills_revision":selection.expected_revision}]
     };
-    let result = db.collection::<AssistantAgent>(COLLECTION_NAME).update_one(
+    let result = super::org_agent_service::update_maintained(db,actor,&agent,
         doc! {"_id":agent_id,"user_id":&agent.user_id,"destroyed_at":bson::Bson::Null,"$or":revisions},
         doc! {"$set":{"skill_metadata":bson::to_bson(&agent.skill_metadata).map_err(|_| invalid("Invalid skill metadata"))?,"skills_revision":revision,"updated_at":bson::DateTime::now()}},
     ).await?;
-    if result.matched_count != 1 {
+    if result.is_none() {
         return Err(AppError::Conflict(
             "Skills changed; reload the current revision".into(),
         ));
@@ -236,7 +248,7 @@ pub async fn set(
         Some(json!({"owner_id":agent.user_id,"agent_id":agent_id,"skill_id":skill_id,"revision":revision,"file_count":selection.paths.len(),"bytes":size})),
     ).await.ok();
     agent.skills_revision = revision;
-    Ok(agent.into())
+    super::assistant_system_skills_service::response(db, actor, agent).await
 }
 
 #[cfg(test)]
