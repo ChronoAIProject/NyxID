@@ -34,6 +34,7 @@ export function OrganizationAgentsSection({ section }: { readonly section?: stri
     const frame = requestAnimationFrame(() => {
       focused.current = true;
       heading.tabIndex = -1;
+      heading.classList.add("outline-none");
       heading.scrollIntoView?.({ block: "start" });
       heading.focus({ preventScroll: true });
     });

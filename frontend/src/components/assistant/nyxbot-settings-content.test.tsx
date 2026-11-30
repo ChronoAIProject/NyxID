@@ -938,9 +938,13 @@ it("warns below the live count and validates the organization ceiling", async ()
 });
 it("focuses the organization heading after a deep link renders", async () => {
   organizationFixtures();
+  await userEvent.setup().keyboard("{Enter}");
   renderPage("tasks/organizations");
   await screen.findByRole("spinbutton",{name:"Metacortex"});
-  await waitFor(() => expect(screen.getByRole("heading",{name:"Organization agents"})).toHaveFocus());
+  const heading=screen.getByRole("heading",{name:"Organization agents"});
+  await waitFor(() => expect(heading).toHaveFocus());
+  expect(heading).toHaveAttribute("tabindex", "-1");
+  expect(heading).toHaveClass("outline-none");
 });
 it("hides organization limits without memberships or the rollout flag", async () => {
   useAuthStore.getState().setUser({...useAuthStore.getState().user!,capabilities:{enabled_features:[FEATURE_FLAG.ORG_AGENTS]}});
