@@ -699,6 +699,9 @@ pub async fn delete_org_user(
     db.collection::<bson::Document>(crate::models::notification_channel::COLLECTION_NAME)
         .delete_many(doc! { "user_id": org_user_id })
         .await?;
+    db.collection::<bson::Document>(crate::models::assistant_settings::COLLECTION_NAME)
+        .delete_one(doc! {"_id":org_user_id})
+        .await?;
     // Cascade memberships
     crate::services::org_role_scope_service::delete_all_for_org(db, org_user_id).await?;
     crate::services::feature_flag_service::delete_all_for_org(db, org_user_id).await?;

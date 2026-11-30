@@ -9579,6 +9579,8 @@ rejected. Every read and preview uses the acting person's live source access.
 | `GET /api/v1/assistant/nyxagent/notifications` | Cursor-paged list, `limit` 1–50, `unread_only`, `pending_only`, comma-separated `kind` filter; returns previews, canonical links, `next_cursor` and server `as_of` fence |
 | `GET /api/v1/assistant/nyxagent/notifications/summary` | Unread and pending-decision counts plus bounded per-source markers |
 | `POST /api/v1/assistant/nyxagent/notifications/read` | Exactly one of `ids` (at most 100), `source: {type,id}`, or `all: true` with server `before` fence; idempotent |
+| `GET /api/v1/assistant/nyxagent/settings/organizations` | Active Admin/Member organization limits and live counts; [contract](chat/08-nyxagent-engine.md#organization-specialist-limits) |
+| `PUT /api/v1/assistant/nyxagent/settings/organizations/{org_id}` | Admin-only live-specialist cap; closed `{max_live_subagents}`; [contract](chat/08-nyxagent-engine.md#organization-specialist-limits) |
 | `GET /api/v1/assistant/nyxagent/settings` | Includes `notifications.push` preferences for all six kinds, default false |
 | `PUT /api/v1/assistant/nyxagent/settings` | Additively updates the complete `notifications: {push: {...}}` object |
 

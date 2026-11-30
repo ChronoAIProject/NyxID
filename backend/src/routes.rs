@@ -3209,6 +3209,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             delete(handlers::assistant_team::delete_memory),
         )
         .route(
+            "/nyxagent/settings/organizations",
+            get(handlers::assistant_team::get_organization_limits),
+        )
+        .route(
+            "/nyxagent/settings/organizations/{org_id}",
+            axum::routing::put(handlers::assistant_team::update_organization_limit),
+        )
+        .route(
             "/nyxagent/settings",
             get(handlers::assistant_team::get_settings)
                 .put(handlers::assistant_team::update_settings),

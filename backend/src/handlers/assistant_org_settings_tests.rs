@@ -1,0 +1,339 @@
+use super::*;
+use crate::{
+    services::{feature_flag_service as flags, org_agent_tests::Fixture},
+    test_utils::test_auth_user,
+};
+use mongodb::bson::{self, doc};
+
+async fn fixture(name: &str) -> Fixture {
+    let f = Fixture::new(name).await;
+    f.create().await;
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_settings::COLLECTION_NAME)
+        .delete_one(doc! {"_id":&f.org})
+        .await
+        .unwrap();
+    f
+}
+async fn put(
+    f: &Fixture,
+    actor: &str,
+    org: &str,
+    value: i32,
+) -> AppResult<Json<OrganizationLimitResponse>> {
+    update_organization_limit(
+        State(f.state.clone()),
+        test_auth_user(actor),
+        Path(org.into()),
+        Json(OrganizationLimitRequest {
+            max_live_subagents: value,
+        }),
+    )
+    .await
+}
+async fn get(f: &Fixture, actor: &str) -> AppResult<Json<OrganizationLimitsResponse>> {
+    get_organization_limits(State(f.state.clone()), test_auth_user(actor)).await
+}
+
+#[tokio::test]
+async fn organization_limits_permissions_validation_flags_and_human_auth() {
+    let f = fixture("organization_limits_permissions").await;
+    for (actor, edit) in [(&f.admin, true), (&f.member, false)] {
+        let Json(response) = get(&f, actor).await.unwrap();
+        assert_eq!(response.max_live_subagents_limit, 32);
+        assert_eq!(response.organizations.len(), 1);
+        let org = &response.organizations[0];
+        assert_eq!(org.org_id, f.org);
+        assert_eq!(org.name, "Agent Team");
+        assert_eq!(org.can_edit, edit);
+        assert_eq!(org.live_specialists, 1);
+        assert_eq!(org.max_live_subagents, 8);
+    }
+    for actor in [&f.viewer, &f.outsider] {
+        assert!(get(&f, actor).await.unwrap().0.organizations.is_empty());
+        let error = put(&f, actor, &f.org, 12).await.err().unwrap();
+        assert_eq!(error.status_code(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(
+        put(&f, &f.member, &f.org, 12)
+            .await
+            .err()
+            .unwrap()
+            .status_code(),
+        StatusCode::FORBIDDEN
+    );
+    for org in [
+        uuid::Uuid::new_v4().to_string(),
+        "org-agent-team".into(),
+        "not-a-uuid".into(),
+    ] {
+        assert_eq!(
+            put(&f, &f.admin, &org, 12)
+                .await
+                .err()
+                .unwrap()
+                .status_code(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    for value in [-1, 33] {
+        assert_eq!(
+            put(&f, &f.admin, &f.org, value)
+                .await
+                .err()
+                .unwrap()
+                .status_code(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(
+        serde_json::from_value::<OrganizationLimitRequest>(
+            json!({"max_live_subagents":12,"access_mode":"autopilot"})
+        )
+        .is_err()
+    );
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::user::COLLECTION_NAME)
+        .update_one(doc! {"_id":&f.org}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert_eq!(
+        put(&f, &f.admin, &f.org, 12)
+            .await
+            .err()
+            .unwrap()
+            .status_code(),
+        StatusCode::NOT_FOUND
+    );
+    for kind in ["third_party", "api_key"] {
+        let mut auth = test_auth_user(&f.admin);
+        if kind == "api_key" {
+            auth.auth_method = AuthMethod::ApiKey;
+        } else {
+            auth.oauth_client_id = Some("external".into());
+        }
+        assert!(
+            get_organization_limits(State(f.state.clone()), auth.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            update_organization_limit(
+                State(f.state.clone()),
+                auth,
+                Path(f.org.clone()),
+                Json(OrganizationLimitRequest {
+                    max_live_subagents: 12
+                })
+            )
+            .await
+            .is_err()
+        );
+    }
+    flags::set_platform_override(
+        &f.state.db,
+        "assistant:org-agents",
+        &flags::FlagTarget::Global,
+        false,
+        &f.admin,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        get(&f, &f.admin).await.err().unwrap().status_code(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        put(&f, &f.admin, &f.org, 12)
+            .await
+            .err()
+            .unwrap()
+            .status_code(),
+        StatusCode::BAD_REQUEST
+    );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn organization_limits_write_defaults_audit_creation_independence_and_deletion() {
+    let f = fixture("organization_limits_creation").await;
+    let Json(response) = put(&f, &f.admin, &f.org, 1).await.unwrap();
+    assert_eq!(response.max_live_subagents, 1);
+    let row = settings::get(&f.state.db, &f.org).await.unwrap();
+    let mut actual = bson::to_document(&row).unwrap();
+    let mut expected =
+        bson::to_document(&crate::models::assistant_settings::AssistantSettings::defaults(&f.org))
+            .unwrap();
+    for value in [&mut actual, &mut expected] {
+        value.remove("updated_at");
+        value.remove("max_live_subagents");
+    }
+    assert_eq!(actual, expected);
+    let audit_filter = doc! {"event_type":"assistant_org_settings_updated","user_id":&f.admin};
+    let audit = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME);
+    assert_eq!(
+        audit.count_documents(audit_filter.clone()).await.unwrap(),
+        1
+    );
+    put(&f, &f.admin, &f.org, 1).await.unwrap();
+    assert_eq!(audit.count_documents(audit_filter).await.unwrap(), 1);
+    let create = |name: &str, org: Option<&str>| {
+        serde_json::from_value::<CreateAgentRequest>(
+            json!({"name":name,"description":"A specialist","org":org}),
+        )
+        .unwrap()
+    };
+    let error = Box::pin(create_agent(
+        State(f.state.clone()),
+        test_auth_user(&f.admin),
+        Json(create("blocked", Some(&f.org))),
+    ))
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(error.status_code(), StatusCode::CONFLICT);
+    assert!(
+        error
+            .to_string()
+            .contains("Agent Team already has 1 live specialists")
+    );
+    let (payload, _) = limit_reached(&f.state, &f.member, &f.org, 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(payload["scope"], "organization");
+    assert_eq!(payload["live"], 1);
+    assert_eq!(
+        payload["organization"],
+        json!({"id":f.org,"name":"Agent Team"})
+    );
+    assert_eq!(payload["can_change_limit"], false);
+    assert_eq!(
+        payload["settings_url"],
+        format!(
+            "{}/assistant?panel=nyxbot&panelTab=tasks/organizations",
+            f.state.config.frontend_url.trim_end_matches('/')
+        )
+    );
+    assert_eq!(
+        limit_reached(&f.state, &f.admin, &f.org, 1, 1)
+            .await
+            .unwrap()
+            .0["can_change_limit"],
+        true
+    );
+    settings::update(
+        &f.state.db,
+        &f.admin,
+        settings::Update {
+            max_live_subagents: Some(0),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    put(&f, &f.admin, &f.org, 2).await.unwrap();
+    Box::pin(create_agent(
+        State(f.state.clone()),
+        test_auth_user(&f.admin),
+        Json(create("next", Some(&f.org))),
+    ))
+    .await
+    .unwrap();
+    let personal = Box::pin(create_agent(
+        State(f.state.clone()),
+        test_auth_user(&f.admin),
+        Json(create("personal", None)),
+    ))
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        personal
+            .to_string()
+            .contains("You already have 0 live specialists.")
+    );
+    let personal = limit_reached(&f.state, &f.admin, &f.admin, 0, 0)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(personal["scope"], "personal");
+    assert_eq!(
+        personal["settings_url"],
+        format!(
+            "{}/assistant?panel=nyxbot",
+            f.state.config.frontend_url.trim_end_matches('/')
+        )
+    );
+    assert!(personal.get("organization").is_none());
+    put(&f, &f.admin, &f.org, 0).await.unwrap();
+    settings::update(
+        &f.state.db,
+        &f.admin,
+        settings::Update {
+            max_live_subagents: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    Box::pin(create_agent(
+        State(f.state.clone()),
+        test_auth_user(&f.admin),
+        Json(create("personal", None)),
+    ))
+    .await
+    .unwrap();
+    assert!(
+        Box::pin(create_agent(
+            State(f.state.clone()),
+            test_auth_user(&f.admin),
+            Json(create("still-blocked", Some(&f.org)))
+        ))
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        get(&f, &f.admin).await.unwrap().0.organizations[0].live_specialists,
+        2
+    );
+    // Destroy the two org specialists before the existing deletion blocker allows erasure.
+    let agents = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME);
+    use futures::TryStreamExt;
+    let org_agents: Vec<bson::Document> = agents
+        .find(team::live_specialists_filter(&f.org))
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    for agent in org_agents {
+        team::destroy(&f.state.db, &f.admin, agent.get_str("_id").unwrap())
+            .await
+            .unwrap();
+    }
+    crate::services::org_service::delete_org_user(
+        &f.state.db,
+        &f.org,
+        &crate::services::audit_service::AuditActor::from_auth_user(&test_auth_user(&f.admin)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        f.state
+            .db
+            .collection::<bson::Document>(crate::models::assistant_settings::COLLECTION_NAME)
+            .find_one(doc! {"_id":&f.org})
+            .await
+            .unwrap()
+            .is_none()
+    );
+    f.state.db.drop().await.unwrap();
+}

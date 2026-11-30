@@ -1144,6 +1144,32 @@ the gateway's `replyToEvent` while the newest event reference is valid, or throu
 the relay reply API for direct channels. The gateway operator must register the
 `nyxbot` provider before Telegram channels can be created.
 
+## Organization specialist limits
+
+The personal live-specialist limit applies to personal specialists. Organization-owned
+specialists use the organization's own `assistant_settings.max_live_subagents`
+(default 8, range 0–32). NyxBot settings → Organization agents lists active Admin
+and Member organizations with their live counts and limits. Admins can edit; Members
+see read-only values; Viewers are excluded. Concurrency remains the acting person's
+setting. Lowering a cap never destroys specialists; creation waits until below it.
+
+The first-party human-only endpoints require the engine and `assistant:org-agents`
+flags. Listing batches organization and settings reads and aggregates live counts.
+PUT accepts only an organization UUID among active memberships: unavailable or
+Viewer access returns 404, Member access returns 403, invalid limits return 400.
+Changed limits append `assistant_org_settings_updated` with the person as actor
+and organization ID, old and new limits; unchanged values produce no audit.
+Organization deletion removes its settings row. Other org-row fields retain their defaults.
+
+Creation refusals identify personal or organization ownership. NyxBot's
+`limit_reached` result includes `limit`, `live`, `scope`, `can_change_limit`,
+`settings_url` and, for organizations, `organization: {id,name}`. It directs the
+person to reuse/destroy a specialist or open settings; Members ask an org Admin.
+`nyxid__settings_link` area `organization_agent_limits` returns
+`/assistant?panel=nyxbot&panelTab=tasks/organizations`. The web panel focuses the
+Organization agents heading after rendering; the create dialog shows counts and
+links at capacity, and workspace search exposes the same destination.
+
 ## Browser routes
 
 Paths below are relative to `/api/v1/assistant/nyxagent`.
@@ -1164,6 +1190,8 @@ Paths below are relative to `/api/v1/assistant/nyxagent`.
 | `PUT /agents/{id}/grants` | closed `{services,account_read,guest_access?,machines?,logins?}` (specialists; `guest_access` maps a granted service to `read`, `use` or `all`) | `{id,services,account_read}` |
 | `POST /agents/{id}/destroy` | no body; specialists only | `{id,destroyed_at}` |
 | `DELETE /agents/{id}/memory/{note_id}` | no body | 204 |
+| `GET /settings/organizations` | no body | `{organizations:[{org_id,name,slug,role,can_edit,live_specialists,max_live_subagents}],max_live_subagents_limit}` |
+| `PUT /settings/organizations/{org_id}` | closed `{max_live_subagents}` (0–32), organization Admin only | fresh organization limit entry |
 | `GET` / `PUT /settings` | `PUT`: closed, any of `{access_mode,skip_destructive_confirmation,max_live_subagents,max_concurrent_subagent_turns,max_group_handoffs,max_group_handoffs_per_hour,max_auto_continuations,specialist_access_requests,timezone,schedule_minimum_minutes,trigger_runs_per_hour,trigger_runs_per_day,notifications,voice}` | settings with limits |
 | `GET` / `POST /channels` | `POST`: closed `{bot_id,agent_id?}` | channel agents / `{channel_agent,link}` |
 | `PATCH` / `DELETE /channels/{id}` | `PATCH`: closed `{agent_id?,private_chats?,private_chat_posts?,apply_to_existing?}`, at least one of the first three | `{channel_agent_id,...}` with `agent,changed` for a relink and the saved access fields for an access change / `{disconnected,platform,gateway_released}` |
