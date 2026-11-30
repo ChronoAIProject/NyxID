@@ -922,7 +922,7 @@ export class NyxAgentHttpFixtures {
     if (live.length >= this.settings.max_live_subagents) {
       return failure(
         409,
-        `You already have ${String(this.settings.max_live_subagents)} live agents; destroy one or raise the limit in settings`,
+        `You already have ${String(this.settings.max_live_subagents)} live specialists. Destroy one, or raise your limit in NyxBot settings.`,
       );
     }
     const agent: AgentRecord = {
@@ -1592,6 +1592,13 @@ export class NyxAgentHttpFixtures {
           .map((row) => this.view(row)),
         next_cursor: null,
       });
+    }
+    // This personal-only fixture has no organization memberships or org agents.
+    if (url.pathname === `${ROOT}/settings/organizations` && method === "GET") {
+      return json({organizations:[],max_live_subagents_limit:LIMITS.max_live_subagents_limit});
+    }
+    if (url.pathname.startsWith(`${ROOT}/settings/organizations/`) && method === "PUT") {
+      return failure(404,"Organization not found");
     }
     if (url.pathname === `${ROOT}/settings`) {
       if (method === "PUT") {

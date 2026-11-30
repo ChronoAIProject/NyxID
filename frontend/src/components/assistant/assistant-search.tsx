@@ -113,6 +113,7 @@ interface Entry {
 function SearchCommand({ onDone }: { readonly onDone: () => void }) {
   useUiTranslation();
   const cmaEnabled = useFeature(FEATURE_FLAG.ASSISTANT_CMA_SANDBOXES);
+  const orgAgentsEnabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
   const [query, setQuery] = useState("");
   const typing = query.trim().length > 0;
   const navigate = useNavigate();
@@ -211,6 +212,9 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
     })),
     ...(nyxagentEnabled
       ? [{ id: "nyxbot", label: "NyxBot settings", icon: Settings2, keywords: ["access mode", "channels", "bots"], run: () => panel("nyxbot") }]
+      : []),
+    ...(nyxagentEnabled && orgAgentsEnabled
+      ? [{id:"organization-agent-limits",label:"Organization agent limits",icon:Settings2,keywords:["organization","specialists","limit","live specialists"],run:() => panel("nyxbot",{panelTab:"tasks/organizations"})}]
       : []),
     ...(billingAvailable
       ? [

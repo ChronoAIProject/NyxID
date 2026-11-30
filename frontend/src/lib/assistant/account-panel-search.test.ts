@@ -26,3 +26,10 @@ describe("account panel search", () => {
     expect(parseAssistantSearch({ c: "chat", draft: true, agent: "agent", g: "group", mock: 1, panel: "nyxbot" })).toEqual({ c: "chat", draft: true, agent: "agent", g: "group", mock: 1, panel: "nyxbot" });
   });
 });
+
+it("accepts exactly the organization limits section in NyxBot settings", () => {
+  expect(parseAccountPanelSearch({panel:"nyxbot",panelTab:"tasks/organizations"})).toEqual({panel:"nyxbot",panelTab:"tasks/organizations"});
+  for (const panelTab of ["tasks", "organizations", "tasks/organizations/extra", ["tasks/organizations"],undefined]) {
+    expect(parseAccountPanelSearch({panel:"nyxbot",panelTab})).toEqual({panel:"nyxbot"});
+  }
+});

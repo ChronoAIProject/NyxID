@@ -5,6 +5,7 @@ import { FormViewport } from "@/components/ui/form-viewport";
 import { describeChanges, labelValue } from "@/lib/grouped-form-changes";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
+import { OrganizationAgentsSection } from "./nyxbot-organization-limits";
 import { ChannelAdapterBindings } from "./channel-adapter-bindings";
 import { AutomationPreferences } from "./automation-preferences";
 import { NotificationPreferences } from "./notification-preferences";
@@ -71,7 +72,7 @@ const SETTINGS_LABELS = {
   max_group_handoffs_per_hour: "Group hand-offs per hour",
 } as const;
 
-export function NyxBotSettingsContent() {
+export function NyxBotSettingsContent({section}: {readonly section?: string} = {}) {
   useUiTranslation();
   const settings = useNyxBotSettings();
   const adaptersEnabled = useAuthStore(s=>userHasFeature(s.user,FEATURE_FLAG.NYXBOT_ADAPTERS));
@@ -94,7 +95,7 @@ export function NyxBotSettingsContent() {
             }
           />
         ) : (
-          <SettingsForm settings={settings.data} />
+          <SettingsForm settings={settings.data} section={section} />
         )}
         <AutomationPreferences />
         <NotificationPreferences />
@@ -124,7 +125,7 @@ function formValues(settings: NyxAgentSettings): NyxAgentSettingsForm {
   };
 }
 
-function SettingsForm({ settings }: { readonly settings: NyxAgentSettings }) {
+function SettingsForm({ settings, section }: { readonly settings: NyxAgentSettings; readonly section?: string }) {
   useUiTranslation();
   const update = useUpdateNyxBotSettings();
   const systemSkillsEnabled = useAuthStore((s) =>
@@ -178,11 +179,10 @@ function SettingsForm({ settings }: { readonly settings: NyxAgentSettings }) {
 
   return (
     <Form {...form}>
-      <form
+      <div
+        role="form"
         aria-label={translateUi("NyxBot preferences")}
         // Limits are validated by the schema so messages match the rest of the form.
-        noValidate
-        onSubmit={form.handleSubmit(save)}
         className="space-y-6"
       >
         <GroupedList title={translateUi("General")}>
@@ -242,7 +242,7 @@ function SettingsForm({ settings }: { readonly settings: NyxAgentSettings }) {
                 label: SETTINGS_LABELS.max_live_subagents,
                 min: 0,
                 max: settings.max_live_subagents_limit,
-                description: `0–${settings.max_live_subagents_limit} · 0 stops new specialists`,
+                description: translateUi("For your personal specialists. 0 stops new specialists."),
               },
               {
                 name: "max_concurrent_subagent_turns",
@@ -302,6 +302,7 @@ function SettingsForm({ settings }: { readonly settings: NyxAgentSettings }) {
             />
           ))}
         </GroupedList>
+        <OrganizationAgentsSection section={section} />
         {systemSkillsEnabled && (
         <GroupedList title={translateUi("Built-in skills")}>
           <FormField
@@ -382,7 +383,7 @@ function SettingsForm({ settings }: { readonly settings: NyxAgentSettings }) {
           }}
           saveLabel={translateUi("Save settings")}
         />
-      </form>
+      </div>
     </Form>
   );
 }

@@ -25,6 +25,8 @@ import {
   nyxAgentConversationSchema,
   nyxAgentModelSchema,
   nyxAgentSettingsSchema,
+  nyxBotOrgLimitSchema,
+  nyxBotOrgLimitsSchema,
   type AssistantAgentCreate,
   type AssistantAgentUpdate,
   type AssistantAgentGrantsRequest,
@@ -125,6 +127,14 @@ export const nyxBotApi = {
         body: { model },
       }),
     );
+  },
+  async organizationLimits() {
+    return nyxBotOrgLimitsSchema.parse(await assistantJson(`${ROOT}/settings/organizations`));
+  },
+  async updateOrganizationLimit(orgId: string, max_live_subagents: number) {
+    return nyxBotOrgLimitSchema.parse(await assistantJson(`${ROOT}/settings/organizations/${encodeURIComponent(orgId)}`, {
+      method:"PUT", body:{max_live_subagents},
+    }));
   },
   async settings() {
     return nyxAgentSettingsSchema.parse(await assistantJson(`${ROOT}/settings`));

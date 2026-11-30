@@ -41,7 +41,9 @@ export function parseAccountPanelSearch(search: Record<string, unknown>): Accoun
       panelTab: parseTab(tab, SETTINGS_TABS, SETTINGS_TAB_DEFAULT),
     } : {}) };
   }
-  if (search.panel === "nyxbot") return { panel: "nyxbot" };
+  if (search.panel === "nyxbot") return { panel: "nyxbot",
+    ...(search.panelTab === "tasks/organizations" ? {panelTab:"tasks/organizations"} : {}),
+  };
   if (search.panel === "notifications") {
     const filter = notificationFilter(search.panelTab);
     return { panel: "notifications", ...(filter && filter !== "all" ? { panelTab: filter } : {}) };

@@ -88,3 +88,8 @@ it("classifies only same-origin account links with panel-owned query keys", () =
     expect(assistantModalLinkTarget(href, ORIGIN)).toBeNull();
   }
 });
+
+it("carries only the allowed organization-limits panel section into chat navigation", () => {
+  expect(assistantModalLinkTarget("/assistant?panel=nyxbot&panelTab=tasks/organizations",ORIGIN)).toMatchObject({kind:"account-panel",panel:"nyxbot",params:{panelTab:"tasks/organizations"}});
+  expect(assistantModalLinkTarget("/assistant?panel=nyxbot&panelTab=invalid",ORIGIN)).toMatchObject({kind:"account-panel",panel:"nyxbot",params:{}});
+});

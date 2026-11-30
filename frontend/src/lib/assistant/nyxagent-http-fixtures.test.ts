@@ -383,3 +383,8 @@ describe("built-in skills HTTP fixtures", () => {
     }
   });
 });
+
+it("serves empty organization limits and refuses organization writes without fixture membership", async () => {
+  expect(await call("GET","/settings/organizations")).toEqual({status:200,body:{organizations:[],max_live_subagents_limit:32}});
+  expect((await call("PUT","/settings/organizations/11111111-1111-4111-8111-111111111111",{max_live_subagents:12})).status).toBe(404);
+});

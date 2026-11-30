@@ -20,6 +20,10 @@ vi.mock("@/hooks/use-agent-grant-services", () => ({
 vi.mock("@/hooks/use-nodes", () => ({ useNodes: () => ({ data: [{ id: "machine-1", name: "Workspace VM", machine: { shell: true } }] }) }));
 vi.mock("@/hooks/use-saved-logins", () => ({ useSavedLogins: () => ({ data: [{ id: "login-1", label: "GitHub website" }] }) }));
 
+const openLimitPanel = vi.fn();
+vi.mock("@/hooks/use-account-panel", () => ({useAccountPanel:() => ({open:openLimitPanel})}));
+let personalLimit = 8;
+let orgLimit: {org_id:string;name:string;slug:string;role:"admin"|"member";can_edit:boolean;live_specialists:number;max_live_subagents:number} | undefined;
 let orgEnabled = false;
 vi.mock("@/hooks/use-feature-flag", () => ({ useFeature: () => orgEnabled }));
 vi.mock("@/hooks/use-orgs", () => ({
@@ -61,6 +65,9 @@ beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   posts = [];
   orgEnabled = false;
+  personalLimit = 8;
+  orgLimit = undefined;
+  openLimitPanel.mockClear();
   respond = () =>
     new Response(JSON.stringify({ id: "agent-new", name: "researcher", home_conversation_id: home }), {
       status: 201,
@@ -70,7 +77,8 @@ beforeEach(() => {
       posts.push(JSON.parse(String(init.body)));
       return respond();
     }
-    return new Response(JSON.stringify({ agents: [], limits: {} }));
+    if (endpoint === "/assistant/nyxagent/settings/organizations") return new Response(JSON.stringify({organizations:orgLimit ? [orgLimit] : [],max_live_subagents_limit:32}));
+    return new Response(JSON.stringify({ agents: [], limits: {skip_destructive_confirmation:false,max_live_subagents:personalLimit,max_concurrent_subagent_turns:3,max_live_subagents_limit:32,max_concurrent_subagent_turns_limit:8} }));
   };
 });
 
@@ -81,12 +89,12 @@ afterEach(() => {
   useAuthStore.getState().setUser(null);
 });
 
-function renderDialog() {
+function renderDialog(owner: "personal" | "org" = "personal") {
   const onCreated = vi.fn();
   const onClose = vi.fn();
   render(
     <QueryClientProvider client={client}>
-      <OverlayLayer layer={ASSISTANT_OVERLAY_BASE}><NewAgentDialog onClose={onClose} onCreated={onCreated} /></OverlayLayer>
+      <OverlayLayer layer={ASSISTANT_OVERLAY_BASE}><NewAgentDialog owner={owner} onClose={onClose} onCreated={onCreated} /></OverlayLayer>
     </QueryClientProvider>,
   );
   return { onCreated, onClose, user: userEvent.setup() };
@@ -265,4 +273,35 @@ it("opens Ownership above the assistant dialog and preserves keyboard selection"
   expect(dialog).not.toContainElement(menu);
   await user.click(screen.getByRole("option", { name: "Team" }));
   expect(screen.getByRole("combobox", { name: "Ownership" })).toHaveTextContent("Team");
+});
+
+it.each([true,false])("prevents organization creation at capacity and offers the appropriate limit action (admin=%s)", async (admin) => {
+  orgEnabled = true;
+  orgLimit = {org_id:"org-team",name:"Team",slug:"team",role:admin ? "admin" : "member",can_edit:admin,live_specialists:8,max_live_subagents:8};
+  const {user,onClose} = renderDialog("org");
+  expect(await screen.findByText("8 of 8 live specialists")).toBeVisible();
+  await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
+  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
+  expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
+  if (admin) {
+    await user.click(screen.getByRole("button",{name:"Change limit"}));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(openLimitPanel).toHaveBeenCalledWith("nyxbot",{panelTab:"tasks/organizations"});
+  } else {
+    expect(screen.getByText("Ask an organization admin to raise it.")).toBeVisible();
+    expect(screen.queryByRole("button",{name:"Change limit"})).not.toBeInTheDocument();
+  }
+  expect(posts).toEqual([]);
+});
+it("prevents personal creation at capacity and opens personal NyxBot settings", async () => {
+  personalLimit = 0;
+  const {user,onClose} = renderDialog();
+  expect(await screen.findByText("0 of 0 live specialists")).toBeVisible();
+  await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
+  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
+  expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
+  await user.click(screen.getByRole("button",{name:"Change limit"}));
+  expect(onClose).toHaveBeenCalledOnce();
+  expect(openLimitPanel).toHaveBeenCalledWith("nyxbot",{});
+  expect(posts).toEqual([]);
 });

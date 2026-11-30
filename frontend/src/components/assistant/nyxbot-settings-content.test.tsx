@@ -62,6 +62,7 @@ const json = (value: unknown, status = 200) =>
     headers: { "content-type": "application/json" },
   });
 
+let organizations: {org_id:string;name:string;slug:string;role:"admin"|"member";can_edit:boolean;live_specialists:number;max_live_subagents:number}[];
 let settingsRead: "ready" | "pending" | "error";
 let saveError: boolean;
 let settings: Record<string, unknown>;
@@ -119,6 +120,7 @@ beforeEach(() => {
   });
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   writes = [];
+  organizations = [];
   settingsRead = "ready";
   saveError = false;
   settings = {
@@ -171,6 +173,13 @@ beforeEach(() => {
     const method = init.method ?? "GET";
     const body = init.body ? (JSON.parse(String(init.body)) as unknown) : null;
     if (method !== "GET") writes.push({ method, endpoint, body });
+    if (endpoint === "/assistant/nyxagent/settings/organizations") return json({organizations,max_live_subagents_limit:32});
+    const orgPut = /^\/assistant\/nyxagent\/settings\/organizations\/(.+)$/.exec(endpoint);
+    if (orgPut && method === "PUT") {
+      const org = organizations.find((entry) => entry.org_id === orgPut[1])!;
+      Object.assign(org,body);
+      return json(org);
+    }
     if (endpoint.startsWith("/assistant/nyxagent/agents")) {
       return json({
         agents: [
@@ -284,7 +293,7 @@ afterEach(() => {
   useAuthStore.getState().setUser(null);
 });
 
-function renderPage() {
+function renderPage(section?:string) {
   render(
     <QueryClientProvider client={client}>
       <Dialog open>
@@ -292,7 +301,7 @@ function renderPage() {
           <DialogTitle>NyxBot settings</DialogTitle>
           <DialogDescription>All agents</DialogDescription>
           <DialogBody>
-            <NyxBotSettingsContent />
+            <NyxBotSettingsContent section={section} />
           </DialogBody>
         </DialogContent>
       </Dialog>
@@ -880,4 +889,53 @@ it("gates built-in specialist settings and saves only the selected mode", async 
       ),
     ).toBe(true),
   );
+});
+
+function organizationFixtures() {
+  organizations = [
+    {org_id:"org-admin",name:"Metacortex",slug:"metacortex",role:"admin",can_edit:true,live_specialists:8,max_live_subagents:8},
+    {org_id:"org-other",name:"Other team",slug:"other",role:"admin",can_edit:true,live_specialists:2,max_live_subagents:8},
+    {org_id:"org-member",name:"Member team",slug:"member",role:"member",can_edit:false,live_specialists:3,max_live_subagents:8},
+  ];
+  useAuthStore.getState().setUser({...useAuthStore.getState().user!, capabilities:{enabled_features:[FEATURE_FLAG.ORG_AGENTS]}});
+}
+it("edits only the changed organization's limit through the shared save bar and keeps member limits read-only", async () => {
+  organizationFixtures();
+  const user = renderPage();
+  const field = await screen.findByRole("spinbutton", {name:"Metacortex"});
+  expect(screen.queryByRole("spinbutton",{name:"Member team"})).not.toBeInTheDocument();
+  expect(screen.getByText("Only organization admins can change this.")).toBeVisible();
+  expect(screen.getByText("3 of 8 live specialists")).toBeVisible();
+  fireEvent.change(field,{target:{value:"12"}});
+  await user.click(screen.getByRole("button",{name:"Save changes"}));
+  await confirmChanges();
+  await waitFor(() => expect(writes).toEqual([{method:"PUT",endpoint:"/assistant/nyxagent/settings/organizations/org-admin",body:{max_live_subagents:12}}]));
+  expect([...document.forms].every((form) => !form.parentElement?.closest("form"))).toBe(true);
+});
+it("warns below the live count and validates the organization ceiling", async () => {
+  organizationFixtures();
+  const user = renderPage();
+  const field = await screen.findByRole("spinbutton",{name:"Metacortex"});
+  fireEvent.change(field,{target:{value:"4"}});
+  expect(screen.getByText("Existing specialists are kept; new ones can't be created until fewer than 4 are live.")).toBeVisible();
+  fireEvent.change(field,{target:{value:"33"}});
+  await user.click(screen.getByRole("button",{name:"Save changes"}));
+  await confirmChanges();
+  expect(await screen.findByText("Must be at most 32")).toBeVisible();
+  expect(writes).toEqual([]);
+});
+it("focuses the organization heading after a deep link renders", async () => {
+  organizationFixtures();
+  renderPage("tasks/organizations");
+  await screen.findByRole("spinbutton",{name:"Metacortex"});
+  await waitFor(() => expect(screen.getByRole("heading",{name:"Organization agents"})).toHaveFocus());
+});
+it("hides organization limits without memberships or the rollout flag", async () => {
+  useAuthStore.getState().setUser({...useAuthStore.getState().user!,capabilities:{enabled_features:[FEATURE_FLAG.ORG_AGENTS]}});
+  renderPage("tasks/organizations");
+  await screen.findByRole("spinbutton",{name:"Live specialists"});
+  await waitFor(() => expect(screen.queryByText("Loading organization limits...")).not.toBeInTheDocument());
+  expect(screen.queryByRole("heading",{name:"Organization agents"})).not.toBeInTheDocument();
+  act(() => {organizationFixtures();useAuthStore.getState().setUser({...useAuthStore.getState().user!,capabilities:{enabled_features:[]}});});
+  expect(screen.queryByRole("heading",{name:"Organization agents"})).not.toBeInTheDocument();
 });

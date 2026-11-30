@@ -56,7 +56,9 @@ import { GroupedDialogActions } from "@/components/ui/grouped-form";
 import { Switch } from "@/components/ui/switch";
 import { MachineGrantPicker } from "./machine-grant-picker";
 import { useAgentGrantServices } from "@/hooks/use-agent-grant-services";
-import { useCreateNyxBotAgent } from "@/hooks/use-nyxbot-agents";
+import { useCreateNyxBotAgent, useNyxBotAgents, useNyxBotOrgLimits } from "@/hooks/use-nyxbot-agents";
+import { useAuthStore } from "@/stores/auth-store";
+import { useAccountPanel } from "@/hooks/use-account-panel";
 import {
   ASSISTANT_AGENT_DISPLAY_NAME_MAX,
   ASSISTANT_AGENT_PERSONA_MAX,
@@ -268,6 +270,14 @@ function AgentOwnerPicker({
   );
 }
 
+function ChangeLimitAction({organization,onClose}: {readonly organization:boolean;readonly onClose:()=>void}) {
+  const panel = useAccountPanel();
+  return <Button type="button" variant="ghost" onClick={() => {
+    onClose();
+    void panel.open("nyxbot", organization ? {panelTab:"tasks/organizations"} : {});
+  }}>{translateUi("Change limit")}</Button>;
+}
+
 /** Create a specialist: its name, role and starting grants. */
 export function NewAgentDialog({
   owner = "personal",
@@ -284,6 +294,7 @@ export function NewAgentDialog({
 }) {
   useUiTranslation();
   const create = useCreateNyxBotAgent();
+  const actorId = useAuthStore((state) => state.user?.id);
   const orgAgentsEnabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
   const form = useAppForm<AssistantAgentCreate>({
     mode: "onChange",
@@ -299,6 +310,14 @@ export function NewAgentDialog({
   });
   const [error, setError] = useState<string>();
   const org = form.watch("org");
+  const agents = useNyxBotAgents();
+  const orgLimits = useNyxBotOrgLimits(orgAgentsEnabled);
+  const selectedLimit = orgLimits.data?.organizations.find((entry) => entry.org_id === org);
+  const personalLive = agents.data?.agents.filter((agent) => agent.kind === "specialist" && !agent.destroyed_at && agent.owner_kind !== "org" && (!agent.owner_id || agent.owner_id === actorId)).length;
+  const live = org ? selectedLimit?.live_specialists : personalLive;
+  const limit = org ? selectedLimit?.max_live_subagents : agents.data?.limits.max_live_subagents;
+  const atLimit = live !== undefined && limit !== undefined && live >= limit;
+
   const firstOrg = useWritableOrgs()[0]?.id;
   // Organizations may still be loading when the dialog opens; preselect once known.
   useEffect(() => {
@@ -307,6 +326,7 @@ export function NewAgentDialog({
   }, [firstOrg, form, orgAgentsEnabled, owner]);
 
   async function submit(values: AssistantAgentCreate) {
+    if (atLimit) return;
     setError(undefined);
     try {
       const created = await create.mutateAsync(values);
@@ -349,6 +369,15 @@ export function NewAgentDialog({
                   <GroupedFooter>{translateUi("Organization agents are not enabled yet.")}</GroupedFooter>
                 </GroupedList>
               )}
+              {live !== undefined && limit !== undefined && <GroupedList title={translateUi("Live specialists")}>
+                <GroupedRow title={translateUi("{{live}} of {{limit}} live specialists", {live,limit})} />
+                {atLimit && <GroupedFooter><div role="alert" className="space-y-1 text-warning">
+                  <p>{translateUi("The live-specialist limit has been reached. Reuse or destroy a specialist, or raise the limit.")}</p>
+                  {org && !selectedLimit?.can_edit
+                    ? <p>{translateUi("Ask an organization admin to raise it.")}</p>
+                    : <ChangeLimitAction organization={Boolean(org)} onClose={() => {flushSync(() => form.reset());onClose();}} />}
+                </div></GroupedFooter>}
+              </GroupedList>}
               <GroupedList title={translateUi("Profile")}>
                 <FormField
                   control={form.control}
@@ -504,7 +533,7 @@ export function NewAgentDialog({
               label={translateUi("new agent")}
               dirty={form.formState.isDirty}
               pending={create.isPending}
-              disabled={!form.formState.isValid}
+              disabled={!form.formState.isValid || atLimit}
               save={form.handleSubmit(submit)}
               discard={() => {
                 form.reset();

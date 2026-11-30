@@ -1095,3 +1095,22 @@ export const nyxAgentChannelThreadListSchema = z.object({
   threads: z.array(nyxAgentChannelThreadSchema), next_cursor: z.string().nullable(),
 });
 export const nyxAgentChannelThreadStoppedSchema = z.object({ thread: nyxAgentChannelThreadSchema });
+
+/** Organization settings expose only the organization-owned live-specialist cap. */
+export const nyxBotOrgLimitSchema = z.object({
+  org_id: z.string(), name: z.string(), slug: z.string(),
+  role: z.enum(["admin", "member"]), can_edit: z.boolean(),
+  live_specialists: z.number().int().nonnegative(),
+  max_live_subagents: z.number().int().min(0).max(32),
+});
+export const nyxBotOrgLimitsSchema = z.object({
+  organizations: z.array(nyxBotOrgLimitSchema),
+  max_live_subagents_limit: z.number().int().min(0).max(32),
+});
+export function nyxBotOrgLimitFormSchema(ceiling: number) {
+  return z.object({max_live_subagents: z.number({error:"Enter a whole number"})
+    .int("Enter a whole number").min(0,"Must be at least 0")
+    .max(ceiling, `Must be at most ${String(ceiling)}`)});
+}
+export type NyxBotOrgLimit = z.infer<typeof nyxBotOrgLimitSchema>;
+export type NyxBotOrgLimits = z.infer<typeof nyxBotOrgLimitsSchema>;

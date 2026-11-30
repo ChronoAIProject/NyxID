@@ -39,6 +39,7 @@ export const nyxBotQueryKeys = {
     agentId === undefined
       ? (["assistant", "nyxagent", userId, "threads"] as const)
       : (["assistant", "nyxagent", userId, "threads", agentId] as const),
+  orgLimits: (userId: string | undefined) => ["assistant", "nyxagent", userId, "organization-limits"] as const,
   settings: (userId: string | undefined) =>
     ["assistant", "nyxagent", userId, "settings"] as const,
   models: (userId: string | undefined) => ["assistant", "nyxagent", userId, "models"] as const,
@@ -112,6 +113,7 @@ function useAgentsMutation<TVariables, TResult>(
     onSettled: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: nyxBotQueryKeys.agents(userId) }),
+        queryClient.invalidateQueries({ queryKey: nyxBotQueryKeys.orgLimits(userId) }),
         queryClient.invalidateQueries({ queryKey: nyxBotQueryKeys.guestReadiness(userId) }),
         ...(alsoChannels
           ? [queryClient.invalidateQueries({ queryKey: nyxBotQueryKeys.channels(userId) })]
@@ -429,4 +431,26 @@ export function useChangeNyxAgentModel() {
 
 export function usePreviewOrgChannel() {
   return useMutation({ mutationFn: ({ botId, agentId, channelId }: { botId: string; agentId: string; channelId?: string }) => nyxBotApi.previewChannel(botId, agentId, channelId) });
+}
+
+export function useNyxBotOrgLimits(enabled: boolean) {
+  const userId = useAuthStore((s) => s.user?.id);
+  return useQuery({queryKey:nyxBotQueryKeys.orgLimits(userId), queryFn:nyxBotApi.organizationLimits,
+    enabled:enabled && Boolean(userId), retry:false});
+}
+export function useUpdateNyxBotOrgLimit() {
+  const userId = useAuthStore((s) => s.user?.id);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn:({orgId, max_live_subagents}:{orgId:string;max_live_subagents:number}) =>
+      nyxBotApi.updateOrganizationLimit(orgId, max_live_subagents),
+    onSuccess: async (entry) => {
+      client.setQueryData<import("@/schemas/assistant-nyxagent").NyxBotOrgLimits>(nyxBotQueryKeys.orgLimits(userId), (current) =>
+        current ? {...current, organizations:current.organizations.map((org) => org.org_id === entry.org_id ? entry : org)} : current);
+      await Promise.all([
+        client.invalidateQueries({queryKey:nyxBotQueryKeys.orgLimits(userId)}),
+        client.invalidateQueries({queryKey:nyxBotQueryKeys.agents(userId)}),
+      ]);
+    },
+  });
 }
