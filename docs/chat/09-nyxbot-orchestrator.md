@@ -292,12 +292,7 @@ event turns per owner per hour and 3 consecutive event turns per NyxBot thread
 without a user message. Specialist and event turns share an owner pool of
 `max_concurrent_subagent_turns` (default 3, at most 8; NyxBot gets one extra
 slot); live specialists are capped by `max_live_subagents` (default 8, at most
-32). Organization-owned specialists use their organization's own
-`assistant_settings.max_live_subagents` (default 8, at most 32). Organization
-Admins change this cap in NyxBot settings → Organization agents; Members see
-it read-only. Lowering the cap keeps existing specialists and refuses creation
-until the live count is below the cap. Concurrent-turn pools remain keyed on the
-acting person and use that person's `max_concurrent_subagent_turns`. A
+32). Organization-owned specialists use [their organization's cap](../ORG_AGENTS.md#specialist-limits). A
 background task runs every 15 seconds: it resolves watches (§9a) and retries
 deferred wake-ups and waiting group members.
 
