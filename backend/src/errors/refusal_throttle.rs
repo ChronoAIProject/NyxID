@@ -147,6 +147,7 @@ impl AppError {
             | Self::NodeCredentialDestinationMismatch
             | Self::NodeHttpSignatureUnsupported
             | Self::WorkspaceDestinationsNotActivated
+            | Self::LarkTransferUnavailable
             | Self::WsProxyDownstream(_)
             | Self::ClientDisconnected
             | Self::PendingCredentialPubkeyAwaiting(_)
@@ -334,6 +335,7 @@ mod tests {
             AppError::NodeHttpSignatureUnsupported,
             AppError::NodeCredentialDestinationMismatch,
             AppError::WorkspaceDestinationsNotActivated,
+            AppError::LarkTransferUnavailable,
             AppError::WsProxyDownstream("synthetic".into()),
             AppError::ClientDisconnected,
             AppError::PendingCredentialPubkeyAwaiting("synthetic".into()),

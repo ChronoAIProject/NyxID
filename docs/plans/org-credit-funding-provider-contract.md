@@ -27,7 +27,7 @@ provider-granted destination transactions preserve purchase provenance/expiry
 and reporting without an explicit, verified contract.
 
 The overlay preserves ownership, accounting, tax, invoices, expiry and recovery.
-NyxID refuses purchased transfers with code 13500 when the provider capability
+NyxID refuses purchased transfers with code 13600 when the provider capability
 is disabled or unavailable.
 
 ## Atomic provider extension

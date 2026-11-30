@@ -916,7 +916,9 @@ expiration and issuer reclaim cascade to transferred children, including when
 the parent has no remaining balance.
 
 Purchased transfers require the versioned Lago atomic wallet transfer and
-targeted expiry extension. The immutable operation is held in both NyxID
+targeted expiry extension. An unavailable or unsupported atomic capability
+returns HTTP 501, `credit_transfer_unsupported` (code `13600`).
+The immutable operation is held in both NyxID
 wallets before dispatch. Source availability subtracts the transfer hold.
 Completion posts a balanced wallet-to-wallet journal movement and preserves
 each purchase fragment's settlement date. Provider snapshots are fenced while

@@ -663,6 +663,9 @@ pub struct AppConfig {
     // Proxy streaming
     /// Maximum request body size for proxy routes in bytes (default: 100 MB)
     pub proxy_max_body_size: usize,
+    /// Only acknowledges drain of older, unreleased archive draft writers.
+    /// An empty/new ledger requires no acknowledgement.
+    pub zoho_lark_transfer_prerelease_drained: bool,
     /// Maximum request body size for LLM gateway routes in bytes (default: 10 MiB)
     pub llm_max_body_size: usize,
     /// Idle timeout for proxy streaming responses in seconds (default: 60).
@@ -1717,6 +1720,10 @@ impl AppConfig {
                 .ok()
                 .map(|v| v != "false" && v != "0")
                 .unwrap_or(true),
+            zoho_lark_transfer_prerelease_drained: parse_bool_env(
+                "ZOHO_LARK_TRANSFER_PRERELEASE_DRAINED",
+                false,
+            ),
             proxy_max_body_size: env::var("PROXY_MAX_BODY_SIZE")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -2446,6 +2453,7 @@ mod tests {
             node_max_ws_connections: 100,
             node_max_stream_duration_secs: 300,
             node_hmac_signing_enabled: true,
+            zoho_lark_transfer_prerelease_drained: false,
             proxy_max_body_size: 100 * 1024 * 1024,
             llm_max_body_size: 10 * 1024 * 1024,
             proxy_stream_idle_timeout_secs: 60,

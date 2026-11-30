@@ -1440,6 +1440,7 @@ pub struct ContextResponse {
     pub conversation_id: String,
     pub agent_id: Option<String>,
     pub binding_state: &'static str,
+    pub session_input_chars: Option<u32>,
     pub reset_reason: Option<String>,
     pub reset_at: Option<DateTime<Utc>>,
     pub active_turn_id: Option<String>,
@@ -1495,6 +1496,14 @@ impl From<engine::CheckpointSummary> for ContextResponse {
             conversation_id: summary.conversation.id,
             agent_id: summary.conversation.agent_id,
             binding_state: summary.binding_state,
+            session_input_chars: match summary.conversation.nyxagent_session_id.as_ref() {
+                None => Some(0),
+                Some(session) => summary
+                    .conversation
+                    .nyxagent_instruction_binding
+                    .filter(|binding| &binding.session_id == session)
+                    .and_then(|binding| binding.session_input_chars),
+            },
             reset_reason: summary.conversation.context_reset_reason,
             reset_at: summary.conversation.context_reset_at,
             pending_actions: summary.pending_actions,
@@ -1686,7 +1695,11 @@ pub struct AcknowledgementResponse {
 impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
     for AcknowledgementResponse
 {
-    fn from(row: crate::models::assistant_acknowledgement::AssistantAcknowledgement) -> Self {
+    fn from(mut row: crate::models::assistant_acknowledgement::AssistantAcknowledgement) -> Self {
+        let mandatory = acknowledgements::mandatory_confirmation(&row);
+        if let Some(confirmation) = &mut row.confirmation {
+            confirmation.mandatory = mandatory;
+        }
         let status = acknowledgements::presentation_status(&row).to_owned();
         Self {
             review_path: crate::services::assistant_links::AssistantPage::ReviewCard { conversation: &row.conversation_id, card: &row.id }.path(),
@@ -1738,11 +1751,30 @@ pub async fn decide_acknowledgement(
     engine::require_public_conversation(&id)?;
     let user = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user).await?;
-    if let Some(card) = state.db.collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
-        .find_one(doc! {"_id":&ack_id,"user_id":&user,"conversation_id":&id,"authored_skill":{"$ne":bson::Bson::Null}}).await? {
-        super::login_client_context::require_first_party_human(&auth)?;
-        let card = Box::pin(super::assistant_agent_learning::decide_authored_with_scope(&state, &auth, card, matches!(body.decision, Decision::Allow), body.accept_reduced_scope)).await?;
-        return Ok(Json(card.into()));
+    if let Some(card) = state
+        .db
+        .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+        )
+        .find_one(doc! {"_id":&ack_id,"user_id":&user,"conversation_id":&id})
+        .await?
+    {
+        if card.authored_skill.is_some()
+            || acknowledgements::mandatory_confirmation(&card).is_some()
+        {
+            super::login_client_context::require_first_party_human(&auth)?;
+        }
+        if card.authored_skill.is_some() {
+            let card = Box::pin(super::assistant_agent_learning::decide_authored_with_scope(
+                &state,
+                &auth,
+                card,
+                matches!(body.decision, Decision::Allow),
+                body.accept_reduced_scope,
+            ))
+            .await?;
+            return Ok(Json(card.into()));
+        }
     }
     let row = acknowledgements::decide(
         &state.db,

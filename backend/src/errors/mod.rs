@@ -515,6 +515,11 @@ pub enum AppError {
     )]
     WorkspaceDestinationsNotActivated,
 
+    #[error(
+        "Lark Drive is temporarily unavailable. No file was uploaded. Review the transfer again before retrying."
+    )]
+    LarkTransferUnavailable,
+
     #[error("WebSocket proxy downstream error: {0}")]
     WsProxyDownstream(String),
 
@@ -1062,6 +1067,7 @@ impl AppError {
             Self::NodeHttpSignatureUnsupported => StatusCode::BAD_GATEWAY,
             Self::NodeCredentialDestinationMismatch => StatusCode::FORBIDDEN,
             Self::WorkspaceDestinationsNotActivated => StatusCode::SERVICE_UNAVAILABLE,
+            Self::LarkTransferUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::WsProxyDownstream(_) => StatusCode::BAD_GATEWAY,
             Self::ClientDisconnected => client_closed_request(),
             Self::PendingCredentialDecryptFailed(_) => StatusCode::BAD_REQUEST,
@@ -1244,7 +1250,7 @@ impl AppError {
             Self::DiagnosticNotReady => 13302,
             Self::CrashReportingUnavailable => 13400,
             Self::CrashReportConsentRequired => 13401,
-            Self::CreditTransferUnsupported(_) => 13500,
+            Self::CreditTransferUnsupported(_) => 13600,
             Self::ToolOperationNotPublished => 12700,
             Self::ManagedExecutionPending(_) => 12800,
             Self::ErasurePreparing => 12801,
@@ -1331,6 +1337,7 @@ impl AppError {
             Self::NodeHttpSignatureUnsupported => 8013,
             Self::NodeCredentialDestinationMismatch => 8014,
             Self::WorkspaceDestinationsNotActivated => 12300,
+            Self::LarkTransferUnavailable => 13500,
             Self::PendingCredentialDecryptFailed(_) => PENDING_CREDENTIAL_DECRYPT_FAILED_CODE,
             Self::PendingCredentialVersionUnsupported(_) => {
                 PENDING_CREDENTIAL_VERSION_UNSUPPORTED_CODE
@@ -1635,6 +1642,7 @@ impl AppError {
             Self::NodeHttpSignatureUnsupported => "node_http_signature_unsupported",
             Self::NodeCredentialDestinationMismatch => "node_credential_destination_mismatch",
             Self::WorkspaceDestinationsNotActivated => "workspace_destinations_not_activated",
+            Self::LarkTransferUnavailable => "lark_transfer_unavailable",
             Self::WsProxyDownstream(_) => "ws_proxy_downstream",
             Self::ClientDisconnected => "client_disconnected",
             Self::PendingCredentialDecryptFailed(_) => "pending_credential_decrypt_failed",

@@ -1080,7 +1080,7 @@ async fn funding_http_requires_human_and_member_offer_admin_acceptance() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{unsupported}");
-    assert_eq!(unsupported["error_code"], 13500);
+    assert_eq!(unsupported["error_code"], 13600);
     let (status, transfer) = request(
         "POST",
         "/api/v1/billing/transfers".into(),
