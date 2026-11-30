@@ -134,10 +134,16 @@ async fn mounted_archive_owner_review(f: &Fixture, card_id: &str) {
     );
     assert!(ordinary.decided_by.is_none());
     assert!(
-        acks::decide_reply(&f.state.db, &f.owner, &[f.row.id.clone()], "allow", None)
-            .await
-            .unwrap()
-            .is_none(),
+        acks::decide_reply(
+            &f.state.db,
+            &f.owner,
+            std::slice::from_ref(&f.row.id),
+            "allow",
+            None,
+        )
+        .await
+        .unwrap()
+        .is_none(),
         "a chat reply cannot replace the mandatory owner card"
     );
     let (status, body) = request(Method::GET, history_path(&expired.id), Value::Null).await;
