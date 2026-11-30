@@ -2388,6 +2388,7 @@ async fn pico_costs_retain_472_micros_across_raw_rollup_api_and_analytics() {
             job_id: None,
             period: None,
             bucket: None,
+            ..Default::default()
         }),
     )
     .await

@@ -431,7 +431,7 @@ function WhereControls({
   );
 }
 
-function ProtectionSetupDialog({
+export function ProtectionSetupDialog({
   services,
   initial,
   settings,
@@ -556,6 +556,11 @@ function ProtectionSetupDialog({
     (!actionsLoading &&
       !endpoints.isError &&
       isWizardPolicy(service.config, actions));
+  const remainingPolicy = initial
+    ? withoutProtection(policy, initial.keyIds)
+    : policy;
+  const safeRemoval =
+    safeEdit && (rulesReady || remainingPolicy.keyed.length === 0);
 
   const storedEditControl =
     service?.config && !safeEdit && !actionsLoading ? (
@@ -608,7 +613,12 @@ function ProtectionSetupDialog({
         approvalRequired: payload.approvalRequired,
         approvalMode: payload.approvalMode,
         rules: payload.rules,
-        defaultEffect: payload.defaultEffect,
+        defaultEffect: payload.defaultEffect ?? null,
+        ...(nextPolicy.all === null &&
+        service.config?.grant_expiry_days !== undefined &&
+        rulesReady
+          ? { grantExpiryDays: null }
+          : {}),
         ...(rulesReady &&
         draft.keyIds.length === 0 &&
         draft.remember &&
@@ -647,19 +657,28 @@ function ProtectionSetupDialog({
 
   /** Removes only this protection; the service's other protections stay. */
   async function removeProtection() {
-    if (!service || !initial) return;
-    const rest = withoutProtection(policy, initial.keyIds);
+    if (!service || !initial || !safeRemoval) return;
+    const rest = remainingPolicy;
     try {
       if (isEmptyPolicy(rest)) {
-        await remove.mutateAsync({ serviceId: service.id });
+        await remove.mutateAsync({
+          serviceId: service.id,
+          expectedRevision: service.config?.revision ?? "",
+        });
       } else {
         const remaining = buildPolicy(rest, actions);
         await save.mutateAsync({
           serviceId: service.id,
+          expectedRevision: service.config?.revision ?? "",
           approvalRequired: remaining.approvalRequired,
           approvalMode: remaining.approvalMode,
           rules: remaining.rules,
-          defaultEffect: remaining.defaultEffect,
+          defaultEffect: remaining.defaultEffect ?? null,
+          ...(rest.all === null &&
+          service.config?.grant_expiry_days !== undefined &&
+          rulesReady
+            ? { grantExpiryDays: null }
+            : {}),
         });
       }
       toast.success(
@@ -1403,7 +1422,7 @@ function ProtectionSetupDialog({
               {editing ? (
                 <Button
                   variant="destructive"
-                  disabled={busy}
+                  disabled={busy || !safeRemoval}
                   onClick={() => void removeProtection()}
                 >
                   {translateUi("Remove protection")}

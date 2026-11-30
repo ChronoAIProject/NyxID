@@ -182,6 +182,19 @@ retry either observes the entire committed split or recomputes both together.
 A worker that outlives its claim returns the committed wallet share together
 with its committed Lago quantity, never its stale computed share.
 
+### Owner usage windows and exact group totals
+
+Owner usage groups sum the same exact credit values as the billing rows.
+`credits` is the known subtotal and `unpriced_rows` counts detail rows with an
+unknown price. Model requests, input, cached input, output and tool calls use
+the primary platform event. Every settled component, resale and orchestration
+row still contributes its own charge. The raw owner and creation-time index
+bounds explicit reads. New detailed requests accept up to 10,000 grouped raw
+rows and return a range error above the cap. Historical explicit windows read full UTC hours from permanent totals and
+partial boundary hours from retained meters. When part of a boundary hour has
+expired, the server requests an hour-aligned boundary. A permanent row has no turn
+or schedule association. The existing relative periods remain available.
+
 ### Allocation-local service ceilings and reclaim
 
 An allocation remains one `CreditGrant` and one journal account. Optional disjoint `service_limits` contain server-resolved catalog IDs, compatibility slugs, a stable key, and exact `limit`, `consumed`, and `reserved` Decimal128 credit counters. A shared total of 10,000 with Twitter up to 500 and OpenAI+Anthropic up to 300 does not earmark 800 credits: unspecified eligible services may use the shared total. Other allocations and purchased credits fund excess independently. Canonical IDs take precedence over slugs; a historical user-connection ID is not treated as a catalog identity. Missing policy fields mean uncapped, not pending reclaim.

@@ -42,6 +42,13 @@ precede overlapping parameter paths; an explicit Ask is retained even when the
 method heuristic agrees with the base, because trusted server metadata may
 classify a POST as read-only.
 
+Guided removal and scope changes use the reviewed policy revision. Removing the
+All keys protection clears its unmatched fallback and policy-specific grant days;
+remaining key-limited rules retain their order, and other callers use the normal
+account fallback. Guided removal waits for the action list and a complete
+round-trip proof; rewriting remaining key-limited rules also requires fleet
+readiness. The exact editor fixes key-limited rule modes to per-request approval.
+
 In the guided form, **Where you are asked** opens the NyxID iOS App Store
 listing in a separate tab. Telegram setup expands in place with a bot link
 and a copyable command. The owner can continue with web approvals while

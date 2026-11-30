@@ -181,7 +181,9 @@ it("keeps ordinary edits and removal but waits on new controls until the fleet r
     />,
   );
   const dialog = screen.getByRole("dialog");
-  expect(within(dialog).getByRole("switch", { name: "Enabled" })).toBeDisabled();
+  expect(
+    within(dialog).getByRole("switch", { name: "Enabled" }),
+  ).toBeDisabled();
   expect(
     within(dialog).getByLabelText("Remembered approval days"),
   ).toBeDisabled();
@@ -203,11 +205,63 @@ it("keeps ordinary edits and removal but waits on new controls until the fleet r
 
 const apiKeys = [{ id: "agent-a", name: "Agent A" }];
 
+it("converts a grant rule to per-request when a key is selected and locks its mode", async () => {
+  const user = userEvent.setup();
+  render(
+    <StoredApprovalPolicyDialog
+      config={{ ...config, rules: [config.rules[0]!] }}
+      apiKeys={apiKeys}
+      onClose={vi.fn()}
+    />,
+  );
+  expect(screen.getAllByRole("combobox").at(-1)).toHaveTextContent(
+    "Time-based grant",
+  );
+  await user.click(screen.getByRole("checkbox", { name: "Agent A" }));
+  const mode = screen.getAllByRole("combobox").at(-1)!;
+  expect(mode).toHaveTextContent("Per request");
+  expect(mode).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Save Rules" }));
+  expect(state.save).toHaveBeenCalledWith(
+    expect.objectContaining({
+      rules: [
+        { ...config.rules[0]!, mode: "per_request", api_key_ids: ["agent-a"] },
+      ],
+    }),
+  );
+});
+
+it("keeps an existing keyed rule on per-request approval", () => {
+  render(
+    <StoredApprovalPolicyDialog
+      config={{
+        ...config,
+        rules: [
+          {
+            ...config.rules[0]!,
+            mode: "per_request",
+            api_key_ids: ["agent-a"],
+          },
+        ],
+      }}
+      apiKeys={apiKeys}
+      onClose={vi.fn()}
+    />,
+  );
+  const mode = screen.getAllByRole("combobox").at(-1)!;
+  expect(mode).toHaveTextContent("Per request");
+  expect(mode).toBeDisabled();
+});
+
 it("keeps key selection unavailable while ordinary unkeyed edits can be saved", async () => {
   state.ready = false;
   const user = userEvent.setup();
   render(
-    <StoredApprovalPolicyDialog config={config} apiKeys={apiKeys} onClose={vi.fn()} />,
+    <StoredApprovalPolicyDialog
+      config={config}
+      apiKeys={apiKeys}
+      onClose={vi.fn()}
+    />,
   );
   for (const checkbox of screen.getAllByRole("checkbox", { name: "Agent A" })) {
     expect(checkbox).toBeDisabled();
@@ -225,11 +279,17 @@ it("keeps a stored keyed policy read-only until the fleet reports support", asyn
     rules: [{ ...config.rules[2]!, api_key_ids: ["agent-a", "deleted"] }],
   };
   render(
-    <StoredApprovalPolicyDialog config={scoped} apiKeys={apiKeys} onClose={vi.fn()} />,
+    <StoredApprovalPolicyDialog
+      config={scoped}
+      apiKeys={apiKeys}
+      onClose={vi.fn()}
+    />,
   );
   expect(screen.getByRole("checkbox", { name: "Agent A" })).toBeChecked();
   expect(screen.getByRole("checkbox", { name: "Agent A" })).toBeDisabled();
-  expect(screen.getByRole("button", { name: "Remove deleted key" })).toBeDisabled();
+  expect(
+    screen.getByRole("button", { name: "Remove deleted key" }),
+  ).toBeDisabled();
   expect(screen.getByRole("button", { name: "Save Rules" })).toBeDisabled();
   expect(state.save).not.toHaveBeenCalled();
 });
@@ -238,7 +298,11 @@ it("preserves a scoped draft and disables save if readiness drops", async () => 
   const user = userEvent.setup();
   const close = vi.fn();
   const dialog = () => (
-    <StoredApprovalPolicyDialog config={config} apiKeys={apiKeys} onClose={close} />
+    <StoredApprovalPolicyDialog
+      config={config}
+      apiKeys={apiKeys}
+      onClose={close}
+    />
   );
   const { rerender } = render(dialog());
   await user.click(screen.getAllByRole("checkbox", { name: "Agent A" })[2]!);

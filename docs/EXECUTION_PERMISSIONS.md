@@ -61,6 +61,10 @@ control. Nothing in this release changes those gates.
 | Exact approval / durable operation one-use claims | **No.** |
 | Any guest execution | **No; prohibited**, even with a matching permission. |
 
+A key-matched fresh Ask stays in its ordinary approval flow and does not add a
+personal-service floor to an execution-permission proposal. Other eligible
+floors retain their own review requirements.
+
 Full/Auto/Ask remain defaults for uncovered actions; the dispatcher
 uses coverage only for the three eligible floors. Existing org NeedsApproval
 retains its documented Full-access bypass. The new default-false

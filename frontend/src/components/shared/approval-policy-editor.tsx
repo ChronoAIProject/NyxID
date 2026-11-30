@@ -82,9 +82,13 @@ export function ApprovalPolicyEditor({
 
   function updateRule(index: number, update: Partial<ApprovalRule>) {
     setDraftRules((current) =>
-      current.map((rule, idx) =>
-        idx === index ? { ...rule, ...update } : rule,
-      ),
+      current.map((rule, idx) => {
+        if (idx !== index) return rule;
+        const next = { ...rule, ...update };
+        return (next.api_key_ids?.length ?? 0) > 0
+          ? { ...next, mode: "per_request" }
+          : next;
+      }),
     );
   }
 
@@ -355,7 +359,9 @@ export function ApprovalPolicyEditor({
                 {rule.effect === "require_approval" && (
                   <Select
                     value={rule.mode}
-                    disabled={exact && disabled}
+                    disabled={
+                      (exact && disabled) || (rule.api_key_ids?.length ?? 0) > 0
+                    }
                     onValueChange={(value) =>
                       updateRule(index, { mode: value as ApprovalMode })
                     }

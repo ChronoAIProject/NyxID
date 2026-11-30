@@ -4828,6 +4828,14 @@ async fn execute_resolved_proxy_inner<'a>(
             is_ws_candidate,
         ),
     );
+    if let Some(identity) = request
+        .extensions()
+        .get::<crate::models::usage_meter::TurnUsageIdentity>()
+        && billing_ctx.billing_owner_id == auth_user.user_id.to_string()
+    {
+        billing_ctx.turn_usage = Some(Box::new(identity.clone()));
+        billing_ctx = billing_ctx.with_assistant_provenance(false, true, false);
+    }
     // Only the signed gateway handler can install this extension. Ordinary
     // request headers/body cannot author Machine billing identity.
     billing_ctx.machine_usage = request
@@ -4855,7 +4863,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 .await
                 .inspect_err(|error| request_audit.admission_error(error))?
         };
-    let billing_ctx = billing_ctx.with_operation(priced_operation.as_deref());
+    let mut billing_ctx = billing_ctx.with_operation(priced_operation.as_deref());
 
     // === Request Decomposition ===
     // Extract method, query, headers BEFORE body consumption.
@@ -5866,6 +5874,19 @@ async fn execute_resolved_proxy_inner<'a>(
     };
     let caller_bearer = caller_token.filter(|_| forward_bearer);
 
+    if let Some(prepared) = pool_accounting
+        .as_ref()
+        .and_then(|ctx| ctx.prepared_chat.as_ref())
+    {
+        billing_ctx.set_requested_model(prepared.requested_model.as_deref());
+    } else if is_ws {
+        let model = url::form_urlencoded::parse(caller_uri.query().unwrap_or_default().as_bytes())
+            .find(|(name, _)| name == "model")
+            .map(|(_, value)| value);
+        billing_ctx.set_requested_model(model.as_deref());
+    } else {
+        billing_ctx.capture_requested_model(&body_bytes);
+    }
     let body = if body_bytes.is_empty() {
         None
     } else {

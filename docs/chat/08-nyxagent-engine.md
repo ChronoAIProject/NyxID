@@ -1416,6 +1416,11 @@ exclusions. Inbound media and rollback completion gates remain defined in
 Both NyxBot and specialist base instructions favor the shortest sufficient
 authorized path to a completed answer. Reuse available tool schemas and current
 skill guidance; discover missing operations and read only relevant skill files.
+When a direct operation is absent and current evidence does not settle
+availability, search authorized skills and discover a suitable execution tool or
+worker before refusing. Capability questions remain discovery-only, and the
+agent reports the missing stage. This does not require extra lookups when
+existing evidence already answers the question.
 Known resource/source IDs bypass another search. Follow needed pagination and
 stop when the evidence answers the request. Changeable facts require current
 evidence, and missing or conflicting evidence must be reported. Provider-specific
@@ -2454,6 +2459,15 @@ Thinking uses the same model mutation and validation as direct selection.
   acting person (scope `conversation` or `agent`, old and new model).
 - Model selection is human-only on these routes (conversation keys are refused);
   only agent maintainers may change an agent's model.
+
+### Read usage for a turn
+
+`GET /api/v1/billing/usage/turns` accepts the same owner and time window as
+billing usage. In `groups`, select the conversation and turn IDs from history.
+The group reports the selected profile, model calls, input, cached and output
+tokens, exact credits and tool calls by service. A null turn ID collects usage
+without a retained owner-visible turn identity. The endpoint reads finalized
+billing evidence, so a running or unsettled turn can still accrue usage.
 
 ### User context reset semantics
 

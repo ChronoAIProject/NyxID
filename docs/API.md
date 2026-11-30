@@ -9086,7 +9086,9 @@ first read `GET /api/v1/approvals/capabilities`. Old replicas return 404 and can
 be used to author these fields. List/config responses include `revision`,
 `disabled`, ordered `rules`, nullable `default_effect` and `grant_expiry_days`.
 DELETE accepts `?expected_revision=...` and applies the same stale-edit check;
-with it, removal also keeps explicit execution permissions.
+with it, removal also keeps explicit execution permissions. This DELETE is
+idempotent: it returns 200 when the policy is already absent, and returns 409
+when a stored policy has a different revision.
 
 **Response (200):**
 

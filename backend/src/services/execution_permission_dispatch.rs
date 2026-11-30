@@ -1836,7 +1836,7 @@ pub(crate) fn admit_http<'a>(
             return Err(refused());
         }
         let mut floors = Vec::new();
-        if matches!(outcome, super::approval_service::ApprovalOutcome::NeedsApproval(ref p) if !p.resolution.from_org_policy && owner == actor)
+        if matches!(outcome, super::approval_service::ApprovalOutcome::NeedsApproval(ref p) if !p.resolution.from_org_policy && !p.resolution.fresh_decision && owner == actor)
         {
             floors.push(ExecutionFloor::PersonalServiceApproval);
         }

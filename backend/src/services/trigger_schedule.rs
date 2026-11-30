@@ -328,6 +328,13 @@ pub async fn set_schedule_job(
 
 pub fn new_run(trigger: &Trigger, at: DateTime<Utc>, deadline: DateTime<Utc>) -> TriggerRun {
     TriggerRun {
+        source: Some(trigger.source),
+        configured_agent_id: match &trigger.delivery {
+            crate::models::trigger::TriggerDelivery::Assistant { agent_id, .. } => {
+                Some(agent_id.clone())
+            }
+            _ => None,
+        },
         org_specialist_owner_id: None,
         member_use: Default::default(),
         coordinator: None,
