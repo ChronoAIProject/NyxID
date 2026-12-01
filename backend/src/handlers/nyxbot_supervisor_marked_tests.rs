@@ -3487,10 +3487,10 @@ async fn supervisor_write_marked_key_specific_ask_keeps_exact_dm_floor_in_full_a
         assert!(review.fresh_decision);
         assert_eq!(review.caller_api_key_id.as_deref(), Some(key));
         assert_eq!(review.supervisor_write.as_ref().unwrap().version, 2);
-        assert_eq!(
+        assert!(matches!(
             crate::services::approval_service::decision_destination(&review),
             Some(crate::services::approval_service::DecisionDestination::OriginatingOwnerChat)
-        );
+        ));
         assert_no_write(&j);
         reject_ordinary_web(&j, &review).await;
         let denied = body_text(owner(&j, &format!("no write-{code}"), "ws14-key-deny").await).await;

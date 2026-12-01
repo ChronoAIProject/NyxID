@@ -2338,7 +2338,7 @@ pub(crate) fn approval<'a>(
                 catalog,
                 descriptor,
                 auto_connected,
-                auth.api_key_id.as_deref(),
+                api_key_id,
             )
             .await?;
             decision = (
