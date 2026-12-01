@@ -377,6 +377,7 @@ pub(crate) enum Stage {
     Admission,
     Execution,
     CapacityWait,
+    SkillPreload,
     Engine,
     FirstOutput,
     Mcp,
