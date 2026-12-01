@@ -187,6 +187,14 @@ pub async fn run(command: AutoUpdateCommands) -> Result<()> {
         AutoUpdateCommands::Enable { interval_hours } => {
             crate::tls::shared_config()?;
             let ca_environment = ca_environment_from_env()?;
+            super::install_manager_override(&super::install_env)?;
+            if let Some(managed) = super::detect_managed_install() {
+                anyhow::bail!(
+                    "Automatic self-updates are unavailable because nyxid is managed by {}. Upgrade with `{}` instead.",
+                    managed.manager.display_name(),
+                    managed.upgrade_command
+                );
+            }
             let binary = super::active_binary_path()?;
             let binary = if binary.is_absolute() {
                 binary

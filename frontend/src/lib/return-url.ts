@@ -42,3 +42,15 @@ export function resolveTrustedAuthReturnTo(
 
   return url.href;
 }
+
+/** Let the login route's beforeLoad guard see the restored session on cold OAuth returns. */
+export function isSessionResumeLogin(location: Location): boolean {
+  if (location.pathname !== "/login") return false;
+  const params = new URLSearchParams(location.search);
+  const target = resolveTrustedAuthReturnTo(params.get("return_to") ?? undefined);
+  if (!target || params.get("direct") === "true" || params.has("mfa") ||
+      params.has("error") || params.has("browser_sso_error")) return false;
+  const url = new URL(target);
+  return url.origin === location.origin && url.pathname === "/oauth/authorize" &&
+    !url.searchParams.get("prompt")?.split(/\s+/).includes("login");
+}

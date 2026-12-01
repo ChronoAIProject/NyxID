@@ -39,6 +39,10 @@ export default function register(api: OpenClawPluginApi): void {
       authorize: async ({ redirectUri, state, scope }) => {
         const config = normalizeConfig(globalThis.OPENCLAW_NYXID_CONFIG as Record<string, unknown>);
         requireOAuthClient(config);
+        const response = await fetch(`${config.baseUrl}/api/v1/public/config`);
+        if (!response.ok) throw new Error("Could not load the NyxID browser origin.");
+        const { frontend_url } = await response.json() as { frontend_url?: string };
+        if (!frontend_url) throw new Error("NyxID did not advertise a browser origin.");
 
         const pkce = createPkcePair();
         const finalState = state || createOpaqueState();
@@ -48,7 +52,7 @@ export default function register(api: OpenClawPluginApi): void {
             state: finalState,
             challenge: pkce.challenge,
             scope,
-          }),
+          }, frontend_url),
           verifier: pkce.verifier,
           state: finalState,
         };

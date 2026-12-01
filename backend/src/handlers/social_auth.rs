@@ -464,7 +464,7 @@ pub async fn callback(
     if matches!(redirect_target, SocialRedirectTarget::Web { .. })
         && !state_matches_cookie_hash(
             state_param,
-            extract_cookie_value(&headers, SOCIAL_STATE_COOKIE).as_deref(),
+            social_cookie(&headers, SOCIAL_STATE_COOKIE, &state.config).as_deref(),
         )
     {
         return Err(redirect_with_error(
@@ -706,7 +706,7 @@ pub async fn apple_callback(
     if matches!(redirect_target, SocialRedirectTarget::Web { .. })
         && !state_matches_cookie_hash(
             state_param,
-            extract_cookie_value(&headers, SOCIAL_STATE_COOKIE).as_deref(),
+            social_cookie(&headers, SOCIAL_STATE_COOKIE, &state.config).as_deref(),
         )
     {
         return Err(redirect_with_error(
@@ -757,10 +757,12 @@ pub async fn apple_callback(
             redirect_with_error(&redirect_target, "social_auth_exchange", secure, domain)
         })?;
 
-    let nonce_cookie = extract_cookie_value(&headers, SOCIAL_NONCE_COOKIE);
+    let nonce_cookie = social_cookie(&headers, SOCIAL_NONCE_COOKIE, &state.config);
     if (matches!(redirect_target, SocialRedirectTarget::Mobile { .. })
         && !nonce_matches_cookie_hash(claims.nonce.as_deref(), mobile_nonce_hash.as_deref()))
-        || (nonce_cookie.is_some()
+        || ((nonce_cookie.is_some()
+            || (state.config.browser_sso.isolated_cookies
+                && matches!(redirect_target, SocialRedirectTarget::Web { .. })))
             && !nonce_matches_cookie_hash(claims.nonce.as_deref(), nonce_cookie.as_deref()))
     {
         return Err(redirect_with_error(
@@ -951,18 +953,27 @@ async fn finish_social_sign_in(
             redirect_target,
             secure,
             domain,
+            state.config.browser_sso.isolated_cookies,
         )
         .await;
     }
     let response = match redirect_target {
         SocialRedirectTarget::Web { .. } => {
-            let session =
-                token_service::create_session(&state.db, &user.id, ip.as_deref(), ua.as_deref())
-                    .await
-                    .map_err(|e| {
-                        tracing::error!(error = %e, "Social auth session creation failed");
-                        redirect_with_error(redirect_target, "social_auth_exchange", secure, domain)
-                    })?;
+            let session = token_service::create_browser_session(
+                &state.db,
+                &user.id,
+                ip.as_deref(),
+                ua.as_deref(),
+                None,
+                false,
+                None,
+                state.config.browser_sso.isolated_cookies,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Social auth session creation failed");
+                redirect_with_error(redirect_target, "social_auth_exchange", secure, domain)
+            })?;
 
             audit_service::log_async(
                 state.db.clone(),
@@ -1136,21 +1147,29 @@ async fn finish_social_mfa_redirect(
     target: &SocialRedirectTarget,
     secure: bool,
     domain: Option<&str>,
+    isolated: bool,
 ) -> Result<(StatusCode, HeaderMap, ()), (StatusCode, HeaderMap, ())> {
-    let challenge = token_service::start_social_mfa_challenge(db, user_id, provider)
-        .await
-        .map_err(|error| {
-            match &error {
-                AppError::AuthenticationFailed(_) => {
-                    tracing::info!(
-                        provider,
-                        "Social MFA challenge rejected after account state changed"
-                    );
-                }
-                _ => tracing::error!(%error, provider, "Failed to create social MFA challenge"),
+    let challenge = zeroize::Zeroizing::new(generate_random_token());
+    let browser = isolated && matches!(target, SocialRedirectTarget::Web { .. });
+    token_service::create_mfa_pending_session_with_method(
+        db,
+        user_id,
+        &token_service::mfa_challenge_hash(&challenge, browser),
+        Some(provider),
+    )
+    .await
+    .map_err(|error| {
+        match &error {
+            AppError::AuthenticationFailed(_) => {
+                tracing::info!(
+                    provider,
+                    "Social MFA challenge rejected after account state changed"
+                );
             }
-            redirect_with_error(target, "social_auth_exchange", secure, domain)
-        })?;
+            _ => tracing::error!(%error, provider, "Failed to create social MFA challenge"),
+        }
+        redirect_with_error(target, "social_auth_exchange", secure, domain)
+    })?;
     match target {
         SocialRedirectTarget::Web { .. } => {
             build_web_mfa_redirect(target, provider, &challenge, secure, domain)
@@ -1463,7 +1482,7 @@ async fn callback_target(
     };
     if secret.len() != 64
         || !secret.bytes().all(|b| b.is_ascii_hexdigit())
-        || extract_cookie_value(headers, SOCIAL_STATE_COOKIE).is_some_and(|cookie| {
+        || social_cookie(headers, SOCIAL_STATE_COOKIE, &app.config).is_some_and(|cookie| {
             !state_matches_cookie_hash(raw, cookie.strip_prefix(mobile::STATE_PREFIX))
         })
     {
@@ -1553,7 +1572,7 @@ async fn callback_invite(
         return Ok(SignupInvite::None);
     }
     // In-flight starts from a released replica and native clients use the original cookie.
-    Ok(extract_cookie_value(headers, SOCIAL_INVITE_COOKIE)
+    Ok(social_cookie(headers, SOCIAL_INVITE_COOKIE, &state.config)
         .and_then(|c| urlencoding::decode(&c).ok().map(|v| v.into_owned()))
         .filter(|code| !code.is_empty())
         .map_or(SignupInvite::None, SignupInvite::LegacyCode))
@@ -1696,10 +1715,14 @@ fn extract_trusted_return_to(
     headers: &HeaderMap,
     config: &crate::config::AppConfig,
 ) -> Option<String> {
-    extract_cookie_value(headers, SOCIAL_RETURN_TO_COOKIE)
+    social_cookie(headers, SOCIAL_RETURN_TO_COOKIE, config)
         .and_then(|encoded| urlencoding::decode(&encoded).ok().map(|v| v.to_string()))
         .filter(|return_to| config.trusted_return_to(return_to))
 }
+
+#[cfg(test)]
+#[path = "social_auth/apple_cookie_tests.rs"]
+mod apple_cookie_tests;
 
 #[cfg(test)]
 fn is_trusted_return_to(frontend_url: &str, backend_url: &str, return_to: &str) -> bool {
@@ -1708,25 +1731,13 @@ fn is_trusted_return_to(frontend_url: &str, backend_url: &str, return_to: &str) 
     return_to.starts_with(&format!("{frontend}/")) || return_to.starts_with(&format!("{backend}/"))
 }
 
-/// Extract a cookie value by name from the request headers.
-///
-/// HTTP/2 can split cookies across several fields (RFC 9113, section 8.2.3).
-pub(crate) fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find_map(|cookie_header| {
-            cookie_header.split(';').find_map(|pair| {
-                let pair = pair.trim();
-                let (key, value) = pair.split_once('=')?;
-                if key.trim() == name {
-                    Some(value.trim().to_string())
-                } else {
-                    None
-                }
-            })
-        })
+fn social_cookie(
+    headers: &HeaderMap,
+    name: &str,
+    config: &crate::config::AppConfig,
+) -> Option<String> {
+    crate::mw::browser_cookies::read_cookie(headers, name, config.browser_sso.isolated_cookies)
+        .map(str::to_owned)
 }
 
 impl std::fmt::Debug for AppleCallbackForm {
@@ -2084,7 +2095,7 @@ mod tests {
                 },
             ] {
                 let (status, headers, _) =
-                    finish_social_mfa_redirect(&db, &id, provider, &target, true, None)
+                    finish_social_mfa_redirect(&db, &id, provider, &target, true, None, false)
                         .await
                         .unwrap();
                 assert_eq!(status, StatusCode::FOUND);
@@ -2417,7 +2428,7 @@ mod tests {
         headers.append(header::COOKIE, "nyx_social_state=state".parse().unwrap());
         headers.append(header::COOKIE, "nyx_social_invite=invite".parse().unwrap());
         assert_eq!(
-            extract_cookie_value(&headers, SOCIAL_INVITE_COOKIE).as_deref(),
+            crate::mw::browser_cookies::read_cookie(&headers, SOCIAL_INVITE_COOKIE, false),
             Some("invite")
         );
     }
@@ -2426,9 +2437,18 @@ mod tests {
     fn extract_cookie_value_parses_cookie_header() {
         let mut h = HeaderMap::new();
         h.insert("cookie", "a=1; b=2; c=3".parse().unwrap());
-        assert_eq!(extract_cookie_value(&h, "b"), Some("2".to_string()));
-        assert_eq!(extract_cookie_value(&h, "d"), None);
-        assert_eq!(extract_cookie_value(&HeaderMap::new(), "a"), None);
+        assert_eq!(
+            crate::mw::browser_cookies::read_cookie(&h, "b", false),
+            Some("2")
+        );
+        assert_eq!(
+            crate::mw::browser_cookies::read_cookie(&h, "d", false),
+            None
+        );
+        assert_eq!(
+            crate::mw::browser_cookies::read_cookie(&HeaderMap::new(), "a", false),
+            None
+        );
     }
 
     #[test]

@@ -81,9 +81,9 @@ HTTP 403
 {
   "error": "approval_failed",
   "error_code": 7001,
-  "message": "Approval failed: Approval request was rejected. Review the approval request and its history at https://nyx.chrono-ai.fun/assistant/approvals",
+  "message": "Approval failed: Approval request was rejected. Review the approval request and its history at https://nyxid.ai/assistant/approvals",
   "request_id": "<uuid>",
-  "approve_url": "https://nyx.chrono-ai.fun/assistant/approvals",
+  "approve_url": "https://nyxid.ai/assistant/approvals",
   "details": { "code": "approval_denied", "status": "rejected", "request_id": "<uuid>" }
 }
 ```

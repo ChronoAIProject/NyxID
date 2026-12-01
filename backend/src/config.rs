@@ -1,3 +1,4 @@
+pub mod browser_sso;
 pub mod domain_aliases;
 pub mod mobile_app_links;
 
@@ -444,6 +445,8 @@ pub struct AppConfig {
     pub rate_limit_per_second: u64,
     /// Max burst size for rate limiter
     pub rate_limit_burst: u32,
+    /// CMA coverage epoch for newly issued Sandbox creation keys.
+    pub cma_creation_outcome_epoch: Option<String>,
     /// Sustained per-user request rate for platform-credentialed services.
     /// Zero disables this limiter.
     pub platform_service_rate_limit_per_second: u32,
@@ -521,6 +524,7 @@ pub struct AppConfig {
     /// When set, cookies include `Domain=<value>` so they are shared across
     /// subdomains. Leave unset for single-domain / localhost development.
     pub cookie_domain: Option<String>,
+    pub browser_sso: browser_sso::BrowserSso,
 
     /// Telegram Bot API token for sending approval notifications.
     pub telegram_bot_token: Option<String>,
@@ -1379,7 +1383,9 @@ impl AppConfig {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(3001),
             frontend_url: env::var("FRONTEND_URL")
-                .unwrap_or_else(|_| "http://localhost:3000".to_string()),
+                .unwrap_or_else(|_| "http://localhost:3000".to_string())
+                .trim_end_matches('/')
+                .to_owned(),
             cors_allowed_origins: env::var("CORS_ALLOWED_ORIGINS")
                 .unwrap_or_default()
                 .split(',')
@@ -1479,6 +1485,7 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
+            cma_creation_outcome_epoch: env::var("CMA_CREATION_OUTCOME_EPOCH").ok().filter(|value| !value.is_empty()),
             // Default 0 = disabled. Enabling a per-user cap on a shared platform
             // credential is a deliberate operator decision made after observing real
             // traffic; defaulting it on would throttle existing callers at deploy.
@@ -1538,6 +1545,7 @@ impl AppConfig {
                 .filter(|s| !s.is_empty()),
             share_analytics: parse_bool_env("NYXID_SHARE_ANALYTICS", false),
 
+            browser_sso: browser_sso::BrowserSso::from_env(),
             cookie_domain: env::var("COOKIE_DOMAIN").ok().filter(|s| !s.is_empty()),
 
             telegram_bot_token: env::var("TELEGRAM_BOT_TOKEN")
@@ -2380,6 +2388,7 @@ mod tests {
             contextual_record_writes: true,
             rate_limit_per_second: 10,
             rate_limit_burst: 30,
+            cma_creation_outcome_epoch: None,
             platform_service_rate_limit_per_second: 2,
             platform_service_rate_limit_burst: 10,
             trusted_proxy_ips: vec![],
@@ -2398,6 +2407,7 @@ mod tests {
             telemetry_host: None,
             share_analytics: false,
             cookie_domain: None,
+            browser_sso: Default::default(),
             telegram_bot_token: None,
             telegram_webhook_secret: None,
             telegram_webhook_url: None,

@@ -377,6 +377,8 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         }
         "cli_pairings" => roundtrip::<crate::models::cli_pairing::CliPairing>(row),
         "connect_links" => roundtrip::<crate::models::connect_link::ConnectLink>(row),
+        "browser_sso_enrollments" => roundtrip::<crate::services::browser_sso_rp::Enrollment>(row),
+        "browser_sso_grants" => roundtrip::<crate::services::browser_sso_provider::Grant>(row),
         "consents" => roundtrip::<crate::models::consent::Consent>(row),
         "credit_grants" => roundtrip::<crate::models::credit_grant::CreditGrant>(row),
         "credit_schedule_recipients" => {
@@ -611,6 +613,21 @@ fn inputs() -> &'static BTreeMap<String, Vec<Document>> {
 pub(super) fn model_fixture(collection: &str) -> Document {
     stored_fixture(collection, &inputs()[collection][0])
         .unwrap_or_else(|error| panic!("{collection}: {error}"))
+}
+
+#[test]
+fn cma_creation_export_excludes_covered_recovery_identity() {
+    const COLLECTION: &str = "assistant_cma_creations";
+    let mut input = inputs()[COLLECTION][0].clone();
+    input.insert("covered_key", "private-covered-key");
+    let stored = stored_fixture(COLLECTION, &input).unwrap();
+    assert_eq!(
+        stored.get_str("covered_key").unwrap(),
+        "private-covered-key"
+    );
+    let exported = safe_item(&stored, fields_for(COLLECTION).unwrap());
+    assert!(!exported.as_object().unwrap().contains_key("covered_key"));
+    assert!(!exported.to_string().contains("private-covered-key"));
 }
 
 #[test]
