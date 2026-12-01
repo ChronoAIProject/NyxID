@@ -155,9 +155,14 @@ async fn migration_shared_once_survives_global_enrollment_and_is_still_one_use()
             0
         );
     }
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 impl TransportFixture {
+    async fn cleanup(&self) {
+        crate::services::security_readiness_service::stop_test_replica(&self.f.state.db).await;
+        crate::test_utils::drop_test_database(&self.f.state.db).await;
+    }
+
     async fn catalog_credential_fields(&self, value: &[u8]) -> Document {
         let keys = &self.f.state.encryption_keys;
         let row = self
@@ -562,7 +567,7 @@ async fn shared_transports_durable_bindings_preserve_payer_consent_and_live_revo
                     .is_err(),
                 "revoked {name}"
             );
-            f.f.state.db.drop().await.unwrap();
+            f.cleanup().await;
         }
     }
 }
@@ -623,6 +628,7 @@ async fn shared_transports_stop_policy_behavior_and_readiness_fence_every_effect
     transport::revalidate(&f.f.state.db, &binding)
         .await
         .unwrap();
+    crate::services::security_readiness_service::stop_test_replica(&f.f.state.db).await;
     f.f.state
         .db
         .collection::<Document>("security_replicas")
@@ -652,7 +658,7 @@ async fn shared_transports_stop_policy_behavior_and_readiness_fence_every_effect
             .await
             .is_err()
     );
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -690,7 +696,7 @@ async fn shared_transports_discovery_keeps_machine_and_account_authority_exclude
             assert_eq!(value["error"], "shared_agent_scope");
         }
     }
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1032,7 +1038,7 @@ async fn shared_transports_async_mcp_survives_settlement_and_two_replica_polling
                 .await;
         }
         upstream.verify().await;
-        f.f.state.db.drop().await.unwrap();
+        f.cleanup().await;
     }
 }
 
@@ -1143,7 +1149,7 @@ async fn shared_transports_voice_once_is_one_session_and_revocation_stops_refres
     session::refresh(&f.f.state.db, &always).await.unwrap();
     f.revoke().await;
     assert!(session::refresh(&f.f.state.db, &always).await.is_err());
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 async fn proxy_server(f: &TransportFixture) -> (String, tokio::task::JoinHandle<()>) {
@@ -1310,7 +1316,7 @@ async fn shared_transports_websocket_rechecks_before_frames_and_settles_actor() 
     .unwrap();
     server.abort();
     upstream_task.abort();
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1415,7 +1421,7 @@ async fn shared_transports_pool_exact_member_no_silent_failover() {
             .is_err()
         );
         upstream.verify().await;
-        f.f.state.db.drop().await.unwrap();
+        f.cleanup().await;
     }
 }
 
@@ -1491,7 +1497,7 @@ async fn shared_transports_connect_fixed_origin_stops_before_next_buffer() {
     f.assert_audit("proxy_connect_closed", false).await;
     server.abort();
     upstream.abort();
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1575,7 +1581,7 @@ async fn shared_transports_platform_grants_are_recipient_scoped_and_live() {
             .await
             .is_err()
     );
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1596,6 +1602,7 @@ async fn shared_transports_readiness_refuses_new_entries_preserves_foreground() 
     .await
     .unwrap()
     .unwrap();
+    crate::services::security_readiness_service::stop_test_replica(&f.f.state.db).await;
     f.f.state
         .db
         .collection::<Document>("security_replicas")
@@ -1668,7 +1675,7 @@ async fn shared_transports_readiness_refuses_new_entries_preserves_foreground() 
             .await
             .is_err()
     );
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1765,7 +1772,7 @@ async fn shared_transports_opaque_streams_cannot_bypass_operation_policies() {
     );
     assert!(upstream.received_requests().await.unwrap().is_empty());
     server.abort();
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1802,7 +1809,7 @@ async fn shared_transports_security_streams_require_complete_shared_context() {
         }
     }
     task.abort();
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1838,6 +1845,7 @@ async fn shared_transports_security_stream_readiness_rechecked_at_egress() {
             )
             .routed(None);
         guard.revalidate().await.unwrap();
+        crate::services::security_readiness_service::stop_test_replica(&f.f.state.db).await;
         f.f.state
             .db
             .collection::<Document>("security_replicas")
@@ -1852,7 +1860,7 @@ async fn shared_transports_security_stream_readiness_rechecked_at_egress() {
             "{method}: no dispatch after transport readiness lost"
         );
     }
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 #[tokio::test]
 async fn shared_transports_security_native_llm_streams_refuse_before_resolution() {
@@ -1879,7 +1887,7 @@ async fn shared_transports_security_native_llm_streams_refuse_before_resolution(
             "native LLM streams must fail before provider resolution"
         );
     }
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1931,7 +1939,7 @@ async fn shared_transports_security_valid_uuid_stream_and_node_refusal() {
     );
     server.abort();
     task.abort();
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -1991,7 +1999,7 @@ async fn shared_transports_security_master_acl_is_bound_to_exact_connection_owne
             );
         }
     }
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -2045,7 +2053,7 @@ async fn shared_transports_security_mcp_cannot_upgrade_without_http_stream_admis
     .await;
     assert_eq!(result["result"]["isError"], true);
     assert!(upstream.received_requests().await.unwrap().is_empty());
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -2138,5 +2146,151 @@ async fn execution_permission_covers_shared_actor_connection_without_consent_or_
             .unwrap(),
         0
     );
-    f.f.state.db.drop().await.unwrap();
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn shared_stream_voice_and_owner_floor_filter_unrelated_key_rules() {
+    use crate::models::{downstream_service::DownstreamService, user_service::UserService};
+    use crate::services::{approval_service, voice::credentials as voice_credentials};
+    let f = TransportFixture::new("shared_key_policy", "https://api.openai.com/v1").await;
+    let db = &f.f.state.db;
+    let auth = f.auth().await;
+    let key = auth.api_key_id.as_deref().unwrap();
+    let other = crate::services::key_service::create_api_key(
+        db,
+        &f.f.outsider,
+        "sibling",
+        "proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let catalog = db
+        .collection::<DownstreamService>("downstream_services")
+        .find_one(doc! {"_id":&f.catalog})
+        .await
+        .unwrap()
+        .unwrap();
+    let connection = db
+        .collection::<UserService>("user_services")
+        .find_one(doc! {"_id":&f.owner_connection})
+        .await
+        .unwrap()
+        .unwrap();
+    let actor_connection = db
+        .collection::<UserService>("user_services")
+        .find_one(doc! {"_id":&f.actor_connection})
+        .await
+        .unwrap()
+        .unwrap();
+    let voice_auth = voice_credentials::inference_authority(db, &f.row)
+        .await
+        .unwrap();
+    let descriptor =
+        crate::services::operation_descriptor::build_http_descriptor("GET", "/realtime", None);
+    let configs = db.collection::<Document>("service_approval_configs");
+    for principal in [&f.f.admin, &f.f.outsider] {
+        for service in [&f.owner_connection, &f.catalog] {
+            for effect in ["deny", "require_approval"] {
+                for keys in [vec![other.id.clone()], vec![key.to_string()], vec![]] {
+                    configs.delete_many(doc! {}).await.unwrap();
+                    configs.insert_one(doc! {"_id":Uuid::new_v4().to_string(),"user_id":principal,"service_id":service,"service_name":"Shared",
+                        "approval_required":false,"rules":[{"resource_pattern":"*","effect":effect,"api_key_ids":&keys}],
+                        "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}).await.unwrap();
+                    let applies = keys != vec![other.id.clone()];
+                    assert_eq!(
+                        transport::require_stream_policy(
+                            db,
+                            &f.f.outsider,
+                            &connection,
+                            &catalog,
+                            Some(key)
+                        )
+                        .await
+                        .is_err(),
+                        applies,
+                        "stream {principal}/{service}/{effect}/{keys:?}"
+                    );
+                    assert_eq!(
+                        voice_credentials::authorize_with_authority(
+                            db,
+                            &voice_auth,
+                            &catalog,
+                            Some(&f.owner_connection)
+                        )
+                        .await
+                        .is_err(),
+                        applies,
+                        "voice {principal}/{service}/{effect}/{keys:?}"
+                    );
+                    if service == &f.owner_connection && principal == &f.f.admin {
+                        let owner_check = approval_service::evaluate_for_chat(
+                            db,
+                            &f.f.outsider,
+                            &f.f.admin,
+                            service,
+                            &descriptor,
+                            Some("api_key"),
+                            key,
+                            false,
+                            false,
+                            Some(service),
+                            auth.assistant_chat.as_deref(),
+                            Some(key),
+                        )
+                        .await;
+                        assert_eq!(
+                            owner_check.is_err(),
+                            applies,
+                            "owner floor {effect}/{keys:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Actor-owned voice also keeps its per-operation evaluator key-aware.
+    for effect in ["deny", "require_approval"] {
+        for keys in [vec![other.id.clone()], vec![key.to_string()], vec![]] {
+            configs.delete_many(doc! {}).await.unwrap();
+            configs.insert_one(doc! {"_id":Uuid::new_v4().to_string(),"user_id":&f.f.outsider,"service_id":&f.actor_connection,"service_name":"Own voice",
+                "approval_required":false,"rules":[{"resource_pattern":"*","effect":effect,"api_key_ids":&keys}],
+                "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}).await.unwrap();
+            assert_eq!(
+                voice_credentials::authorize_with_authority(
+                    db,
+                    &voice_auth,
+                    &catalog,
+                    Some(&actor_connection.id)
+                )
+                .await
+                .is_err(),
+                keys != vec![other.id.clone()]
+            );
+        }
+    }
+    configs.delete_many(doc! {}).await.unwrap();
+    transport::require_stream_policy(db, &f.f.outsider, &connection, &catalog, Some(key))
+        .await
+        .unwrap();
+    voice_credentials::authorize_with_authority(
+        db,
+        &voice_auth,
+        &catalog,
+        Some(&f.owner_connection),
+    )
+    .await
+    .unwrap();
+    f.cleanup().await;
 }
