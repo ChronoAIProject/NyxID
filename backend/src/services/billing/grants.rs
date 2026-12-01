@@ -411,9 +411,13 @@ async fn request_reclaim_tree(
                 affected.push(grant);
             }
             if affected.is_empty() {
-                return Err(AppError::BadRequest(
-                    "credit grant is not active or has an in-flight settlement".into(),
-                ));
+                return if immediate {
+                    Err(AppError::BadRequest(
+                        "credit grant is not active or has an in-flight settlement".into(),
+                    ))
+                } else {
+                    Ok(Vec::new())
+                };
             }
             // The explicit write on a consumed root is essential. A transfer
             // always writes the root and cannot create a child after reclaim.
