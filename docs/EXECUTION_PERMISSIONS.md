@@ -436,6 +436,9 @@ A proposal's independent queued → preparing → dispatched CAS admits at most 
 provider attempt **for every validity choice**. Reusable permission is never
 consumed; Operation additionally uses the existing `execution_use` claim.
 
+Pre-send preparation claims, dispatched/unknown recovery, authority/task
+cancellation and continuation withholding serialize in the same transaction
+against the live worker, exact credential identity, Stop and unexpired turn.
 A stale pre-send preparation can be recovered after two minutes. A dispatched
 attempt with a lost response is unknown and cannot be sent again. Durable result
 receipt replay performs no provider call. Bounded sweeps recover lost queue
@@ -463,8 +466,11 @@ new occurrence after receipt delivery.
 Covered writes also commit payload-free dispatch evidence on the existing original
 owner-message root at the shared final HTTP/MCP/specialized send transaction. Each
 entry binds task epoch, key, conversation, connection, prepared effect digest,
-operation ID, grant ID and sending turn. The root retains at most 128 write
-dispatches; exceeding the bound refuses before provider send. Only a fresh root
+operation ID, grant ID and sending turn. A v2-marked root retains at most 128 write
+dispatches; exceeding the bound refuses before provider send. An ordinary task
+with an absent or null evidence marker and no released continuation neither
+records dispatch evidence nor acquires this limit. Unknown marker versions and
+released continuations without complete evidence refuse before send. Only a fresh root
 admitted under v2 fleet readiness is marked as having complete evidence; an older
 root is never backfilled. An unmarked historical root cannot acquire a new
 continuation batch proof or release a model handoff. A released retained-owner turn consults this evidence
@@ -485,10 +491,12 @@ resume does not decrypt another copy of it. Normal egress still requires the
 live conversation-key relationship; reusing the verified bytes does not bypass
 revocation of that relationship or the key.
 
-Every distinct request in a batched wake must have a successful, available receipt
+Already completed receipts that are released or delivered remain receipt-only
+and do not join a fresh continuation cohort. Every other distinct request in a
+batched wake must have a successful, available receipt
 and a version-2 pending `owner_continuation` marker. Before any provider dispatch,
 a worker-fenced transaction binds the sorted, distinct IDs of the complete
-original decision wake to every eligible actionable member, after continuation
+fresh continuation cohort to every eligible actionable member, after continuation
 readiness is resolved. A wake containing an ordinary event binds blocked markers.
 Provider completion preserves this immutable batch proof and never replaces it
 with a smaller recovery wake. A marker alone is not success evidence: release
@@ -552,10 +560,12 @@ Marker authoring and release require the optional fleet capability
 `permissions:execution-owner-continuation-v2`. It requires observed support from
 all serving readers, admission, dispatch, settlement and recovery workers; v1
 support does not satisfy it. Fresh effects retain receipt-only behavior until it
-is ready; pending marked continuations refuse on readiness loss. Version-1
+is ready; optional readiness lookup errors leave ordinary admission unmarked
+and approved effects receipt-only. Pending marked continuations refuse on readiness loss. Version-1
 pending markers remain receipt-only on upgraded workers, and v2 markers cannot
 release through v1 readers. It adds no cohort prerequisite, feature flag,
-collection, index or backfill. Before binary rollback, disable effective execution
+collection or backfill. Versioned compound indexes bind release lookups to the
+conversation and released turn. Before binary rollback, disable effective execution
 cohorts and drain/cancel pending owner continuations and marked original tasks on
 upgraded workers. Older binaries must not rejoin an activated fleet or continue
 those tasks: they cannot preserve batch proofs, complete dispatch evidence or the
@@ -1089,7 +1099,12 @@ Both proofs and their deadlines are checked again after the provider receipt is
 durable, including the original task and assignment context reset. Display-only
 audience labels never supply authority. It creates no owner-continuation release
 marker and grants no owner or supervisor credentials;
-model/tool execution retains the specialist's own current grants. A newly uncertain
+model/tool execution retains the specialist's own current grants. Owner-only
+continuation release and withholding run only when an admitted request satisfies
+the owner/version eligibility predicate, captured before source and readiness
+checks narrow it. An assigned v5 specialist readback skips this reconciliation;
+a mixed wake with an eligible owner request retains it. Both specialist source
+proofs remain required after the durable provider receipt. A newly uncertain
 attempt permits only a qualified observation; terminal or replayed receipts cannot
 start another readback. A terminal failed-HTTP receipt retains that failure
 attribution and the unconfirmed final-state qualification. Coalesced outcomes

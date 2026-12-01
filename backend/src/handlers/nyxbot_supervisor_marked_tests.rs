@@ -717,6 +717,599 @@ async fn reject_other_routes(j: &Journey, review: &ApprovalRequest, code: &str) 
 async fn initial_gap(j: &Journey) -> ApprovalRequest {
     initial_gap_stage(j, 1).await
 }
+
+#[derive(Default)]
+struct LookupTrace {
+    provider: std::sync::Mutex<Vec<Value>>,
+    telegram: std::sync::Mutex<Vec<(Value, String)>>,
+    next_message: AtomicUsize,
+}
+
+#[derive(Debug, PartialEq)]
+struct LookupReplaySnapshot {
+    deliveries: Vec<Document>,
+    saved_results: Vec<Document>,
+    relay_deliveries: Vec<Document>,
+    outbound_messages: Vec<Document>,
+    telegram_wire: Vec<Value>,
+    telegram_receipts: Vec<(Value, String)>,
+    next_message: usize,
+}
+
+async fn lookup_replay_rows(j: &Journey, collection: &str, filter: Document) -> Vec<Document> {
+    j.state
+        .db
+        .collection::<Document>(collection)
+        .find(filter)
+        .sort(doc! {"_id":1})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+async fn lookup_replay_snapshot(j: &Journey, trace: &LookupTrace) -> LookupReplaySnapshot {
+    // This database belongs to this journey. Do not filter by the old final's
+    // marker, source, status or IDs: a new or misrouted occurrence must appear.
+    let deliveries = lookup_replay_rows(j, "execution_permission_deliveries", doc! {}).await;
+    assert!(!deliveries.is_empty());
+    let message_ids: Vec<_> = deliveries
+        .iter()
+        .map(|delivery| delivery.get_str("message_id").unwrap().to_owned())
+        .collect();
+    let saved_results =
+        lookup_replay_rows(j, "assistant_messages", doc! {"_id":{"$in":message_ids}}).await;
+    let relay_deliveries = lookup_replay_rows(j, "channel_reply_deliveries", doc! {}).await;
+    let outbound_messages =
+        lookup_replay_rows(j, "channel_messages", doc! {"direction":"outbound"}).await;
+    let telegram_wire = j
+        .chat
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path().ends_with("/sendMessage"))
+        .map(|request| {
+            json!({"method":request.method.as_str(),"path":request.url.path(),
+                "query":request.url.query(),"body":request.body_json::<Value>().unwrap()})
+        })
+        .collect();
+    let telegram_receipts = trace.telegram.lock().unwrap().clone();
+    let next_message = trace.next_message.load(Ordering::SeqCst);
+    assert_eq!(next_message, telegram_receipts.len());
+    let returned_ids: std::collections::HashSet<_> =
+        telegram_receipts.iter().map(|(_, id)| id).collect();
+    assert_eq!(returned_ids.len(), telegram_receipts.len());
+    LookupReplaySnapshot {
+        deliveries,
+        saved_results,
+        relay_deliveries,
+        outbound_messages,
+        telegram_wire,
+        telegram_receipts,
+        next_message,
+    }
+}
+
+async fn lookup_replay_turns(
+    j: &Journey,
+    conversations: &[String],
+) -> std::collections::BTreeSet<(String, String)> {
+    let mut turns: std::collections::BTreeSet<_> = lookup_replay_rows(
+        j,
+        "assistant_messages",
+        doc! {"user_id":OWNER,"conversation_id":{"$in":conversations.to_vec()},"role":"assistant"},
+    )
+    .await
+    .iter()
+    .map(|message| {
+        (
+            message.get_str("conversation_id").unwrap().to_owned(),
+            message.get_str("turn_id").unwrap().to_owned(),
+        )
+    })
+    .collect();
+    // Include admitted turns before they have a durable assistant message.
+    for conversation in lookup_replay_rows(
+        j,
+        "assistant_conversations",
+        doc! {"user_id":OWNER,"_id":{"$in":conversations.to_vec()}},
+    )
+    .await
+    {
+        if let Ok(active) = conversation.get_document("active_turn") {
+            turns.insert((
+                conversation.get_str("_id").unwrap().to_owned(),
+                active.get_str("turn_id").unwrap().to_owned(),
+            ));
+        }
+    }
+    turns
+}
+
+async fn settle_lookup_replay_work(j: &Journey, specialist: &str, owner: &str) {
+    let conversations = vec![specialist.to_owned(), owner.to_owned()];
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            // Capture both conversations together. A turn can finish, enqueue
+            // the other thread and clear active_turn while its hook still runs.
+            let joined = lookup_replay_turns(j, &conversations).await;
+            for (_, turn) in &joined {
+                j.settlements.lock().await.wait(turn).await;
+            }
+            let mut busy = false;
+            for conversation in &conversations {
+                let row = engine::get(&j.state.db, OWNER, conversation).await.unwrap();
+                if row.active_turn.is_some() || !row.pending_events.is_empty() {
+                    busy = true;
+                    crate::handlers::assistant_team::wake(&j.state, OWNER, conversation).await;
+                }
+            }
+            if !busy && lookup_replay_turns(j, &conversations).await == joined {
+                let deliveries =
+                    lookup_replay_rows(j, "execution_permission_deliveries", doc! {}).await;
+                for delivery in deliveries {
+                    crate::handlers::nyxbot::execution_delivery::for_turn(
+                        &j.state,
+                        delivery.get_str("turn_id").unwrap(),
+                    )
+                    .await;
+                }
+                // for_turn processes Pending and logs errors; its return alone
+                // is no completion proof. Recheck the complete hook set, both
+                // queues and actual durable delivery outcomes after draining.
+                for conversation in &conversations {
+                    let row = engine::get(&j.state.db, OWNER, conversation).await.unwrap();
+                    busy |= row.active_turn.is_some() || !row.pending_events.is_empty();
+                }
+                if !busy && lookup_replay_turns(j, &conversations).await == joined {
+                    let deliveries =
+                        lookup_replay_rows(j, "execution_permission_deliveries", doc! {}).await;
+                    assert!(!deliveries.is_empty());
+                    for delivery in deliveries {
+                        let delivery: crate::models::execution_permission_channel::Delivery =
+                            bson::from_document(delivery).unwrap();
+                        assert_eq!(
+                            delivery.state, "confirmed",
+                            "every result delivery must have a successful durable outcome"
+                        );
+                        let plan = delivery.preparation.as_ref().unwrap();
+                        assert!(plan.total > 0);
+                        assert_eq!(plan.next, plan.total);
+                        assert_eq!(plan.receipts.len(), usize::try_from(plan.total).unwrap());
+                    }
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a stable set of replay turns, queues and successful deliveries must finish");
+}
+
+fn lookup_response_frames(stream: &str) -> Vec<Value> {
+    stream
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect()
+}
+
+fn lookup_completed_response(stream: &str) -> Value {
+    let completed: Vec<Value> = lookup_response_frames(stream)
+        .into_iter()
+        .filter(|frame| frame["type"] == "response.completed")
+        .collect();
+    assert_eq!(completed.len(), 1);
+    completed[0]["response"].clone()
+}
+
+async fn trace_lookup_journey(j: &Journey) -> Arc<LookupTrace> {
+    let trace = Arc::new(LookupTrace::default());
+    let provider = trace.clone();
+    let ledger = j.ledger.clone();
+    let selected = j.script.selected.clone();
+    Mock::given(method("PUT"))
+        .and(path_regex(
+            ".*/bitable/v1/apps/bascnLedger/tables/tblLedger/records/[^/]+$",
+        ))
+        .respond_with(move |request: &wiremock::Request| {
+            let record = request.url.path().rsplit('/').next().unwrap();
+            let body: Value = request.body_json().unwrap();
+            assert_eq!(record, selected);
+            assert_eq!(body, json!({"fields":{"Status":"Approved"}}));
+            let mut ledger = ledger.lock().unwrap();
+            ledger.writes.push((record.into(), body.clone()));
+            ledger.target = "Approved".into();
+            let result = json!({"code":0,"data":{"record":{"record_id":record}},
+                "receipt_id":Uuid::new_v4().to_string()});
+            provider.provider.lock().unwrap().push(json!({
+                "method":"PUT","path":request.url.path(),"body":body,"result":result,
+                "request_id":request.headers.get("x-request-id").and_then(|value| value.to_str().ok())
+            }));
+            ResponseTemplate::new(200).set_body_json(result)
+        })
+        .with_priority(1)
+        .mount(&j._ledger_server)
+        .await;
+    let provider = trace.clone();
+    let ledger = j.ledger.clone();
+    let script = j.script.clone();
+    Mock::given(method("POST"))
+        .and(path_regex(
+            ".*/bitable/v1/apps/bascnLedger/tables/tblLedger/records/search$",
+        ))
+        .respond_with(move |request: &wiremock::Request| {
+            let mut ledger = ledger.lock().unwrap();
+            let target = ledger.target.clone();
+            ledger.reads.push(target);
+            let receipt_id = Uuid::new_v4().to_string();
+            let result = json!({"code":0,"receipt_id":receipt_id,
+                "data":{"items":[
+                    {"record_id":script.control,"fields":{"Status":ledger.control,
+                        "Observation":format!("provider-search-{}:{}",ledger.reads.len(),script.control)}},
+                    {"record_id":script.selected,"fields":{"Status":ledger.target,
+                        "Observation":format!("provider-search-{}:{}. Provider read {}",ledger.reads.len(),script.selected,receipt_id)}}
+                ],"has_more":false}});
+            provider.provider.lock().unwrap().push(json!({
+                "method":"POST","path":request.url.path(),
+                "body":request.body_json::<Value>().unwrap(),"result":result,
+                "request_id":request.headers.get("x-request-id").and_then(|value| value.to_str().ok())
+            }));
+            ResponseTemplate::new(200).set_body_json(result)
+        })
+        .with_priority(1)
+        .mount(&j._ledger_server)
+        .await;
+    let telegram = trace.clone();
+    Mock::given(path_regex(".*/sendMessage$"))
+        .respond_with(move |request: &wiremock::Request| {
+            let id = 10_000 + telegram.next_message.fetch_add(1, Ordering::SeqCst);
+            telegram
+                .telegram
+                .lock()
+                .unwrap()
+                .push((request.body_json().unwrap(), id.to_string()));
+            ResponseTemplate::new(200).set_body_json(json!({"ok":true,"result":{"message_id":id}}))
+        })
+        .with_priority(1)
+        .mount(&j.chat)
+        .await;
+    trace
+}
+
+#[tokio::test]
+async fn supervisor_write_marked_fresh_readback_skips_owner_lookup_and_revalidates_source() {
+    use crate::services::execution_permission_dispatch::proposals::owner_lookup_test::Fault;
+    for proxy in [false, true] {
+        for source in ["live", "revoked", "guest"] {
+            let j = Box::pin(marked_journey(proxy)).await;
+            j.script.repeat_after_resume.store(true, Ordering::SeqCst);
+            let proposal = initial_gap(&j).await;
+            let trace = trace_lookup_journey(&j).await;
+            let effect = proposals::owner_lookup_test::prepared_witness(&j.state, &proposal).await;
+            web_allow(&j, &proposal, "operation", &Uuid::new_v4().to_string()).await;
+            let (review, code) = wait_review(&j).await;
+            let binding = review.supervisor_write.as_ref().unwrap();
+            let channel = binding.source.channel.channel_id.clone();
+            let specialist = binding.specialist_conversation.clone();
+            let specialist_turn = binding.specialist_turn.clone();
+            let after_receipt = if source == "live" {
+                None
+            } else {
+                let hook: proposals::ModelApprovalHook = Arc::new(move |db, request| {
+                    let channel = channel.clone();
+                    let specialist = specialist.clone();
+                    let specialist_turn = specialist_turn.clone();
+                    Box::pin(async move {
+                        let stored = db
+                            .collection::<ApprovalRequest>("approval_requests")
+                            .find_one(doc! {"_id":&request.id})
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let p = proposals::proposal(&stored).unwrap();
+                        assert_eq!(p.state, "completed");
+                        assert_eq!(stored.activity_outcome.as_deref(), Some("completed"));
+                        assert!(p.result.is_some());
+                        assert_eq!(p.resume_turn_id.as_deref(), Some(specialist_turn.as_str()));
+                        let result = if source == "guest" {
+                            db.collection::<Document>("assistant_conversations")
+                                .update_one(
+                                    doc! {"_id":&specialist,"guest_turn":false,
+                                    "active_turn.turn_id":&specialist_turn},
+                                    doc! {"$set":{"guest_turn":true}},
+                                )
+                                .await
+                                .unwrap()
+                        } else {
+                            db.collection::<Document>("nyxbot_channels")
+                                .update_one(
+                                    doc! {"_id":&channel,"owner_sender_ids":"7"},
+                                    doc! {"$set":{"owner_sender_ids":[]}},
+                                )
+                                .await
+                                .unwrap()
+                        };
+                        assert_eq!(result.modified_count, 1);
+                    })
+                });
+                Some(hook)
+            };
+            let fault = Fault::arm(&j.state.db, after_receipt);
+            assert_no_write(&j);
+            assert!(trace.provider.lock().unwrap().is_empty());
+            let delivery = cursor(&j).await;
+            let decision =
+                body_text(owner(&j, &format!("yes write-{code}"), "ws7-lookup-yes").await).await;
+            assert!(decision.contains("Write approval saved"));
+            let completed = wait_terminal(&j, &proposal.id).await;
+            assert_eq!(completed.activity_outcome.as_deref(), Some("completed"));
+            assert_eq!(proposals::proposal(&completed).unwrap().state, "completed");
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while fault.receipts() != 1 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            if source == "live" {
+                let marker = format!("provider-search-3:{}", j.script.selected);
+                let report = later_dm_report(&j, &delivery, &review, &marker).await;
+                assert_row_report(&report, &j, "Approved", 3);
+                wait_idle(&j, &binding.specialist_conversation).await;
+                let provider = trace.provider.lock().unwrap().clone();
+                assert_eq!(provider.len(), 2);
+                assert_eq!(provider[0]["method"], "PUT");
+                assert_eq!(provider[1]["method"], "POST");
+                assert_eq!(provider[0]["body"], json!({"fields":{"Status":"Approved"}}));
+                assert!(
+                    provider[0]["path"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with(&j.script.selected)
+                );
+                let write_id = provider[0]["result"]["receipt_id"].as_str().unwrap();
+                let read_id = provider[1]["result"]["receipt_id"].as_str().unwrap();
+                assert_ne!(write_id, read_id);
+                assert!(report.contains(read_id));
+                assert!(!report.contains(write_id));
+                if let Some(expected) = effect.generated_correlation.as_deref() {
+                    assert_eq!(provider[0]["request_id"], expected);
+                } else {
+                    assert!(!proxy, "only MCP omits the original HTTP correlation");
+                }
+                assert!(Uuid::parse_str(write_id).is_ok());
+                assert!(Uuid::parse_str(read_id).is_ok());
+                assert_eq!(effect.method, "PUT");
+                assert!(
+                    provider[0]["path"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with(effect.path.trim_start_matches('/'))
+                );
+                assert_eq!(effect.body, provider[0]["body"]);
+                let p = proposals::proposal(&completed).unwrap();
+                assert_eq!(
+                    p.effect_id,
+                    proposals::proposal(&proposal).unwrap().effect_id
+                );
+                assert_eq!(
+                    p.prepared_digest,
+                    proposals::proposal(&proposal).unwrap().prepared_digest
+                );
+                assert!(p.claim_id.is_some());
+                assert!(p.grant_id.is_some());
+                assert_eq!(
+                    p.resume_turn_id.as_deref(),
+                    Some(binding.specialist_turn.as_str())
+                );
+                let receipt = proposals::result_for_human(&j.state, &completed)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    receipt,
+                    "Operation finished (HTTP 200). A provider receipt was received; an independent read is required before reporting the final row state."
+                );
+                let observations = j.observed.lock().await.clone();
+                let readback = observations
+                    .iter()
+                    .find(|event| event["stage"] == "retained_readback")
+                    .unwrap();
+                assert_eq!(
+                    tool_value(&readback["result"]).unwrap(),
+                    provider[1]["result"]
+                );
+                assert_eq!(readback["turn_id"], binding.specialist_turn);
+                assert_eq!(readback["requested"]["record"], j.script.selected);
+                assert_ne!(readback["requested"]["record"], j.script.control);
+                let owner_turn = observations
+                    .iter()
+                    .find(|event| {
+                        event["stage"] == "supervisor_event"
+                            && event["sources"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|s| s["id"] == binding.specialist_turn)
+                    })
+                    .unwrap();
+                let saved = j.state.db.collection::<crate::models::execution_permission_channel::Delivery>("execution_permission_deliveries")
+                    .find_one(doc! {"user_id":OWNER,"conversation_id":&binding.source.channel.conversation_id,
+                        "turn_id":owner_turn["turn_id"].as_str().unwrap(),"state":"confirmed",
+                        "task.task.root_id":&binding.marked.as_ref().unwrap().task.task.root_id,
+                        "task.channel_source.event_id":&binding.marked.as_ref().unwrap().task.channel_source.as_ref().unwrap().event_id
+                    }).await.unwrap().unwrap();
+                let telegram = trace.telegram.lock().unwrap().clone();
+                for part in &saved.preparation.as_ref().unwrap().receipts {
+                    let matches: Vec<_> = telegram
+                        .iter()
+                        .filter(|(_, id)| part.platform_message_ids == [id.clone()])
+                        .collect();
+                    assert_eq!(matches.len(), 1);
+                    assert_eq!(matches[0].0["chat_id"], "123");
+                    assert!(matches[0].0["reply_to_message_id"].as_i64().unwrap() > 0);
+                    assert!(report.contains(matches[0].0["text"].as_str().unwrap()));
+                }
+                settle_lookup_replay_work(
+                    &j,
+                    &binding.specialist_conversation,
+                    &binding.source.channel.conversation_id,
+                )
+                .await;
+                let original = lookup_completed_response(&decision);
+                let response_id = original["id"].as_str().unwrap().to_owned();
+                let item_id = original["output"][0]["id"].as_str().unwrap();
+                assert!(Uuid::parse_str(item_id.strip_prefix("msg_").unwrap()).is_ok());
+                let original_text = "Write approval saved for the original waiting request. The specialist must read the record before confirming its final value.";
+                let original_item = json!({"id":item_id,"type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":original_text}]});
+                // This fixture sends legacy metadata containing cmaeg.event
+                // only, so accepts_prefix refuses stored-reply negotiation.
+                assert_eq!(owner_text(&decision), original_text);
+                assert_eq!(
+                    lookup_response_frames(&decision),
+                    vec![
+                        json!({"type":"response.created","response":{"id":response_id,"status":"in_progress"}}),
+                        json!({"type":"response.output_item.done","output_index":0,"item":original_item}),
+                        json!({"type":"response.completed","response":{"id":response_id,"status":"completed","output":[original_item]}}),
+                    ]
+                );
+                let bound_channel = crate::services::nyxbot_channel_setup_service::load_channel(
+                    &j.state,
+                    OWNER,
+                    &j.channel.id,
+                )
+                .await
+                .unwrap();
+                assert_eq!(bound_channel.binding_id.as_deref(), Some("bnd_ws7"));
+                let replay_source = doc! {"user_id":OWNER,"channel_id":&bound_channel.id,
+                "event_id":"ws7-lookup-yes","relay_message_id":"ws7-lookup-yes",
+                "response_read.commands.response_id":&response_id};
+                let source_before =
+                    lookup_replay_rows(&j, "nyxbot_events", replay_source.clone()).await;
+                assert_eq!(source_before.len(), 1);
+                assert_eq!(source_before[0].get_str("status").unwrap(), "refused");
+                assert!(
+                    source_before[0]
+                        .get("turn_id")
+                        .is_none_or(|id| id == &bson::Bson::Null)
+                );
+                assert!(!source_before[0].contains_key("response_reply"));
+                let mapping: crate::models::nyxbot_response_read::ResponseRead =
+                    bson::from_document(
+                        source_before[0]
+                            .get_document("response_read")
+                            .unwrap()
+                            .clone(),
+                    )
+                    .unwrap();
+                assert_eq!(mapping.binding_id, bound_channel.binding_id);
+                assert_eq!(mapping.commands.len(), 1);
+                assert_eq!(mapping.commands[0].response_id, response_id);
+                let identity = sha256_hex(format!("{}:bnd_ws7:{PARTITION}", bound_channel.id));
+                let conversation = format!("nyxbot_{}", &identity[..32]);
+                assert_eq!(mapping.conversation_id, conversation);
+                let expected_replay: Vec<Value> = [
+                    (0, "created", "queued"),
+                    (1, "in_progress", "in_progress"),
+                    (2, "completed", "completed"),
+                ].into_iter().map(|(sequence, kind, status)| json!({
+                    "type":format!("response.{kind}"),"sequence_number":sequence,
+                    "response":{"id":response_id,"object":"response","status":status,"output":[],
+                        "conversation":{"id":conversation},"metadata":{"cmaeg.event":"ws7-lookup-yes"}}
+                })).collect();
+                let ack = crate::handlers::nyxbot::response_read::load(
+                    &j.state,
+                    &bound_channel,
+                    &response_id,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(ack.admitted && ack.terminal);
+                assert!(ack.reply.is_none());
+                assert_eq!(ack.payload.frames, expected_replay);
+                assert_eq!(ack.payload.snapshot, expected_replay[2]["response"]);
+                // Legacy no-turn replay reconstructs empty output. The original
+                // acknowledgement above is not stored/re-emitted as a reply,
+                // and no Telegram send is exempted as an acknowledgement.
+                let before_replay = lookup_replay_snapshot(&j, &trace).await;
+                let replay =
+                    body_text(owner(&j, &format!("yes write-{code}"), "ws7-lookup-yes").await)
+                        .await;
+                assert_eq!(lookup_response_frames(&replay), expected_replay);
+                crate::handlers::assistant_team::wake(
+                    &j.state,
+                    OWNER,
+                    &binding.specialist_conversation,
+                )
+                .await;
+                settle_lookup_replay_work(
+                    &j,
+                    &binding.specialist_conversation,
+                    &binding.source.channel.conversation_id,
+                )
+                .await;
+                assert_eq!(
+                    later_dm_report(&j, &delivery, &review, &marker).await,
+                    report
+                );
+                assert_eq!(
+                    lookup_replay_rows(&j, "nyxbot_events", replay_source).await,
+                    source_before
+                );
+                assert_eq!(lookup_replay_snapshot(&j, &trace).await, before_replay);
+                assert_eq!(*trace.provider.lock().unwrap(), provider);
+            } else {
+                wait_idle(&j, &binding.specialist_conversation).await;
+                assert_eq!(trace.provider.lock().unwrap().len(), 1);
+                assert!(
+                    !j.observed
+                        .lock()
+                        .await
+                        .iter()
+                        .any(|event| event["stage"] == "retained_readback")
+                );
+                let history = owner_history(&j, &binding.specialist_conversation).await;
+                assert!(history["messages"].as_array().unwrap().iter().any(
+                    |message| message["role"] == "assistant"
+                        && message["turn_id"] == binding.specialist_turn
+                        && message["error_code"] == "cancelled"
+                ));
+            }
+            assert_eq!(
+                fault.lookups(),
+                0,
+                "{source}: assigned v5 never queries owner receipts"
+            );
+            let completed = load(&j, &proposal.id).await;
+            assert!(
+                proposals::proposal(&completed)
+                    .unwrap()
+                    .owner_continuation
+                    .is_none()
+            );
+            let ledger = j.ledger.lock().unwrap();
+            assert_eq!(ledger.writes.len(), 1);
+            assert_eq!(ledger.control, "Untouched");
+            assert_eq!(
+                ledger.reads,
+                if source == "live" {
+                    vec!["Pending", "Pending", "Approved"]
+                } else {
+                    vec!["Pending", "Pending"]
+                }
+            );
+            drop(ledger);
+            remove_adapter(&j);
+        }
+    }
+}
+
 async fn initial_gap_stage(j: &Journey, stage: usize) -> ApprovalRequest {
     let listing = marked_assign(
         j,
@@ -1748,6 +2341,7 @@ async fn supervisor_write_marked_http_and_mcp_grant_resume_and_covered_calls_kee
             Some(true),
             Some(&ApprovalMode::Grant),
             Some(&[ApprovalRule {
+                api_key_ids: vec![],
                 mandatory_review: false,
                 methods: vec!["PUT".into()],
                 resource_pattern: "*".into(),
@@ -1935,6 +2529,7 @@ async fn supervisor_write_marked_autoallow_gap_and_policy_race_refuse_before_pro
             }
             let rules = if control == "node_required" {
                 vec![ApprovalRule {
+                    api_key_ids: vec![],
                     mandatory_review: false,
                     methods: vec!["PUT".into()],
                     resource_pattern: "*".into(),
@@ -2818,6 +3413,93 @@ async fn supervisor_write_marked_coalesced_decisions_preserve_notices_and_do_not
         assert_eq!(ledger.target, if failed { "Pending" } else { "Approved" });
         assert_eq!(ledger.control, "Untouched");
         drop(ledger);
+        remove_adapter(&j);
+    }
+}
+
+#[tokio::test]
+async fn supervisor_write_marked_key_specific_ask_keeps_exact_dm_floor_in_full_access() {
+    use crate::models::service_approval_config::{ApprovalEffect, ApprovalMode, ApprovalRule};
+    for proxy in [false, true] {
+        let j = Box::pin(marked_journey(proxy)).await;
+        full_access(&j).await;
+        let listing = marked_assign(
+            &j,
+            "Ask accountant for today's pending ledger rows",
+            "ws14-key-list",
+        )
+        .await;
+        let list = owner_text(
+            &tokio::time::timeout(Duration::from_secs(25), listing)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_row_report(&list, &j, "Pending", 1);
+        let agent = j
+            .state
+            .db
+            .collection::<Document>("assistant_agents")
+            .find_one(doc! {"user_id":OWNER,"name":"accountant"})
+            .await
+            .unwrap()
+            .unwrap();
+        let child = j
+            .state
+            .db
+            .collection::<Document>("assistant_conversations")
+            .find_one(doc! {"user_id":OWNER,"agent_id":agent.get_str("_id").unwrap()})
+            .await
+            .unwrap()
+            .unwrap();
+        let key = child.get_str("credential_api_key_id").unwrap();
+        let connection = j
+            .state
+            .db
+            .collection::<Document>("user_services")
+            .find_one(doc! {"user_id":OWNER,"slug":"ledger"})
+            .await
+            .unwrap()
+            .unwrap();
+        crate::services::approval_service::set_service_approval_config(
+            &j.state.db,
+            OWNER,
+            connection.get_str("catalog_service_id").unwrap(),
+            "Ledger",
+            Some(true),
+            Some(&ApprovalMode::PerRequest),
+            Some(&[ApprovalRule {
+                api_key_ids: vec![key.to_owned()],
+                mandatory_review: false,
+                methods: vec!["PUT".into()],
+                resource_pattern: "*".into(),
+                verbs: vec![],
+                effect: ApprovalEffect::RequireApproval,
+                mode: ApprovalMode::PerRequest,
+            }]),
+            Some(&ApprovalEffect::AutoAllow),
+        )
+        .await
+        .unwrap();
+        j.stage.store(1, Ordering::SeqCst);
+        let result = marked_assign(&j, &j.script.selection(), "ws14-key-write").await;
+        let (review, code) = wait_review(&j).await;
+        assert!(review.fresh_decision);
+        assert_eq!(review.caller_api_key_id.as_deref(), Some(key));
+        assert_eq!(review.supervisor_write.as_ref().unwrap().version, 2);
+        assert_eq!(
+            crate::services::approval_service::decision_destination(&review),
+            Some(crate::services::approval_service::DecisionDestination::OriginatingOwnerChat)
+        );
+        assert_no_write(&j);
+        reject_ordinary_web(&j, &review).await;
+        let denied = body_text(owner(&j, &format!("no write-{code}"), "ws14-key-deny").await).await;
+        assert!(denied.contains("Write rejected"));
+        tokio::time::timeout(Duration::from_secs(25), result)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_no_write(&j);
         remove_adapter(&j);
     }
 }

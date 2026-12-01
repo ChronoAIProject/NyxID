@@ -110,9 +110,9 @@ pub(super) async fn bind_batch(
     state: &crate::AppState,
     row: &AssistantConversation,
     requests: &[ApprovalRequest],
-    batch: &[String],
     typed_wake: bool,
 ) -> AppResult<bool> {
+    let batch = pending_cohort(requests)?;
     let mut candidates = Vec::new();
     for request in requests {
         let p = proposal(request)?;
@@ -126,9 +126,8 @@ pub(super) async fn bind_batch(
         }
     }
     if candidates.is_empty()
-        || !crate::services::security_readiness_service::serving_report(&state.db, READINESS)
-            .await?
-            .serving_ready
+        || !matches!(crate::services::security_readiness_service::serving_report(&state.db, READINESS)
+            .await, Ok(report) if report.serving_ready)
     {
         return Ok(false);
     }
@@ -149,7 +148,7 @@ pub(super) async fn bind_batch(
         return Ok(false);
     }
     let mut session = state.db.client().start_session().await?;
-    session.start_transaction().and_run((&state.db, row, task, &candidates, batch),
+    session.start_transaction().and_run((&state.db, row, task, &candidates, &batch),
         |session, (db, row, task, candidates, batch)| Box::pin(async move {
             let result: AppResult<()> = async {
                 let mut filter = engine::WorkerFence::capture(row)?.filter();
@@ -180,6 +179,53 @@ pub(super) async fn bind_batch(
             crate::services::api_key_mutation_service::transaction_result(result)
         })).await.map_err(crate::services::api_key_mutation_service::map_transaction_error)?;
     Ok(true)
+}
+
+/// Completed receipts already released or delivered cannot block fresh work.
+/// Every other admitted decision stays in the cohort, including failures/waits.
+pub(super) fn pending_cohort(requests: &[ApprovalRequest]) -> AppResult<Vec<String>> {
+    let mut cohort = Vec::new();
+    for request in requests {
+        let p = proposal(request)?;
+        if p.state == "completed"
+            && (p.delivered_turn_id.is_some()
+                || p.owner_continuation
+                    .as_ref()
+                    .is_some_and(|r| r.released_turn_id.is_some()))
+        {
+            continue;
+        }
+        cohort.push(request.id.clone());
+    }
+    cohort.sort();
+    cohort.dedup();
+    Ok(cohort)
+}
+
+/// Serialize pre-send and recovery mutations against Stop, worker loss,
+/// credential replacement and MongoDB-time lease expiry.
+pub(super) async fn fence_worker(
+    db: &Database,
+    session: &mut ClientSession,
+    row: &AssistantConversation,
+) -> AppResult<()> {
+    let mut filter = engine::WorkerFence::capture(row)?.filter();
+    filter.extend(doc! {
+        "credential_api_key_id": &row.credential_api_key_id,
+        "active_turn.stop_requested": false,
+        "$expr": unexpired_turn(),
+    });
+    if db
+        .collection::<Document>("assistant_conversations")
+        .update_one(filter, doc! {"$inc": {"execution_dispatch_fence": 1_i64}})
+        .session(session)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 pub(super) struct Receipt {
@@ -424,9 +470,14 @@ impl OwnerContinuation {
 }
 
 /// A mixed wake is a terminal receipt, including if it crashes before settlement.
-pub(super) async fn withhold(db: &Database, receipts: &[Receipt]) -> AppResult<()> {
+pub(super) async fn withhold(
+    db: &Database,
+    row: &AssistantConversation,
+    receipts: &[Receipt],
+) -> AppResult<()> {
     let mut session = db.client().start_session().await?;
     session.start_transaction().await?;
+    fence_worker(db, &mut session, row).await?;
     for receipt in receipts {
         db.collection::<Document>(REQUESTS)
             .update_one(

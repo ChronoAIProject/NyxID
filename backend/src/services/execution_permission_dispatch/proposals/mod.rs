@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub(crate) mod continuation;
-pub(in crate::services::execution_permission_dispatch) mod effects;
+pub(crate) mod effects;
 mod lifecycle;
+#[cfg(test)]
+pub(crate) mod owner_lookup_test;
 mod presentation;
 pub(crate) mod record;
 mod resume;

@@ -695,12 +695,10 @@ pub(crate) async fn mark_effect_evidence(
     if task.task.root_kind != TaskRootKind::Message || task.task.root_id != message_id {
         return Ok(());
     }
-    if !super::super::security_readiness_service::serving_report(
+    if !matches!(super::super::security_readiness_service::serving_report(
         db,
         proposals::continuation::READINESS,
-    )
-    .await?
-    .serving_ready
+    ).await, Ok(report) if report.serving_ready)
     {
         return Ok(());
     }

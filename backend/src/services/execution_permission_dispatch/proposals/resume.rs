@@ -370,7 +370,8 @@ pub(crate) async fn resume_turn(
     if requests.len() != batch.len() {
         return Err(missing());
     }
-    let batch_bound = continuation::bind_batch(state, row, &requests, &batch, typed_wake).await?;
+    let pending_cohort = continuation::pending_cohort(&requests)?;
+    let batch_bound = continuation::bind_batch(state, row, &requests, typed_wake).await?;
     if batch_bound {
         requests = state
             .db
@@ -381,6 +382,7 @@ pub(crate) async fn resume_turn(
             .try_collect()
             .await?;
     }
+    let mut reconcile_owner = false;
     let mut notes = Vec::new();
     let mut specialist = None;
     let mut receipts = Vec::new();
@@ -409,6 +411,9 @@ pub(crate) async fn resume_turn(
         let p = proposal(request)?;
         let version = AssistantVersion::of(request)?;
         let mut eligible = continuation::eligible(row, p, version);
+        // Capture structural owner eligibility before source/readiness narrowing.
+        // Assigned v5 specialist work cannot enter owner reconciliation.
+        reconcile_owner |= eligible;
         if version == AssistantVersion::V5 {
             require_durable_event(&state.db, row, turn, event, p).await?;
         }
@@ -441,11 +446,13 @@ pub(crate) async fn resume_turn(
                 continue;
             }
             notes.push(associated(if matches!(p.contract.context.audience,Audience::Group{..}) {"The operation completed. Its private result is available on your permission card.".into()}else{result_for_human(state,request).await?.unwrap_or_else(||"The operation completed; its retained result is no longer available.".into())}));
-            if p.owner_continuation.as_ref().is_some_and(|release| {
-                matches!(release.version, 1 | 2)
-                    && !release.blocked
-                    && release.released_turn_id.is_none()
-            }) {
+            if pending_cohort.contains(&request.id)
+                && p.owner_continuation.as_ref().is_some_and(|release| {
+                    matches!(release.version, 1 | 2)
+                        && !release.blocked
+                        && release.released_turn_id.is_none()
+                })
+            {
                 let receipt = continuation::Receipt {
                     id: id.into(),
                     version,
@@ -458,7 +465,7 @@ pub(crate) async fn resume_turn(
                     && p.owner_continuation
                         .as_ref()
                         .and_then(|release| release.batch.as_ref())
-                        == Some(&batch)
+                        == Some(&pending_cohort)
                     && request.activity_outcome.as_deref() == Some("completed")
                     && p.delivered_turn_id.is_none()
                     && p.result.is_some()
@@ -512,8 +519,9 @@ pub(crate) async fn resume_turn(
                 "provider_outcome_unknown"
             };
             let mut session = state.db.client().start_session().await?;
-            session.start_transaction().and_run((&state.db,id),move |session,(db,id)|Box::pin(async move {
+            session.start_transaction().and_run((&state.db,row,id),move |session,(db,row,id)|Box::pin(async move {
                 let result:AppResult<()>=async {
+                    continuation::fence_worker(db, session, row).await?;
                     if db.collection::<Document>(REQUESTS).update_one(version.selector(doc!{"_id":*id,"execution_proposal.v1.state":{"$in":["dispatched","unknown"]}}),version.update(doc!{"$set":{"execution_proposal.v1.state":"unknown","execution_proposal.v1.failure_code":failure},"$unset":Slot::Assistant(version).unset(&[Field::Payload])})).session(&mut *session).await?.matched_count==1 {
                         lifecycle::retire_operations(db,session,&[(*id).to_owned()]).await?;
                     }
@@ -554,6 +562,7 @@ pub(crate) async fn resume_turn(
             }
             let mut session = state.db.client().start_session().await?;
             session.start_transaction().await?;
+            continuation::fence_worker(&state.db, &mut session, row).await?;
             lifecycle::cancel_in_session(
                 &state.db,
                 &mut session,
@@ -571,14 +580,12 @@ pub(crate) async fn resume_turn(
         // This optional readiness read precedes the provider attempt. A failure
         // cannot discard a known provider success or strand its durable receipt.
         if eligible && continuation_ready.is_none() {
-            continuation_ready = Some(
+            continuation_ready = Some(matches!(
                 crate::services::security_readiness_service::serving_report(
                     &state.db,
                     continuation::READINESS,
-                )
-                .await?
-                .serving_ready,
-            );
+                ).await, Ok(report) if report.serving_ready
+            ));
         }
         if eligible && continuation_ready == Some(true) {
             let source = match owner_source {
@@ -603,7 +610,7 @@ pub(crate) async fn resume_turn(
         }
         let effect: PreparedEffect = serde_json::from_slice(&raw).map_err(encoding)?;
         let claim_id = Uuid::new_v4().to_string();
-        if !claim_preparation(&state.db, id, &claim_id, &turn.turn_id).await? {
+        if !claim_preparation(&state.db, row, id, &claim_id, &turn.turn_id).await? {
             notes.push(associated(
                 "The approved operation is already being processed.".into(),
             ));
@@ -793,7 +800,7 @@ pub(crate) async fn resume_turn(
                 marker.version == 2
                     && !marker.blocked
                     && marker.released_turn_id.is_none()
-                    && marker.batch.as_ref() == Some(&batch)
+                    && marker.batch.as_ref() == Some(&pending_cohort)
             });
         if p.owner_continuation.is_some() && !release_pending && state_name != "waiting" {
             set.insert("execution_proposal.v1.owner_continuation.blocked", true);
@@ -852,6 +859,8 @@ pub(crate) async fn resume_turn(
                 instruction.push_str(&format!(" {PROVIDER_REJECTION} Preserve the rejection in your report to NyxBot; do not infer a successful write from the read."));
                 provider_notice = Some(PROVIDER_REJECTION);
             }
+            #[cfg(test)]
+            super::owner_lookup_test::after_receipt(&state.db, request).await;
             // This check follows the durable receipt commit. A readiness or
             // authority read failure cannot discard the already known effect.
             require_specialist_source(&state.db, row, &source).await?;
@@ -873,14 +882,22 @@ pub(crate) async fn resume_turn(
     }
     notes.extend(reviews.render());
     let text = notes.join("\n\n");
-    if typed_wake && withheld.is_empty() && receipts.len() == seen.len() && !receipts.is_empty() {
-        return Ok(Some(ResumeOutcome::Continue(
-            continuation::prepare(state, row, receipts, text).await?,
-        )));
-    }
-    receipts.extend(withheld);
-    if !receipts.is_empty() {
-        continuation::withhold(&state.db, &receipts).await?;
+    if reconcile_owner {
+        #[cfg(test)]
+        super::owner_lookup_test::before_lookup(&state.db)?;
+        if typed_wake
+            && withheld.is_empty()
+            && receipts.len() == pending_cohort.len()
+            && !receipts.is_empty()
+        {
+            return Ok(Some(ResumeOutcome::Continue(
+                continuation::prepare(state, row, receipts, text).await?,
+            )));
+        }
+        receipts.extend(withheld);
+        if !receipts.is_empty() {
+            continuation::withhold(&state.db, row, &receipts).await?;
+        }
     }
     if let Some(instruction) = specialist {
         return Ok(Some(ResumeOutcome::SpecialistReadback {
@@ -925,10 +942,17 @@ pub(crate) async fn result_for_human(
 /// Reclaiming a stale preparer also releases its matching one-operation
 /// reservation. Both updates serialize against the old preparer's send CAS:
 /// once dispatched, neither the proposal nor the grant can be reset here.
-async fn claim_preparation(db: &Database, id: &str, claim: &str, turn: &str) -> AppResult<bool> {
+async fn claim_preparation(
+    db: &Database,
+    worker: &AssistantConversation,
+    id: &str,
+    claim: &str,
+    turn: &str,
+) -> AppResult<bool> {
     let mut session = db.client().start_session().await?;
-    session.start_transaction().and_run((db,id,claim,turn),|session,(db,id,claim,turn)|Box::pin(async move {
+    session.start_transaction().and_run((db,worker,id,claim,turn),|session,(db,worker,id,claim,turn)|Box::pin(async move {
         let result:AppResult<bool>=async {
+            continuation::fence_worker(db, session, worker).await?;
             let filter=doc!{"_id":*id,"status":"approved","$or":[
                 {"execution_proposal.v1.state":"queued"},
                 {"execution_proposal.v1.state":"preparing","execution_proposal.v1.claimed_at":{"$lt":bson::DateTime::from_chrono(Utc::now()-Duration::minutes(2))}}

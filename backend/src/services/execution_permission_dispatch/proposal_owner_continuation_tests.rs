@@ -1797,3 +1797,6 @@ async fn owner_permission_resume_release_preserves_lease_stop_and_worker_fences(
 
 #[path = "proposal_owner_continuation_security_tests.rs"]
 mod security_tests;
+
+#[path = "proposal_owner_continuation_repair_tests.rs"]
+mod repair_tests;

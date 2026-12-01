@@ -1798,6 +1798,7 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
                 .build(),
         )
         .await?;
+    crate::services::execution_permission_dispatch::proposals::effects::ensure_indexes(db).await?;
     crate::services::execution_permission_channel::deliveries::ensure_indexes(db).await?;
     approval_requests
         .create_index(
