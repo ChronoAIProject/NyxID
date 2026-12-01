@@ -845,7 +845,15 @@ async fn payment_review_linked_wallet_skips_lago_until_cleared_and_preserves_gra
             assert_eq!(money_snapshot(&db).await, before);
             assert_eq!(live.total_transferred, Credits::ZERO);
             set_payment_review(&db, &donor, false).await;
-            funding_links::reconcile(&db, Some(&lago), now + chrono::Duration::minutes(2))
+            // Admission rechecks cooldown against real UTC inside its transaction.
+            db.collection::<Document>(crate::models::billing_funding_link::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":&link.id},
+                    doc! {"$set":{"last_attempt_at":bson::DateTime::from_chrono(now - chrono::Duration::minutes(2))}},
+                )
+                .await
+                .unwrap();
+            funding_links::reconcile(&db, Some(&lago), Utc::now())
                 .await
                 .unwrap();
             wallet::recover(&db, &lago, now + chrono::Duration::minutes(5))
