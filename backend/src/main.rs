@@ -2177,6 +2177,9 @@ async fn server_run(cli: Cli) {
     let metrics_listener = TcpListener::bind(&config.metrics_bind_addr)
         .await
         .expect("Failed to bind private metrics address (METRICS_BIND_ADDR)");
+    let metrics_local_addr = metrics_listener
+        .local_addr()
+        .expect("Read bound private metrics address");
     #[cfg(all(test, unix))]
     startup_signal_tests::listeners_bound();
     let listeners_bound_at = chrono::Utc::now();
@@ -2208,7 +2211,7 @@ async fn server_run(cli: Cli) {
         shutdown_state.jobs.clone(),
         shutdown_state.shutdown.clone(),
     );
-    tracing::info!(bind = %config.metrics_bind_addr, "Private metrics listener started");
+    tracing::info!(bind = %metrics_local_addr, "Private metrics listener started");
 
     let mut servers = shutdown_servers::Servers::new(
         shutdown_state.shutdown.clone(),

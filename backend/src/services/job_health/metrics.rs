@@ -47,7 +47,7 @@ fn render(jobs: &Jobs, draining: bool) -> String {
                 for state in STATES {
                     writeln!(
                         text,
-                        "nyxid_job_state{{job=\"{job}\",state=\"{state}\"}} {}",
+                        "nyxid_job_state{{worker=\"{job}\",state=\"{state}\"}} {}",
                         u8::from(status.status == state)
                     )
                     .expect("format metrics into String");
@@ -60,7 +60,7 @@ fn render(jobs: &Jobs, draining: bool) -> String {
                     "last_failure_timestamp_seconds" => timestamp(status.last_failure_at),
                     _ => unreachable!("closed metric names"),
                 };
-                writeln!(text, "nyxid_job_{name}{{job=\"{job}\"}} {value}")
+                writeln!(text, "nyxid_job_{name}{{worker=\"{job}\"}} {value}")
                     .expect("format metrics into String");
             }
         }

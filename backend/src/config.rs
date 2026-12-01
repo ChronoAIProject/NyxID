@@ -121,6 +121,7 @@ impl CrashReportingConfig {
 pub const DEFAULT_CHANNEL_MEDIA_MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 const DEFAULT_INTERNAL_BIND_ADDR: &str = "127.0.0.1:3002";
+const DEFAULT_METRICS_BIND_ADDR: &str = "127.0.0.1:9091";
 
 fn resolve_internal_advertise_url(
     explicit_url: Option<&str>,
@@ -1634,7 +1635,7 @@ impl AppConfig {
             ).expect("invalid security rollout configuration"),
             internal_bind_addr,
             metrics_bind_addr: env::var("METRICS_BIND_ADDR")
-                .unwrap_or_else(|_| "127.0.0.1:9091".to_string()),
+                .unwrap_or_else(|_| DEFAULT_METRICS_BIND_ADDR.to_string()),
             internal_advertise_url,
             internal_dispatch_hmac_key: env::var("INTERNAL_DISPATCH_HMAC_KEY")
                 .ok()
