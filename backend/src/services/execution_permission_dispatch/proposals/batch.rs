@@ -303,12 +303,25 @@ pub(crate) async fn filter_decisions(
     if ids.len() > 64 {
         return Err(refused());
     }
+    // Rotation adopts the encrypted relationship before ordinary admission
+    // updates the conversation's key mirror. Old-key decisions must be pruned
+    // before that later adoption can admit them as a fresh event turn.
+    let relationship = db
+        .collection::<Document>("assistant_agent_credentials")
+        .find_one(doc! {"user_id": &row.user_id, "conversation_id": &row.id})
+        .projection(doc! {"api_key_id": 1})
+        .session(&mut *session)
+        .await?;
+    let key_matches = relationship.as_ref().is_some_and(|relationship| {
+        relationship.get_str("api_key_id").ok() == Some(row.credential_api_key_id.as_str())
+    });
     let current = load(db, session, row, &ids).await?;
     events.retain(|event| {
         let Some(id) = event.id.strip_prefix("execution-decision:") else {
             return true;
         };
-        event.kind == "permission_decided"
+        key_matches
+            && event.kind == "permission_decided"
             && current.iter().any(|request| {
                 request.id == id
                     && proposal(request)
