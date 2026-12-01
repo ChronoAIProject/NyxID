@@ -42,11 +42,45 @@ jobs:
     uses: ./.github/workflows/mobile-qa-android.yml
     with:
       build_number: ${{ inputs.build_number }}
-      test_focus: ${{ inputs.test_focus }}
   ios:
     needs: verify-branch
     if: inputs.platform == 'both' || inputs.platform == 'ios'
     uses: ./.github/workflows/mobile-qa-ios.yml
     with:
       build_number: ${{ inputs.build_number }}
-      test_focus: ${{ inputs.test_focus }}
+  summary:
+    name: QA delivery summary
+    needs: [verify-branch, android, ios]
+    if: ${{ !cancelled() && needs.verify-branch.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Download the Android receipt
+        id: android
+        if: needs.android.outputs.receipt-id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.android.outputs.receipt-id }}
+          path: ${{ runner.temp }}/receipts/android
+          merge-multiple: true
+      - name: Download the iOS receipt
+        id: ios
+        if: needs.ios.outputs.receipt-id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.ios.outputs.receipt-id }}
+          path: ${{ runner.temp }}/receipts/ios
+          merge-multiple: true
+      - name: Publish Android and iOS results together
+        env:
+          QA_PLATFORM: ${{ inputs.platform }}
+          QA_TEST_FOCUS: ${{ inputs.test_focus }}
+          QA_ANDROID_RESULT: ${{ needs.android.result }}
+          QA_ANDROID_RECEIPT: ${{ steps.android.outcome == 'success' && format('{0}/receipts/android/row.html', runner.temp) || '' }}
+          QA_IOS_RESULT: ${{ needs.ios.result }}
+          QA_IOS_RECEIPT: ${{ steps.ios.outcome == 'success' && format('{0}/receipts/ios/row.html', runner.temp) || '' }}
+        run: node mobile/scripts/qa-size-report.js --delivery-summary

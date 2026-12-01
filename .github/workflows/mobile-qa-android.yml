@@ -6,9 +6,10 @@ on:
       build_number:
         required: true
         type: string
-      test_focus:
-        required: true
-        type: string
+    outputs:
+      receipt-id:
+        description: Artifact ID of the verified QA delivery receipt
+        value: ${{ jobs.apk.outputs.receipt-id }}
 
 permissions:
   contents: read
@@ -19,6 +20,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    outputs:
+      receipt-id: ${{ steps.report.outputs.receipt-id }}
     environment: mobile-qa
     defaults:
       run:
@@ -105,6 +108,7 @@ jobs:
           archive: false
           retention-days: 14
       - name: Report the downloadable APK
+        id: report
         uses: ./.github/actions/report-qa-size
         with:
           profile: android-arm64-apk
@@ -114,4 +118,3 @@ jobs:
           app-id: ${{ env.DEV_ANDROID_PACKAGE }}
           api-url: ${{ env.DEV_API_BASE_URL }}
           link: ${{ steps.upload.outputs.artifact-url }}
-          test-focus: ${{ inputs.test_focus }}

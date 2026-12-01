@@ -104,7 +104,7 @@ function submitQa(
   );
   fs.appendFileSync(
     env.GITHUB_STEP_SUMMARY,
-    "Apple accepted the IPA upload. Testers can install it after Apple finishes processing and makes the build available to their TestFlight group.\n\n",
+    "Apple accepted the IPA upload. After processing, the release owner adds this build to the linked external group in App Store Connect and submits it for TestFlight App Review if required. Testers can install it when its status is Testing.\n\n",
   );
 }
 

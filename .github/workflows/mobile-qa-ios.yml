@@ -6,9 +6,10 @@ on:
       build_number:
         required: true
         type: string
-      test_focus:
-        required: true
-        type: string
+    outputs:
+      receipt-id:
+        description: Artifact ID of the verified QA delivery receipt
+        value: ${{ jobs.testflight.outputs.receipt-id }}
 
 permissions:
   contents: read
@@ -19,6 +20,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: macos-15
     timeout-minutes: 100
+    outputs:
+      receipt-id: ${{ steps.report.outputs.receipt-id }}
     environment: mobile-qa
     defaults:
       run:
@@ -88,6 +91,7 @@ jobs:
         id: submit
         run: node scripts/qa-ios.js submit
       - name: Report the uploaded IPA
+        id: report
         uses: ./.github/actions/report-qa-size
         with:
           profile: ios-ipa
@@ -97,7 +101,6 @@ jobs:
           app-id: ${{ env.PROD_IOS_BUNDLE_ID }}
           api-url: ${{ env.PROD_API_BASE_URL }}
           link: ${{ env.QA_TESTFLIGHT_URL }}
-          test-focus: ${{ inputs.test_focus }}
       - name: Remove QA signing credentials
         if: always()
         run: |

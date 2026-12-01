@@ -115,28 +115,94 @@ function summary(record, size, previous, focus, historyUnavailable) {
     );
     change = `${delta > 0 ? "+" : ""}${delta} bytes vs. ${baseline} · ${previous.sizeBytes} bytes`;
   }
-  const fields = [
-    ["Version", `${html(record.version)} (build ${html(record.build)})`],
-    ["Application ID", html(record.appId)],
-    ["API environment", html(record.apiOrigin)],
-    ["Commit", html(record.commit)],
-    ["Package size", `${size.display} (${record.sizeBytes} bytes)`],
-    ["Change from previous package", change],
-    ["Size budget", `${size.limitMiB} MiB · ${size.status}`],
-    ["Distribution", link(record.link, distribution.get(record.profile))],
-    ["QA test focus", html(focus || "No test focus provided")],
-  ];
-  return [
+  const fields = {
+    Version: `${html(record.version)} (build ${html(record.build)})`,
+    "Application ID": html(record.appId),
+    "API environment": html(record.apiOrigin),
+    Commit: html(record.commit),
+    "Package size": `${size.display} (${record.sizeBytes} bytes)`,
+    "Change from previous package": change,
+    "Size budget": `${size.limitMiB} MiB · ${size.status}`,
+    Distribution: link(record.link, distribution.get(record.profile)),
+    "QA test focus": html(focus || "No test focus provided"),
+  };
+  const markdown = [
     `### QA package · ${size.label}`,
     "",
     "<table>",
-    ...fields.map(
+    ...Object.entries(fields).map(
       ([label, value]) => `<tr><th>${label}</th><td>${value}</td></tr>`,
     ),
     "</table>",
     "",
     "",
   ].join("\n");
+  const cells = deliveryColumns.map((key) => `<td>${fields[key]}</td>`);
+  const row = `<tr><th>${html(size.label)}<br><code>${html(record.appId)}</code></th>${cells.join("")}</tr>`;
+  return { markdown, row };
+}
+
+const deliveryColumns = [
+  "Version",
+  "API environment",
+  "Package size",
+  "Change from previous package",
+  "Size budget",
+  "Distribution",
+];
+
+async function deliverySummary() {
+  const env = process.env;
+  const rows = [];
+  const notes = [];
+  let missing = false;
+  for (const platform of ["android", "ios"]) {
+    const name = platform === "ios" ? "iOS" : "Android";
+    const selected = env.QA_PLATFORM === "both" || env.QA_PLATFORM === platform;
+    const result = env[`QA_${platform.toUpperCase()}_RESULT`];
+    const receipt = env[`QA_${platform.toUpperCase()}_RECEIPT`];
+    let row;
+    if (selected && receipt) {
+      try {
+        row = (await fs.readFile(receipt, "utf8")).trim();
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+    if (selected && row) {
+      rows.push(row);
+      if (result !== "success") {
+        notes.push(
+          `<p>${name} produced a verified delivery record. Job result: ${html(result)}.</p>`,
+        );
+      }
+    } else {
+      const status = selected
+        ? `Job ${html(result)} · No verified delivery record available here. See the platform job’s report step.`
+        : "Not selected";
+      rows.push(
+        `<tr><th>${name}</th><td colspan="${deliveryColumns.length}">${status}</td></tr>`,
+      );
+      if (selected) missing = true;
+    }
+  }
+  const markdown = [
+    "## Mobile QA delivery",
+    "",
+    `<p><strong>Commit</strong> <code>${html(env.GITHUB_SHA)}</code></p>`,
+    `<p><strong>QA test focus</strong> ${html(env.QA_TEST_FOCUS)}</p>`,
+    "",
+    "<table>",
+    `<tr><th>Package</th>${deliveryColumns.map((label) => `<th>${label}</th>`).join("")}</tr>`,
+    ...rows,
+    "</table>",
+    ...notes,
+    "",
+    "",
+  ].join("\n");
+  await fs.appendFile(env.GITHUB_STEP_SUMMARY, markdown);
+  if (missing)
+    throw new Error("A selected platform has no verified delivery record");
 }
 
 async function report() {
@@ -201,7 +267,7 @@ async function report() {
           (b.runId - a.runId || b.runAttempt - a.runAttempt)) ||
         Date.parse(b.recordedAt) - Date.parse(a.recordedAt),
     )[0];
-  const markdown = summary(
+  const { markdown, row } = summary(
     record,
     size,
     previous,
@@ -234,14 +300,18 @@ async function report() {
   try {
     await fs.writeFile(temporary, JSON.stringify(record, null, 2) + "\n");
     await fs.rename(temporary, output);
+    if (process.env.QA_DELIVERY_ROW)
+      await fs.writeFile(process.env.QA_DELIVERY_ROW, row + "\n");
   } finally {
     await fs.rm(temporary, { force: true });
   }
 }
 
-report().catch((error) => {
-  console.error(
-    `QA package size report failed. ${error.code || error.message}`,
-  );
-  process.exitCode = 1;
-});
+(process.argv[2] === "--delivery-summary" ? deliverySummary() : report()).catch(
+  (error) => {
+    console.error(
+      `QA package size report failed. ${error.code || error.message}`,
+    );
+    process.exitCode = 1;
+  },
+);

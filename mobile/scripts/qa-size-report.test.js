@@ -231,3 +231,101 @@ test("renders untrusted data as text inside the table and escapes distribution a
   );
   assert.match(summary, /href="https:\/\/example.com\/download\?a=x&amp;b=y"/);
 });
+
+test("combined summary shows the two delivered packages together and preserves partial outcomes", async (t) => {
+  const qa = await fixture(t);
+
+  async function measure(name, flags) {
+    const receipt = path.join(qa.root, name + ".html");
+    const measured = qa.run(flags, { QA_DELIVERY_ROW: receipt });
+    assert.equal(measured.status, 0, measured.stderr);
+    const row = (await fs.readFile(receipt, "utf8")).trimEnd();
+    assert.match(row, /^<tr>/);
+    return { receipt, row };
+  }
+
+  const apk = await measure("android", {});
+  const file = path.join(qa.root, "signed.ipa");
+  await fs.writeFile(file, Buffer.alloc(2017));
+  const ipa = await measure("ios", {
+    file,
+    profile: "ios-ipa",
+    link: "https://testflight.apple.com/join/example",
+  });
+
+  async function render(changes) {
+    await fs.writeFile(qa.summary, "");
+    const run = spawnSync(
+      process.execPath,
+      [path.join(__dirname, "qa-size-report.js"), "--delivery-summary"],
+      {
+        encoding: "utf8",
+        env: {
+          GITHUB_STEP_SUMMARY: qa.summary,
+          GITHUB_SHA: "b".repeat(40),
+          QA_PLATFORM: "both",
+          QA_ANDROID_RECEIPT: apk.receipt,
+          QA_ANDROID_RESULT: "success",
+          QA_IOS_RECEIPT: ipa.receipt,
+          QA_IOS_RESULT: "success",
+          QA_TEST_FOCUS: "Verify login <and approval>",
+          ...changes,
+        },
+      },
+    );
+    return {
+      status: run.status,
+      markdown: await fs.readFile(qa.summary, "utf8"),
+    };
+  }
+
+  const both = await render({});
+  assert.equal(both.status, 0);
+  assert.equal(both.markdown.match(/<table>/g).length, 1);
+  for (const text of [
+    apk.row,
+    ipa.row,
+    "1024 bytes",
+    "2017 bytes",
+    "No previous comparable QA package",
+    "Verify login &lt;and approval&gt;",
+    "b".repeat(40),
+  ]) {
+    assert.ok(both.markdown.includes(text), text);
+  }
+
+  const failed = await render({ QA_IOS_RECEIPT: "", QA_IOS_RESULT: "failure" });
+  assert.notEqual(failed.status, 0);
+  assert.ok(failed.markdown.includes(apk.row));
+  assert.match(
+    failed.markdown,
+    /iOS<\/th>.*failure · No verified delivery record/,
+  );
+  assert.doesNotMatch(failed.markdown, /testflight.apple.com|2017 bytes/);
+
+  const one = await render({
+    QA_PLATFORM: "ios",
+    QA_ANDROID_RESULT: "skipped",
+    QA_ANDROID_RECEIPT: "",
+  });
+  assert.equal(one.status, 0);
+  assert.match(one.markdown, /Android<\/th>.*Not selected/);
+  assert.ok(one.markdown.includes(ipa.row));
+  assert.doesNotMatch(one.markdown, /1024 bytes/);
+
+  const absent = await render({
+    QA_ANDROID_RECEIPT: path.join(qa.root, "missing.html"),
+  });
+  assert.notEqual(absent.status, 0);
+  assert.match(
+    absent.markdown,
+    /Android<\/th>.*success · No verified delivery record/,
+  );
+
+  const retained = await render({ QA_IOS_RESULT: "failure" });
+  assert.ok(retained.markdown.includes(ipa.row));
+  assert.match(
+    retained.markdown,
+    /iOS produced a verified delivery record. Job result: failure/,
+  );
+});

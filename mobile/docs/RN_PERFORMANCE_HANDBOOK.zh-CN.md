@@ -43,7 +43,9 @@ Android vitals 和 Apple 的平台报告各有分发、用户共享设置和聚�
 
 每个版本分别记录 CI 生成的 APK/AAB/IPA 字节数、指定设备经过拆分和压缩后的下载量、设备安装后的占用。每版用同一架构、签名方式、构建配置比较。Android 可对相同设备规格使用 `bundletool get-size total`，iOS 查看 App Thinning Size Report。同为 ARM64 的 NyxID QA build 8 到 9 从 63,062,771 增至 63,071,651 字节，增长 8,880 字节，Hermes 业务包的增量也是 8,880 字节。这是历史 QA 产物的实测示例，不是本次性能采集接入的包体积验证。[Android bundletool](https://developer.android.google.cn/tools/bundletool?hl=zh-cn) · [Apple 包体积](https://developer.apple.com/documentation/xcode/reducing-your-app-s-size)
 
-给测试人员出包时，打开 **Actions → Mobile QA → Run workflow**，选择默认分支 `dev`、平台、递增构建号，填写本次要走的操作路径。打开运行的 **Summary** 可以看到版本、构建号、提交、应用标识、API 环境、字节数、预算和测试重点。Android 用户登录 GitHub 后可从摘要直接下载 ARM64 APK。iOS 用户在 Apple 完成处理并向测试组开放后，从 TestFlight 邀请链接找到对应构建。摘要与邀请链接在本公开仓库中可见。上一个同类型、同应用标识、同 API 来源的交付包提供比较基线，历史记录保留 90 天，首次交付显示暂无基线。[签名、测试组与环境配置](../README.md#give-testers-a-signed-build)
+给测试人员出包时，在 **Actions → Mobile QA → Run workflow** 选择默认分支 `dev`，平台保留 `both`，填写递增构建号和本次要验证的操作路径。GitHub 托管的 Linux runner 生成并签名 Android ARM64 APK，macOS runner 用 Xcode 导出已签名的 iOS IPA，并把这份 IPA 提交给 Apple。打开这次运行的 **Summary**，一张表里可以核对两端的版本、构建号、提交、应用标识、API 环境、交付包大小、预算、相对上一包的变化和测试入口。首次交付建立基线，此后比较同类型、同应用标识、同 API 来源的交付包。大小记录最多保留 90 天。
+
+Android 测试人员登录 GitHub 后，从表里的链接下载本次 APK，文件在该运行的 **Artifacts** 中最多保留 14 天。iOS 测试人员从表里的邀请链接进入 TestFlight，按版本和构建号安装。Apple 接收上传后还要处理构建，负责人需要在 App Store Connect 将构建加入链接对应的外部测试组，按 Apple 要求完成合规信息和 Beta 审核。构建向该组开放后，符合入组条件的测试人员才能安装。若关心某款 iPhone 实际要下载多大，可在 App Store Connect 查看该机型的下载和安装体积估算。[签名、测试组与环境配置](../README.md#give-testers-a-signed-build)
 
 排查某次改动对包体积的影响时，手动运行 **Actions → Mobile reference size comparison**，输入 `base_ref` 和 `head_ref`。工作流分别构建两个提交，在摘要中逐项比较多架构 Release AAB、ARM64 APK 和含 Watch 应用的未签名真机参考 IPA。正式 Play 内部测试发布由 `pnpm submit:android` 完成，Google Play 提交成功后回执显示实际上传 AAB 的字节数和 Play 返回的版本号。
 

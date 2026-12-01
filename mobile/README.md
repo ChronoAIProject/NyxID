@@ -146,35 +146,26 @@ mobile/credentials/play-service-account.json  Play Console → API access → se
 
 iOS uploads land in **TestFlight** (ASC routes all uploads here first — automatic). Android uploads land in **Internal testing** (TestFlight equivalent: up to 100 testers, no Play review). Production publication for either is a manual web-UI step from there — this pipeline never auto-publishes.
 
-> **macOS required for iOS builds.** Xcode + CocoaPods are needed locally.
+The local iOS release commands above require macOS, Xcode and CocoaPods. GitHub provides the build machines for the QA workflow below.
 
 ### Give testers a signed build
 
-1. Open **Actions → Mobile QA → Run workflow**, select the default branch (`dev`), and choose `both`, `android` or `ios`. Enter a new numeric `build_number` higher than the last one delivered on each selected platform. Put the precise user path in `test_focus`, for example “Open a saved chat, send a photo, then reopen it from history.”
-2. Open the run's **Summary**. Each delivered package lists its version, build number, commit, application ID, API origin, bytes, budget and change from its previous comparable delivery. The first delivery establishes the baseline. Size records are kept for 90 days and matched by package type, application ID and API origin.
-3. **Android** testers sign in to GitHub, download the ARM64 APK from that build's link and open it on their device. Android can install an update over an earlier QA build with the same package ID and signing key. APK downloads are retained for 14 days, subject to the repository retention limit.
-4. **iOS** testers open the TestFlight group link and select the version and build number in the summary. Apple must finish processing and make that build available to the group. If a run was interrupted after upload, check App Store Connect before starting a new dispatch and use a new build number if Apple accepted the previous one.
+1. Once the workflow is on the default branch, open **Actions → Mobile QA → Run workflow**. Select the default branch (`dev`) and leave the platform set to `both` to deliver Android and iOS together. Enter a numeric `build_number` higher than the last one used on each selected platform. Put the user path in `test_focus`, for example “Open a saved chat, send a photo, then reopen it from history.”
+2. Open the run's **Summary**. One table shows the Android and iOS results with their version, build number, commit, application ID, API origin, package size, budget, change and tester link. The size comes from the signed APK published by the GitHub Linux runner and the signed IPA submitted to Apple by the GitHub macOS runner. Size records are retained for up to 90 days. The first delivery establishes a baseline for that package type, application ID and API origin.
+3. **Android** testers sign in to GitHub, download the ARM64 APK from the summary and open it on their device. GitHub stores the APK in the run's **Artifacts** for up to 14 days. An earlier QA installation can be updated in place when the package ID and signing key match.
+4. **iOS** testers open the TestFlight invitation in the summary and install the listed version and build once it is available to their group. The runner exports the IPA into temporary storage and uploads it to App Store Connect. Apple distributes the processed build through TestFlight. App Store Connect provides the estimated download and install sizes per device. [View build metadata and sizes](https://developer.apple.com/help/app-store-connect/manage-builds/view-builds-and-metadata/)
 
-The Actions summary for this public repository can be read by anyone. Signed-in GitHub users with repository read access can download the APK. The TestFlight invitation and test instructions appear in that summary. Configure the tester group's enrollment criteria and use a QA backend suitable for that audience.
+The summary, test instructions and TestFlight invitation are public in this repository. Signed-in GitHub users with repository read access can download the APK. Choose a QA backend and external group enrollment criteria suitable for that audience.
 
-Configure **Settings → Environments → mobile-qa** on GitHub before the first delivery. Restrict deployment branches to the default branch. Use the environment's variables and secrets below.
+Before the first delivery, a repository administrator must configure **Settings → Environments → mobile-qa** and restrict its deployment branches to the default branch. Store the following values in that environment.
 
 | Platform | Variables | Secrets |
 | --- | --- | --- |
 | Both | `QA_API_URL` (device-accessible HTTPS API base including its path), `QA_FRONTEND_URL` (HTTPS frontend origin). Optional `QA_APP_VERSION` overrides the checked-in marketing version. For iOS choose a version accepted by App Store Connect. | — |
 | Android | `QA_ANDROID_PACKAGE`, a dedicated QA application ID | `QA_ANDROID_KEYSTORE_BASE64`, `QA_ANDROID_KEYSTORE_PASSWORD`, `QA_ANDROID_KEY_ALIAS`, `QA_ANDROID_KEY_PASSWORD`. Keep the signing identity stable for updates. Optional `QA_ANDROID_GOOGLE_SERVICES_BASE64` enables FCM with Firebase configuration matching the QA package. |
-| iOS | `QA_IOS_BUNDLE_ID`, `QA_TESTFLIGHT_URL` (the group's `https://testflight.apple.com/join/…` invitation), `APPLE_TEAM_ID`, `ASC_API_KEY_ID`, `ASC_API_KEY_ISSUER_ID` | `IOS_SIGNING_P12_BASE64` (distribution certificate with its private key), `IOS_SIGNING_P12_PASSWORD`, `ASC_API_KEY_P8_BASE64`. Configure the app and its Watch extension for signing with this team. |
+| iOS | `QA_IOS_BUNDLE_ID`, `QA_TESTFLIGHT_URL` (the external group's public `https://testflight.apple.com/join/…` link), `APPLE_TEAM_ID`, `ASC_API_KEY_ID`, `ASC_API_KEY_ISSUER_ID` | `IOS_SIGNING_P12_BASE64` (Apple Distribution certificate and private key), `IOS_SIGNING_P12_PASSWORD`, `ASC_API_KEY_P8_BASE64`. The team must be able to provision the app and its Watch app. The team API key needs access for Xcode automatic provisioning and build uploads. |
 
-For a pre-merge device test, add a line such as `[qa-preview 1.0.7 65]` to the PR head commit message. The preview run builds that commit on GitHub and links the Android ARM64 APK and the iOS device archive in the run summary. The Android preview uses its own application ID and a disposable signer. Open the downloaded iOS archive with Xcode and export a signed IPA using a profile for the tester's device.
-
-After a local iOS export, measure the signed IPA on the signing Mac. Supply the previous comparable device IPA to include its size change. The command verifies the signatures and checks the current executable and JavaScript bundle against the downloaded archive.
-
-```sh
-node scripts/ios-ipa-receipt.js measure --ipa current.ipa --previous previous.ipa \
-  --archive NyxID.xcarchive.zip --run-id 46374489474
-```
-
-Run this command from `mobile/` with your actual file paths and run ID. Include its one-line `NyxID-iOS-Size:` output in the next PR head commit message. For a report-only update, an empty commit carrying that line also works. The ensuing **Mobile PR preview → Summary → iOS signed IPA size** table shows the signed package bytes, budget, delta, and digest. The job checks the cited archive against GitHub. The IPA stays on the signing Mac. The native preview run also reports the Xcode archive size in its own table.
+In **App Store Connect → Apps → NyxID → TestFlight**, configure an external testing group and enable its public link. After each upload, check that Apple has processed the expected version and build. Add it to the linked group and complete export compliance and TestFlight App Review if Apple requires them. Testers who meet the group's enrollment criteria can install once the build is available. If a run stops after upload, check whether Apple already accepted that build number before dispatching another. [Invite external testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/invite-external-testers/)
 
 For a size investigation, open **Actions → Mobile reference size comparison → Run workflow**. Supply `base_ref` and `head_ref` as branches, tags, full commits or PR head refs such as `refs/pull/123/head`. The comparison builds both revisions and displays AAB, ARM64 APK and unsigned iOS reference IPA sizes with their byte deltas. [Performance handbook](docs/RN_PERFORMANCE_HANDBOOK.zh-CN.md#包大小与稳定性)
 

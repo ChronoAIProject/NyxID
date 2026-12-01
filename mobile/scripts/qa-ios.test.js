@@ -91,7 +91,7 @@ test("hands the verified IPA to the existing uploader and records only upload ac
   );
   assert.match(
     fs.readFileSync(qa.env.GITHUB_STEP_SUMMARY, "utf8"),
-    /after Apple finishes processing/,
+    /After processing, the release owner adds this build to the linked external group/,
   );
 });
 
@@ -105,5 +105,6 @@ for (const [name, failure, attempts] of [
     assert.throws(qa.submit);
     assert.equal(qa.uploads.length, attempts);
     assert.equal(fs.existsSync(qa.env.GITHUB_OUTPUT), false);
+    assert.equal(fs.existsSync(qa.env.GITHUB_STEP_SUMMARY), false);
   });
 }
