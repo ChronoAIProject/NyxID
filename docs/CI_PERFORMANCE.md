@@ -44,6 +44,31 @@ are not Linux runner benchmarks or confidence intervals. Peak RSS below is
 
 ## Hosted validation and remaining measurements
 
+### Signed Ubuntu package acquisition
+
+Hosted build dependency setup and the machine image's Ubuntu desktop bootstrap
+use `.github/scripts/ubuntu-apt-acquire.sh`. Each acquisition includes a strict
+index update and `install --download-only` for the same packages. The primary
+attempt has a 60-second deadline; an amd64 failure tries the fixed
+`azure.archive.ubuntu.com` mirror for at most 120 seconds. Each deadline has a
+five-second kill grace. This leaves time for installation inside the existing
+five-minute hosted setup step. Other architectures retain Ubuntu ports without
+the amd64 fallback. The source that completed acquisition is logged.
+
+Attempts use separate temporary index directories, the same release codename,
+pockets, components and Ubuntu archive keyring, and `Error-Mode=any`. A failed
+fallback fails the job. The subsequent real install uses `--no-download` and is
+never retried after a dpkg/package-script failure. Minimal Ubuntu images retain
+their existing signed HTTP bootstrap until CA certificates are installed;
+hosted runners use HTTPS. The machine builder's Debian source and the later
+Debian Chromium sources, priorities and package lists are unchanged.
+
+The Detect Changes job's existing Python helper discovery runs
+`test_install_linux_build_deps.py` and `test_ubuntu_apt_acquire.py`. Their harness
+executes the real shell paths with apt/sudo stubs and covers acquisition
+failures, deadlines, fallback isolation, trust options and fatal install errors.
+Hosted CI and Machine Container E2E remain the actual Linux/package/image proof.
+
 These are observed standard-runner results, not projections. Read them with
 `gh run view <run> --json jobs` and `gh run view <run> --job <job> --log`.
 
