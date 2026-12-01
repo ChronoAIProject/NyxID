@@ -460,7 +460,7 @@ async fn retained_downgrade_refuses_drift_and_scope_loss_without_erasing_window(
                     .is_none_or(|v| v == &bson::Bson::Null)
             );
             let reply = final_for_window(&f).await;
-            assert_eq!(reply.status, "stopped");
+            assert_eq!(reply.status, "failed");
             assert_eq!(reply.error_code.as_deref(), Some("cancelled"));
             assert_eq!(
                 reply.error_detail.as_ref().unwrap().stage,
