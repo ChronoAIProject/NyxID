@@ -3074,6 +3074,7 @@ async fn approval_wait_2705_history_surfaces_every_linked_proxy_card() {
             .await
             .unwrap();
     let request = |label: &str, status: &str, minutes: i64| ApprovalRequest {
+        skill_run_id: None,
         fresh_decision: false,
         caller_api_key_id: None,
         approval_protocol: None,

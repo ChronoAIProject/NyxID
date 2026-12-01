@@ -458,6 +458,7 @@ pub(super) async fn create(
     )
     .await?;
     let request = ApprovalRequest {
+        skill_run_id: None,
         fresh_decision: false,
         caller_api_key_id: None,
         approval_protocol: None,
@@ -741,11 +742,11 @@ pub(crate) async fn decide(
                 updated.payload_context_version = None;
             }
             let skill_wait = crate::services::skill_runs::waits::approval_decided_in_session(
-                db, session, &source, &row.id, input.approved).await?;
-            if !input.approved && skill_wait.is_some() { updated.delivery_abandoned = true; }
+                db, session, &source, &row, input.approved).await?;
+            if !input.approved && row.skill_run_id.is_some() { updated.delivery_abandoned = true; }
             row.status=if input.approved{"approved"}else{"rejected"}.into();row.decided_at=Some(now);row.decision_channel=Some("web".into());row.decision_idempotency_key=Some(input.idempotency_key.clone());row.execution_proposal=Some(version.envelope(updated));
             if collection.replace_one(version.selector(doc!{"_id":&row.id,"status":"pending","execution_proposal.v1.revision":p.revision}),&row).session(&mut *session).await?.matched_count!=1{return Err(conflict());}
-            if input.approved || skill_wait.is_none() {
+            if input.approved || row.skill_run_id.is_none() {
             let mut event=super::super::assistant_team_service::event("permission_decided",if input.approved{"An execution permission was saved. NyxID will execute the retained operation and report its result; do not reconstruct or repeat it."}else{"The person denied the execution permission. Nothing was sent; do not repeat this request."}.into(),None).bound_to(p.report_to.as_deref()).for_invocation(p.invocation_id.as_deref());
             event.member_use = source.member_use;
             event.execution_task=Some(p.task.clone());event.id=format!("execution-decision:{}",row.id);
@@ -754,7 +755,7 @@ pub(crate) async fn decide(
             if source.collaboration.is_some(){super::super::collaboration_group_service::runtime::queue_decision(db,&source,session).await?;}
             }
             audit(db,session,actor,if input.approved{"execution_permission_saved"}else{"execution_permission_denied"},id).await?;
-            Ok((row, skill_wait.unwrap_or_default()))
+            Ok((row, skill_wait))
         }.await;
         super::super::api_key_mutation_service::transaction_result(result)
     })).await.map_err(super::super::api_key_mutation_service::map_transaction_error)?;

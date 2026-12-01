@@ -954,6 +954,7 @@ async fn run_billing_route_coverage_smoke() {
     }));
     db.collection::<ApprovalRequest>(APPROVAL_REQUESTS)
         .insert_one(ApprovalRequest {
+            skill_run_id: None,
             fresh_decision: false,
             caller_api_key_id: None,
             approval_protocol: None,

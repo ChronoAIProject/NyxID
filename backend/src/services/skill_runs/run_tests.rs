@@ -534,6 +534,7 @@ async fn an_expired_card_fails_its_step_with_the_server_reason() {
 
 fn approval(owner: &str, status: &str) -> ApprovalRequest {
     ApprovalRequest {
+        skill_run_id: None,
         fresh_decision: false,
         caller_api_key_id: None,
         approval_protocol: None,

@@ -1867,7 +1867,7 @@ async fn skill_runs_execution_proposals_wait_across_turns_and_decide_without_ext
         agent_skill_service as skills, assistant_team_service as team,
         feature_flag_service::{self as flags, FlagTarget},
     };
-    for outcome in 0..5 {
+    for outcome in 0..7 {
         let allow = outcome == 0;
         let (f, initial) = assistant("skill_run_execution_proposal").await;
         skill_runs::ensure_indexes(&f.state.db).await.unwrap();
@@ -1953,6 +1953,7 @@ async fn skill_runs_execution_proposals_wait_across_turns_and_decide_without_ext
         let response = write_call(&f).await;
         assert_ne!(response.0, StatusCode::OK, "{}", response.1);
         let proposal = proposal(&f).await;
+        assert_eq!(proposal.skill_run_id.as_deref(), Some(run.id.as_str()));
         assert_eq!(
             runs.find_one(doc! {"_id": &run.id})
                 .await
@@ -1965,7 +1966,7 @@ async fn skill_runs_execution_proposals_wait_across_turns_and_decide_without_ext
         let waiting = runs.find_one(doc! {"_id": &run.id}).await.unwrap().unwrap();
         assert_eq!(waiting.state, RunState::Waiting);
         assert!(waiting.turn_id.is_none());
-        if outcome >= 2 {
+        if (2..=4).contains(&outcome) || outcome == 6 {
             let stopped = if outcome == 4 {
                 skill_runs::runs::stop(&f.state.db, &f.owner, &row.id, &run.id)
                     .await
@@ -1984,7 +1985,7 @@ async fn skill_runs_execution_proposals_wait_across_turns_and_decide_without_ext
                 )
                 .await
                 .unwrap();
-            if outcome == 3 {
+            if matches!(outcome, 3 | 6) {
                 skill_runs::lifecycle::run_waits_at(
                     &f.state.db,
                     8,
@@ -1993,9 +1994,30 @@ async fn skill_runs_execution_proposals_wait_across_turns_and_decide_without_ext
                 .await
                 .unwrap();
             }
+            let retried = if outcome == 6 {
+                use crate::models::assistant_skill_run::ResumeKind;
+                let failed = runs.find_one(doc! {"_id": &run.id}).await.unwrap().unwrap();
+                skill_runs::runs::queue_resume(
+                    &f.state.db,
+                    &failed,
+                    ResumeKind::Retry,
+                    &Uuid::new_v4().to_string(),
+                )
+                .await
+                .unwrap();
+                let retry_turn = event_turn(&f, &row).await;
+                let before = runs.find_one(doc! {"_id": &run.id}).await.unwrap().unwrap();
+                assert!(before.steps.iter().all(|step| step.waits.is_empty()));
+                Some((retry_turn, before))
+            } else {
+                None
+            };
             proposals::sweep(&f.state).await.unwrap();
             let ended = runs.find_one(doc! {"_id": &run.id}).await.unwrap().unwrap();
-            if let Some(stopped) = stopped {
+            if let Some((_, before)) = &retried {
+                assert_eq!(ended.state, before.state);
+                assert_eq!(ended.revision, before.revision);
+            } else if let Some(stopped) = stopped {
                 assert_eq!(ended.state, RunState::Cancelled);
                 assert_eq!(ended.revision, stopped.revision);
             } else {
@@ -2012,13 +2034,39 @@ async fn skill_runs_execution_proposals_wait_across_turns_and_decide_without_ext
                 .unwrap();
             assert!(proposals::proposal(&expired).unwrap().delivery_abandoned);
             let thread = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
-            assert!(thread.open_skill_run_id.is_none());
-            assert!(thread.active_turn.is_none());
+            if let Some((retry_turn, _)) = &retried {
+                assert_eq!(thread.open_skill_run_id.as_deref(), Some(run.id.as_str()));
+                assert_eq!(
+                    thread.active_turn.as_ref().map(|t| &t.turn_id),
+                    retry_turn.active_turn.as_ref().map(|t| &t.turn_id)
+                );
+                finish(&f, retry_turn, "Paused").await;
+                proposals::sweep(&f.state).await.unwrap();
+                assert!(
+                    engine::get(&f.state.db, &f.owner, &row.id)
+                        .await
+                        .unwrap()
+                        .pending_events
+                        .is_empty()
+                );
+            } else {
+                assert!(thread.open_skill_run_id.is_none());
+                assert!(thread.active_turn.is_none());
+            }
             assert!(thread.pending_events.is_empty());
             assert!(f.server.received_requests().await.unwrap().is_empty());
             f.state.db.drop().await.unwrap();
             continue;
         }
+        let stopped_before_denial = if outcome == 5 {
+            skill_runs::runs::stop(&f.state.db, &f.owner, &row.id, &run.id)
+                .await
+                .unwrap()
+                .unwrap();
+            Some(runs.find_one(doc! {"_id": &run.id}).await.unwrap().unwrap())
+        } else {
+            None
+        };
         let mut input = decision(&proposal, "operation");
         if !allow {
             input.approved = false;
@@ -2044,8 +2092,13 @@ async fn skill_runs_execution_proposals_wait_across_turns_and_decide_without_ext
             resume(&f, &continued).await;
             assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
         } else {
-            assert_eq!(after.state, RunState::Failed);
-            assert_eq!(after.steps[0].outcome.as_ref().unwrap().code, "declined");
+            if let Some(stopped) = stopped_before_denial {
+                assert_eq!(after.state, RunState::Cancelled);
+                assert_eq!(after.revision, stopped.revision);
+            } else {
+                assert_eq!(after.state, RunState::Failed);
+                assert_eq!(after.steps[0].outcome.as_ref().unwrap().code, "declined");
+            }
             assert!(proposals::proposal(&decided).unwrap().delivery_abandoned);
             proposals::sweep(&f.state).await.unwrap();
             let thread = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();

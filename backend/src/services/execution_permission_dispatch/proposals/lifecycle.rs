@@ -136,14 +136,14 @@ async fn maintain(state: &crate::AppState, row: &ApprovalRequest) -> AppResult<(
                 cancel_in_session(db,session,doc!{"_id":&row.id},"source_unavailable").await?;
                 return Ok(vec![]);
             };
-            if ((row.status == "pending" && row.expires_at <= Utc::now()) || matches!(row.status.as_str(), "expired" | "rejected"))
-                && let Some(records) = crate::services::skill_runs::waits::approval_ended_in_session(
-                    db, session, &source, &row.id, row.status == "rejected", p.failure_code.as_deref()).await? {
+            if row.skill_run_id.is_some() && ((row.status == "pending" && row.expires_at <= Utc::now()) || matches!(row.status.as_str(), "expired" | "rejected")) {
+                    let records = crate::services::skill_runs::waits::approval_ended_in_session(
+                        db, session, &source, &row, p.failure_code.as_deref()).await?;
                     let mut set = doc! {"execution_proposal.v1.delivery_abandoned": true};
                     if row.status == "pending" { set.extend(doc! {"status": "expired", "execution_proposal.v1.state": "expired"}); }
-                    requests.update_one(version.selector(doc! {"_id": &row.id}), version.update(doc! {
+                    if requests.update_one(version.selector(doc! {"_id": &row.id, "status": &row.status}), version.update(doc! {
                         "$set": set, "$unset": Slot::Assistant(version).unset(&[Field::Payload, Field::Result])
-                    })).session(&mut *session).await?;
+                    })).session(&mut *session).await?.matched_count != 1 { return Err(conflict()); }
                     retire_operations(db, session, std::slice::from_ref(&row.id)).await?;
                     return Ok(records);
             }

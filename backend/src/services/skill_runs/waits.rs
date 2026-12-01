@@ -328,7 +328,7 @@ async fn hold_in_session(
             .iter()
             .any(|w| w.kind == kind && w.id.as_deref() == Some(id))
     {
-        return Ok(());
+        return own_wait_in_session(db, session, chat, kind, id, run_id).await;
     }
     steps::push_wait(
         &mut step.waits,
@@ -355,14 +355,38 @@ async fn hold_in_session(
     {
         return Err(AppError::Conflict("Skill run wait was not recorded".into()));
     }
-    if kind == WaitKind::Acknowledgement {
-        db.collection::<Document>(ACKS)
+    own_wait_in_session(db, session, chat, kind, id, run_id).await
+}
+
+async fn own_wait_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    chat: &ChatAuthority,
+    kind: WaitKind,
+    id: &str,
+    run_id: &str,
+) -> AppResult<()> {
+    let collection = match kind {
+        WaitKind::Acknowledgement => Some(ACKS),
+        WaitKind::Approval => Some(APPROVALS),
+        _ => None,
+    };
+    if let Some(collection) = collection
+        && db
+            .collection::<Document>(collection)
             .update_one(
-                doc! {"_id": id, "user_id": &chat.user_id},
+                doc! {"_id": id, "user_id": &chat.user_id, "$or": [
+                {"skill_run_id": mongodb::bson::Bson::Null}, {"skill_run_id": run_id}]},
                 doc! {"$set": {"skill_run_id": run_id}},
             )
             .session(session)
-            .await?;
+            .await?
+            .matched_count
+            != 1
+    {
+        return Err(AppError::Conflict(
+            "Skill run wait ownership changed".into(),
+        ));
     }
     Ok(())
 }
@@ -548,23 +572,28 @@ pub async fn approval_decided_in_session(
     db: &Database,
     session: &mut ClientSession,
     source: &crate::models::assistant_conversation::AssistantConversation,
-    approval: &str,
+    approval: &crate::models::approval_request::ApprovalRequest,
     allow: bool,
-) -> AppResult<Option<DecisionAudits>> {
-    let Some(run_id) = source.open_skill_run_id.as_deref() else {
-        return Ok(None);
+) -> AppResult<DecisionAudits> {
+    let Some(run_id) = approval
+        .skill_run_id
+        .as_deref()
+        .filter(|run_id| source.open_skill_run_id.as_deref() == Some(*run_id))
+    else {
+        return Ok(vec![]);
     };
-    decide_wait_in_session(
+    Ok(decide_wait_in_session(
         db,
         session,
         &source.user_id,
         &source.id,
         run_id,
         WaitKind::Approval,
-        approval,
+        &approval.id,
         WaitDecision::from(allow),
     )
-    .await
+    .await?
+    .unwrap_or_default())
 }
 
 #[derive(Clone, Copy)]
@@ -579,46 +608,38 @@ impl From<bool> for WaitDecision<'_> {
     }
 }
 
-/// Retire a terminal proposal's explanatory delivery even if the wait sweep
-/// already ended its run. The bounded thread history retains the wait identity.
+/// Settle a still-open originating wait. Durable approval ownership lets the
+/// caller retire explanatory delivery even after Stop or wait-list replacement.
 pub async fn approval_ended_in_session(
     db: &Database,
     session: &mut ClientSession,
     source: &crate::models::assistant_conversation::AssistantConversation,
-    approval: &str,
-    rejected: bool,
+    approval: &crate::models::approval_request::ApprovalRequest,
     reason: Option<&str>,
-) -> AppResult<Option<DecisionAudits>> {
-    if !source.skill_activity {
-        return Ok(None);
-    }
-    let Some(run) = db
-        .collection::<AssistantSkillRun>(RUNS)
-        .find_one(
-            doc! {"user_id": &source.user_id, "conversation_id": &source.id,
-            "steps.waits": {"$elemMatch": {"kind": "approval", "id": approval}}},
-        )
-        .session(&mut *session)
-        .await?
+) -> AppResult<DecisionAudits> {
+    let Some(run_id) = approval
+        .skill_run_id
+        .as_deref()
+        .filter(|run_id| source.open_skill_run_id.as_deref() == Some(*run_id))
     else {
-        return Ok(None);
+        return Ok(vec![]);
     };
-    if !run.open {
-        return Ok(Some(vec![]));
-    }
-    store_wait_decision(
+    Ok(decide_wait_in_session(
         db,
         session,
-        run,
+        &source.user_id,
+        &source.id,
+        run_id,
         WaitKind::Approval,
-        approval,
-        if rejected {
+        &approval.id,
+        if approval.status == "rejected" {
             WaitDecision::Deny
         } else {
             WaitDecision::Expire(reason)
         },
     )
-    .await
+    .await?
+    .unwrap_or_default())
 }
 
 #[allow(clippy::too_many_arguments)]

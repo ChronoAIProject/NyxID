@@ -69,17 +69,16 @@ pub(crate) async fn decide(
             }
             let skill_wait = match source.as_ref() {
                 Some(source) => crate::services::skill_runs::waits::approval_decided_in_session(
-                    db, session, source, &row.id, input.approved).await?,
-                None => None,
+                    db, session, source, &row, input.approved).await?,
+                None => vec![],
             };
-            if !input.approved && skill_wait.is_some() { updated.delivery_abandoned = true; }
             row.status=if input.approved{"approved"}else{"rejected"}.into();row.decided_at=Some(now);row.decision_channel=Some("web".into());row.decision_idempotency_key=Some(input.idempotency_key.clone());row.execution_proposal=Some(ExecutionProposal{version:2,v1:None,v2:Some(updated),v3:None,v4:None});
             if collection.replace_one(doc!{"_id":&row.id,"status":"pending","execution_proposal.v2.revision":p.revision},&row).session(&mut *session).await?.matched_count!=1{return Err(conflict());}
             // Wakeups are durable row state, never a process-local send. Voice uses
             // its original isolated task's event admission; watches own their lease.
             if matches!(p.source,ProposalSource::Voice{..}){queue_voice(db,session,&row).await?;}
             audit(db,session,actor,if input.approved{"execution_permission_saved"}else{"execution_permission_denied"},id).await?;
-            Ok((row, skill_wait.unwrap_or_default()))
+            Ok((row, skill_wait))
         }.await;
         crate::services::api_key_mutation_service::transaction_result(result)
     })).await.map_err(crate::services::api_key_mutation_service::map_transaction_error)?;

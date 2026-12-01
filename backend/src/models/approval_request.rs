@@ -113,6 +113,10 @@ pub struct GrantExpiryDefault {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApprovalRequest {
+    /// Originating skill run, assigned only by its bound wait binder. It
+    /// survives Stop, Resume, Retry and wait eviction; never grants authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_run_id: Option<String>,
     /// An explicit key-specific Ask must remain available even in Full access.
     #[serde(default)]
     pub fresh_decision: bool,
@@ -281,6 +285,7 @@ mod tests {
 
     fn make_approval_request() -> ApprovalRequest {
         ApprovalRequest {
+            skill_run_id: None,
             fresh_decision: false,
             caller_api_key_id: None,
             approval_protocol: None,

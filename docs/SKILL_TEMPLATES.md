@@ -348,6 +348,12 @@ wait holds the step, the agent can change only its detail.
   the step run again.
 - A connect link is re-read at least every minute until it completes or ends.
 
+Action cards and approval rows retain their originating `skill_run_id` even
+when Stop clears the thread marker or Resume/Retry clears a step's waits.
+Denial and expiry use that ownership to suppress explanatory delivery without
+changing a cancelled run or a newer attempt. Machine async approval readback
+retains the `denied` receipt for its signed caller.
+
 Wait registration and execution-side removal use DB-only transactions, joining
 an existing gate transaction when supplied. Concurrent run writes retry from a
 fresh read. A bookkeeping failure is warned with only the run ID and wait kind;

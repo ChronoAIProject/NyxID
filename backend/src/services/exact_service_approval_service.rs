@@ -2361,6 +2361,7 @@ mod tests {
             .map(|value| value.request_key.clone())
             .unwrap_or_else(|| format!("generic-{id}"));
         ApprovalRequest {
+            skill_run_id: None,
             fresh_decision: false,
             caller_api_key_id: None,
             approval_protocol: None,

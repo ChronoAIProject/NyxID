@@ -1100,6 +1100,7 @@ pub async fn create_approval_request(
             None
         };
         let request = ApprovalRequest {
+            skill_run_id: None,
             fresh_decision: operation.fresh_decision,
             caller_api_key_id: operation.caller_api_key_id.clone(),
             approval_protocol: operation.protocol.clone(),
@@ -1394,6 +1395,7 @@ pub async fn create_tool_approval_request(
     let action_description = tool_arguments.map(|args| format!("{tool_name}({args})"));
 
     let request = ApprovalRequest {
+        skill_run_id: None,
         fresh_decision: false,
         caller_api_key_id: None,
         approval_protocol: None,
@@ -5094,6 +5096,7 @@ mod tests {
     fn make_request(id: &str, status: &str) -> ApprovalRequest {
         let now = Utc::now();
         ApprovalRequest {
+            skill_run_id: None,
             fresh_decision: false,
             caller_api_key_id: None,
             approval_protocol: None,
@@ -6382,6 +6385,7 @@ mod tests {
     ) -> ApprovalRequest {
         let now = Utc::now();
         ApprovalRequest {
+            skill_run_id: None,
             fresh_decision: false,
             caller_api_key_id: None,
             approval_protocol: None,
