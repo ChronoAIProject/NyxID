@@ -2257,6 +2257,12 @@ async fn server_run(cli: Cli) {
         "Internal replica listener started"
     );
 
+    let _metrics = handlers::job_metrics::start(
+        std::env::var_os("METRICS_BIND_ADDR"),
+        shutdown_state.jobs.clone(),
+        shutdown_state.shutdown.clone(),
+    )
+    .await;
     let mut servers = shutdown_servers::Servers::new(
         shutdown_state.shutdown.clone(),
         listener,
