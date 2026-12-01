@@ -16,7 +16,7 @@ pub(super) async fn model_tool_call(
     let mut arguments = json!({"spreadsheetId":"book","range":"Acceptance!A1:B1"});
     if method == "PUT" {
         arguments["valueInputOption"] = json!("RAW");
-        arguments["values"] = values()["values"].clone();
+        arguments["body"] = json!({"values": values()["values"]});
     }
     let operation = if method == "PUT" {
         "sheets_update_values"
