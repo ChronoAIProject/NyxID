@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 use super::*;
 use crate::models::assistant_conversation::{
     InstructionBinding, ReattachWindow, RestartAdmission, RunningResponse, SubscriberCheckpoint,
@@ -1506,15 +1505,15 @@ async fn recover_window(
                 return Err(TurnError::internal("capacity_exceeded", "capacity"));
             }
             let bounds = stream_bounds();
-            let mut first_byte = super::super::assistant_start_retry::FirstByteDeadline::new(
-                bounds.first_byte,
-                bounds.no_progress,
-            );
             if super::super::execution_permission_dispatch::proposals::retained_turn(row) {
                 super::super::assistant_turn_restart::validate_replay(&state.db, row, Some(&key))
                     .await
                     .map_err(|error| window_guard_error(row, error))?;
             }
+            let mut first_byte = super::super::assistant_start_retry::FirstByteDeadline::new(
+                bounds.first_byte,
+                bounds.no_progress,
+            );
             let response = first_byte
                 .wait(
                     &state.db,

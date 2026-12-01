@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 //! NyxID-owned NyxAgent grammar, durable transcript, and recovery decisions.
 use super::assistant_engine_policy as policy;
 use chrono::{DateTime, Utc};

@@ -2054,10 +2054,11 @@ At a continuation boundary, the held tail is flushed with the same two-newline
 separator used in persisted text, preventing a contiguous cross-response secret.
 
 First-byte deadline is 30 seconds including request setup. At expiry only, NyxID
-checks the same live turn/key for tool activity started since this upstream
-request. If present, the same pending request/body gets up to 610 seconds from
-request dispatch (the existing no-progress bound), without replay or a new
-attempt. Prior-continuation activity does not extend a later request. No activity
+checks the same live turn/key for tool activity started after this upstream
+request's transport watermark and no later than the original first-byte deadline.
+If present, the same pending request/body gets up to 610 seconds from request
+dispatch (the existing no-progress bound), without replay or a new attempt.
+Prior-continuation activity does not extend a later request. No activity
 or an unavailable evidence read retains the short timeout. The whole-turn cap
 and Stop watcher still apply; ordinary streaming adds no reads. Idle timeout is
 120 seconds (upstream keepalive is 15 seconds). Turn execution is capped at

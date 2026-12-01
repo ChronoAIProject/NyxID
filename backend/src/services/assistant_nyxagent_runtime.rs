@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 //! Shared NyxAgent streaming, continuation and durable settlement mechanics.
 //! HTTP adapters subscribe to events; execution owns its permit and persistence.
 use crate::models::assistant_agent::AssistantAgent;
@@ -3327,10 +3326,6 @@ async fn execute_turn_inner(
         } else {
             first_byte_deadline
         };
-        let mut first_byte = super::assistant_start_retry::FirstByteDeadline::new(
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
-            bounds.no_progress,
-        );
         let first_channel_body =
             (number == 1 && channel_source.is_some()).then(|| request_body.clone());
         if super::execution_permission_dispatch::proposals::retained_turn(row) {
@@ -3353,6 +3348,10 @@ async fn execute_turn_inner(
         }
         let dispatched = tokio::time::Instant::now();
         let dispatched_at = Utc::now();
+        let mut first_byte = super::assistant_start_retry::FirstByteDeadline::new(
+            deadline.saturating_duration_since(dispatched),
+            bounds.no_progress,
+        );
         let response = acknowledgement
             .wait(
                 first_byte.wait(

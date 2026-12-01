@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 //! Tool-image continuations share the session and turn, but have their own bound.
 use super::*;
 use crate::services::assistant_upload_service as uploads;
