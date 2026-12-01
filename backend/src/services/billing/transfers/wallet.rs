@@ -559,6 +559,9 @@ pub async fn recover(db: &Database, lago: &dyn LagoApi, now: DateTime<Utc>) -> A
         if !super::super::reconcile::continue_reconcile() {
             break;
         }
+        let Some(_claim) = crate::services::shutdown::process().background() else {
+            break;
+        };
         let claimed=collection.find_one_and_update(doc! {"_id":&row.id,"processing_token":&row.processing_token,
             "lease_until":{"$lte":bson::DateTime::from_chrono(now)}},
             doc! {"$set":{"processing_token":Uuid::new_v4().to_string(),"lease_until":bson::DateTime::from_chrono(now+Duration::seconds(LEASE_SECONDS))},
