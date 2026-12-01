@@ -986,7 +986,7 @@ async fn trace_lookup_journey(j: &Journey) -> Arc<LookupTrace> {
 async fn supervisor_write_marked_fresh_readback_skips_owner_lookup_and_revalidates_source() {
     use crate::services::execution_permission_dispatch::proposals::owner_lookup_test::Fault;
     for proxy in [false, true] {
-        for source in ["live", "revoked", "guest"] {
+        for source in ["live", "revoked", "guest", "readiness"] {
             let j = Box::pin(marked_journey(proxy)).await;
             j.script.repeat_after_resume.store(true, Ordering::SeqCst);
             let proposal = initial_gap(&j).await;
@@ -1017,7 +1017,11 @@ async fn supervisor_write_marked_fresh_readback_skips_owner_lookup_and_revalidat
                         assert_eq!(stored.activity_outcome.as_deref(), Some("completed"));
                         assert!(p.result.is_some());
                         assert_eq!(p.resume_turn_id.as_deref(), Some(specialist_turn.as_str()));
-                        let result = if source == "guest" {
+                        let result = if source == "readiness" {
+                            db.collection::<Document>("security_replicas").update_many(
+                                doc! {}, doc! {"$pull":{"capabilities":crate::services::supervisor_write::READINESS}},
+                            ).await.unwrap()
+                        } else if source == "guest" {
                             db.collection::<Document>("assistant_conversations")
                                 .update_one(
                                     doc! {"_id":&specialist,"guest_turn":false,
@@ -1306,7 +1310,12 @@ async fn supervisor_write_marked_fresh_readback_skips_owner_lookup_and_revalidat
                 assert!(history["messages"].as_array().unwrap().iter().any(
                     |message| message["role"] == "assistant"
                         && message["turn_id"] == binding.specialist_turn
-                        && message["error_code"] == "cancelled"
+                        && message["error_code"]
+                            == if source == "readiness" {
+                                "assistant_unavailable"
+                            } else {
+                                "cancelled"
+                            }
                 ));
             }
             assert_eq!(
@@ -3573,5 +3582,123 @@ async fn supervisor_write_marked_key_specific_ask_keeps_exact_dm_floor_in_full_a
             0
         );
         remove_adapter(&j);
+    }
+}
+
+#[tokio::test]
+async fn supervisor_write_marked_v5_readiness_fences_admission_and_decisions() {
+    async fn support(j: &Journey, enabled: bool) {
+        let capability = crate::services::supervisor_write::READINESS;
+        let update = if enabled {
+            doc! {"$addToSet":{"capabilities":capability}}
+        } else {
+            doc! {"$pull":{"capabilities":capability}}
+        };
+        assert!(
+            j.state
+                .db
+                .collection::<Document>("security_replicas")
+                .update_many(doc! {}, update)
+                .await
+                .unwrap()
+                .matched_count
+                > 0
+        );
+    }
+    for proxy in [false, true] {
+        for boundary in ["admission", "decisions"] {
+            let j = Box::pin(marked_journey(proxy)).await;
+            if boundary == "admission" {
+                let listing = marked_assign(
+                    &j,
+                    "Ask accountant for today's pending ledger rows",
+                    "ws14-ready-list",
+                )
+                .await;
+                let report = owner_text(
+                    &tokio::time::timeout(Duration::from_secs(25), listing)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                );
+                assert_row_report(&report, &j, "Pending", 1);
+                support(&j, false).await;
+                j.stage.store(1, Ordering::SeqCst);
+                let result = marked_assign(&j, &j.script.selection(), "ws14-ready-write").await;
+                let report = owner_text(
+                    &tokio::time::timeout(Duration::from_secs(25), result)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                );
+                assert_eq!(report, NO_CONFIRMATION);
+                assert_no_write(&j);
+                assert_eq!(
+                    j.state
+                        .db
+                        .collection::<Document>("approval_requests")
+                        .count_documents(doc! {})
+                        .await
+                        .unwrap(),
+                    0
+                );
+            } else {
+                let proposal = initial_gap(&j).await;
+                assert_eq!(proposal.execution_proposal.as_ref().unwrap().version, 5);
+                support(&j, false).await;
+                let denied = crate::handlers::approvals::decide_execution_request(
+                    State(j.state.clone()),
+                    crate::test_utils::test_auth_user(OWNER),
+                    Path(proposal.id.clone()),
+                    Json(choice(&proposal, "operation", &Uuid::new_v4().to_string())),
+                )
+                .await;
+                assert!(matches!(
+                    denied,
+                    Err(crate::errors::AppError::SecurityReadinessUnavailable)
+                ));
+                assert_eq!(load(&j, &proposal.id).await.status, "pending");
+                assert_eq!(
+                    j.state
+                        .db
+                        .collection::<Document>("approval_grants")
+                        .count_documents(doc! {})
+                        .await
+                        .unwrap(),
+                    0
+                );
+                support(&j, true).await;
+                web_allow(&j, &proposal, "operation", &Uuid::new_v4().to_string()).await;
+                let (review, code) = wait_review(&j).await;
+                support(&j, false).await;
+                let refused =
+                    body_text(owner(&j, &format!("yes write-{code}"), "ws14-ready-refused").await)
+                        .await;
+                assert!(!refused.contains("Write approval saved"));
+                let unchanged = load(&j, &review.id).await;
+                assert_eq!(unchanged.status, "pending");
+                assert!(
+                    unchanged
+                        .supervisor_write
+                        .as_ref()
+                        .unwrap()
+                        .dm_decision_receipt
+                        .is_none()
+                );
+                assert!(!unchanged.supervisor_write.as_ref().unwrap().dispatching);
+                assert_no_write(&j);
+                support(&j, true).await;
+                let delivery = cursor(&j).await;
+                let allowed =
+                    body_text(owner(&j, &format!("yes write-{code}"), "ws14-ready-allowed").await)
+                        .await;
+                assert!(allowed.contains("Write approval saved"));
+                let report = later_dm_report(&j, &delivery, &review, "provider-search-3:").await;
+                assert_row_report(&report, &j, "Approved", 3);
+                assert_eq!(j.ledger.lock().unwrap().writes.len(), 1);
+                assert_eq!(j.ledger.lock().unwrap().control, "Untouched");
+            }
+            remove_adapter(&j);
+        }
     }
 }

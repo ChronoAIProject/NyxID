@@ -69,6 +69,13 @@ impl AssistantVersion {
             )
             .await?;
         }
+        if self == Self::V5 {
+            crate::services::security_readiness_service::require_serving(
+                db,
+                crate::services::supervisor_write::READINESS,
+            )
+            .await?;
+        }
         Ok(())
     }
 }

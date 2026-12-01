@@ -17,6 +17,8 @@ use crate::{
     },
 };
 
+pub(crate) const READINESS: &str = "permissions:execution-supervisor-write-v5";
+
 #[derive(Clone)]
 pub(crate) struct Parent {
     conversation: String,
@@ -746,6 +748,7 @@ pub(crate) async fn capture_marked(
     if !required && retained.is_none() {
         return Ok(Some(MarkedWrite::Optional));
     }
+    super::security_readiness_service::require_serving(db, READINESS).await?;
     let effect = effect.ok_or_else(refused)?;
     let url = format!(
         "{}/{}",
@@ -1014,6 +1017,7 @@ async fn fence_in_session(
         return Err(refused());
     }
     if let Some(marked) = &b.marked {
+        super::security_readiness_service::require_serving(db, READINESS).await?;
         super::execution_permission_dispatch::tasks::fence(db, tx, &marked.task).await?;
     }
     let snapshot = super::execution_permission_dispatch::authority::Snapshot::load(

@@ -252,6 +252,11 @@ async fn require_specialist_source(
     row: &AssistantConversation,
     expected: &crate::models::approval_request::SupervisorSource,
 ) -> AppResult<()> {
+    crate::services::security_readiness_service::require_serving(
+        db,
+        crate::services::supervisor_write::READINESS,
+    )
+    .await?;
     let task = row
         .active_turn
         .as_ref()

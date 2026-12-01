@@ -1117,16 +1117,20 @@ implies consent. The original task/source deadlines cap the DM review. A
 positively unsent or uncertain marked review keeps its bound requirement visible
 and cannot be approved through the ordinary web fallback.
 
-Deployment requires every API dispatcher and resume worker serving this path
-to run the independent-floor implementation before it is used in an enrolled
-cohort. The existing `permissions:execution-dispatch-v1`,
+Deployment requires recorded activation and observed support for
+`permissions:execution-supervisor-write-v5` from every live API dispatcher and
+resume worker serving this path. Required marked-write admission, v5 proposal
+authoring/decisions/resume, original-DM decisions and send claims, and fresh
+specialist readback after a durable receipt recheck this capability. Readiness
+loss refuses these boundaries without an ordinary approval or unmarked fallback.
+The existing `permissions:execution-dispatch-v1`,
 `permissions:execution-authoring-v1`, `permissions:execution-authoring-channel-v1`
 and execution-enrollment readiness checks remain required; those older
-capabilities alone do not attest this additional behavior on an older replica.
-A versioned retained row protects its own resume, not a direct covered call
-handled by an older API replica. Drain eligible calls and retained work, and
-cancel or finish their original task roots, before rollback to such a replica;
-enrollment is never disabled to bypass this floor.
+capabilities alone do not attest this behavior. A versioned retained row protects
+its own resume, while the dedicated capability also gates direct covered calls.
+Drain eligible calls and retained work, and cancel or finish their original task
+roots, before rollback to a replica without this capability; enrollment is never
+disabled to bypass this floor.
 
 Post-review results have a separate `execution_permission_deliveries` occurrence,
 committed with the ordinary stored assistant message. The outbox retains only
