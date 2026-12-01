@@ -1113,7 +1113,9 @@ personal machine/activity pages. Figures, tax, rounding, owner and service/perio
 filters keep their original computations. Root reads are limited to wallet, benefits, period usage, catalogue and the existing owner selector. History, bill/invoices and activity fetch on first visit; benefit pages share one query owner and section navigation does not refetch. Compact spend/benefits values appear only at the root. Top-up history retains its
 independent period selector. Organization funding links and transfer history render on
 `billing/topup` when funding is available; root Add credits supports buying,
-transferring and linking funding. Personal checkout uses the account billing
+transferring and linking funding. Stripe billing-details and hosted purchase-document
+actions are available on `billing/topup`; the [Stripe purchase contract](../BILLING_OPERATIONS.md#stripe-owned-credit-purchases)
+governs their prepayment receipt and tax treatment. Personal checkout uses the account billing
 capability while usage history is loading or fails outside 401/403. `panelAction=topup`/`action=topup` remain one-shot;
 a user navigation consumes a pending action before moving. Lago still returns to
 Studio `/billing`, including checkout started from an assistant panel.

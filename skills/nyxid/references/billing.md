@@ -251,3 +251,8 @@ It shows service/credential-class token quantities and exact gross, wallet,
 grant and allowance costs. Compare an attended window with provider usage; it
 cannot provide per-execution settlement evidence. Public tariff list rates do
 not prove vendor invoice parity.
+
+Stripe credit packs are untaxed prepayments. The Stripe purchase document is a
+prepayment receipt, not a tax invoice; GST is charged on wallet-funded usage on
+the monthly Lago usage tax invoice. See [Stripe credit purchases](../../../docs/BILLING_OPERATIONS.md#stripe-owned-credit-purchases)
+for enrollment, payment-review holds, refunds and merchant acceptance.

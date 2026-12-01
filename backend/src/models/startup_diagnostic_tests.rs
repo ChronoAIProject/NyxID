@@ -114,6 +114,7 @@ fn integrity_every_diagnostic_producer_requires_explicit_severity() {
         ("services/billing/hold_conservation.rs", 1),
         ("services/billing/hold_conservation/backlog.rs", 1),
         ("services/billing/mod.rs", 7),
+        ("services/billing/purchases.rs", 3),
         ("services/billing/reconcile_status.rs", 1),
         ("services/billing/stuck_requests/inventory.rs", 1),
         ("services/billing/topup_expiry.rs", 1),

@@ -1020,6 +1020,7 @@ mod tests {
             cloud_response_cache_max_entries: 256,
             billing_enabled: false,
             billing_allocations_enabled: false,
+            billing_stripe_purchases: None,
             lago_api_url: None,
             lago_wallet_transfer_v1: false,
             lago_api_key: None,
