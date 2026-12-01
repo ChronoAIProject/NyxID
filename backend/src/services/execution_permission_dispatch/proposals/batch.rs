@@ -46,6 +46,9 @@ fn event_set(events: &[AgentEvent]) -> AppResult<Vec<Document>> {
 pub(super) struct TurnAuthority {
     filter: Document,
     events: Vec<Document>,
+    // Query hardening does not change the persisted authority fingerprint.
+    #[serde(skip)]
+    worker_shape: Document,
 }
 
 impl TurnAuthority {
@@ -53,6 +56,10 @@ impl TurnAuthority {
         let turn = row.active_turn.as_ref().ok_or_else(refused)?;
         let task = turn.execution_task.as_ref().ok_or_else(refused)?;
         let mut filter = crate::services::assistant_nyxagent::WorkerFence::capture(row)?.filter();
+        let worker_shape = filter
+            .remove("$expr")
+            .and_then(|value| value.as_document().cloned())
+            .ok_or_else(refused)?;
         if let Some(worker) = &turn.worker_instance {
             filter.insert("active_turn.worker_instance.id", &worker.id);
         } else {
@@ -65,16 +72,23 @@ impl TurnAuthority {
         Ok(Self {
             filter,
             events: event_set(&turn.events)?,
+            worker_shape,
         })
     }
 
     pub(super) async fn fence(&self, db: &Database, session: &mut ClientSession) -> AppResult<()> {
+        let mut filter = self.filter.clone();
+        let expression = filter.remove("$expr");
+        filter.insert(
+            "$expr",
+            match expression {
+                Some(expression) => doc! {"$and": [expression, &self.worker_shape]},
+                None => self.worker_shape.clone(),
+            },
+        );
         let bound = db
             .collection::<Document>("assistant_conversations")
-            .find_one_and_update(
-                self.filter.clone(),
-                doc! {"$inc":{"execution_dispatch_fence":1_i64}},
-            )
+            .find_one_and_update(filter, doc! {"$inc":{"execution_dispatch_fence":1_i64}})
             .return_document(mongodb::options::ReturnDocument::After)
             .projection(doc! {"active_turn.events":1})
             .session(&mut *session)

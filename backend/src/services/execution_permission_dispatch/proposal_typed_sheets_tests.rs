@@ -106,6 +106,68 @@ async fn configure(f: &mut Fixture, slug: &str, product: GoogleProduct) {
 }
 
 #[tokio::test]
+async fn typed_workspace_replay_refuses_changed_or_missing_selected_destination() {
+    for change in ["origin", "missing"] {
+        let (mut f, row, _) =
+            channel_turn_transport("typed_sheets_destination_drift", "direct").await;
+        configure(&mut f, "api-google-workspace", GoogleProduct::Workspace).await;
+        let echo = Echo::start().await;
+        let first = model_tool_call(
+            f.router(),
+            &f.raw,
+            "PUT",
+            Some("api-google-workspace"),
+            Some(echo.client_builder.clone()),
+        )
+        .await;
+        assert_eq!(first.0, StatusCode::FORBIDDEN, "{}", first.1);
+        let request = channel_proposal(&f).await;
+        proposals::decide(
+            &f.state,
+            &f.owner,
+            &request.id,
+            &decision(&request, "persistent"),
+        )
+        .await
+        .unwrap();
+        finish(&f, &row, "Review in NyxID").await;
+        let update = if change == "origin" {
+            doc! {"$set": {"destination_targets.sheets": "https://docs.googleapis.com"}}
+        } else {
+            doc! {"$unset": {"destination_targets.sheets": ""}}
+        };
+        f.state
+            .db
+            .collection::<Document>("downstream_services")
+            .update_one(doc! {"_id": &f.catalog}, update)
+            .await
+            .unwrap();
+        let resumed = event_turn(&f, &row).await;
+        proxy_service::TARGET_HTTP_CLIENT_BUILDER
+            .scope(echo.client_builder.clone(), async {
+                let text = resume(&f, &resumed).await;
+                assert!(!text.contains("HTTP 200"), "{text}");
+            })
+            .await;
+        assert!(echo.calls.lock().unwrap().is_empty(), "{change}");
+        let saved = f
+            .state
+            .db
+            .collection::<ApprovalRequest>("approval_requests")
+            .find_one(doc! {"_id": &request.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            proposals::proposal(&saved).unwrap().state,
+            "not_sent",
+            "{change}"
+        );
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
 async fn owner_channel_typed_sheets_workspace_and_standalone_retain_exact_encoded_effect_and_repeat()
  {
     for (slug, product) in [
@@ -326,6 +388,29 @@ async fn retained_worker_fence_rejects_malformed_parents_and_keeps_absent_null_c
             !engine::heartbeat(&f.state.db, &engine::WorkerFence::capture(&row).unwrap())
                 .await
                 .unwrap()
+        );
+        let context = (&f.state.db, &row);
+        assert!(
+            crate::services::transaction_service::run_db_only(
+                &f.state.db,
+                &context,
+                |session, (db, row)| { Box::pin(proposals::fence_checkpoint(db, session, row)) },
+            )
+            .await
+            .is_err(),
+            "checkpoint must retain worker shape predicate"
+        );
+        assert!(
+            crate::services::transaction_service::run_db_only(
+                &f.state.db,
+                &context,
+                |session, (db, row)| {
+                    Box::pin(proposals::fence_retained_settlement(db, session, row))
+                },
+            )
+            .await
+            .is_err(),
+            "settlement must retain worker shape predicate"
         );
         assert_eq!(
             collection
