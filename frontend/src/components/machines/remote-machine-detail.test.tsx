@@ -68,6 +68,7 @@ const fixture = vi.hoisted(() => ({
   missing: false,
   retryDelete: vi.fn(),
   retryPending: false,
+  createRecovery: vi.fn(),
 }));
 vi.mock("@tanstack/react-router", () => ({
   useRouter: () => undefined,
@@ -88,6 +89,7 @@ vi.mock("@tanstack/react-router", () => ({
   ),
 }));
 vi.mock("@/hooks/use-machines", () => ({
+  useRemoteMachineCreateRecovery: () => ({ mutate: fixture.createRecovery, isPending: false }),
   useRemoteMachineQuote: () => ({
     mutate: fixture.quote,
     data: undefined,
@@ -617,6 +619,7 @@ it.each([
     for (const label of ["Commands", "Files", "Browser", "Computer"])
       expect(capabilities.getByText(label)).toBeInTheDocument();
     expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open specialist settings" })).toHaveAttribute("href", "/assistant");
     expect(
       screen.getByRole("button", { name: "Review agent access" }),
     ).toBeInTheDocument();
@@ -1378,4 +1381,54 @@ it("recovers the identical unknown retry after remount even if the lifetime coun
     screen.getByRole("button", { name: "Confirm retry result" }),
   );
   expect(fixture.retryDelete.mock.calls[1]?.[0]).toEqual(first);
+});
+
+it("reveals a linked tab when remote details finish loading", () => {
+  fixture.missing = true;
+  fixture.loading = true;
+  const calls: HTMLElement[] = [];
+  const original = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = function () { calls.push(this); };
+  try {
+    const view = render(<RemoteMachineDetail machineId={fixture.machine.node_id} confirmationId="linked-confirmation" />);
+    expect(screen.getByRole("status", { name: "Loading remote machine" })).toBeVisible();
+    fixture.missing = false;
+    fixture.loading = false;
+    view.rerender(<RemoteMachineDetail machineId={fixture.machine.node_id} confirmationId="linked-confirmation" />);
+    const tab = screen.getByRole("tab", { name: "Confirmations" });
+    expect(tab).toHaveAttribute("data-state", "active");
+    expect(calls).toContain(tab);
+  } finally {
+    HTMLElement.prototype.scrollIntoView = original;
+  }
+});
+
+it("binds provisioning actions to the pending create and shows the server limit", async () => {
+  Object.assign(fixture.machine, { resource_state: "resuming", active_operation_id: "operation-1" });
+  fixture.operation = {
+    ...remoteMachineOperationFixture, machine_id: fixture.machine.node_id, action: "create",
+    id: "operation-1", state: "reconciling", retry_count: 9, create_retry_limit: 10, terminal_at: null,
+  };
+  const detail = <RemoteMachineDetail machineId={fixture.machine.node_id} />;
+  const view = render(detail);
+  expect(screen.getByText("9 / 10")).toBeInTheDocument();
+  const retry = screen.getByRole("button", { name: "Retry provisioning check" });
+  await userEvent.click(retry);
+  await userEvent.click(screen.getByRole("button", { name: "Cancel provisioning" }));
+  for (const action of ["retry", "cancel"]) {
+    expect(fixture.createRecovery).toHaveBeenCalledWith({
+      action, machineId: fixture.machine.node_id, operationId: "operation-1", retryCount: 9,
+    });
+  }
+  fixture.operation = { ...fixture.operation, retry_count: 10 };
+  view.rerender(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
+  expect(screen.getByRole("button", { name: "Retry provisioning check" })).toBeDisabled();
+});
+
+it("keeps the provider reason and next step visible after the create is superseded by its safety pause", () => {
+  Object.assign(fixture.machine, { resource_state: "stopping", stop_reason: "create_quota_exceeded" });
+  render(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
+  expect(screen.getByText(/Provisioning stopped because the provider quota was reached/)).toHaveTextContent("you can resume this machine");
+  expect(screen.queryByRole("button", { name: "Retry provisioning check" })).not.toBeInTheDocument();
+  Reflect.deleteProperty(fixture.machine, "stop_reason");
 });

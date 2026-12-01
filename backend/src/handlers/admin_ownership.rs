@@ -73,6 +73,7 @@ pub struct PreviewResponse {
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct TransferResponse {
+    pub pending: bool,
     pub transfer_id: String,
     pub resource_kind: String,
     pub resource_id: String,
@@ -201,7 +202,7 @@ pub async fn preview(
 
 #[utoipa::path(post, path = "/api/v1/ownership/{kind}/{id}/transfer",
     params(("kind" = ResourceKind, Path), ("id" = String, Path)), request_body = TransferRequest,
-    responses((status = 200, body = TransferResponse), (status = 403, description = "Asset owner, organization admin, or platform admin required"),
+    responses((status = 202, body = TransferResponse), (status = 200, body = TransferResponse), (status = 403, description = "Asset owner, organization admin, or platform admin required"),
         (status = 409, description = "Stale preview or unsupported transfer")),
     tag = "Ownership")]
 pub async fn transfer(
@@ -209,7 +210,7 @@ pub async fn transfer(
     auth: AuthUser,
     Path((kind, id)): Path<(ResourceKind, String)>,
     Json(body): Json<TransferRequest>,
-) -> AppResult<Json<TransferResponse>> {
+) -> AppResult<(axum::http::StatusCode, Json<TransferResponse>)> {
     auth.ensure_write_scope()?;
     let platform_access = ownership_platform_access(&state, &auth).await?;
     let actor = auth.user_id.to_string();
@@ -229,24 +230,145 @@ pub async fn transfer(
             capacity: state.config.channel_relay_max_bots_per_user,
         },
         platform_access,
+        transfers::TransferDecision::Propose {
+            audit_actor: audit_service::AuditActor::from_auth_user(&auth),
+            session_id: auth.session_id.map(|id| id.to_string()),
+        },
     )
     .await?;
-    let response = TransferResponse {
+    match receipt {
+        transfers::TransferOutcome::Pending(p) => Ok((
+            axum::http::StatusCode::ACCEPTED,
+            Json(TransferResponse {
+                pending: true,
+                transfer_id: p.request_id,
+                resource_kind: p.resource_kind,
+                resource_id: p.resource_id,
+                previous_owner_user_id: p.previous_owner_user_id,
+                new_owner_user_id: p.new_owner_user_id,
+                retired_routes: 0,
+            }),
+        )),
+        transfers::TransferOutcome::Completed(receipt) => {
+            let legacy = receipt.accepted_by.is_none();
+            let response = completed_response(receipt);
+            if legacy {
+                audit_service::log_actor_event(
+                    state.db.clone(),
+                    &audit_service::AuditActor::from_auth_user(&auth),
+                    "admin_ownership_transferred",
+                    Some(serde_json::json!(&response)),
+                )
+                .await?;
+            }
+            Ok((axum::http::StatusCode::OK, Json(response)))
+        }
+    }
+}
+
+fn completed_response(
+    receipt: crate::models::ownership_transfer::OwnershipTransfer,
+) -> TransferResponse {
+    TransferResponse {
+        pending: false,
         transfer_id: receipt.id,
         resource_kind: receipt.resource_kind,
         resource_id: receipt.resource_id,
         previous_owner_user_id: receipt.previous_owner_user_id,
         new_owner_user_id: receipt.new_owner_user_id,
         retired_routes: receipt.retired_routes,
+    }
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct IncomingTransfer {
+    invitation_id: String,
+    resource_name: String,
+    resource_id: String,
+    resource_kind: String,
+    previous_owner_user_id: String,
+    new_owner_user_id: String,
+    routes_to_retire: u64,
+    expires_at: String,
+}
+
+#[utoipa::path(get, path = "/api/v1/ownership/incoming",
+    responses((status = 200, body = Vec<IncomingTransfer>), (status = 403, description = "First-party human session required")),
+    tag = "Ownership")]
+pub async fn incoming(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> AppResult<Json<Vec<IncomingTransfer>>> {
+    crate::mw::auth::require_first_party_human(&auth)?;
+    let rows = transfers::consent::incoming(&state.db, &auth.user_id.to_string()).await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| IncomingTransfer {
+                invitation_id: row.invitation_id,
+                resource_name: row.resource_name,
+                resource_id: row.resource_id,
+                resource_kind: row.resource_kind,
+                previous_owner_user_id: row.previous_owner_user_id,
+                new_owner_user_id: row.new_owner_user_id,
+                routes_to_retire: row.routes_to_retire,
+                expires_at: row.expires_at.to_rfc3339(),
+            })
+            .collect(),
+    ))
+}
+
+#[utoipa::path(post, path = "/api/v1/ownership/incoming/{id}/accept",
+    params(("id" = String, Path, description = "Invitation ID from the recipient's inbox")),
+    responses((status = 200, body = TransferResponse), (status = 404, description = "Transfer unavailable"),
+        (status = 409, description = "Transfer requires a fresh preview")),
+    tag = "Ownership")]
+pub async fn accept(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<TransferResponse>> {
+    crate::mw::auth::require_first_party_human(&auth)?;
+    let recipient = auth.user_id.to_string();
+    let row = transfers::consent::for_recipient(&state.db, &id, &recipient).await?;
+    let platform = if row.platform_authority {
+        access::OwnershipPlatformAccess::Granted
+    } else {
+        access::OwnershipPlatformAccess::Absent
     };
-    audit_service::log_actor_event(
-        state.db.clone(),
-        &audit_service::AuditActor::from_auth_user(&auth),
-        "admin_ownership_transferred",
-        Some(serde_json::json!(&response)),
-    )
+    let kind = match row.resource_kind.as_str() {
+        "service" => ResourceKind::Service,
+        "channel_bot" => ResourceKind::ChannelBot,
+        _ => return Err(AppError::Internal("Invalid transfer resource kind".into())),
+    };
+    let outcome = Box::pin(transfers::transfer_with_platform(
+        &state.db,
+        Some(&state.encryption_keys),
+        TransferCommand {
+            actor: &row.actor_user_id,
+            api_key_id: row.actor_api_key_id.as_deref(),
+            first_party_human: row.first_party_human,
+            kind,
+            resource_id: &row.resource_id,
+            destination: &row.new_owner_user_id,
+            request_id: &row.request_id,
+            expected_version: &row.preview_version,
+            capacity: state.config.channel_relay_max_bots_per_user,
+        },
+        platform,
+        transfers::TransferDecision::Accept {
+            invitation_id: id,
+            recipient,
+            enforce_admin_mfa: state.config.admin_mfa_enforcement
+                == crate::config::AdminMfaEnforcement::Enforce,
+        },
+    ))
     .await?;
-    Ok(Json(response))
+    match outcome {
+        transfers::TransferOutcome::Completed(receipt) => Ok(Json(completed_response(receipt))),
+        transfers::TransferOutcome::Pending(_) => Err(AppError::Internal(
+            "Transfer acceptance did not commit".into(),
+        )),
+    }
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]

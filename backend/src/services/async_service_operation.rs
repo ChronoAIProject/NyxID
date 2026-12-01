@@ -742,6 +742,7 @@ pub async fn enqueue(db: &Database, w: &AsyncServiceOperation) -> AppResult<bool
                 source_org_use_revision: 0,
                 source_eligibility_revision: 0,
                 member_use: row.member_use,
+                channel_bot: None,
                 channel_message: None,
                 wake: None,
                 automation_work: w.delivery.automation_work.clone(),

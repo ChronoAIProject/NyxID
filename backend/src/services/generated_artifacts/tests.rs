@@ -13,6 +13,22 @@ fn watch() -> AsyncServiceOperation {
         "delivery":{"origin":"user","platform_reply":{"kind":"web_only"}},"operation_id":"operation2037","artifact_mode":sandbox::MODE,"artifact_catalog_service_id":"00000000-0000-4000-8000-000000002037","state":"waiting","attempts":0,"lease_id":"lease2037","lease_until":bson::DateTime::from_chrono(Utc::now()+Duration::seconds(60)),"created_at":bson::DateTime::now(),"deadline":bson::DateTime::from_chrono(Utc::now()+Duration::hours(2)),"poll_at":bson::DateTime::now(),"expires_at":bson::DateTime::from_chrono(Utc::now()+Duration::hours(4))}).unwrap()
 }
 #[test]
+fn recovery_guidance_names_only_its_saved_sandboxexecute_contract() {
+    let tool = recovery_definition();
+    for text in [GUIDANCE, tool.description.as_str()] {
+        assert!(text.contains("SandboxExecute"));
+        assert!(text.contains("saved result"));
+        assert!(!text.contains("CMA"));
+        assert!(!text.contains("cma_guide"));
+    }
+    assert!(GUIDANCE.contains("Never resubmit an execution just to recover its saved output"));
+    assert!(GUIDANCE.contains("Claim attached/downloadable only after NyxID materializes"));
+    assert!(GUIDANCE.contains("For other producers, follow their own guidance"));
+    assert_eq!(tool.input_schema["maxProperties"], 0);
+    assert_eq!(tool.input_schema["additionalProperties"], false);
+}
+
+#[test]
 fn generated_artifact_metadata_omits_absent_fields_but_persists_populated_bson() {
     assert!(bson::to_document(&Metadata::default()).unwrap().is_empty());
     let expiry = Utc::now();

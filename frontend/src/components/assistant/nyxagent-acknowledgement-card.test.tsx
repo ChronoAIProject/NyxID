@@ -4,6 +4,7 @@ import { NyxAgentAcknowledgementCard } from "./nyxagent-acknowledgement-card";
 import { appI18n } from "@/i18n";
 import type { NyxAgentAcknowledgement } from "@/schemas/assistant-nyxagent";
 import * as assistantClient from "@/lib/assistant/assistant-http";
+import { DecisionStack } from "./decision-stack";
 
 const createConnect = vi.hoisted(() => vi.fn(async () => "/connect/personal"));
 vi.mock("@/hooks/use-connect-links", () => ({
@@ -85,6 +86,59 @@ it("shows the selected company, caption and private image before a Full access p
     fetchImage.mockRestore();
     vi.unstubAllGlobals();
   }
+});
+
+it.each([true, false])("mounts the Full access archive owner review before Allow (typed=%s)", async (typed) => {
+  const decide = vi.fn().mockResolvedValue(undefined);
+  const archive: NyxAgentAcknowledgement = { ...acknowledgement, kind: "action",
+    tool_name: "nyx__archive_zoho_attachment",
+    summary: "Archive synthetic-metadata.txt (17 bytes) from Zoho connection source, account 100, folder 200, message 300, attachment 400 into Lark Drive folder exact-parent on connection destination. Review these exact synthetic selectors.",
+    confirmation: { risk: "sensitive", reason: "policy", ...(typed ? { mandatory: "zoho_lark_archive" as const } : {}) },
+  };
+  const stack = (row: NyxAgentAcknowledgement) => <DecisionStack items={[{ id: row.id,
+    content: <NyxAgentAcknowledgementCard acknowledgement={row} accessMode="autopilot" deciding={false} onDecision={decide} />,
+  }]} onEmptyFocus={vi.fn()} />;
+  const view = render(stack(archive));
+  expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Review full request" }));
+  expect(screen.getByRole("dialog")).toHaveTextContent(archive.summary);
+  for (const [language, reason] of [
+    ["zh-CN", "归档此附件需要你的确认，在“完全访问”模式下也是如此。"],
+    ["zh-TW", "封存此附件需要你的確認，在「完整存取」模式下也是如此。"],
+    ["en", "Archiving this attachment requires your confirmation, including in Full access."],
+  ]) {
+    await act(async () => { await appI18n.changeLanguage(language); });
+    expect(screen.getByRole("dialog")).toHaveTextContent(reason!);
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("This machine's or saved login's confirmation setting asks.");
+  }
+  expect(decide).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledExactlyOnceWith("allow"));
+  view.rerender(stack({ ...archive, status: "used", decided_by: "user" }));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
+  expect(screen.getAllByRole("status").some((row) => /used/i.test(row.textContent ?? ""))).toBe(true);
+});
+
+it("expires an open mandatory Full access archive review without allowing it", () => {
+  vi.useFakeTimers();
+  try {
+    const decide = vi.fn();
+    render(<DecisionStack items={[{ id: acknowledgement.id, content:
+      <NyxAgentAcknowledgementCard acknowledgement={{ ...acknowledgement, kind: "action",
+        tool_name: "nyx__archive_zoho_attachment", summary: "Archive synthetic metadata. ".repeat(12),
+        confirmation: { mandatory: "zoho_lark_archive", risk: "sensitive", reason: "policy" },
+        expires_at: new Date(Date.now() + 1000).toISOString(),
+      }} accessMode="autopilot" deciding={false} onDecision={decide} />,
+    }]} onEmptyFocus={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Review full request" }));
+    expect(screen.getByRole("button", { name: "Allow" })).toBeEnabled();
+    act(() => { vi.advanceTimersByTime(1001); });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("status").some((row) => row.textContent?.includes("Expired"))).toBe(true);
+    expect(decide).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
 });
 
 it.each([

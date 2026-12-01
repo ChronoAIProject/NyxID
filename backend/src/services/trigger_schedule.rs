@@ -27,6 +27,8 @@ use mongodb::{
 use uuid::Uuid;
 
 pub const OWNER_LIMITS: &str = "trigger_owner_limits";
+pub(crate) const GROUP_TASK_AT: &str = "group_task_at";
+pub(crate) const GROUP_TASK_ADMISSION_GRACE_MINUTES: i64 = 15;
 pub const WORK: &str = "trigger_work";
 pub const BUDGETS: &str = "trigger_run_budgets";
 pub const LEASE_SECONDS: i64 = 30;
@@ -141,22 +143,61 @@ pub async fn indexes(db: &Database) -> mongodb::error::Result<()> {
             .await?;
     }
     continuation::indexes(db).await?;
+    super::assistant_group_task::indexes(db).await?;
+    db.collection::<Document>(WORK)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { GROUP_TASK_AT: 1, "_id": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .name("trigger_group_task_due".to_owned())
+                        .partial_filter_expression(doc! { GROUP_TASK_AT: {"$type": "date"} })
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
     Ok(())
 }
 
-/// The only discovery query in a tick. Both the predicate and projection are
-/// covered by trigger_work_due; fetching/mutating a claimed document follows.
+const SCHEDULE_BATCH: u32 = 100;
+const GROUP_TASK_BATCH: u32 = 32;
+
+pub(crate) fn due_pipeline(now: DateTime<Utc>) -> Vec<Document> {
+    let cutoff = date(now);
+    vec![
+        doc! { "$match": { "at": { "$lte": cutoff } } },
+        doc! { "$sort": { "at": 1, "_id": 1 } },
+        doc! { "$limit": SCHEDULE_BATCH },
+        doc! { "$project": { "_id": 1, "at": 1 } },
+        // A separate due key keeps group tasks invisible to older workers.
+        doc! { "$unionWith": { "coll": WORK, "pipeline": [
+            { "$match": { GROUP_TASK_AT: { "$type": "date", "$lte": cutoff } } },
+            { "$sort": { GROUP_TASK_AT: 1, "_id": 1 } },
+            { "$limit": GROUP_TASK_BATCH },
+            { "$project": { "_id": 1, GROUP_TASK_AT: 1 } },
+        ] } },
+    ]
+}
+
 pub async fn due(db: &Database, now: DateTime<Utc>) -> AppResult<Vec<Document>> {
     Ok(db
         .collection::<Document>(WORK)
-        .find(doc! { "at": {"$lte":date(now)} })
-        .projection(doc! { "_id": 1, "at": 1 })
-        .sort(doc! { "at": 1, "_id": 1 })
-        .limit(100)
+        .aggregate(due_pipeline(now))
         .hint(mongodb::options::Hint::Name("trigger_work_due".into()))
+        // Leave room to exhaust the cursor even when both queues fill their batch.
+        .batch_size(SCHEDULE_BATCH + GROUP_TASK_BATCH + 1)
         .await?
         .try_collect()
         .await?)
+}
+
+fn due_key(id: &str) -> &'static str {
+    if id.starts_with("group-task:") {
+        GROUP_TASK_AT
+    } else {
+        "at"
+    }
 }
 
 #[cfg(test)]
@@ -170,19 +211,31 @@ pub async fn claim_for_replica(
     now: DateTime<Utc>,
     generation: &str,
 ) -> AppResult<Option<Document>> {
+    let at = due_key(id);
+    let mut claim = doc! {
+        at: {"$cond": [{"$eq": ["$automation_v2", true]},
+            date(now + Duration::seconds(continuation::ADMISSION_LEASE_SECONDS)),
+            date(now + Duration::seconds(LEASE_SECONDS))]},
+        "fence": Uuid::new_v4().to_string(),
+        "claim_generation": generation,
+        "claimed_wake_generation": {"$cond": [{"$eq": ["$automation_v2", true]}, {"$ifNull": ["$wake_generation", 0]}, "$$REMOVE"]},
+        "admission_lease_until": {"$cond": [{"$eq": ["$automation_v2", true]}, date(now + Duration::seconds(continuation::ADMISSION_LEASE_SECONDS)), "$$REMOVE"]},
+    };
+    if at == GROUP_TASK_AT {
+        // The first observed due attempt opens a bounded admission window.
+        // Expired leases and full-pool retries keep that original window.
+        claim.insert(
+            "expires_at",
+            doc! {"$ifNull": [
+                "$expires_at", date(now + Duration::minutes(GROUP_TASK_ADMISSION_GRACE_MINUTES))
+            ]},
+        );
+    }
     Ok(db
         .collection::<Document>(WORK)
         .find_one_and_update(
-            doc! { "_id": id, "at": {"$lte":date(now)} },
-            vec![doc! {"$set": {
-                "at": {"$cond": [{"$eq": ["$automation_v2", true]},
-                    date(now+Duration::seconds(continuation::ADMISSION_LEASE_SECONDS)),
-                    date(now+Duration::seconds(LEASE_SECONDS))]},
-                "fence": Uuid::new_v4().to_string(),
-                "claim_generation": generation,
-                "claimed_wake_generation": {"$cond": [{"$eq": ["$automation_v2", true]}, {"$ifNull": ["$wake_generation", 0]}, "$$REMOVE"]},
-                "admission_lease_until": {"$cond": [{"$eq": ["$automation_v2", true]}, date(now+Duration::seconds(continuation::ADMISSION_LEASE_SECONDS)), "$$REMOVE"]},
-            }}],
+            doc! { "_id": id, at: {"$lte": date(now)} },
+            vec![doc! {"$set": claim}],
         )
         .return_document(ReturnDocument::After)
         .await?)
@@ -194,25 +247,27 @@ pub fn retain_shutdown_release(
     generation: &str,
     runtime: &super::shutdown::Runtime,
 ) -> super::shutdown::ReleaseTicket {
+    let id = job.get_str("_id").unwrap_or_default();
     runtime.register_release(super::shutdown::Release {
         safe_after_stop: job.get_str("kind").ok() != Some("pause_notice"),
         db: db.clone(),
         collection: WORK,
         filter: doc! {
-            "_id": job.get_str("_id").unwrap_or_default(),
+            "_id": id,
             "fence": job.get_str("fence").unwrap_or_default(),
             "claim_generation": generation,
         },
         update: doc! {
-            "$set": {"at": bson::DateTime::from_millis(0), "fence": ""},
+            "$set": {due_key(id): bson::DateTime::from_millis(0), "fence": ""},
             "$unset": {"claim_generation": "", "admission_lease_until": ""},
         },
     })
 }
 
 pub async fn reschedule(db: &Database, job: &Document, at: Option<DateTime<Utc>>) -> AppResult<()> {
+    let id = job.get_str("_id").unwrap_or_default();
     let filter = doc! {
-        "_id": job.get_str("_id").unwrap_or_default(),
+        "_id": id,
         "fence": job.get_str("fence").unwrap_or_default(),
     };
     if job.get_bool("automation_v2").unwrap_or(false)
@@ -227,7 +282,7 @@ pub async fn reschedule(db: &Database, job: &Document, at: Option<DateTime<Utc>>
         db.collection::<Document>(WORK)
             .update_one(
                 filter,
-                doc! { "$set": {"at":date(at)}, "$unset": {"claim_generation": ""} },
+                doc! { "$set": {due_key(id):date(at)}, "$unset": {"claim_generation": ""} },
             )
             .await?;
     } else {
@@ -273,6 +328,13 @@ pub async fn set_schedule_job(
 
 pub fn new_run(trigger: &Trigger, at: DateTime<Utc>, deadline: DateTime<Utc>) -> TriggerRun {
     TriggerRun {
+        source: Some(trigger.source),
+        configured_agent_id: match &trigger.delivery {
+            crate::models::trigger::TriggerDelivery::Assistant { agent_id, .. } => {
+                Some(agent_id.clone())
+            }
+            _ => None,
+        },
         org_specialist_owner_id: None,
         member_use: Default::default(),
         coordinator: None,
@@ -1141,6 +1203,68 @@ pub async fn audit(db: &Database, owner: &str, event: &str, metadata: Document) 
     .await;
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_BUDGET_NOW: DateTime<Utc>;
+}
+
+/// Debit one automation admission while committing its owned turn.
+pub(crate) async fn charge_owner_budget_in_session(
+    db: &Database,
+    owner: &str,
+    now: DateTime<Utc>,
+    session: &mut ClientSession,
+) -> AppResult<()> {
+    #[cfg(test)]
+    let now = TEST_BUDGET_NOW.try_with(|at| *at).unwrap_or(now);
+    let settings = db
+        .collection::<crate::models::assistant_settings::AssistantSettings>(
+            crate::models::assistant_settings::COLLECTION_NAME,
+        )
+        .find_one(doc! { "_id": owner })
+        .session(&mut *session)
+        .await?
+        .unwrap_or_else(|| crate::models::assistant_settings::AssistantSettings::defaults(owner));
+    let hour = now.timestamp().div_euclid(3600);
+    let day = now.timestamp().div_euclid(86400);
+    let current = db
+        .collection::<Document>(BUDGETS)
+        .find_one(doc! { "_id": owner })
+        .session(&mut *session)
+        .await?
+        .unwrap_or_default();
+    let hourly = if current.get_i64("hour").ok() == Some(hour) {
+        current.get_i32("hourly").unwrap_or_default()
+    } else {
+        0
+    };
+    let daily = if current.get_i64("day").ok() == Some(day) {
+        current.get_i32("daily").unwrap_or_default()
+    } else {
+        0
+    };
+    if hourly >= settings.trigger_runs_per_hour || daily >= settings.trigger_runs_per_day {
+        return Err(AppError::TriggerRateLimited);
+    }
+    db.collection::<Document>(BUDGETS)
+        .update_one(
+            doc! { "_id": owner },
+            doc! {
+                "$set": {
+                    "hour": hour,
+                    "day": day,
+                    "hourly": hourly+1,
+                    "daily": daily+1,
+                    "expires_at": date(now+Duration::days(2)),
+                },
+            },
+        )
+        .upsert(true)
+        .session(&mut *session)
+        .await?;
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct TurnClaim {
     /// Server readiness decision; only first admission may enroll.
@@ -1265,53 +1389,7 @@ async fn admit_turn_inner(
         return Err(AppError::Forbidden("Automations belong to a person".into()));
     }
     if !claim.continuation {
-        let settings = db
-            .collection::<crate::models::assistant_settings::AssistantSettings>(
-                crate::models::assistant_settings::COLLECTION_NAME,
-            )
-            .find_one(doc! { "_id": owner })
-            .session(&mut *session)
-            .await?
-            .unwrap_or_else(|| {
-                crate::models::assistant_settings::AssistantSettings::defaults(owner)
-            });
-        let hour = now.timestamp().div_euclid(3600);
-        let day = now.timestamp().div_euclid(86400);
-        let current = db
-            .collection::<Document>(BUDGETS)
-            .find_one(doc! { "_id": owner })
-            .session(&mut *session)
-            .await?
-            .unwrap_or_default();
-        let hourly = if current.get_i64("hour").ok() == Some(hour) {
-            current.get_i32("hourly").unwrap_or_default()
-        } else {
-            0
-        };
-        let daily = if current.get_i64("day").ok() == Some(day) {
-            current.get_i32("daily").unwrap_or_default()
-        } else {
-            0
-        };
-        if hourly >= settings.trigger_runs_per_hour || daily >= settings.trigger_runs_per_day {
-            return Err(AppError::TriggerRateLimited);
-        }
-        db.collection::<Document>(BUDGETS)
-            .update_one(
-                doc! { "_id": owner },
-                doc! {
-                    "$set": {
-                        "hour": hour,
-                        "day": day,
-                        "hourly": hourly+1,
-                        "daily": daily+1,
-                        "expires_at": date(now+Duration::days(2)),
-                    },
-                },
-            )
-            .upsert(true)
-            .session(&mut *session)
-            .await?;
+        charge_owner_budget_in_session(db, owner, now, session).await?;
     }
     let mut coordinator = run.coordinator.clone();
     if !claim.continuation && claim.enroll_v2 {

@@ -201,3 +201,20 @@ it("keeps setup resume context out of the visible status label", () => {
   expect(notice).not.toHaveTextContent("What is your menu?");
   expect(within(notice).queryByRole("button")).not.toBeInTheDocument();
 });
+
+it("renders each structured channel identity on its own event row", () => {
+  const content = [HEADER, "- First bot notice.", "- The user finished connecting github.", "- Second bot notice."].join("\n");
+  render(<NyxBotEventNotice message={{
+    ...message("event", content),
+    channelBotNotices: [
+      { kind: "channel_bot_linked", platform: "telegram", bot_label: "甜点 店 🤖", agent: "baker" },
+      null,
+      { kind: "channel_owner_verified", platform: "telegram", bot_username: "CakeBot" },
+    ],
+  }} />);
+  expect(screen.getAllByRole("note").map((note) => note.textContent)).toEqual([
+    "Telegram bot 甜点 店 🤖 linked to baker",
+    "Finished connecting github",
+    "Verified your Telegram account on @CakeBot",
+  ]);
+});

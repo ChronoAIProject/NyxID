@@ -742,6 +742,7 @@ async fn two_accounts_keep_real_credentials_memory_tools_payers_and_web_continui
     let grants = billing::grants::issue_grants(
         &j.state.db,
         billing::grants::IssueCreditGrantInput {
+            allow_org_transfer: false,
             amount: None,
             service_limits: Vec::new(),
             request_id: None,

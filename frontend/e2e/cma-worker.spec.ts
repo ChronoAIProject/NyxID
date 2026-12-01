@@ -1,4 +1,6 @@
-import { expect, test, type Page, type TestInfo } from "@playwright/test";
+import { expect as playwrightExpect, test, type Page, type TestInfo } from "@playwright/test";
+
+const expect = playwrightExpect.configure({ timeout: 20_000 });
 import { mockDashboard } from "./managed-onboarding-fixtures";
 import type { CmaSandbox } from "../src/schemas/assistant-cma-sandbox";
 

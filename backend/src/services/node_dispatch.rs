@@ -350,6 +350,18 @@ impl NodeDispatch {
         signing_secret: Option<&[u8]>,
         permit: BillingEgressPermit,
     ) -> Result<ProxyResponseType, NodeProxyFailure> {
+        self.send_proxy_request_classified_guarded(node_id, request, signing_secret, permit, None)
+            .await
+    }
+
+    pub(crate) async fn send_proxy_request_classified_guarded(
+        &self,
+        node_id: &str,
+        request: NodeProxyRequest,
+        signing_secret: Option<&[u8]>,
+        permit: BillingEgressPermit,
+        guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
+    ) -> Result<ProxyResponseType, NodeProxyFailure> {
         let signature = signing_secret.map(|secret| sign_proxy_request(secret, &request));
         let target = self.owner_target(node_id).await.map_err(|error| {
             NodeHandover::for_failure(NodeProxyFailure::before_dispatch(error), None)
@@ -358,17 +370,19 @@ impl NodeDispatch {
         match target {
             OwnerTarget::Local { fence } => {
                 self.manager
-                    .send_proxy_request_classified_prepared(
+                    .send_proxy_request_classified_prepared_guarded(
                         node_id,
                         request,
                         signature,
                         Some(&fence.connection_id),
                         permit,
+                        guard,
                     )
                     .await
             }
             OwnerTarget::Remote { fence, base_url } => {
-                self.remote_proxy(base_url, fence, request, signature).await
+                self.remote_proxy(base_url, fence, request, signature, guard)
+                    .await
             }
         }
         .map_err(|failure| NodeHandover::for_failure(failure, Some(previous)))
@@ -380,6 +394,7 @@ impl NodeDispatch {
         fence: NodeOwnerFence,
         request: NodeProxyRequest,
         signature: Option<NodeRequestSignature>,
+        guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
     ) -> Result<ProxyResponseType, NodeProxyFailure> {
         if request.target_id.is_some() {
             self.await_capability_resolution(&fence.node_id, Duration::from_millis(500))
@@ -424,6 +439,21 @@ impl NodeDispatch {
         })?;
         let cancel_url = join_internal_url(&base_url, &cancel_path)
             .map_err(NodeProxyFailure::before_dispatch)?;
+        let request = self
+            .http_client
+            .post(url)
+            .headers(headers)
+            .body(body)
+            .build()
+            .map_err(|error| {
+                NodeProxyFailure::before_dispatch(AppError::Internal(error.to_string()))
+            })?;
+        if let Some(guard) = guard {
+            guard
+                .begin_zoho_lark_dispatch()
+                .await
+                .map_err(NodeProxyFailure::before_dispatch)?;
+        }
         let mut cancellation = RemoteProxyCancellationGuard {
             request: Some(
                 self.http_client
@@ -434,10 +464,7 @@ impl NodeDispatch {
         };
         let response = self
             .http_client
-            .post(url)
-            .headers(headers)
-            .body(body)
-            .send()
+            .execute(request)
             .await
             .map_err(transport_failure)?;
         cancellation.disarm();

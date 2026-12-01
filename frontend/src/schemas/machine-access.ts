@@ -33,11 +33,7 @@ export const machineSelectionSchema = z.object({
 export const machineContextSelectionSchema = machineSelectionSchema.extend({
   mode: z.enum(["separated", "automatic", "require_separated", "shared_legacy"]),
 });
-export const machineContextReceiptSchema = z.object({
-  conversation_id: z.string().min(1),
-  acknowledgement_id: z.string().uuid(),
-});
-export type MachineContextReceipt = z.infer<typeof machineContextReceiptSchema>;
+export type MachineContextReceipt = Pick<MachineContextRequestResponse, "conversation_id" | "acknowledgement_id">;
 
 export const machineContextSchema = z.object({
   context_id: z.string().min(1),
@@ -51,5 +47,12 @@ export type MachineAccess = z.infer<typeof machineAccessSchema>;
 export type MachineSelection = z.infer<typeof machineSelectionSchema>;
 export type MachineContextSelection = z.infer<typeof machineContextSelectionSchema>;
 export type MachineContext = z.infer<typeof machineContextSchema>;
+export const machineContextRequestResponseSchema = z.object({
+  status: z.literal("pending"),
+  acknowledgement_id: z.string().uuid(),
+  conversation_id: z.string().min(1),
+  message: z.string().optional(),
+});
+export type MachineContextRequestResponse = z.infer<typeof machineContextRequestResponseSchema>;
 
 export const SEPARATED_SETUP_NOTE = "To enable separate workspaces and browsers, use a Linux machine with Landlock ABI 6+, separate OS users and a managed browser installation, then approve an owner action card. Browser permissions are not required for configured shared commands and file tools.";

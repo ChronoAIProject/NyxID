@@ -171,6 +171,7 @@ pub fn event(kind: &str, text: String, agent_id: Option<&str>) -> AgentEvent {
         source_org_use_revision: 0,
         source_eligibility_revision: 0,
         member_use: Default::default(),
+        channel_bot: None,
         channel_message: None,
         wake: None,
         automation_work: None,

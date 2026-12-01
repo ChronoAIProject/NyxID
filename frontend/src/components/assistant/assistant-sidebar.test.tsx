@@ -1327,7 +1327,7 @@ describe("NyxBot agents in the sidebar", () => {
     expect(onSelectAgent).toHaveBeenCalledWith("agent-researcher");
     await user.click(screen.getByRole("button", { name: "Create new agent" }));
     await user.click(screen.getByRole("menuitem", { name: "Personal agent" }));
-    expect(onNewAgent).toHaveBeenCalledWith("personal");
+    expect(onNewAgent).toHaveBeenCalledWith("personal", screen.getByRole("button", { name: "Create new agent" }));
   });
 
   it("folds the open agent in place and pins it while unfolded", async () => {
@@ -1403,7 +1403,7 @@ describe("NyxBot agents in the sidebar", () => {
     const { onNewAgent } = renderAgents({ canCreateOrgAgent: true });
     await user.click(screen.getByRole("button", { name: "Create new agent" }));
     await user.click(screen.getByRole("menuitem", { name: "Organization agent" }));
-    expect(onNewAgent).toHaveBeenCalledWith("org");
+    expect(onNewAgent).toHaveBeenCalledWith("org", screen.getByRole("button", { name: "Create new agent" }));
   });
 
   it("names agents by their display name on one line, the @handle on hover", async () => {

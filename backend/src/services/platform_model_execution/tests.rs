@@ -272,6 +272,7 @@ fn context<'a>(
     authority: &'a dyn Authority,
 ) -> Context<'a> {
     Context {
+        assistant_chat: None,
         db: &state.db,
         keys: &state.encryption_keys,
         billing: &state.billing,

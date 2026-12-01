@@ -64,6 +64,16 @@ describe("assistantHttp", () => {
     });
   });
 
+  it.each([false, true])("preserves capability diagnostics only when requested (%s)", async preserveErrorMessage => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      error: "internal_error", error_code: 500, message: "Fixture capability save unavailable.",
+    }), { status: 500 })));
+    await expect(assistantHttp("/assistant/nyxagent/agents/agent/machines/node", { method: "PUT", preserveErrorMessage })).rejects.toMatchObject({
+      status: 500,
+      message: preserveErrorMessage ? "Fixture capability save unavailable." : "Something went wrong while handling your request. Try again shortly.",
+    });
+  });
+
   it("uses the readiness error key while preserving the trace", async () => {
     const traceId = "9ad6d0fa-bb8f-489e-8fdd-f8e34960921b";
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(

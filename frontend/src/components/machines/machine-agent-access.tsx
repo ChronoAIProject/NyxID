@@ -63,6 +63,7 @@ export function MachineAgentAccess({
     agents.data?.agents.filter(
       (agent) =>
         agent.status !== "destroyed" &&
+        !agent.share_role &&
         (agent.owner_kind === "org"
           ? owner?.kind === "org" && agent.owner_id === owner.id
           : !agent.owner_id || agent.owner_id === userId),
@@ -108,7 +109,7 @@ export function MachineAgentAccess({
                     <SelectContent>
                       {options.map((agent) => (
                         <SelectItem key={agent.id} value={agent.id}>
-                          {agent.display_name ?? agent.name}
+                          {agent.display_name ?? agent.name}{agent.kind === "nyxbot" || agent.machines?.includes(machineId) ? ` · ${translateUi("Assigned")}` : ""}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -116,7 +117,9 @@ export function MachineAgentAccess({
                 }
               />
               {!options.some((agent) => agent.kind !== "nyxbot") && (
-                <GroupedRow asChild interactive>
+                (agents.data?.agents ?? []).some(agent => agent.kind === "specialist" && agent.status !== "destroyed") ? (
+                  <GroupedRow title={translateUi("No eligible specialists for this machine")} description={translateUi("Only specialists you maintain with a compatible owner can be assigned here.")} />
+                ) : <GroupedRow asChild interactive>
                   <button type="button" onClick={() => setCreating(true)}>{translateUi("Create a specialist")}</button>
                 </GroupedRow>
               )}
@@ -150,7 +153,7 @@ function AgentAssignment({
 }) {
   useUiTranslation();
   const mutation = useSetNyxBotAgentGrants();
-  const query = useMachineAccess(agent.id);
+  const query = useMachineAccess(agent.id, agent.can_maintain !== false);
   const assigned = agent.machines?.includes(machineId) ?? false;
   const form = useAppForm<z.infer<typeof membershipSchema>>({
     resolver: zodResolver(membershipSchema),
@@ -241,13 +244,13 @@ function AgentAssignment({
                       form.setValue("assigned", value === true)
                     }
                   />
-                  <span className="min-w-0 flex-1">{translateUi("Assign this machine to ")}{agent.display_name ?? agent.name}
+                  <span className="min-w-0 flex-1">{translateUi("Assign this machine to {{name}}", { name: agent.display_name ?? agent.name })}
                   </span>
                 </Label>
               </GroupedRow>
             </GroupedList>
             <GroupedFormActions
-          changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "assigned", label: "Machine membership" }])}
+          changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "assigned", label: translateUi("Machine membership") }])}
               label={translateUi("machine membership")}
               dirty={form.formState.isDirty}
               pending={mutation.isPending}
@@ -261,17 +264,23 @@ function AgentAssignment({
             />
           </form>
         )}
-        {query.error ? (
+        {agent.can_maintain !== false && query.error ? (
           <ErrorBanner
             message={translateUi("Could not load the current capability revision.")}
             onRetry={() => void query.refetch()}
           />
+        ) : null}
+        {agent.can_maintain === false ? (
+          <GroupedList title={translateUi("Capabilities")}><GroupedRow title={translateUi("Detailed workspace separation and per-machine capability settings are visible only to maintainers.")} /></GroupedList>
         ) : assignment ? (
           <AgentCapabilities
-            key={`${agent.id}:${assignment.revision}`}
+            key={agent.id}
+            agent={agent}
             agentId={agent.id}
             machine={assignment}
-            readOnly={agent.can_maintain === false}
+            unavailable={Boolean(query.error)}
+            refreshing={query.isFetching}
+            onRefresh={() => void query.refetch()}
             onSaveError={() => {
               setCapabilitySaveFailed(true);
             }}
@@ -279,11 +288,11 @@ function AgentAssignment({
               setCapabilitySaveFailed(false);
             }}
           />
-        ) : (
+        ) : !query.error ? (
           <GroupedList title={translateUi("Capabilities")}>
-            <GroupedRow title={translateUi("Capabilities are not yet available from this Node.")} />
+            <GroupedRow role={query.isPending ? "status" : undefined} title={translateUi(query.isPending ? "Loading capabilities…" : "Capabilities are not yet available from this machine.")} />
           </GroupedList>
-        )}
+        ) : null}
         <GroupedFormBar />
       </div>
     </GroupedFormScope>
@@ -293,13 +302,19 @@ function AgentAssignment({
 function AgentCapabilities({
   agentId,
   machine,
-  readOnly,
+  agent,
+  unavailable,
+  refreshing,
+  onRefresh,
   onSaveError,
   onSaveSuccess,
 }: {
   readonly agentId: string;
   readonly machine: MachineAccess;
-  readonly readOnly: boolean;
+  readonly agent: AssistantAgent;
+  readonly unavailable?: boolean;
+  readonly refreshing?: boolean;
+  readonly onRefresh?: () => void;
   readonly onSaveError?: () => void;
   readonly onSaveSuccess?: () => void;
 }) {
@@ -328,7 +343,10 @@ function AgentCapabilities({
         machine={machine}
         agentId={agentId}
         capabilityEditing={enabled}
-        disabled={readOnly}
+        agent={agent}
+        unavailable={unavailable}
+        refreshing={refreshing}
+        onRefresh={onRefresh}
         contextEnabled={contextsEnabled}
         onSaveError={onSaveError}
         onSaveSuccess={onSaveSuccess}

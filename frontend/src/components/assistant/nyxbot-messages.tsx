@@ -19,6 +19,7 @@ import { MessageTime } from "@/components/assistant/message-time";
 import { ToolImage } from "./blocks/tool-image";
 import type { ChatMessage } from "@/lib/assistant/chat-types";
 import {
+  describeChannelBot,
   describeEventNotice,
   eventNotices,
   type EventNotice,
@@ -144,7 +145,10 @@ export function NyxBotEventNotice({ message }: { readonly message: ChatMessage }
   if (message.origin === "trigger" || message.automation) {
     return <AutomationNotice message={message} />;
   }
-  const notices = eventNotices(message.content).map(notice => describeEventNotice(notice, translateUi));
+  const notices = eventNotices(message.content).map((text, index) => {
+    const bot = message.channelBotNotices?.[index];
+    return (bot && describeChannelBot(bot, translateUi, text)) ?? describeEventNotice(text, translateUi);
+  });
   return (
     <div
       role="group"

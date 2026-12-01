@@ -51,7 +51,8 @@ export function MachineSettings({
   const automatic = automaticDraft ?? update?.automatic ?? false;
   const form = useAppForm({
     resolver: zodResolver(machineSettingsFormSchema),
-    defaultValues: {
+    resetOptions: { keepDirtyValues: true },
+    values: {
       confirm: node.machine_confirm ?? "none",
       allow: node.allow_single_user_saved_logins ?? false,
     },
@@ -80,6 +81,7 @@ export function MachineSettings({
           acknowledge_single_user_risk: acknowledged,
         });
         form.reset({ confirm, allow });
+        setAcknowledged(false);
       }
     } catch (cause) {
       setError(
@@ -158,7 +160,7 @@ export function MachineSettings({
           !machine.browser_isolated && (
             <GroupedList
               title={translateUi("Saved logins on a shared OS user")}
-              footer={<p className="text-warning">{SINGLE_USER_WARNING}</p>}
+              footer={<p className="text-warning">{translateUi(SINGLE_USER_WARNING)}</p>}
             >
               <GroupedRow asChild interactive>
                 <Label>
@@ -173,7 +175,7 @@ export function MachineSettings({
                   />
                 </Label>
               </GroupedRow>
-              {allow && !node.allow_single_user_saved_logins && (
+              {allow && !form.formState.defaultValues?.allow && (
                 <GroupedRow asChild interactive>
                   <Label>
                     <span className="min-w-0 flex-1">{translateUi("I understand the shared-user risk and allow typing.")}</span>
@@ -193,11 +195,6 @@ export function MachineSettings({
           footer={
             <>
               <p>{translateUi("Manage website logins separately. Agents can fill approved fields in the secure browser; the developer browser never receives saved logins.")}</p>
-              {error && (
-                <p role="alert" className="text-destructive">
-                  {translateUi(error)}
-                </p>
-              )}
             </>
           }
         >
@@ -212,20 +209,21 @@ export function MachineSettings({
           </GroupedRow>
         </GroupedList>
       </div>
+      {error ? <p role="alert" className="py-2 type-secondary text-destructive">{translateUi(error)}</p> : null}
       {canManage && (
         <GroupedFormActions
           changes={() => [
             ...describeChanges(form.formState.defaultValues, form.getValues(), [
-              { key: "confirm", label: "Confirmations", format: labelValue({ none: "No confirmation", changes: "Confirm changes", all: "Confirm every operation" }) },
-              { key: "allow", label: "Allow saved logins on single-user machines" },
+              { key: "confirm", label: translateUi("Confirmations"), format: labelValue({ none: translateUi("No confirmation"), changes: translateUi("Confirm changes"), all: translateUi("Confirm every operation") }) },
+              { key: "allow", label: translateUi("Allow saved logins on single-user machines") },
             ]),
-            ...describeChanges({ automatic: update?.automatic ?? false }, { automatic }, [{ key: "automatic", label: "Update automatically when idle" }]),
+            ...describeChanges({ automatic: update?.automatic ?? false }, { automatic }, [{ key: "automatic", label: translateUi("Update automatically when idle") }]),
           ]}
           label={translateUi("machine settings")}
           dirty={Boolean(changed)}
           pending={saving}
           disabled={
-            allow && !node.allow_single_user_saved_logins && !acknowledged
+            allow && !form.formState.defaultValues?.allow && !acknowledged
           }
           save={form.handleSubmit(save)}
           discard={discard}

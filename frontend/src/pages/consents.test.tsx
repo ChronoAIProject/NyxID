@@ -22,6 +22,10 @@ vi.mock("@/hooks/use-consents", () => ({
       scopes: "openid proxy",
       granted_at: "2026-11-11T00:00:00Z",
       expires_at: null,
+      authorization: {
+        status: "partially_authorized", machine_reason: "consent_machine_scope_missing",
+        required_action: { kind: "reauthorize", start: "from_application" },
+      },
       allowed_service_ids: ["active", deletedId, "paused", "authorized-id", "unnamed-id"],
       // Older replicas used the identifier as the placeholder's label.
       allowed_services: fixtures.services ? [
@@ -47,6 +51,9 @@ it.each(["grid", "table"])("qualifies base consent and masks deleted services in
   const copies = mode === "grid" ? 1 : 2;
   expect(screen.getAllByText("App consent granted")).toHaveLength(copies);
   expect(screen.getAllByText("App consent expiry")).toHaveLength(copies);
+  expect(screen.getAllByText("Partially authorized")).toHaveLength(copies);
+  expect(screen.getAllByText("Machine access omitted from consent")).toHaveLength(copies);
+  expect(screen.getAllByText("How to reconnect")).toHaveLength(copies);
   expect(screen.getAllByText("Never")).toHaveLength(copies);
   expect(screen.getAllByText("Example service")).toHaveLength(copies);
   expect(screen.getAllByText("Deleted service")).toHaveLength(copies);

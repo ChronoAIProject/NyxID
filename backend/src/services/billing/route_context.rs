@@ -63,6 +63,9 @@ pub struct BillingRouteContext {
     pub billing_owner_id: String,
     pub actor_user_id: String,
     pub api_key_id: Option<String>,
+    pub(crate) turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
+    pub(crate) requested_model_label: Option<String>,
+    direct_model_execution: bool,
     pub(crate) assistant_source: Option<String>,
     pub user_service_id: Option<String>,
     pub catalog_service_id: Option<String>,
@@ -144,6 +147,9 @@ impl BillingRouteContext {
         {
             self.billing_owner_id.clone_from(&chat.user_id);
         }
+        if let Some(chat) = chat.filter(|c| c.user_id == self.billing_owner_id) {
+            self.turn_usage.clone_from(&chat.turn_usage);
+        }
         self
     }
 
@@ -153,6 +159,7 @@ impl BillingRouteContext {
         orchestration: bool,
         model_execution: bool,
     ) -> Self {
+        self.direct_model_execution = model_execution && !verified && !orchestration;
         self.assistant_source = Some(
             if orchestration {
                 "orchestration"
@@ -260,6 +267,9 @@ impl BillingRouteContext {
             actor_user_id,
             api_key_id,
             assistant_source: Some("other".into()),
+            turn_usage: None,
+            requested_model_label: None,
+            direct_model_execution: false,
             org_channel_guest: None,
             user_service_id,
             catalog_service_id,
@@ -407,6 +417,25 @@ impl BillingRouteContext {
         )))
     }
 
+    pub(crate) fn set_requested_model(&mut self, model: Option<&str>) {
+        if self.direct_model_execution && self.turn_usage.is_none() {
+            self.requested_model_label = model
+                .filter(|s| crate::services::llm_usage_service::valid_model_identifier(s))
+                .map(str::to_owned);
+        }
+    }
+
+    pub(crate) fn capture_requested_model(&mut self, body: &[u8]) {
+        #[derive(serde::Deserialize)]
+        struct Selection<'a> {
+            model: &'a str,
+        }
+        if self.direct_model_execution {
+            let selection = serde_json::from_slice::<Selection<'_>>(body).ok();
+            self.set_requested_model(selection.map(|s| s.model));
+        }
+    }
+
     pub fn with_request_body(mut self, body: Option<&[u8]>) -> Self {
         self.request_bytes = body.map_or(0, |b| i64::try_from(b.len()).unwrap_or(i64::MAX));
         self.requested_images = if self
@@ -534,6 +563,7 @@ mod tests {
         use crate::services::assistant_acknowledgement_service::ChatAuthority;
         let mut chat = ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,
@@ -615,6 +645,7 @@ mod tests {
         use crate::services::assistant_acknowledgement_service::ChatAuthority;
         let chat = ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,
@@ -685,6 +716,23 @@ mod tests {
             assert_eq!(row.assistant_source.as_deref(), Some(expected));
         }
     }
+    #[test]
+    fn model_readout_accepts_only_a_direct_callers_selected_identifier() {
+        for (verified, outer, execution, expected) in [
+            (true, false, true, None),
+            (false, true, true, None),
+            (false, false, false, None),
+            (false, false, true, Some("chosen-name")),
+        ] {
+            let mut ctx = context_for(CredentialClass::UserOwned)
+                .with_assistant_provenance(verified, outer, execution);
+            ctx.capture_requested_model(br#"{"model":"chosen-name"}"#);
+            assert_eq!(ctx.requested_model_label.as_deref(), expected);
+            ctx.capture_requested_model(br#"{"response":{"model":"reported-name"}}"#);
+            assert!(ctx.requested_model_label.is_none());
+        }
+    }
+
     fn context_for(credential_class: CredentialClass) -> BillingRouteContext {
         let billing = ServiceBilling {
             managed_execution: None,

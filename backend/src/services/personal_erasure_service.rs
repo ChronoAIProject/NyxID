@@ -67,7 +67,8 @@ async fn ensure_erasure_indexes_without_owner_gaps(db: &Database) -> AppResult<(
 /// Add only the audited owner indexes absent from the existing startup index
 /// set. The erasure service owns these predicates; the registry supplies the
 /// reviewed collection/field manifest. The first-key check preserves every
-/// pre-existing definition and avoids MongoDB name conflicts.
+/// pre-existing definition and avoids MongoDB name conflicts. A partial index
+/// cannot cover the complete owner predicate.
 async fn ensure_owner_index_gaps(db: &Database) -> AppResult<()> {
     let mut fields_by_collection = BTreeMap::<&str, Vec<&str>>::new();
     for &(collection, field) in super::personal_data_registry::OWNER_INDEX_GAPS {
@@ -91,10 +92,13 @@ async fn ensure_owner_index_gaps(db: &Database) -> AppResult<()> {
                 Err(error) => return Err(error.into()),
             };
         for field in fields {
-            if indexes
-                .iter()
-                .any(|index| index.keys.keys().next().is_some_and(|first| first == field))
-            {
+            if indexes.iter().any(|index| {
+                index
+                    .options
+                    .as_ref()
+                    .is_none_or(|options| options.partial_filter_expression.is_none())
+                    && index.keys.keys().next().is_some_and(|first| first == field)
+            }) {
                 continue;
             }
             let name = format!(
@@ -324,6 +328,7 @@ async fn accept_claimed(
         // Same user write fence as membership and call admission. No destructive
         // effects before these guards; any later failure rolls everything back.
         db.collection::<Document>(USERS).update_one(doc! {"_id":user,"user_type":{"$ne":"org"}},doc! {"$inc":{"erasure_acceptance_revision":1_i64}}).session(&mut tx).await?;
+        super::billing::transfers::guard_owner_departure_in_session(db,&mut tx,user).await?;
         guard_shared_provider_dependencies(db,user,&mut tx).await?;
         guard_unsettled_channel_effects(db,user,&mut tx).await?;
         channel::guard_in_session(db,user,&mut tx).await?;

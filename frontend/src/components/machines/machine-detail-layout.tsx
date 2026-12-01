@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { PageHeader } from "@/components/shared/page-header";
 import { Button } from "@/components/ui/button";
@@ -17,7 +18,7 @@ type DetailPanels = Record<MachineDetailSection, ReactNode> & {
 };
 
 export function MachineDetailLayout({
-  name, hosting, status, capabilities, sharing, onRefresh, refreshing, panels, tab, onTabChange, onClose,
+  name, hosting, status, capabilities, sharing, onRefresh, refreshing, panels, tab, onTabChange, onClose, inSheet = false,
 }: {
   readonly name: string;
   readonly hosting: string;
@@ -30,9 +31,26 @@ export function MachineDetailLayout({
   readonly tab: string;
   readonly onTabChange: (value: string) => void;
   readonly onClose?: () => void;
+  readonly inSheet?: boolean;
 }) {
   useUiTranslation();
   const guard = useGroupedDraftGuard();
+  const tabList = useRef<HTMLDivElement>(null);
+  const [moreTabs, setMoreTabs] = useState(false);
+  useEffect(() => {
+    const list = tabList.current;
+    if (!list) return;
+    const measure = () => setMoreTabs(list.scrollWidth - list.clientWidth - list.scrollLeft > 1);
+    measure();
+    const resize = new ResizeObserver(measure);
+    resize.observe(list);
+    list.querySelectorAll("[role=tab]").forEach(item => resize.observe(item));
+    list.addEventListener("scroll", measure);
+    return () => { resize.disconnect(); list.removeEventListener("scroll", measure); };
+  }, [panels]);
+  useEffect(() => {
+    tabList.current?.querySelector<HTMLElement>("[data-state=active]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [tab]);
   const sections = [
     ["overview", translateUi("Overview")],
     ["access", translateUi("Access")],
@@ -47,7 +65,7 @@ export function MachineDetailLayout({
       <div className="space-y-3">
         <PageHeader className="pr-8" title={name} description={hosting} actions={
           <>
-            {onClose && (
+            {onClose && !inSheet && (
               <Button variant="ghost" onClick={async () => {
                 if (!guard || await guard.confirmDiscard()) onClose();
               }}>{translateUi("Back to machines")}</Button>
@@ -70,11 +88,14 @@ export function MachineDetailLayout({
       <Tabs value={tab} onValueChange={async (value) => {
         if (!guard || await guard.confirmDiscard()) onTabChange(value);
       }} className="min-w-0">
-        <TabsList className="w-full justify-start" aria-label={translateUi("Machine detail sections")}>
+        <div className="relative min-w-0">
+        <TabsList ref={tabList} className="w-full justify-start pr-5" aria-label={translateUi("Machine detail sections")}>
           {sections.map(([key, label]) => panels[key] && (
             <TabsTrigger key={key} value={key}>{label}</TabsTrigger>
           ))}
         </TabsList>
+        {moreTabs ? <span aria-hidden className="pointer-events-none absolute inset-y-0 right-0 w-5 bg-gradient-to-l from-background to-transparent" /> : null}
+        </div>
         {sections.map(([key]) => panels[key] && (
           <TabsContent key={key} value={key} className="mt-6 space-y-6">{panels[key]}</TabsContent>
         ))}

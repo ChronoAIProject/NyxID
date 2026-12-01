@@ -35,6 +35,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import {
   SheetHeader,
   SheetTitle,
+  SheetDescription,
 } from "@/components/ui/sheet";
 import type { NodeInfo } from "@/types/nodes";
 import { machineCapabilityLabels, nodeCapabilities } from "@/lib/machine-capability-labels";
@@ -49,14 +50,12 @@ function MachineCard({ name, hosting, status, onOpen, actions, children }: {
 }) {
   return (
     <article aria-label={name} className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/50 bg-card p-4">
-      <div className="flex items-start gap-2">
-        <Monitor aria-hidden className="mt-0.5 size-4 shrink-0 text-text-tertiary" />
-        <div className="min-w-0 flex-1">
-          <h3 data-machine-card-title="" className={`break-words ${TEXT_STYLES.cardTitle}`}>{name}</h3>
-          <p className="text-13 text-muted-foreground">{hosting}</p>
-        </div>
+      <div className="flex items-center gap-2">
+        <Monitor aria-hidden className="size-4 shrink-0 text-text-tertiary" />
+        <h3 data-machine-card-title="" className={`min-w-0 flex-1 break-words ${TEXT_STYLES.cardTitle}`}>{name}</h3>
         {status}
       </div>
+      <p className="text-13 text-muted-foreground">{hosting}</p>
       <div className="space-y-2 text-14 text-muted-foreground">{children}</div>
       <div className="mt-auto flex flex-wrap gap-2">
         <Button onClick={onOpen} aria-label={translateUi("Details for {{name}}", { name })}>
@@ -79,7 +78,7 @@ function HostedMachineCard({ machine, onOpen }: { readonly machine: RemoteMachin
       onOpen={onOpen}
     >
       <p>{translateUi("Billing: ")}{translateUi(label(machine.billing_state))}{translateUi(" · Authorization:")}{" "}{translateUi(label(machine.authorization_state))}</p>
-      <p>{translateUi("Generation ")}{machine.runtime_generation} · {machine.profile.workspace_gib}{translateUi(" GiB workspace")}</p>
+      <p>{translateUi("Generation {{value1}}", { value1: machine.runtime_generation })} · {translateUi("{{value1}} GiB workspace", { value1: machine.profile.workspace_gib })}</p>
     </MachineCard>
   );
 }
@@ -88,13 +87,14 @@ function connectionLabel(node: NodeInfo) {
   return node.owner.kind === "org" ? translateUi("Organization connection") : translateUi("Personal connection");
 }
 
-function ConnectedMachineDetail({ node, update, initialSection, onClose, onRefresh, refreshing }: {
+function ConnectedMachineDetail({ node, update, initialSection, onClose, onRefresh, refreshing, inSheet }: {
   readonly node: NodeInfo;
   readonly update?: MachineUpdateStatus;
   readonly initialSection?: MachineDetailSection;
   readonly onClose: () => void;
   readonly onRefresh: () => void;
   readonly refreshing: boolean;
+  readonly inSheet?: boolean;
 }) {
   const [tab, setTab] = useState<string>(initialSection ?? "overview");
   return (
@@ -109,6 +109,7 @@ function ConnectedMachineDetail({ node, update, initialSection, onClose, onRefre
       tab={tab}
       onTabChange={setTab}
       onClose={onClose}
+      inSheet={inSheet}
       panels={{
         overview: <MachineNodeOverview node={node} />,
         access: <MachineAgentAccess machineId={node.id} owner={node.owner} />,
@@ -140,13 +141,9 @@ function SelfHostedMachineCard({
       onOpen={onSettings}
       actions={
         <>
-          {(machine.computer || machine.browser) && (
-            <Button asChild disabled={!node.is_connected}>
-              <Link to="/assistant/machines/$nodeId/desktop" params={{ nodeId: node.id }} disabled={!node.is_connected}>
-                {translateUi("Watch / Take over desktop")}
-              </Link>
-            </Button>
-          )}
+          {(machine.computer || machine.browser) && (node.is_connected ? <Button asChild>
+            <Link to="/assistant/machines/$nodeId/desktop" params={{ nodeId: node.id }}>{translateUi("Watch / Take over desktop")}</Link>
+          </Button> : <Button disabled>{translateUi("Watch / Take over desktop")}</Button>)}
           <Button onClick={onActivity}><History />{translateUi("Activity")}</Button>
         </>
       }
@@ -154,7 +151,7 @@ function SelfHostedMachineCard({
       <div className="flex flex-wrap items-center gap-2">
         <MachineIsolationBadge machine={machine} />
         <MachineSharingBadge />
-        {update?.update_available && <Badge variant="warning">{translateUi("Update available (")}{update.target_version})</Badge>}
+        {update?.update_available && <Badge variant="warning">{translateUi("Update available ({{version}})", { version: update.target_version })}</Badge>}
         {node.metadata?.agent_version && <span>v{node.metadata.agent_version}</span>}
       </div>
       <p className="text-14 text-muted-foreground">
@@ -219,10 +216,12 @@ function MachinesContent() {
   );
   // Deleted resources leave the active list but retain an owner-readable
   // tombstone. Resolve direct links independently so cleanup stays reviewable.
+  const knownSelfHosted = (nodes.data ?? []).some(node => node.id === selectedId && node.machine && node.metadata?.provisioning_source !== "remote_machine" && !hostedIds.has(node.id));
   const remoteDetailId =
     selectedRemote?.node_id ??
     (selectedId &&
     selectedId === search.machine &&
+    !knownSelfHosted &&
     !selected &&
     !nodes.isPending
       ? selectedId
@@ -236,7 +235,7 @@ function MachinesContent() {
   }
   function closeMachine() {
     setSelectedId(undefined);
-    void navigate({ to: "/assistant/machines", search: {} });
+    void navigate({ to: "/assistant/machines", search: search.tab === "logins" ? { tab: "logins" } : {} });
   }
   return (
     <div className="shell-page-stack">
@@ -276,11 +275,8 @@ function MachinesContent() {
           {remote.isPending || nodes.isPending || orgs.isPending ? (
             <p role="status">{translateUi("Loading machines…")}</p>
           ) : null}
-          {nodes.error || orgs.error ? (
-            <p role="alert" className="text-14 text-destructive">{translateUi("Could not load machines.")}{" "}
-              {nodes.error?.message ?? orgs.error?.message}
-            </p>
-          ) : null}
+          {nodes.error || orgs.error ? <ErrorBanner message={translateUi("Could not load machines.")} onRetry={() => { void nodes.refetch(); void orgs.refetch(); }} /> : null}
+          {knownSelfHosted && !selected ? <p role="status" className="type-secondary text-text-tertiary">{translateUi("This machine is available to you, but its settings require the owner or an organization admin.")}</p> : null}
           {!nodes.isPending &&
           !orgs.isPending &&
           !nodes.error &&
@@ -313,8 +309,9 @@ function MachinesContent() {
         onOpenChange={(open) => { if (!open) closeMachine(); }}
       >
         <SheetContent aria-describedby={undefined} className="w-full min-w-0 overflow-y-auto sm:max-w-3xl">
-          <SheetHeader className="pr-8">
-            <SheetTitle className="sr-only">{translateUi("Machine details")}</SheetTitle>
+          <SheetHeader className="sr-only h-0 overflow-hidden p-0">
+            <SheetTitle>{translateUi("Machine details")}</SheetTitle>
+            <SheetDescription>{translateUi("Overview, access, activity and settings for this machine.")}</SheetDescription>
           </SheetHeader>
           {selected ? (
             <ConnectedMachineDetail
@@ -325,6 +322,7 @@ function MachinesContent() {
               initialSection={search.section}
               update={updates.data?.find((row) => row.node_id === selected.id)}
               onClose={closeMachine}
+              inSheet
             />
           ) : remoteDetailId ? (
             <RemoteMachineDetail
@@ -343,6 +341,7 @@ function MachinesContent() {
                         node.id === remoteDetailId && node.owner.id === userId,
                     )
               }
+              inSheet
             />
           ) : null}
         </SheetContent>

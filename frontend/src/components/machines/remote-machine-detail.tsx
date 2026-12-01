@@ -139,6 +139,7 @@ type RemoteMachineDetailProps = {
   readonly node?: NodeInfo;
   readonly policy?: RemoteMachinePolicy;
   readonly onClose?: () => void;
+  readonly inSheet?: boolean;
   readonly operationId?: string;
   readonly confirmationId?: string;
   readonly initialSection?: MachineDetailSection;
@@ -159,6 +160,7 @@ function RemoteMachineDetailView({
   node: suppliedNode,
   policy: suppliedPolicy,
   onClose,
+  inSheet,
   operationId: linkedOperationId,
   confirmationId,
   initialSection,
@@ -299,7 +301,7 @@ function RemoteMachineDetailView({
           message={query.error?.message ?? translateUi("Remote machine not found.")}
           onRetry={() => void query.refetch()}
         />
-        {onClose && (
+        {onClose && !inSheet && (
           <Button variant="ghost" onClick={onClose}>{translateUi("Back to machines")}</Button>
         )}
       </div>
@@ -327,6 +329,15 @@ function RemoteMachineDetailView({
       (acceptedAction === "pause" && machine.resource_state === "paused") ||
       (acceptedAction === "resume" && machine.resource_state === "ready")
     );
+  const createStopMessage = (() => {
+    switch (machine.stop_reason) {
+      case "create_quota_exceeded": return translateUi("Provisioning stopped because the provider quota was reached.");
+      case "create_capacity_unavailable": return translateUi("Provisioning stopped because the provider had no capacity.");
+      case "create_retry_limit_reached": return translateUi("Provisioning stopped at the retry limit.");
+      case "create_cancelled": return translateUi("You cancelled provisioning.");
+      case "expansion_deadline_exceeded": return translateUi("Provisioning timed out.");
+    }
+  })();
   const title = closed
     ? machine.cleanup_state === "pending"
       ? "Background supplemental cleanup"
@@ -344,7 +355,7 @@ function RemoteMachineDetailView({
           : ["provisioning", "resuming", "stopping"].includes(
                 machine.resource_state,
               )
-            ? `${readable(machine.resource_state)} · awaiting confirmation`
+            ? translateUi("{{state}} · awaiting confirmation", { state: readable(machine.resource_state) })
             : node && !node.is_connected
               ? "Machine connection unavailable"
               : null;
@@ -378,6 +389,7 @@ function RemoteMachineDetailView({
         tab={tab}
         onTabChange={setTab}
         onClose={onClose}
+        inSheet={inSheet}
         onRefresh={() => void refreshProgress()}
         refreshing={query.isFetching || operationQuery.isFetching}
         status={
@@ -392,6 +404,7 @@ function RemoteMachineDetailView({
             <>
               {(title ||
                 attentionNotice ||
+                Boolean(createStopMessage) ||
                 (activeOperation && !succeeded) ||
                 operationQuery.error ||
                 acceptancePending) && (
@@ -401,10 +414,11 @@ function RemoteMachineDetailView({
                 >
                   {title && (
                     <div className="space-y-1">
-                      <h3 className="type-card-title">{title}</h3>
-                      <p className="text-14 text-muted-foreground">{attention}</p>
+                      <h3 className="type-card-title">{translateUi(title)}</h3>
+                      <p className="text-14 text-muted-foreground">{translateUi(attention)}</p>
                     </div>
                   )}
+                  {createStopMessage ? <p role="status">{createStopMessage}{" "}{translateUi("Once the pause is confirmed, you can resume this machine.")}</p> : null}
                   {attentionNotice && (
                     <div className="space-y-1 text-14">
                       <p>{attentionNotice.message}</p>
@@ -467,9 +481,9 @@ function RemoteMachineDetailView({
                 </div>
                 <div className="min-w-0 space-y-1">
                   <p className="text-13 text-muted-foreground">{translateUi("Runtime billing")}</p>
-                  <p className="type-card-title">{accounting.label}</p>
+                  <p className="type-card-title">{translateUi(accounting.label)}</p>
                   <p className="text-13 text-muted-foreground">
-                    {accounting.detail}
+                    {translateUi(accounting.detail)}
                   </p>
                   <Button variant="link" onClick={() => setTab("billing")}>{translateUi("Review billing")}</Button>
                 </div>
@@ -495,7 +509,7 @@ function RemoteMachineDetailView({
                 />
                 <DetailRow
                   label={translateUi("Temporary capacity policy")}
-                  value="No fixed capacity declared"
+                  value={translateUi("No fixed capacity declared")}
                 />
                 <RemoteMachineUsage machineId={machineId} />
                 <details className="text-14">
@@ -510,19 +524,20 @@ function RemoteMachineDetailView({
                 <div className="space-y-3 px-4 py-3 text-14 text-muted-foreground">
                   <p className="font-medium text-foreground">
                     {machine.specialist_assignment_state
-                      ? {
+                      ? translateUi({
                           none: "No specialist assigned",
                           pending: "Specialist assignment is pending",
                           assigned: "Specialist assigned",
                           permissions_required:
                             "Specialist permissions need configuration",
                           failed: "Specialist assignment could not be completed",
-                        }[machine.specialist_assignment_state]
+                        }[machine.specialist_assignment_state])
                       : translateUi("Specialist assignment status is unavailable")}
                   </p>
                   <p>{translateUi("Agent permissions are configured separately. External OAuth and Agent Key tools remain limited to authorized Commands and Files. All granted clients share the OS user and workspace; file roots do not isolate shell commands.")}</p>
                   <div className="flex flex-wrap gap-2">
                     <Button onClick={() => setTab("access")}>{translateUi("Review agent access")}</Button>
+                    {machine.specialist_id ? <Button asChild><Link to="/assistant" search={{ agent: machine.specialist_id, details: "grants", machine: machineId }}>{translateUi("Open specialist settings")}</Link></Button> : null}
                     {desktopNode &&
                       (desktopUnavailable ? (
                         <Button disabled>{translateUi("Watch / Take over desktop")}</Button>
@@ -536,7 +551,7 @@ function RemoteMachineDetailView({
                       ))}
                   </div>
                   {desktopUnavailable ? (
-                    <p role="status">{desktopUnavailable}</p>
+                    <p role="status">{translateUi(desktopUnavailable)}</p>
                   ) : desktopNode && !desktopNode.machine?.computer_ready ? (
                     <p role="status">{translateUi("Computer permissions or display unavailable")}</p>
                   ) : null}
@@ -696,7 +711,7 @@ function RemoteMachineTechnicalDetails({
       <DetailRow
         label={translateUi("Stop reason")}
         value={
-          machine.stop_reason ? readable(machine.stop_reason) : "Not reported"
+          machine.stop_reason ? readable(machine.stop_reason) : translateUi("Not reported")
         }
       />
       <DetailRow
@@ -730,22 +745,22 @@ function RemoteMachineTechnicalDetails({
       />
       <DetailRow
         label={translateUi("Sandbox UID")}
-        value={machine.sandbox_uid ?? "Not observed"}
+        value={machine.sandbox_uid ?? translateUi("Not observed")}
         mono
       />
       <DetailRow
         label={translateUi("Pod UID")}
-        value={machine.pod_uid ?? "Not observed"}
+        value={machine.pod_uid ?? translateUi("Not observed")}
         mono
       />
       <DetailRow
         label={translateUi("Workspace claim")}
-        value={machine.pvc_name ?? "Not observed"}
+        value={machine.pvc_name ?? translateUi("Not observed")}
         mono
       />
       <DetailRow
         label={translateUi("Workspace claim UID")}
-        value={machine.pvc_uid ?? "Not observed"}
+        value={machine.pvc_uid ?? translateUi("Not observed")}
         mono
       />
       <DetailRow label={translateUi("Profile")} value={machine.profile.profile_version} mono />
@@ -1200,7 +1215,7 @@ function RemoteMachinePolicyPanel({
                   }[node.machine_confirm]
                 : nodeQuery.isPending
                   ? "Loading confirmation policy…"
-                  : "Not reported"
+                  : translateUi("Not reported")
             }
           />
         )}
@@ -1223,18 +1238,18 @@ function RemoteMachinePolicyPanel({
         />
         <GroupedRow
           title={translateUi("Temporary storage")}
-          accessory="No fixed capacity declared"
+          accessory={translateUi("No fixed capacity declared")}
         />
         <GroupedRow
           title={translateUi("Concurrent commands")}
-          accessory={policy ? String(policy.concurrent_jobs) : "Not reported"}
+          accessory={policy ? String(policy.concurrent_jobs) : translateUi("Not reported")}
         />
         <GroupedRow
           title={translateUi("Command timeout")}
           accessory={
             policy
               ? `${policy.default_command_timeout_seconds}s default · ${policy.maximum_command_timeout_seconds}s maximum`
-              : "Not reported"
+              : translateUi("Not reported")
           }
         />
         <GroupedRow
@@ -1242,7 +1257,7 @@ function RemoteMachinePolicyPanel({
           accessory={
             policy
               ? `${policy.job_output_bytes.toLocaleString(getFormattingLocale())} bytes per job · ${policy.machine_output_cache_bytes.toLocaleString(getFormattingLocale())} bytes machine cache`
-              : "Not reported"
+              : translateUi("Not reported")
           }
         />
         <GroupedRow

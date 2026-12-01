@@ -36,6 +36,8 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 
 vi.mock("@/hooks/use-orgs", () => ({
+  usePendingOrgInvitations: () => ({ data: [] }),
+  useMembershipDecision: () => ({ mutate: vi.fn() }),
   useOrgs: () => ({
     data: fixtures.orgs,
     isLoading: fixtures.isLoading,
@@ -58,6 +60,11 @@ vi.mock("sonner", () => ({
 
 vi.mock("@/components/orgs/org-avatar", () => ({
   OrgAvatar: () => <div aria-hidden="true" />,
+}));
+
+vi.mock("@/hooks/use-ownership-transfers", () => ({
+  useIncomingTransfers: () => ({ data: [] }),
+  useAcceptTransfer: () => ({ mutate: vi.fn() }),
 }));
 
 import { OrgsPage } from "./orgs";

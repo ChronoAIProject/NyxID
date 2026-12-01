@@ -519,7 +519,9 @@ Deleting a
 group deletes its transcript and member threads; purging an agent removes it
 from its groups. HTTP: `/assistant/nyxagent/groups[/{id}[/messages]]`; NyxBot
 tools: `create_group`, `list_groups`, `post_to_group`, `update_group`,
-`delete_group`.
+`delete_group`. In a personal group, the owner can also create a task with
+explicit delivery receipts, independent review and a single scheduled deadline
+check. See [One-time deadline for a personal group task](../NYXBOT_SCHEDULES.md#one-time-deadline-for-a-personal-group-task).
 
 ## 11. Lifecycle
 
@@ -1793,8 +1795,8 @@ mode with `access_mode_override`.
 
 ### Progress replies during external checks
 
-In an agent’s Profile, **Channel progress reply** enables the optional
-`channel_checking_notice` boolean. A first-party human maintainer can also set
+In Agent details → Channels, **Channel progress reply** enables the optional
+`channel_checking_notice` boolean. When Channels is unavailable, its editor appears in Overview. The setting uses Review changes and Save changes. A first-party human maintainer can also set
 it through `PATCH /api/v1/assistant/nyxagent/agents/{id}`. Omitted fields preserve
 the current value; existing agents default to `false`. This applies to both
 NyxBot and specialists, including their authorized guest channel turns.

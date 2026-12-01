@@ -60,6 +60,7 @@ export function AssistantEngineSidebar({
   const directEnabled = useFeature(FEATURE_FLAG.DIRECT_CHAT_ENGINE);
   const nyxagentEnabled = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
   const groups = useNyxBotGroups(nyxagentEnabled);
+  const [creationOpener, setCreationOpener] = useState<HTMLElement | null>(null);
   const [creatingAgent, setCreatingAgent] = useState<"personal" | "org">();
   const orgAgentsEnabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
   const [creatingGroup, setCreatingGroup] = useState(false);
@@ -185,7 +186,7 @@ export function AssistantEngineSidebar({
         onBackToWorkspace: mobileDrawer ? () => setMobileBrowse({ owner: userId, agent: selectedAgent?.id, workspace: true }) : undefined,
         onNewThread: (agentId) => goTo({ draft: true, agent: agentId }),
         onAgentDetails: setDetailsAgentId,
-        onNewAgent: setCreatingAgent,
+        onNewAgent: (owner, opener) => { setCreationOpener(opener ?? null); setCreatingAgent(owner); },
         canCreateOrgAgent: orgAgentsEnabled,
         homeActive: home,
         onHome: () => goTo({}),
@@ -201,7 +202,7 @@ export function AssistantEngineSidebar({
         selectedGroupId: openGroup,
         loading: groups.isPending,
         onSelectGroup: (groupId) => goTo({ g: groupId }),
-        onNewGroup: () => setCreatingGroup(true),
+        onNewGroup: (opener) => { setCreationOpener(opener ?? null); setCreatingGroup(true); },
         unreadGroupIds: unread.groupIds,
       }
     : undefined;
@@ -253,6 +254,7 @@ export function AssistantEngineSidebar({
       {inviteToken && nyxagentEnabled ? <GroupInviteDialog token={inviteToken} onClose={closeInvite} onJoined={(group) => {closeInvite(); goTo({ g: group.id });}} /> : null}
       {creatingGroup ? (
         <NewGroupDialog
+          returnFocus={creationOpener}
           agents={agents.data?.agents ?? []}
           onClose={() => setCreatingGroup(false)}
           onCreated={(group) => {
@@ -263,6 +265,7 @@ export function AssistantEngineSidebar({
       ) : null}
       {creatingAgent ? (
         <NewAgentDialog
+          returnFocus={creationOpener}
           owner={creatingAgent}
           onClose={() => setCreatingAgent(undefined)}
           onCreated={(created) => {

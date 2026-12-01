@@ -1,7 +1,8 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
-import { Label } from "@/components/ui/label";
+import { isEligibleMachineSpecialist } from "@/lib/machine-agent-eligibility";
+import { Label, FieldHelp } from "@/components/ui/label";
 import { flushSync } from "react-dom";
 import {
   assertRemoteMachineAdmission,
@@ -199,11 +200,7 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
   const options =
     agents.data?.agents.filter(
       (agent) =>
-        agent.kind !== "nyxbot" &&
-        agent.can_maintain !== false &&
-        agent.status !== "destroyed" &&
-        agent.owner_kind !== "org" &&
-        (!agent.owner_id || agent.owner_id === ownerId),
+        isEligibleMachineSpecialist(agent, undefined, ownerId),
     ) ?? [];
   const selectedSpecialist = form.watch("specialist_id");
   const available =
@@ -346,7 +343,7 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
                         )
                       }
                     />
-                    {labels[capability]}
+                    <span>{translateUi(labels[capability])}{capability === "computer" && !capabilities.includes("browser") ? <FieldHelp className="block">{translateUi("Enable Browser first")}</FieldHelp> : null}</span>
                   </Label>
                 </GroupedRow>
               ),
@@ -538,7 +535,7 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
           }
         >
           {!entitlement.error && entitlement.data && (
-            <GroupedRow title={translateUi("Eligibility")} accessory={entitlement.data.eligible ? "Eligible" : "Ineligible"} />
+            <GroupedRow title={translateUi("Eligibility")} accessory={translateUi(entitlement.data.eligible ? "Eligible" : "Ineligible")} />
           )}
           <GroupedRow asChild interactive>
             <button

@@ -166,6 +166,20 @@ export async function installMachineMock(
   page: Page,
   options: Partial<MachineMock> = {},
 ) {
+  // Keep unrelated Assistant fixtures while exercising the real access clients.
+  await page.addInitScript(() => {
+    type Handler = (request: { endpoint: string; init: RequestInit }) => Response | Promise<Response | undefined> | undefined;
+    let handler: Handler | undefined;
+    Object.defineProperty(globalThis, "__nyxidAssistantHttpMock", {
+      configurable: true,
+      get: () => (request: Parameters<Handler>[0]) =>
+        /^\/assistant\/nyxagent\/agents(?:\/|\?|$)/.test(request.endpoint) ||
+        /^\/assistant\/nyxagent\/conversations\/[^/]+(?:\?[^#]*\bcard=|\/acknowledgements\/)/.test(request.endpoint)
+          ? undefined
+          : handler?.(request),
+      set: (next: Handler) => { handler = next; },
+    });
+  });
   const state: MachineMock = {
     machine: {
       ...remoteMachineFixture,
@@ -216,7 +230,7 @@ export async function installMachineMock(
   await page.route("**/*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
-    const local = url.origin === "http://localhost:4628";
+    const local = url.origin === "http://localhost:4611";
     if (!local) return route.abort("blockedbyclient");
     const api = url.pathname.startsWith("/api/");
     if (!api) {
@@ -392,7 +406,7 @@ export async function installMachineMock(
                 computer: true,
                 developer_browser: true,
               },
-              saved_login_ids: ["saved-login-preserve"],
+              saved_login_ids: ["agent-login-preserve"],
             },
           ]
         : [];

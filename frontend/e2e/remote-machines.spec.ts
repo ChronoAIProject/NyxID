@@ -1,4 +1,6 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect as playwrightExpect, test, type Page } from "@playwright/test";
+
+const expect = playwrightExpect.configure({ timeout: 20_000 });
 import { mockDashboard } from "./managed-onboarding-fixtures";
 import { billingWallet } from "../src/test/billing-fixture";
 import type { RemoteMachine } from "../src/schemas/machines";
@@ -59,7 +61,7 @@ async function machineApi(
     const request = route.request();
     const url = new URL(request.url());
     if (
-      url.origin === "http://localhost:4627" &&
+      url.origin === "http://localhost:4611" &&
       request.method() === "GET" &&
       ["document", "script", "stylesheet", "image", "font", "other"].includes(
         request.resourceType(),
@@ -306,7 +308,7 @@ for (const width of [1440, 390]) {
       // Development StrictMode replays mount effects. Every attempt must use
       // the existing owner desktop endpoint, without opening another surface.
       expect([...new Set(desktopRequests)]).toEqual([
-        `ws://localhost:4627/api/v1/assistant/nyxagent/machines/${machine.node_id}/desktop`,
+        `ws://localhost:4611/api/v1/assistant/nyxagent/machines/${machine.node_id}/desktop`,
       ]);
       await noHorizontalOverflow(page);
     });

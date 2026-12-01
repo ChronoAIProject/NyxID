@@ -1365,6 +1365,7 @@ fn chat_authority(row: &AssistantConversation, agent_id: &str) -> acks::ChatAuth
     let turn = row.active_turn.as_ref().expect("live turn");
     acks::ChatAuthority {
         key_version: 0,
+        turn_usage: None,
         voice_parent_conversation_id: None,
         channel_guest: None,
         platform_model_context: None,
@@ -2032,6 +2033,8 @@ async fn concurrent_producers_on_one_source_yield_one_unread_row_with_the_full_c
         updated_at: Utc::now(),
     };
     let message = |seq: i64| GroupMessage {
+        owner_task_source: false,
+        task_proposal: None,
         collaboration: None,
         activities: Vec::new(),
         org_group: false,

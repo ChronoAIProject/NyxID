@@ -1,3 +1,5 @@
+pub(crate) mod invite;
+
 use chrono::Utc;
 use mongodb::bson::{self, doc};
 use serde::Deserialize;
@@ -317,8 +319,10 @@ struct GitHubUser {
 
 #[derive(Deserialize)]
 struct GitHubEmail {
-    email: String,
+    email: Option<String>,
+    #[serde(default)]
     primary: bool,
+    #[serde(default)]
     verified: bool,
 }
 
@@ -453,15 +457,18 @@ async fn fetch_github_primary_email(
             AppError::SocialAuthFailed("Invalid email response from GitHub".to_string())
         })?;
 
-    // Prefer primary + verified, then any verified
-    if let Some(primary) = emails.iter().find(|e| e.primary && e.verified) {
-        return Ok(primary.email.clone());
-    }
-    if let Some(verified) = emails.iter().find(|e| e.verified) {
-        return Ok(verified.email.clone());
-    }
+    verified_github_email(&emails)
+}
 
-    Err(AppError::SocialAuthNoEmail)
+fn verified_github_email(emails: &[GitHubEmail]) -> AppResult<String> {
+    emails
+        .iter()
+        .filter(|e| e.verified)
+        .filter_map(|e| Some((e.primary, e.email.as_deref()?.trim())))
+        .filter(|(_, email)| validator::ValidateEmail::validate_email(email))
+        .min_by_key(|(primary, _)| !primary)
+        .map(|(_, email)| email.to_owned())
+        .ok_or(AppError::SocialAuthNoEmail)
 }
 
 async fn fetch_google_profile(
@@ -721,11 +728,6 @@ pub async fn find_or_create_user_with_invite(
         }),
         SocialLoginOutcome::CreateNew(mut new_user) => {
             if !allow_new_users {
-                // Registration is gated by invite codes (issue #179). Social
-                // providers don't carry an invite code through the OAuth
-                // redirect, so first-time social sign-ups are blocked when
-                // the gate is enabled: the user must register via
-                // email+invite first, then link their social provider.
                 tracing::info!(
                     provider = %profile.provider.as_str(),
                     "First-time social sign-up rejected: invite code required"
@@ -991,6 +993,7 @@ mod tests {
             node_max_ws_connections: 100,
             node_max_stream_duration_secs: 300,
             node_hmac_signing_enabled: true,
+            zoho_lark_transfer_prerelease_drained: false,
             proxy_max_body_size: 100 * 1024 * 1024,
             llm_max_body_size: 10 * 1024 * 1024,
             proxy_stream_idle_timeout_secs: 60,
@@ -1027,6 +1030,7 @@ mod tests {
             billing_enabled: false,
             billing_allocations_enabled: false,
             lago_api_url: None,
+            lago_wallet_transfer_v1: false,
             lago_api_key: None,
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,

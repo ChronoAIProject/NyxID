@@ -1,9 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
 import { NyxAgentAcknowledgementCard } from "@/components/assistant/nyxagent-acknowledgement-card";
 import { useAgentOwnerMutation } from "@/hooks/use-agent-owner-mutation";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
-import { translateUi } from "@/i18n/use-ui-translation";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
 import { nyxAgentAcknowledgementSchema } from "@/schemas/assistant-nyxagent";
@@ -46,9 +44,5 @@ export function MachineContextReview({ receipt }: { readonly receipt: MachineCon
       />
     );
   }
-  return (
-    <Link to="/assistant" search={{ c: conversationId, card: cardId }} className="text-primary underline">
-      {translateUi("Review owner approval")}
-    </Link>
-  );
+  return null;
 }

@@ -478,3 +478,17 @@ it.each([
   render(<MachineSetupPage />);
   expect(screen.getByText(label)).toBeVisible();
 });
+
+it("requires Browser for Computer and clears Computer when Browser is removed", () => {
+  render(<MachineSetupPage />);
+  const computer = screen.getByRole("checkbox", { name: /Computer —/ });
+  const browser = screen.getByRole("checkbox", { name: /Browser —/ });
+  expect(computer).toBeDisabled();
+  expect(screen.getByText("Enable Browser first")).toBeVisible();
+  fireEvent.click(browser);
+  fireEvent.click(computer);
+  expect(computer).toBeChecked();
+  fireEvent.click(browser);
+  expect(computer).not.toBeChecked();
+  expect(computer).toBeDisabled();
+});

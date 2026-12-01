@@ -119,3 +119,15 @@ it("does not label separated machines as non-isolated", () => {
   );
   expect(screen.queryByText("Not isolated")).not.toBeInTheDocument();
 });
+
+it("refreshes pristine settings and retains a dirty confirmation choice", async () => {
+  const view = render(<MachineSettings node={node} canManage />);
+  const confirmation = screen.getByRole("combobox", { name: "Owner confirmation" });
+  view.rerender(<MachineSettings node={{ ...node, machine_confirm: "all" }} canManage />);
+  await waitFor(() => expect(confirmation).toHaveTextContent("Confirm every operation"));
+  const user = (await import("@testing-library/user-event")).default.setup();
+  await user.click(confirmation);
+  await user.click(screen.getByRole("option", { name: "Confirm changes" }));
+  view.rerender(<MachineSettings node={{ ...node, machine_confirm: "none" }} canManage />);
+  expect(confirmation).toHaveTextContent("Confirm changes");
+});
