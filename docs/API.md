@@ -3457,9 +3457,9 @@ This endpoint is not called directly by the frontend. It is the OAuth redirect U
 
 #### POST /api/v1/providers/callback
 
-OAuth callback endpoint for providers that use `response_mode=form_post` (e.g., Apple). Accepts the authorization code and state as a form body instead of query parameters, then redirects the same way as the GET callback.
+OAuth callback endpoint for providers that use `response_mode=form_post` (e.g., Apple). Accepts the authorization code and state as a form body instead of query parameters. Without a matching browser launch proof, it stages the code or normalized provider error and redirects with 303 to `GET /api/v1/providers/callback/continuation/{id}/resume` on `FRONTEND_URL`. The resume route checks any authenticated account, atomically claims the staged result using the launch cookie, and completes the flow. Without proof it redirects to the initiating-user confirmation page. Unavailable or expired continuations also redirect to that page; malformed continuation UUIDs return 404. The [browser operations contract](BROWSER_SSO_OPERATIONS.md#prepare-the-browser-origins) defines cookie scope and host routing.
 
-**Auth:** Required (session cookie)
+**Auth:** Optional session; matching browser launch proof or initiating-user confirmation authorizes completion.
 
 **Form Body:**
 

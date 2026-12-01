@@ -164,12 +164,15 @@ export async function listServices(
       service_type: string;
       catalog_service_name: string | null;
       is_active: boolean;
+      proxy_url: string;
     }>;
     return {
       services: keys.map((k) => ({
         id: k.id,
         slug: k.slug,
         name: k.label,
+        description: null,
+        proxy_url: k.proxy_url,
         connected: k.is_active && k.status === "active",
         requires_connection: false,
         proxy_url_slug: `/api/v1/proxy/s/${k.slug}`,

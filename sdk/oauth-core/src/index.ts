@@ -1,5 +1,7 @@
 export interface NyxIDClientConfig {
   readonly baseUrl: string;
+  /** Browser authorization endpoint from discovery. */
+  readonly authorizationUrl?: string;
   readonly clientId: string;
   readonly redirectUri: string;
   readonly scope?: string;
@@ -9,6 +11,7 @@ export interface NyxIDClientConfig {
 
 export * from "./services.js";
 export * from "./webhooks.js";
+export * from "./tenant-popup.js";
 
 export interface LoginRedirectOptions {
   readonly scope?: string;
@@ -139,6 +142,7 @@ function normalizeBaseUrl(baseUrl: string): string {
 
 export class NyxIDClient {
   private readonly baseUrl: string;
+  private readonly authorizationUrl: string;
   private readonly clientId: string;
   private readonly defaultRedirectUri: string;
   private readonly defaultScope: string;
@@ -150,6 +154,7 @@ export class NyxIDClient {
 
   constructor(config: NyxIDClientConfig) {
     this.baseUrl = normalizeBaseUrl(config.baseUrl);
+    this.authorizationUrl = config.authorizationUrl ?? `${this.baseUrl}/oauth/authorize`;
     this.clientId = config.clientId;
     this.defaultRedirectUri = config.redirectUri;
     this.defaultScope = config.scope ?? "openid profile email";
@@ -179,7 +184,7 @@ export class NyxIDClient {
     };
     this.storage.setItem(this.pendingKey, JSON.stringify(pending));
 
-    const url = new URL(`${this.baseUrl}/oauth/authorize`);
+    const url = new URL(this.authorizationUrl);
     url.searchParams.set("response_type", "code");
     url.searchParams.set("client_id", this.clientId);
     url.searchParams.set("redirect_uri", redirectUri);

@@ -543,6 +543,9 @@ pub async fn reconcile(
         if !super::reconcile::continue_reconcile() {
             break;
         }
+        let Some(_claim) = crate::services::shutdown::process().background() else {
+            break;
+        };
         let result=async {
             let role=transfers::member_role(db,&link.donor_user_id,&link.org_id).await?;
             transfers::check_rollout(db,&link.donor_user_id,&link.org_id,role).await?;

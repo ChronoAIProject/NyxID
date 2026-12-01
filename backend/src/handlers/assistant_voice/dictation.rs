@@ -133,7 +133,7 @@ pub async fn dictation_stream(
     upgrade: WebSocketUpgrade,
 ) -> AppResult<Response> {
     super::super::login_client_context::require_first_party_human(&auth)?;
-    super::require_origin(&state, &headers)?;
+    super::require_origin(&state, &auth.auth_method, &headers)?;
     let human_session = auth
         .session_id
         .ok_or_else(|| AppError::Forbidden("An active browser session is required".into()))?

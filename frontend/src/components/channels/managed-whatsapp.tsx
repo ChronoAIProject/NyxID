@@ -163,7 +163,7 @@ export function ManagedWhatsApp({
         },
         setStage,
         controller.signal,
-        runtimeConfig.api_base_url,
+        link ? runtimeConfig.api_base_url : (runtimeConfig.browser_origin ?? runtimeConfig.api_base_url),
         link?.token,
       )
         .then(async (result) => {

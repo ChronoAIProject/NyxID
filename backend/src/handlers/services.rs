@@ -4041,7 +4041,6 @@ pub async fn get_oidc_credentials(
     // CR-7: redirect_uris is now Vec<String> on the model, no deserialization needed
     let redirect_uris = oauth_client.redirect_uris;
 
-    // Build OIDC discovery endpoints from config base_url
     let base = state.config.base_url.trim_end_matches('/');
 
     tracing::info!(
@@ -4066,7 +4065,7 @@ pub async fn get_oidc_credentials(
         delegation_scopes: oauth_client.delegation_scopes,
         broker_capability_enabled: oauth_client.broker_capability_enabled,
         issuer: state.config.jwt_issuer.clone(),
-        authorization_endpoint: format!("{base}/oauth/authorize"),
+        authorization_endpoint: crate::mw::browser_cookies::authorize_url(&state.config),
         token_endpoint: format!("{base}/oauth/token"),
         userinfo_endpoint: format!("{base}/oauth/userinfo"),
         jwks_uri: format!("{base}/.well-known/jwks.json"),

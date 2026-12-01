@@ -5,9 +5,9 @@
   "description": "Use NyxID to connect services and access them through its credential broker.",
   "author": {
     "name": "ChronoAI",
-    "url": "https://nyx.chrono-ai.fun"
+    "url": "https://nyxid.ai"
   },
-  "homepage": "https://nyx.chrono-ai.fun",
+  "homepage": "https://nyxid.ai",
   "repository": "https://github.com/ChronoAIProject/NyxID",
   "license": "Apache-2.0",
   "keywords": [
@@ -28,10 +28,10 @@
           "Discover connections",
           "Use authorized service tools"
         ],
-        "websiteURL": "https://nyx.chrono-ai.fun",
+        "websiteURL": "https://nyxid.ai",
         "supportURL": "https://github.com/ChronoAIProject/NyxID/issues",
-        "privacyPolicyURL": "https://nyx.chrono-ai.fun/privacy",
-        "termsOfServiceURL": "https://nyx.chrono-ai.fun/terms",
+        "privacyPolicyURL": "https://nyxid.ai/privacy",
+        "termsOfServiceURL": "https://nyxid.ai/terms",
         "defaultPrompt": [
           "Show my connected NyxID services.",
           "Help me connect a service in NyxID.",

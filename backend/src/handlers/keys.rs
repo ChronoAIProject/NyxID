@@ -1330,6 +1330,15 @@ pub async fn list_keys_with_tool_bindings(
     auth_user: AuthUser,
     include_tool_bindings: bool,
 ) -> AppResult<Json<KeyListResponse>> {
+    list_key_inventory(state, auth_user, include_tool_bindings, true).await
+}
+
+pub(super) async fn list_key_inventory(
+    state: AppState,
+    auth_user: AuthUser,
+    include_tool_bindings: bool,
+    allow_auto_provision: bool,
+) -> AppResult<Json<KeyListResponse>> {
     auth_user
         .ensure_live_assistant_turn(&state.db, "keys.list")
         .await?;
@@ -1341,7 +1350,7 @@ pub async fn list_keys_with_tool_bindings(
         &user_id_str,
     )
     .await?;
-    if auth_user.auth_method != AuthMethod::ApiKey {
+    if allow_auto_provision && auth_user.auth_method != AuthMethod::ApiKey {
         unified_key_service::auto_provision_with_grants(
             &state.db,
             &user_id_str,
