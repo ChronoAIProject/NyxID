@@ -2071,6 +2071,9 @@ recognized events, invalid IDs, or nonmonotonic recognized sequence numbers fail
 closed. Cached upstream replay may contain only a terminal response, so terminal
 output is authoritative. Returned `conversation.id` and `response.id` are always
 stored on success. Locally guessing the first session ID is incorrect.
+An authorized recovery POST can accept a valid terminal-only cached response
+under its exact saved request key. Event replay readers retain their known
+response-ID requirement.
 
 NyxAgent can discard a partial model attempt after a successful retry. NyxID
 applies `response.output_text.done` at its output and content index and clears

@@ -1481,6 +1481,7 @@ async fn recover_window(
                 return Err(error);
             }
         }
+        let posted = fresh_post;
         let mut reader = if fresh_post {
             fresh_post = false;
             let source_expiry = if let Some(
@@ -1869,7 +1870,14 @@ async fn recover_window(
                 if let Some(mut result) = decoder.terminal.take() {
                     *image_unsupported = decoder.image_input_unsupported
                         || result.error.as_ref().is_some_and(images::image_rejected);
-                    if expected.as_deref() != result.response_id.as_deref() {
+                    // A cached response to this newly authorized POST may
+                    // contain only its terminal frame. Replay readers must
+                    // retain their previously authenticated response identity.
+                    if expected
+                        .as_deref()
+                        .is_some_and(|id| result.response_id.as_deref() != Some(id))
+                        || (expected.is_none() && !posted)
+                    {
                         return Err(unknown());
                     }
                     result.text = input.full_text(&redact(&result.text))?;
