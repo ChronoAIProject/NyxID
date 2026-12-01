@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    # Rollup PRs must be gated with the same CI coverage as main/dev PRs.
+    # Rollup PRs retain their path-filtered checks.
     # Also validate fixes targeting the Oracle retirement branch.
     branches: [main, dev, 'rollup-*', 'chore/retire-builtin-oracle']
   push:
@@ -41,7 +41,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/dev' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -74,7 +74,7 @@ jobs:
   #                    fmt + clippy)
   #   - `wizard`  = anything that could change the committed wizard bundle
   #                 hash (frontend sources, .node-version, cli wizard glue)
-  #   - `ci`      = this workflow itself; forces a full run when changed
+  #   - `ci`      = CI configuration; selects every path in the active profile
   # ---------------------------------------------------------------------------
   changes:
     name: Detect Changes
@@ -94,9 +94,10 @@ jobs:
       codex_plugin: ${{ steps.filter.outputs.codex_plugin }}
       claude_plugin: ${{ steps.filter.outputs.claude_plugin }}
       oracle_worker: ${{ steps.filter.outputs.oracle_worker }}
-      ci: ${{ steps.filter.outputs.ci }}
+      profile: ${{ steps.profile.outputs.profile }}
+      ci: ${{ steps.profile.outputs.profile == 'full' || steps.filter.outputs.ci == 'true' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Test CI helpers
         env:
           NYXID_SKIP_RUST_FIXTURES: '1'
@@ -105,9 +106,26 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts -p 'test_security_reporting.py'
           python3 scripts/check-security-reporting.py
-      - uses: dorny/paths-filter@v4
+      - name: Select CI profile
+        id: profile
+        env:
+          BASE: ${{ github.base_ref }}
+          CALL_FORCE_ALL: ${{ inputs.force-all }}
+        run: |
+          profile=filtered
+          if [[ -z "$CALL_FORCE_ALL" ]]; then
+            case "$GITHUB_EVENT_NAME/$BASE/$GITHUB_REF" in
+              pull_request/dev/*) profile=dev ;;
+              pull_request/main/*|push//refs/heads/dev) profile=full ;;
+            esac
+          fi
+          echo "profile=$profile" >> "$GITHUB_OUTPUT"
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        if: steps.profile.outputs.profile != 'full'
         id: filter
         with:
+          # Keep the comparison base for rollup pushes after the default branch moves.
+          base: main
           # Shared workspace files (Cargo.toml / Cargo.lock / nextest config)
           # are duplicated into both `backend` and `cli` filters by design:
           # any change to the shared lock file must retest both crates,
@@ -120,6 +138,9 @@ jobs:
               - 'scripts/test-docker-dependency-recipe.py'
               - 'backend/Dockerfile'
               - 'shared/native-app-links.json'
+              - 'shared/agent-avatars/catalog.json'
+              - 'shared/agent-avatars/activity-fixture.json'
+              - 'shared/agent-avatars/validation-fixture.json'
               - '.dockerignore'
               - '.github/scripts/prepare-backend-runner.sh'
               - '.github/workflows/ci.yml'
@@ -162,7 +183,6 @@ jobs:
               - 'shared/native-app-links.json'
             backend:
               - 'frontend/src/lib/assistant/nyxbot-settings-sections.ts'
-              - 'frontend/src/lib/assistant/agent-details-sections.ts'
               - 'frontend/src/lib/account-settings-sections.ts'
               - 'frontend/src/lib/billing-sections.ts'
               - 'scripts/docker-dependency-recipe.py'
@@ -172,6 +192,10 @@ jobs:
               - 'machine/**'
               - 'machine-updater/**'
               - 'integrations/oracle/cdp-worker/worker.mjs'
+              # Embedded by the backend (include_str!) for avatar id validation.
+              - 'shared/agent-avatars/catalog.json'
+              - 'shared/agent-avatars/activity-fixture.json'
+              - 'shared/agent-avatars/validation-fixture.json'
               - 'cloud-auth/**'
               - 'service-adapters/**'
               - 'nyxid-crypto/**'
@@ -181,6 +205,7 @@ jobs:
               - 'scripts/test_backend_docker_embeds.py'
               - 'shared/native-app-links.json'
               - 'scripts/check-rci-backend-boundary.sh'
+              - 'scripts/raw-aes/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
@@ -207,6 +232,9 @@ jobs:
               # needs to trigger workspace-wide checks.
               - 'backend/**'
               - 'integrations/oracle/cdp-worker/worker.mjs'
+              - 'shared/agent-avatars/catalog.json'
+              - 'shared/agent-avatars/activity-fixture.json'
+              - 'shared/agent-avatars/validation-fixture.json'
               - 'cli/**'
               - 'machine/**'
               - 'machine-updater/**'
@@ -219,6 +247,7 @@ jobs:
               - '.dockerignore'
               - 'scripts/check-backend-docker-embeds.py'
               - 'scripts/check-rci-backend-boundary.sh'
+              - 'scripts/raw-aes/**'
               - 'shared/native-app-links.json'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -227,6 +256,8 @@ jobs:
               - '.config/nextest.toml'
             frontend:
               - 'frontend/**'
+              # Frontend cross-app tests load real mobile screens and controls.
+              - 'mobile/src/**'
               - 'shared/**'
               - '.node-version'
             mobile:
@@ -269,9 +300,8 @@ jobs:
             oracle_worker:
               - 'integrations/oracle/cdp-worker/**'
               - '.node-version'
-            # Any workflow change forces a full run -- stops a broken
-            # publish-gate or release pipeline from sneaking through under
-            # path filtering.
+            # Any workflow change selects all paths in the active profile so a broken
+            # publish or release configuration receives the available checks.
             ci:
               - '.github/workflows/**'
               - '.github/actions/**'
@@ -294,8 +324,8 @@ jobs:
     if: >-
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'workflow-permissions'))
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Install PyYAML
@@ -316,8 +346,8 @@ jobs:
     env:
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
         with:
           components: rustfmt, clippy
       - uses: ./.github/actions/ci-rust-cache
@@ -349,7 +379,7 @@ jobs:
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.cursor_plugin == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Validate Cursor plugin
         run: python3 scripts/validate-cursor-plugin.py
 
@@ -365,7 +395,7 @@ jobs:
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.codex_plugin == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Check generated plugin files match integrations/plugin-source
         run: python3 scripts/sync-plugins.py --check
       - name: Validate Codex plugin
@@ -387,10 +417,10 @@ jobs:
       CLAUDE_CODE_VERSION: 2.1.284
       PACKAGE_CHANGED: ${{ inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.claude_plugin == 'true' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Check repository limits for the Claude directory
         run: python3 scripts/validate-claude-plugin.py --repo-only
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         if: env.PACKAGE_CHANGED == 'true'
         with:
           node-version-file: .node-version
@@ -422,8 +452,8 @@ jobs:
       run:
         working-directory: integrations/oracle/cdp-worker
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: .node-version
       - run: npm install --ignore-scripts --no-package-lock --no-audit --no-fund
@@ -447,8 +477,8 @@ jobs:
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -456,10 +486,46 @@ jobs:
   # ---------------------------------------------------------------------------
   # Rust: clippy lint
   # ---------------------------------------------------------------------------
+  rust-clippy-dev:
+    name: Rust Clippy (dev)
+    needs: changes
+    if: >-
+      needs.changes.outputs.profile == 'dev' &&
+      (needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true')
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install system dependencies
+        timeout-minutes: 5
+        run: bash .github/scripts/install-linux-build-deps.sh
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+        with:
+          components: clippy
+      - uses: ./.github/actions/ci-rust-cache
+        with:
+          backend-reserve: 'true'
+          save-if: 'false'
+          shared-key: rust-clippy-dev
+          incremental: 'true'
+      - name: Prepare backend memory reserve
+        run: bash .github/scripts/prepare-backend-runner.sh
+      - name: Check Clippy with resource samples
+        run: >-
+          python3 .github/scripts/retry_incremental.py
+          --log-file "$RUNNER_TEMP/clippy.log" --
+          python3 .github/scripts/ci_resources.py clippy cargo clippy --workspace --lib --bins --locked -- -D warnings
+      - name: Check raw AES source policy
+        timeout-minutes: 5
+        run: python3 scripts/raw-aes/check.py pr
+
   rust-clippy:
     name: Rust Clippy
     needs: changes
     if: >-
+      needs.changes.outputs.profile != 'dev' &&
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'rust-clippy')) &&
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true')
     runs-on: ubuntu-latest
@@ -469,11 +535,11 @@ jobs:
       CARGO_BUILD_JOBS: 1
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
         with:
           components: clippy
       - uses: ./.github/actions/ci-rust-cache
@@ -488,7 +554,8 @@ jobs:
         run: >-
           python3 .github/scripts/retry_incremental.py
           --log-file "$RUNNER_TEMP/clippy.log" --
-          python3 .github/scripts/ci_resources.py clippy cargo clippy --workspace --all-targets -- -D warnings
+          python3 .github/scripts/ci_resources.py clippy python3 scripts/raw-aes/check.py dev
+          cargo clippy --workspace --all-targets -- -D warnings
       - name: Verify incremental cache and CodeQL Rust fixtures
         env:
           NYXID_REQUIRE_RUST_FIXTURES: '1'
@@ -510,6 +577,7 @@ jobs:
     name: Backend Test
     needs: changes
     if: >-
+      needs.changes.outputs.profile != 'dev' &&
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'backend-test')) &&
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.backend == 'true')
     uses: ./.github/workflows/backend-tests.yml
@@ -520,15 +588,16 @@ jobs:
     name: Backend Image Inputs
     needs: changes
     if: >-
+      needs.changes.outputs.profile != 'dev' &&
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'backend-image-inputs')) &&
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.backend == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
       - uses: ./.github/actions/ci-rust-cache
         with:
           backend-reserve: 'true'
@@ -551,7 +620,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: resources-backend-image-inputs
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -562,18 +631,20 @@ jobs:
   backend-image-smoke:
     name: Backend Release Image
     needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.backend_image == 'true'
+    if: >-
+      needs.changes.outputs.profile == 'full' ||
+      (github.event_name == 'pull_request' && needs.changes.outputs.profile != 'dev' && needs.changes.outputs.backend_image == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Prepare backend image memory reserve
         timeout-minutes: 5
         run: bash .github/scripts/prepare-backend-runner.sh
       - name: Ensure Ubuntu archive DNS
         run: bash "$GITHUB_WORKSPACE/.github/scripts/ensure-ubuntu-archive-dns.sh"
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Locate published backend build cache
         id: backend-cache
         run: |
@@ -604,16 +675,17 @@ jobs:
       contents: read
       attestations: read
     if: >-
+      needs.changes.outputs.profile != 'dev' &&
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'machine-container')) &&
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.machine == 'true')
     runs-on: ubuntu-latest
     # Cold desktop package downloads can consume the former 45-minute budget.
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Ensure Ubuntu archive DNS
         run: bash "$GITHUB_WORKSPACE/.github/scripts/ensure-ubuntu-archive-dns.sh"
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Locate published machine build cache
         id: machine-cache
         shell: bash
@@ -622,7 +694,7 @@ jobs:
           echo "ref=ghcr.io/${owner}/nyxid/nyxid-node-machine:buildcache-linux-amd64" >> "$GITHUB_OUTPUT"
           echo "updater=ghcr.io/${owner}/nyxid/nyxid-machine-updater:buildcache-linux-amd64" >> "$GITHUB_OUTPUT"
       - name: Build machine image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: cli/Dockerfile.machine
@@ -632,7 +704,7 @@ jobs:
             type=registry,ref=${{ steps.machine-cache.outputs.ref }}
           # Import only: registry publishing retains the full compiler layers.
       - name: Build updater test image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: cli/Dockerfile.machine-updater
@@ -641,7 +713,7 @@ jobs:
           tags: nyxid-machine-updater-e2e:local
           cache-from: type=registry,ref=${{ steps.machine-cache.outputs.updater }}
       - name: Build updater production image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: cli/Dockerfile.machine-updater
@@ -650,7 +722,7 @@ jobs:
           tags: nyxid-machine-updater:production-test
           cache-from: type=registry,ref=${{ steps.machine-cache.outputs.updater }}
       - name: Export updater compiler inputs
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: cli/Dockerfile.machine-updater
@@ -674,7 +746,7 @@ jobs:
           MACHINE_TEST_SECCOMP: /tmp/nyxid-machine-deny-mount.json
           UPDATER_E2E_IMAGE: nyxid-machine-updater-e2e:local
         run: sh cli/tests/machine_updater_e2e.sh
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
       - name: Install command-rendering dependencies
@@ -700,17 +772,17 @@ jobs:
     env:
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
       - uses: ./.github/actions/ci-rust-cache
         with:
           save-if: 'false'
           shared-key: cli-cli-test
           incremental: 'true'
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-nextest@0.9.146
 
@@ -720,7 +792,7 @@ jobs:
           --log-file "$RUNNER_TEMP/cli-build.log" --
           cargo build -p nyxid-cli
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: .node-version
       - name: Test saved-login extension and signed package freshness
@@ -735,14 +807,14 @@ jobs:
         run: cargo nextest run -p nyxid-cli -p nyxid-machine -p nyxid-machine-updater --profile ci
       - name: Publish test summary
         if: always()
-        uses: test-summary/action@v2.6
+        uses: test-summary/action@37b508cfee6d4d080eedd00b5bb240a6a784a6a5 # v2.6
         with:
           paths: target/nextest/ci/junit.xml
           show: fail
 
       - name: Upload CLI test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: test-results-cli
           path: target/nextest/ci/junit.xml
@@ -755,6 +827,7 @@ jobs:
     name: Rust Features (${{ matrix.variant }})
     needs: changes
     if: >-
+      needs.changes.outputs.profile != 'dev' &&
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'rust-features')) &&
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.backend == 'true')
     runs-on: ubuntu-latest
@@ -768,11 +841,11 @@ jobs:
       matrix:
         variant: [aws-kms, gcp-kms, aws-and-gcp-kms]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
       - uses: ./.github/actions/ci-rust-cache
         with:
           backend-reserve: 'true'
@@ -792,7 +865,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: resources-rust-features-${{ matrix.variant }}
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -802,10 +875,60 @@ jobs:
   # ---------------------------------------------------------------------------
   # Frontend: lint, type-check, test, build
   # ---------------------------------------------------------------------------
+  frontend-dev:
+    name: Frontend (dev ${{ matrix.lane }})
+    needs: changes
+    if: >-
+      needs.changes.outputs.profile == 'dev' &&
+      (needs.changes.outputs.ci == 'true' || needs.changes.outputs.frontend == 'true')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [lint-and-build, '1/5', '2/5', '3/5', '4/5', '5/5']
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - if: matrix.lane == 'lint-and-build'
+        name: Frontend health and readiness contracts (nginx 1.27)
+        run: |
+          python3 scripts/test-frontend-readiness.py
+          python3 scripts/test-nginx-policy.py
+          python3 scripts/test-nginx-readiness.py
+      - if: matrix.lane == 'lint-and-build'
+        run: npm run lint && npm run build
+      - if: matrix.lane == 'lint-and-build'
+        name: Check avatar catalogue and authenticated export validation
+        run: |
+          node ../shared/agent-avatars/generate-face-kit.mjs --check
+          node --test scripts/rive-export.test.mjs
+      - if: matrix.lane == 'lint-and-build'
+        name: Install Chromium for the production avatar worker check
+        run: npx --no-install playwright install --with-deps chromium
+      - if: matrix.lane == 'lint-and-build'
+        name: Verify the production Rive worker and its isolated CSP
+        run: node scripts/verify-rive-worker.mjs
+      - if: matrix.lane == 'lint-and-build'
+        name: Validate readiness inventory against real build
+        run: python3 scripts/frontend-readiness.py --inventory --root dist --manifest "$RUNNER_TEMP/frontend-static-readiness.json"
+      - if: matrix.lane != 'lint-and-build'
+        env:
+          SHARD: ${{ matrix.lane }}
+        run: npm test -- --shard="$SHARD"
+
   frontend:
     name: Frontend
     needs: changes
     if: >-
+      needs.changes.outputs.profile != 'dev' &&
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'frontend')) &&
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.frontend == 'true')
     runs-on: ubuntu-latest
@@ -813,16 +936,32 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: .node-version
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+      - name: Check the avatar catalogue matches its generator
+        working-directory: .
+        run: node shared/agent-avatars/generate-face-kit.mjs --check
       - run: npm ci
       - run: npm run lint
       - run: npm run test
+      - name: Frontend health and readiness contracts (nginx 1.27)
+        run: |
+          python3 scripts/test-frontend-readiness.py
+          python3 scripts/test-nginx-policy.py
+          python3 scripts/test-nginx-readiness.py
       - run: npm run build
+      - name: Install Chromium for the production avatar worker check
+        run: npx --no-install playwright install --with-deps chromium
+      - name: Test authenticated Rive export validation
+        run: node --test scripts/rive-export.test.mjs
+      - name: Verify the production Rive worker and its isolated CSP
+        run: node scripts/verify-rive-worker.mjs
+      - name: Validate readiness inventory against real build
+        run: python3 scripts/frontend-readiness.py --inventory --root dist --manifest "$RUNNER_TEMP/frontend-static-readiness.json"
       - name: Build frontend Docker inputs
         working-directory: .
         run: docker build --target builder --file frontend/Dockerfile .
@@ -841,11 +980,11 @@ jobs:
       run:
         working-directory: mobile
     steps:
-      - uses: actions/checkout@v6
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 10.17.1
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: .node-version
           cache: pnpm
@@ -855,6 +994,14 @@ jobs:
       - run: pnpm test
       - run: pnpm test:jest --runInBand
       - run: pnpm typecheck
+      # The Apple Watch app's Foundation-only core (sign-in, refresh, API
+      # contracts, reply parsing) is plain SwiftPM, so it runs on the
+      # runner's preinstalled Swift without Xcode or a simulator.
+      - name: Apple Watch core tests
+        working-directory: mobile/ios/NyxIDWatch
+        run: |
+          swift --version
+          swift test
 
   # ---------------------------------------------------------------------------
   # CLI wizard bundle: source-closure freshness check.
@@ -886,11 +1033,11 @@ jobs:
     env:
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
       - uses: ./.github/actions/ci-rust-cache
         with:
           shared-key: cli-cli-test
@@ -918,8 +1065,8 @@ jobs:
       run:
         working-directory: sdk
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: .node-version
           cache: npm
@@ -964,6 +1111,7 @@ jobs:
     needs: changes
     # Publish exact-commit baselines on rollup tips and full publish gates.
     if: >-
+      needs.changes.outputs.profile != 'dev' &&
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'coverage-backend')) &&
       (inputs.force-all || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/rollup-')) || needs.changes.outputs.ci == 'true' || needs.changes.outputs.backend == 'true')
     uses: ./.github/workflows/backend-tests.yml
@@ -980,19 +1128,19 @@ jobs:
       contents: read
       actions: read
     needs: changes
-    if: github.event_name == 'pull_request' && (needs.changes.outputs.ci == 'true' || needs.changes.outputs.backend == 'true')
+    if: github.event_name == 'pull_request' && needs.changes.outputs.profile != 'dev' && (needs.changes.outputs.ci == 'true' || needs.changes.outputs.backend == 'true')
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Identify coverage measurement inputs
         id: coverage-identity
         run: python3 .github/scripts/coverage_identity.py
       - name: Restore exact base report
         if: steps.coverage-identity.outputs.reusable == 'true'
         id: base-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: coverage-backend.base.json
           key: coverage-backend-base-v2-${{ github.event.pull_request.base.sha }}-${{ steps.coverage-identity.outputs.fingerprint }}
@@ -1009,7 +1157,7 @@ jobs:
         if: steps.base-run.outputs.run-id != ''
         id: base-download
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           artifact-ids: ${{ steps.base-run.outputs.artifact-id }}
           merge-multiple: true
@@ -1034,7 +1182,7 @@ jobs:
           >> "$GITHUB_STEP_SUMMARY"
       - name: Upload base report
         if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-artifact.outputs.available == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: backend-base-report
           path: coverage-backend.base.json
@@ -1045,21 +1193,21 @@ jobs:
   coverage-backend-summary:
     name: Coverage (Backend Summary)
     needs: [changes, coverage-backend, coverage-backend-base]
-    if: always() && github.event_name == 'pull_request' && (needs.changes.outputs.ci == 'true' || needs.changes.outputs.backend == 'true')
+    if: always() && github.event_name == 'pull_request' && needs.changes.outputs.profile != 'dev' && (needs.changes.outputs.ci == 'true' || needs.changes.outputs.backend == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Download head report
         id: head-report
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: backend-coverage-head
         continue-on-error: true
       - name: Download base report
         if: steps.head-report.outcome == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: backend-base-report
         continue-on-error: true
@@ -1070,7 +1218,7 @@ jobs:
             coverage-backend.json coverage-backend.base.json
       - name: Upload coverage artifact
         if: steps.head-report.outcome == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-backend
           path: |
@@ -1085,19 +1233,20 @@ jobs:
     name: Coverage (CLI)
     needs: changes
     if: >-
+      needs.changes.outputs.profile != 'dev' &&
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'coverage-cli')) &&
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.cli == 'true')
     runs-on: ubuntu-latest
     env:
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
         with:
           components: llvm-tools-preview
       - uses: ./.github/actions/ci-rust-cache
@@ -1105,7 +1254,7 @@ jobs:
           save-if: 'false'
           shared-key: coverage-cli-coverage-cli
           incremental: 'true'
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-llvm-cov@0.9.1
 
@@ -1114,8 +1263,24 @@ jobs:
       # --no-report implies --no-clean. Cached executables from older source
       # revisions otherwise contribute stale, uncovered mappings to `report`.
       # Keep dependency artifacts, but rebuild workspace coverage objects.
+      # rust-cache restores llvm-cov-target without cargo's CACHEDIR.TAG, and
+      # cargo refuses to clean a target directory without one. cargo-llvm-cov
+      # reports that refusal only as a warning, so recreate the tag and fail
+      # the step if the clean still does not run.
       - name: Clear stale workspace coverage objects
-        run: cargo llvm-cov clean --workspace
+        run: |
+          dir=target/llvm-cov-target
+          if [ -d "$dir" ] && [ ! -f "$dir/CACHEDIR.TAG" ]; then
+            printf '%s\n' 'Signature: 8a477f597d28d172789f06886806bc55' \
+              '# This file is a cache directory tag created by cargo.' \
+              '# For information about cache directory tags see https://bford.info/cachedir/' \
+              > "$dir/CACHEDIR.TAG"
+          fi
+          cargo llvm-cov clean --workspace 2>&1 | tee "$RUNNER_TEMP/llvm-cov-clean.log"
+          if grep -q "didn't exit successfully" "$RUNNER_TEMP/llvm-cov-clean.log"; then
+            echo "::error::cargo llvm-cov clean did not remove stale coverage objects"
+            exit 1
+          fi
       - name: Build head coverage with incremental retry
         run: >-
           python3 .github/scripts/retry_incremental.py
@@ -1138,7 +1303,7 @@ jobs:
 
       - name: Upload coverage artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-coverage-head
           path: |
@@ -1151,22 +1316,22 @@ jobs:
   coverage-cli-base:
     name: Coverage (CLI Base)
     needs: changes
-    if: github.event_name == 'pull_request' && (needs.changes.outputs.ci == 'true' || needs.changes.outputs.cli == 'true')
+    if: github.event_name == 'pull_request' && needs.changes.outputs.profile != 'dev' && (needs.changes.outputs.ci == 'true' || needs.changes.outputs.cli == 'true')
     continue-on-error: true
     runs-on: ubuntu-latest
     env:
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
         with:
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-llvm-cov@0.9.1
       - name: Measure base branch
@@ -1179,7 +1344,7 @@ jobs:
               && cargo llvm-cov report --package nyxid-cli --json --summary-only \
                  --output-path "$GITHUB_WORKSPACE/coverage-cli.base.json" )
       - name: Upload base report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-base-report
           path: coverage-cli.base.json
@@ -1190,19 +1355,19 @@ jobs:
   coverage-cli-summary:
     name: Coverage (CLI Summary)
     needs: [changes, coverage-cli, coverage-cli-base]
-    if: always() && github.event_name == 'pull_request' && (needs.changes.outputs.ci == 'true' || needs.changes.outputs.cli == 'true')
+    if: always() && github.event_name == 'pull_request' && needs.changes.outputs.profile != 'dev' && (needs.changes.outputs.ci == 'true' || needs.changes.outputs.cli == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Download head report
         id: head-report
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: cli-coverage-head
         continue-on-error: true
       - name: Download base report
         if: steps.head-report.outcome == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: cli-base-report
         continue-on-error: true
@@ -1213,7 +1378,7 @@ jobs:
             coverage-cli.json coverage-cli.base.json
       - name: Upload coverage artifact
         if: steps.head-report.outcome == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-cli
           path: |
@@ -1231,6 +1396,7 @@ jobs:
     name: Coverage (Frontend)
     needs: changes
     if: >-
+      needs.changes.outputs.profile != 'dev' &&
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'coverage-frontend')) &&
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.frontend == 'true')
     runs-on: ubuntu-latest
@@ -1238,10 +1404,10 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: .node-version
           cache: npm
@@ -1303,7 +1469,7 @@ jobs:
 
       - name: Upload coverage artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-frontend
           path: |
@@ -1329,8 +1495,10 @@ jobs:
   # ---------------------------------------------------------------------------
   coverage-comment:
     name: Coverage Comment Payload
-    if: always() && github.event_name == 'pull_request'
+    if: >-
+      always() && github.event_name == 'pull_request' && needs.changes.outputs.profile != 'dev'
     needs:
+      - changes
       - coverage-backend-summary
       - coverage-cli-summary
       - coverage-frontend
@@ -1341,9 +1509,9 @@ jobs:
       # write scopes here -- this job never touches the PR conversation.
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Download coverage summaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: coverage-*
           path: coverage-artifacts
@@ -1358,7 +1526,8 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: echo "$PR_NUMBER" > pr-number.txt
       - name: Upload coverage comment payload
-        uses: actions/upload-artifact@v4
+        if: hashFiles('coverage-artifacts/coverage-backend.json', 'coverage-artifacts/coverage-cli.json', 'coverage-artifacts/coverage-frontend.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           # Deliberately NOT matching `coverage-*` so the pattern download
           # above never picks this payload up on a re-run.
@@ -1371,8 +1540,8 @@ jobs:
   # ---------------------------------------------------------------------------
   # Aggregator: a single status check that summarises the whole pipeline.
   #
-  # Branch protection / required-checks rules should require ONLY this job by
-  # name (`CI Pipeline`). Conditional jobs above may legitimately be skipped
+  # Branch protection requires CI Pipeline and the independent Main Merge Guard.
+  # Conditional jobs above may legitimately be skipped
   # (e.g. a docs-only PR or an identical successful publish-run reuse), and
   # listing them individually as required would leave PRs stuck pending. This
   # job runs unconditionally (`if: always()`) and treats `success` and
@@ -1393,6 +1562,7 @@ jobs:
       - oracle-worker-test
       - rust-fmt
       - rust-clippy
+      - rust-clippy-dev
       - backend-test
       - permissions-test
       - backend-image-inputs
@@ -1401,6 +1571,7 @@ jobs:
       - machine-container
       - rust-features
       - frontend
+      - frontend-dev
       - mobile
       - wizard-bundle-freshness
       - sdk
@@ -1447,6 +1618,7 @@ jobs:
             oracle-worker-test=${{ needs.oracle-worker-test.result }}
             rust-fmt=${{ needs.rust-fmt.result }}
             rust-clippy=${{ needs.rust-clippy.result }}
+            rust-clippy-dev=${{ needs.rust-clippy-dev.result }}
             backend-test=${{ needs.backend-test.result }}
             permissions-test=${{ needs.permissions-test.result }}
             backend-image-inputs=${{ needs.backend-image-inputs.result }}
@@ -1455,6 +1627,7 @@ jobs:
             machine-container=${{ needs.machine-container.result }}
             rust-features=${{ needs.rust-features.result }}
             frontend=${{ needs.frontend.result }}
+            frontend-dev=${{ needs.frontend-dev.result }}
             mobile=${{ needs.mobile.result }}
             wizard-bundle-freshness=${{ needs.wizard-bundle-freshness.result }}
             sdk=${{ needs.sdk.result }}

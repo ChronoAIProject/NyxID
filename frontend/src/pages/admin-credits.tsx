@@ -69,6 +69,7 @@ import { CreditGrantsTable } from "@/components/admin-credits/credit-grants-tabl
 import { GrantRevokeDescription } from "@/components/admin-credits/grant-revoke-description";
 import { ScheduleDialog } from "@/components/admin-credits/schedule-dialog";
 import { SchedulesTable } from "@/components/admin-credits/schedules-table";
+import { SeedScheduleDialog } from "@/components/admin-credits/seed-schedule-dialog";
 import { rolloutWarningMessage } from "@/components/admin-credits/credit-grant-visibility";
 import { PageHeader } from "@/components/shared/page-header";
 import { ErrorBanner } from "@/components/shared/error-banner";
@@ -85,6 +86,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 const GRANT_DEFAULTS: IssueGrantForm = {
+  allow_org_transfer:false,
   amount_credits: 100,
   target_kind: "all_users",
   target_user_ids: [],
@@ -106,6 +108,7 @@ const ALLOWANCE_DEFAULTS: AllowanceForm = {
 };
 
 const SCHEDULE_DEFAULTS: ScheduleForm = {
+  allow_org_transfer:false,
   amount_credits: 100,
   recurrence: "monthly",
   expiry: { kind: "end_of_period" },
@@ -161,6 +164,9 @@ export function AdminCreditsPage() {
     null,
   );
   const [grantToRevoke, setGrantToRevoke] = useState<CreditGrant | null>(null);
+  const [scheduleToSeed, setScheduleToSeed] = useState<CreditSchedule | null>(
+    null,
+  );
 
   const grantForm = useAppForm<IssueGrantForm>({
     resolver: zodResolver(issueGrantFormSchema),
@@ -189,11 +195,15 @@ export function AdminCreditsPage() {
     setAllowanceOpen(true);
   }
 
+  const recipientSchedules =
+    overview.data?.recipient_schedules === true && !overview.isError;
+
   function openScheduleDialog(schedule?: CreditSchedule) {
     setEditingSchedule(schedule ?? null);
     scheduleForm.reset(
       schedule
         ? {
+            allow_org_transfer:schedule.allow_org_transfer ?? false,
             amount_credits: schedule.amount_credits,
             amount: exactScheduleEdit(schedule)
               ? (schedule.amount ??
@@ -206,6 +216,7 @@ export function AdminCreditsPage() {
               service_refs: r.service_ids,
             })),
             recurrence: schedule.recurrence,
+            timing: schedule.timing,
             expiry: schedule.expiry,
             target_kind: schedule.target_kind,
             ...normalizedBillingTargets(schedule),
@@ -213,7 +224,10 @@ export function AdminCreditsPage() {
             service_refs: schedule.scope.service_ids,
             reason: schedule.reason ?? "",
           }
-        : SCHEDULE_DEFAULTS,
+        : {
+            ...SCHEDULE_DEFAULTS,
+            timing: recipientSchedules ? "recipient" : undefined,
+          },
     );
     setScheduleOpen(true);
   }
@@ -245,6 +259,7 @@ export function AdminCreditsPage() {
   }
   function scheduleProjection(row: CreditSchedule) {
     return {
+      allow_org_transfer:row.allow_org_transfer ?? false,
       ...(!exactScheduleEdit(row)
         ? { amount_credits: row.amount_credits }
         : {}),
@@ -381,6 +396,7 @@ export function AdminCreditsPage() {
       const serviceRefs = value.all_services ? [] : value.service_refs;
       if (editingSchedule) {
         const normalize = (data: ScheduleForm) => ({
+          allow_org_transfer:data.allow_org_transfer ?? false,
           ...(data.amount === undefined
             ? { amount_credits: data.amount_credits }
             : {}),
@@ -683,6 +699,11 @@ export function AdminCreditsPage() {
               updatePending={updateSchedule.isPending}
               onEdit={openScheduleDialog}
               onToggle={(schedule) => void toggleSchedule(schedule)}
+              onSeed={
+                overview.data?.schedule_seeding === true && !overview.isError
+                  ? setScheduleToSeed
+                  : undefined
+              }
             />
           )}
         </TabsContent>
@@ -697,7 +718,14 @@ export function AdminCreditsPage() {
         servicesLoading={servicesQuery.isLoading}
         retryServices={() => void servicesQuery.refetch()}
         canRecurring={canWrite}
+        recipientSchedules={recipientSchedules}
       />
+      {scheduleToSeed ? (
+        <SeedScheduleDialog
+          schedule={scheduleToSeed}
+          onClose={() => setScheduleToSeed(null)}
+        />
+      ) : null}
       <GrantDialog
         open={grantOpen}
         onOpenChange={setGrantOpen}
@@ -723,6 +751,7 @@ export function AdminCreditsPage() {
         pending={createSchedule.isPending || updateSchedule.isPending}
         editingSchedule={editingSchedule}
         allocationPolicies={allocationPolicies}
+        recipientSchedules={recipientSchedules}
         servicesError={servicesQuery.isError}
         servicesLoading={servicesQuery.isLoading}
         retryServices={() => void servicesQuery.refetch()}

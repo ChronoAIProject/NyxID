@@ -341,7 +341,7 @@ fn extract_message(update: &serde_json::Value) -> Option<&serde_json::Value> {
 /// Telegram also sets `message_thread_id` on replies in non-forum supergroups
 /// and inside a forum's General topic, where it is the reply-chain root, so
 /// neither the field alone nor `chat.is_forum` is evidence of a topic.
-pub(super) fn topic_of(native: &serde_json::Value) -> Option<String> {
+pub(crate) fn topic_of(native: &serde_json::Value) -> Option<String> {
     (native.get("is_topic_message").and_then(|v| v.as_bool()) == Some(true))
         .then(|| {
             native
@@ -1741,11 +1741,14 @@ mod tests {
 
     fn make_test_bot(webhook_secret_hash: &str) -> ChannelBot {
         ChannelBot {
+            meta_binding: None,
             manager_instance: None,
             diagnostics: Default::default(),
             x_events: None,
             last_verification: None,
             ownership_version: 0,
+            guest_access_v1: false,
+            guest_access_v1_revision: 0,
             id: uuid::Uuid::new_v4().to_string(),
             user_id: uuid::Uuid::new_v4().to_string(),
             platform: "telegram".to_string(),
@@ -1759,6 +1762,8 @@ mod tests {
             poll_error_count: 0,
             last_poll_notice: None,
             error: None,
+            credential_continuity: None,
+            secret_context_versions: Default::default(),
             registration_pin_encrypted: None,
             webhook_secret_encrypted: None,
             managed_setup: None,

@@ -15,25 +15,14 @@ pub const NYXBOT_SETTINGS_SECTIONS: &[&str] = &[
     "channels/links",
 ];
 
-pub const AGENT_DETAILS_SECTIONS: &[&str] = &[
-    "overview",
-    "overview/persona",
-    "overview/voice",
-    "overview/automations",
-    "grants",
-    "grants/services",
-    "grants/machines",
-    "grants/connections",
-    "skills",
-    "memory",
-    "channels",
-];
+pub const AGENT_DETAILS_SECTIONS: &[&str] = &["overview", "grants", "skills", "memory", "channels"];
 
 pub const ACCOUNT_SETTINGS_SECTIONS: &[&str] = &[
     "profile",
     "security",
     "security/delete",
     "sessions",
+    "notifications",
     "mcp",
     "display",
     "display/layout",
@@ -83,8 +72,7 @@ pub enum AssistantPage<'a> {
         tab: &'a str,
         section: Option<&'a str>,
     },
-    /// An agent's details sheet, opened on a tab or slash-separated section.
-    /// The frontend normalizes unknown paths to their nearest known ancestor.
+    /// An agent's details sheet, opened on one of its five canonical tabs.
     AgentDetails {
         agent: &'a str,
         tab: &'a str,
@@ -471,11 +459,29 @@ mod clarity_section_tests {
     }
     #[test]
     fn settings_section_vocabularies_match_frontend() {
+        let drawer =
+            include_str!("../../../frontend/src/components/assistant/nyxbot-agent-details.tsx");
+        let tabs = drawer
+            .split("const DRAWER_TABS = [")
+            .nth(1)
+            .unwrap()
+            .split("] as const;")
+            .next()
+            .unwrap();
+        let tabs: Vec<_> = tabs
+            .lines()
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix("[\"")
+                    .and_then(|value| value.split('"').next())
+            })
+            .collect();
+        assert_eq!(AGENT_DETAILS_SECTIONS, tabs);
         assert_eq!(
             AGENT_DETAILS_SECTIONS,
             frontend_sections(
-                include_str!("../../../frontend/src/lib/assistant/agent-details-sections.ts"),
-                "AGENT_DETAILS_SECTIONS"
+                include_str!("../../../frontend/src/lib/assistant/search.ts"),
+                "AGENT_DETAILS_TABS"
             )
         );
         assert_eq!(

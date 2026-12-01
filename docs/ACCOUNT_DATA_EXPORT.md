@@ -68,7 +68,7 @@ user-visible metadata or content appropriate to that collection: service
 connections and service metadata; session lifecycle metadata; assistant
 private conversation titles, the person's explicitly owner-authored user inputs, assistant replies to web/mobile-origin turns in private conversations without per-message platform routing, and attachment metadata; channel message metadata
 and routing metadata; action, notification, machine-job and other account
-activity metadata; audit event type/time metadata for events authored by the
+activity metadata; consented crash and error report metadata (versions, categories and timestamps, without stack frames, native images or delivery state); audit event type/time metadata for events authored by the
 person; and billing wallet summary, received grants and usage rollups. Every
 source collection has a named field allowlist, owner predicate, subsection name
 and newest-first sort in `account_export_service.rs`; there is no generic
@@ -131,13 +131,14 @@ Every declared registry export view has one subsection; a source collection may 
 | `account` | `platform_personal_bindings` | `user_id`, `conversation_id`, `state`, `created_at`, `updated_at` |
 | `account` | `platform_public_probe_consents` | `expires_at` |
 | `account` | `platform_setups` | `owner_user_id`, `state`, `created_at`, `updated_at`, `expires_at` |
-| `account` | `profile` | `email`, `display_name`, `avatar_url`, `email_verified`, `mfa_enabled`, `social_provider`, `created_at`, `updated_at`, `last_login_at`, `profile_config.security.skip_mfa_for_approved_sign_ins`, `profile_config.analytics.enabled`, `profile_config.services_view`, `profile_config.service_views`, `profile_config.onboarding.ai_services_completed_at` |
+| `account` | `profile` | `email`, `display_name`, `avatar_url`, `email_verified`, `mfa_enabled`, `social_provider`, `created_at`, `updated_at`, `last_login_at`, `profile_config.security.skip_mfa_for_approved_sign_ins`, `profile_config.analytics.enabled`, `profile_config.services_view`, `profile_config.service_views`, `profile_config.quick_access`, `profile_config.onboarding.ai_services_completed_at` |
 | `account` | `saved_logins` | `user_id`, `created_at`, `updated_at` |
 | `account` | `trigger_deliveries` | `user_id`, `status`, `created_at`, `updated_at`, `expires_at` |
 | `account` | `trigger_owner_limits` | `version` |
 | `account` | `trigger_runs` | `user_id`, `expires_at` |
 | `account` | `trigger_work` | `trigger_id`, `user_id`, `kind`, `at` |
 | `account` | `triggers` | `user_id`, `label`, `status`, `source`, `schedule.kind`, `schedule.expression`, `schedule.timezone`, `schedule.amount`, `schedule.unit`, `schedule.anchor`, `schedule.at`, `schedule.start`, `schedule.end`, `schedule.max_runs`, `schedule.grace_seconds`, `schedule_state`, `overlap`, `delivery.type`, `delivery.url`, `delivery.conversation_id`, `delivery.confirmation_policy`, `delivery.agent_id`, `delivery.thread_policy`, `delivery.instruction`, `delivery.deliver_to`, `created_at`, `updated_at` |
+| `account` | `zoho_lark_transfers` | `user_id`, `state`, `created_at`, `updated_at` |
 | `account_activity` | `assistant_action_receipts` | `user_id`, `action`, `status`, `created_at`, `completed_at` |
 | `account_activity` | `assistant_cma_session_origins` | `user_id`, `conversation_id`, `service_id`, `created_at` |
 | `account_activity` | `assistant_group_agent_access` | `owner_id`, `updated_at` |
@@ -147,6 +148,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `account_activity` | `assistant_voice_windows` | `user_id` |
 | `account_activity` | `assistant_wire_logs` | `user_id`, `conversation_id`, `created_at`, `expires_at` |
 | `account_activity` | `audit_log` | `event_type`, `created_at` |
+| `account_activity` | `client_error_reports` | `received_at`, `expires_at`, `environment`, `severity`, `report.platform`, `report.kind`, `report.exception_class`, `report.native_signal`, `report.app_version`, `report.app_build`, `report.os_version`, `report.runtime` |
 | `account_activity` | `feature_flag_overrides` | `created_at`, `updated_at` |
 | `account_activity` | `invite_codes` | `usages.user_id`, `usages.used_at`, `created_at`, `updated_at` |
 | `account_activity` | `invocation_diagnostics` | `actor_user_id`, `state`, `created_at`, `completed_at`, `expires_at` |
@@ -191,9 +193,10 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `assistant_group_agent_proposals` | `expires_at` |
 | `assistant` | `assistant_group_invites` | `created_at`, `expires_at` |
 | `assistant` | `assistant_group_mention_notifications` | `user_id`, `created_at` |
-| `assistant` | `assistant_group_messages` | `user_id`, `group_id`, `author_user_id`, `role`, `text`, `created_at` |
+| `assistant` | `assistant_group_messages` | `user_id`, `group_id`, `author_user_id`, `role`, `text`, `created_at`, `task_proposal.id`, `task_proposal.assignees.id`, `task_proposal.assignees.name`, `task_proposal.reviewer.id`, `task_proposal.reviewer.name`, `task_proposal.contract.deliverables`, `task_proposal.contract.completion_criteria`, `task_proposal.contract.due_at`, `task_proposal.contract.timezone`, `task_proposal.status`, `task_proposal.task_id`, `task_proposal.created_at`, `task_proposal.decided_at` |
 | `assistant` | `assistant_group_read_states` | `user_id` |
 | `assistant` | `assistant_group_requests` | `actor_user_id`, `created_at` |
+| `assistant` | `assistant_group_tasks` | `user_id`, `group_id`, `coordinator_agent_id`, `reviewer_agent_id`, `assignees.agent_id`, `assignees.delivery_message_id`, `deliverables`, `completion_criteria`, `due_at`, `timezone`, `status`, `source_message_id`, `review_message_id`, `terminal_message_id`, `terminal_actor`, `deadline_checked_at`, `deadline_disposition`, `created_at`, `updated_at` |
 | `assistant` | `assistant_groups` | `user_id`, `name`, `created_at`, `updated_at` |
 | `assistant` | `assistant_invocation_turns` | `user_id`, `conversation_id`, `state`, `created_at` |
 | `assistant` | `assistant_invocations` | `user_id`, `conversation_id`, `created_at` |
@@ -210,6 +213,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `assistant_voice_requests` | `user_id`, `conversation_id`, `state`, `created_at`, `expires_at` |
 | `assistant` | `async_service_operation_artifacts` | `user_id`, `filename`, `content_type`, `size`, `created_at`, `expires_at` |
 | `assistant` | `authored_group_messages` | `group_id`, `role`, `text`, `created_at` |
+| `assistant` | `image_publications` | `user_id`, `conversation_id`, `company`, `state`, `stage`, `post`, `verification`, `created_at`, `updated_at` |
 | `assistant` | `nyxbot_event_bindings` | `user_id`, `status`, `created_at`, `updated_at` |
 | `assistant` | `nyxbot_events` | `user_id`, `conversation_id`, `status`, `created_at`, `expires_at` |
 | `assistant` | `nyxbot_gateway_responses` | `user_id`, `conversation_id`, `created_at`, `expires_at` |
@@ -220,6 +224,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `oracle_sessions` | `owner_user_id`, `origin`, `tag`, `turn_count`, `last_task_id`, `chatgpt_url`, `owner_worker_label`, `closed_at`, `created_at`, `updated_at` |
 | `assistant` | `oracle_tasks` | `submitter_user_id`, `kind`, `target_url`, `prompt`, `model_label`, `project_url`, `tag`, `pdf_name`, `attachment_name`, `status`, `conversation_id`, `required_worker_label`, `phase`, `phase_detail`, `response`, `response_chars`, `chatgpt_url`, `failure_reason`, `observed_model_switcher`, `observed_model_effort`, `created_at`, `updated_at`, `completed_at`, `expires_at` |
 | `billing` | `credit_grants` | `recipient_user_id`, `target_kind`, `amount`, `remaining`, `reserved`, `scope`, `expires_at`, `reason`, `status`, `created_at`, `updated_at`, `consumed_at`, `expired_at`, `revoked_at` |
+| `billing` | `credit_schedule_recipients` | `schedule_id`, `recipient_user_id`, `anchor_at`, `next_due_at`, `is_eligible`, `created_at`, `updated_at` |
 | `billing` | `usage_meter` | `billing_owner_id`, `service_id`, `service_slug`, `metric`, `quantity`, `status`, `created_at` |
 | `billing` | `usage_workspaces` | `config`, `revision`, `updated_at` |
 | `billing` | `wallet` | `owner_id`, `plan_kind`, `balance_credits`, `reserved_credits`, `pending_lago_debits`, `pending_topup_expiry_credits`, `has_payment_instrument`, `overdraft_cap_credits`, `suspended`, `collection_state`, `balance_synced_at`, `created_at`, `updated_at` |
@@ -237,6 +242,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `channels` | `channel_email_receipts` | `user_id`, `created_at` |
 | `channels` | `channel_email_sends` | `user_id`, `status`, `created_at`, `updated_at` |
 | `channels` | `channel_email_subscriptions` | `user_id`, `created_at` |
+| `channels` | `channel_guest_setup` | `owner_id`, `revision`, `pending_activation`, `policy_revision`, `updated_at` |
 | `channels` | `channel_messages` | `user_id`, `conversation_id`, `direction`, `platform`, `content_type`, `callback_status`, `created_at` |
 | `channels` | `channel_reply_deliveries` | `user_id`, `created_at` |
 | `channels` | `channel_text_deliveries` | `user_id`, `created_at` |
@@ -286,14 +292,20 @@ person's authored messages in groups they do not own, using
 `{author_user_id: account_id, user_id: {$ne: account_id}}`. It does not include
 other members' messages or the group's transcript. Both views sort newest first,
 have independent 10,000-row caps, and share the export's 32 MiB byte budget.
+Personal-group task proposals export their reviewed contract and decision with
+the owner's source message. Internal owner-source provenance and intent digests
+are excluded. Group deletion and personal erasure remove the entire embedded
+proposal with its transcript; no separate proposal collection is retained.
 
 The export omits password and authentication hashes, session/token hashes,
 OAuth codes and states, raw access or refresh tokens, API-key prefixes and
 hints, push and webhook tokens, private keys, KMS/JWK identifiers, wrapped
 keys, DEKs, nonces, signatures, HMACs, ciphertext, binary payloads, encrypted
 file contents, transient lease/coordination/deduplication records, erasure
-bookkeeping, and retained financial or integrity content. MCP session IDs are
-credentials and are excluded. Decimal128 values are emitted as decimal strings;
+bookkeeping, and retained financial or integrity content. MCP session IDs and their storage hashes are excluded, along with the session's
+`absolute_expires_at` and `slot_recovery_revision`. Notification and slot projections
+use the fields listed above across both formats. The shared `security_rollouts`
+issuance fence revision is excluded as fleet metadata. Decimal128 values are emitted as decimal strings;
 BSON documents and arrays are converted recursively, dates are RFC3339 strings,
 and BSON binary values are omitted. Every URL-valued allowlist field uses one
 sanitizer: every value is reduced to `scheme://host[:port]`, removing userinfo,

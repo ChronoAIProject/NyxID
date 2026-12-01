@@ -1,4 +1,3 @@
-import { agentDetailsSections, type AgentDetailsSection } from "./agent-details-sections";
 import { withAccountPanelSearch, type AccountPanelSearch } from "./account-panel-search";
 
 /**
@@ -6,7 +5,7 @@ import { withAccountPanelSearch, type AccountPanelSearch } from "./account-panel
  * it and the page reads with it, so the two cannot drift into disagreeing
  * about what a draft is.
  *
- * - `c`     addresses a conversation.
+ * - `c`     addresses a conversation, or a server-linked `nyxg-*` group (read as `g`).
  * - `draft` is the pre-provision "New chat" state. The button paints an
  *   empty thread under `?draft` immediately, then swaps in `?c=<id>` once
  *   the actor lands (see AssistantPage.createNewChat).
@@ -14,7 +13,7 @@ import { withAccountPanelSearch, type AccountPanelSearch } from "./account-panel
  *   thread starts with; alone it lands on that agent's latest thread.
  * - `g`     opens a NyxBot group chat. With no `c`, `draft`, `agent` or `g`
  *   the NyxAgent engine shows the NyxBot home.
- * - `details` opens the agent details sheet on a tab or slash-delimited section (`grants` is Access; `skills`,
+ * - `details` opens the agent details sheet on one tab (`grants` is Access; `skills`,
  *   `overview`, `memory` and `channels` keep their names) for `agent`, else the open thread's agent. The sheet is URL
  *   state, so a server link (`AssistantPage::AgentDetails`) survives reload
  *   and Back closes it; an inaccessible or destroyed agent shows an explicit
@@ -40,22 +39,27 @@ export interface AssistantSearch extends AccountPanelSearch {
   readonly proposal?: string;
   readonly draft?: boolean;
   readonly agent?: string;
-  readonly details?: AgentDetailsSection;
+  readonly details?: AgentDetailsTab;
   /** Focus one connection in the agent Channels tab. */
   readonly connection?: string;
+  /** Reveal a machine capability editor in Access. */
+  readonly machine?: string;
   readonly g?: string;
   readonly mock?: 1;
 }
 
-function agentDetailsTab(value: unknown): AgentDetailsSection | undefined {
-  return typeof value === "string" && value ? agentDetailsSections.normalize(value) ?? "overview" : undefined;
+function agentDetailsTab(value: unknown): AgentDetailsTab | undefined {
+  return AGENT_DETAILS_TABS.find((tab) => tab === value);
 }
 
 function parseChatSearch(
   search: Record<string, unknown>,
 ): Omit<AssistantSearch, keyof AccountPanelSearch> {
+  const linkedGroup = search.draft !== true && search.draft !== "true" &&
+    typeof search.c === "string" && /^nyxg-[a-fA-F0-9]{32}$/.test(search.c) ? search.c : undefined;
+  const group = typeof search.g === "string" && search.g ? search.g : linkedGroup;
   return {
-    ...(typeof search.c === "string" ? { c: search.c } : {}),
+    ...(typeof search.c === "string" && !linkedGroup ? { c: search.c } : {}),
     ...(typeof search.card === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(search.card)
       ? { card: search.card }
       : {}),
@@ -72,7 +76,9 @@ function parseChatSearch(
       : {}),
     ...(search.details === "channels" && typeof search.connection === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(search.connection)
       ? { connection: search.connection } : {}),
-    ...(typeof search.g === "string" && search.g ? { g: search.g } : {}),
+    ...(search.details === "grants" && typeof search.machine === "string" && search.machine
+      ? { machine: search.machine } : {}),
+    ...(group ? { g: group } : {}),
     ...(search.mock === 1 || search.mock === "1"
       ? { mock: 1 as const }
       : {}),

@@ -93,7 +93,6 @@ pub(crate) async fn admit(
             state: AdmissionState::Unprotected,
         });
     };
-    let canonical = super::proxy_authorization::CanonicalPath::from_mcp_built(path)?;
     let headers = prepare_headers()?;
     let binding = Binding::current(target, caller)?;
     let guard: Box<dyn ServiceDispatchGuard> = match policy {
@@ -107,7 +106,7 @@ pub(crate) async fn admit(
                 personal,
                 target,
                 method,
-                &canonical.as_policy_path(),
+                path,
                 query,
                 body,
                 &headers,
@@ -289,7 +288,7 @@ mod tests {
             auth_key_name: String::new(),
             credential: Default::default(),
             service,
-            catalog_default_headers: vec![],
+            catalog_default_headers: Default::default(),
             user_service_default_headers: vec![],
             ws_frame_injections: vec![],
             connection_id: Some("credential-connection".into()),
@@ -323,7 +322,7 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("idempotency-key", "original-key".parse().unwrap());
         proxy_service::forward_request_with_resource_proof(
-            &reqwest::Client::new(),
+            proxy_service::Redirects::Return,
             target,
             reqwest::Method::POST,
             "/operation",

@@ -14,6 +14,9 @@ pub(crate) async fn claim(
 ) -> AppResult<EventDedupClaimResult> {
     let event = message.platform_message_id.as_deref().unwrap_or_default();
     let namespace = match message.platform.as_str() {
+        "messenger" | "instagram" if super::channel_delivery_service::valid_message_id(event) => {
+            "meta-inbox-inbound"
+        }
         "discord" if super::discord_gateway::valid_message_id(event) => "discord-inbound",
         "whatsapp" if super::channel_delivery_service::valid_message_id(event) => {
             "whatsapp-inbound"
@@ -86,10 +89,39 @@ async fn admit_fenced(
                             doc! {"$inc":{"channel_metadata_admission_revision":1_i64}},
                         ).session(&mut *session).await?;
                     if owner.matched_count != 1 { return Ok(false); }
+                    let mut meta_grant = None;
+                    if let Some(authority) = &message.meta_authority {
+                        let bot = db.collection::<Document>(crate::models::channel_bot::COLLECTION_NAME).update_one(
+                            doc! {"_id":&message.channel_bot_id,"user_id":&message.user_id,"is_active":true,"meta_binding.generation":authority.generation,"meta_binding.subscription":"active"},
+                            doc! {"$inc":{"meta_admission_revision":1_i64}},
+                        ).session(&mut *session).await?;
+                        if bot.matched_count != 1 {return Ok(false);}
+                        let live = db.collection::<crate::models::channel_bot::ChannelBot>(crate::models::channel_bot::COLLECTION_NAME)
+                            .find_one(doc! {"_id":&message.channel_bot_id}).session(&mut *session).await?
+                            .ok_or_else(||mongodb::error::Error::custom("Meta admission parent is unavailable"))?;
+                        if authority.grant_id.as_ref().is_some_and(|grant|live.meta_binding.as_ref().is_none_or(|binding|&binding.grant_id != grant)) {return Ok(false);}
+                        // Preserve MongoDB's transient transaction label when Pages share the administrator fence.
+                        meta_grant = Some(super::api_key_mutation_service::transaction_result(
+                            super::channel_meta_service::scopes::fence_current(db, session, &live).await
+                        )?);
+                        let chat = message.platform_conversation_id.as_deref().unwrap_or_default();
+                        let control = db.collection::<Document>(super::channel_adapters::meta::CONTROLS).update_one(
+                            doc! {"identity_key":format!("{}:{chat}",message.channel_bot_id.as_deref().unwrap_or_default()),
+                                "controlled":true,"generation":authority.generation,
+                                "$and":[super::channel_adapters::meta::control_scope(live.meta_binding.as_ref().ok_or_else(||mongodb::error::Error::custom("Meta binding unavailable"))?)]},
+                            doc! {"$inc":{"admission_revision":1_i64}},
+                        ).session(&mut *session).await?;
+                        if control.matched_count != 1 {return Ok(false);}
+                    }
+                    let mut committed = doc! {"state":"committed", "updated_at":"$$NOW", "expires_at":{"$dateAdd":{"startDate":"$$NOW", "unit":"day", "amount":30}}};
+                    if message.meta_authority.is_some() {
+                        committed.insert("channel_bot_id", doc! {"$literal": &message.channel_bot_id});
+                        committed.insert("meta_grant_id",doc! {"$literal":meta_grant.as_ref().map(|grant|grant.grant_id.as_str())});
+                    }
                     let fenced = db.collection::<Document>(EVENT_DEDUP_COLLECTION_NAME)
                         .update_one(
                             doc! {"_id":&claim.id, "claim_id":&claim.claim_id, "state":"claimed", "$expr":{"$gt":["$expires_at", "$$NOW"]}},
-                            vec![doc! {"$set":{"state":"committed", "updated_at":"$$NOW", "expires_at":{"$dateAdd":{"startDate":"$$NOW", "unit":"day", "amount":30}}}}],
+                            vec![doc! {"$set":committed}],
                         ).session(&mut *session).await?;
                     if fenced.matched_count != 1 { return Ok(false); }
                     let existing = db.collection::<ChannelMessage>(super::channel_activity_service::collection(message))
@@ -98,8 +130,17 @@ async fn admit_fenced(
                             "platform":&message.platform, "direction":"inbound", "platform_message_id":&message.platform_message_id,
                         }).session(&mut *session).await?;
                     if existing.is_some() { return Ok(false); }
-                    db.collection::<ChannelMessage>(super::channel_activity_service::collection(message))
-                        .insert_one(&*message).session(&mut *session).await?;
+                    super::api_key_mutation_service::transaction_result(
+                        super::channel_guest_access::relay::bind_in_session(db, session, message).await,
+                    )?;
+                    if let Some(grant) = meta_grant {
+                        let mut stored=bson::to_document(message).map_err(mongodb::error::Error::custom)?;
+                        stored.insert("meta_grant",bson::to_bson(&grant).map_err(mongodb::error::Error::custom)?);
+                        db.collection::<Document>(super::channel_activity_service::collection(message)).insert_one(stored).session(&mut *session).await?;
+                    } else {
+                        db.collection::<ChannelMessage>(super::channel_activity_service::collection(message))
+                            .insert_one(&*message).session(&mut *session).await?;
+                    }
                     Ok(true)
                 })
             },
@@ -110,7 +151,7 @@ async fn admit_fenced(
         // committed state are atomic, including an uncertain transaction result.
         let _ = EventDedupStore::release(db, claim).await;
     }
-    Ok(result?)
+    result.map_err(super::api_key_mutation_service::map_transaction_error)
 }
 
 pub(crate) async fn store(
@@ -177,6 +218,22 @@ async fn discord_committed(db: &mongodb::Database, message: &ChannelMessage) -> 
     .await
 }
 
+pub(super) async fn fence_owner(
+    db: &mongodb::Database,
+    tx: &mut mongodb::ClientSession,
+    owner: &str,
+) -> AppResult<bool> {
+    let result = db
+        .collection::<Document>(crate::models::user::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": owner, "is_active": true, "platform_personal_deleting": {"$ne": true}},
+            doc! {"$inc": {"channel_metadata_admission_revision": 1_i64}},
+        )
+        .session(tx)
+        .await?;
+    Ok(result.matched_count == 1)
+}
+
 /// Platforms with their own duplicate/lifecycle protocol still need the same
 /// live-owner write fence. This path adds no new event deduplication semantics.
 pub(crate) async fn store_current_owner(
@@ -187,22 +244,15 @@ pub(crate) async fn store_current_owner(
     // definitely aborted DB work; callback I/O stays outside this transaction.
     super::transaction_service::run_db_only(db, &(db.clone(), message), |tx, (db, message)| {
         Box::pin(async move {
-            let owner_filter = doc! {
-                "_id": &message.user_id,
-                "is_active": true,
-                "platform_personal_deleting": {"$ne": true},
-            };
-            let owner = db
-                .collection::<Document>(crate::models::user::COLLECTION_NAME)
-                .update_one(
-                    owner_filter,
-                    doc! {"$inc": {"channel_metadata_admission_revision": 1_i64}},
-                )
-                .session(&mut *tx)
-                .await?;
-            if owner.matched_count != 1 {
+            if !fence_owner(db, tx, &message.user_id).await? {
                 return Ok(None);
             }
+            if message.telegram_media_callback.is_some()
+                && super::telegram_media_notice::closed_in_session(db, tx, message).await?
+            {
+                return Ok(None);
+            }
+            super::channel_guest_access::relay::bind_in_session(db, tx, message).await?;
             db.collection::<ChannelMessage>(super::channel_activity_service::collection(message))
                 .insert_one(message)
                 .session(&mut *tx)

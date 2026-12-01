@@ -1,7 +1,6 @@
 import { ACCOUNT_SETTINGS_SECTIONS, ACCOUNT_SETTINGS_TITLES } from "@/lib/account-settings-sections";
 import { BILLING_SECTIONS, BILLING_SECTION_TITLES } from "@/lib/billing-sections";
-import { AGENT_DETAILS_SECTIONS, AGENT_DETAILS_TITLES, agentDetailsSections, agentDetailsAvailability } from "@/lib/assistant/agent-details-sections";
-import { accountSettingsSearchTerms, billingSearchTerms, agentDetailsSearchTerms } from "@/lib/settings-search";
+import { accountSettingsSearchTerms, billingSearchTerms } from "@/lib/settings-search";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useState, type ComponentType, type ReactNode } from "react";
@@ -39,7 +38,7 @@ import { nyxBotSettingsSearchTerms } from "@/lib/assistant/nyxbot-settings-searc
 import { useAccountPanel } from "@/hooks/use-account-panel";
 import { useNotificationsEnabled } from "@/hooks/use-assistant-notifications";
 import { useFeature } from "@/hooks/use-feature-flag";
-import { nyxBotQueryKeys, useNyxBotAgents, useNyxBotChannels } from "@/hooks/use-nyxbot-agents";
+import { nyxBotQueryKeys, useNyxBotAgents } from "@/hooks/use-nyxbot-agents";
 import { useNyxBotGroups } from "@/hooks/use-nyxbot-groups";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import type { AccountPanel, AccountPanelParams } from "@/lib/assistant/account-panel-search";
@@ -120,14 +119,14 @@ interface Entry {
 function SearchCommand({ onDone }: { readonly onDone: () => void }) {
   useUiTranslation();
   const notificationsEnabled = useNotificationsEnabled();
+  const systemSkillsEnabled = useFeature(FEATURE_FLAG.SYSTEM_SKILLS);
   const adaptersEnabled = useFeature(FEATURE_FLAG.NYXBOT_ADAPTERS);
-  const voiceEnabled = useFeature(FEATURE_FLAG.VOICE_AGENT_KEY);
-  const learningEnabled = useFeature(FEATURE_FLAG.AGENT_LEARNING);
-  const advancedControls = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_CONTROLS);
-  const orgChannelsEnabled = useFeature(FEATURE_FLAG.ORG_SPECIALIST_CHANNELS);
   const cmaEnabled = useFeature(FEATURE_FLAG.ASSISTANT_CMA_SANDBOXES);
   const [query, setQuery] = useState("");
   const typing = query.trim().length > 0;
+  const sandboxLabel = translateUi("Sandboxes");
+  // Owners can still find recovery controls when setup stopped before a task opened.
+  const searchingForSandboxes = ["sandbox", "sandboxes", sandboxLabel.toLowerCase()].includes(query.trim().toLowerCase());
   const navigate = useNavigate();
   const mock = useRouterState({
     select: (state) => parseAssistantSearch(state.location.search as Record<string, unknown>).mock,
@@ -136,7 +135,6 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
   const billingAvailable = useAuthStore((state) => isBillingAvailable(state.user));
   const nyxagentEnabled = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
   const agents = useNyxBotAgents(nyxagentEnabled);
-  const channels = useNyxBotChannels(nyxagentEnabled);
   const groups = useNyxBotGroups(nyxagentEnabled);
   const recent = useQuery({
     queryKey: [...nyxBotQueryKeys.threads(userId), "search-recent"],
@@ -167,7 +165,9 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
 
   const agentList = (agents.data?.agents ?? []).filter((agent) => agent.status !== "destroyed");
   const agentNames = new Map(agentList.map((agent) => [agent.id, agentTitle(agent)]));
+  const restricted = new Set(agentList.filter((agent) => agent.can_use === false).map((agent) => agent.id));
   const chats: Entry[] = (recent.data ?? [])
+    .filter((chat) => !chat.agent || !restricted.has(chat.agent.id))
     .slice(0, typing ? RECENT_LIMIT : RECENT_PREVIEW)
     .map((chat) => ({
       id: `chat:${chat.id}`,
@@ -185,7 +185,7 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
           icon: Bot,
           hint: agent.kind === "nyxbot" ? "NyxBot" : "Specialist",
           keywords: [agent.name, "agent"],
-          run: () => go("/assistant", { agent: agent.id }),
+          run: () => go("/assistant", agent.can_use === false ? { agent: agent.id, details: "overview" } : { agent: agent.id }),
         })),
         ...(groups.data ?? []).map((group) => ({
           id: `group:${group.id}`,
@@ -203,7 +203,9 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
     { id: "page:approvals", label: "Approvals", icon: ShieldCheck, run: () => go("/assistant/approvals") },
     { id: "page:automations", label: "Automations", icon: CalendarClock, keywords: ["schedule", "webhook", "trigger"], run: () => go("/assistant/automations") },
     { id: "page:machines", label: "Machines", icon: Monitor, keywords: ["node", "computer"], run: () => go("/assistant/machines") },
-    ...(cmaEnabled ? [{ id: "page:sandboxes", label: "Sandboxes", icon: Box, keywords: ["cma", "cloud", "environment"], run: () => go("/assistant/sandboxes") }] : []),
+    ...(cmaEnabled && searchingForSandboxes
+      ? [{ id: "page:sandboxes", label: sandboxLabel, icon: Box, keywords: ["sandboxes"], run: () => go("/assistant/sandboxes") }]
+      : []),
     { id: "page:logins", label: "Saved logins", icon: KeyRound, keywords: ["password", "machine"], run: () => go("/assistant/machines", { tab: "logins" }) },
   ];
   const settings: Entry[] = [
@@ -212,14 +214,6 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
       id: `settings:${section}`, label: translateUi(ACCOUNT_SETTINGS_TITLES[section]), hint: translateUi("Account Settings"), icon: Settings,
       keywords: accountSettingsSearchTerms(section), run: () => panel("settings", { panelTab: section }),
     })),
-    ...agentList.flatMap(agent => {
-      const available = agentDetailsAvailability(agent, { orgChannels: orgChannelsEnabled, hasOrgChannel: channels.data?.some(channel => channel.agent_id === agent.id && channel.org_specialist), voice: voiceEnabled, learning: learningEnabled, owner: userId });
-      return AGENT_DETAILS_SECTIONS.filter(section => agentDetailsSections.available(section, available) === section).map(section => ({
-        id: `agent-details:${agent.id}:${section}`, label: translateUi(AGENT_DETAILS_TITLES[section]), hint: agentTitle(agent), icon: Bot,
-        keywords: agentDetailsSearchTerms(section, agent, advancedControls, { voice: voiceEnabled, learning: learningEnabled, orgChannels: orgChannelsEnabled, owner: userId ?? "" }),
-        run: () => go("/assistant", { agent: agent.id, details: section }),
-      }));
-    }),
     ...(nyxagentEnabled
       ? [{ id: "nyxbot", label: "NyxBot settings", icon: Settings2, keywords: ["access mode", "channels", "bots"], run: () => panel("nyxbot") },
           ...NYXBOT_SETTINGS_SECTIONS
@@ -229,7 +223,7 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
               label: translateUi(NYXBOT_SETTINGS_TITLES[section]),
               hint: translateUi("NyxBot settings"),
               icon: Settings2,
-              keywords: ["NyxBot", section, "settings", ...nyxBotSettingsSearchTerms(section)],
+              keywords: ["NyxBot", section, "settings", ...nyxBotSettingsSearchTerms(section, systemSkillsEnabled)],
               run: () => panel("nyxbot", { panelTab: section }),
             }))]
       : []),
@@ -237,7 +231,7 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
       id: `billing:${section}`, label: translateUi(BILLING_SECTION_TITLES[section]), hint: translateUi("Billing & Usage"), icon: section.startsWith("usage") ? ChartNoAxesCombined : WalletCards,
       keywords: billingSearchTerms(section), run: () => panel("billing", { panelTab: section.startsWith("usage") ? "usage" : "billing", panelSection: section.includes("/") ? section : undefined }),
     })) : []),
-    { id: "notifications", label: "Notification settings", icon: Bell, hint: "Studio", run: () => go("/approvals/settings") },
+    { id: "notifications", label: "Notification settings", icon: Bell, keywords: ["approvals", "push", "telegram"], run: () => panel("settings", { panelTab: "notifications" }) },
     { id: "studio", label: "Open Studio", icon: SlidersHorizontal, keywords: ["dashboard"], run: () => go("/dashboard") },
   ];
   const appearance: Entry[] = [

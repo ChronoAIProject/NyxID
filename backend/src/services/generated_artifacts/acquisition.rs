@@ -2,7 +2,7 @@
 use super::*;
 use crate::services::{async_service_operation as watches, mcp_service::ToolResponse};
 static ACQUISITIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-static CPU: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+pub(crate) static CPU: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)));
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 pub async fn acquire<F, Fut>(

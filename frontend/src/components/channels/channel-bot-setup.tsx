@@ -1,7 +1,9 @@
+import { MetaCustomerSetup } from "./meta-customer-setup";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { useChannelConnectLinkContext } from "@/hooks/use-channel-connect-link";
+import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useWatch } from "react-hook-form";
@@ -49,6 +51,7 @@ import type {
   CreateChannelBotResponse,
 } from "@/types/channels";
 import { ChannelBotConnect } from "./channel-bot-connect";
+import { GuestSetupEditor } from "@/features/channel-guest-access/guest-setup";
 
 /** Shape of a complete BotFather token; partial input is not looked up. */
 const TELEGRAM_TOKEN = /^\d{5,}:[\w-]{30,}$/;
@@ -76,7 +79,12 @@ export function ChannelBotSetup({
   prefill,
   onComplete,
   onContinue,
+  onFinish,
+  continueLabel,
+  completionDescription,
+  lockOrgScope = false,
   returnTo,
+  initialTelegramRequestId,
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
@@ -91,20 +99,34 @@ export function ChannelBotSetup({
   readonly prefill?: Readonly<Record<string, string>>;
   readonly onComplete?: () => void;
   readonly onContinue?: () => void | Promise<void>;
+  /** A verified, metadata-only completion back to the source chat. */
+  readonly onFinish?: (botId: string) => Promise<void>;
+  /** Contextual callers can return to connection setup without claiming an agent binding. */
+  readonly continueLabel?: string;
+  readonly completionDescription?: string;
+  /** Keep contextual organization registration with the selected specialist's owner. */
+  readonly lockOrgScope?: boolean;
   readonly returnTo?: string;
+  readonly initialTelegramRequestId?: string;
 }) {
   useUiTranslation();
   const navigate = useNavigate();
   const link = useChannelConnectLinkContext();
   const catalog = useChannelPlatformViews();
   const { getPlatform } = catalog;
-  const createBot = useCreateChannelBot();
+  const actorRevision = useRef(getAssistantIdentityRevision()).current;
+  const createBot = useCreateChannelBot(() => {
+    if (actorRevision !== getAssistantIdentityRevision()) throw new Error("Your account changed. Reopen setup before continuing.");
+  });
   const orgs = useOrgs();
   const [createdBot, setCreatedBot] = useState<CreateChannelBotResponse | null>(
     null,
   );
   const [connectedBotLabel, setConnectedBotLabel] = useState<string>();
   const [connectedBotId, setConnectedBotId] = useState<string | null>(null);
+  const [finishing, setFinishing] = useState(false);
+  const finishingRef = useRef(false);
+  const [completionError, setCompletionError] = useState<string>();
   const completedId = createdBot?.id ?? connectedBotId;
   const dialogContentRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -307,6 +329,7 @@ export function ChannelBotSetup({
       )}
       {completedId ? (
         <div className="space-y-4">
+          {["messenger", "instagram"].includes(platform) && completedId && <MetaCustomerSetup botId={completedId} orgId={targetOrgId ?? null} />}
           {(fullPage || stayInPlace) && (
             <div
               role="status"
@@ -320,12 +343,13 @@ export function ChannelBotSetup({
                 <p className="type-card-title">
                   {createdBot?.label || label || translateUi("Channel bot created")}
                 </p>
+                {completionDescription && createdBot?.webhook_secret ? <p className="text-13 text-muted-foreground">{translateUi("Save the verification secret below. It will not be shown again.")}</p> : null}
                 <p className="text-13 text-muted-foreground">
-                  {stayInPlace && connectedBotId
+                  {completionDescription ?? (stayInPlace && connectedBotId
                     ? translateUi("{{value1}} is connected. NyxBot will continue in this chat.", { value1: connectedBotLabel || label || "Your bot" })
                     : createdBot?.webhook_secret
                     ? translateUi("Save the verification secret below. It will not be shown again.")
-                    : translateUi("Your bot has been added to NyxID. Open it to review setup and assign an agent.")}
+                    : translateUi("Your bot has been added to NyxID. Open it to review setup and assign an agent."))}
                 </p>
               </div>
             </div>
@@ -350,12 +374,26 @@ export function ChannelBotSetup({
               ))}
             </ol>
           )}
+          <GuestSetupEditor botId={completedId} />
           <div className="flex justify-end gap-2">
-            {onContinue && fullPage ? <Button variant="outline" asChild><Link to="/channel-bots/$botId" params={{ botId: completedId }}>{translateUi("Open channel bot")}</Link></Button> : null}
+            {completionError && <p role="alert" className="text-13 text-destructive">{completionError}</p>}
+            {onContinue && fullPage && !stayInPlace ? <Button variant="outline" asChild><Link to="/channel-bots/$botId" params={{ botId: completedId }}>{translateUi("Open channel bot")}</Link></Button> : null}
             <Button
               variant="primary"
               className={fullPage ? "w-full" : undefined}
+              disabled={finishing}
+              isLoading={finishing}
               onClick={() => {
+                if (onFinish) {
+                  if (finishingRef.current) return;
+                  finishingRef.current = true;
+                  setFinishing(true);
+                  setCompletionError(undefined);
+                  void onFinish(completedId).then(() => onOpenChange(false)).catch((error: unknown) => {
+                    setCompletionError(translateErrorMessage(error instanceof Error ? error.message : "Could not continue the chat. Try again."));
+                  }).finally(() => { finishingRef.current = false; setFinishing(false); });
+                  return;
+                }
                 if (onContinue) { void onContinue(); return; }
                 if (!fullPage) onOpenChange(false);
                 if (!stayInPlace) {
@@ -366,9 +404,9 @@ export function ChannelBotSetup({
                 }
               }}
             >
-              {stayInPlace && connectedBotId
+              {continueLabel ?? (stayInPlace && connectedBotId
                 ? translateUi("Back to chat")
-                : onContinue ? (returnTo ? translateUi("Back to chat") : translateUi("Continue")) : fullPage ? translateUi("Open channel bot") : translateUi("Done")}
+                : onContinue ? (returnTo ? translateUi("Back to chat") : translateUi("Continue")) : fullPage ? translateUi("Open channel bot") : translateUi("Done"))}
               {fullPage && <ArrowRight aria-hidden="true" />}
             </Button>
           </div>
@@ -379,10 +417,12 @@ export function ChannelBotSetup({
             platform={platform}
             label={label}
             orgId={targetOrgId}
+            expectedOwnerId={lockOrgScope ? defaultOrgId ?? undefined : undefined}
             form={form}
             fullPage={fullPage}
             stayInPlace={stayInPlace}
             returnTo={returnTo}
+            initialRequestId={initialTelegramRequestId}
             preferManual={Boolean(prefill && Object.keys(prefill).length)}
             onConnected={(id, replace, result, botLabel) => {
               setConnectedBotLabel(botLabel ?? result?.label);
@@ -410,7 +450,7 @@ export function ChannelBotSetup({
                       id="scope"
                       aria-describedby="scope-description"
                       value={targetOrgId}
-                      disabled={disabled || Boolean(link)}
+                      disabled={disabled || Boolean(link) || lockOrgScope}
                       onChange={(next) =>
                         setValue("target_org_id", next ?? undefined)
                       }
@@ -420,7 +460,7 @@ export function ChannelBotSetup({
                       id="scope-description"
                       className="text-13 text-muted-foreground"
                     >
-                      {scopeDescription ??
+                      {lockOrgScope ? translateUi("This bot must belong to the specialist’s organization to connect to it.") : scopeDescription ??
                         (fullPage
                           ? link ? translateUi("The requesting app selected this account.") : translateUi("Choose your personal account or an organization.")
                           : translateUi("Choose where this bot lives. Org bots are visible to every org admin and can be bound to org-owned agent keys."))}
@@ -584,7 +624,8 @@ export function ChannelBotSetup({
     <Dialog open={open} onOpenChange={changeOpen}>
       <DialogContent
         ref={dialogContentRef}
-        className="channel-connect-dialog max-h-[90dvh] overflow-y-auto md:max-w-md"
+        // scroll-py-1 keeps keyboard-focused controls fully inside the scrollport when native focus scrolling lands on a fractional edge at larger text sizes (#2218).
+        className="channel-connect-dialog max-h-[90dvh] scroll-py-1 overflow-y-auto md:max-w-md"
       >
         {content}
       </DialogContent>

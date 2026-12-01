@@ -15,17 +15,6 @@ import {
   BILLING_SECTIONS,
   BILLING_SECTION_TITLES,
 } from "./billing-sections";
-import {
-  AGENT_DETAILS_LABELS,
-  AGENT_DETAILS_SECTIONS,
-  AGENT_DETAILS_TITLES,
-  AGENT_NOTES_LABEL,
-  AGENT_PROFILE_FIELDS,
-  type AgentDetailsSection,
-  agentDetailsAvailability,
-  agentDetailsSections,
-} from "./assistant/agent-details-sections";
-import { assistantAgentSchema } from "@/schemas/assistant-nyxagent";
 import { ACCESS_MODE_LABEL } from "./assistant/nyxbot-labels";
 import {
   AUTOMATION_BUDGET_ROWS,
@@ -46,24 +35,8 @@ import { billingMetricLabel } from "./billing-units";
 import {
   accountSettingsSearchEntries,
   accountSettingsSearchTerms,
-  agentDetailsSearchTerms,
   billingSearchTerms,
 } from "./settings-search";
-
-const specialist = assistantAgentSchema.parse({
-  id: "a",
-  name: "Scout",
-  kind: "specialist",
-  status: "idle",
-  created_at: "now",
-  last_active_at: "now",
-});
-const enabled = {
-  voice: true,
-  learning: true,
-  orgChannels: true,
-  owner: "person",
-};
 
 // These are the visible section result's label/hint and keywords, as consumed by
 // workspace search. No React tree or interaction is needed to check every field.
@@ -266,143 +239,6 @@ for (const language of ["en", "zh-CN", "zh-TW"]) {
         ...BILLING_METRICS.map(billingMetricLabel),
       ])
         expect(entry.terms).toContain(label);
-    }
-  });
-  it(`maps every rendered agent field in ${language} across authority and feature variants`, async () => {
-    await locale();
-    for (const agent of [
-      specialist,
-      { ...specialist, kind: "nyxbot" as const },
-      { ...specialist, owner_kind: "org" as const, org_role: "admin" as const },
-      {
-        ...specialist,
-        owner_kind: "org" as const,
-        org_role: "member" as const,
-      },
-      { ...specialist, can_maintain: false },
-      { ...specialist, share_role: "user" as const },
-      { ...specialist, share_role: "manager" as const },
-      { ...specialist, status: "destroyed" as const },
-    ]) {
-      const available = agentDetailsAvailability(agent, enabled);
-      const results = entries(
-        AGENT_DETAILS_SECTIONS.filter(
-          (section) =>
-            agentDetailsSections.available(section, available) === section,
-        ),
-        AGENT_DETAILS_TITLES,
-        "Scout",
-        (section) => agentDetailsSearchTerms(section, agent, true, enabled),
-      );
-      const expected: Partial<Record<AgentDetailsSection, string[]>> = {};
-      for (const entry of results) {
-        const labels: string[] = [];
-        expected[entry.section] = labels;
-        for (const label of AGENT_DETAILS_LABELS[entry.section] ?? []) {
-          if (
-            label === "Device voice" &&
-            (agent.share_role ||
-              agent.owner_kind === "org" ||
-              agent.status === "destroyed")
-          )
-            continue;
-          if (
-            ["Automatic learning", "Threshold", "Learning proposals"].includes(
-              label,
-            ) &&
-            agent.share_role
-          )
-            continue;
-          if (
-            [
-              "Operation limits",
-              "Guest access",
-              "Guest operation limits",
-            ].includes(label) &&
-            (agent.share_role ||
-              agent.kind !== "specialist" ||
-              agent.can_maintain === false ||
-              (label !== "Operation limits" &&
-                agent.owner_kind === "org" &&
-                agent.org_role !== "admin"))
-          )
-            continue;
-          if (label === "Read my account" && agent.owner_kind === "org")
-            continue;
-          labels.push(label);
-        }
-        for (const [key, label] of Object.entries(
-          AGENT_PROFILE_FIELDS[
-            entry.section as keyof typeof AGENT_PROFILE_FIELDS
-          ] ?? {},
-        )) {
-          if (
-            (key === "name" && agent.kind === "nyxbot") ||
-            (key === "description" &&
-              entry.section !==
-                (agent.kind === "nyxbot" ? "overview/persona" : "overview"))
-          )
-            continue;
-          labels.push(label);
-        }
-      }
-      expected.overview!.push(
-        "Workspace setting",
-        ...Object.values(ACCESS_MODE_LABEL),
-      );
-      if (agent.kind === "nyxbot")
-        expected["overview/persona"]!.push(AGENT_NOTES_LABEL);
-      labelsResolve(results, expected);
-      const off = {
-        voice: false,
-        learning: false,
-        orgChannels: false,
-        owner: "",
-      };
-      const offAvailability = agentDetailsAvailability(agent, off);
-      const disabled = entries(
-        AGENT_DETAILS_SECTIONS.filter(
-          (section) =>
-            agentDetailsSections.available(section, offAvailability) ===
-            section,
-        ),
-        AGENT_DETAILS_TITLES,
-        "Scout",
-        (section) => agentDetailsSearchTerms(section, agent, false, off),
-      );
-      for (const label of [
-        "Device voice",
-        "Automatic learning",
-        "Threshold",
-        "Learning proposals",
-        "Model",
-      ])
-        expect(
-          disabled.some((entry) => entry.terms.includes(translateUi(label))),
-        ).toBe(false);
-      if (agent.owner_kind === "org" && agent.org_role !== "admin")
-        for (const label of [
-          "Guest access",
-          "Guest operation limits",
-          "Read my account",
-        ])
-          expect(
-            disabled.some((entry) => entry.terms.includes(translateUi(label))),
-          ).toBe(false);
-      if (agent.share_role)
-        expect(disabled.map((entry) => entry.section)).toEqual([
-          "overview",
-          "grants",
-          "grants/services",
-          "skills",
-          "memory",
-        ]);
-      if (agent.can_maintain === false)
-        expect(disabled.map((entry) => entry.section)).not.toContain("memory");
-      if (agent.owner_kind === "org" || agent.status === "destroyed")
-        expect(disabled.map((entry) => entry.section)).not.toContain(
-          "channels",
-        );
     }
   });
 }

@@ -1,3 +1,4 @@
+import type { ChannelBotNotice } from "@/schemas/assistant-nyxagent";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { getProviderBrand } from "@/lib/provider-branding";
 import type {
@@ -141,6 +142,35 @@ export interface EventNotice {
   readonly agent?: string;
 }
 
+export function describeChannelBot(notice: ChannelBotNotice, t = translateUi, detail?: string): EventNotice | undefined {
+  const platform = channelPlatformName(notice.platform);
+  const label = notice.bot_username ? `@${notice.bot_username}` : notice.bot_label || t("Unnamed bot");
+  switch (notice.kind) {
+    case "channel_bot_linked":
+      if (!notice.agent) return undefined;
+      return {
+        kind: "channel", tone: "success",
+        summary: t("{{platform}} bot {{label}} linked to {{agent}}", { platform, label, agent: notice.agent }),
+      };
+    case "channel_bot_link_failed":
+      return {
+        kind: "channel", tone: "destructive",
+        summary: t("{{platform}} bot {{label}} could not be linked", { platform, label }),
+      };
+    case "channel_delivery_failing":
+      if (!notice.agent) return undefined;
+      return {
+        kind: "channel", tone: "warning", detail,
+        summary: t("Messages to {{platform}} bot {{label}} are not reaching {{agent}}", { platform, label, agent: notice.agent }),
+      };
+    case "channel_owner_verified":
+      return {
+        kind: "channel", tone: "success",
+        summary: t("Verified your {{platform}} account on {{label}}", { platform, label }),
+      };
+  }
+}
+
 function firstSentence(text: string): string {
   const flat = text.replace(/\s+/g, " ").trim();
   const end = flat.search(/[.!?](\s|$)/);
@@ -153,10 +183,10 @@ function firstSentence(text: string): string {
  * `nyxbot` notifiers) into a compact card. Unknown shapes fall back to their
  * first sentence, so new notices still render.
  */
-export function describeEventNotice(text: string): EventNotice {
+export function describeEventNotice(text: string, t = translateUi): EventNotice {
   const notice = text.trim();
   if (notice.startsWith("Skill ") && (notice.includes("published and attached") || notice.includes("requires a corrected package"))) {
-    return { kind: "notice", tone: notice.includes("published and attached") ? "success" : "warning", summary: "Skill publication", detail: notice };
+    return { kind: "notice", tone: notice.includes("published and attached") ? "success" : "warning", summary: t("Skill publication"), detail: notice };
   }
   // The server swaps double quotes in quoted text for single ones.
   let match = /^Specialist (\S+) (replied|was stopped|failed \(([^)]*)\))\. Reply excerpt: "([^"]*)"/.exec(
@@ -168,7 +198,9 @@ export function describeEventNotice(text: string): EventNotice {
     return {
       kind: "reply",
       tone: failed ? "destructive" : status === "replied" ? "neutral" : "warning",
-      summary: `${agent} ${failed ? "failed" : status}`,
+      summary: failed ? t("{{agent}} failed", { agent })
+        : status === "replied" ? t("{{agent}} replied", { agent })
+        : t("{{agent}} was stopped", { agent }),
       detail: match[4]?.trim() || undefined,
       agent,
     };
@@ -181,7 +213,8 @@ export function describeEventNotice(text: string): EventNotice {
     return {
       kind: "request",
       tone: "warning",
-      summary: service ? `${agent} asks to use ${service}` : `${agent} asks to read your account`,
+      summary: service ? t("{{agent}} asks to use {{service}}", { agent, service })
+        : t("{{agent}} asks to read your account", { agent }),
       detail: match[3]?.trim() || undefined,
       agent,
     };
@@ -191,10 +224,18 @@ export function describeEventNotice(text: string): EventNotice {
   );
   if (match) {
     const [, by = "", verdict = "", service, reason] = match;
+    const allowed = verdict === "allowed";
+    const summary = service
+      ? by === "NyxBot"
+        ? t(allowed ? "NyxBot allowed {{service}}" : "NyxBot denied {{service}}", { service })
+        : t(allowed ? "You allowed {{service}}" : "You denied {{service}}", { service })
+      : by === "NyxBot"
+        ? t(allowed ? "NyxBot allowed read-only account access" : "NyxBot denied read-only account access")
+        : t(allowed ? "You allowed read-only account access" : "You denied read-only account access");
     return {
       kind: "decision",
-      tone: verdict === "allowed" ? "success" : "destructive",
-      summary: `${by === "NyxBot" ? "NyxBot" : "You"} ${verdict} ${service ?? "read-only account access"}`,
+      tone: allowed ? "success" : "destructive",
+      summary,
       detail: reason?.trim() || undefined,
     };
   }
@@ -206,7 +247,11 @@ export function describeEventNotice(text: string): EventNotice {
     return {
       kind: "approval",
       tone: verdict === "approved" ? "success" : "destructive",
-      summary: `You ${verdict} the ${service} request${via ? ` via ${channelPlatformName(via)}` : ""}`,
+      summary: via
+        ? t(verdict === "approved" ? "You approved the {{service}} request via {{platform}}" : "You rejected the {{service}} request via {{platform}}", {
+          service, platform: channelPlatformName(via),
+        })
+        : t(verdict === "approved" ? "You approved the {{service}} request" : "You rejected the {{service}} request", { service }),
       detail: description?.trim() || undefined,
     };
   }
@@ -216,30 +261,32 @@ export function describeEventNotice(text: string): EventNotice {
     return {
       kind: "connection",
       tone: verdict === "finished" ? "success" : "neutral",
-      summary: `${verdict === "finished" ? "Finished" : "Declined"} connecting ${service}`,
+      summary: t(verdict === "finished" ? "Finished connecting {{service}}" : "Declined connecting {{service}}", { service }),
     };
   }
   match = /^The (\S+) channel bot (\S+) (?:the user just created is now linked to (\S+)\.|was created but could not be linked)/.exec(
     notice,
   );
   if (match) {
-    const [, platform = "", label = "", agent] = match;
+    const [, platform = "", legacyLabel = "", agent] = match;
+    const label = legacyLabel === "unknown" ? t("Unnamed bot") : legacyLabel;
     const name = channelPlatformName(platform);
     return {
       kind: "channel",
       tone: agent ? "success" : "destructive",
       summary: agent
-        ? `${name} bot ${label} linked to ${agent}`
-        : `${name} bot ${label} could not be linked`,
+        ? t("{{platform}} bot {{label}} linked to {{agent}}", { platform: name, label, agent })
+        : t("{{platform}} bot {{label}} could not be linked", { platform: name, label }),
     };
   }
   match = /^The user verified their (\S+) account on channel bot (\S+);/.exec(notice);
   if (match) {
-    const [, platform = "", label = ""] = match;
+    const [, platform = "", legacyLabel = ""] = match;
+    const label = legacyLabel === "unknown" ? t("Unnamed bot") : legacyLabel;
     return {
       kind: "channel",
       tone: "success",
-      summary: `Verified your ${channelPlatformName(platform)} account on ${label}`,
+      summary: t("Verified your {{platform}} account on {{label}}", { platform: channelPlatformName(platform), label }),
     };
   }
   match = /^The owner sent another (\S+) message while you were working\.[\s\S]*?: "([^"]*)"/.exec(
@@ -249,7 +296,7 @@ export function describeEventNotice(text: string): EventNotice {
     return {
       kind: "message",
       tone: "neutral",
-      summary: `New ${channelPlatformName(match[1] ?? "")} message`,
+      summary: t("New {{platform}} message", { platform: channelPlatformName(match[1] ?? "") }),
       detail: match[2]?.trim() || undefined,
     };
   }
@@ -257,16 +304,16 @@ export function describeEventNotice(text: string): EventNotice {
   if (match) {
     const outcome = match[1]?.trim() ?? "";
     if (outcome === "operation_cancelled") {
-      return { kind: "task", tone: "neutral", summary: "Background task cancelled" };
+      return { kind: "task", tone: "neutral", summary: t("Background task cancelled") };
     }
     if (outcome === "timeout") {
-      return { kind: "task", tone: "warning", summary: "Background tracking timed out" };
+      return { kind: "task", tone: "warning", summary: t("Background tracking timed out") };
     }
     const ok = outcome === "done" || outcome === "completed";
     return {
       kind: "task",
       tone: ok ? "success" : "warning",
-      summary: ok ? "Background task finished" : `Background task ${outcome.replace(/_/g, " ")}`,
+      summary: ok ? t("Background task finished") : t("Background task {{outcome}}", { outcome: outcome.replace(/_/g, " ") }),
     };
   }
   const summary = firstSentence(notice);
@@ -359,18 +406,27 @@ export function agentOwnerSections(agents: readonly AssistantAgent[]) {
   );
 }
 
+const accessModeLabelKeys = {
+  autopilot: "Full access",
+  nyxmode: "Auto",
+  ask_every_time: "Ask every time",
+} as const;
+
+function accessModeLabel(key: keyof typeof accessModeLabelKeys, t = translateUi) {
+  return t(accessModeLabelKeys[key]);
+}
+
 export const ACCESS_MODE_LABEL = {
-  get autopilot() { return translateUi("Full access"); },
-  get nyxmode() { return translateUi("Auto"); },
-  get ask_every_time() { return translateUi("Ask every time"); },
+  get autopilot() { return accessModeLabel("autopilot"); },
+  get nyxmode() { return accessModeLabel("nyxmode"); },
+  get ask_every_time() { return accessModeLabel("ask_every_time"); },
 } as const satisfies Record<NyxAgentAccessMode, string>;
 
 /** What each access mode asks before, in one line. */
 export const ACCESS_MODE_DESCRIPTION = {
-  autopilot:
-    "Never asks. Every action, including automation, machine, saved-login and service-approval confirmations, runs on its own and the chat records what was allowed automatically.",
-  nyxmode: "Acts on its own; asks before sensitive or destructive actions.",
-  ask_every_time: "Asks before every action that changes something. Reading never asks.",
+  get autopilot() { return translateUi("Automatically approves actions within the agent's existing permissions and records them in chat. Protected organization connections can still require your instruction or approval."); },
+  get nyxmode() { return translateUi("Acts on its own; asks before sensitive or destructive actions."); },
+  get ask_every_time() { return translateUi("Asks before every action that changes something. Protected organization connections can also require your instruction or approval for reads."); },
 } as const satisfies Record<NyxAgentAccessMode, string>;
 
 /** The mode that governs an agent: its own override, else the workspace mode. */
@@ -381,23 +437,37 @@ export function effectiveAccessMode(
   return override ?? workspace ?? "nyxmode";
 }
 
+const actionRiskLabelKeys = {
+  read: "Read",
+  change: "Change",
+  sensitive: "Sensitive",
+  destructive: "Destructive",
+} as const;
+
+export function actionRiskLabel(key: keyof typeof actionRiskLabelKeys, t = translateUi) {
+  return t(actionRiskLabelKeys[key]);
+}
+
 export const ACTION_RISK_LABEL = {
-  get read() { return translateUi("Read"); },
-  get change() { return translateUi("Change"); },
-  get sensitive() { return translateUi("Sensitive"); },
-  get destructive() { return translateUi("Destructive"); },
+  get read() { return actionRiskLabel("read"); },
+  get change() { return actionRiskLabel("change"); },
+  get sensitive() { return actionRiskLabel("sensitive"); },
+  get destructive() { return actionRiskLabel("destructive"); },
 } as const;
 
 /** Why a card asks, for its risk line. */
-export function confirmationReason(confirmation: NyxAgentActionConfirmation): string {
-  if (confirmation.reason === "org_connection") return translateUi("Using this organization connection requires your instruction, including in Full access.");
-  if (confirmation.reason === "webhook") return translateUi("This automation's confirmation policy asks.");
+export function confirmationReason(confirmation: NyxAgentActionConfirmation, t = translateUi, toolName?: string | null): string {
+  if (confirmation.mandatory === "zoho_lark_archive" || toolName === "nyx__archive_zoho_attachment") {
+    return t("Archiving this attachment requires your confirmation, including in Full access.");
+  }
+  if (confirmation.reason === "org_connection") return t("Using this organization connection requires your instruction, including in Full access.");
+  if (confirmation.reason === "webhook") return t("This automation's confirmation policy asks.");
   if (confirmation.reason === "policy") {
-    return translateUi("This machine's or saved login's confirmation setting asks.");
+    return t("This machine's or saved login's confirmation setting asks.");
   }
   return confirmation.access_mode
-    ? translateUi("Your access mode is {{mode}}.", { mode: ACCESS_MODE_LABEL[confirmation.access_mode] })
-    : translateUi("Your access mode asks.");
+    ? t("Your access mode is {{mode}}.", { mode: accessModeLabel(confirmation.access_mode, t) })
+    : t("Your access mode asks.");
 }
 
 /** Missing deployment metadata is unknown, never a reason to omit an image. */

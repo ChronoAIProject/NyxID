@@ -1,4 +1,3 @@
-import { useCappedItems } from "@/hooks/use-capped-items";
 import type { TriggerResponse } from "@/schemas/triggers";
 import { ErrorBanner } from "@/components/shared/error-banner";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
@@ -46,12 +45,23 @@ export function AgentAutomations({ agentId }: { readonly agentId: string }) {
     triggers.data?.triggers.filter(
       (t) => t.delivery.type === "assistant" && t.delivery.agent_id === agentId,
     ) ?? [];
-  const visible = useCappedItems(rows, 3);
   return (
-    <GroupedList>
-      {visible.items.map(row => <AutomationRow key={row.id} row={row} timezone={settings.data?.timezone} agentId={agentId} />)}
-      {visible.remaining > 0 && <GroupedRow asChild interactive><button type="button" onClick={visible.showAll}>{translateUi("Show all")}</button></GroupedRow>}
-      <GroupedRow search={{ id: "manage-automations", title: `Manage automations (${rows.length})`, breadcrumb: "Overview › Automations" }} asChild interactive>
+    <GroupedList title={translateUi("Automations")}>
+      {rows.map((row) => (
+        <GroupedRow search={{ id: `automation-${row.id}`, title: row.label, breadcrumb: translateUi("Overview") + " › " + translateUi("Automations"), keywords: `${row.source} ${row.status}` }} key={row.id} asChild interactive>
+          <Link to="/assistant/automations" search={{ agent: agentId }}>
+            <span className="min-w-0 flex-1 break-words">{row.label}</span>
+            <span className="text-13 text-text-tertiary">
+              {row.status === "active"
+                ? row.source === "webhook" ? translateUi("Runs on webhook events") : row.next_run_at
+                  ? formatAutomationTime(row.next_run_at, settings.data?.timezone ?? browserTimezone())
+                  : translateUi("No run scheduled")
+                : translateUi("Paused")}
+            </span>
+          </Link>
+        </GroupedRow>
+      ))}
+      <GroupedRow search={{ id: "manage-automations", title: `${translateUi("Manage automations (")}${rows.length})`, breadcrumb: translateUi("Overview") + " › " + translateUi("Automations") }} asChild interactive>
         <Link to="/assistant/automations" search={{ agent: agentId }}>
           <span className="flex-1">{translateUi("Manage automations (")}{rows.length})</span>
           <ChevronRight
@@ -64,7 +74,6 @@ export function AgentAutomations({ agentId }: { readonly agentId: string }) {
   );
 }
 
-/** Shared saved status and destination for global and per-agent lists. */
 export function AutomationRow({ row, timezone, agentId }: { readonly row: TriggerResponse; readonly timezone?: string | null; readonly agentId?: string }) {
   useUiTranslation();
   return <GroupedRow search={{ id: `automation-${row.id}`, title: row.label, breadcrumb: "Overview › Automations", keywords: `${row.source} ${row.status}` }} asChild interactive>

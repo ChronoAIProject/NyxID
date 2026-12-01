@@ -1,4 +1,6 @@
 use super::*;
+use crate::services::catalog_credential_record_service as catalog_record;
+use crate::services::credential_record_service as key_record;
 use crate::{
     models::{
         downstream_service::{PlatformKeyAudience, PlatformKeyConfig, ServiceInference},
@@ -34,6 +36,7 @@ async fn optional_provider_header_reaches_utility_inference_after_listing() {
     service.auth_key_name.clear();
     service.platform_key = None;
     service.credential_encrypted.clear();
+    service.secret_context_versions.clear();
     state
         .db
         .collection::<DownstreamService>(COLLECTION_NAME)
@@ -139,6 +142,19 @@ async fn optional_provider_header_reaches_utility_inference_after_listing() {
     state.db.drop().await.unwrap();
 }
 
+pub(crate) async fn set_platform_credential(state: &AppState, service: &mut DownstreamService) {
+    service.credential_encrypted = catalog_record::encrypt(
+        &state.encryption_keys,
+        &service.id,
+        catalog_record::owner(service).unwrap(),
+        PLATFORM.as_bytes(),
+    )
+    .await
+    .unwrap();
+    service.secret_context_versions =
+        catalog_record::initial_versions(&state.encryption_keys, true);
+}
+
 pub(crate) async fn fixture(
     protocol: InferenceWireProtocol,
 ) -> (AppState, DownstreamService, MockServer) {
@@ -157,11 +173,7 @@ pub(crate) async fn fixture(
     service.auth_method = "bearer".into();
     service.auth_key_name = "Authorization".into();
     service.requires_user_credential = false;
-    service.credential_encrypted = state
-        .encryption_keys
-        .encrypt(PLATFORM.as_bytes())
-        .await
-        .unwrap();
+    set_platform_credential(&state, &mut service).await;
     service.platform_key = Some(PlatformKeyConfig {
         purpose: Default::default(),
         enabled: true,
@@ -242,9 +254,25 @@ async fn completion(
 
 async fn binding(state: &AppState, service: &DownstreamService, owner: &str, binding: &str) {
     let now = bson::DateTime::now();
-    let key = state.encryption_keys.encrypt(OWN.as_bytes()).await.unwrap();
+    let key = key_record::encrypt(
+        &state.encryption_keys,
+        crate::models::user_api_key::COLLECTION_NAME,
+        "oneshot-key",
+        owner,
+        "credential_encrypted",
+        OWN.as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut versions = Default::default();
+    key_record::mark_version(
+        &mut versions,
+        &state.encryption_keys,
+        "credential_encrypted",
+    );
     state.db.collection::<Document>("user_api_keys").insert_one(doc! {
-        "_id":"oneshot-key","user_id":owner,"label":"Inference", "credential_type":"bearer",
+        "_id":"oneshot-key","user_id":owner,
+        "secret_context_versions": bson::to_bson(&versions).unwrap(),"label":"Inference", "credential_type":"bearer",
         "credential_encrypted":bson::Binary{ subtype:bson::spec::BinarySubtype::Generic, bytes:key },
         "status":"active","created_at":now,"updated_at":now,
     }).await.unwrap();
@@ -304,6 +332,11 @@ async fn outbound_contract(protocol: InferenceWireProtocol) {
     );
     let requests = mock.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.headers["accept-encoding"] == "identity")
+    );
     let call = &requests[1];
     let body: Value = call.body_json().unwrap();
     assert_eq!(
@@ -591,42 +624,84 @@ async fn assistant_oneshot_never_uses_org_fallback_even_with_live_membership() {
 
 #[tokio::test]
 async fn assistant_oneshot_timeout_cancels_without_retry_and_settles_meter() {
-    let (mut state, service, mock) = fixture(InferenceWireProtocol::OpenaiResponses).await;
-    billed(&mut state, &service).await;
-    completion(
-        &mock,
-        InferenceWireProtocol::OpenaiResponses,
-        "Too late",
-        Duration::from_secs(30),
+    async fn watchdog<T>(phase: &str, work: impl Future<Output = T>) -> T {
+        const WATCHDOG: Duration = Duration::from_secs(30);
+        tokio::select! {
+            result = work => result,
+            () = futures_timer::Delay::new(WATCHDOG) => panic!("one-shot {phase} exceeded {WATCHDOG:?}"),
+        }
+    }
+
+    let (state, mock) = watchdog("billed fixture setup", async {
+        let (mut state, service, mock) = fixture(InferenceWireProtocol::OpenaiResponses).await;
+        billed(&mut state, &service).await;
+        completion(
+            &mock,
+            InferenceWireProtocol::OpenaiResponses,
+            "Too late",
+            Duration::from_secs(120),
+        )
+        .await;
+        (state, mock)
+    })
+    .await;
+
+    let bounds = TextLimits {
+        timeout: Duration::from_secs(10),
+        ..limits()
+    };
+    let mut inference = Box::pin(one_shot_text(&state, ACTOR, "Summarize", "Data", bounds));
+    let dispatch_and_expire = crate::test_utils::with_manual_clock(async {
+        let dispatched = async {
+            loop {
+                if mock
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|request| request.url.path() == "/responses")
+                {
+                    break;
+                }
+                // Billing can need its 10 ms ledger batch timer to admit the POST.
+                // Pace the clock so 30 s of real I/O costs at most 1.5 s of the
+                // 3 s model-list deadline.
+                futures_timer::Delay::new(Duration::from_millis(100)).await;
+                tokio::time::advance(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut inference => panic!("inference finished before the provider received /responses"),
+            () = dispatched => {}
+        }
+        tokio::time::advance(bounds.timeout + Duration::from_millis(1)).await;
+    });
+    watchdog(
+        "provider dispatch and deadline advance",
+        dispatch_and_expire,
     )
     .await;
-    let mut bounds = limits();
-    // The deadline includes model discovery and real database admission.
-    // Leave those steps enough time under parallel suite load so the test
-    // exercises cancellation of a dispatched inference, not admission.
-    bounds.timeout = Duration::from_secs(10);
-    let start = std::time::Instant::now();
     assert!(
-        one_shot_text(&state, ACTOR, "Summarize", "Data", bounds)
+        tokio::time::timeout(Duration::from_secs(2), inference)
             .await
+            .expect("one-shot cancellation watchdog expired after the overall deadline")
             .is_none()
     );
-    assert!(
-        start.elapsed() < Duration::from_secs(20),
-        "The 10 s deadline must cancel before the 30 s vendor response"
-    );
-    let requests = mock.received_requests().await.unwrap();
+
+    let rows = crate::services::channel_x_tests::billing::settled(&state).await;
+    assert_eq!(rows.len(), 2, "expected both usage meters to settle");
+    for metric in [BillingMetric::Requests, BillingMetric::Tokens] {
+        assert!(
+            rows.iter().any(|row| row.metric == metric
+                && row.status == crate::models::usage_meter::UsageStatus::Finalized),
+            "expected a finalized {metric:?} meter"
+        );
+    }
+    let requests = watchdog("final provider request log", mock.received_requests())
+        .await
+        .unwrap();
     let paths: Vec<_> = requests.iter().map(|r| r.url.path()).collect();
     assert_eq!(paths, ["/models", "/responses"]);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let rows = crate::services::channel_x_tests::billing::settled(&state).await;
-        if rows.len() == 2 {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
 }
 
 #[tokio::test]
@@ -658,12 +733,16 @@ async fn assistant_oneshot_model_cache_skips_discovery_but_resolves_credentials_
             .is_some()
     );
     let rotated = "rotated-platform-credential";
-    let encrypted = state
-        .encryption_keys
-        .encrypt(rotated.as_bytes())
-        .await
-        .unwrap();
+    let encrypted = catalog_record::encrypt(
+        &state.encryption_keys,
+        &service.id,
+        catalog_record::owner(&service).unwrap(),
+        rotated.as_bytes(),
+    )
+    .await
+    .unwrap();
     state.db.collection::<Document>(COLLECTION_NAME).update_one(doc! {"_id":&service.id}, doc! {"$set":{
+        "secret_context_versions": catalog_record::version_update(&state.encryption_keys, true).unwrap(),
         "credential_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic, bytes:encrypted},
     }}).await.unwrap();
     assert!(
@@ -886,7 +965,7 @@ pub(crate) async fn utility_fixture() -> (AppState, DownstreamService, MockServe
     Mock::given(method("GET"))
         .and(path("/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[
-            {"id":"gpt-6-luna"},{"id":"gpt-4.1-mini"},{"id":"gpt-4o-mini"},{"id":"gpt-4.1"}]})))
+            {"id":"gpt-6.2-sol"},{"id":"gpt-4.1-mini"},{"id":"gpt-4o-mini"},{"id":"gpt-4.1"}]})))
         .with_priority(2)
         .mount(&mock)
         .await;
@@ -897,6 +976,7 @@ async fn other_service(state: &AppState, original: &DownstreamService) -> MockSe
     let mock = MockServer::start().await;
     let mut service = original.clone();
     service.id = uuid::Uuid::new_v4().to_string();
+    set_platform_credential(state, &mut service).await;
     service.slug = "zz-personal-fallback".into();
     service.base_url = mock.uri();
     state
@@ -926,7 +1006,7 @@ pub(crate) async fn utility_completion(mock: &MockServer) {
     Mock::given(method("POST")).and(path("/chat/completions"))
         .respond_with(|request: &wiremock::Request| {
             let body: Value = request.body_json().unwrap();
-            if body["model"] != "gpt-6-luna" || body["reasoning_effort"] != "none" {
+            if body["model"] != "gpt-6.2-sol" || body["reasoning_effort"] != "low" {
                 return ResponseTemplate::new(400);
             }
             if body["max_completion_tokens"].as_u64().unwrap_or(0) < 1024 {
@@ -1116,7 +1196,7 @@ async fn assistant_oneshot_utility_400_falls_back_without_charging_refused_gener
     let other = other_service(&state, &service).await;
     Mock::given(method("POST"))
         .and(wiremock::matchers::body_partial_json(
-            json!({"model":"gpt-6-luna"}),
+            json!({"model":"gpt-6.2-sol"}),
         ))
         .respond_with(ResponseTemplate::new(400))
         .expect(1)

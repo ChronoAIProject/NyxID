@@ -2,21 +2,13 @@ import { sectionNavigation } from "./section-navigation";
 import { describe, expect, it } from "vitest";
 import { ACCOUNT_SETTINGS_SECTIONS, accountSettingsSections } from "./account-settings-sections";
 import { BILLING_SECTIONS } from "./billing-sections";
-import {
-  AGENT_DETAILS_SECTIONS,
-  agentDetailsSections,
-  agentDetailsAvailability,
-} from "./assistant/agent-details-sections";
 import { parseAccountPanelSearch, validateSettingsSearch } from "./assistant/account-panel-search";
-import { parseAssistantSearch } from "./assistant/search";
 import { parseNyxBotSettingsSection } from "./assistant/nyxbot-settings-sections";
 import { billingSearchSchema } from "@/schemas/billing";
-import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
 
 for (const [name, sections] of [
   ["account", ACCOUNT_SETTINGS_SECTIONS],
   ["billing", BILLING_SECTIONS],
-  ["agent", AGENT_DETAILS_SECTIONS],
 ] as const) {
   const paths = sectionNavigation(sections as readonly string[]);
   describe(`${name} section paths`, () => {
@@ -63,8 +55,6 @@ it("round-trips the old ids and new slash paths without consuming unrelated URL 
     });
     expect(validateSettingsSearch({ tab })).toEqual({ tab });
   }
-  for (const details of AGENT_DETAILS_SECTIONS)
-    expect(parseAssistantSearch({ agent: "a", details })).toEqual({ agent: "a", details });
   for (const section of BILLING_SECTIONS) {
     const tab = section.split("/")[0];
     const filters = { tab, section, period: "7d", services: ["service"], action: "topup" };
@@ -89,24 +79,6 @@ it("round-trips the old ids and new slash paths without consuming unrelated URL 
   }
 });
 
-it("matches feature, ownership and read-only availability for agent search and navigation", () => {
-  const agent = {
-    kind: "specialist",
-    owner_kind: "person",
-    status: "idle",
-    services: [],
-    can_maintain: true,
-  } as unknown as AssistantAgent;
-  const options = { orgChannels: false, voice: false, learning: false, owner: "owner" };
-  expect(agentDetailsSections.available("grants/machines", agentDetailsAvailability({ ...agent, share_role: "user" }, options))).toBe("grants");
-  expect(agentDetailsAvailability({ ...agent, share_role: "user" }, options)["overview/voice"]).toBe(false);
-  expect(
-    agentDetailsAvailability(
-      { ...agent, owner_kind: "org", status: "destroyed" },
-      { ...options, voice: true, orgChannels: true },
-    ).channels,
-  ).toBe(false);
-});
 
 it.each([
   [
@@ -128,46 +100,6 @@ it.each([
     "nyxbot",
     "automations/budgets",
     "automations"
-  ],
-  [
-    "agent",
-    "overview/access",
-    "overview"
-  ],
-  [
-    "agent",
-    "overview/chat",
-    "overview"
-  ],
-  [
-    "agent",
-    "overview/ownership",
-    "overview"
-  ],
-  [
-    "agent",
-    "grants/operations",
-    "grants"
-  ],
-  [
-    "agent",
-    "grants/guests",
-    "grants"
-  ],
-  [
-    "agent",
-    "grants/voice",
-    "grants"
-  ],
-  [
-    "agent",
-    "skills/installed",
-    "skills"
-  ],
-  [
-    "agent",
-    "skills/learning",
-    "skills"
   ],
   [
     "settings",
@@ -276,8 +208,7 @@ it.each([
   } else if (surface === "settings") {
     expect(accountSettingsSections.normalize(validateSettingsSearch({ tab: removed }).tab)).toBe(expected);
     expect(parseAccountPanelSearch({ panel: "settings", panelTab: removed }).panelTab).toBe(expected);
-  } else if (surface === "agent") {
-    expect(parseAssistantSearch({ agent: "a", details: removed }).details).toBe(expected);
+
   } else {
     const tab = removed.split("/")[0];
     expect(billingSearchSchema.parse({ tab, section: removed }).section).toBe(expected);

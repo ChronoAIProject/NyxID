@@ -94,7 +94,7 @@ pub fn description(name: &str) -> String {
     match name {
         "list_cma_resources" => "Read the personal allocation of Sandboxes created through NyxID and their live Agent facts with bounded pagination. Returns a fresh new_creation_idempotency_key: copy it into Idempotency-Key for one NEW creation intent; never replace an existing creation's key during confirmation or recovery. This does not allocate, reserve or select an Agent; Agents can share an environment and context across chats. Read nyxid__cma_guide first.",
         "cma_save_attachment" => "Copy an original attachment from this conversation to a path relative to the CMA filesystem API root /home/. Returns path, absolute_path, size and SHA256. Use the returned absolute_path in Agent commands regardless of the Agent's working directory. A different existing file is not overwritten. Requires the current CMA grant and action policy. Read nyxid__cma_guide first.",
-        "cma_guide" => "Read the built-in CMA Worker Guide for cloud environments, cloud assistants, or shared desktops (云端环境、云端助手、共享桌面、带共享桌面的环境), including requests to only create an assistant without running tasks. These resources use CMA. Read this guide before using CMA. Returns versioned local instructions only; it does not query, select, allocate or change resources.",
+        "cma_guide" => "Read the CMA Worker Guide to check whether an authorized cloud worker can make a short video from images, add captions or subtitles, and export an MP4 (你能做视频吗、制作短视频、图片加字幕、导出 MP4). Also read it for cloud environments, cloud assistants, or shared desktops (云端环境、云端助手、共享桌面、带共享桌面的环境), including creating an assistant without running a task. Read before using CMA. Reading the guide returns local instructions only.",
         _ => "",
     }.into()
 }
@@ -319,7 +319,8 @@ pub(crate) async fn watch_scope(
     if current.is_none() {
         return Err(refused());
     }
-    let mut chat = acks::for_key(db, &watch.user_id, Some(&watch.api_key_id))
+    let key = super::key_service::get_api_key(db, &watch.user_id, &watch.api_key_id).await?;
+    let mut chat = acks::chat_for_authenticated_key(db, &key, None)
         .await?
         .ok_or_else(refused)?;
     if chat.conversation_id != watch.conversation_id || chat.agent_id != watch.agent_id {
@@ -343,7 +344,6 @@ pub(crate) async fn watch_scope(
     }
     // Restore the original key/watch lineage. Legacy descendants are explicitly
     // excluded from fresh task enrollment by this existing authentication path.
-    let key = super::key_service::get_api_key(db, &watch.user_id, &watch.api_key_id).await?;
     let auth = Box::pin(crate::mw::auth::api_key_auth_user_for_watch(
         db, &key, watch,
     ))
@@ -651,6 +651,12 @@ mod tests {
         assert_eq!(
             guide_result(),
             json!({"contract_version":1,"guide":include_str!("../../../docs/assistant/CMA_WORKER_GUIDE.md")})
+        );
+        let text = guide_result().to_string();
+        let wire = json!({"content":[{"type":"text","text":text}],"isError":false});
+        assert!(
+            wire.to_string().len() <= 10_000,
+            "guide must survive the model result limit"
         );
         assert!(super::super::assistant_account_tools::read_only(
             "cma_guide"

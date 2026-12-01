@@ -40,7 +40,7 @@ pub(super) async fn upstream_capabilities(
     let Ok(authority) = crate::services::assistant_nyxagent_runtime::owner_context(row) else {
         return Value::Null;
     };
-    let egress = http_egress(state.clone(), auth.clone());
+    let egress = turn_http_egress(row, state.clone(), auth.clone());
     crate::services::assistant_nyxagent_runtime::upstream_capabilities(
         state,
         egress.as_ref(),
@@ -60,7 +60,7 @@ pub async fn capabilities(
     super::super::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
-    let row = engine::get(&state.db, &owner, &id).await?;
+    let row = engine::get_public(&state.db, &owner, &id).await?;
     if row.guest_turn
         || row.group_id.is_some()
         || row.voice_parent_conversation_id.is_some()
@@ -175,7 +175,7 @@ pub async fn steer(
     super::super::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
-    let row = engine::get(&state.db, &owner, &id).await?;
+    let row = engine::get_public(&state.db, &owner, &id).await?;
     let policy = request.extensions().get::<BillingRoutePolicy>().copied();
     let Ok(bytes) = axum::body::to_bytes(request.into_body(), engine::MAX_REQUEST_BYTES).await
     else {
@@ -199,7 +199,12 @@ pub async fn steer(
     else {
         return Ok(refusal("steer_unavailable"));
     };
-    let cap = upstream_capabilities(&state, &auth, &row, &credential, policy).await;
+    let cap = steering::OwnerControl::Capabilities
+        .send(
+            &owner,
+            upstream_capabilities(&state, &auth, &row, &credential, policy),
+        )
+        .await;
     let Some(cap) = steer_capability(&cap) else {
         return Err(AppError::AssistantTurnActive);
     };
@@ -236,18 +241,23 @@ pub async fn steer(
         ("refused", Some(code), refusal(code).status().as_u16())
     } else {
         let call = async {
-            let response = Box::pin(proxy(
-                &state,
-                &auth,
-                &credential,
-                "POST",
-                &format!("v1/conversations/{}/steer", receipt.session_id),
-                Some(json!({"input":body.text,"expected_response_id":receipt.response_id})),
-                Some(&body.client_request_id),
-                policy,
-            ))
-            .await
-            .ok()?;
+            let path = format!("v1/conversations/{}/steer", receipt.session_id);
+            let response = steering::OwnerControl::Guidance(receipt)
+                .send(
+                    &owner,
+                    Box::pin(proxy(
+                        &state,
+                        &auth,
+                        &credential,
+                        "POST",
+                        &path,
+                        Some(json!({"input":body.text,"expected_response_id":receipt.response_id})),
+                        Some(&body.client_request_id),
+                        policy,
+                    )),
+                )
+                .await
+                .ok()?;
             let status = response.status().as_u16();
             let bytes = axum::body::to_bytes(response.into_body(), 16384)
                 .await

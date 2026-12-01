@@ -1014,11 +1014,20 @@ pub async fn safety_pause(
             stop_in_session(&db_owned,billing.as_deref(),session,&machine,false).await?;
             db_owned.collection::<Document>(crate::models::node::COLLECTION_NAME).update_one(doc! {"_id":&machine.node_id},doc! {"$set":{"is_active":false,"status":"offline","connection_owner":bson::Bson::Null},"$inc":{"machine_authority_admission_fence":1_i64}}).session(&mut *session).await?;
             if let Some(prior)=&machine.active_operation_id {
-                db_owned.collection::<Document>(OPERATIONS).update_one(doc! {"_id":prior,"terminal_at":bson::Bson::Null},doc! {"$set":{"state":"failed","error_code":&reason,"terminal_at":bson::DateTime::from_chrono(now),"updated_at":bson::DateTime::from_chrono(now)}}).session(&mut *session).await?;
+                let changed = db_owned.collection::<Document>(OPERATIONS).update_one(
+                    doc! {"_id":prior,"terminal_at":bson::Bson::Null},
+                    doc! {"$set":{"state":"failed","error_code":&reason,"terminal_at":bson::DateTime::from_chrono(now),
+                        "next_attempt_at":bson::Bson::Null,"updated_at":bson::DateTime::from_chrono(now)}}
+                ).session(&mut *session).await?;
+                if matches!(reason.as_str(),"create_cancelled" | "create_quota_exceeded" | "create_capacity_unavailable" | "create_retry_limit_reached")
+                    && changed.matched_count != 1
+                {
+                    return Err(AppError::Conflict("machine_create_already_finished".into()));
+                }
             }
             let op=MachineOperation{id:operation_id.clone(),owner_id:machine.owner_id.clone(),machine_id:Some(machine.node_id.clone()),action:LifecycleAction::Pause,
                 idempotency_key_hash:format!("system:{}:{}",reason,machine.revision),request_digest:format!("{}:{}",reason,machine.revision),expected_revision:Some(machine.revision),desired_runtime_generation:Some(machine.runtime_generation),
-                state:OperationState::Accepted,cleanup_state:CleanupState::Pending,effect_id:Some(effect_id.clone()),error_code:Some(reason.clone()),error_message:None,evidence_digest:None,retry_count:0,delete_retry:None,next_attempt_at:Some(now),deadline_at:Some(now+Duration::hours(24)),created_at:now,updated_at:now,terminal_at:None};
+                state:OperationState::Accepted,cleanup_state:CleanupState::Pending,effect_id:Some(effect_id.clone()),error_code:Some(reason.clone()),error_message:None,evidence_digest:None,retry_count:0,delete_retry:None,create_refusal:None,create_observation_until:None,next_attempt_at:Some(now),deadline_at:Some(now+Duration::hours(24)),created_at:now,updated_at:now,terminal_at:None};
             let effect=MachineEffectOutbox{id:effect_id.clone(),operation_id:operation_id.clone(),machine_id:machine.node_id.clone(),owner_id:machine.owner_id.clone(),kind:EffectKind::SuspendSandbox,effect_digest:format!("{}:{}",reason,machine.revision),namespace:machine.sandbox_namespace.clone(),sandbox_name:machine.sandbox_name.clone(),desired_mode:"suspended".into(),state:EffectState::Pending,attempts:0,claim_id:None,undispatched_claim_id:None,claimed_until:None,last_error:None,available_at:Some(now),submission:None,created_at:now,updated_at:now};
             db_owned.collection::<MachineOperation>(OPERATIONS).insert_one(op).session(&mut *session).await?;
             db_owned.collection::<MachineEffectOutbox>(OUTBOX).insert_one(effect).session(&mut *session).await?;
@@ -1222,14 +1231,44 @@ pub async fn recover_existing(db: &Database, billing: Arc<BillingService>) -> Ap
     Ok(())
 }
 
+/// The accepted deadline also governs legacy rows without a saved deadline.
+pub(super) fn expansion_stop_reason(
+    machine: &ManagedMachine,
+    operation: &crate::models::remote_machine_operation::MachineOperation,
+    now: DateTime<Utc>,
+) -> Option<&'static str> {
+    use super::remote_machine_create_recovery as create;
+    use crate::models::remote_machine_operation::LifecycleAction;
+    if operation.terminal_at.is_some() {
+        return None;
+    }
+    if create::pending(machine, operation) {
+        return create::stop_reason(machine, operation, now);
+    }
+    let expansion = matches!(
+        operation.action,
+        LifecycleAction::Create
+            | LifecycleAction::Resume
+            | LifecycleAction::Rekey
+            | LifecycleAction::Reconcile
+    );
+    let overdue = operation
+        .deadline_at
+        .unwrap_or(operation.created_at + Duration::minutes(15))
+        <= now;
+    (expansion
+        && overdue
+        && !(operation.action == LifecycleAction::Create
+            && machine.resource_state == ResourceState::Ready))
+        .then_some("expansion_deadline_exceeded")
+}
+
 /// Local authority safety survives missing or broken platform configuration.
 /// It can stop admission and settle a proven never-submitted generation, but
 /// never infers physical stop for work whose API intent may have been sent.
 pub async fn maintain_local_safety(db: &Database, billing: Arc<BillingService>) -> AppResult<()> {
     lifecycle::suspend_ineligible_with_billing(db, Some(billing.clone())).await?;
-    use crate::models::remote_machine_operation::{
-        COLLECTION_NAME as OPS, LifecycleAction, MachineOperation,
-    };
+    use crate::models::remote_machine_operation::{COLLECTION_NAME as OPS, MachineOperation};
     use futures::TryStreamExt;
     let machines:Vec<ManagedMachine>=db.collection(MACHINES)
         .find(doc!{"resource_state":{"$in":["provisioning","ready","degraded","resuming","reconciling","stopping","deleting"]}})
@@ -1254,20 +1293,8 @@ pub async fn maintain_local_safety(db: &Database, billing: Arc<BillingService>) 
                 .collection::<MachineOperation>(OPS)
                 .find_one(doc! {"_id":id})
                 .await?
-            && operation.terminal_at.is_none()
-            && matches!(
-                operation.action,
-                LifecycleAction::Create
-                    | LifecycleAction::Resume
-                    | LifecycleAction::Rekey
-                    | LifecycleAction::Reconcile
-            )
-            && operation
-                .deadline_at
-                .unwrap_or(operation.created_at + Duration::minutes(15))
-                <= now
         {
-            reason = Some("expansion_deadline_exceeded");
+            reason = expansion_stop_reason(&machine, &operation, now).or(reason);
         }
         if let Some(reason) = reason {
             safety_pause(db, Some(billing.clone()), &machine, reason).await?;

@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "@/lib/api-client";
+import { api, ApiError } from "@/lib/api-client";
 import { AuthFlow } from "./auth-flow";
 
 const {
@@ -253,6 +253,34 @@ describe("AuthFlow — login", () => {
     expect(mockNavigate).not.toHaveBeenCalled();
   });
 
+  it("shows a clean wrong-password message for the server's authentication_failed response", async () => {
+    // Exact shape the backend returns for a wrong email or password.
+    loginFn.mockRejectedValue(
+      new ApiError(401, {
+        error: "authentication_failed",
+        error_code: 2000,
+        message: "Authentication failed: Invalid email or password",
+      }),
+    );
+    const user = userEvent.setup();
+    render(<AuthFlow initialPanel={0} />);
+
+    await fillLoginAndSubmit(user);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /^Invalid email or password$/,
+    );
+    expect(screen.queryByText(/Authentication failed:/)).not.toBeInTheDocument();
+    expect(mockNavigate).not.toHaveBeenCalled();
+  });
+
+  it.each(["Invalid MFA code", "This account uses social login. Please sign in with your social provider.", "Password authentication is unavailable", "Authentication changed; sign in again", "Unknown server authentication detail"])("P2-3 sign-in preserves code2000 detail: %s", async (message) => {
+    loginFn.mockRejectedValue(new ApiError(401,{error:"authentication_failed",error_code:2000,message:`Authentication failed: ${message}`}));
+    const user=userEvent.setup();render(<AuthFlow initialPanel={0}/>);await fillLoginAndSubmit(user);
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(screen.queryByText(/Authentication failed:/)).not.toBeInTheDocument();
+  });
+
   it("does not navigate when the login response signals MFA is required", async () => {
     loginFn.mockResolvedValue({ mfaRequired: true });
     const user = userEvent.setup();
@@ -270,6 +298,11 @@ describe("AuthFlow — login", () => {
     expect(screen.getByTestId("social-error")).toHaveTextContent(
       /already linked elsewhere/i,
     );
+  });
+
+  it("explains how to share a verified email after a provider refusal", () => {
+    render(<AuthFlow initialPanel={0} socialError="social_auth_no_email" />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Verify an email address in your provider settings");
   });
 
   it("falls back to a generic message for an unknown social-auth error", () => {
@@ -327,6 +360,57 @@ describe("AuthFlow — login", () => {
 });
 
 describe("AuthFlow — register", () => {
+  it.each(["GitHub", "Google"])("sends the entered invite in the %s registration body", async (provider) => {
+    const url = "https://provider.example/authorize?state=opaque";
+    const post = vi.spyOn(api, "post").mockResolvedValue({ authorization_url: url });
+    try {
+      const user = userEvent.setup();
+      render(<AuthFlow initialPanel={1} returnTo="/assistant" />);
+      await user.type(screen.getByPlaceholderText("NYX-XXXXXXXX"), "nyx-abcd1234");
+      await user.click(screen.getByRole("button", { name: `Continue with ${provider}` }));
+      expect(post).toHaveBeenCalledWith(`/auth/social/${provider.toLowerCase()}`, {
+        invite_code: "NYX-ABCD1234", return_to: "/assistant",
+      });
+      expect(mockOpenExternal).toHaveBeenCalledWith(url);
+    } finally {
+      post.mockRestore();
+    }
+  });
+
+  it.each([404, 405])("falls back to the legacy invite URL when POST returns %i", async (status) => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, { status }));
+    try {
+      const user = userEvent.setup();
+      const returnTo = "/oauth/authorize?client_id=app&state=resume";
+      render(<AuthFlow initialPanel={1} initialInviteCode="nyx-abcd1234" returnTo={returnTo} />);
+      await user.click(screen.getByRole("button", { name: "Continue with GitHub" }));
+
+      const expectedUrl = `${window.location.origin}/api/v1/auth/social/github?return_to=${encodeURIComponent(returnTo)}&invite_code=NYX-ABCD1234`;
+      await waitFor(() => expect(mockOpenExternal).toHaveBeenCalledExactlyOnceWith(expectedUrl));
+      expect(fetch).toHaveBeenCalledWith(
+        "/api/v1/auth/social/github",
+        expect.objectContaining({ method: "POST" }),
+      );
+      expect(toastFns.error).not.toHaveBeenCalled();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it("shows the sign-in error when the registration POST returns 503", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, { status: 503 }));
+    try {
+      const user = userEvent.setup();
+      render(<AuthFlow initialPanel={1} initialInviteCode="NYX-ABCD1234" />);
+      await user.click(screen.getByRole("button", { name: "Continue with GitHub" }));
+
+      await waitFor(() => expect(toastFns.error).toHaveBeenCalledWith("Social sign-in failed. Please try again."));
+      expect(mockOpenExternal).not.toHaveBeenCalled();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   it("allows email registration without a code when the flag is disabled", async () => {
     config.value = {
       invite_code_required: false,

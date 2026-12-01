@@ -1,5 +1,7 @@
 # Remote Nyx Machine MVP：Agent Sandbox 托管方案
 
+> **Status:** Historical — design record with layered amendments; parts no longer match the code. Current spec: [Remote Machine source recovery and owner read contracts](REMOTE_NYX_MACHINE_FINAL_READ_CONTRACTS.md).
+
 ## Backend Kubernetes credentials (2026-10-15 scoped goal and acceptance)
 
 Add explicitly selected Google metadata access-token authentication for trusted
@@ -34,7 +36,7 @@ receives them. Existing untrusted metadata/private-network restrictions remain.
 | M3 actual consumers | Sandbox API and workload verifier use Bearer, including separately reconstructed production factories sharing one cache; TLS/CA and selected-mode readiness |
 | M4 bootstrap boundary | Original Pod-bound Kubernetes token stays in TokenReview with audience `nyxid-remote-machine-v1`; Google token is only Kubernetes request authorization; UID/owner/generation/epoch/fence checks remain |
 | M5 disclosure and regression | Redacted diagnostics; existing metadata restrictions and relevant native lifecycle/bootstrap regression tests; identify real Rust paths versus HTTP/TLS doubles |
-| M6 environment pending | Verify actual Google `chrono-nyxid` principal, target Kubernetes permissions, API reachability and CA in target environment; existing `nyxid-machine-manager` Kubernetes ServiceAccount RBAC is not evidence of Google-principal authorization |
+| M6 environment pending | Verify the principal of the backend's Google service account, target Kubernetes permissions, API reachability and CA in target environment; existing `nyxid-machine-manager` Kubernetes ServiceAccount RBAC is not evidence of Google-principal authorization |
 
 Update these goal/MVP/acceptance contracts before implementation source. Local
 fixtures do not establish real metadata identity or GKE permissions. This task
@@ -49,7 +51,7 @@ The sole rollout key is `experimental:remote-machines`, default **false** in pro
 
 | Operation | Flag requirement | Existing authority and safety |
 |---|---|---|
-| Hosted setup fourth choice/list create entry; direct hosted form | Current authenticated person's flag ON; absent/loading/OFF fail closed | Keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
+| Managed by NyxID option in Add a machine and direct hosted form | Current authenticated person's flag ON; absent/loading/OFF fail closed | Keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
 | `POST /api/v1/remote-machine-quotes`, `POST /api/v1/remote-machines` | Personal actor ON before quote/funding/resource effects, including retries | First-party human, personal-owner and existing profile/consent/idempotency checks remain |
 | User Resume or Rekey, dedicated and generic action routes | Personal actor ON before platform, replay, funding or outbox effects | Rekey can restore a paused runtime, so it shares this admission gate; re-enabling preserves exact replay |
 | Runtime-rate stage/resync/retire writes | Personal actor ON after first-party human and platform-admin checks | Ordinary users, operators, external/delegated callers and API keys gain no write permission |
@@ -127,9 +129,9 @@ npm --prefix frontend test -- --run remote-machine use-machines machines.test.ts
 
 ## 0c. 单一当前实现（2026-10-15，实施前优先合同）
 
-owner 已确认开发阶段 v1 从未部署。本次仅收敛新增 Remote Machine 规格和政策，不保留历史规格、模板、报价、展示或迁移兼容。当前内部标识唯一为：profile `remote-machine`、产品政策 `remote-machine-mvp`、单机数据政策 `remote-machine-data`、账号删除政策 `machine-data`。字段名称不变；既有 API、签名、AAD、deadline、Billing 费率/账本协议版本不变。
+owner 已确认开发阶段 v1 从未部署。本次仅收敛新增 Remote Machine 规格和政策，不保留历史规格、模板、报价、展示或迁移兼容。当前内部标识唯一为：profile `remote-machine`、产品政策 `remote-machine-mvp`、单机数据政策 `remote-machine-data`、账号删除政策 `machine-data-provider-revocation-v2`。字段名称不变；既有 API、签名、AAD、deadline、Billing 费率/账本协议版本不变。
 
-固定 **2 vCPU、2 GiB RAM、20 GiB `/workspace`**；临时容量未声明。Commands/Files 默认启用，Browser/Computer 可选，Computer 依赖 Browser。个人/免费/付费、费用、保留、暂停保盘不收费和手动恢复政策不变。原生生命周期与平台延期边界不变；镜像入口按 0d 整理为原始普通 Machine 与包含 Heca/CMA 的完整 hosted 目标。
+固定 **2 vCPU、2 GiB RAM、20 GiB `/workspace`**；临时容量未声明。网页新建默认仅启用 Browser。API 请求省略 capabilities 时默认启用 Commands/Files。启用 Computer 需要同时启用 Browser。个人/免费/付费、费用、保留、暂停保盘不收费和手动恢复政策不变。原生生命周期与平台延期边界不变；镜像入口按 0d 整理为原始普通 Machine 与包含 Heca/CMA 的完整 hosted 目标。
 
 | 当前验收 | 必须保持的合同 | 新鲜本地证据 |
 |---|---|---|
@@ -160,8 +162,8 @@ owner 最初追加要求是在现有完整 Machine 镜像之上增加可选 Dock
 
 | 验收 | 要求与实现合同 | 当前源码验证计划 |
 |---|---|---|
-| H1 统一入口 | `/assistant/machines/new` 保留 This computer、Remote VM、Docker 的原行为，第四项 NyxID hosted。列表快捷入口导航至该页并选中 hosted；只维护一个 hosted 创建表单，不展示安装命令。 | 实际页面 DOM 测试覆盖四项、列表导航与 hosted 创建按钮；旧三项安装命令回归。 |
-| H2 创建配置 | Personal 当前登录人；name 默认 `my-remote-machine`，沿用现有 1–64 小写字母/数字/连字符校验。`capabilities` 为 shell/files/browser/computer 数组，默认 shell/files，至少一项；computer 必须同时启用 browser，取消 browser 同时取消 computer。`specialist_id` 可空，默认无分配。 | handler/service 校验、名称投影、免费/付费报价切换与失败/重试配置保留；非法能力组合、组织 owner、无权 specialist 拒绝。 |
+| H1 统一入口 | `/assistant/machines/new` 保留 This computer、Remote VM、Docker 的原行为，第四项 Managed by NyxID。列表中的唯一入口 Add a machine 导航至该页，用户在这里选择运行位置；只维护一个 hosted 创建表单，不展示安装命令。 | 实际页面 DOM 测试覆盖四项、列表导航与 hosted 创建按钮；旧三项安装命令回归。 |
+| H2 创建配置 | Personal 当前登录人；name 默认 `my-remote-machine`，沿用现有 1–64 小写字母/数字/连字符校验。`capabilities` 为 shell/files/browser/computer 数组，网页新建默认仅 browser；旧版 API 省略该字段时沿用 shell/files。至少一项；computer 必须同时启用 browser，取消 browser 同时取消 computer。`specialist_id` 可空，默认无分配。 | handler/service 校验、名称投影、免费/付费报价切换与失败/重试配置保留；非法能力组合、组织 owner、无权 specialist 拒绝。 |
 | H3 持久化及授权 | 规范化 name/capabilities/specialist_id 纳入 durable request digest。显示名独立于 UUID 和确定性 Sandbox/PVC 技术名。ManagedMachine 保存选择，Node.name 保存显示名，sealed bootstrap 携带同一能力；WSS 上报与 live admission 核对能力上限。specialist 通过现有 assignment 服务写入，失败/权限待配置明确返回，重试不得创建另一台机器。 | Mongo 创建/重放/配置冲突、Node/ManagedMachine 一致性、bootstrap 配置、实际 assignment 与 feature-flag 默认权限、拒绝与撤销测试。启用能力不自动给任何客户端授权。 |
 | H4 完整镜像 | 最终目标为 `cli/Dockerfile.machine-hosted`，复用其 Chromium/桌面/cua 安装和共享启动逻辑；保留 nyxid CLI/Node、gh、Chromium，supervisor/command/browser 身份分离。managed 模式受 bootstrap/WSS/代次/期限管理，无 CMA 控制面、额外 Agent Server 或自动升级。machine-node-only 仅有限 shell/files 构建辅助目标。 | 当前源码真实 Docker build、image identity/输入 manifest、四组件 executable/version、managed 启动；真实 Chromium/桌面/cua 功能及进程结束检查。不得以旧镜像或 mock/version-only 代替功能。 |
 | H5 固定资源与保留 | 2 vCPU、2 GiB RAM、20 GiB `/workspace`；临时容量未声明。仅 workspace 持久，HOME/tmp、浏览器配置/下载默认临时；浏览器写 workspace 必须遵循现有安全路径，不共享受保护 Node 身份。浏览器/桌面/cua 跟随整机停止/删除/期限退出。 | Docker 实际 CPU/内存限制，适用的临时挂载限制及准确说明；若本地不能强制 20 GiB PVC，明确未验证，不以普通目录冒充限额盘。记录 OOM/start failure/资源竞争，不改规格/价格/组件。 |
@@ -636,7 +638,7 @@ P2 内部按依赖推进：先定义 `ExternalPrincipalRef`、grant/索引和授
 | U3 到期与条件 | [expiry 清理与 Retain/Delete](https://github.com/kubernetes-sigs/agent-sandbox/blob/86ad94178a85aa26788077a55894cdc234c5ea6a/controllers/sandbox_controller.go#L1791-L1888) |
 | U4 卷归属与 GC 前提 | [PVC 创建/ownerReference](https://github.com/kubernetes-sigs/agent-sandbox/blob/86ad94178a85aa26788077a55894cdc234c5ea6a/controllers/sandbox_controller.go#L1714-L1789) |
 | U5 隔离责任 | [README RuntimeClass 说明](https://github.com/kubernetes-sigs/agent-sandbox/blob/86ad94178a85aa26788077a55894cdc234c5ea6a/README.md#L20) |
-| N1 Machine 现有合同 | [工具](MACHINE_NODES.md#L158)、[进程/重连/roots](MACHINE_NODES.md#L235)、[逐 job gateway](MACHINE_NODES.md#L415) |
+| N1 Machine 现有合同 | [工具](MACHINE_NODES.md#d4-tools)、[进程/重连/roots](MACHINE_NODES.md#d6-on-the-machine-node-agent)、[逐 job gateway](MACHINE_NODES.md#d14-connected-services-from-the-machine-git-sdks-scripts-clis) |
 | N2 远程客户端配置 | [Claude Code](../frontend/src/pages/settings.helpers.tsx#L92)、[Codex](../frontend/src/pages/settings.helpers.tsx#L115) |
 | N3 认证与当前 gate | [MCP 认证上下文](../backend/src/handlers/mcp_transport.rs#L431)、[owner-turn gate](../backend/src/handlers/mcp_transport.rs#L2993) |
 | N4 签名 authority | [版本/短租约/当前 chat 结构](../machine/src/authority.rs#L6) |

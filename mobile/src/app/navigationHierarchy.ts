@@ -39,6 +39,11 @@ export function openWorkspaceSheetAction<
   };
 }
 
+/** The sidebar quick action and the narrow chat header open the same scanner sheet. */
+export function openScannerSheetAction() {
+  return openWorkspaceSheetAction("DeviceLogin", { start_scanner: true });
+}
+
 /** Main pages always resolve inside the slab, including calls from account pages. */
 export function openWorkspacePageAction<
   Name extends keyof WorkspaceContentParamList,
@@ -73,6 +78,17 @@ export function workspaceSharedEntryNavigationAction<
   const existing = state.routes.find(
     (route) => route.name === "WorkspaceSheet",
   );
+  if (!existing && !state.routes.some((route) => route.name === "Workspace"))
+    return {
+      ...CommonActions.reset({
+        routes: [
+          { name: "Workspace" },
+          { name: "WorkspaceSheet", params: { screen: name, params, initial: true } },
+        ],
+        index: 1,
+      }),
+      target: state.key,
+    };
   if (!existing)
     return {
       ...StackActions.replace("WorkspaceSheet", {
@@ -143,6 +159,7 @@ export function workspaceNavigateAction<
     ? WorkspaceContentParamList[Name]
     : WorkspaceParamList["AccountSettings"],
   state?: NavigationState,
+  platform?: string,
 ) {
   if (name === "AccountSettings")
     return openWorkspaceSheetAction(
@@ -160,10 +177,17 @@ export function workspaceNavigateAction<
     params: assistantHomeParams(),
   };
   const previous = content?.routes.find((route) => route.name === name);
-  const routes =
-    name === "Assistant"
+  let routes: PartialState<NavigationState>["routes"];
+  if (name === "Notifications" && platform === "ios" && content?.routes.length) {
+    // The inbox returns to its exact caller, including a nested detail or chat.
+    const index = content.index ?? content.routes.length - 1;
+    const history = content.routes.slice(0, index + 1);
+    routes = history.at(-1)?.name === name ? history : [...history, { name }];
+  } else {
+    routes = name === "Assistant"
       ? [{ ...chat, params }]
       : [chat, { ...previous, name, params }];
+  }
   return {
     ...CommonActions.reset({
       ...state,
@@ -209,6 +233,7 @@ const contentParent = (name: string) =>
               : [
                     "AgentDetail",
                     "AgentProfileEdit",
+                    "AgentAvatarEdit",
                     "AgentCreate",
                     "AgentMachines",
                     "AgentMachineEditor",
@@ -283,7 +308,8 @@ export function withWorkspaceFallback(
 }
 
 /** Native nested pages own Back swipes; root pages expose the base sidebar. */
-export function isWorkspaceSidebarRoot(name: string | undefined) {
+export function isWorkspaceSidebarRoot(name: string | undefined, platform?: string) {
+  if (name === "Notifications") return platform !== "ios";
   return (
     !!name &&
     [
@@ -294,7 +320,6 @@ export function isWorkspaceSidebarRoot(name: string | undefined) {
       "Plugins",
       "Services",
       "Activity",
-      "Notifications",
       "WorkspaceSearch",
       "WorkspaceRecents",
     ].includes(name)

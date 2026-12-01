@@ -558,6 +558,7 @@ async fn authorize_operation(
             access.actor(),
             &selected,
             service,
+            auth.api_key_id.as_deref(),
         )
         .await?;
         let owner = &selected.user_id;
@@ -580,7 +581,9 @@ async fn authorize_operation(
             auth.api_key_id.as_deref().unwrap_or_default(),
             false,
             selected.source.as_deref() == Some("auto_provision"),
+            Some(&selected.id),
             auth.assistant_chat.as_deref(),
+            auth.api_key_id.as_deref(),
         )
         .await?;
         match outcome {

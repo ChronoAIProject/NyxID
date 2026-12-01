@@ -7,8 +7,16 @@ import { ApiError } from "@/lib/api-client";
 import { Label } from "@/components/ui/label";
 import { formatExactCredits, legacyCredits, hasCredits } from "@/lib/credits";
 import { useState } from "react";
+import { FundingLinkPanel, TransferForm } from "./billing-org-funding";
 import { ExternalLink, Plus } from "lucide-react";
-import type { BillingWalletResponse } from "@/schemas/billing";
+import {
+  DEFAULT_TOP_UP_CREDITS,
+  MAX_TOP_UP_CREDITS,
+  MIN_TOP_UP_CREDITS,
+  TOP_UP_PRESETS_USD,
+  topUpAmountSchema,
+  type BillingWalletResponse,
+} from "@/schemas/billing";
 import { ErrorBanner } from "@/components/shared/error-banner";
 import { Button, ButtonIcon } from "@/components/ui/button";
 import {
@@ -28,10 +36,8 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 
-const DEFAULT_TOP_UP_CREDITS = 100;
-const TOP_UP_PRESETS = [100, 500, 1_000, 5_000] as const;
-
 interface BillingWalletActionsProps {
+  readonly fundingOrgId?: string;
   readonly wallet: BillingWalletResponse | undefined;
   readonly loading: boolean;
   readonly unavailable: boolean;
@@ -50,6 +56,7 @@ interface BillingWalletActionsProps {
 
 /** Existing checkout and provisioning controls, shared by the balance summary. */
 export function BillingWalletActions({
+  fundingOrgId,
   wallet,
   loading,
   unavailable,
@@ -108,6 +115,7 @@ export function BillingWalletActions({
     );
   return (
     <AddCreditsDialog
+      fundingOrgId={fundingOrgId}
       billingReady={billingReady}
       pending={topUpPending}
       onTopUp={onTopUp}
@@ -165,6 +173,11 @@ export function BillingWalletBreakdown({
             )}
           />
         )}
+        {hasCredits(wallet.pending_transfers) && <BreakdownRow
+          label={translateUi("Pending transfers")}
+          hint={translateUi("Held while a contribution completes")}
+          value={formatCredits(wallet.pending_transfers ?? "0")}
+        />}
         {hasCredits(wallet.overdraft_cap ?? wallet.overdraft_cap_credits) && (
           <BreakdownRow
             label={translateUi("Overdraft")}
@@ -180,18 +193,20 @@ export function BillingWalletBreakdown({
         <span>{translateUi("Plan")}</span>
         <span className="text-foreground">{labelize(wallet.plan_kind)}</span>
       </div>
-      <p className="mt-2 type-secondary text-muted-foreground">{translateUi("Available = Balance - Reserved - Pending - Expiring.")}</p>
+      <p className="mt-2 type-secondary text-muted-foreground">{translateUi("Available = Balance - Reserved - Pending - Expiring - Pending transfers.")}</p>
     </section>
   );
 }
 
 function AddCreditsDialog({
+  fundingOrgId,
   billingReady,
   pending,
   onTopUp,
   open: controlledOpen,
   onOpenChange,
 }: {
+  readonly fundingOrgId?: string;
   readonly billingReady: boolean;
   readonly pending: boolean;
   readonly onTopUp: (amountCredits: number) => Promise<void>;
@@ -200,15 +215,13 @@ function AddCreditsDialog({
 }) {
   useUiTranslation();
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const [mode, setMode] = useState<"buy" | "transfer" | "link">("buy");
   const open = controlledOpen ?? uncontrolledOpen;
   const setOpen = (next: boolean) => {
+    if (!next) setMode("buy");
     setUncontrolledOpen(next);
     onOpenChange?.(next);
   };
-  const [credits, setCredits] = useState(String(DEFAULT_TOP_UP_CREDITS));
-  const amount = Number(credits);
-  const amountValid =
-    Number.isInteger(amount) && amount > 0 && amount <= 10_000_000;
   const trigger = (
     <Button variant="primary" disabled={!billingReady || pending}>
       <ButtonIcon variant="primary">
@@ -231,65 +244,104 @@ function AddCreditsDialog({
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>{trigger}</DialogTrigger>
       <DialogContent className="sm:max-w-[420px]">
-        <DialogHeader>
-          <DialogTitle>{translateUi(BILLING_FIELD_LABELS.addCredits)}</DialogTitle>
-          <DialogDescription>{translateUi("1 credit = 1 USD. Purchased credits expire one year after payment.")}</DialogDescription>
-        </DialogHeader>
-        <div className="space-y-4">
-          <div className="space-y-2">
-            <span className="type-row-title">{translateUi("Amount")}</span>
-            <div className="flex flex-wrap gap-2">
-              {TOP_UP_PRESETS.map((preset) => (
-                <Button
-                  key={preset}
-                  variant={amount === preset ? "secondary" : "outline"}
-                  size="sm"
-                  disabled={pending}
-                  onClick={() => setCredits(String(preset))}
-                >
-                  {formatNumber(preset)}
-                </Button>
-              ))}
-            </div>
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="topup-credits">{translateUi("Or enter an amount")}</Label>
-            <div className="flex items-center gap-3">
-              <Input
-                id="topup-credits"
-                type="number"
-                min={1}
-                max={10_000_000}
-                step={1}
-                value={credits}
-                onChange={(event) => setCredits(event.target.value)}
-                disabled={pending}
-                aria-describedby="topup-total"
-              />
-              <span
-                id="topup-total"
-                className="min-w-0 break-all type-body tabular-nums text-muted-foreground"
-              >
-                {formatUsd(amount)}
-              </span>
-            </div>
-          </div>
-          <p className="type-secondary text-muted-foreground">{translateUi("We'll hand you to Stripe to pay, then bring you back here. Credits land once the payment clears.")}</p>
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={() => setOpen(false)}>{translateUi("Cancel")}</Button>
-          <Button
-            variant="primary"
-            disabled={!billingReady || !amountValid || pending}
-            isLoading={pending}
-            onClick={() => void onTopUp(amount)}
-          >
-            <ButtonIcon variant="primary">
-              <ExternalLink className="h-3 w-3" />
-            </ButtonIcon>{translateUi("Continue to payment")}</Button>
-        </DialogFooter>
+        {mode !== "buy" && <DialogHeader>
+          <DialogTitle>{mode === "transfer" ? translateUi("Transfer my credits") : translateUi("Link funding")}</DialogTitle>
+          <DialogDescription>{mode === "transfer" ? translateUi("Contribute available personal credits to this organization.") : translateUi("Authorize bounded automatic contributions to the organization.")}</DialogDescription>
+        </DialogHeader>}
+        {fundingOrgId && <div className="flex flex-wrap gap-2" aria-label={translateUi("Funding method")}>
+          <Button size="sm" variant={mode === "buy" ? "secondary" : "outline"} onClick={() => setMode("buy")}>{translateUi("Buy credits")}</Button>
+          <Button size="sm" variant={mode === "transfer" ? "secondary" : "outline"} onClick={() => setMode("transfer")}>{translateUi("Transfer my credits")}</Button>
+          <Button size="sm" variant={mode === "link" ? "secondary" : "outline"} onClick={() => setMode("link")}>{translateUi("Link funding")}</Button>
+        </div>}
+        {fundingOrgId && mode === "transfer" && <TransferForm orgId={fundingOrgId} onClose={() => setOpen(false)} />}
+        {fundingOrgId && mode === "link" && <FundingLinkPanel orgId={fundingOrgId} />}
+        {mode === "buy" && <AddCreditsForm
+          pending={pending}
+          onTopUp={onTopUp}
+          onCancel={() => setOpen(false)}
+        />}
       </DialogContent>
     </Dialog>
+  );
+}
+
+// DialogContent mounts the form on each opening, including controlled opens.
+// Submission failures keep it mounted so the amount stays editable.
+function AddCreditsForm({
+  pending,
+  onTopUp,
+  onCancel,
+}: {
+  readonly pending: boolean;
+  readonly onTopUp: (amountCredits: number) => Promise<void>;
+  readonly onCancel: () => void;
+}) {
+  useUiTranslation();
+  const [credits, setCredits] = useState(String(DEFAULT_TOP_UP_CREDITS));
+  const amount = Number(credits);
+  const amountValid = topUpAmountSchema.safeParse(amount).success;
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle>{translateUi("Add credits")}</DialogTitle>
+        <DialogDescription>{translateUi("1 credit = 1 USD. Minimum purchase: {{minimum}} credits. Purchased credits expire one year after payment.", { minimum: formatNumber(MIN_TOP_UP_CREDITS) })}</DialogDescription>
+      </DialogHeader>
+      <div className="space-y-4">
+        <div className="space-y-2">
+          <span className="type-row-title">{translateUi("Amount")}</span>
+          <div className="flex flex-wrap gap-2">
+            {TOP_UP_PRESETS_USD.map((preset) => (
+              <Button
+                key={preset}
+                variant={amount === preset ? "secondary" : "outline"}
+                aria-pressed={amount === preset}
+                size="sm"
+                disabled={pending}
+                onClick={() => setCredits(String(preset))}
+              >
+                {translateUi("US${{amount}}", { amount: formatNumber(preset) })}
+              </Button>
+            ))}
+          </div>
+        </div>
+        <div className="space-y-2">
+          <Label htmlFor="topup-credits">{translateUi("Or enter credits")}</Label>
+          <Input
+            id="topup-credits"
+            type="number"
+            min={MIN_TOP_UP_CREDITS}
+            max={MAX_TOP_UP_CREDITS}
+            step={1}
+            value={credits}
+            onChange={(event) => setCredits(event.target.value)}
+            disabled={pending}
+            aria-describedby="topup-total"
+          />
+          <p
+            id="topup-total"
+            className="min-w-0 break-all type-body tabular-nums text-muted-foreground"
+          >
+            {amountValid ? translateUi("{{quantity}} credits · Subtotal: {{amount}}", {
+              quantity: formatNumber(amount),
+              amount: formatUsd(amount),
+            }) : "—"}
+          </p>
+        </div>
+        <p className="type-secondary text-muted-foreground">{translateUi("We'll hand you to Stripe to pay, then bring you back here. Credits land once the payment clears.")}</p>
+      </div>
+      <DialogFooter>
+        <Button variant="outline" onClick={onCancel}>{translateUi("Cancel")}</Button>
+        <Button
+          variant="primary"
+          disabled={!amountValid || pending}
+          isLoading={pending}
+          onClick={() => void onTopUp(amount)}
+        >
+          <ButtonIcon variant="primary">
+            <ExternalLink className="h-3 w-3" />
+          </ButtonIcon>{translateUi("Continue to payment")}</Button>
+      </DialogFooter>
+    </>
   );
 }
 
@@ -329,6 +381,7 @@ function formatUsd(credits: number): string {
   return new Intl.NumberFormat(getFormattingLocale(), {
     style: "currency",
     currency: "USD",
+    currencyDisplay: "code",
   }).format(credits);
 }
 

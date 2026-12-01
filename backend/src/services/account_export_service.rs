@@ -115,6 +115,8 @@ fn is_free_text_field(field: &str) -> bool {
             | "response"
             | "instruction"
             | "instructions"
+            | "completion_criteria"
+            | "deliverables"
             | "memory"
             | "notes"
             | "comment"
@@ -329,6 +331,7 @@ fn safe_item(row: &Document, fields: &[&str]) -> serde_json::Value {
 /// Additional scoped views of the same source are declared separately.
 fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
     match collection {
+        "client_error_reports" => Some(("account_activity", "client_error_reports")),
         "agent_key_login_requests" => Some(("account", "agent_key_login_requests")),
         "agent_service_bindings" => Some(("account", "agent_service_bindings")),
         "billing_wallet" => Some(("billing", "wallet")),
@@ -382,6 +385,7 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         }
         "assistant_group_messages" => Some(("assistant", "assistant_group_messages")),
         "assistant_group_read_states" => Some(("assistant", "assistant_group_read_states")),
+        "assistant_group_tasks" => Some(("assistant", "assistant_group_tasks")),
         "assistant_group_requests" => Some(("assistant", "assistant_group_requests")),
         "assistant_groups" => Some(("assistant", "assistant_groups")),
         "assistant_invocation_turns" => Some(("assistant", "assistant_invocation_turns")),
@@ -430,6 +434,7 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "channel_email_receipts" => Some(("channels", "channel_email_receipts")),
         "channel_email_sends" => Some(("channels", "channel_email_sends")),
         "channel_email_subscriptions" => Some(("channels", "channel_email_subscriptions")),
+        "channel_guest_setup" => Some(("channels", "channel_guest_setup")),
         "channel_messages" => Some(("channels", "channel_messages")),
         "channel_reply_deliveries" => Some(("channels", "channel_reply_deliveries")),
         "channel_text_deliveries" => Some(("channels", "channel_text_deliveries")),
@@ -438,6 +443,7 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "connect_links" => Some(("account", "connect_links")),
         "consents" => Some(("account", "consents")),
         "credit_grants" => Some(("billing", "credit_grants")),
+        "credit_schedule_recipients" => Some(("billing", "credit_schedule_recipients")),
         "device_codes" => Some(("security", "device_codes")),
         "device_onboard_credentials" => Some(("account", "device_onboard_credentials")),
         "execution_permission_deliveries" => Some(("account", "execution_permission_deliveries")),
@@ -445,9 +451,11 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "generated_artifact_content_series" => {
             Some(("account", "generated_artifact_content_series"))
         }
+        "image_publications" => Some(("assistant", "image_publications")),
         "invite_codes" => Some(("account_activity", "invite_codes")),
         "invocation_diagnostics" => Some(("account_activity", "invocation_diagnostics")),
         "lark_base_write_photos" => Some(("account", "lark_base_write_photos")),
+        "zoho_lark_transfers" => Some(("account", "zoho_lark_transfers")),
         "lark_base_writes" => Some(("account", "lark_base_writes")),
         "login_approvals" => Some(("security", "login_approvals")),
         "login_codes" => Some(("security", "login_codes")),
@@ -610,12 +618,27 @@ const PROFILE_FIELDS: &[&str] = &[
     "profile_config.analytics.enabled",
     "profile_config.services_view",
     "profile_config.service_views",
+    "profile_config.quick_access",
     "profile_config.onboarding.ai_services_completed_at",
 ];
 const AUTHORED_GROUP_MESSAGE_FIELDS: &[&str] = &["group_id", "role", "text", "created_at"];
 
 fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecError> {
     Ok(match collection {
+        "client_error_reports" => &[
+            "received_at",
+            "expires_at",
+            "environment",
+            "severity",
+            "report.platform",
+            "report.kind",
+            "report.exception_class",
+            "report.native_signal",
+            "report.app_version",
+            "report.app_build",
+            "report.os_version",
+            "report.runtime",
+        ],
         "agent_key_login_requests" => &["approved_user_id", "status", "created_at", "expires_at"],
         "agent_service_bindings" => &["user_id", "created_at", "updated_at"],
         "api_key_credentials" => &["user_id", "kind", "is_active", "created_at", "expires_at"],
@@ -727,8 +750,42 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "role",
             "text",
             "created_at",
+            "task_proposal.id",
+            "task_proposal.assignees.id",
+            "task_proposal.assignees.name",
+            "task_proposal.reviewer.id",
+            "task_proposal.reviewer.name",
+            "task_proposal.contract.deliverables",
+            "task_proposal.contract.completion_criteria",
+            "task_proposal.contract.due_at",
+            "task_proposal.contract.timezone",
+            "task_proposal.status",
+            "task_proposal.task_id",
+            "task_proposal.created_at",
+            "task_proposal.decided_at",
         ],
         "assistant_group_read_states" => &["user_id"],
+        "assistant_group_tasks" => &[
+            "user_id",
+            "group_id",
+            "coordinator_agent_id",
+            "reviewer_agent_id",
+            "assignees.agent_id",
+            "assignees.delivery_message_id",
+            "deliverables",
+            "completion_criteria",
+            "due_at",
+            "timezone",
+            "status",
+            "source_message_id",
+            "review_message_id",
+            "terminal_message_id",
+            "terminal_actor",
+            "deadline_checked_at",
+            "deadline_disposition",
+            "created_at",
+            "updated_at",
+        ],
         "assistant_group_requests" => &["actor_user_id", "created_at"],
         "assistant_groups" => &["user_id", "name", "created_at", "updated_at"],
         "assistant_invocation_turns" => &["user_id", "conversation_id", "state", "created_at"],
@@ -857,6 +914,13 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
         "channel_email_receipts" => &["user_id", "created_at"],
         "channel_email_sends" => &["user_id", "status", "created_at", "updated_at"],
         "channel_email_subscriptions" => &["user_id", "created_at"],
+        "channel_guest_setup" => &[
+            "owner_id",
+            "revision",
+            "pending_activation",
+            "policy_revision",
+            "updated_at",
+        ],
         "channel_messages" => &[
             "user_id",
             "conversation_id",
@@ -903,6 +967,15 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "expired_at",
             "revoked_at",
         ],
+        "credit_schedule_recipients" => &[
+            "schedule_id",
+            "recipient_user_id",
+            "anchor_at",
+            "next_due_at",
+            "is_eligible",
+            "created_at",
+            "updated_at",
+        ],
         "device_codes" => &["approved_by_user_id", "status", "created_at", "expires_at"],
         "device_onboard_credentials" => &["owner_user_id", "created_at", "expires_at"],
         "encrypted_record_migration_findings" => &["collection", "category", "observed_at"],
@@ -915,6 +988,17 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "expires_at",
         ],
         "feature_flag_overrides" => &["created_at", "updated_at"],
+        "image_publications" => &[
+            "user_id",
+            "conversation_id",
+            "company",
+            "state",
+            "stage",
+            "post",
+            "verification",
+            "created_at",
+            "updated_at",
+        ],
         "invite_codes" => &[
             "usages.user_id",
             "usages.used_at",
@@ -929,6 +1013,7 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "expires_at",
         ],
         "lark_base_write_photos" => &["user_id", "created_at", "expires_at"],
+        "zoho_lark_transfers" => &["user_id", "state", "created_at", "updated_at"],
         "lark_base_writes" => &["user_id", "state", "created_at", "updated_at", "expires_at"],
         "login_approvals" => &["user_id", "expires_at"],
         "login_codes" => &["user_id", "status", "created_at", "expires_at"],
@@ -1338,6 +1423,7 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "profile_config.analytics.enabled",
             "profile_config.services_view",
             "profile_config.service_views",
+            "profile_config.quick_access",
             "profile_config.onboarding.ai_services_completed_at",
         ],
         "audit_log" => &["event_type", "created_at"],
@@ -1418,6 +1504,25 @@ async fn resolve_ids(
         }
     }
     Ok((ids, false))
+}
+
+async fn joined_parent_ids(
+    db: &mongodb::Database,
+    parent: &str,
+    owner: Document,
+) -> AppResult<(Vec<Bson>, bool)> {
+    let (mut ids, truncated) = resolve_ids(db, parent, owner).await?;
+    if parent == crate::models::mcp_session::MCP_SESSION_COLLECTION {
+        // A legacy parent can migrate between scope resolution and the child query.
+        let successors: Vec<_> = ids
+            .iter()
+            .filter_map(Bson::as_str)
+            .filter(|id| uuid::Uuid::try_parse(id).is_ok())
+            .map(|id| Bson::String(super::mcp_session_storage::hash(id)))
+            .collect();
+        ids.extend(successors);
+    }
+    Ok((ids, truncated))
 }
 
 /// Resolve private scope once per export, rather than joining each message.
@@ -1901,7 +2006,7 @@ async fn build_until(
                 let resolved = if tokio::time::Instant::now() < deadline {
                     tokio::time::timeout_at(
                         deadline,
-                        resolve_ids(db, parent, doc! {*owner_field: account_id}),
+                        joined_parent_ids(db, parent, doc! {*owner_field: account_id}),
                     )
                     .await
                     .ok()
@@ -2581,6 +2686,41 @@ mod tests {
         let value = safe_item(&row, &["actor.person_id", "actor.name"]);
         assert_eq!(value["actor"]["person_id"], "opaque");
         assert_eq!(value["actor"]["name"], "Deleted account");
+    }
+
+    #[test]
+    fn profile_export_includes_the_saved_quick_access_list() {
+        let row = doc! {
+            "email": "person@example.test",
+            "profile_config": {
+                "quick_access": {"items": [
+                    {"kind": "destination", "id": "machines"},
+                    {"kind": "agent", "id": "6f9619ff-8b86-4011-b42d-00c04fc964ff"},
+                    {"kind": "crew", "id": "nyxg-0123456789abcdef0123456789abcdef"},
+                ]},
+                "analytics": {"enabled": true, "revision": 3_i32},
+            },
+        };
+        let value = safe_item(&row, PROFILE_FIELDS);
+        assert_eq!(
+            value["profile_config"]["quick_access"]["items"],
+            serde_json::json!([
+                {"kind": "destination", "id": "machines"},
+                {"kind": "agent", "id": "6f9619ff-8b86-4011-b42d-00c04fc964ff"},
+                {"kind": "crew", "id": "nyxg-0123456789abcdef0123456789abcdef"},
+            ])
+        );
+        // Sibling settings outside the allowlist stay out.
+        assert!(
+            value["profile_config"]["analytics"]
+                .get("revision")
+                .is_none()
+        );
+        assert_eq!(
+            fields_for("users").unwrap(),
+            PROFILE_FIELDS,
+            "the users registry export and the profile section list the same fields"
+        );
     }
 
     #[test]

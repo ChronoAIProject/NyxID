@@ -8,12 +8,6 @@ export const reviewOwner = {
   avatar_url: null, created_at: "2026-09-01T00:00:00Z",
   capabilities: { billing_available: true, enabled_features: ["assistant:model-controls"] },
 };
-export const reviewAgent = {
-  id: "agent-researcher", kind: "specialist", name: "researcher", description: "Finds urgent issues", status: "idle",
-  created_by: "nyxbot", services: ["github"], account_read: false, guest_access: { github: "read" },
-  pending_requests: [], last_reply: null, home_conversation_id: null, memory_count: 0,
-  created_at: "2026-09-01T00:00:00Z", last_active_at: "2026-09-30T00:00:00Z", destroyed_at: null, pending_acknowledgements: 0, channels: [],
-};
 export const reviewBenefits = {
   summary: { remaining: "27", unreserved: "12.000000000001", held: "3", pending_activation: "5", pending_reclaim: "2", expired_awaiting_cleanup: "4", restricted: "6", generated_at: "2026-10-01T00:00:00Z" },
   grants: [
@@ -41,6 +35,8 @@ export function settingsReviewResponse(path: string): unknown {
   const url = new URL(path, "https://nyxid.test");
   const key = url.pathname.replace(/^\/api\/v1/, "");
   const fixtures: Record<string, unknown> = {
+    "/notifications/settings": { telegram_enabled: false, push_enabled: true, group_mention_push_enabled: false, approval_mode: "writes_only", approval_timeout_secs: 300, grant_expiry_days: 30 },
+    "/notifications/devices": { devices: [] },
     "/users/me": reviewOwner, "/sessions": [], "/orgs": { orgs: [] },
     "/catalog": { entries: billingCatalog }, "/keys": { keys: [] }, "/nodes": { nodes: [] }, "/saved-logins": [],
     "/onboarding/bindings": { bindings: [] }, "/analytics/preferences": { enabled: false },
@@ -53,22 +49,6 @@ export function settingsReviewResponse(path: string): unknown {
     "/remote-machines": { machines: [remoteMachineFixture], next_cursor: null },
     "/remote-machines/machine-1/billing": reviewRuntime,
     "/remote-machines/machine-1/billing/runs": { runs: [], next_cursor: null },
-    "/assistant/nyxagent/agents/agent-researcher": { agent: reviewAgent, memory: [], threads: [] },
-    "/assistant/nyxagent/settings": { access_mode: "nyxmode", skip_destructive_confirmation: false, max_live_subagents_limit: 32, max_concurrent_subagent_turns_limit: 8, max_live_subagents: 8, max_concurrent_subagent_turns: 3, specialist_access_requests: "denied" },
-    "/assistant/nyxagent/channels": { channel_agents: [] },
-    "/assistant/nyxagent/grant-services": { services: [] },
-    "/assistant/nyxagent/agents/agent-researcher/machines": { machines: [] },
-    "/assistant/nyxagent/agents/agent-researcher/skills/history": { items: [] },
-    "/channel-bots": { bots: [] },
-    "/assistant/nyxagent/models": [], "/triggers": { triggers: [] },
-    "/assistant/nyxagent/agents/agent-researcher/skills": { revision: 0, skills: [], metadata: {} },
-    "/assistant/nyxagent/agents/agent-researcher/connections": { connections: [], services: [] },
-    "/assistant/nyxagent/agents/agent-researcher/guest-readiness": { status: "not_ready", fix: "Send one message to this assistant yourself." },
-    "/assistant/nyxagent/agents/agent-researcher/operations": [],
-    "/assistant/nyxagent/agents/agent-researcher/guest-operations": [],
-    "/assistant/nyxagent/agents/agent-researcher/voice-service": { service: null },
-    "/assistant/nyxagent/agents/agent-researcher/learning": { enabled: true, threshold: 15 },
-    "/assistant/nyxagent/agents/agent-researcher/learning/proposals": { proposals: [] },
   };
   return fixtures[key] ?? {};
 }

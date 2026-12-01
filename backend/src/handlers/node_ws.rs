@@ -8,7 +8,7 @@ use axum::{
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -19,14 +19,13 @@ use crate::models::node_pending_credential::NodePendingCredential;
 use crate::services::{
     audit_service, node_pending_credential_service, node_service,
     node_ws_manager::{
-        NodeCapabilitiesMsg, NodeConnectionReservation, NodeOutboundMessage, NodeProxyResponse,
-        NodeSshExecResult, NodeWsManager, PendingCredentialCiphertextParams,
-        WsFrameInjectedInbound, WsProxyBinaryInbound, WsProxyClosedInbound, WsProxyErrorInbound,
-        WsProxyOpenedInbound, WsProxyResponseChunkMsg, WsProxyResponseEndMsg,
-        WsProxyResponseStartMsg, WsProxyTextInbound, WsSshExecResultMsg, WsSshNodeExecCloseMsg,
-        WsSshNodeExecDataMsg, WsSshNodeExecErrorMsg, WsSshTunnelClosedMsg, WsSshTunnelDataMsg,
-        WsSshTunnelOpenedMsg, WsWebTerminalClosedMsg, WsWebTerminalDataMsg,
-        WsWebTerminalStartedMsg,
+        NodeCapabilitiesMsg, NodeOutboundMessage, NodeProxyResponse, NodeSshExecResult,
+        NodeWsManager, PendingCredentialCiphertextParams, WsFrameInjectedInbound,
+        WsProxyBinaryInbound, WsProxyClosedInbound, WsProxyErrorInbound, WsProxyOpenedInbound,
+        WsProxyResponseChunkMsg, WsProxyResponseEndMsg, WsProxyResponseStartMsg,
+        WsProxyTextInbound, WsSshExecResultMsg, WsSshNodeExecCloseMsg, WsSshNodeExecDataMsg,
+        WsSshNodeExecErrorMsg, WsSshTunnelClosedMsg, WsSshTunnelDataMsg, WsSshTunnelOpenedMsg,
+        WsWebTerminalClosedMsg, WsWebTerminalDataMsg, WsWebTerminalStartedMsg,
     },
     rci_audit_service::{
         self, RciAuditDelivery, RciAuditErrorKind, RciAuditEventKind, RciAuditSubject,
@@ -40,6 +39,36 @@ use crate::telemetry::{
 
 /// Size of the bounded channel for WS writer messages (H4).
 const WS_WRITER_CHANNEL_SIZE: usize = 256;
+
+#[derive(Deserialize)]
+struct RetiredSocket {
+    connection_id: String,
+    secret: zeroize::Zeroizing<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct RetirementAuth {
+    predecessor: Option<RetiredSocket>,
+    candidate: Option<RetiredSocket>,
+}
+
+impl RetirementAuth {
+    fn matching_owner(&self, node: &crate::models::node::Node) -> Option<&RetiredSocket> {
+        let owner = node.connection_owner.as_ref()?;
+        let expected = owner.retirement_hash_v1.as_ref()?;
+        [&self.predecessor, &self.candidate]
+            .into_iter()
+            .flatten()
+            .find(|proof| {
+                proof.connection_id == owner.connection_id
+                    && proof.secret.len() == 64
+                    && crate::crypto::token::constant_time_eq(
+                        expected.as_bytes(),
+                        crate::crypto::token::hash_token(&proof.secret).as_bytes(),
+                    )
+            })
+    }
+}
 
 /// JSON messages from node -> NyxID (first message must be register or auth).
 #[derive(Deserialize)]
@@ -63,6 +92,10 @@ enum NodeMessage {
         token: zeroize::Zeroizing<String>,
         #[serde(default)]
         managed_runtime: Option<nyxid_machine::managed::Binding>,
+        #[serde(default)]
+        retirement_v1: Option<RetirementAuth>,
+        #[serde(default)]
+        destination_binding_v1: bool,
     },
     #[serde(rename = "heartbeat_pong")]
     HeartbeatPong {
@@ -378,48 +411,82 @@ async fn drain_queued_pending_ciphertexts(state: &AppState, node_id: &str) {
         };
 
     for pending in pending {
-        if let Err(err) =
-            send_pending_ciphertext_to_node(state.node_ws_manager.as_ref(), node_id, &pending)
+        let crypto = pending.crypto.as_ref().or_else(|| {
+            node_pending_credential_service::fan_out_target(&pending, node_id)
+                .map(|target| &target.crypto)
+        });
+        if crypto
+            .and_then(|crypto| crypto.ciphertext.as_ref())
+            .is_some_and(|ciphertext| {
+                ciphertext.len() > node_pending_credential_service::MAX_CIPHERTEXT_SIZE
+            })
         {
-            if matches!(err, AppError::PendingCredentialCiphertextTooLarge(_)) {
-                match node_pending_credential_service::mark_queued_ciphertext_too_large_after_replay(
-                    &state.db,
-                    node_id,
-                    &pending.id,
-                    chrono::Utc::now(),
-                )
-                .await
-                {
-                    Ok(updated) => {
-                        if updated.fan_out_nodes.is_empty() {
-                            log_rci_for_node_pending(
-                                state.db.clone(),
-                                None,
-                                None,
-                                &updated,
-                                RciAuditEventKind::CiphertextTooLarge,
-                            );
-                        } else {
-                            log_rci_for_node_fan_out_target(
-                                state.db.clone(),
-                                None,
-                                None,
-                                &updated,
-                                node_id,
-                                RciAuditEventKind::CiphertextTooLarge,
-                            );
-                        }
-                    }
-                    Err(mark_err) => {
-                        tracing::warn!(
-                            node_id = %node_id,
-                            pending_id = %pending.id,
-                            error = %mark_err,
-                            "Failed to mark oversized queued pending credential ciphertext"
+            match node_pending_credential_service::mark_queued_ciphertext_too_large_after_replay(
+                &state.db,
+                node_id,
+                &pending.id,
+                chrono::Utc::now(),
+            )
+            .await
+            {
+                Ok(updated) => {
+                    if updated.fan_out_nodes.is_empty() {
+                        log_rci_for_node_pending(
+                            state.db.clone(),
+                            None,
+                            None,
+                            &updated,
+                            RciAuditEventKind::CiphertextTooLarge,
+                        );
+                    } else {
+                        log_rci_for_node_fan_out_target(
+                            state.db.clone(),
+                            None,
+                            None,
+                            &updated,
+                            node_id,
+                            RciAuditEventKind::CiphertextTooLarge,
                         );
                     }
                 }
+                Err(mark_err) => {
+                    tracing::warn!(
+                        node_id = %node_id,
+                        pending_id = %pending.id,
+                        error = %mark_err,
+                        "Failed to mark oversized queued pending credential ciphertext"
+                    );
+                }
+            }
+            continue;
+        }
+        let claimed = match node_pending_credential_service::claim_queued_ciphertext(
+            &state.db,
+            node_id,
+            &pending.id,
+            chrono::Utc::now(),
+        )
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => {
+                tracing::debug!(node_id, pending_id = %pending.id, error = %err, "Queued enrollment unavailable");
                 continue;
+            }
+        };
+        if let Err(err) =
+            send_pending_ciphertext_to_node(state.node_ws_manager.as_ref(), node_id, &claimed)
+        {
+            if let Err(error) =
+                node_pending_credential_service::mark_pending_ciphertext_queued_after_send_failure(
+                    &state.db,
+                    node_id,
+                    &claimed,
+                    chrono::Utc::now(),
+                )
+                .await
+            {
+                tracing::warn!(node_id, pending_id = %pending.id, %error, "Failed to requeue unsent enrollment");
             }
             tracing::warn!(
                 node_id = %node_id,
@@ -429,11 +496,8 @@ async fn drain_queued_pending_ciphertexts(state: &AppState, node_id: &str) {
             );
             break;
         }
-        if let Err(err) = node_pending_credential_service::mark_queued_ciphertext_sent(
-            &state.db,
-            node_id,
-            &pending.id,
-            chrono::Utc::now(),
+        if let Err(err) = node_pending_credential_service::confirm_ciphertext_forwarded(
+            &state.db, &claimed, node_id,
         )
         .await
         {
@@ -830,16 +894,20 @@ pub async fn ws_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    // Reserve before upgrade and retain the slot until the socket task exits.
-    let Some(reservation) = state.node_ws_manager.try_reserve_connection() else {
+    let Some(handshake) = state.node_ws_manager.try_reserve_handshake() else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "Maximum node connections reached",
+            "Maximum pending node handshakes reached",
         )
             .into_response();
     };
 
-    let ip = ws_extract_ip(&headers, Some(peer), &state.config.trusted_proxy_ips);
+    let ip = crate::mw::rate_limit::AuditIp::resolve(
+        &headers,
+        Some(peer),
+        &state.config.trusted_proxy_ips,
+    )
+    .0;
     let ua = headers
         .get(axum::http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -852,42 +920,9 @@ pub async fn ws_handler(
     ws.max_message_size(control_message_limit)
         .max_frame_size(control_message_limit)
         .on_upgrade(move |socket| {
-            handle_node_connection(state, socket, reservation, ip, ua, admission)
+            handle_node_connection(state, socket, handshake, ip, ua, admission)
         })
         .into_response()
-}
-
-fn ws_extract_ip(
-    headers: &HeaderMap,
-    peer: Option<SocketAddr>,
-    trusted_proxies: &[crate::config::TrustedProxyRange],
-) -> Option<String> {
-    if trusted_proxies.is_empty() {
-        crate::mw::rate_limit::warn_if_proxy_attribution_is_collapsed(
-            peer.map(|address| address.ip()),
-            trusted_proxies,
-        );
-        if let Some(forwarded) = headers
-            .get("x-forwarded-for")
-            .and_then(|value| value.to_str().ok())
-            .map(|value| normalize_legacy_ip_text(value.split(',').next().unwrap_or("")))
-            .filter(|value| !value.is_empty())
-        {
-            return Some(forwarded);
-        }
-        if let Some(real_ip) = headers
-            .get("x-real-ip")
-            .and_then(|value| value.to_str().ok())
-            .map(normalize_legacy_ip_text)
-            .filter(|value| !value.is_empty())
-        {
-            return Some(real_ip);
-        }
-        return peer.map(|address| crate::config::normalize_ip_address(address.ip()).to_string());
-    }
-
-    crate::mw::rate_limit::resolve_client_ip_with_legacy_fallback(headers, peer, trusted_proxies)
-        .map(|resolved| resolved.ip.to_string())
 }
 
 async fn validate_managed_runtime_binding(
@@ -909,19 +944,10 @@ async fn validate_managed_runtime_binding(
     Ok(())
 }
 
-fn normalize_legacy_ip_text(value: &str) -> String {
-    let value = value.trim();
-    value
-        .parse::<IpAddr>()
-        .map(crate::config::normalize_ip_address)
-        .map(|address| address.to_string())
-        .unwrap_or_else(|_| value.to_string())
-}
-
 async fn handle_node_connection(
     state: AppState,
     socket: WebSocket,
-    _reservation: NodeConnectionReservation,
+    handshake: tokio::sync::OwnedSemaphorePermit,
     ip_address: Option<String>,
     user_agent: Option<String>,
     admission: crate::services::shutdown::Work,
@@ -1011,7 +1037,7 @@ async fn handle_node_connection(
                             )
                             .await;
 
-                            return Some((node.id, node.user_id, false, None));
+                            return Some((node.id, node.user_id, false, None, None, false));
                         }
                         Err(e) => {
                             tracing::warn!(error = %e, "Node registration failed");
@@ -1041,6 +1067,8 @@ async fn handle_node_connection(
                     node_id,
                     token,
                     managed_runtime,
+                    retirement_v1,
+                    destination_binding_v1,
                 } => {
                     match node_service::validate_auth_token(&state.db, &token).await {
                         Ok(node) if node.id == node_id => {
@@ -1092,7 +1120,24 @@ async fn handle_node_connection(
                             // Success is acknowledged only after ownership and local
                             // publication. A rejected lease must fail the auth phase,
                             // including for older agents whose clean-close retry is immediate.
-                            return Some((node.id, node.user_id, true, managed_runtime));
+                            let negotiation = retirement_v1.map(|auth| {
+                                let matched = auth.matching_owner(&node)
+                                    .and(node.connection_owner.as_ref());
+                                crate::services::node_owner_service::RetirementOffer {
+                                    auth_token_hash: node.auth_token_hash.clone(),
+                                    predecessor: matched.map(|owner| crate::services::node_owner_service::NodeOwnerFence::from_owner(&node.id, owner)),
+                                    predecessor_hash: matched.and_then(|owner| owner.retirement_hash_v1.clone()),
+                                    connection_id: uuid::Uuid::new_v4().to_string(),
+                                }
+                            });
+                            return Some((
+                                node.id,
+                                node.user_id,
+                                true,
+                                managed_runtime,
+                                negotiation,
+                                destination_binding_v1,
+                            ));
                         }
                         Ok(_) => {
                             let err_msg = serde_json::json!({
@@ -1173,28 +1218,52 @@ async fn handle_node_connection(
         .run_until_cancelled(authentication)
         .await;
     let Some(auth_result) = auth_result else {
-        let _ = ws_sink
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            ws_sink.send(Message::Close(Some(axum::extract::ws::CloseFrame {
                 code: 1001,
                 reason: "server shutdown".into(),
-            })))
-            .await;
+            }))),
+        )
+        .await;
         return;
     };
 
-    let (node_id, owner_user_id, needs_auth_ok, managed_runtime) = match auth_result {
+    let (
+        node_id,
+        owner_user_id,
+        needs_auth_ok,
+        managed_runtime,
+        negotiation,
+        destination_binding_v1,
+    ) = match auth_result {
         Ok(Some(pair)) => pair,
         _ => {
             // Timeout or auth failure -- close connection
-            let _ = ws_sink
-                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                ws_sink.send(Message::Close(Some(axum::extract::ws::CloseFrame {
                     code: 4001,
                     reason: "Authentication timeout or failure".into(),
-                })))
-                .await;
+                }))),
+            )
+            .await;
             return;
         }
     };
+
+    let Some(_connection) = state.node_ws_manager.try_reserve_connection() else {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            ws_sink.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 1013,
+                reason: "Maximum node connections reached".into(),
+            }))),
+        )
+        .await;
+        return;
+    };
+    drop(handshake);
 
     // Keep claim and publication in the same order for concurrent reconnects
     // on this replica. MongoDB still fences ownership across replicas/generations.
@@ -1213,16 +1282,81 @@ async fn handle_node_connection(
     // H4: Use bounded channel to prevent memory exhaustion from slow/malicious nodes
     let (tx, rx) = mpsc::channel::<NodeOutboundMessage>(WS_WRITER_CHANNEL_SIZE);
     let machine_gateway = super::machine_gateway::Session::new(tx.clone());
-    let connection_id = uuid::Uuid::new_v4().to_string();
-    let owner = match crate::services::node_owner_service::claim(
-        &state.db,
-        &node_id,
-        &state.replica_identity,
-        &connection_id,
-        std::time::Duration::from_secs(state.config.node_owner_lease_ttl_secs),
-    )
-    .await
-    {
+    let connection_id = negotiation.as_ref().map_or_else(
+        || uuid::Uuid::new_v4().to_string(),
+        |offer| offer.connection_id.clone(),
+    );
+    let ttl = std::time::Duration::from_secs(state.config.node_owner_lease_ttl_secs);
+    let claim = async {
+        let Some(offer) = negotiation else {
+            return crate::services::node_owner_service::claim(
+                &state.db,
+                &node_id,
+                &state.replica_identity,
+                &connection_id,
+                ttl,
+            )
+            .await;
+        };
+        if !crate::services::node_owner_service::prepare_offer(
+            &state.db,
+            &node_id,
+            &state.replica_identity,
+            &offer,
+        )
+        .await?
+        {
+            return Ok(None);
+        }
+        let secret = zeroize::Zeroizing::new(crate::crypto::token::generate_random_token());
+        let offer_message = crate::crypto::secret_json::SecretJson(serde_json::json!({
+            "type": "retirement_offer_v1",
+            "connection_id": connection_id,
+            "secret": &*secret,
+            "predecessor_id": offer.predecessor.as_ref().map(|fence| &fence.connection_id),
+        }));
+        let confirmed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            if ws_sink
+                .send(Message::Text(offer_message.to_string().into()))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            while let Some(Ok(frame)) = ws_stream.next().await {
+                match frame {
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Text(text) => {
+                        #[derive(Deserialize)]
+                        struct Confirmation {
+                            #[serde(rename = "type")]
+                            kind: String,
+                            connection_id: String,
+                        }
+                        return serde_json::from_str::<Confirmation>(&text).is_ok_and(|c| {
+                            c.kind == "retirement_confirm_v1" && c.connection_id == connection_id
+                        });
+                    }
+                    _ => break,
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        crate::services::node_owner_service::claim_confirmed(
+            &state.db,
+            &node_id,
+            &state.replica_identity,
+            &connection_id,
+            ttl,
+            Some(&offer),
+            confirmed.then(|| crate::crypto::token::hash_token(&secret)),
+        )
+        .await
+    }
+    .await;
+    let owner = match claim {
         Ok(Some(owner)) => owner,
         Ok(None) => {
             tracing::debug!(node_id, "Node connection ownership unavailable");
@@ -1270,10 +1404,12 @@ async fn handle_node_connection(
         return;
     }
     let managed_window_tx = tx.clone();
-    let (_, mut close_rx) =
-        state
-            .node_ws_manager
-            .register_connection_with_id(&node_id, connection_id.clone(), tx);
+    let (_, mut close_rx) = state.node_ws_manager.register_negotiated_connection(
+        &node_id,
+        connection_id.clone(),
+        tx,
+        destination_binding_v1,
+    );
 
     let managed_runtime_window = if let Some(binding) = managed_runtime.as_ref() {
         match crate::services::remote_machine_runtime::signed_node_window(
@@ -1298,14 +1434,18 @@ async fn handle_node_connection(
     };
 
     if needs_auth_ok {
-        let ok_msg = serde_json::json!({
+        let mut ok_msg = serde_json::json!({
             "type": "auth_ok",
             "node_id": &node_id,
             "heartbeat_interval_secs": state.config.node_heartbeat_interval_secs,
-            "capabilities": { "proxy_binary_chunks": true, "machine_execution_approval_v1": true },
+            "capabilities": { "proxy_binary_chunks": true, "machine_execution_approval_v1": true, "destination_binding_v1": destination_binding_v1 },
             "managed_runtime": managed_runtime,
             "managed_runtime_window": managed_runtime_window
         });
+        if owner.retirement_hash_v1.is_some() {
+            ok_msg["capabilities"]["retirement_v1"] = true.into();
+            ok_msg["connection_id"] = connection_id.as_str().into();
+        }
         let acknowledged = tokio::select! {
             biased;
             _ = close_rx.changed() => false,
@@ -2351,8 +2491,343 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_rejects_previous_generation_before_auth_ok_then_recovers_after_expiry() {
+    #[ignore = "requires NYXID_PREVIOUS_NODE_CLI pointing to a previous release binary"]
+    async fn destination_binding_previous_release_node_exchanges_a_signed_request() {
+        use crate::services::billing::{
+            BillingIngress,
+            route_inventory::{BillingRoutePolicy, enforce_billing_egress_classification},
+        };
+        use nyxid_node_proxy_test::{config::NodeConfig, secret_backend::SecretBackend};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method, path},
+        };
+
+        let executable = std::env::var_os("NYXID_PREVIOUS_NODE_CLI").expect("previous release CLI");
+        let owner = uuid::Uuid::new_v4().to_string();
+        let token = uuid::Uuid::new_v4().to_string();
+        let signing_key = rand::random::<[u8; 32]>();
+        let db = test_db("node_previous_release").await;
+        let node = test_node(&owner, "previous-release", &token);
+        insert_user_and_node(&db, &owner, &node).await;
+        let mut state = test_app_state(db);
+        state.node_ws_manager = Arc::new(NodeWsManager::new(30, 1));
+        let (url, server) = start_node_ws_test_server(state.clone()).await;
+        let path_dir = tempfile::tempdir().unwrap();
+        let backend = SecretBackend::new("file", &node.id, path_dir.path()).unwrap();
+        let mut config = NodeConfig::new(url, node.id.clone(), "file".into());
+        backend.store_auth_token(&mut config, &token).unwrap();
+        backend
+            .store_signing_secret(&mut config, &hex::encode(signing_key))
+            .unwrap();
+        let downstream = MockServer::start().await;
+        let value = uuid::Uuid::new_v4().to_string();
+        config
+            .add_header_credential_via(
+                "service",
+                "X-Node-Fixture",
+                &value,
+                Some(&downstream.uri()),
+                &backend,
+            )
+            .unwrap();
+        config.save(&path_dir.path().join("config.toml")).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/ping"))
+            .and(header("X-Node-Fixture", value.as_str()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&downstream)
+            .await;
+        let mut child = tokio::process::Command::new(executable)
+            .args(["node", "start", "--config"])
+            .arg(path_dir.path())
+            .current_dir(path_dir.path())
+            .env("HOME", path_dir.path())
+            .env("DO_NOT_TRACK", "1")
+            .env("NYXID_NO_UPDATE_CHECK", "1")
+            .env("NYXID_SKIP_SKILL_SELF_HEAL", "1")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !state.node_ws_manager.is_connected(&node.id) {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "previous CLI exited during authentication"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let permit = enforce_billing_egress_classification(
+            Some(BillingRoutePolicy::Metered(BillingIngress::Proxy)),
+            BillingIngress::Proxy,
+        )
+        .unwrap();
+        let result = state
+            .node_ws_manager
+            .send_proxy_request_classified(
+                &node.id,
+                NodeProxyRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    service_id: "service".into(),
+                    service_slug: "service".into(),
+                    base_url: downstream.uri(),
+                    method: "GET".into(),
+                    path: "/ping".into(),
+                    query: None,
+                    body: None,
+                    target_id: None,
+                    headers: Vec::new().into(),
+                },
+                Some(&signing_key),
+                permit,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, ProxyResponseType::Complete(response) if response.status == 204));
+        child.kill().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_handshake_preserves_authenticated_capacity() {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let db = test_db("ws_pending_capacity").await;
+        let node = test_node(&uuid::Uuid::new_v4().to_string(), "capacity", "fixture");
+        insert_user_and_node(&db, &node.user_id, &node).await;
+        let mut state = test_app_state(db);
+        state.node_ws_manager = std::sync::Arc::new(NodeWsManager::new(30, 1));
+        let (url, server) = start_node_ws_test_server(state.clone()).await;
+        let (mut pending, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        assert_eq!(state.node_ws_manager.total_connection_count(), 0);
+        let mut connected = auth_test_socket(&url, &node.id, "fixture").await;
+        let ack = connected.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(ack.to_text().unwrap()).unwrap()["type"],
+            "auth_ok"
+        );
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(15), pending.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(closed, Message::Close(Some(frame)) if u16::from(frame.code) == 4001));
+        assert_eq!(state.node_ws_manager.total_connection_count(), 1);
+        connected.close(None).await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retirement_requires_matching_secret_and_exact_live_fence() {
+        use crate::services::node_owner_service::{self, NodeOwnerFence};
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let db = test_db("ws_retirement_v1").await;
+        let node = test_node(&uuid::Uuid::new_v4().to_string(), "takeover", "test-token");
+        insert_user_and_node(&db, &node.user_id, &node).await;
+        let a = test_app_state(db.clone());
+        let b = test_app_state(db.clone());
+        let (url_a, server_a) = start_node_ws_test_server(a.clone()).await;
+        let (url_b, server_b) = start_node_ws_test_server(b.clone()).await;
+        let connect = async |url: &str, proofs: Value| {
+            let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            ws.send(Message::Text(serde_json::json!({"type":"auth","token":"test-token","node_id":node.id,"retirement_v1":proofs}).to_string().into())).await.unwrap();
+            ws
+        };
+        let mut socket = connect(&url_a, serde_json::json!({})).await;
+        let first = socket.next().await.unwrap().unwrap();
+        let offer: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+        assert_eq!(offer["type"], "retirement_offer_v1");
+        let nodes = db.collection::<Node>(NODES);
+        let load = async || {
+            nodes
+                .find_one(doc! {"_id": &node.id})
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert!(load().await.connection_owner.is_none());
+        let confirm = serde_json::json!({"type":"retirement_confirm_v1","connection_id":offer["connection_id"]});
+        socket
+            .send(Message::Text(confirm.to_string().into()))
+            .await
+            .unwrap();
+        let ack: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(ack["capabilities"]["retirement_v1"], true);
+        let owner = load().await.connection_owner.unwrap();
+        assert!(
+            owner.retirement_hash_v1.as_deref()
+                == Some(
+                    crate::crypto::token::hash_token(offer["secret"].as_str().unwrap()).as_str()
+                )
+        );
+        let old_fence = NodeOwnerFence::from_owner(&node.id, &owner);
+        let rejected = async |url: &str, proof: Value| {
+            let mut ws = connect(url, proof).await;
+            assert!(
+                matches!(ws.next().await,Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code)==4008)
+            );
+        };
+        rejected(&url_b, serde_json::json!({})).await;
+        rejected(&url_b, serde_json::json!({"predecessor":{"connection_id":owner.connection_id,"secret":"0".repeat(64)}})).await;
+        // Keep the lease while retiring the agent endpoint, as after SIGKILL.
+        // Prevent the old handler's teardown from releasing this test's fence.
+        let mut crashed = owner.clone();
+        crashed.generation_id = uuid::Uuid::new_v4().to_string();
+        nodes
+            .update_one(
+                old_fence.filter(),
+                doc! {"$set":{"connection_owner.generation_id":&crashed.generation_id}},
+            )
+            .await
+            .unwrap();
+        drop(socket);
+        wait_for_socket_count(&a.node_ws_manager, 0).await;
+        let proof = serde_json::json!({"predecessor":{"connection_id":owner.connection_id,"secret":offer["secret"]}});
+        let mut successor = connect(&url_b, proof.clone()).await;
+        let candidate: Value =
+            serde_json::from_str(successor.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        assert_eq!(candidate["predecessor_id"], owner.connection_id);
+        successor.send(Message::Text(serde_json::json!({"type":"retirement_confirm_v1","connection_id":candidate["connection_id"]}).to_string().into())).await.unwrap();
+        let ack: Value =
+            serde_json::from_str(successor.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        assert_eq!(ack["type"], "auth_ok");
+        rejected(&url_a, proof).await;
+        let displaced = NodeOwnerFence::from_owner(&node.id, &crashed);
+        assert!(
+            !node_owner_service::renew(&db, &displaced, std::time::Duration::from_secs(90), false)
+                .await
+                .unwrap()
+        );
+        assert!(!node_owner_service::release(&db, &displaced).await.unwrap());
+        assert!(
+            !node_owner_service::matches_live_fence(&db, &displaced, Utc::now())
+                .await
+                .unwrap()
+        );
+        successor.close(None).await.unwrap();
+        wait_for_socket_count(&b.node_ws_manager, 0).await;
+        server_a.abort();
+        server_b.abort();
+        let _ = tokio::join!(server_a, server_b);
+    }
+
+    #[tokio::test]
+    async fn restarted_agent_reclaims_its_same_replica_socket_without_a_proof() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let db = test_db("ws_local_reclaim").await;
+        let node = test_node(&uuid::Uuid::new_v4().to_string(), "local", "test-token");
+        insert_user_and_node(&db, &node.user_id, &node).await;
+        let state = test_app_state(db.clone());
+        let (url, server) = start_node_ws_test_server(state.clone()).await;
+        let connect = async || {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            ws.send(Message::text(
+                serde_json::json!({"type":"auth","token":"test-token",
+                "node_id":node.id,"retirement_v1":{}})
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            let offer: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(offer["type"], "retirement_offer_v1");
+            ws.send(Message::text(
+                serde_json::json!({"type":"retirement_confirm_v1",
+                "connection_id":offer["connection_id"]})
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            let ack: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(ack["type"], "auth_ok");
+            assert_eq!(ack["capabilities"]["retirement_v1"], true);
+            (ws, ack["connection_id"].as_str().unwrap().to_owned())
+        };
+        let (mut original, old_id) = connect().await;
+        let old_owner = db
+            .collection::<Node>(NODES)
+            .find_one(doc! {"_id":&node.id})
+            .await
+            .unwrap()
+            .unwrap()
+            .connection_owner
+            .unwrap();
+        assert!(old_owner.retirement_hash_v1.is_some());
+        assert!(state.node_ws_manager.has_connection(&node.id, &old_id));
+        let (mut replacement, new_id) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), connect())
+                .await
+                .unwrap();
+        assert_ne!(old_id, new_id);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Message::Close(Some(frame)) = original.next().await.unwrap().unwrap() {
+                    assert_eq!(u16::from(frame.code), 4007);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(state.node_ws_manager.has_connection(&node.id, &new_id));
+        replacement.close(None).await.unwrap();
+        wait_for_socket_count(&state.node_ws_manager, 0).await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_offer_falls_back_to_legacy_without_installing_a_secret() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let db = test_db("retirement_no_confirm").await;
+        let node = test_node(
+            &uuid::Uuid::new_v4().to_string(),
+            "unconfirmed",
+            "legacy-test",
+        );
+        insert_user_and_node(&db, &node.user_id, &node).await;
+        let state = test_app_state(db.clone());
+        let (url, server) = start_node_ws_test_server(state.clone()).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        ws.send(Message::Text(serde_json::json!({"type":"auth","token":"legacy-test","node_id":node.id,"retirement_v1":{}}).to_string().into())).await.unwrap();
+        let offer: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(offer["type"], "retirement_offer_v1");
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ack: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(ack["type"], "auth_ok");
+        assert_ne!(ack["capabilities"]["retirement_v1"], true);
+        ws.send(Message::Text(serde_json::json!({"type":"retirement_confirm_v1","connection_id":offer["connection_id"]}).to_string().into())).await.unwrap();
+        let row = db
+            .collection::<Node>(NODES)
+            .find_one(doc! {"_id":&node.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.connection_owner.unwrap().retirement_hash_v1.is_none());
+        ws.close(None).await.unwrap();
+        wait_for_socket_count(&state.node_ws_manager, 0).await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_rejects_previous_generation_before_auth_ok_then_recovers_after_expiry() {
         use crate::services::node_owner_service::{self, ReplicaIdentity};
         use futures::StreamExt;
         let db = test_db("ws_owner_retry").await;
@@ -2375,81 +2850,108 @@ mod tests {
         .unwrap()
         .unwrap();
         let (url, server) = start_node_ws_test_server(state.clone()).await;
-        let mut rejected = auth_test_socket(&url, &node.id, "auth-token").await;
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rejected.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(first, tokio_tungstenite::tungstenite::Message::Close(Some(ref frame)) if u16::from(frame.code) == 4008),
-            "ownership rejection must be the first response (old agents then back off during auth): {first:?}"
-        );
-        wait_for_socket_count(&state.node_ws_manager, 0).await;
-        assert!(!state.node_ws_manager.is_connected(&node.id));
-        let stored = db
-            .collection::<Node>(NODES)
-            .find_one(doc! {"_id": &node.id})
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            stored.connection_owner.unwrap().generation_id,
-            "previous-generation"
-        );
-        db.collection::<Node>(NODES).update_one(doc! {"_id": &node.id}, doc! {"$set": {"connection_owner.expires_at": bson::DateTime::from_chrono(Utc::now() - Duration::seconds(1))}}).await.unwrap();
-        let mut accepted = auth_test_socket(&url, &node.id, "auth-token").await;
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), accepted.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let payload: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
-        assert_eq!(payload["type"], "auth_ok");
-        let stored = db
-            .collection::<Node>(NODES)
-            .find_one(doc! {"_id": &node.id})
-            .await
-            .unwrap()
-            .unwrap();
-        let owner = stored.connection_owner.unwrap();
-        assert_eq!(owner.generation_id, state.replica_identity.generation_id);
-        assert_eq!(
-            Some(owner.connection_id),
-            state.node_ws_manager.connection_id(&node.id)
-        );
-        accepted.close(None).await.unwrap();
-        wait_for_socket_count(&state.node_ws_manager, 0).await;
-        let stored = db
-            .collection::<Node>(NODES)
-            .find_one(doc! {"_id": &node.id})
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(stored.connection_owner.is_none());
-        server.abort();
-        }).await.expect("node WebSocket lifecycle regression timed out");
+        let phase = std::cell::Cell::new("opening the first connection");
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut rejected = auth_test_socket(&url, &node.id, "auth-token").await;
+            phase.set("reading the ownership rejection");
+            let first = tokio::time::timeout(std::time::Duration::from_secs(5), rejected.next())
+                .await
+                .unwrap_or_else(|_| panic!("node WebSocket frame timed out while {}", phase.get()))
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(first, tokio_tungstenite::tungstenite::Message::Close(Some(ref frame)) if u16::from(frame.code) == 4008),
+                "ownership rejection must be the first response (old agents then back off during auth): {first:?}"
+            );
+            phase.set("waiting for the rejected connection to be released");
+            wait_for_socket_count(&state.node_ws_manager, 0).await;
+            assert!(!state.node_ws_manager.is_connected(&node.id));
+            phase.set("reading the previous generation");
+            let stored = db
+                .collection::<Node>(NODES)
+                .find_one(doc! {"_id": &node.id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.connection_owner.unwrap().generation_id,
+                "previous-generation"
+            );
+            phase.set("expiring the previous owner");
+            let expired_at = bson::DateTime::from_chrono(Utc::now() - Duration::seconds(1));
+            db.collection::<Node>(NODES)
+                .update_one(
+                    doc! {"_id": &node.id},
+                    doc! {"$set": {"connection_owner.expires_at": expired_at}},
+                )
+                .await
+                .unwrap();
+            phase.set("opening the connection after expiry");
+            let mut accepted = auth_test_socket(&url, &node.id, "auth-token").await;
+            phase.set("reading auth_ok after expiry");
+            let first = tokio::time::timeout(std::time::Duration::from_secs(5), accepted.next())
+                .await
+                .unwrap_or_else(|_| panic!("node WebSocket frame timed out while {}", phase.get()))
+                .unwrap()
+                .unwrap();
+            let payload: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+            assert_eq!(payload["type"], "auth_ok");
+            phase.set("reading the accepted owner");
+            let stored = db
+                .collection::<Node>(NODES)
+                .find_one(doc! {"_id": &node.id})
+                .await
+                .unwrap()
+                .unwrap();
+            let owner = stored.connection_owner.unwrap();
+            assert_eq!(owner.generation_id, state.replica_identity.generation_id);
+            assert_eq!(
+                Some(owner.connection_id),
+                state.node_ws_manager.connection_id(&node.id)
+            );
+            phase.set("closing the accepted connection");
+            accepted.close(None).await.unwrap();
+            phase.set("waiting for the accepted connection to be released");
+            wait_for_socket_count(&state.node_ws_manager, 0).await;
+            phase.set("reading the owner after close");
+            let stored = db
+                .collection::<Node>(NODES)
+                .find_one(doc! {"_id": &node.id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(stored.connection_owner.is_none());
+            server.abort();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("node WebSocket reconnect timed out while {}", phase.get()));
     }
 
     #[tokio::test]
     async fn reconnect_replacement_and_admin_close_release_idle_readers_with_fenced_cleanup() {
+        use futures::StreamExt;
+        let db = test_db("ws_idle_replace").await;
+        let node = test_node(&uuid::Uuid::new_v4().to_string(), "idle", "auth-token");
+        insert_user_and_node(&db, &node.user_id, &node).await;
+        let state = test_app_state(db.clone());
+        let (url, server) = start_node_ws_test_server(state.clone()).await;
+        let phase = std::cell::Cell::new("opening the first connection");
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            use futures::StreamExt;
-            let db = test_db("ws_idle_replace").await;
-            let node = test_node(&uuid::Uuid::new_v4().to_string(), "idle", "auth-token");
-            insert_user_and_node(&db, &node.user_id, &node).await;
-            let state = test_app_state(db.clone());
-            let (url, server) = start_node_ws_test_server(state.clone()).await;
             let mut old = auth_test_socket(&url, &node.id, "auth-token").await;
+            phase.set("reading initial auth_ok");
             assert!(old.next().await.unwrap().unwrap().is_text());
             let old_id = state.node_ws_manager.connection_id(&node.id).unwrap();
+            phase.set("opening the replacement connection");
             let mut replacement = auth_test_socket(&url, &node.id, "auth-token").await;
+            phase.set("reading replacement auth_ok");
             assert!(replacement.next().await.unwrap().unwrap().is_text());
             // The old client does not read or answer Close. Writer completion must
             // still end the old reader, release its reservation, and preserve the new lease.
+            phase.set("waiting for the replaced reader to be released");
             wait_for_socket_count(&state.node_ws_manager, 1).await;
             let new_id = state.node_ws_manager.connection_id(&node.id).unwrap();
             assert_ne!(old_id, new_id);
+            phase.set("reading the replacement owner");
             let stored = db
                 .collection::<Node>(NODES)
                 .find_one(doc! {"_id": &node.id})
@@ -2458,11 +2960,14 @@ mod tests {
                 .unwrap();
             assert_eq!(stored.connection_owner.unwrap().connection_id, new_id);
             assert_eq!(stored.status, NodeStatus::Online);
+            phase.set("disconnecting the replacement as admin");
             state
                 .node_ws_manager
                 .disconnect_connection_if(&node.id, &new_id, 4000, "admin disconnected")
                 .await;
+            phase.set("waiting for the admin-disconnected reader to be released");
             wait_for_socket_count(&state.node_ws_manager, 0).await;
+            phase.set("reading the owner after admin close");
             let stored = db
                 .collection::<Node>(NODES)
                 .find_one(doc! {"_id": &node.id})
@@ -2475,7 +2980,7 @@ mod tests {
             server.abort();
         })
         .await
-        .expect("node WebSocket lifecycle regression timed out");
+        .unwrap_or_else(|_| panic!("node WebSocket reconnect timed out while {}", phase.get()));
     }
 
     #[tokio::test]
@@ -2721,6 +3226,8 @@ mod tests {
             ciphertext_queued_at: None,
             ciphertext_expires_at: None,
             is_active: true,
+            unconfirmed_nodes: Vec::new(),
+            unknown_delivery_nodes: Vec::new(),
             fan_out_nodes: vec![
                 fan_out_target_state(
                     primary_node_id,
@@ -3536,7 +4043,7 @@ mod tests {
                     service_slug: "demo".to_string(),
                     base_url: "https://api.example.com".to_string(),
                     method: "GET".to_string(),
-                    path: "/stream".to_string(),
+                    path: "/stream".into(),
                     query: None,
                     headers: (vec![]).into(),
                     body: None,
@@ -3696,164 +4203,6 @@ mod tests {
             validate_base64url_no_pad_exact(&short, "node_pubkey", 32)
                 .expect_err("wrong length rejected")
                 .contains("32 bytes")
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // ws_extract_ip tests
-    // -----------------------------------------------------------------------
-
-    use super::ws_extract_ip;
-    use axum::http::HeaderMap;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-
-    #[test]
-    fn ws_extract_ip_prefers_forwarded_for_over_real_ip_and_peer() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", "1.2.3.4, 5.6.7.8".parse().unwrap());
-        headers.insert("x-real-ip", "9.9.9.9".parse().unwrap());
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 8080);
-        assert_eq!(
-            ws_extract_ip(&headers, Some(peer), &[]).as_deref(),
-            Some("1.2.3.4")
-        );
-    }
-
-    #[test]
-    fn ws_extract_ip_falls_back_to_real_ip() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-real-ip", "192.168.1.1".parse().unwrap());
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 8080);
-        assert_eq!(
-            ws_extract_ip(&headers, Some(peer), &[]).as_deref(),
-            Some("192.168.1.1")
-        );
-    }
-
-    #[test]
-    fn ws_extract_ip_falls_back_to_peer_addr() {
-        let headers = HeaderMap::new();
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 5)), 9090);
-        assert_eq!(
-            ws_extract_ip(&headers, Some(peer), &[]).as_deref(),
-            Some("172.16.0.5")
-        );
-    }
-
-    #[test]
-    fn ws_extract_ip_returns_none_without_anything() {
-        let headers = HeaderMap::new();
-        assert!(ws_extract_ip(&headers, None, &[]).is_none());
-    }
-
-    #[test]
-    fn ws_extract_ip_ignores_empty_forwarded_for() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", "".parse().unwrap());
-        headers.insert("x-real-ip", "8.8.8.8".parse().unwrap());
-        assert_eq!(
-            ws_extract_ip(&headers, None, &[]).as_deref(),
-            Some("8.8.8.8")
-        );
-    }
-
-    #[test]
-    fn ws_extract_ip_ignores_empty_real_ip_falls_to_peer() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-real-ip", "  ".parse().unwrap());
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 3000);
-        assert_eq!(
-            ws_extract_ip(&headers, Some(peer), &[]).as_deref(),
-            Some("127.0.0.1")
-        );
-    }
-
-    #[test]
-    fn ws_extract_ip_with_ipv6_peer() {
-        let headers = HeaderMap::new();
-        let peer = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
-        assert_eq!(
-            ws_extract_ip(&headers, Some(peer), &[]).as_deref(),
-            Some("::1")
-        );
-    }
-
-    #[test]
-    fn ws_extract_ip_single_forwarded_for_entry() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", "203.0.113.50".parse().unwrap());
-        assert_eq!(
-            ws_extract_ip(&headers, None, &[]).as_deref(),
-            Some("203.0.113.50")
-        );
-    }
-
-    #[test]
-    fn ws_extract_ip_preserves_legacy_non_ip_xff_without_proxy_config() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", "legacy-proxy-value".parse().unwrap());
-        headers.insert("x-real-ip", "8.8.8.8".parse().unwrap());
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 8080);
-
-        assert_eq!(
-            ws_extract_ip(&headers, Some(peer), &[]).as_deref(),
-            Some("legacy-proxy-value")
-        );
-    }
-
-    #[test]
-    fn ws_extract_ip_normalizes_ipv4_mapped_legacy_values() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", "::ffff:8.8.8.8".parse().unwrap());
-        assert_eq!(
-            ws_extract_ip(&headers, None, &[]).as_deref(),
-            Some("8.8.8.8")
-        );
-
-        let peer = SocketAddr::new("::ffff:10.2.10.22".parse().unwrap(), 443);
-        assert_eq!(
-            ws_extract_ip(&HeaderMap::new(), Some(peer), &[]).as_deref(),
-            Some("10.2.10.22")
-        );
-    }
-
-    #[test]
-    fn ws_extract_ip_trims_real_ip_whitespace() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-real-ip", "  10.0.0.1  ".parse().unwrap());
-        assert_eq!(
-            ws_extract_ip(&headers, None, &[]).as_deref(),
-            Some("10.0.0.1")
-        );
-    }
-
-    #[test]
-    fn ws_extract_ip_uses_trusted_resolver_when_proxy_ranges_exist() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-forwarded-for",
-            "1.2.3.4, 8.8.8.8, 10.2.10.22".parse().unwrap(),
-        );
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 10, 22)), 443);
-        let trusted = ["10.0.0.0/8".parse().unwrap()];
-
-        assert_eq!(
-            ws_extract_ip(&headers, Some(peer), &trusted).as_deref(),
-            Some("8.8.8.8")
-        );
-    }
-
-    #[test]
-    fn ws_extract_ip_ignores_forwarded_headers_from_untrusted_peer_once_configured() {
-        let mut headers = HeaderMap::new();
-        headers.insert("cf-connecting-ip", "8.8.8.8".parse().unwrap());
-        headers.insert("x-forwarded-for", "9.9.9.9".parse().unwrap());
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20)), 443);
-        let trusted = ["10.0.0.0/8".parse().unwrap()];
-
-        assert_eq!(
-            ws_extract_ip(&headers, Some(peer), &trusted).as_deref(),
-            Some("203.0.113.20")
         );
     }
 

@@ -30,17 +30,42 @@ use super::{
 /// preserve the anti-shoulder-surfing value of 30-second rotation.
 pub async fn approve(
     db: &Database,
+    hmac_key: &[u8],
     encryption_keys: &EncryptionKeys,
     actor_user_id: &str,
     input: DeviceCodeApproveInput,
 ) -> AppResult<DeviceCodeApprove> {
     let now = Utc::now();
     let collection = db.collection::<DeviceCode>(DEVICE_CODES);
-    let row = collection
-        .find_one(doc! { "user_code_history.0.code": &input.user_code })
-        .await?
-        .ok_or(AppError::DeviceUserCodeInvalid)?;
-
+    use futures::TryStreamExt;
+    let documents = db.collection::<bson::Document>(DEVICE_CODES);
+    let lookup = doc! { "$or": [
+        {"user_code_history.0.code": super::rotation::lookup_hmac(hmac_key, &input.user_code), "user_code_history.0.display_nonce": {"$exists": true}},
+        {"user_code_history.0.code": &input.user_code, "user_code_history.0.display_nonce": {"$exists": false}},
+    ] };
+    let mut pending = lookup.clone();
+    pending.extend(
+        doc! {"status": "pending", "expires_at": {"$gt": bson::DateTime::from_chrono(now)}},
+    );
+    let mut matches = documents.find(pending).limit(2).await?;
+    let source = match matches.try_next().await? {
+        Some(row) if matches.try_next().await?.is_none() => row,
+        Some(_) => return Err(AppError::DeviceUserCodeInvalid),
+        None => {
+            // Retain the protocol's expired and already-delivered errors.
+            let old = collection
+                .find_one(lookup)
+                .await?
+                .ok_or(AppError::DeviceUserCodeInvalid)?;
+            ensure_row_approvable(&collection, &old, now).await?;
+            return Err(AppError::DeviceUserCodeInvalid);
+        }
+    };
+    let mut approval_filter = crate::services::record_storage::source_predicate(
+        &source,
+        &["device_code_hash", "device_pubkey"],
+    );
+    let row: DeviceCode = bson::from_document(source).map_err(mongodb::error::Error::from)?;
     ensure_row_approvable(&collection, &row, now).await?;
 
     let owner_user_id = input
@@ -116,58 +141,50 @@ pub async fn approve(
 
     let refresh_token = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
     let refresh_token_hash = hash_token(refresh_token.as_str());
-    let delivery_api_key_encrypted = match encryption_keys
-        .encrypt(created_key.full_key.as_bytes())
+    let sealed = async {
+        super::record::Binding::new(
+            &row,
+            actor_user_id,
+            input.org_id.as_deref(),
+            &created_key.id,
+            &node.id,
+            &refresh_token_hash,
+        )?
+        .seal_pair(encryption_keys, &created_key.full_key, &refresh_token)
         .await
-    {
-        Ok(encrypted) => encrypted,
+    }
+    .await;
+    let mut set = match sealed {
+        Ok(set) => set,
         Err(error) => {
             cleanup_partial_approval(db, &owner_user_id, Some(&created_key.id), Some(&node.id))
                 .await;
             return Err(error);
         }
     };
-    let delivery_refresh_token_encrypted =
-        match encryption_keys.encrypt(refresh_token.as_bytes()).await {
-            Ok(encrypted) => encrypted,
-            Err(error) => {
-                cleanup_partial_approval(db, &owner_user_id, Some(&created_key.id), Some(&node.id))
-                    .await;
-                return Err(error);
-            }
-        };
     let approved_status = bson::to_bson(&DeviceCodeStatus::Approved)
         .map_err(|e| AppError::Internal(format!("serialize device code status: {e}")))?;
     let now = Utc::now();
     let delivery_expires_at = now + Duration::seconds(DEVICE_CODE_DELIVERY_EXPIRES_IN_SECS);
-    let update_result = collection
-        .update_one(
-            doc! {
-                "_id": &row.id,
-                "status": "pending",
-                "expires_at": { "$gt": bson::DateTime::from_chrono(now) },
-            },
-            doc! {
-                "$set": {
-                    "status": approved_status,
-                    "approved_by_user_id": actor_user_id,
-                    "approved_org_id": input.org_id.clone(),
-                    "issued_api_key_id": &created_key.id,
-                    "issued_node_id": &node.id,
-                    "delivery_api_key_encrypted": bson::Binary {
-                        subtype: bson::spec::BinarySubtype::Generic,
-                        bytes: delivery_api_key_encrypted,
-                    },
-                    "delivery_refresh_token_encrypted": bson::Binary {
-                        subtype: bson::spec::BinarySubtype::Generic,
-                        bytes: delivery_refresh_token_encrypted,
-                    },
-                    "refresh_token_hash": &refresh_token_hash,
-                    "expires_at": bson::DateTime::from_chrono(delivery_expires_at),
-                }
-            },
-        )
-        .await;
+    set.extend(doc! {
+        "status": approved_status,
+        "approved_by_user_id": actor_user_id,
+        "approved_org_id": &input.org_id,
+        "issued_api_key_id": &created_key.id,
+        "issued_node_id": &node.id,
+        "refresh_token_hash": &refresh_token_hash,
+        "expires_at": bson::DateTime::from_chrono(delivery_expires_at),
+    });
+    let mut update = doc! {"$set": set};
+    if !encryption_keys.contextual_record_writes() {
+        update.insert("$unset", doc! {super::record::VERSION: ""});
+    }
+    approval_filter.extend(doc! {
+        "user_code_history.0.code": &row.user_code_history[0].code,
+        "status": "pending",
+        "expires_at": {"$gt": bson::DateTime::from_chrono(now)},
+    });
+    let update_result = collection.update_one(approval_filter, update).await;
 
     let update_result = match update_result {
         Ok(update_result) => update_result,
@@ -205,7 +222,7 @@ async fn ensure_row_approvable(
     if row.expires_at <= now || row.status == DeviceCodeStatus::Expired {
         collection
             .update_one(
-                doc! { "_id": &row.id },
+                doc! { "_id": &row.id, "expires_at": bson::DateTime::from_chrono(row.expires_at) },
                 doc! { "$set": { "status": "expired" } },
             )
             .await?;
@@ -325,6 +342,7 @@ mod tests {
     use crate::models::user::{COLLECTION_NAME as USERS, User, UserType};
     use crate::models::user_service::{COLLECTION_NAME as USER_SERVICES, UserService};
     use crate::services::device_code_service::DEVICE_CODE_SIGNATURE_FAILURE_LOCK_THRESHOLD;
+    use crate::services::device_code_service::tests_support::hmac_key;
     use crate::services::device_code_service::tests_support::{setup_pending_row, sign_poll};
     use crate::services::device_code_service::{DeviceCodePoll, DeviceCodePollInput, poll};
     use crate::test_utils::{connect_test_database, test_encryption_keys, test_user};
@@ -405,28 +423,10 @@ mod tests {
         assert!(row.delivery_refresh_token_encrypted.is_some());
         assert!(row.refresh_token_hash.is_some());
         let encryption_keys = test_encryption_keys();
-        let decrypted_api_key = String::from_utf8(
-            encryption_keys
-                .decrypt(
-                    row.delivery_api_key_encrypted
-                        .as_deref()
-                        .expect("encrypted api key"),
-                )
+        let (decrypted_api_key, decrypted_refresh_token) =
+            super::super::record::open_pair(&encryption_keys, &row)
                 .await
-                .expect("decrypt api key"),
-        )
-        .expect("api key utf8");
-        let decrypted_refresh_token = String::from_utf8(
-            encryption_keys
-                .decrypt(
-                    row.delivery_refresh_token_encrypted
-                        .as_deref()
-                        .expect("encrypted refresh token"),
-                )
-                .await
-                .expect("decrypt refresh token"),
-        )
-        .expect("refresh token utf8");
+                .unwrap();
         assert!(decrypted_api_key.starts_with("nyxid_ag_"));
         assert_eq!(
             hash_token(&decrypted_refresh_token),
@@ -455,9 +455,9 @@ mod tests {
         else {
             panic!("expected approved");
         };
-        assert_eq!(api_key, decrypted_api_key);
+        assert_eq!(api_key.as_str(), decrypted_api_key.as_str());
         assert_eq!(node_id, approval.node_id);
-        assert_eq!(refresh_token, decrypted_refresh_token);
+        assert_eq!(refresh_token.as_str(), decrypted_refresh_token.as_str());
         assert_eq!(expires_in, DEVICE_CODE_DELIVERY_EXPIRES_IN_SECS);
         assert_eq!(api_key_expires_at, approval.api_key_expires_at);
         assert!(api_key_expires_at.is_some());
@@ -868,10 +868,12 @@ mod tests {
         let current_code = "AAAA-BBBB-CCCC".to_string();
         let history = vec![
             UserCodeGen {
+                display_nonce: None,
                 code: current_code,
                 generated_at: now,
             },
             UserCodeGen {
+                display_nonce: None,
                 code: response.user_code.clone(),
                 generated_at: now - Duration::seconds(31),
             },
@@ -1089,12 +1091,12 @@ mod tests {
         input: DeviceCodeApproveInput,
     ) -> AppResult<DeviceCodeApprove> {
         let encryption_keys = test_encryption_keys();
-        approve(db, &encryption_keys, actor_user_id, input).await
+        approve(db, &hmac_key(), &encryption_keys, actor_user_id, input).await
     }
 
     async fn poll_for_test(db: &Database, input: DeviceCodePollInput) -> AppResult<DeviceCodePoll> {
         let encryption_keys = test_encryption_keys();
-        poll(db, &encryption_keys, input).await
+        poll(db, &hmac_key(), &encryption_keys, input).await
     }
 
     async fn insert_user_service(db: &Database, user_id: &str, slug: &str) -> UserService {

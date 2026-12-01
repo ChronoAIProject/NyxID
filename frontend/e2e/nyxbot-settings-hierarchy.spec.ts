@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { openAccountMenu, openAssistant } from "./helpers";
+import { openNyxBotSettings, openAssistant } from "./helpers";
 import { sectionAddress } from "./settings-clarity-fixtures";
 import { NYXBOT_SETTINGS_SECTIONS, NYXBOT_SETTINGS_TITLES } from "../src/lib/assistant/nyxbot-settings-sections";
 
@@ -22,6 +22,17 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
         inbound_url: null, next_run_at: index === 0 ? "2026-10-16T12:00:00Z" : null,
         created_at: "2026-10-01T00:00:00Z", updated_at: "2026-10-01T00:00:00Z",
       }));
+      await page.route("**/src/lib/mock-data.ts*", async route => {
+        const response = await route.fetch();
+        const source = await response.text();
+        const signature = 'export function getMockResponse(endpoint, method = "GET", body) {';
+        expect(source).toContain(signature);
+        await route.fulfill({ response, body: source.replace(signature, `${signature}
+      if (endpoint.split("?")[0] === "/triggers") return undefined;`) });
+      });
+      await page.route("**/api/v1/channel-adapters", route => route.fulfill({ json: { adapters: [] } }));
+      await page.route("**/api/v1/channel-adapter-bindings", route => route.fulfill({ json: { bindings: [], next_after_id: null } }));
+      await page.route("**/api/v1/platform-personal-bindings", route => route.fulfill({ json: { bindings: [], next_before_id: null } }));
       await page.route("**/api/v1/triggers", route => route.fulfill({ json: { triggers } }));
       await page.route("**/api/v1/assistant/nyxagent/notifications/summary", route => route.fulfill({ json: { unread_count: 0, needs_decision_count: 0, by_source: [] } }));
       await openAssistant(page, { faults: { nyxagentEnabled: true } });
@@ -31,8 +42,7 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
         authStore.setState({ user: { ...user, capabilities: { ...user.capabilities, enabled_features: [...(user.capabilities?.enabled_features ?? []), "assistant:notifications", "nyxbot:service-adapters"] } } });
       });
       await expect(page.locator("html")).toHaveClass(new RegExp(`theme-${mode}`));
-      await openAccountMenu(page);
-      await page.getByRole("menuitem", { name: "NyxBot settings", exact: true }).click();
+      await openNyxBotSettings(page);
       const panel = page.locator('[role="dialog"]').filter({ has: page.locator("[data-form-viewport]") });
       await expect(panel).toBeVisible();
       await expect(panel).toHaveAccessibleName("NyxBot settings");

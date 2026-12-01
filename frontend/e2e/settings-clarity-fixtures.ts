@@ -11,7 +11,7 @@ export async function disclosureIcons(container: Locator, root: boolean) {
   if (root) expect(new Set(icons).size).toBe(icons.length);
 }
 
-export async function settingsApi(page: Page) {
+export async function settingsApi(page: Page, { billingAvailable = false }: { billingAvailable?: boolean } = {}) {
   const writes: { method: string; path: string; body: unknown }[] = [];
   let user = {
     id: "d4f5a6b7-c8d9-4e0f-a1b2-c3d4e5f60718",
@@ -24,7 +24,7 @@ export async function settingsApi(page: Page) {
     is_admin: false,
     is_active: true,
     created_at: "2026-01-01T00:00:00Z",
-    capabilities: { enabled_features: ["assistant:nyxagent-engine"] },
+    capabilities: { billing_available: billingAvailable, enabled_features: ["assistant:nyxagent-engine"] },
     profile_config: {
       security: { skip_mfa_for_approved_sign_ins: true },
       onboarding: { ai_services_completed_at: "2026-01-01T00:00:00Z" },
@@ -120,6 +120,7 @@ export async function sectionAddress(
   search: Record<string, unknown>,
   replace = true,
 ) {
+  await page.waitForFunction(() => Boolean((window as unknown as { __nyxApp?: { router?: unknown } }).__nyxApp?.router));
   await page.evaluate(
     async ({ pathname, search, replace }) => {
       const { router } = (
@@ -168,6 +169,7 @@ export async function clarityTheme(page: Page, width: number, mode: "light" | "d
 }
 
 export async function accountSection(page: Page, section: string) {
+  await page.waitForFunction(() => Boolean((window as unknown as { __nyxApp?: { router?: unknown } }).__nyxApp?.router));
   await page.evaluate(async (section) => {
     const { router } = (
       window as unknown as {
@@ -189,6 +191,7 @@ export async function accountSection(page: Page, section: string) {
 }
 
 export async function billingSection(page: Page, section: string) {
+  await expect(page.getByText("Billing owner", { exact: true })).toBeVisible();
   await page.evaluate(async (section) => {
     const { router } = (
       window as unknown as {

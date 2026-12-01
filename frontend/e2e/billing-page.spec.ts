@@ -1,12 +1,114 @@
+import { mockDashboard } from "./managed-onboarding-fixtures";
 import { billingSection } from "./settings-clarity-fixtures";
-import { billingApi, benefitPreview } from "./billing-api-fixtures";
 import { expect, test, type Page, type Locator } from "@playwright/test";
 import {
+  billingAgentUsage,
+  billingAllowance,
+  billingBenefitPreview,
+  billingCatalog,
+  billingGrant,
+  billingRow,
   billingUsage,
   billingWallet,
   billingExpandedAllowances,
   billingExpandedRows,
 } from "../src/test/billing-fixture";
+
+async function billingApi(page: Page) {
+  await mockDashboard(page);
+  await page.route("**/api/v1/users/me", (route) =>
+    route.fulfill({
+      json: {
+        id: "test-user",
+        email: "test@example.test",
+        display_name: "Billing test",
+        is_admin: false,
+        is_active: true,
+        email_verified: true,
+        created_at: "2026-09-01T00:00:00Z",
+        onboarding_completed: true,
+        capabilities: { billing_available: true },
+      },
+    }),
+  );
+  await page.route("**/api/v1/catalog?**", (route) =>
+    route.fulfill({ json: { entries: billingCatalog } }),
+  );
+  await page.route("**/api/v1/api-keys/usage?**", (route) =>
+    route.fulfill({
+      json: {
+        usage: [billingAgentUsage()],
+        days: 7,
+        since: "2026-10-01T00:00:00Z",
+      },
+    }),
+  );
+  await page.route("**/api/v1/billing/wallet", (route) =>
+    route.fulfill({ json: billingWallet() }),
+  );
+  await page.route("**/api/v1/billing/benefits?**", (route) =>
+    route.fulfill({ json: billingBenefitPreview() }),
+  );
+  await page.route("**/api/v1/billing/grants", (route) =>
+    route.fulfill({
+      json: { grants: [billingGrant()], page: 1, per_page: 50, total: 1 },
+    }),
+  );
+  await page.route("**/api/v1/billing/allowances", (route) =>
+    route.fulfill({
+      json: {
+        allowances: (
+          [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "images",
+          ] as const
+        ).map((metric) => billingAllowance(metric)),
+      },
+    }),
+  );
+  await page.route("**/api/v1/billing/usage?**", (route) =>
+    route.fulfill({
+      json: billingUsage(
+        new URL(route.request().url()).searchParams.get("period") === "24h"
+          ? []
+          : [
+              billingRow(),
+              billingRow({
+                service_slug: "free-service",
+                billable: false,
+                estimated_credits_micros: 0,
+                grant_credits_micros: 0,
+              }),
+            ],
+      ),
+    }),
+  );
+  await page.route("**/api/v1/billing/topups?**", (route) =>
+    route.fulfill({
+      json: {
+        owner_id: "test-user",
+        topups: [
+          {
+            id: "purchase",
+            created_at: "2026-09-25T00:00:00Z",
+            amount_credits: 100,
+            status: "paid",
+            receipt_available: true,
+            lago_invoice_id: "invoice",
+            invoice_number: "INV-1",
+            credits_expire_at: "2027-09-25T00:00:00Z",
+          },
+        ],
+        page: 1,
+        per_page: 10,
+        total: 1,
+      },
+    }),
+  );
+}
 
 async function selectMetrics(page: Page, scope: Locator, names: RegExp[]) {
   await scope.getByRole("button", { name: "Filter metrics" }).click();
@@ -42,7 +144,7 @@ for (const width of [1440, 768, 390, 320]) {
       route.fulfill({ json: billingUsage(billingExpandedRows()) }),
     );
     await page.route("**/api/v1/billing/benefits?**", (route) =>
-      route.fulfill({ json: benefitPreview(billingExpandedAllowances()) }),
+      route.fulfill({ json: billingBenefitPreview(billingExpandedAllowances()) }),
     );
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
@@ -566,7 +668,7 @@ for (const width of [1440, 768, 390, 320]) {
   });
 }
 
-test("top-up and receipt buttons use the real API actions", async ({
+test("top-up and receipt buttons use the billing API", async ({
   page,
   context,
 }) => {
@@ -577,13 +679,14 @@ test("top-up and receipt buttons use the real API actions", async ({
   const checkouts: Record<string, unknown>[] = [];
   await page.route("**/api/v1/billing/topup", async (route) => {
     expect(route.request().method()).toBe("POST");
-    checkouts.push(route.request().postDataJSON());
+    const request = route.request().postDataJSON();
+    checkouts.push(request);
     await route.fulfill({
       json: {
         owner_id: "test-user",
         checkout_url: "https://billing.example.test/checkout",
-        amount_credits: 100,
-        idempotency_key: checkouts[0]!.idempotency_key,
+        amount_credits: request.amount_credits,
+        idempotency_key: request.idempotency_key,
         reused: false,
         status: "checkout_created",
       },
@@ -602,10 +705,43 @@ test("top-up and receipt buttons use the real API actions", async ({
   await expect(receipt).toHaveURL("https://billing.example.test/receipt");
   await receipt.close();
   await page.getByRole("button", { name: "Add credits" }).click();
-  await page.getByRole("button", { name: "Continue to payment" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add credits" });
+  const input = dialog.getByRole("spinbutton");
+  const continueButton = dialog.getByRole("button", { name: "Continue to payment" });
+  await expect(input).toHaveValue("20");
+  await expect(dialog.getByRole("button", { name: "US$20", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(dialog.locator("#topup-total")).toHaveText("20 credits · Subtotal: USD 20.00");
+  await input.fill("19");
+  await expect(dialog.locator("#topup-total")).toHaveText("19 credits · Subtotal: USD 19.00");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: "Add credits" }).click();
+  await expect(input).toHaveValue("20");
+  await expect(dialog.getByRole("button", { name: "US$20", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(dialog.locator("#topup-total")).toHaveText("20 credits · Subtotal: USD 20.00");
+  const presets = dialog.getByRole("button", { name: /^US\$(20|50|100|500)$/ });
+  await expect(presets).toHaveText(["US$20", "US$50", "US$100", "US$500"]);
+  for (const amount of ["20", "50", "100", "500"]) {
+    await presets.filter({ hasText: new RegExp(`^US\\$${amount}$`) }).click();
+    await expect(input).toHaveValue(amount);
+  }
+  await input.fill("9");
+  await expect(continueButton).toBeDisabled();
+  await input.fill("10");
+  await expect(continueButton).toBeEnabled();
+  await input.fill("37");
+  await expect(continueButton).toBeEnabled();
+  await expect(dialog.locator("#topup-total")).toHaveText("37 credits · Subtotal: USD 37.00");
+  await input.fill("10000000");
+  await expect(continueButton).toBeEnabled();
+  await input.fill("10000001");
+  await expect(continueButton).toBeDisabled();
+  await input.fill("9223372036854775808");
+  await expect(continueButton).toBeDisabled();
+  await input.fill("20");
+  await continueButton.click();
   await expect(page).toHaveURL("https://billing.example.test/checkout");
   expect(checkouts).toHaveLength(1);
-  expect(checkouts[0]).toMatchObject({ amount_credits: 100 });
+  expect(checkouts[0]).toMatchObject({ amount_credits: 20 });
   expect(checkouts[0]!.idempotency_key).toMatch(/^[\da-f-]{36}$/);
 });
 
@@ -674,7 +810,7 @@ for (const width of [1440, 390]) {
       const pageNumber = Number(
         new URL(route.request().url()).searchParams.get("page"),
       );
-      const data = benefitPreview();
+      const data = billingBenefitPreview();
       data.total_grants = 51;
       data.page = pageNumber;
       data.grants[0]!.id = `grant-${pageNumber}`;
@@ -712,7 +848,7 @@ test("singular benefit amounts and grant history read correctly on mobile", asyn
   await page.route("**/api/v1/billing/wallet", (route) =>
     route.fulfill({ json: { ...billingWallet(), available: "0" } }),
   );
-  const data = benefitPreview();
+  const data = billingBenefitPreview();
   data.summary.unreserved = "1";
   data.grants[0]!.available = "1";
   data.grants[0]!.amount = "1";
@@ -767,7 +903,7 @@ for (const theme of ["light", "dark"] as const) {
       }),
     );
     await page.route("**/api/v1/billing/benefits?**", (route) =>
-      route.fulfill({ json: benefitPreview(billingExpandedAllowances()) }),
+      route.fulfill({ json: billingBenefitPreview(billingExpandedAllowances()) }),
     );
     await page.goto("/billing");
     const benefits = page.getByLabel("Current available benefits", { exact: true }).filter({ visible: true });

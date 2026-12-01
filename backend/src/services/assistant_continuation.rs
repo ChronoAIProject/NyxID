@@ -9,6 +9,37 @@ use mongodb::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub(crate) fn native_activity_names() -> &'static std::collections::HashSet<String> {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> =
+        std::sync::LazyLock::new(|| {
+            let mut definitions = super::mcp_service::generate_tool_definitions(&[], None);
+            definitions.extend(crate::services::machine_tools::definitions());
+            definitions.push(crate::services::assistant_resource_service::definition());
+            definitions.push(crate::services::assistant_tool_result_service::definition());
+            definitions.push(crate::services::assistant_upload_service::definition());
+            definitions.push(crate::services::assistant_upload_service::list_definition());
+            definitions
+                .push(crate::services::assistant_nyxagent::conversation_history_definition());
+            let mut names: std::collections::HashSet<String> =
+                definitions.into_iter().map(|tool| tool.name).collect();
+            for name in crate::services::assistant_account_tools::TOOL_NAMES
+                .iter()
+                .chain(crate::services::assistant_team_tools::TOOL_NAMES)
+                .chain(crate::services::assistant_team_tools::AGENT_TOOL_NAMES)
+                .chain(std::iter::once(
+                    &crate::services::assistant_group_task::RECEIPT_TOOL,
+                ))
+                .chain(std::iter::once(
+                    &crate::services::assistant_group_task::proposal::TOOL,
+                ))
+            {
+                names.insert(format!("nyxid__{name}"));
+            }
+            names
+        });
+    &NAMES
+}
+
 /// Object key order is irrelevant; array order (including call order) is not.
 pub fn canonical_digest(value: &Value) -> String {
     fn canonical(value: &Value) -> Value {
@@ -55,6 +86,7 @@ pub async fn started(
     db: &Database,
     owner: &str,
     conversation: &str,
+    turn_id: &str,
 ) -> AppResult<Option<ActiveTurn>> {
     let row = db
         .collection::<bson::Document>(COLLECTION_NAME)
@@ -62,7 +94,7 @@ pub async fn started(
             doc! {
                 "_id": conversation,
                 "user_id": owner,
-                "active_turn.turn_id": {"$type": "string"},
+                "active_turn.turn_id": turn_id,
                 "active_turn.stop_requested": {"$ne": true},
             },
             doc! {"$inc": {"active_turn.tool_progress.started": 1_i64}},
@@ -164,11 +196,7 @@ pub async fn completed(
 pub const HARD_MAX: i32 = 32;
 pub const INSTRUCTION: &str = "Continue the task where you left off. Observe current state before repeating an action whose result was uncertain. Do not repeat completed work. Stop when the task is complete or an owner decision is needed.";
 
-pub struct Continuations {
-    maximum: u32,
-    pub count: u32,
-    previous: Option<String>,
-}
+pub use crate::models::assistant_conversation::Continuations;
 impl Continuations {
     pub fn new(maximum: i32) -> Self {
         Self {
@@ -210,8 +238,19 @@ mod tests {
         }})
         .await
         .unwrap();
-        let started = started(&db, "owner", "thread").await.unwrap().unwrap();
-        super::started(&db, "owner", "thread").await.unwrap();
+        assert!(
+            started(&db, "owner", "thread", "previous")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let started = started(&db, "owner", "thread", "turn")
+            .await
+            .unwrap()
+            .unwrap();
+        super::started(&db, "owner", "thread", "turn")
+            .await
+            .unwrap();
         let secret = uuid::Uuid::new_v4().to_string();
         let call = call_digest(
             "tool",

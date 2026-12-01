@@ -22,6 +22,11 @@ use wiremock::{
 };
 
 const PERSON: &str = "00000000-0000-4000-8000-000000000001";
+
+async fn cleanup(state: &AppState) {
+    crate::services::security_readiness_service::stop_test_replica(&state.db).await;
+    test_utils::drop_test_database(&state.db).await;
+}
 fn capabilities() -> Value {
     json!({"platform_models":{"protocol":adapter::PROTOCOL,"version":1,"text":true,
         "function_tools":true,"image_input":true,"streaming":true,"compaction":true}})
@@ -241,7 +246,7 @@ async fn exact_thread_key_requires_paired_bridge_and_bills_only_the_actor() {
             .unwrap(),
         0
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 #[tokio::test]
 async fn twenty_duplicate_occurrences_make_one_provider_attempt() {
@@ -274,7 +279,7 @@ async fn twenty_duplicate_occurrences_make_one_provider_attempt() {
             .unwrap(),
         1
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 #[tokio::test]
 async fn stopped_turn_wrong_key_and_revoked_entitlement_make_no_provider_calls() {
@@ -380,7 +385,7 @@ async fn stopped_turn_wrong_key_and_revoked_entitlement_make_no_provider_calls()
             .unwrap(),
         0
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 #[tokio::test]
 async fn guests_and_unready_replicas_refuse_platform_admission() {
@@ -453,7 +458,7 @@ async fn guests_and_unready_replicas_refuse_platform_admission() {
             .await
             .is_ok()
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 #[test]
 fn bridge_capabilities_are_closed_and_image_bounds_only_narrow() {
@@ -589,7 +594,7 @@ async fn runtime_contract_bridge_uses_exact_thread_key_and_public_manifest() {
             .is_none()
     );
     task.abort();
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -789,7 +794,7 @@ async fn org_shared_and_collaboration_specialists_keep_original_person_and_live_
             .status()
             .is_success()
         );
-        state.db.drop().await.unwrap();
+        cleanup(&state).await;
     }
 }
 
@@ -954,7 +959,7 @@ async fn image_input_requires_this_turn_read_and_live_retention() {
         Err(AppError::AssistantAttachmentExpired)
     ));
     assert!(!app.oneshot(send()).await.unwrap().status().is_success());
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -1048,7 +1053,7 @@ async fn discovery_selection_and_model_grants_share_live_public_entitlements() {
         ""
     );
     specialist.model = plan.model.public_id.clone();
-    let summary = team::summaries_for_agents(&state.db, PERSON, vec![specialist.clone()], 0)
+    let summary = team::summaries_for_agents(&state.db, PERSON, vec![specialist.clone()], 0, None)
         .await
         .unwrap();
     assert!(summary[0].model_unavailable);
@@ -1060,14 +1065,14 @@ async fn discovery_selection_and_model_grants_share_live_public_entitlements() {
         .delete_one(doc! {"_id":&plan.model.id})
         .await
         .unwrap();
-    let summary = team::summaries_for_agents(&state.db, PERSON, vec![specialist], 0)
+    let summary = team::summaries_for_agents(&state.db, PERSON, vec![specialist], 0, None)
         .await
         .unwrap();
     assert!(
         summary[0].services.is_empty(),
         "deleted models cannot expose internal offering slugs"
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -1150,7 +1155,7 @@ async fn lost_provider_result_never_reopens_an_occurrence_and_narrowed_scopes_re
             .unwrap(),
         0
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -1230,7 +1235,7 @@ async fn invocation_selection_rechecks_entitlements_and_cancellation_fences_call
         1,
         "denied admission must roll back its invocation"
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -1245,6 +1250,7 @@ async fn existing_personal_approval_and_explicit_deny_are_not_bypassed() {
         state.clone(),
         Arc::new(execution::Runtime::mocked(&server.uri())),
     );
+    crate::services::security_readiness_service::refresh_test_replica_heartbeat(&state.db).await;
     let response = app
         .clone()
         .oneshot(request(
@@ -1280,17 +1286,26 @@ async fn existing_personal_approval_and_explicit_deny_are_not_bypassed() {
         .count_documents(doc! {})
         .await
         .unwrap();
-    assert_eq!(
-        app.oneshot(request(
+    crate::services::security_readiness_service::refresh_test_replica_heartbeat(&state.db).await;
+    let denied = app
+        .oneshot(request(
             &key,
             &row,
             &plan.model.public_id,
-            &uuid::Uuid::new_v4().to_string()
+            &uuid::Uuid::new_v4().to_string(),
         ))
         .await
-        .unwrap()
-        .status(),
-        http::StatusCode::FORBIDDEN
+        .unwrap();
+    let status = denied.status();
+    let body = axum::body::to_bytes(denied.into_body(), 65536)
+        .await
+        .unwrap();
+    let error: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    assert_eq!(
+        status,
+        http::StatusCode::FORBIDDEN,
+        "explicit deny returned error {}",
+        error["error"]
     );
     assert_eq!(
         state
@@ -1310,7 +1325,7 @@ async fn existing_personal_approval_and_explicit_deny_are_not_bypassed() {
             .unwrap(),
         0
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -1382,7 +1397,7 @@ async fn runtime_without_image_capable_bridge_settles_before_any_inference() {
             .unwrap(),
         0
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
 }
 
 #[tokio::test]
@@ -1464,6 +1479,7 @@ async fn discovery_degrades_for_unready_and_unknown_fleets_without_authorizing_e
         state.clone(),
         Arc::new(execution::Runtime::mocked(&server.uri())),
     );
+    crate::services::security_readiness_service::stop_test_replica(&state.db).await;
     let replicas = state
         .db
         .collection::<Document>(crate::models::security_replica::COLLECTION_NAME);
@@ -1535,5 +1551,70 @@ async fn discovery_degrades_for_unready_and_unknown_fleets_without_authorizing_e
             .unwrap(),
         0
     );
-    state.db.drop().await.unwrap();
+    cleanup(&state).await;
+}
+
+#[tokio::test]
+async fn repeated_platform_model_authority_uses_the_live_calling_key() {
+    let (state, initial_plan, row, key) = setup().await;
+    adapter::activate_bridge(&state.db, &row, &capabilities())
+        .await
+        .unwrap();
+    // Production builds its plan from persisted authority, including BSON
+    // timestamp precision; the seed plan still contains in-memory timestamps.
+    let plan = adapter::selection_plan(&state, PERSON, &initial_plan.model.public_id)
+        .await
+        .unwrap();
+    let stored = state
+        .db
+        .collection::<crate::models::api_key::ApiKey>("api_keys")
+        .find_one(doc! {"_id":&key.api_key_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let auth = crate::mw::auth::api_key_auth_user(&state.db, &stored, None, None, None)
+        .await
+        .unwrap();
+    let handle = row
+        .active_turn
+        .as_ref()
+        .unwrap()
+        .platform_model_context
+        .as_deref()
+        .unwrap();
+    let body = serde_json::to_vec(&json!({"model":plan.model.public_id,"messages":[{"role":"user","content":"hello"}],"max_tokens":128})).unwrap();
+    adapter::check_request(&state, &auth, handle, &plan, &body)
+        .await
+        .expect("the admitted model authority must be valid before adding rules");
+    let mut sibling = stored.clone();
+    sibling.id = uuid::Uuid::new_v4().to_string();
+    sibling.key_hash = crate::crypto::token::hash_token("sibling-model-test-key");
+    state
+        .db
+        .collection::<crate::models::api_key::ApiKey>("api_keys")
+        .insert_one(&sibling)
+        .await
+        .unwrap();
+    let configs = state.db.collection::<Document>("service_approval_configs");
+    for keys in [
+        vec![key.api_key_id.clone()],
+        vec![sibling.id.clone()],
+        vec![],
+    ] {
+        configs.delete_many(doc! {}).await.unwrap();
+        configs.insert_one(doc! {"_id":uuid::Uuid::new_v4().to_string(),"user_id":PERSON,"service_id":&plan.offering.id,"service_name":"Model",
+            "approval_required":false,"rules":[{"resource_pattern":"*","effect":"deny","api_key_ids":&keys}],
+            "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}).await.unwrap();
+        for _ in 0..2 {
+            let result = adapter::check_request(&state, &auth, handle, &plan, &body).await;
+            assert_eq!(
+                matches!(result, Err(AppError::Forbidden(_))),
+                keys != vec![sibling.id.clone()]
+            );
+            if keys == vec![sibling.id.clone()] {
+                result.unwrap();
+            }
+        }
+    }
+    cleanup(&state).await;
 }

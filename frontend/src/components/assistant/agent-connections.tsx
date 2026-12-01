@@ -1,4 +1,3 @@
-import { useCappedItems } from "@/hooks/use-capped-items";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { describeChanges, changeList } from "@/lib/grouped-form-changes";
@@ -23,7 +22,6 @@ import {
 import {
   connectionAvailable,
   connectionOwnerLabel,
-  connectionsForAgent,
 } from "@/lib/assistant/connection-context";
 import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
 import type { KeyInfo } from "@/types/keys";
@@ -36,10 +34,18 @@ export function AgentConnections({
   useUiTranslation();
   const keys = useKeys();
   const inventory = keys.data ?? [];
-  const connections = connectionsForAgent(agent, inventory);
+  const connections =
+    agent.kind === "nyxbot"
+      ? inventory
+      : inventory.filter(
+          (key) =>
+            agent.services.includes(key.id) ||
+            agent.services.includes(key.slug),
+        );
   return (
     <section aria-label={translateUi("Connections")} className="space-y-3">
       <GroupedList
+        title={translateUi("Connections")}
         footer={
           <>
             <p>{translateUi("Accounts grouped by service, so you can see which source this agent can use. A connection chooses an account. Folder, database and other resource restrictions depend on the service’s operation limits.")}</p>
@@ -49,7 +55,7 @@ export function AgentConnections({
           </>
         }
       >
-        <GroupedRow search={{ id: "manage-connections", title: "Manage connected accounts", breadcrumb: "Access › Connections" }} asChild interactive>
+        <GroupedRow search={{ id: "manage-connections", title: translateUi("Manage connected accounts"), breadcrumb: translateUi("Access") + " › " + translateUi("Connections") }} asChild interactive>
           <Link to="/keys">
             <span className="flex-1">{translateUi("Manage connected accounts")}</span>
             <ChevronRight aria-hidden className="size-[1.125em]" />
@@ -144,18 +150,17 @@ function ConnectionGroups({
   readonly disabled?: boolean;
 }) {
   useUiTranslation();
-  const visible = useCappedItems(groups.flatMap(group => group.connections));
   return (
     <div className="space-y-6">
-      {groups.filter(group => group.id === order?.groupId || group.connections.some(key => visible.items.includes(key))).map((group) => {
+      {groups.map((group) => {
         const editing = order?.groupId === group.id;
-        const rows = editing ? order.connections : group.connections.filter(key => visible.items.includes(key));
+        const rows = editing ? order.connections : group.connections;
         return (
           <GroupedList key={group.id} title={group.name} info="Accounts connected to this service. Choose which account this agent should try first.">
             <div className="space-y-0">
               <ol aria-label={translateUi("{{value1}} connections", { value1: group.name })}>
                 {rows.map((key, index) => (
-                  <GroupedRow search={{ id: `connection-${key.id}`, title: key.label, breadcrumb: `Access › Connections › ${group.name}`, keywords: `${key.slug} ${connectionOwnerLabel(key)} ${connectionAvailable(key) ? "Available" : "Unavailable"}` }} asChild key={key.id}>
+                  <GroupedRow search={{ id: `connection-${key.id}`, title: key.label, breadcrumb: `${translateUi("Access")} › ${translateUi("Connections")} › ${group.name}`, keywords: `${key.slug} ${connectionOwnerLabel(key)} ${connectionAvailable(key) ? "Available" : "Unavailable"}` }} asChild key={key.id}>
                     <li>
                       <span className="min-w-0 flex-1 break-words">
                         <span className="block font-medium">{key.label}</span>
@@ -221,14 +226,15 @@ function ConnectionGroups({
                   <ConnectionOrderForm order={order} disabled={disabled} />
                 ) : (
                   group.id.startsWith("catalog:") &&
-                  group.connections.length > 1 && (
+                  rows.length > 1 && (
                     <GroupedRow asChild interactive>
                       <button
                         type="button"
+                        aria-label={translateUi("Edit connection order · All my agents")}
                         disabled={disabled || Boolean(order.reason)}
                         title={order.reason}
                         onClick={() => order.start(group)}
-                      >{translateUi("Edit connection order")}</button>
+                      ><span>{translateUi("Edit connection order")}</span><span className="ml-auto type-secondary text-text-tertiary">{translateUi("All my agents")}</span></button>
                     </GroupedRow>
                   )
                 ))}
@@ -236,7 +242,6 @@ function ConnectionGroups({
           </GroupedList>
         );
       })}
-      {visible.remaining > 0 && <GroupedList><GroupedRow asChild interactive><button type="button" onClick={visible.showAll}>{translateUi("Show all")}</button></GroupedRow></GroupedList>}
     </div>
   );
 }

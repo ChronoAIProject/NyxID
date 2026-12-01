@@ -475,7 +475,7 @@ it.each(["Control", "Meta", "Shift", "Alt"])("keeps the drawer on %s-modified St
   expect(router.state.location.pathname).toBe("/assistant/plugins");
 });
 
-it("lets the menu consume Escape before the drawer and hands NyxBot focus to the account button", async () => {
+it("lets the menu consume Escape before the drawer and returns Settings focus to the account button", async () => {
   await open("/assistant/plugins");
   await drawerAccountMenu();
   await userEvent.keyboard("{Escape}");
@@ -484,8 +484,8 @@ it("lets the menu consume Escape before the drawer and hands NyxBot focus to the
   const trigger = within(screen.getAllByTestId("sidebar-nyxagent")[1]!).getByRole("button", { name: "Account menu" });
   await waitFor(() => expect(trigger).toHaveFocus());
   await userEvent.click(trigger);
-  await userEvent.click(screen.getByRole("menuitem", { name: "NyxBot settings" }));
-  expect(await screen.findByRole("dialog", { name: "NyxBot settings" })).toBeVisible();
+  await userEvent.click(screen.getByRole("menuitem", { name: "Settings" }));
+  expect(await screen.findByRole("dialog", { name: "Account Settings" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Close chats", hidden: true })).not.toBeInTheDocument();
   await userEvent.keyboard("{Escape}");
   await waitFor(() => expect(screen.getByRole("button", { name: "Account menu" })).toHaveFocus());
@@ -498,14 +498,20 @@ it.each(["/assistant?panel=settings&panelTab=display", "/assistant?panel=billing
   await waitFor(() => expect(screen.queryByRole("button", { name: "Close chats", hidden: true })).not.toBeInTheDocument());
 });
 
-it.each([true, false])("gates the account menu and keeps Studio destinations and logout (engine %s)", async (nyxagent) => {
+it.each([true, false])("shows the same account actions with NyxAgent enabled or disabled (%s)", async (nyxagent) => {
   setEngine(nyxagent);
   await open("/assistant/plugins");
   await userEvent.click(screen.getByRole("button", { name: "Account menu" }));
-  expect(screen.queryByRole("menuitem", { name: "NyxBot settings" }) !== null).toBe(nyxagent);
-  expect(screen.getByRole("menuitem", { name: "Notification settings (opens in Studio)" })).toHaveAttribute("href", "/approvals/settings");
+  expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+    "Settings", "Billing", "Usage", "Open Studio", "Log out",
+  ]);
   expect(screen.getByRole("menuitem", { name: "Open Studio" })).toHaveAttribute("href", "/dashboard");
-  await userEvent.click(screen.getByRole("menuitem", { name: "Log out" }));
+});
+
+it("can log out from the Settings profile", async () => {
+  await open("/assistant?panel=settings");
+  await userEvent.click(await screen.findByRole("button", { name: /^Profile/ }));
+  await userEvent.click(await screen.findByRole("button", { name: "Log out" }));
   expect(state.logout).toHaveBeenCalledOnce();
 });
 
@@ -526,8 +532,8 @@ it("restores focus to the account menu after closing", async () => {
   const router = await open("/assistant/plugins");
   const trigger = screen.getByRole("button", { name: "Account menu" });
   await userEvent.click(trigger);
-  await userEvent.click(screen.getByRole("menuitem", { name: "NyxBot settings" }));
-  const dialog = await screen.findByRole("dialog", { name: "NyxBot settings" });
+  await userEvent.click(screen.getByRole("menuitem", { name: "Settings" }));
+  const dialog = await screen.findByRole("dialog", { name: "Account Settings" });
   expect(screen.getByRole("button", { name: "Account menu", hidden: true })).toHaveClass("bg-overlay-strong");
   expect(router.state.location.pathname).toBe("/assistant/plugins");
   expect(document.title).toBe("nyxid - Plugins");
@@ -750,8 +756,6 @@ it.each([
   { surface: "NyxBot consolidated Tasks", label: "Specialists working at once", title: "Tasks & specialists", hint: "NyxBot settings", address: { panel: "nyxbot", panelTab: "tasks" } },
   { surface: "Account nested Display view", label: "Maximum composer height", title: "Layout", hint: "Account Settings", address: { panel: "settings", panelTab: "display/layout" } },
   { surface: "Billing bill", label: "Past usage invoices", title: "This period's bill", hint: "Billing & Usage", address: { panel: "billing", panelTab: "billing", panelSection: "billing/bill" } },
-  { surface: "agent consolidated Overview", label: "Channel progress reply", title: "Overview", hint: "Scout", address: { agent: "scout", details: "overview" } },
-  { surface: "agent nested Voice", label: "Voice instructions", title: "Voice", hint: "Scout", address: { agent: "scout", details: "overview/voice" } },
 ])("opens $surface from its rendered search label", async ({ label, title, hint, address }) => {
   const { router, user, dialog, input } = await searchWorkspace();
   await user.type(input, label);
@@ -772,10 +776,4 @@ it("omits a disabled push setting from workspace search", async () => {
   const { user, dialog, input } = await searchWorkspace();
   await user.type(input, "Automation results");
   expect(within(dialog).queryByRole("option", { name: "Notifications NyxBot settings" })).not.toBeInTheDocument();
-}, SEARCH_JOURNEY_TIMEOUT);
-
-it("omits a gated agent setting from workspace search", async () => {
-  const { user, dialog, input } = await searchWorkspace();
-  await user.type(input, "Device voice");
-  expect(within(dialog).queryByRole("option", { name: "Access Scout" })).not.toBeInTheDocument();
 }, SEARCH_JOURNEY_TIMEOUT);

@@ -2,6 +2,7 @@ import { appI18n } from "@/i18n/instance";
 import zhCN from "@/i18n/locales/app/zh-CN";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { withAccountPanelSearch, validateSettingsSearch } from "@/lib/assistant/account-panel-search";
+import "@/i18n";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -22,13 +23,14 @@ import type { User } from "@/types/api";
 import { SettingsPage } from "./settings";
 
 const { securityUser, mockDisable, toastSuccess, toastError } = vi.hoisted(() => ({
-  securityUser: { display_name: "Reader", email: "reader@example.com", email_verified: true, mfa_enabled: false, social_provider: null as string | null, has_password: true },
+  securityUser: { id: "owner", display_name: "Reader", avatar_url: null, email: "reader@example.com", email_verified: true, mfa_enabled: false, social_provider: null as string | null, has_password: true },
   mockDisable: vi.fn(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
 }));
 vi.mock("sonner", () => ({ toast: { success: toastSuccess, error: toastError } }));
 vi.mock("@/hooks/use-auth", () => ({
+  useLogout: () => ({ mutateAsync: vi.fn() }),
   useUser: () => ({ data: { ...securityUser, has_password: useAuthStore.getState().user?.has_password }, isSuccess: true }),
   useMfaDisable: () => ({ mutateAsync: mockDisable }),
   useRevokeSession: () => ({ mutateAsync: vi.fn() }),
@@ -100,6 +102,13 @@ async function open(
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
   client.setQueryData(["sessions"], []);
+  client.setQueryData(["notifications", "settings"], {
+    telegram_connected: false, telegram_enabled: false, push_enabled: true,
+    approval_required: true, approval_timeout_secs: 60, grant_expiry_days: 30,
+  });
+  client.setQueryData(["notifications", "devices"], { devices: [] });
+  client.setQueryData(["approvals", "service-configs", "personal"], { configs: [] });
+  client.setQueryData(["user-services"], []);
   render(
     <QueryClientProvider client={client}>
       <TooltipProvider>
@@ -125,15 +134,20 @@ async function saveSettings() {
 describe.each(["/settings", "/assistant"] as const)(
   "SettingsPage at %s",
   (route) => {
-    it("opens on six concise rows with no editor or save bar", async () => {
+    it("opens on seven concise rows with no editor or save bar", async () => {
       await open(route, "");
-      expect(document.querySelectorAll("button[data-drawer-page-trigger]")).toHaveLength(6);
+      expect(document.querySelectorAll("button[data-drawer-page-trigger]")).toHaveLength(7);
+      expect([...document.querySelectorAll("button[data-drawer-page-trigger]")].map(row => row.getAttribute("data-drawer-page-trigger"))).toEqual(["profile", "security", "sessions", "notifications", "privacy", "display", "mcp"]);
       expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
       expect(screen.queryByRole("region", { name: "Unsaved changes" })).not.toBeInTheDocument();
     });
 
     it.each(ACCOUNT_SETTINGS_SECTIONS)("keeps sibling groups without nested cards on %s", async section => {
       await open(route, section);
+      if (section === "notifications") {
+        expect(await screen.findByRole("switch", { name: "Mentions in groups" })).toBeVisible();
+        return;
+      }
       const detail = document.querySelector(`[data-grouped-detail]:not([hidden])[aria-label]`)!;
       expect(detail.querySelector("[data-grouped-list]")).not.toBeNull();
       expect(detail.querySelector("[data-grouped-list] [data-grouped-list], [data-slot=card]")).toBeNull();
@@ -184,10 +198,12 @@ describe.each(["/settings", "/assistant"] as const)(
     });
 
     it("keeps profile drafts across tabs, reviews only the name, and preserves the update API", async () => {
+      const config = { ...useAuthStore.getState().user!.profile_config!, analytics: { prompt_seen: true } };
+      useAuthStore.setState({ user: { ...useAuthStore.getState().user!, profile_config: config } });
       const original = transport.getMockImplementation()!;
       transport.mockImplementation(async (url, options) => url === "/api/v1/users/me" && options?.method === "PUT"
         ? new Response(JSON.stringify({ ...securityUser, id: "owner", display_name: "Updated Reader" })) : original(url, options));
-      await open(route);
+      const { client } = await open(route);
       const name = screen.getByRole("textbox", { name: "Name" });
       expect(name).toHaveValue("Reader");
       expect(screen.queryByRole("region", { name: "Unsaved changes" })).not.toBeInTheDocument();
@@ -202,11 +218,19 @@ describe.each(["/settings", "/assistant"] as const)(
       await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
       const review = screen.getByRole("dialog", { name: "Review changes" });
       expect(review).toHaveTextContent("Name: Reader → Updated Reader");
+      try {
+        await act(() => appI18n.changeLanguage("zh-CN").then(() => undefined));
+        expect(review).toHaveTextContent("名称: Reader → Updated Reader");
+      } finally {
+        await act(() => appI18n.changeLanguage("en").then(() => undefined));
+      }
       expect(review).not.toHaveTextContent(securityUser.email);
       await userEvent.click(within(review).getByRole("button", { name: "Save changes" }));
       await waitFor(() => expect(screen.queryByRole("region", { name: "Unsaved changes" })).not.toBeInTheDocument());
       expect(transport).toHaveBeenCalledWith("/api/v1/users/me", expect.objectContaining({ method: "PUT", body: JSON.stringify({ display_name: "Updated Reader" }) }));
       expect(useAuthStore.getState().user?.display_name).toBe("Updated Reader");
+      expect(useAuthStore.getState().user?.profile_config).toEqual(config);
+      expect(client.getQueryData<User>(["user", "me"])?.profile_config).toEqual(config);
     });
 
     it("retains profile edits made while a save is pending against the saved baseline", async () => {
@@ -236,6 +260,25 @@ describe.each(["/settings", "/assistant"] as const)(
       expect(name).toHaveValue("Saved name");
     });
 
+    it("does not apply a pending profile update to a successor account", async () => {
+      let finish!: (response: Response) => void;
+      const original = transport.getMockImplementation()!;
+      transport.mockImplementation(async (url, options) => url === "/api/v1/users/me" && options?.method === "PUT"
+        ? new Promise<Response>(resolve => { finish = resolve; }) : original(url, options));
+      const { client } = await open(route);
+      await userEvent.type(screen.getByRole("textbox", { name: "Name" }), " draft");
+      await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      const review = screen.getByRole("dialog", { name: "Review changes" });
+      await userEvent.click(within(review).getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(finish).toBeTypeOf("function"));
+      const successor = { ...useAuthStore.getState().user!, id: "other", display_name: "Other person" };
+      act(() => { useAuthStore.getState().setUser(successor); });
+      await act(async () => { finish(new Response(JSON.stringify({ ...securityUser, display_name: "Saved old name" }))); });
+      await waitFor(() => expect(review).not.toBeInTheDocument());
+      expect(useAuthStore.getState().user).toEqual(successor);
+      expect(client.getQueryData(["user", "me"])).toBeUndefined();
+    });
+
     it("retains failed profile edits and discards without calling the API again", async () => {
       const original = transport.getMockImplementation()!;
       transport.mockImplementation(async (url, options) => url === "/api/v1/users/me" && options?.method === "PUT"
@@ -258,6 +301,14 @@ describe.each(["/settings", "/assistant"] as const)(
       await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
       const review = screen.getByRole("dialog", { name: "Review changes" });
       expect(review).toHaveTextContent("Password: Current password → Changed");
+      try {
+        await act(() => appI18n.changeLanguage("zh-CN").then(() => undefined));
+        expect(review).toHaveTextContent("密码: 当前密码 → 已更改");
+        expect(review).not.toHaveTextContent("Password");
+        expect(review).not.toHaveTextContent("short");
+      } finally {
+        await act(() => appI18n.changeLanguage("en").then(() => undefined));
+      }
       expect(review).not.toHaveTextContent("short");
       await userEvent.click(within(review).getByRole("button", { name: "Save changes" }));
       expect(await screen.findByText("Password must be at least 8 UTF-8 bytes")).toBeVisible();
@@ -653,7 +704,8 @@ describe.each(["/settings", "/assistant"] as const)(
     });
     it("normalizes unknown sections to the root and unknown descendants to the nearest parent", async () => {
       const { router, history } = await open(route, "unknown");
-      expect(document.querySelectorAll("button[data-drawer-page-trigger]")).toHaveLength(6);
+      expect(document.querySelectorAll("button[data-drawer-page-trigger]")).toHaveLength(7);
+      expect([...document.querySelectorAll("button[data-drawer-page-trigger]")].map(row => row.getAttribute("data-drawer-page-trigger"))).toEqual(["profile", "security", "sessions", "notifications", "privacy", "display", "mcp"]);
       await visit("display/colors/unknown");
       await waitFor(() => expect(router.state.location.search).toMatchObject(route === "/settings" ? { tab: "display/colors" } : { panelTab: "display/colors" }));
       expect(history.length).toBe(1);
@@ -665,14 +717,14 @@ describe.each(["/settings", "/assistant"] as const)(
 describe("MFA security settings", () => {
   it("offers social-only enrollment while email authentication is disabled", async () => {
     securityUser.social_provider = "google"; securityUser.has_password = false;
-    useAuthStore.setState({ user: { id: "owner", ...securityUser } as User });
+    useAuthStore.setState({ user: { ...securityUser } as User });
     const user = userEvent.setup(); await open("/settings", "security");
     await user.click(await screen.findByRole("switch", { name: "Toggle two-factor authentication" }));
     expect(screen.getByTestId("mfa-setup")).toBeInTheDocument();
   });
   it.each([{ provider: "google", hasPassword: false }, { provider: null, hasPassword: true }, { provider: "github", hasPassword: true }])("requires code and the actual password availability: $provider / $hasPassword", async ({ provider, hasPassword }) => {
     Object.assign(securityUser, { mfa_enabled: true, social_provider: provider, has_password: hasPassword });
-    useAuthStore.setState({ user: { id: "owner", ...securityUser } as User });
+    useAuthStore.setState({ user: { ...securityUser } as User });
     const user = userEvent.setup(); await open("/settings", "security");
     await user.click(await screen.findByRole("switch", { name: "Toggle two-factor authentication" }));
     const dialog = await screen.findByRole("dialog");
@@ -747,7 +799,7 @@ describe.each(["/settings", "/assistant"] as const)("wide Account Settings at %s
     expect(within(navigation).getByText(translateUi("No results found"))).toBeVisible();
     await user.keyboard("{Escape}");
     expect(search).toHaveValue("");
-    expect(within(navigation).getAllByRole("button")).toHaveLength(6);
+    expect(within(navigation).getAllByRole("button")).toHaveLength(7);
   });
   it("reveals a hidden MCP client and can select the same setting again after changing clients", async () => {
     await open(route, "mcp");
@@ -768,4 +820,31 @@ describe.each(["/settings", "/assistant"] as const)("wide Account Settings at %s
     const navigation = screen.getByRole("navigation", { name: "Account Settings" });
     expect(within(navigation).getByRole("button", { name: section.startsWith("display") ? "Display" : "Security" })).toHaveAttribute("aria-current", "page");
   });
+});
+
+it("privacy hides diagnostics when not offered and orders offered rows account browser diagnostics", async () => {
+  const {client}=await open("/settings","privacy");
+  expect(screen.getByText("Optional usage events are linked to your account. Account permission applies across devices. Each device must also opt in locally; Do Not Track or Global Privacy Control always disables collection. Security audit and billing records have separate retention rules.")).toBeInTheDocument();
+  await waitFor(()=>expect(transport).toHaveBeenCalledWith("/api/v1/users/me/preferences/analytics",expect.anything()));
+  expect(screen.queryByText("Crash diagnostics")).not.toBeInTheDocument();
+  expect(screen.queryByText("Review updated analytics")).not.toBeInTheDocument();
+  await act(async()=>{client.setQueryData(["analytics-consent","owner"],{account_id:"owner",enabled:true,current_policy_version:"2",diagnostics_offered:true,diagnostics_available:false,revision:"live"});});
+  const diagnostics=await screen.findByText("Crash diagnostics");
+  const browser=screen.getByText("Allow on this browser");
+  expect(browser.compareDocumentPosition(diagnostics) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Review updated analytics" })).toBeInTheDocument();
+  useConsentStore.setState({ accountId: "owner", enabled: true, asked: true, policy: 2 });
+  await act(async()=>{client.setQueryData(["analytics-consent","owner"],{account_id:"owner",enabled:true,current_policy_version:"2",diagnostics_offered:true,diagnostics_available:true,revision:"live"});});
+  expect(screen.queryByRole("button", { name: "Review updated analytics" })).not.toBeInTheDocument();
+});
+
+it.each(["2",null])("account re-enable retains an acknowledged policy from account=%s or device",async(accountPolicy)=>{
+  useConsentStore.getState().setConsent(false,2);
+  transport.mockImplementation(async (_url,options)=>new Response(JSON.stringify({account_id:"owner",enabled:options?.method==="PUT",policy_version:accountPolicy,current_policy_version:"2",diagnostics_offered:true,diagnostics_status:"consent_required",diagnostics_available:false,revision:"r",changed_at:null}),{headers:{"Content-Type":"application/json"}}));
+  await open("/settings","privacy");
+  const toggle=await screen.findByRole("switch",{name:"Allow account usage analytics"});
+  await waitFor(()=>expect(toggle).not.toBeDisabled()); await userEvent.click(toggle);
+  await waitFor(()=>expect(transport.mock.calls.some(([,opts])=>opts?.method==="PUT")).toBe(true));
+  const request=transport.mock.calls.find(([,opts])=>opts?.method==="PUT")!;
+  expect(JSON.parse(String(request[1]?.body))).toMatchObject({enabled:true,policy_version:"2"});
 });

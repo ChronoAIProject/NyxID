@@ -1,4 +1,21 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { localizedError } from "../../../i18n/localizedError";
+import { useLocalizedState } from "../../../i18n/useLocalizedState";
+import { translateApp } from "../../../i18n/appTranslation";
+import { VoiceRippleBanner } from "../../../components/avatar/VoiceRippleBanner";
+import { useAgentAvatarsEnabled } from "../../../lib/avatars/agentAvatarsFlag";
+import { AgentAvatar } from "../../../components/AgentAvatar";
+import type { AgentIdentity } from "../../../components/agentAvatarModel";
+import {
+  resolveAvatar,
+  resolveProcess,
+} from "../../../lib/avatars/agentAvatars";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { useAppLanguage } from "../../../i18n/LanguageProvider";
 import {
   ActivityIndicator,
@@ -9,14 +26,19 @@ import {
   Text,
   View,
 } from "react-native";
-import Reanimated, {
-  useAnimatedStyle,
-  type SharedValue,
-} from "react-native-reanimated";
 import { useIsFocused } from "@react-navigation/native";
 import { useQuery } from "@tanstack/react-query";
 import * as WebBrowser from "expo-web-browser";
-import { Ellipsis, Mic, MicOff, PhoneOff, X } from "lucide-react-native";
+import {
+  AudioLines,
+  ChevronsUpDown,
+  Ellipsis,
+  Hand,
+  Mic,
+  MicOff,
+  PhoneOff,
+  X,
+} from "lucide-react-native";
 import {
   ActionButton,
   Card,
@@ -31,9 +53,12 @@ import { useNetworkStatus } from "../../../hooks/useNetworkStatus";
 import { useTheme } from "../../../theme/ThemeContext";
 import { fonts } from "../../../theme/designTokens";
 import { ChatComposerFrame } from "../ChatComposer";
+import { DictationWaveform } from "../DictationWaveform";
 import { useNativeVoice } from "./useNativeVoice";
 import { useVoiceLevels } from "./useVoiceLevels";
+import { VoiceComposerAura } from "./VoiceComposerAura";
 import { VoiceMediaBridge } from "./VoiceMediaBridge";
+import type { VoiceAuraPhase } from "./voiceAuraState";
 import { withVoiceRequestDeadline } from "./voiceRequestDeadline";
 import {
   chooseVoiceOption,
@@ -47,10 +72,12 @@ import type {
   VoicePreferences,
   VoiceSnapshot,
 } from "./voiceContracts";
+import { useRailScrollIndicator } from "../../../components/workspace/workspaceFloatingInset";
 
 type Props = {
   thread: string;
   agentName: string;
+  agent?: AgentIdentity;
   onClose: () => void;
   onUpdate: () => void;
   /** Scrolls the main chat to the approval; it does not stop the call or task. */
@@ -65,17 +92,27 @@ type Task = VoiceSnapshot["tasks"][number];
 type CallSelection = { option: VoiceOption; preferences: VoicePreferences };
 
 const TASK_STATE: Record<Task["state"], string> = {
-  queued: "Queued",
-  claimed: "Running",
-  awaiting_confirmation: "Needs your OK",
-  completed: "Done",
-  cancelled: "Ended",
+  get queued() {
+    return translateApp("Queued");
+  },
+  get claimed() {
+    return translateApp("Running");
+  },
+  get awaiting_confirmation() {
+    return translateApp("Needs your OK");
+  },
+  get completed() {
+    return translateApp("Done");
+  },
+  get cancelled() {
+    return translateApp("Ended");
+  },
 };
 
 function taskState(task: Task) {
   if (task.state !== "cancelled") return TASK_STATE[task.state];
-  if (task.outcome === "failed") return "Failed";
-  if (task.outcome === "cancelled") return "Stopped";
+  if (task.outcome === "failed") return translateApp("Failed");
+  if (task.outcome === "cancelled") return translateApp("Stopped");
   return TASK_STATE.cancelled;
 }
 
@@ -98,7 +135,7 @@ async function loadVoiceSelection<T>(
       "name" in cause &&
       cause.name === "VoiceRequestTimeoutError"
     )
-      throw new Error("Voice options could not load.");
+      throw localizedError("Voice options could not load.");
     throw cause;
   } finally {
     signal.removeEventListener("abort", cancel);
@@ -107,13 +144,15 @@ async function loadVoiceSelection<T>(
 
 /** Voice replaces the text composer; the main chat keeps all words and cards. */
 export function AssistantVoiceConversation(props: Props) {
+  useAppLanguage();
   const [setup] = useState(() => {
     try {
       return { environment: nativeVoiceEnvironment() };
     } catch {
       return {
-        error:
+        error: translateApp(
           "Voice needs the configured NyxID frontend and API addresses. You can continue chatting with text.",
+        ),
       };
     }
   });
@@ -125,9 +164,9 @@ export function AssistantVoiceConversation(props: Props) {
     />
   ) : (
     <ChatComposerFrame style={styles.frame} bounce={false}>
-      <Notice message={setup.error ?? "Voice is unavailable."} tone="error" />
+      <Notice message={setup.error ?? translateApp("Voice is unavailable.")} tone="error" />
       <ActionButton
-        label="Return to chat"
+        label={translateApp("Return to chat")}
         variant="secondary"
         onPress={props.onClose}
       />
@@ -138,6 +177,7 @@ export function AssistantVoiceConversation(props: Props) {
 function VoiceConversation({
   thread,
   agentName,
+  agent,
   onClose,
   onUpdate,
   onReview,
@@ -148,9 +188,12 @@ function VoiceConversation({
 }: Props & {
   environment: ReturnType<typeof nativeVoiceEnvironment>;
 }) {
+  const railIndicator = useRailScrollIndicator();
+  const appLanguage = useAppLanguage().language;
   const { colors } = useTheme();
   const { t } = useAppLanguage();
   const reducedMotion = useReducedMotion();
+  const avatarsEnabled = useAgentAvatarsEnabled();
   const focused = useIsFocused();
   const { isConnected } = useNetworkStatus();
   const voice = useNativeVoice(thread, environment, onUpdate);
@@ -186,7 +229,7 @@ function VoiceConversation({
   const restartIntent = useRef<Restart | undefined>(undefined);
   const restartConsidered = useRef(false);
   const [restartExpired, setRestartExpired] = useState(false);
-  const [restartNotice, setRestartNotice] = useState<string>();
+  const [restartNotice, setRestartNotice] = useLocalizedState<string>();
   const entry = useRef({ thread, epoch: environment.epoch, attempted: false });
   const closed = useRef(false);
   const mounted = useRef(true);
@@ -240,8 +283,8 @@ function VoiceConversation({
     !!option &&
     !!nextVoice &&
     !option.voice.voices.some((row) => row.id === nextVoice);
-  // A live call keeps the source and voice it started with; the header toggle
-  // can still switch its listening mode.
+  // A live call keeps its source and voice; the inline selector changes only
+  // the current call's listening mode.
   const inputMode = callSelection?.preferences.input_mode ?? nextMode;
   const currentOption = callSelection?.option ?? option;
   const currentVoice = callSelection?.preferences.voice ?? nextVoice;
@@ -295,6 +338,19 @@ function VoiceConversation({
     !uncertain;
   const outputActive =
     voice.connected && levels.speaking && !voice.speakerMuted && !confirmingEnd;
+  const avatarProcess = resolveProcess({
+    surface: "voice",
+    voice: { inputAccepting: listening, outputPlaying: outputActive },
+    connection: voice.starting
+      ? { status: "connecting" }
+      : voice.connected
+        ? { status: "ready" }
+        : undefined,
+  });
+  const avatarMood =
+    avatarProcess.state === "idle" && avatarProcess.connection
+      ? avatarProcess.connection
+      : avatarProcess.state;
   const tasks = voice.snapshot?.tasks ?? [];
   const needsOk = tasks.some((task) => task.state === "awaiting_confirmation");
   const pendingTasks = tasks.filter(
@@ -305,12 +361,16 @@ function VoiceConversation({
     (task) => task.state === "cancelled" && task.outcome === "failed",
   ).length;
   const taskActivity = needsOk
-    ? "Needs your OK"
+    ? translateApp("Needs your OK")
     : pendingTasks
-      ? `${pendingTasks} ${pendingTasks === 1 ? "task" : "tasks"} in progress`
+      ? (pendingTasks === 1 ? translateApp("{{pendingTasks}} task in progress", { pendingTasks: pendingTasks }) : translateApp("{{pendingTasks}} tasks in progress", { pendingTasks: pendingTasks }))
       : failedTasks
-        ? `${failedTasks} ${failedTasks === 1 ? "task" : "tasks"} failed`
-        : "Task activity";
+        ? translateApp(
+            failedTasks === 1 ? "{{count}} task failed"
+              : "{{count}} tasks failed",
+            { count: failedTasks },
+          )
+        : translateApp("Task activity");
   const hasCall =
     active ||
     (!!session && !terminal) ||
@@ -363,45 +423,45 @@ function VoiceConversation({
   };
   const status = restarting
     ? restart.phase === "starting"
-      ? "Starting new call…"
-      : "Disconnecting previous call…"
+      ? translateApp("Starting new call…")
+      : translateApp("Disconnecting previous call…")
     : checking
-      ? "Checking call status…"
+      ? translateApp("Checking call status…")
       : ending
-        ? "Ending…"
+        ? translateApp("Ending…")
         : confirmingEnd
-          ? "Finishing call…"
+          ? translateApp("Finishing call…")
           : uncertain
-            ? "Call status unconfirmed"
+            ? translateApp("Call status unconfirmed")
             : conflict
-              ? "Call already active"
+              ? translateApp("Call already active")
               : !isConnected
-                ? "Offline"
+                ? translateApp("Offline")
                 : voice.starting
-                  ? "Connecting…"
+                  ? translateApp("Connecting…")
                   : voice.connected
                     ? outputActive
-                      ? "Assistant is speaking"
+                      ? translateApp("Assistant is speaking")
                       : muted
-                        ? "Microphone off"
+                        ? translateApp("Microphone off")
                         : listening
-                          ? "Listening"
+                          ? translateApp("Listening")
                           : inputMode === "push_to_talk" && !microphoneBlocked
-                            ? "Hold to talk"
-                            : "Microphone paused"
+                            ? translateApp("Ready")
+                            : translateApp("Microphone paused")
                     : voice.error || voice.recovery
-                      ? "Unable to start"
+                      ? translateApp("Unable to start")
                       : terminal
-                        ? "Call ended"
+                        ? translateApp("Call ended")
                         : missingVoice
-                          ? "Choose a voice"
+                          ? translateApp("Choose a voice")
                           : options.error ||
                               settings.error ||
                               (selectionReady && !option?.available)
-                            ? "Voice unavailable"
+                            ? translateApp("Voice unavailable")
                             : selectionReady
-                              ? "Connecting…"
-                              : "Preparing voice…";
+                              ? translateApp("Connecting…")
+                              : translateApp("Preparing voice…");
   // "–" until the provider is ready, then the call clock from 00:00.
   const duration =
     voice.starting || voice.connectedAt === undefined
@@ -488,7 +548,7 @@ function VoiceConversation({
     ) {
       if (endedForAnotherReason)
         setRestartNotice(
-          "The previous call ended. Start a new call when ready.",
+          () => (translateApp("The previous call ended. Start a new call when ready.")),
         );
       cancelRestart();
       return;
@@ -504,7 +564,9 @@ function VoiceConversation({
       void start().then((accepted) => {
         if (accepted === false && restartIntent.current === starting) {
           cancelRestart();
-          setRestartNotice("The new call did not start. Try again when ready.");
+          setRestartNotice(
+            () => (translateApp("The new call did not start. Try again when ready.")),
+          );
         }
       });
     }
@@ -524,6 +586,7 @@ function VoiceConversation({
     canStart,
     voice.connected,
     voice.starting,
+    appLanguage,
   ]);
   useEffect(() => {
     if (!restart || restart.phase !== "disconnecting") return;
@@ -780,13 +843,16 @@ function VoiceConversation({
       <View key={task.id} style={styles.taskRow}>
         <View style={styles.taskHeader}>
           <Label style={styles.fill}>
-            {`Task ${index + 1} · ${taskState(task)}`}
+            {translateApp("Task {{index}} · {{taskState}}", {
+              index: index + 1,
+              taskState: taskState(task),
+            })}
           </Label>
           <View style={styles.taskActions}>
             {hasDetails ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={`${detailsOpen ? "Hide" : "Show"} details for task ${index + 1}`}
+                accessibilityLabel={(detailsOpen ? translateApp("Hide details for task {{number}}", { number: index + 1 }) : translateApp("Show details for task {{number}}", { number: index + 1 }))}
                 accessibilityState={{ expanded: detailsOpen }}
                 onPress={() => {
                   if (voice.holding) voice.hold(false);
@@ -794,12 +860,13 @@ function VoiceConversation({
                 }}
                 style={styles.taskDetailsButton}
               >
-                <Label muted>{detailsOpen ? "Hide details" : "Details"}</Label>
+                <Label muted>{detailsOpen ? translateApp("Hide details")
+                    : translateApp("Details")}</Label>
               </Pressable>
             ) : null}
             {task.state === "awaiting_confirmation" && onReview ? (
               <ActionButton
-                label="Review in chat"
+                label={translateApp("Review in chat")}
                 variant="secondary"
                 compact
                 onPress={() => review(task.pending_acknowledgement_ids[0])}
@@ -807,7 +874,7 @@ function VoiceConversation({
             ) : null}
             {task.state === "queued" || task.state === "claimed" ? (
               <ActionButton
-                label="Stop task"
+                label={translateApp("Stop task")}
                 variant="secondary"
                 compact
                 onPress={() => void voice.stopTask(task.id)}
@@ -820,7 +887,7 @@ function VoiceConversation({
             {task.title?.trim() ? (
               <>
                 <Label muted style={styles.taskState}>
-                  Request from voice assistant
+                  {translateApp("Request from voice assistant")}
                 </Label>
                 <Label selectable>{task.title}</Label>
               </>
@@ -851,59 +918,214 @@ function VoiceConversation({
     ending;
   const returnToChat = confirmingEnd || uncertain || checking;
   const endDisabled = ending;
+  const canChangeInputMode =
+    !!callSelection &&
+    currentOption?.voice.protocol === "openai_live" &&
+    voice.connected &&
+    session?.state === "active" &&
+    focused &&
+    isConnected &&
+    !controlsBlocked &&
+    !restarting;
+  // A retained press must not change a later call or media attempt.
+  const inputModeScope = `${session?.id}:${voice.mediaAttempt}`;
+  const inputModeContext = useRef({
+    allowed: canChangeInputMode,
+    scope: inputModeScope,
+    mode: inputMode,
+  });
+  inputModeContext.current = {
+    allowed: canChangeInputMode,
+    scope: inputModeScope,
+    mode: inputMode,
+  };
+  function changeInputMode(mode: VoicePreferences["input_mode"]) {
+    const current = inputModeContext.current;
+    if (
+      !mounted.current ||
+      !current.allowed ||
+      endBusy.current ||
+      checkBusy.current ||
+      current.scope !== inputModeScope ||
+      current.mode === mode ||
+      !voice.setInputMode(mode)
+    )
+      return;
+    current.mode = mode;
+    setCallSelection((selection) =>
+      selection && {
+        ...selection,
+        preferences: { ...selection.preferences, input_mode: mode },
+      },
+    );
+  }
   const showRecovery =
     !ending && (confirmingEnd || !!conflict || uncertain || checking);
   const showPreCall = !active && !showRecovery && !ending && !confirmingEnd;
+  // The microphone and hold controls exist only while a live call accepts them.
+  const talkReady = voice.connected && !controlsBlocked;
+  const holdSurface = talkReady && inputMode === "push_to_talk" && !muted;
+  // Use live audio gates and task state; retained captions cannot imply speech.
+  const auraPhase: VoiceAuraPhase =
+    !focused || !isConnected || terminal || ending || showRecovery || restarting
+      ? "resting"
+      : voice.starting
+        ? "connecting"
+        : !voice.connected
+          ? "resting"
+          : outputActive
+            ? "speaking"
+            : muted || session?.input_muted
+              ? "muted"
+              : running
+                ? "thinking"
+                : listening
+                  ? "listening"
+                  : "resting";
   return (
     <>
       {voice.media ? (
         <VoiceMediaBridge
           key={thread + ":" + voice.mediaAttempt}
           media={voice.media}
+          protocol={voice.mediaProtocol}
           origin={environment.origin}
         />
       ) : null}
-      <ChatComposerFrame style={styles.frame} bounce={false}>
-        <View
-          accessibilityLabel={`Voice conversation with ${agentName}`}
-          style={styles.bar}
+      <VoiceConversationFrame
+        phase={auraPhase}
+        input={levels.input}
+        output={levels.output}
+        reducedMotion={reducedMotion}
+      >
+        {avatarsEnabled && agent ? (
+          <VoiceRippleBanner
+            config={resolveAvatar(agent)}
+            kind={agent.kind}
+            name={agentName}
+            status={status}
+            inputAccepting={listening}
+            outputPlaying={outputActive}
+            outputLevel={levels.output}
+          />
+        ) : null}
+        {/* Mirrors the dictation row: a slim status line, then one 44pt row
+            with the microphone, the listening mode, a live level line and End.
+            In Hold to talk the whole area is the hold target; its own buttons
+            (End, mode, preferences) still take their touches first. */}
+        <Pressable
+          testID="voice-hold-surface"
+          // Its children stay individually accessible; the hint below is the
+          // accessible Hold to talk control.
+          accessible={false}
+          accessibilityLabel={translateApp(
+            "Voice conversation with {{name}}",
+            { name: agentName },
+          )}
+          disabled={!holdSurface || microphoneBlocked}
+          // A thumb drifting while it holds must not cut the speaker off.
+          pressRetentionOffset={HOLD_RETENTION}
+          onPressIn={holdSurface ? () => voice.hold(true) : undefined}
+          onPressOut={holdSurface ? () => voice.hold(false) : undefined}
+          onResponderTerminate={
+            holdSurface ? () => voice.hold(false) : undefined
+          }
+          style={[
+            styles.call,
+            holdSurface && voice.holding
+              ? { backgroundColor: colors.primaryTone.bg }
+              : null,
+          ]}
         >
-          <View style={styles.identity}>
-            {voice.starting || checking || ending || restarting ? (
-              <ActivityIndicator size="small" color={colors.primary} />
-            ) : (
-              <VoiceWave
-                input={levels.input}
-                output={levels.output}
-                speaking={outputActive}
-                quiet={!listening && !outputActive}
-                reducedMotion={reducedMotion}
+          <View style={styles.callHeader}>
+            {agent ? (
+              <AgentAvatar
+                agent={agent}
+                size="md"
+                mood={avatarMood}
+                audioLevel={levels.output}
+                animated
               />
-            )}
-            <View style={styles.stateText}>
+            ) : null}
+            <Text
+              numberOfLines={1}
+              accessibilityLiveRegion="polite"
+              style={[styles.status, { color: colors.textPrimary }]}
+            >
+              {status}
+            </Text>
+            {session ? (
               <Text
-                accessibilityLiveRegion="polite"
-                style={[styles.status, { color: colors.textPrimary }]}
+                accessibilityLabel={translateApp("Call time {{duration}}", {
+                  duration: duration,
+                })}
+                style={[styles.elapsed, quiet]}
               >
-                {status}
+                {(muted && outputActive ? translateApp("{{duration}} · Microphone off", { duration: duration }) : duration)}
               </Text>
-              {session ? (
-                <Text
-                  accessibilityLabel={`Call time ${duration}`}
-                  style={[styles.elapsed, quiet]}
-                >
-                  {duration}
-                  {muted && outputActive ? " · Microphone off" : ""}
-                </Text>
-              ) : null}
-            </View>
-          </View>
-          {voice.connected && !controlsBlocked ? (
-            inputMode === "push_to_talk" && !muted ? (
+            ) : null}
+            {preferencesOpen === undefined ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Hold to talk"
-                accessibilityHint="Press and hold to speak; release to stop sending audio"
+                accessibilityLabel={translateApp("Voice preferences")}
+                accessibilityState={{ expanded: preferencesVisible }}
+                hitSlop={8}
+                onPress={() => setLocalPreferencesOpen((value) => !value)}
+                style={styles.headerAction}
+              >
+                <Ellipsis size={18} color={colors.textSecondary} />
+              </Pressable>
+            ) : null}
+          </View>
+          <View style={styles.callRow}>
+            {talkReady && (inputMode === "automatic" || muted) ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={muted ? translateApp("Unmute microphone")
+                  : translateApp("Mute microphone")}
+                accessibilityState={{ selected: muted }}
+                onPress={() => void voice.mute(!muted)}
+                style={({ pressed }) => [
+                  styles.target,
+                  { opacity: pressed ? 0.6 : 1 },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.circle,
+                    muted
+                      ? {
+                          backgroundColor:
+                            colors.dangerTone?.bg ?? colors.segmentTrack,
+                          borderColor: "transparent",
+                        }
+                      : { borderColor: colors.controlBorder },
+                  ]}
+                >
+                  {muted ? (
+                    <MicOff size={17} color={colors.danger} />
+                  ) : (
+                    <Mic size={17} color={colors.textPrimary} />
+                  )}
+                </View>
+              </Pressable>
+            ) : null}
+            {currentOption ? (
+              <ModeChip
+                mode={inputMode}
+                fixed={currentOption.voice.protocol === "xai_realtime"}
+                disabled={!canChangeInputMode}
+                onSwitch={changeInputMode}
+              />
+            ) : null}
+            {holdSurface ? (
+              <View
+                accessible
+                accessibilityRole="button"
+                accessibilityLabel={translateApp("Hold to talk")}
+                accessibilityHint={translateApp(
+                  "Press and hold to speak; release to stop sending audio",
+                )}
                 accessibilityState={{
                   disabled: microphoneBlocked,
                   selected: voice.holding,
@@ -911,120 +1133,131 @@ function VoiceConversation({
                 accessibilityActions={[
                   {
                     name: "activate",
-                    label: voice.holding ? "Stop talking" : "Start talking",
+                    label: voice.holding ? translateApp("Stop talking")
+                      : translateApp("Start talking"),
                   },
                 ]}
-                disabled={microphoneBlocked}
-                onPressIn={() => voice.hold(true)}
-                onPressOut={() => voice.hold(false)}
-                onResponderTerminate={() => voice.hold(false)}
                 onAccessibilityAction={(event) => {
-                  if (event.nativeEvent.actionName === "activate")
+                  if (
+                    event.nativeEvent.actionName === "activate" &&
+                    !microphoneBlocked
+                  )
                     voice.hold(!voice.holding);
                 }}
+                style={[styles.meter, { opacity: microphoneBlocked ? 0.4 : 1 }]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.holdHint,
+                    {
+                      color: voice.holding
+                        ? colors.primaryTone.text
+                        : colors.textSecondary,
+                    },
+                  ]}
+                >
+                  {voice.holding ? translateApp("Release to send")
+                    : translateApp("Press and hold anywhere to speak")}
+                </Text>
+                {voice.holding ? (
+                  <DictationWaveform
+                    subscribe={levels.subscribeLevel}
+                    height={22}
+                    color={colors.primaryTone.text}
+                  />
+                ) : null}
+              </View>
+            ) : (
+              <View style={styles.meter}>
+                {voice.starting || checking || ending || restarting ? (
+                  <ActivityIndicator size="small" color={colors.textSecondary} />
+                ) : voice.connected ? (
+                  <DictationWaveform
+                    subscribe={levels.subscribeLevel}
+                    height={22}
+                  />
+                ) : null}
+              </View>
+            )}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                returnToChat
+                  ? translateApp("Return to chat")
+                  : conflict
+                    ? translateApp("End existing call")
+                    : hasCall
+                      ? translateApp("End voice")
+                      : translateApp("Return to chat")
+              }
+              accessibilityState={{ disabled: endDisabled }}
+              disabled={endDisabled}
+              onPress={() => (returnToChat ? returnToText() : void requestEnd())}
+              style={({ pressed }) => [
+                styles.target,
+                { opacity: endDisabled ? 0.28 : pressed ? 0.7 : 1 },
+              ]}
+            >
+              <View
                 style={[
-                  styles.hold,
-                  {
-                    backgroundColor: voice.holding
-                      ? colors.primaryTone.bg
-                      : colors.segmentTrack,
-                    opacity: microphoneBlocked ? 0.4 : 1,
-                  },
+                  styles.circle,
+                  styles.solidCircle,
+                  { backgroundColor: colors.textPrimary },
                 ]}
               >
-                <Mic size={17} color={colors.textPrimary} />
-                <Text
-                  style={[styles.controlText, { color: colors.textPrimary }]}
-                >
-                  {voice.holding ? "Release" : "Hold to talk"}
-                </Text>
-              </Pressable>
-            ) : (
-              <IconButton
-                label={muted ? "Unmute microphone" : "Mute microphone"}
-                selected={muted}
-                onPress={() => void voice.mute(!muted)}
-              >
-                {muted ? (
-                  <MicOff size={20} color={colors.danger} />
+                {returnToChat || !hasCall ? (
+                  <X size={17} color={colors.bg} />
                 ) : (
-                  <Mic size={20} color={colors.textPrimary} />
+                  <PhoneOff size={16} color={colors.bg} />
                 )}
-              </IconButton>
-            )
-          ) : null}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={
-              returnToChat
-                ? "Return to chat"
-                : conflict
-                  ? "End existing call"
-                  : hasCall
-                    ? "End voice"
-                    : "Return to chat"
-            }
-            accessibilityState={{ disabled: endDisabled }}
-            disabled={endDisabled}
-            onPress={() => (returnToChat ? returnToText() : void requestEnd())}
-            style={[
-              styles.end,
-              {
-                backgroundColor: colors.textPrimary,
-                opacity: endDisabled ? 0.45 : 1,
-              },
-            ]}
-          >
-            {returnToChat ? (
-              <X size={17} color={colors.bg} />
-            ) : (
-              <PhoneOff size={17} color={colors.bg} />
-            )}
-            <Text style={[styles.controlText, { color: colors.bg }]}>
-              {returnToChat ? "Back to chat" : hasCall ? "End" : "Close"}
-            </Text>
-          </Pressable>
-        </View>
-        {preferencesOpen === undefined ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Voice preferences"
-            accessibilityState={{ expanded: preferencesVisible }}
-            onPress={() => setLocalPreferencesOpen((value) => !value)}
-            style={styles.preferencesFallback}
-          >
-            <Ellipsis size={18} color={colors.textSecondary} />
-          </Pressable>
-        ) : null}
+              </View>
+            </Pressable>
+          </View>
+        </Pressable>
         {showRecovery ? (
           <View style={styles.recovery}>
             <Label muted>
               {restarting
-                ? "Disconnecting the previous call. Your new call will start once disconnection is confirmed."
+                ? translateApp(
+                    "Disconnecting the previous call. Your new call will start once disconnection is confirmed.",
+                  )
                 : restartExpired
-                  ? "The previous call is still disconnecting. Check its status and try again shortly."
+                  ? translateApp(
+                      "The previous call is still disconnecting. Check its status and try again shortly.",
+                    )
                   : checking
-                    ? "Checking whether the previous call has ended. This does not reconnect your microphone."
+                    ? translateApp(
+                        "Checking whether the previous call has ended. This does not reconnect your microphone.",
+                      )
                     : confirmingEnd
-                      ? "The previous call is finishing. A new call can start once it closes. You can continue with text."
+                      ? translateApp(
+                          "The previous call is finishing. A new call can start once it closes. You can continue with text.",
+                        )
                       : conflict
                         ? voice.conflictThread &&
                           voice.conflictThread !== thread
-                          ? "A voice call is open in another chat. Only one voice call can run at a time. End that call to start a new one here, or continue with text."
-                          : "A voice call is already open. Only one voice call can run at a time. End it to start a new one, or continue with text."
-                        : "The previous call's status has not been confirmed. Check whether it has ended before starting a new call, or continue with text."}
+                          ? translateApp(
+                              "A voice call is open in another chat. Only one voice call can run at a time. End that call to start a new one here, or continue with text.",
+                            )
+                          : translateApp(
+                              "A voice call is already open. Only one voice call can run at a time. End it to start a new one, or continue with text.",
+                            )
+                        : translateApp(
+                            "The previous call's status has not been confirmed. Check whether it has ended before starting a new call, or continue with text.",
+                          )}
             </Label>
             <View style={styles.recoveryActions}>
               {conflict && !restarting ? (
                 <ActionButton
-                  label="End previous call and start here"
+                  label={translateApp("End previous call and start here")}
                   compact
                   disabled={!canReplaceCall}
                   onPress={() => void replaceCall()}
                 />
               ) : null}
               <ActionButton
-                label="Check call status"
+                label={translateApp("Check call status")}
                 variant="secondary"
                 compact
                 loading={checking}
@@ -1033,7 +1266,7 @@ function VoiceConversation({
               />
               {!returnToChat ? (
                 <ActionButton
-                  label="Return to chat"
+                  label={translateApp("Return to chat")}
                   variant="secondary"
                   compact
                   disabled={ending}
@@ -1047,13 +1280,13 @@ function VoiceConversation({
           <Card>
             <Notice message={voice.recovery.message} tone="error" />
             <ActionButton
-              label="Review billing on Web"
+              label={translateApp("Review billing on Web")}
               variant="secondary"
               onPress={openBilling}
             />
             {!hasCall ? (
               <ActionButton
-                label="Continue with text"
+                label={translateApp("Continue with text")}
                 variant="secondary"
                 onPress={closeOnce}
               />
@@ -1061,7 +1294,8 @@ function VoiceConversation({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={
-                showErrorDetails ? "Hide error details" : "Show error details"
+                showErrorDetails ? translateApp("Hide error details")
+                  : translateApp("Show error details")
               }
               accessibilityState={{
                 expanded: showErrorDetails,
@@ -1070,7 +1304,8 @@ function VoiceConversation({
               style={styles.textButton}
             >
               <Label muted>
-                {showErrorDetails ? "Hide error details" : "Show error details"}
+                {showErrorDetails ? translateApp("Hide error details")
+                  : translateApp("Show error details")}
               </Label>
             </Pressable>
             {showErrorDetails ? <Label muted>{voice.error}</Label> : null}
@@ -1081,19 +1316,28 @@ function VoiceConversation({
         {restartNotice ? <Notice message={restartNotice} /> : null}
         {billingOpenError ? (
           <Notice
-            message="Billing could not open. Visit Billing & Usage on the NyxID website to review your available credits and benefits."
+            message={translateApp(
+              "Billing could not open. Visit Billing & Usage on the NyxID website to review your available credits and benefits.",
+            )}
             tone="error"
           />
         ) : null}
         {!isConnected ? (
-          <Notice message="You’re offline. Reconnect to start a voice call." />
+          <Notice message={translateApp(
+              "You’re offline. Reconnect to start a voice call.",
+            )}
+          />
         ) : null}
         {session?.idle_warning && !terminal && !confirmingEnd ? (
           <Notice
             message={
               inputMode === "automatic"
-                ? "The call will end soon because you haven’t spoken. Say something to continue."
-                : "The call will end soon because you haven’t spoken. Hold to talk to continue."
+                ? translateApp(
+                    "The call will end soon because you haven’t spoken. Say something to continue.",
+                  )
+                : translateApp(
+                    "The call will end soon because you haven’t spoken. Hold to talk to continue.",
+                  )
             }
           />
         ) : null}
@@ -1101,7 +1345,7 @@ function VoiceConversation({
           <>
             {options.isPending || settings.isPending ? (
               <ActivityIndicator
-                accessibilityLabel="Loading voice options"
+                accessibilityLabel={translateApp("Loading voice options")}
                 color={colors.primary}
               />
             ) : null}
@@ -1113,12 +1357,12 @@ function VoiceConversation({
                       ? options.error.message
                       : settings.error instanceof Error
                         ? settings.error.message
-                        : "Voice options could not load.",
+                        : translateApp("Voice options could not load."),
                   )}
                   tone="error"
                 />
                 <ActionButton
-                  label="Retry voice options"
+                  label={translateApp("Retry voice options")}
                   variant="secondary"
                   onPress={() => {
                     void options.refetch();
@@ -1128,21 +1372,32 @@ function VoiceConversation({
               </>
             ) : null}
             {selectionReady && saved && !option ? (
-              <Notice message="Your saved voice source is no longer available for this chat. Reconnect it or update your voice source on Web before starting a call." />
+              <Notice message={translateApp(
+                  "Your saved voice source is no longer available for this chat. Reconnect it or update your voice source on Web before starting a call.",
+                )}
+              />
             ) : options.isSuccess && !choices.length ? (
-              <Notice message="No voice sources are available for this chat. Voice needs an eligible connected provider or platform connection." />
+              <Notice message={translateApp(
+                  "No voice sources are available for this chat. Voice needs an eligible connected provider or platform connection.",
+                )}
+              />
             ) : null}
             {option && !option.available ? (
               <Notice
                 message={
                   option.unavailable_reason ??
-                  "Voice is unavailable. Reconnect your provider and try again."
+                  translateApp(
+                    "Voice is unavailable. Reconnect your provider and try again.",
+                  )
                 }
               />
             ) : null}
             {missingVoice ? (
               <Notice
-                message={`Your saved voice (${nextVoice}) is no longer available. Choose a voice in Voice preferences before starting a call.`}
+                message={translateApp(
+                  "Your saved voice ({{nextVoice}}) is no longer available. Choose a voice in Voice preferences before starting a call.",
+                  { nextVoice: nextVoice },
+                )}
               />
             ) : null}
           </>
@@ -1160,7 +1415,7 @@ function VoiceConversation({
         (!voice.microphonePermission ||
           voice.microphonePermission.canAskAgain) ? (
           <ActionButton
-            label="Try again"
+            label={translateApp("Try again")}
             variant="secondary"
             compact
             disabled={!canStart}
@@ -1171,7 +1426,8 @@ function VoiceConversation({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={
-              tasksOpen ? "Hide agent tasks" : "Show agent tasks"
+              tasksOpen ? translateApp("Hide agent tasks")
+                : translateApp("Show agent tasks")
             }
             accessibilityState={{ expanded: tasksOpen }}
             onPress={() => {
@@ -1211,17 +1467,22 @@ function VoiceConversation({
         ) : null}
         {tasksOpen && tasks.length ? (
           <ScrollView
-            accessibilityLabel="Agent tasks"
+            accessibilityLabel={translateApp("Agent tasks")}
             style={[styles.tray, { backgroundColor: colors.segmentTrack }]}
             contentContainerStyle={styles.trayContent}
+            {...railIndicator}
           >
-            <Label>Task activity</Label>
+            <Label>{translateApp("Task activity")}</Label>
             {tasks.map(taskRow)}
             {running || needsOk ? (
               <Label muted style={styles.footnote}>
                 {running
-                  ? "Tasks can continue after the call ends. Stop a task to cancel it."
-                  : "Review the pending request in chat to continue."}
+                  ? translateApp(
+                      "Tasks can continue after the call ends. Stop a task to cancel it.",
+                    )
+                  : translateApp(
+                      "Review the pending request in chat to continue.",
+                    )}
               </Label>
             ) : null}
           </ScrollView>
@@ -1231,39 +1492,45 @@ function VoiceConversation({
             style={[styles.preferences, { borderColor: colors.composerBorder }]}
           >
             <View style={styles.preferencesHeader}>
-              <Label>Voice preferences</Label>
+              <Label>{translateApp("Voice preferences")}</Label>
               <IconButton
-                label="Close voice preferences"
+                label={translateApp("Close voice preferences")}
                 onPress={closePreferences}
               >
                 <X size={18} color={colors.textPrimary} />
               </IconButton>
             </View>
             <ScrollView
-              accessibilityLabel="Voice preferences"
+              accessibilityLabel={translateApp("Voice preferences")}
               style={styles.preferencesScroll}
               contentContainerStyle={styles.trayContent}
+              {...railIndicator}
             >
               {!currentOption ? (
-                <Label muted>Voice source unavailable</Label>
+                <Label muted>{translateApp("Voice source unavailable")}</Label>
               ) : voice.connected && currentVoice !== nextVoice ? (
                 <Label
                   muted
-                >{`Current call: ${voiceLabel ?? "Default voice"}`}</Label>
+                >{translateApp("Current call: {{label}}", {
+                    label: voiceLabel ?? "Default voice",
+                  })}</Label>
               ) : null}
               <Label muted style={styles.footnote}>
-                Changes apply to your next call.
+                {translateApp("Changes apply to your next call.")}
               </Label>
               {option ? (
                 <SettingsRow
-                  label="Voice"
+                  label={translateApp("Voice")}
                   value={
                     option.voice.voices.find((row) => row.id === nextVoice)
                       ?.label ??
-                    (missingVoice ? "Unavailable" : "Choose a voice")
+                    (missingVoice ? translateApp("Unavailable")
+                      : translateApp("Choose a voice"))
                   }
                   disabled={!canChangePreferences}
-                  accessibilityHint="Choose the voice for your next call"
+                  accessibilityHint={translateApp(
+                    "Choose the voice for your next call",
+                  )}
                   accessibilityState={{
                     expanded: voicePickerScope === selectionScope,
                   }}
@@ -1284,37 +1551,34 @@ function VoiceConversation({
                 />
               ) : null}
               {option && !isGrok ? (
-                <View
-                  accessibilityRole="radiogroup"
-                  accessibilityLabel="Listening mode for next call"
-                  style={styles.preferencesChoices}
-                >
-                  {(["automatic", "push_to_talk"] as const).map((mode) => (
-                    <Choice
-                      key={mode}
-                      label={
-                        mode === "automatic"
-                          ? "Hands-free mode"
-                          : "Hold to talk mode"
-                      }
-                      selected={nextMode === mode}
-                      disabled={!canChangePreferences}
-                      onPress={() => void savePreferences(mode)}
-                    />
-                  ))}
-                </View>
+                <ModeSwitch
+                  accessibilityLabel={translateApp(
+                    "Listening mode for next call",
+                  )}
+                  value={nextMode}
+                  disabled={!canChangePreferences}
+                  labels={{
+                    automatic: translateApp("Hands-free mode"),
+                    push_to_talk: translateApp("Hold to talk mode"),
+                  }}
+                  onChange={(mode) => void savePreferences(mode)}
+                />
               ) : isGrok ? (
-                <Label muted>Grok supports Hold to talk.</Label>
+                <Label muted>
+                  {translateApp("Grok supports Hold to talk.")}
+                </Label>
               ) : null}
               {savingPreferences ? (
                 <ActivityIndicator
-                  accessibilityLabel="Saving voice preferences"
+                  accessibilityLabel={translateApp("Saving voice preferences")}
                   color={colors.primary}
                 />
               ) : null}
               {preferencesError ? (
                 <Notice
-                  message="Voice preferences could not be saved. Try again."
+                  message={translateApp(
+                    "Voice preferences could not be saved. Try again.",
+                  )}
                   tone="error"
                 />
               ) : null}
@@ -1322,14 +1586,15 @@ function VoiceConversation({
                 <View style={styles.recoveryActions}>
                   <ActionButton
                     label={
-                      voice.speakerMuted ? "Enable speaker" : "Mute speaker"
+                      voice.speakerMuted ? translateApp("Enable speaker")
+                        : translateApp("Mute speaker")
                     }
                     variant="secondary"
                     compact
                     onPress={() => voice.muteSpeaker(!voice.speakerMuted)}
                   />
                   <ActionButton
-                    label="No sound? Resume audio"
+                    label={translateApp("No sound? Resume audio")}
                     variant="secondary"
                     compact
                     onPress={() => void voice.resumeAudio()}
@@ -1339,14 +1604,16 @@ function VoiceConversation({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={
-                  pricingOpen ? "Hide voice pricing" : "View voice pricing"
+                  pricingOpen ? translateApp("Hide voice pricing")
+                    : translateApp("View voice pricing")
                 }
                 accessibilityState={{ expanded: pricingOpen }}
                 onPress={() => setPricingOpen((value) => !value)}
                 style={styles.textButton}
               >
                 <Label muted>
-                  {pricingOpen ? "Hide voice pricing" : "View voice pricing"}
+                  {pricingOpen ? translateApp("Hide voice pricing")
+                    : translateApp("View voice pricing")}
                 </Label>
               </Pressable>
               {pricingOpen && currentOption ? (
@@ -1357,16 +1624,16 @@ function VoiceConversation({
             </ScrollView>
           </View>
         ) : null}
-      </ChatComposerFrame>
+      </VoiceConversationFrame>
       {preferencesVisible && focused && voicePickerScope === selectionScope ? (
         <WorkspaceSelectionSheet
           key={selectionScope}
           scopeKey={selectionScope}
-          label="Voice"
-          title="Choose voice"
+          label={translateApp("Voice")}
+          title={translateApp("Choose voice")}
           presentationStyle="overFullScreen"
           keepOpenWhenDisabled
-          description="Changes apply to your next call."
+          description={translateApp("Changes apply to your next call.")}
           options={voicePickerContent.current.options}
           value={voicePickerContent.current.value}
           disabled={!canChangePreferences}
@@ -1401,6 +1668,7 @@ function IconButton({
   onPress: () => void;
   children: ReactNode;
 }) {
+  useAppLanguage();
   const { colors } = useTheme();
   return (
     <Pressable
@@ -1421,121 +1689,208 @@ function IconButton({
     </Pressable>
   );
 }
-function Choice({
-  label,
-  selected,
+type InputMode = VoicePreferences["input_mode"];
+const INPUT_MODES = ["automatic", "push_to_talk"] as const satisfies readonly InputMode[];
+const HOLD_RETENTION = { top: 48, bottom: 48, left: 48, right: 48 };
+
+/** One segmented switch for the listening mode: a single track, one raised
+ * choice, radio semantics. Each mode carries an icon; large text may wrap. */
+function ModeSwitch({
+  accessibilityLabel,
+  value,
   disabled,
-  onPress,
+  labels,
+  accessibilityLabels = labels,
+  onChange,
 }: {
-  label: string;
-  selected: boolean;
+  accessibilityLabel: string;
+  value: InputMode;
   disabled: boolean;
-  onPress: () => void;
+  labels: Record<InputMode, string>;
+  accessibilityLabels?: Record<InputMode, string>;
+  onChange: (mode: InputMode) => void;
 }) {
-  const { colors } = useTheme();
-  return (
-    <Pressable
-      accessibilityRole="radio"
-      accessibilityLabel={label}
-      accessibilityState={{ checked: selected, selected, disabled }}
-      disabled={disabled}
-      onPress={onPress}
-      style={[
-        styles.choice,
-        {
-          backgroundColor: selected
-            ? colors.segmentSelected
-            : colors.segmentTrack,
-          opacity: disabled ? 0.45 : 1,
-        },
-      ]}
-    >
-      <Text style={[styles.controlText, { color: colors.textPrimary }]}>
-        {label.replace(" mode", "")}
-      </Text>
-    </Pressable>
-  );
-}
-function VoiceWave({
-  input,
-  output,
-  speaking,
-  quiet,
-  reducedMotion,
-}: {
-  input: SharedValue<number>;
-  output: SharedValue<number>;
-  speaking: boolean;
-  quiet: boolean;
-  reducedMotion: boolean;
-}) {
+  useAppLanguage();
   const { colors } = useTheme();
   return (
     <View
-      accessibilityElementsHidden
-      importantForAccessibility="no"
-      style={styles.wave}
+      accessibilityRole="radiogroup"
+      accessibilityLabel={accessibilityLabel}
+      style={[
+        styles.modeTrack,
+        {
+          backgroundColor: colors.segmentTrack,
+          opacity: disabled ? 0.5 : 1,
+        },
+      ]}
     >
-      {[8, 16, 24, 16, 8].map((height, index) => (
-        <VoiceWaveBar
-          key={index}
-          height={height}
-          level={speaking ? output : input}
-          quiet={quiet}
-          reducedMotion={reducedMotion}
-          color={quiet ? colors.textTertiary : colors.primary}
-        />
-      ))}
+      {INPUT_MODES.map((mode) => {
+        const selected = value === mode;
+        const tint = selected ? colors.textPrimary : colors.textSecondary;
+        const Icon = mode === "automatic" ? AudioLines : Hand;
+        return (
+          <Pressable
+            key={mode}
+            accessibilityRole="radio"
+            accessibilityLabel={accessibilityLabels[mode]}
+            accessibilityState={{ checked: selected, selected, disabled }}
+            disabled={disabled}
+            onPress={() => onChange(mode)}
+            style={[
+              styles.modeSegment,
+              selected && [
+                styles.modeSelected,
+                { backgroundColor: colors.segmentSelected },
+              ],
+            ]}
+          >
+            <Icon size={15} color={tint} />
+            <Text
+              numberOfLines={2}
+              style={[styles.controlText, styles.modeText, { color: tint }]}
+            >
+              {labels[mode]}
+            </Text>
+          </Pressable>
+        );
+      })}
     </View>
   );
 }
-function VoiceWaveBar({
-  height,
-  level,
-  quiet,
-  reducedMotion,
-  color,
+/** The current call's listening mode as quiet text, like dictation's language
+ * label. One tap switches modes; Grok shows its fixed mode without the switch. */
+function ModeChip({
+  mode,
+  fixed,
+  disabled,
+  onSwitch,
 }: {
-  height: number;
-  level: SharedValue<number>;
-  quiet: boolean;
-  reducedMotion: boolean;
-  color: string;
+  mode: InputMode;
+  fixed: boolean;
+  disabled: boolean;
+  onSwitch: (mode: InputMode) => void;
 }) {
-  const animated = useAnimatedStyle(() => ({
-    transform: [
-      {
-        scaleY:
-          quiet || reducedMotion
-            ? 1
-            : 0.55 + Math.min(1, Math.max(0, level.value)) * 0.9,
-      },
-    ],
-  }));
+  useAppLanguage();
+  const { colors } = useTheme();
+  const next: InputMode = mode === "automatic" ? "push_to_talk" : "automatic";
+  const Icon = mode === "automatic" ? AudioLines : Hand;
+  const label =
+    mode === "automatic" ? translateApp("Hands-free") : translateApp("Hold to talk");
   return (
-    <Reanimated.View
-      style={[
-        styles.waveBar,
-        { height: quiet ? 4 : height, backgroundColor: color },
-        animated,
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={translateApp("Listening mode for this call")}
+      accessibilityValue={{ text: label }}
+      accessibilityHint={
+        fixed
+          ? translateApp("Grok supports Hold to talk.")
+          : next === "automatic"
+            ? translateApp("Use hands-free for this call")
+            : translateApp("Use Hold to talk for this call")
+      }
+      accessibilityState={{ disabled: disabled || fixed }}
+      disabled={disabled || fixed}
+      hitSlop={6}
+      onPress={() => onSwitch(next)}
+      style={({ pressed }) => [
+        styles.modeChip,
+        { opacity: disabled && !fixed ? 0.4 : pressed ? 0.6 : 1 },
       ]}
-    />
+    >
+      <Icon size={14} color={colors.textSecondary} />
+      <Text
+        numberOfLines={1}
+        style={[styles.modeChipText, { color: colors.textSecondary }]}
+      >
+        {label}
+      </Text>
+      {fixed ? null : <ChevronsUpDown size={12} color={colors.textTertiary} />}
+    </Pressable>
+  );
+}
+/** Restore the original halo around the current controls and notices. */
+function VoiceConversationFrame({
+  children,
+  ...aura
+}: ComponentProps<typeof VoiceComposerAura>) {
+  return (
+    <VoiceComposerAura {...aura}>
+      <ChatComposerFrame style={styles.frame} bounce={false}>
+        {children}
+      </ChatComposerFrame>
+    </VoiceComposerAura>
   );
 }
 
 const styles = StyleSheet.create({
   fill: { flex: 1 },
   frame: { paddingHorizontal: 14, paddingVertical: 12, gap: 10 },
-  bar: { flexDirection: "row", alignItems: "center", minHeight: 48, gap: 10 },
-  identity: {
-    flex: 1,
-    minWidth: 0,
+  // Bleeds slightly so the held tint reaches close to the composer edge.
+  call: { gap: 2, borderRadius: 18, margin: -6, padding: 6 },
+  callHeader: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 11,
+    gap: 8,
+    minHeight: 28,
+    paddingLeft: 6,
   },
-  stateText: { flex: 1, minWidth: 0 },
-  status: { fontFamily: fonts.bodySemi, fontSize: 13, lineHeight: 18 },
+  status: {
+    flex: 1,
+    minWidth: 0,
+    fontFamily: fonts.bodySemi,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  headerAction: {
+    width: 32,
+    height: 28,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  callRow: { flexDirection: "row", alignItems: "center", minHeight: 44 },
+  target: {
+    width: 44,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  circle: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  solidCircle: { borderWidth: 0 },
+  modeChip: {
+    maxWidth: "40%",
+    minHeight: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 6,
+  },
+  modeChipText: {
+    flexShrink: 1,
+    fontFamily: fonts.bodySemi,
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  meter: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 8,
+  },
+  holdHint: {
+    flexShrink: 1,
+    fontFamily: fonts.body,
+    fontSize: 13,
+    lineHeight: 18,
+  },
   elapsed: { fontFamily: fonts.mono, fontSize: 11, lineHeight: 16 },
   icon: {
     width: 44,
@@ -1544,31 +1899,27 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  end: {
-    minHeight: 44,
-    borderRadius: 22,
-    paddingHorizontal: 12,
+  modeTrack: { flexDirection: "row", padding: 2, gap: 2, borderRadius: 12 },
+  modeSegment: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 40,
+    borderRadius: 10,
+    paddingHorizontal: 8,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    gap: 5,
+    gap: 6,
   },
-  hold: {
-    minHeight: 44,
-    borderRadius: 22,
-    paddingHorizontal: 11,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 5,
+  modeSelected: {
+    shadowColor: "#000",
+    shadowOpacity: 0.12,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 2,
   },
+  modeText: { flexShrink: 1, textAlign: "center" },
   controlText: { fontFamily: fonts.bodySemi, fontSize: 12, lineHeight: 17 },
-  preferencesFallback: {
-    minHeight: 32,
-    alignSelf: "flex-end",
-    justifyContent: "center",
-    paddingHorizontal: 10,
-  },
   recovery: { gap: 10 },
   recoveryActions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   taskChip: {
@@ -1608,22 +1959,6 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
   },
   preferencesScroll: { maxHeight: 260 },
-  preferencesChoices: { flexDirection: "row", flexWrap: "wrap", gap: 7 },
-  choice: {
-    minHeight: 44,
-    borderRadius: 15,
-    justifyContent: "center",
-    paddingHorizontal: 12,
-  },
   textButton: { minHeight: 44, justifyContent: "center" },
   footnote: { fontFamily: fonts.body, fontSize: 12, lineHeight: 17 },
-  wave: {
-    width: 32,
-    height: 32,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 3,
-  },
-  waveBar: { width: 3, borderRadius: 2 },
 });

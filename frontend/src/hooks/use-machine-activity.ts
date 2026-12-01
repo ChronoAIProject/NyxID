@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useAuthStore } from "@/stores/auth-store";
 import { api } from "@/lib/api-client";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { machineActivityPageSchema } from "@/schemas/machine-activity";
@@ -8,8 +9,10 @@ export function useMachineActivity(
   agent: string,
   before?: string,
 ) {
+  const userId = useAuthStore((state) => state.user?.id);
   return useQuery({
-    queryKey: ["machine-activity", nodeId, agent, before],
+    queryKey: ["machine-activity", userId, nodeId, agent, before],
+    enabled: Boolean(userId),
     queryFn: async () => {
       const params = new URLSearchParams({ limit: "50" });
       if (agent === "unknown") params.set("unattributed", "true");

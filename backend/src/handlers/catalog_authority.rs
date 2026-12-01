@@ -43,10 +43,10 @@ impl CatalogAuthority {
 }
 
 /// Resolve the caller's catalog write authority, or `None` when they have none.
-pub async fn catalog_authority(
+async fn catalog_authority(
     state: &AppState,
     auth_user: &AuthUser,
-) -> AppResult<Option<CatalogAuthority>> {
+) -> AppResult<Result<Option<CatalogAuthority>, AppError>> {
     let user_id = auth_user.user_id.to_string();
     let user = state
         .db
@@ -55,13 +55,17 @@ pub async fn catalog_authority(
         .await?
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
     let platform_role = role_service::resolve_platform_role(&state.db, &user).await?;
-    if platform_role.is_admin() {
-        return Ok(Some(CatalogAuthority::Admin));
+    let authority = if platform_role.is_admin() {
+        CatalogAuthority::Admin
+    } else if role_service::can_manage_catalog(&state.db, &user, platform_role).await? {
+        CatalogAuthority::CatalogManager
+    } else {
+        return Ok(Ok(None));
+    };
+    match super::admin_helpers::privileged_session_denial(state, auth_user, &user).await {
+        Some(error) => Ok(Err(error)),
+        None => Ok(Ok(Some(authority))),
     }
-    if role_service::can_manage_catalog(&state.db, &user, platform_role).await? {
-        return Ok(Some(CatalogAuthority::CatalogManager));
-    }
-    Ok(None)
 }
 
 pub async fn require_catalog_writer(
@@ -70,7 +74,7 @@ pub async fn require_catalog_writer(
 ) -> AppResult<CatalogAuthority> {
     super::login_client_context::require_first_party_human(auth_user)?;
     catalog_authority(state, auth_user)
-        .await?
+        .await??
         .ok_or_else(|| AppError::Forbidden("Admin or Catalog Manager access required".to_string()))
 }
 
@@ -106,7 +110,16 @@ pub async fn require_catalog_row_writer(
         super::services_helpers::require_admin(state, auth_user).await?;
         return Ok(Some(CatalogAuthority::Admin));
     }
-    let authority = catalog_authority(state, auth_user).await?;
+    let authority = match catalog_authority(state, auth_user).await? {
+        Ok(authority) => authority,
+        Err(_)
+            if service.created_by == auth_user.user_id.to_string()
+                && !(service.catalog_manager_created && service.visibility != "private") =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
+    };
     match authority {
         Some(CatalogAuthority::Admin) => return Ok(authority),
         Some(CatalogAuthority::CatalogManager)
@@ -559,6 +572,13 @@ pub async fn require_service_update_authority(
     body: &UpdateServiceRequest,
 ) -> AppResult<Option<CatalogAuthority>> {
     use crate::models::downstream_service::OfferingKind;
+    if body.approve_caller_token_destination.is_some() {
+        super::login_client_context::require_first_party_human(auth_user)?;
+    }
+    if body.approve_caller_token_destination.is_some() || body.approve_private_destination.is_some()
+    {
+        super::services_helpers::require_admin(state, auth_user).await?;
+    }
     if service.offering_kind == OfferingKind::Tool {
         let authority = require_tool_writer(state, auth_user, Some(service)).await?;
         if authority == CatalogAuthority::ToolsManager {
@@ -585,6 +605,8 @@ pub fn check_service_update(body: &UpdateServiceRequest) -> AppResult<()> {
 
 fn service_update_denied_fields(body: &UpdateServiceRequest) -> Vec<&'static str> {
     let UpdateServiceRequest {
+        approve_caller_token_destination,
+        approve_private_destination,
         auth_scheme: _,
         service_category,
         offering_kind,
@@ -638,12 +660,16 @@ fn service_update_denied_fields(body: &UpdateServiceRequest) -> Vec<&'static str
         proxy_operation_policy,
     } = body;
     [
+        approve_caller_token_destination
+            .as_ref()
+            .map(|_| "approve_caller_token_destination"),
         service_category.as_ref().map(|_| "service_category"),
         offering_kind
             .as_ref()
             .filter(|kind| **kind == crate::models::downstream_service::OfferingKind::Tool)
             .map(|_| "offering_kind"),
         import_source.as_ref().map(|_| "import_source"),
+        approve_private_destination.map(|_| "approve_private_destination"),
         destination_targets.as_ref().map(|_| "destination_targets"),
         visibility.as_ref().map(|_| "visibility"),
         identity_propagation_mode
@@ -724,6 +750,7 @@ pub async fn require_tool_writer(
         .ok_or_else(|| AppError::Forbidden("Tool management requires a human account".into()))?;
     let role = role_service::resolve_platform_role(&state.db, &user).await?;
     if role.is_admin() {
+        super::admin_helpers::require_privileged_session(state, auth, &user).await?;
         return Ok(CatalogAuthority::Admin);
     }
     let eligible_owner = if let Some(s) = service {
@@ -742,6 +769,7 @@ pub async fn require_tool_writer(
             "Admin or owning Tools Manager access required".into(),
         ));
     }
+    super::admin_helpers::require_privileged_session(state, auth, &user).await?;
     Ok(CatalogAuthority::ToolsManager)
 }
 
@@ -831,6 +859,22 @@ mod authorization_nonce_tests {
     use super::*;
 
     #[test]
+    fn proxy_destination_approval_requires_platform_admin() {
+        let update: UpdateServiceRequest = serde_json::from_value(serde_json::json!({
+            "approve_private_destination": true
+        }))
+        .unwrap();
+        assert!(matches!(
+            check_service_update(&update),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            check_tool_update(&update),
+            Err(AppError::Forbidden(_))
+        ));
+    }
+
+    #[test]
     fn introspection_trust_is_admin_only_for_catalog_and_tools_managers() {
         for ids in [
             serde_json::json!([]),
@@ -874,10 +918,13 @@ mod authorization_nonce_tests {
             "_id": "provider", "slug": "provider", "name": "Provider", "provider_type": "oauth2",
             "is_active": true, "created_by": "admin", "created_at": mongodb::bson::DateTime::now(), "updated_at": mongodb::bson::DateTime::now(),
         }).unwrap();
-        provider.client_id_encrypted =
-            Some(state.encryption_keys.encrypt(b"client").await.unwrap());
-        provider.client_secret_encrypted =
-            Some(state.encryption_keys.encrypt(b"secret").await.unwrap());
+        crate::handlers::credential_record_fixtures::set_provider_client(
+            &state.encryption_keys,
+            &mut provider,
+            "client",
+            Some("secret"),
+        )
+        .await;
         for required in [true, false] {
             let mut request: UpdateProviderRequest = serde_json::from_value(
                 serde_json::json!({"authorization_nonce_required":required}),

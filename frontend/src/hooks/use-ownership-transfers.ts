@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api-client";
 import { useAuthStore } from "@/stores/auth-store";
 import type {
+  IncomingOwnershipTransfer,
   OwnershipResourceKind,
   OwnershipResource,
   OwnershipResourceList,
@@ -95,5 +96,24 @@ export function useOwnershipDestinations(
         `/ownership/${kind}/${id}/destinations?${new URLSearchParams({ user_type: ownerType, search, offset: String((page - 1) * 20) })}`,
       ),
     enabled: enabled && Boolean(actorId),
+  });
+}
+
+export function useIncomingTransfers() {
+  return useQuery({
+    queryKey: ["ownership", "incoming"],
+    queryFn: () => api.get<IncomingOwnershipTransfer[]>("/ownership/incoming"),
+  });
+}
+
+export function useAcceptTransfer() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.post<OwnershipTransferResult>(`/ownership/incoming/${encodeURIComponent(id)}/accept`, {}),
+    onSuccess: async () => {
+      await Promise.all(["ownership", "catalog", "channel-bots", "services"].map(
+        (key) => client.invalidateQueries({ queryKey: [key] }),
+      ));
+    },
   });
 }

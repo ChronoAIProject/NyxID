@@ -11,10 +11,11 @@ import {
 import { NYXBOT_SETTINGS_KEYWORDS, type NyxBotSettingsSection } from "./nyxbot-settings-sections";
 
 /** Evaluate at render time so search uses the same current-language labels as forms. */
-export function nyxBotSettingsSearchTerms(section: NyxBotSettingsSection): string[] {
+export function nyxBotSettingsSearchTerms(section: NyxBotSettingsSection, systemSkillsEnabled = true): string[] {
   const labels = (SETTINGS_PAGE_FIELDS[section] ?? []).flatMap(field => {
     if (field === "access_mode") return ["Access mode", ...Object.values(ACCESS_MODE_LABEL)];
     if (field === "specialist_access_requests") return ["Specialist access requests", ...Object.values(SPECIALIST_ACCESS_LABELS)];
+    if (field === "system_skills_for_specialists") return systemSkillsEnabled ? ["Built-in skills for specialists", "Use NyxBot’s choices as the default", "Apply NyxBot’s choices to all specialists"] : [];
     return [SETTINGS_LABELS[field]];
   });
   if (section === "automations") labels.push(AUTOMATION_TIMEZONE_LABEL, ...AUTOMATION_BUDGET_ROWS.map(row => row[1]));

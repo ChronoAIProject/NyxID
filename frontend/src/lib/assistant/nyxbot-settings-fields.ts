@@ -20,7 +20,7 @@ export const SETTINGS_PAGE_FIELDS: Partial<
   Record<NyxBotSettingsSection, readonly (keyof NyxAgentSettingsForm)[]>
 > = {
   permissions: ["access_mode", "specialist_access_requests"],
-  tasks: ["max_auto_continuations", "max_live_subagents", "max_concurrent_subagent_turns", "max_group_handoffs", "max_group_handoffs_per_hour"],
+  tasks: ["max_auto_continuations", "max_live_subagents", "max_concurrent_subagent_turns", "max_group_handoffs", "max_group_handoffs_per_hour", "system_skills_for_specialists"],
 };
 
 export const SPECIALIST_ACCESS_LABELS = {

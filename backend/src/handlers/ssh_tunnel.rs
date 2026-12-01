@@ -493,20 +493,28 @@ async fn handle_ssh_socket(
         let _ = socket.close().await;
         return;
     }
-    let connect_target = format!("{}:{}", ssh_service.host, ssh_service.port);
     let mut tcp_stream = match tokio::time::timeout(
         Duration::from_secs(state.config.ssh_connect_timeout_secs),
-        tokio::net::TcpStream::connect(&connect_target),
+        async {
+            let peers =
+                ssh_service::resolve_direct_ssh_target(&ssh_service.host, ssh_service.port).await?;
+            tokio::net::TcpStream::connect(peers.as_slice()).await
+        },
     )
     .await
     {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             tracing::warn!(service_id = %service_id, error = %error, "SSH tunnel connect failed");
+            let (code, reason) = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                (1008, "SSH destination is not permitted")
+            } else {
+                (1011, "Failed to connect downstream SSH target")
+            };
             let _ = socket
                 .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                    code: 1011,
-                    reason: "Failed to connect downstream SSH target".into(),
+                    code,
+                    reason: reason.into(),
                 })))
                 .await;
 
@@ -1287,17 +1295,8 @@ pub(crate) async fn authorize_ssh_access_for_connection(
     }
     ssh_service::ensure_ssh_service(&service)?;
 
-    // SSH services may be org-owned. Resolve the effective owner through the
-    // same membership-aware path the HTTP proxy uses, so SSH access stays
-    // consistent with proxy access. `find_effective_service_owner` applies the
-    // same role (`can_proxy`) and per-service scope filters, returning the
-    // effective owner for the resource owner or an in-scope, proxy-capable org
-    // member, and `None` otherwise. For a private (org- or personally-owned)
-    // service a `None` result means the caller has no claim on it, so we return
-    // NotFound rather than falling back to treating the caller as the owner.
-    // The service creator and public catalog services (visibility != "private")
-    // keep their existing access. NotFound (rather than Forbidden) avoids
-    // leaking the existence of a private service the caller cannot see.
+    // Select the connection for mode, scope, approvals and billing. Catalog
+    // authority is checked independently for its effective owner below.
     let effective_owner = if let Some(connection) = connection {
         let access = crate::services::org_service::resolve_owner_access(
             &state.db,
@@ -1326,24 +1325,7 @@ pub(crate) async fn authorize_ssh_access_for_connection(
         )
         .await?
     };
-    let owner_for_resolution = match effective_owner.as_deref() {
-        Some(owner) => owner,
-        None => {
-            // No personal service and no authorized org membership grants
-            // access. Reject for a private (owned) service unless the caller
-            // is its creator -- a Direct owner who never provisioned a
-            // UserService also resolves to `None` here and must not be locked
-            // out of their own service. Public catalog services keep their
-            // open behaviour.
-            if service.visibility == "private"
-                && crate::services::ownership_transfer_service::catalog_owner(&service)
-                    != resolution_user_id
-            {
-                return Err(AppError::NotFound("SSH service not found".to_string()));
-            }
-            &resolution_user_id
-        }
-    };
+    let owner_for_resolution = effective_owner.as_deref().unwrap_or(&resolution_user_id);
     let mut auth_context = if let Some(connection) = connection {
         if connection.catalog_service_id.as_deref() != Some(service.id.as_str()) {
             return Err(AppError::Conflict("SSH catalog identity changed".into()));
@@ -1359,6 +1341,13 @@ pub(crate) async fn authorize_ssh_access_for_connection(
         ssh_service::resolve_ssh_auth_context_for_owner(&state.db, owner_for_resolution, &service)
             .await?
     };
+    use crate::services::catalog_service::{CatalogUse, require_catalog_use};
+    let purpose = if auth_context.mode == SshAuthMode::Cert {
+        CatalogUse::SshCertificate
+    } else {
+        CatalogUse::Connection
+    };
+    require_catalog_use(&state.db, owner_for_resolution, &service, purpose).await?;
     let (approval_outcome, automatic) = approval_service::evaluate_for_chat(
         &state.db,
         &approval_owner_user_id,
@@ -1371,7 +1360,9 @@ pub(crate) async fn authorize_ssh_access_for_connection(
         // SSH services are not auto-provisioned today, so there is no
         // auto-connected source to exempt from the global fallback here.
         false,
+        connection.map(|c| c.id.as_str()),
         auth_user.assistant_chat.as_deref(),
+        auth_user.api_key_id.as_deref(),
     )
     .await?;
     if let Some(connection) = connection {
@@ -1410,6 +1401,9 @@ pub(crate) async fn authorize_ssh_access_for_connection(
         operation,
         pending.resolution.grant_scope.clone(),
     );
+    request_operation.fresh_decision = pending.resolution.fresh_decision;
+    request_operation.caller_api_key_id = auth_user.api_key_id.clone();
+    request_operation.org_policy = pending.resolution.policy_stamp();
     request_operation.assistant_group = crate::services::org_group_service::approval_binding(
         &state.db,
         auth_user.assistant_group_id.as_deref(),
@@ -1417,6 +1411,7 @@ pub(crate) async fn authorize_ssh_access_for_connection(
         auth_user.api_key_id.as_deref(),
     )
     .await?;
+    request_operation.apply_connected_budget(timeout_secs);
     let approval_request = approval_service::create_approval_request(
         &state.db,
         &state.config,
@@ -1448,6 +1443,17 @@ pub(crate) async fn authorize_ssh_access_for_connection(
                 &state.config.frontend_url,
             )
         })?;
+    approval_service::recheck_after_decision(
+        &state.db,
+        &approval_owner_user_id,
+        owner_for_resolution,
+        service_id,
+        operation,
+        false,
+        auth_user.api_key_id.as_deref(),
+        &approval_request.approval_mode,
+    )
+    .await?;
 
     Ok(auth_context)
 }
@@ -1755,6 +1761,8 @@ mod tests {
             requires_user_credential: false,
             is_active: true,
             created_by: created_by.to_string(),
+            caller_token_approved_destinations: Default::default(),
+            approved_private_base_url: None,
             catalog_manager_created: false,
             tools_manager_created: false,
             icon_url: None,
@@ -1837,6 +1845,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ssh_certificate_authority_requires_catalog_entitlement() {
+        use crate::models::downstream_service::COLLECTION_NAME as SERVICES;
+        use crate::models::user_service::{COLLECTION_NAME as CONNECTIONS, UserService};
+        use crate::test_utils::{
+            connect_transaction_test_database, set_test_approval_preference, test_app_state,
+            test_auth_user, test_user_service,
+        };
+
+        let db = connect_transaction_test_database("ssh_catalog_entitlement").await;
+        let actor = uuid::Uuid::new_v4().to_string();
+        let owner = uuid::Uuid::new_v4().to_string();
+        let service_id = uuid::Uuid::new_v4().to_string();
+        let catalog = ssh_service_row(&service_id, &owner, "private");
+        db.collection::<DownstreamService>(SERVICES)
+            .insert_one(catalog)
+            .await
+            .unwrap();
+        let mut connection = test_user_service(
+            "connection",
+            &actor,
+            "ssh-service",
+            "endpoint",
+            Some(&service_id),
+            None,
+        );
+        connection.service_type = "ssh".into();
+        connection.ssh_auth_mode = SshAuthMode::Cert;
+        db.collection::<UserService>(CONNECTIONS)
+            .insert_one(connection)
+            .await
+            .unwrap();
+        set_test_approval_preference(&db, &actor, false).await;
+        let state = test_app_state(db);
+        assert!(matches!(
+            super::authorize_ssh_access(&state, &test_auth_user(&actor), &service_id).await,
+            Err(crate::errors::AppError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn personal_ssh_alias_uses_current_org_connection_scope() {
+        use crate::models::org_membership::{OrgMembership, OrgRole};
+        use crate::models::user::{User, UserType};
+        use crate::models::user_service::UserService;
+        use crate::test_utils::{
+            connect_transaction_test_database, set_test_approval_preference, test_app_state,
+            test_auth_user, test_membership, test_user, test_user_service,
+        };
+
+        let db = connect_transaction_test_database("ssh_alias_org_scope").await;
+        let org = uuid::Uuid::new_v4().to_string();
+        let actor = uuid::Uuid::new_v4().to_string();
+        let catalog = ssh_service_row("catalog", &org, "private");
+        db.collection::<User>(crate::models::user::COLLECTION_NAME)
+            .insert_many([
+                test_user(&actor, UserType::Person),
+                test_user(&org, UserType::Org),
+            ])
+            .await
+            .unwrap();
+        db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
+            .insert_one(&catalog)
+            .await
+            .unwrap();
+        let mut org_row = test_user_service(
+            "org-connection",
+            &org,
+            "org-ssh",
+            "org-endpoint",
+            Some(&catalog.id),
+            None,
+        );
+        org_row.service_type = "ssh".into();
+        org_row.ssh_auth_mode = SshAuthMode::Cert;
+        let mut personal = org_row.clone();
+        personal.id = "personal-connection".into();
+        personal.user_id.clone_from(&actor);
+        db.collection::<UserService>(crate::models::user_service::COLLECTION_NAME)
+            .insert_many([org_row.clone(), personal])
+            .await
+            .unwrap();
+        let memberships =
+            db.collection::<OrgMembership>(crate::models::org_membership::COLLECTION_NAME);
+        let membership = test_membership(&org, &actor, OrgRole::Member, Some(vec![org_row.id]));
+        memberships.insert_one(&membership).await.unwrap();
+        set_test_approval_preference(&db, &actor, false).await;
+        let state = test_app_state(db);
+        let auth = test_auth_user(&actor);
+        super::authorize_ssh_access(&state, &auth, &catalog.id)
+            .await
+            .unwrap();
+        memberships
+            .update_one(
+                mongodb::bson::doc! {"_id": &membership.id},
+                mongodb::bson::doc! {"$set": {"allowed_service_ids": []}},
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            super::authorize_ssh_access(&state, &auth, &catalog.id).await,
+            Err(crate::errors::AppError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn authorize_ssh_access_allows_service_creator() {
         use crate::models::downstream_service::COLLECTION_NAME as DOWNSTREAM_SERVICES;
         use crate::models::user::{COLLECTION_NAME as USERS, User, UserType};
@@ -1893,7 +2006,7 @@ mod tests {
             .await
             .expect("insert service-account owner");
         db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
-            .insert_one(ssh_service_row(&service_id, &catalog_author_id, "private"))
+            .insert_one(ssh_service_row(&service_id, &catalog_author_id, "public"))
             .await
             .expect("insert catalog SSH service");
         let mut user_service = test_user_service(
@@ -2094,5 +2207,79 @@ mod tests {
     #[test]
     fn max_ssh_banner_bytes_is_4kb() {
         assert_eq!(MAX_SSH_BANNER_BYTES, 4096);
+    }
+    #[tokio::test]
+    async fn ssh_exec_tunnel_and_terminal_honor_only_the_calling_keys_block() {
+        use super::{
+            AppError, AuthMethod, authorize_ssh_access_for_operation, operation_descriptor,
+        };
+        use crate::models::user::UserType;
+        use crate::test_utils::{connect_test_database, test_app_state, test_auth_user, test_user};
+        let db = connect_test_database("ssh_key_rules").await.unwrap();
+        let owner = uuid::Uuid::new_v4().to_string();
+        let id = uuid::Uuid::new_v4().to_string();
+        db.collection(crate::models::user::COLLECTION_NAME)
+            .insert_one(test_user(&owner, UserType::Person))
+            .await
+            .unwrap();
+        db.collection(crate::models::downstream_service::COLLECTION_NAME)
+            .insert_one(ssh_service_row(&id, &owner, "private"))
+            .await
+            .unwrap();
+        crate::test_utils::set_test_approval_preference(&db, &owner, false).await;
+        let state = test_app_state(db.clone());
+        let mut auth = test_auth_user(&owner);
+        auth.auth_method = AuthMethod::ApiKey;
+        auth.api_key_id = Some("key-a".into());
+        for (kind, command) in [
+            (
+                operation_descriptor::SshOperationKind::Exec,
+                Some("ls /tmp"),
+            ),
+            (operation_descriptor::SshOperationKind::Tunnel, None),
+            // Web terminals use the same whole-session Tunnel descriptor.
+            (operation_descriptor::SshOperationKind::Tunnel, None),
+        ] {
+            let operation = operation_descriptor::build_ssh_descriptor(kind, command);
+            let configs = db.collection::<mongodb::bson::Document>("service_approval_configs");
+            configs.insert_one(mongodb::bson::doc! {"_id":uuid::Uuid::new_v4().to_string(),"user_id":&owner,"service_id":&id,"service_name":"SSH",
+                "approval_required":false,"rules":[{"resource_pattern":"*","effect":"deny","api_key_ids":["key-a"]}],
+                "created_at":mongodb::bson::DateTime::now(),"updated_at":mongodb::bson::DateTime::now()}).await.unwrap();
+            for (key, denied) in [(Some("key-a"), true), (Some("key-b"), false), (None, false)] {
+                auth.api_key_id = key.map(str::to_owned);
+                // Browser Session bypass must still honor general Deny.
+                auth.auth_method = if key.is_some() {
+                    AuthMethod::ApiKey
+                } else {
+                    AuthMethod::Session
+                };
+                let result =
+                    authorize_ssh_access_for_operation(&state, &auth, &id, &operation).await;
+                assert_eq!(
+                    matches!(result, Err(AppError::Forbidden(_))),
+                    denied,
+                    "{key:?}/{operation:?}: {result:?}"
+                );
+                if !denied {
+                    result.unwrap();
+                }
+            }
+            configs
+                .update_many(
+                    mongodb::bson::doc! {},
+                    mongodb::bson::doc! {"$set":{"rules.0.api_key_ids":[]}},
+                )
+                .await
+                .unwrap();
+            for key in [Some("key-a"), Some("key-b"), None] {
+                auth.api_key_id = key.map(str::to_owned);
+                assert!(matches!(
+                    authorize_ssh_access_for_operation(&state, &auth, &id, &operation).await,
+                    Err(AppError::Forbidden(_))
+                ));
+            }
+            configs.delete_many(mongodb::bson::doc! {}).await.unwrap();
+        }
+        crate::test_utils::drop_test_database(&db).await;
     }
 }

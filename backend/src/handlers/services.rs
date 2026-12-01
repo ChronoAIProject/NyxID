@@ -501,6 +501,11 @@ impl std::ops::DerefMut for BillingUpdate {
 #[derive(Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateServiceRequest {
+    /// Platform administrator approval for the exact destination selected by this request.
+    pub approve_caller_token_destination:
+        Option<crate::services::caller_token_approval::ApprovalRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approve_private_destination: Option<bool>,
     /// Trusted, authenticated read-only verification operation. Null disables it.
     #[serde(
         default,
@@ -633,6 +638,7 @@ impl UpdateServiceRequest {
     /// billing editor shares this handler's write path and audit.
     pub(crate) fn billing_only(billing: BillingUpdate) -> Self {
         Self {
+            approve_private_destination: None,
             credential_verification: None,
             auth_scheme: None,
             service_category: None,
@@ -641,6 +647,7 @@ impl UpdateServiceRequest {
             supplier: None,
             import_source: None,
             destination_targets: None,
+            approve_caller_token_destination: None,
             name: None,
             description: None,
             base_url: None,
@@ -1097,7 +1104,9 @@ pub async fn list_services(
             .ok_or_else(|| AppError::Forbidden("Account required".into()))?;
         let role = crate::services::role_service::resolve_platform_role(&state.db, &user).await?;
         filter.remove("is_active");
-        if !role.is_admin() {
+        if role.is_admin() {
+            super::admin_helpers::require_privileged_session(&state, &auth_user, &user).await?;
+        } else {
             let tools =
                 crate::services::role_service::can_manage_tools(&state.db, &user, role).await?;
             let catalog =
@@ -1107,6 +1116,7 @@ pub async fn list_services(
                     "Catalog or Tools Manager authority required".into(),
                 ));
             }
+            super::admin_helpers::require_privileged_session(&state, &auth_user, &user).await?;
             let mut visible = vec![doc! {"is_active": true}];
             if tools {
                 visible.push(doc! {"offering_kind": "tool"});
@@ -1952,6 +1962,8 @@ async fn create_service_inner(
                 .credential
                 .as_ref()
                 .is_some_and(|v| !v.trim().is_empty()),
+        caller_token_approved_destinations: Default::default(),
+        approved_private_base_url: None,
         catalog_manager_created: authority
             == super::catalog_authority::CatalogAuthority::CatalogManager,
         identity_propagation_mode: "none".to_string(),
@@ -2163,6 +2175,7 @@ pub async fn delete_service(
         actor: audit_service::AuditActor::from_auth_user(&auth_user),
         first_party_human: super::login_client_context::require_first_party_human(&auth_user)
             .is_ok(),
+        privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(&state, &auth_user),
         admin_required: service.offering_kind
             == crate::models::downstream_service::OfferingKind::Tool
             || super::services_helpers::is_admin(&state, &auth_user).await?,
@@ -3384,6 +3397,36 @@ pub(crate) async fn update_service_at_revision(
         next_resale_billable,
     )?;
 
+    crate::services::caller_token_approval::prepare_update(
+        &service,
+        &mut set_doc,
+        body.approve_caller_token_destination.as_ref(),
+    )?;
+    let effective_base = set_doc
+        .get_str("base_url")
+        .unwrap_or(&service.base_url)
+        .to_owned();
+    if let Some(approve) = body.approve_private_destination {
+        if approve
+            && (service.owner_user_id.is_some()
+                || !crate::services::catalog_endpoint_service::catalog_owns_url(
+                    &state.db, &service,
+                )
+                .await?
+                || !crate::services::proxy_destination::approvable_url(&effective_base))
+        {
+            return Err(AppError::ValidationError(
+                "Private destination approval requires a catalog-owned HTTP base URL".into(),
+            ));
+        }
+        set_doc.insert(
+            "approved_private_base_url",
+            approve.then_some(effective_base),
+        );
+    } else if service.approved_private_base_url.is_some() && effective_base != service.base_url {
+        set_doc.insert("approved_private_base_url", bson::Bson::Null);
+    }
+
     if set_doc.is_empty() && !skill_update.is_present() {
         if body
             .credential
@@ -3515,7 +3558,9 @@ pub(crate) async fn update_service_at_revision(
         actor: audit_service::AuditActor::from_auth_user(&auth_user),
         first_party_human: super::login_client_context::require_first_party_human(&auth_user)
             .is_ok(),
+        privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(&state, &auth_user),
         admin_required: ingress_admin
+            || body.approve_caller_token_destination.is_some()
             || (!tools_manager
                 && (service.offering_kind
                     == crate::models::downstream_service::OfferingKind::Tool
@@ -3869,6 +3914,7 @@ pub async fn resync_service_identity(
             actor: audit_service::AuditActor::from_auth_user(&auth_user),
             first_party_human: super::login_client_context::require_first_party_human(&auth_user)
                 .is_ok(),
+            privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(&state, &auth_user),
             admin_required: admin,
         },
         &service,
@@ -4102,6 +4148,7 @@ pub async fn update_redirect_uris(
             actor: audit_service::AuditActor::from_auth_user(&auth_user),
             first_party_human: super::login_client_context::require_first_party_human(&auth_user)
                 .is_ok(),
+            privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(&state, &auth_user),
             admin_required: super::services_helpers::is_admin(&state, &auth_user).await?,
         },
         &doc! {"redirect_uris": &body.redirect_uris, "updated_at":now},
@@ -4174,6 +4221,7 @@ pub async fn regenerate_oidc_secret(
             catalog_base_url: state.config.base_url.clone(),
             actor: audit_service::AuditActor::from_auth_user(&auth_user),
             first_party_human: super::login_client_context::require_first_party_human(&auth_user).is_ok(),
+            privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(&state, &auth_user),
             admin_required: super::services_helpers::is_admin(&state, &auth_user).await?,
         },
         &doc! {"client_secret_hash":&new_hash,"updated_at":now},
@@ -4202,6 +4250,9 @@ mod tests {
         validate_master_credential_shape,
     };
     use crate::errors::{AppError, AppResult};
+    use crate::handlers::credential_record_fixtures::{
+        LEGACY_EMPTY_CATALOG, LEGACY_PRIVATE_MASTER, set_catalog_credential,
+    };
     use crate::models::audit_log::COLLECTION_NAME as AUDIT_LOGS;
     use crate::models::billing_rate_cache::BillingRateCache;
     use crate::models::catalog_identity_reconciliation::{
@@ -4233,6 +4284,59 @@ mod tests {
     use mongodb::bson::{self, doc};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn proxy_destination_authorized_catalog_update_and_revocation_are_chained() {
+        let db = crate::test_utils::connect_transaction_test_database(
+            "proxy_destination_catalog_update",
+        )
+        .await;
+        let admin = seed_user(&db, true).await;
+        let creator = seed_user(&db, false).await;
+        let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+        catalog.created_by = creator.clone();
+        catalog.base_url = "http://catalog.internal/api".into();
+        catalog.provider_config_id = None;
+        db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+            .insert_one(&catalog)
+            .await
+            .unwrap();
+        let state = test_app_state(db.clone());
+        let update = |actor: &str, allow: bool| {
+            update_service(
+                State(state.clone()),
+                test_auth_user(actor),
+                Default::default(),
+                Path(catalog.id.clone()),
+                Json(
+                    serde_json::from_value(
+                        serde_json::json!({"approve_private_destination":allow}),
+                    )
+                    .unwrap(),
+                ),
+            )
+        };
+        assert!(matches!(
+            update(&creator, true).await,
+            Err(crate::errors::AppError::Forbidden(_))
+        ));
+        for allow in [true, false] {
+            let _ = update(&admin, allow).await.unwrap();
+            let row = db
+                .collection::<bson::Document>(DOWNSTREAM_SERVICES)
+                .find_one(doc! {"_id":&catalog.id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                row.get_str("approved_private_base_url").ok(),
+                allow.then_some(catalog.base_url.as_str())
+            );
+            let event = db.collection::<bson::Document>(AUDIT_LOGS)
+                .find_one(doc!{"event_type":"catalog_private_destination_changed","event_data.approved":allow}).await.unwrap().unwrap();
+            assert!(event.get_str("entry_hash").is_ok());
+        }
+    }
 
     #[tokio::test]
     async fn workspace_admin_writes_reject_unsafe_destination_recipients() {
@@ -4475,7 +4579,7 @@ mod tests {
             legacy.service_category = "internal".into();
             legacy.provider_config_id = None;
             legacy.platform_key = None;
-            legacy.credential_encrypted = state.encryption_keys.encrypt(b"").await.unwrap();
+            legacy.credential_encrypted = hex::decode(LEGACY_EMPTY_CATALOG).unwrap();
             db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
                 .insert_one(&legacy)
                 .await
@@ -4537,11 +4641,7 @@ mod tests {
         legacy_private.platform_key = None;
         legacy_private.auth_method = "bearer".into();
         legacy_private.requires_user_credential = false;
-        legacy_private.credential_encrypted = state
-            .encryption_keys
-            .encrypt(b"private-fixture")
-            .await
-            .unwrap();
+        legacy_private.credential_encrypted = hex::decode(LEGACY_PRIVATE_MASTER).unwrap();
         db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
             .insert_one(&legacy_private)
             .await
@@ -6449,11 +6549,7 @@ mod tests {
         service.auth_method = nyxid_service_adapters::ifttt::AUTH_METHOD.into();
         service.base_url = "https://maker.ifttt.com".into();
         service.service_category = "internal".into();
-        service.credential_encrypted = state
-            .encryption_keys
-            .encrypt(b"original-fixture")
-            .await
-            .unwrap();
+        set_catalog_credential(&state.encryption_keys, &mut service, b"original-fixture").await;
         db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
             .insert_one(&service)
             .await
@@ -6559,7 +6655,7 @@ mod tests {
         service.auth_method = "bearer".into();
         service.service_category = "internal".into();
         service.requires_user_credential = false;
-        service.credential_encrypted = state.encryption_keys.encrypt(b"original").await.unwrap();
+        set_catalog_credential(&state.encryption_keys, &mut service, b"original").await;
         db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
             .insert_one(&service)
             .await

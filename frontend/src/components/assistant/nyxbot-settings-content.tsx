@@ -67,6 +67,7 @@ import {
   useAppForm,
   FormDescription as RowDescription,
 } from "@/components/ui/form";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ACCESS_MODE_DESCRIPTION, ACCESS_MODE_LABEL } from "@/lib/assistant/nyxbot-labels";
 import { SETTINGS_LABELS, SETTINGS_PAGE_FIELDS, SPECIALIST_ACCESS_LABELS } from "@/lib/assistant/nyxbot-settings-fields";
 import { ErrorBanner } from "@/components/shared/error-banner";
@@ -306,6 +307,8 @@ function formValues(settings: NyxAgentSettings): NyxAgentSettingsForm {
     max_group_handoffs: settings.max_group_handoffs,
     max_group_handoffs_per_hour: settings.max_group_handoffs_per_hour,
     specialist_access_requests: settings.specialist_access_requests ?? "denied",
+    system_skills_for_specialists:
+      settings.system_skills_for_specialists ?? "default",
   };
 }
 
@@ -320,6 +323,9 @@ function SettingsForm({
 }) {
   useUiTranslation();
   const update = useUpdateNyxBotSettings();
+  const systemSkillsEnabled = useAuthStore((s) =>
+    userHasFeature(s.user, FEATURE_FLAG.SYSTEM_SKILLS),
+  );
   const form = useAppForm<NyxAgentSettingsForm>({
     resolver: zodResolver(nyxAgentSettingsFormSchema(settings)),
     defaultValues: formValues(settings),
@@ -357,6 +363,11 @@ function SettingsForm({
         : {}),
       ...(dirty.max_group_handoffs_per_hour
         ? { max_group_handoffs_per_hour: values.max_group_handoffs_per_hour }
+        : {}),
+      ...(dirty.system_skills_for_specialists
+        ? {
+            system_skills_for_specialists: values.system_skills_for_specialists,
+          }
         : {}),
       ...(dirty.specialist_access_requests
         ? { specialist_access_requests: values.specialist_access_requests }
@@ -400,7 +411,7 @@ function SettingsForm({
                     />
                     <span>
                       {translateUi(
-                        "Approvals are bypassed: NyxBot deletes keys, channel bots, services and nodes and changes access without asking you first. Deletions cannot be undone. Automation, machine, saved-login, publication and service-approval confirmations are also bypassed and recorded in chat.",
+                        "NyxBot can delete keys, channel bots, services and nodes and change access automatically within its permissions. Deletions cannot be undone. Automatic approvals are recorded in chat; protected organization connections can still require your instruction or approval.",
                       )}
                     </span>
                   </div>
@@ -513,6 +524,37 @@ function SettingsForm({
               ))}
           </GroupedList>
         ))}
+        {section === "tasks" && systemSkillsEnabled && (
+        <GroupedList title={translateUi("Built-in skills")}>
+          <FormField
+            control={form.control}
+            name="system_skills_for_specialists"
+            render={({ field }) => (
+              <FormItem inline>
+                <FormLabel className="flex-1">{translateUi("Built-in skills for specialists")}</FormLabel>
+                <Select value={field.value} onValueChange={field.onChange}>
+                  <FormControl>
+                    <SelectTrigger aria-label={translateUi("Built-in skills for specialists")}>
+                      <SelectValue />
+                    </SelectTrigger>
+                  </FormControl>
+                  <SelectContent>
+                    <SelectItem value="default">
+                      {translateUi("Use NyxBot’s choices as the default")} </SelectItem>
+                    <SelectItem value="override">
+                      {translateUi("Apply NyxBot’s choices to all specialists")} </SelectItem>
+                  </SelectContent>
+                </Select>
+                <RowDescription>
+                  {field.value === "override"
+                    ? translateUi("Specialists use your NyxBot’s choices. Their saved choices are retained and apply again when you switch back to defaults.")
+                    : translateUi("Each specialist inherits your NyxBot’s choices and can have its own choice.")}
+                </RowDescription>
+              </FormItem>
+            )}
+          />
+        </GroupedList>
+        )}
         {section === "permissions" && (
           <GroupedList title={translateUi("Specialist access requests")} role="radiogroup" aria-label={translateUi("Specialist access requests")}>
             {(["denied", "routed_to_nyxbot"] as const).map((option) => (
@@ -561,6 +603,7 @@ function SettingsForm({
               ...(
                 Object.keys(SETTINGS_LABELS) as (keyof typeof SETTINGS_LABELS)[]
               ).map((key) => ({ key, label: SETTINGS_LABELS[key] })),
+              { key: "system_skills_for_specialists", label: "Built-in skills for specialists", format: labelValue({ default: "Use NyxBot’s choices as the default", override: "Apply NyxBot’s choices to all specialists" }) },
               {
                 key: "access_mode",
                 label: "Access mode",

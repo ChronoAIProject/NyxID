@@ -60,11 +60,13 @@ async fn exercise_member_pages(kind: BillingTargetKind) {
     let mut schedule = create_schedule(
         &db,
         CreateScheduleInput {
+            allow_org_transfer: false,
             amount: None,
             service_limits: Vec::new(),
             request_id: None,
             amount_credits: 10,
             recurrence: ScheduleRecurrence::Monthly,
+            timing: crate::models::credit_schedule::ScheduleTiming::Calendar,
             expiry: CreditExpiryPolicy::EndOfPeriod,
             target_kind: kind,
             target_user_ids: vec![],
@@ -127,6 +129,7 @@ async fn exercise_member_pages(kind: BillingTargetKind) {
         &db,
         &schedule.id,
         UpdateScheduleInput {
+            allow_org_transfer: None,
             target_kind: Some(BillingTargetKind::SelectedUsers),
             target_user_ids: Some(vec!["org-a".into()]),
             ..Default::default()
@@ -171,6 +174,7 @@ async fn exercise_member_pages(kind: BillingTargetKind) {
             &db,
             &schedule.id,
             UpdateScheduleInput {
+                allow_org_transfer: None,
                 target_kind: Some(kind),
                 ..Default::default()
             }
@@ -182,6 +186,7 @@ async fn exercise_member_pages(kind: BillingTargetKind) {
         &db,
         &schedule.id,
         UpdateScheduleInput {
+            allow_org_transfer: None,
             target_kind: Some(kind),
             target_org_ids: Some(period.target_org_ids.clone()),
             target_group_ids: Some(period.target_group_ids.clone()),
@@ -206,9 +211,11 @@ async fn exercise_member_pages(kind: BillingTargetKind) {
     let mut stored = bson::to_document(&schedule).unwrap();
     stored.remove("target_org_ids");
     stored.remove("target_group_ids");
+    stored.remove("timing");
     let legacy: CreditSchedule = bson::from_document(stored).unwrap();
     assert!(legacy.target_org_ids.is_empty());
     assert!(legacy.target_group_ids.is_empty());
+    assert_eq!(legacy.timing, ScheduleTiming::Calendar);
     let mut stored = bson::to_document(&period).unwrap();
     stored.remove("target_org_ids");
     stored.remove("target_group_ids");
@@ -260,11 +267,13 @@ async fn selected_schedule_creation_validates_users_in_one_query() {
     let schedule = create_schedule(
         &db,
         CreateScheduleInput {
+            allow_org_transfer: false,
             amount: None,
             service_limits: Vec::new(),
             request_id: None,
             amount_credits: 10,
             recurrence: ScheduleRecurrence::Monthly,
+            timing: crate::models::credit_schedule::ScheduleTiming::Calendar,
             expiry: CreditExpiryPolicy::Never,
             target_kind: BillingTargetKind::SelectedUsers,
             target_user_ids: vec!["person".into(), "org".into()],

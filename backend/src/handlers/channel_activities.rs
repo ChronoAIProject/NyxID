@@ -68,6 +68,7 @@ pub struct ActivityItem {
     pub content_availability: String,
     pub reply_supported: Option<bool>,
     pub callback_status: Option<String>,
+    pub callback_failure_reason: Option<String>,
     pub received_at: String,
     pub occurred_at: Option<String>,
 }
@@ -94,6 +95,7 @@ impl From<ChannelMessage> for ActivityItem {
                 .map_or("unknown", |value| value.content_availability.as_str())
                 .into(),
             reply_supported: activity.as_ref().map(|value| value.reply_supported),
+            callback_failure_reason: message.callback_failure_reason.clone(),
             callback_status: message.callback_status,
             received_at: message.created_at.to_rfc3339(),
             occurred_at: activity
@@ -182,14 +184,14 @@ pub async fn route_activities(
     Path(id): Path<String>,
     Query(query): Query<ActivityQuery>,
 ) -> AppResult<Json<ActivityResponse>> {
-    let (owner, _) = super::channel_conversations::resolve_conversation_owner(
+    let (_, route) = super::channel_conversations::resolve_conversation_owner(
         &state,
         &auth.user_id.to_string(),
         &id,
         false,
     )
     .await?;
-    list(&state, &owner, None, Some(&id), query).await
+    list(&state, &route.user_id, None, Some(&id), query).await
 }
 
 pub async fn callback_support(

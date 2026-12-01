@@ -412,7 +412,7 @@ async function seedHistory(page: Page, count = 240) {
   await sendMessage(page, "Use GitHub");
   await expect(page.getByText("Repository lookup succeeded.")).toBeVisible();
   await page.evaluate((count) => {
-    const key = "nyxagent-http-fixture-v4";
+    const key = "nyxagent-http-fixture-v5";
     const fixture = JSON.parse(sessionStorage.getItem(key)!);
     const id = new URLSearchParams(location.search).get("c");
     const row = fixture.rows.find(([key]: [string]) => key === id)[1];

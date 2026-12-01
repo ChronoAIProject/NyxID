@@ -95,7 +95,7 @@ the node has no recorded choice, while rechecking live ACLs. Later node enableme
 organization promotion, and capability expansion cannot extend this snapshot.
 Existing assignment restrictions and removal tombstones win.
 
-Machine settings links each eligible agent to its separation controls. Missing
+Machines → Details → Access opens each eligible agent’s separation controls for connected and hosted machines. Missing
 selection appears in the API, settings, setup progress, and NyxBot tool/watch
 results, with an owner action and no execution retry loop. The human action card
 contains the full legacy warning before approving a new legacy assignment or a
@@ -104,6 +104,19 @@ behalf. New external OAuth/API-key Machine grants support explicit legacy consen
 only, with affirmative warning acknowledgement; automatic/required contexts are
 refused. Revalidation of an existing external grant retains its existing policy
 and live source, ACL, and capability checks.
+
+
+The grouped Agent details editor exposes machine-local saved-login scope: legacy
+inheritance, explicit none, or selected eligible logins. Separated assignments
+require an explicit list and disclose browser-profile reset and sign-out when it
+changes. A specialist's list stays within its agent grants; organization agents
+cannot choose personal logins. Browser-off state does not prevent removal of a
+revoked login. Owner-card requests retain the server's existing inherited-to-empty
+snapshot behavior and explain it before submission; the UI links directly to the
+returned conversation/card. Mode requests and capability saves remain separate.
+Machine settings deep-links identify both agent and node and preserve the existing
+maintenance boundary. See [the machine UX contract](MACHINE_NODES.md#shared-machines-action-cards-and-activity)
+for draft, refresh, assignment and navigation behavior.
 
 Upgrade and drain every server replica before relying on W9.4 for new grants;
 older replicas do not enforce the new recorded-intent contract. Publish the
@@ -776,10 +789,10 @@ version files remain unchanged and the merge is uncommitted.
 
 The graphical opt-in is deliberately an owner action, not a settings-side mode
 mutation. When `assistant:machine-contexts` is enabled and a supported v2
-machine advertises separated support, Assistant → Machines shows **Separate
+machine advertises separated support, Assistant → Machines → Details → Access shows **Separate
 workspace and browser for this agent**. The request is posted to the owner's
 NyxBot home thread as the same `nyxid__machine_capabilities` action card used by
-the assistant. Only an allowed card applies the fenced selection; a denied or
+the assistant. The machine detail view renders that card inline outside the capability-save form and links to it in NyxBot through **Open owner approval card**. Only an allowed card applies the fenced selection; a denied or
 expired card leaves the legacy assignment unchanged. The flag is default-off and
 existing machines remain `shared_legacy`.
 

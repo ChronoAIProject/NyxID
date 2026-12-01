@@ -37,7 +37,7 @@ for (const width of [1280, 768, 390])
         expect(new URL(page.url()).searchParams.has("panelTab")).toBe(false);
       } else {
         await expect(navigation).toHaveCount(0);
-        await expect(panel.locator("button[data-drawer-page-trigger]:visible")).toHaveCount(6);
+        await expect(panel.locator("button[data-drawer-page-trigger]:visible")).toHaveCount(7);
         await disclosureIcons(panel, true);
       }
       await page.screenshot({ path: info.outputPath("root.png"), animations: "disabled" });
@@ -138,7 +138,7 @@ for (const width of [1280, 768, 390])
       if (studioWide) {
         const studioNav = page.getByRole("navigation", { name: "Account Settings", exact: true });
         await expect(studioNav).toBeVisible();
-        for (const category of ["Profile", "Security", "Sessions", "Privacy", "Display", "MCP"]) {
+        for (const category of ["Profile", "Security", "Sessions", "Notifications", "Privacy", "Display", "MCP"]) {
           await studioNav.getByRole("button", { name: category, exact: true }).click();
           await expect(page.getByRole("heading", { name: category, exact: true }).last()).toBeVisible();
           await page.screenshot({ path: info.outputPath(`studio-${category.toLowerCase()}.png`), animations: "disabled" });

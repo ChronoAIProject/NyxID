@@ -10,24 +10,61 @@ use crate::{
     models::nyxbot_channel::EVENTS_COLLECTION_NAME as EVENTS,
 };
 
-pub async fn bind_in_session(
+pub(crate) struct BoundEvent {
+    pub trace_request: Option<String>,
+    pub owner_origin: Option<crate::models::assistant_conversation::ChannelOrigin>,
+}
+
+pub(crate) async fn bind_in_session(
     db: &Database,
     session: &mut ClientSession,
     event: &str,
     owner: &str,
     conversation: &str,
     turn: &str,
-) -> AppResult<Option<String>> {
+) -> AppResult<BoundEvent> {
     let bound = db
         .collection::<bson::Document>(EVENTS)
         .find_one_and_update(
             doc! {"_id":event,"$or":[{"user_id":owner},{"delivery.origin.org_execution.actor_id":owner}],"status":{"$in":["running","resuming","queued"]},
             "turn_id":bson::Bson::Null,"media.interrupted":{"$ne":true},"delivery.version":1},
-            doc! {"$set":{"conversation_id":conversation,"resolved_conversation_id":conversation,"turn_id":turn},"$unset":{"guest_setup_payload":""}},
+            doc! {"$set":{"conversation_id":conversation,"resolved_conversation_id":conversation,"turn_id":turn},"$unset": {
+                "guest_setup_payload": "",
+                "guest_setup_context_version": "",
+                "channel_guest_setup_payload": "",
+                "channel_guest_setup_context_version": "",
+            }},
         )
         .session(&mut *session)
         .await?
         .ok_or_else(|| AppError::Conflict("Channel event already admitted".into()))?;
+    if let Ok(id) = bound.get_str("custom_binding_id") {
+        use crate::models::nyxbot_event_binding::{COLLECTION_NAME, NyxbotEventBinding};
+        let binding = db
+            .collection::<NyxbotEventBinding>(COLLECTION_NAME)
+            .find_one(doc! {"_id":id,"user_id":owner,"status":"ready","revoked_at":null})
+            .session(&mut *session)
+            .await?
+            .ok_or_else(super::org_channel_service::denied)?;
+        if binding.agent_owner_id != owner
+            && !super::org_agent_service::use_revision_is_live(
+                db,
+                session,
+                owner,
+                &binding.agent_owner_id,
+                &binding.agent_id,
+                binding.member_use,
+            )
+            .await?
+        {
+            return Err(super::org_channel_service::denied());
+        }
+    }
+    if let Some(value) = bound.get("meta_grant") {
+        let grant: crate::models::channel_meta::GrantRef = bson::from_bson(value.clone())
+            .map_err(|_| super::channel_meta_service::grants::incomplete())?;
+        super::channel_meta_service::scopes::fence_reference(db, session, &grant, true).await?;
+    }
     super::nyxbot_admission_service::bind_in_session(db, session, &bound, turn).await?;
     let replay = bound
         .get_document("delivery")
@@ -60,7 +97,22 @@ pub async fn bind_in_session(
         .await?;
     }
     bind_response(db, session, event, transport_owner, conversation, replay).await?;
-    Ok(bound.get_str("trace_request_id").ok().map(str::to_owned))
+    let owner_origin = bound
+        .get_document("delivery")
+        .ok()
+        .filter(|delivery| {
+            transport_owner == owner
+                && bound.get_str("custom_binding_id").is_err()
+                && (delivery.get_bool("execution_owner_verified") == Ok(true)
+                    || delivery.get_bool("restart_owner_verified") == Ok(true))
+                && delivery.get_bool("guest") == Ok(false)
+        })
+        .and_then(|delivery| delivery.get_document("origin").ok())
+        .and_then(|origin| bson::from_document(origin.clone()).ok());
+    Ok(BoundEvent {
+        trace_request: bound.get_str("trace_request_id").ok().map(str::to_owned),
+        owner_origin,
+    })
 }
 
 /// A guest waiting for model setup is still subject to the live source's
@@ -75,7 +127,7 @@ pub(crate) async fn validate_guest_setup_in_session(
     use crate::models::nyxbot_channel::NyxbotEvent;
     let Some(event) = db
         .collection::<NyxbotEvent>(EVENTS)
-        .find_one(doc! {"_id":event,"$or":[{"user_id":&row.user_id},{"delivery.origin.org_execution.actor_id":&row.user_id}],"guest_setup_payload":{"$exists":true}})
+        .find_one(doc! {"_id":event,"$or":[{"user_id":&row.user_id},{"delivery.origin.org_execution.actor_id":&row.user_id}], "$and":[{"$or":[{"guest_setup_payload":{"$exists":true}},{"channel_guest_setup_payload":{"$exists":true}}]}]})
         .session(&mut *session)
         .await?
     else {
@@ -212,6 +264,25 @@ async fn bind_response(
     Ok(())
 }
 
+/// An observer can close on either side of delivery preparation. Record the
+/// close and release any waiting stream in the same event write.
+pub async fn detach_observer(db: &Database, event: &str) -> AppResult<()> {
+    db.collection::<bson::Document>(EVENTS)
+        .update_one(
+            doc! {"_id": event},
+            vec![doc! {"$set": {
+                "gateway_observer_detached": true,
+                "delivery": {"$cond": [
+                    {"$and": [{"$eq": ["$delivery.version", 1]}, {"$eq": ["$delivery.state", "waiting"]}]},
+                    {"$mergeObjects": ["$delivery", {"state": "pending"}]},
+                    "$delivery",
+                ]},
+            }}],
+        )
+        .await?;
+    Ok(())
+}
+
 pub async fn detach(db: &Database, event: &str) -> AppResult<()> {
     db.collection::<bson::Document>(EVENTS)
         .update_one(
@@ -274,7 +345,9 @@ pub async fn silence(db: &Database, event: &str) -> AppResult<bool> {
             // capability. Never reopen the terminal delivery claim itself.
             vec![doc! {"$set": {"delivery.state": "silent", "status": "completed",
                 "event_context_ciphertext":{"$cond":[{"$eq":["$delivery.execution_source_bound",true]},"$event_context_ciphertext","$$REMOVE"]},
-                "delivery.target_ciphertext":{"$cond":[{"$eq":["$delivery.execution_source_bound",true]},"$delivery.target_ciphertext","$$REMOVE"]}
+                "event_context_version":{"$cond":[{"$eq":["$delivery.execution_source_bound",true]},"$event_context_version","$$REMOVE"]},
+                "delivery.target_ciphertext":{"$cond":[{"$eq":["$delivery.execution_source_bound",true]},"$delivery.target_ciphertext","$$REMOVE"]},
+                "delivery.target_context_version":{"$cond":[{"$eq":["$delivery.execution_source_bound",true]},"$delivery.target_context_version","$$REMOVE"]}
             }}],
         )
         .await?
@@ -291,6 +364,7 @@ pub async fn enqueue(
     conversation: &str,
     event: crate::models::assistant_conversation::AgentEvent,
     public_text: Option<&str>,
+    remember_reply: bool,
 ) -> AppResult<bool> {
     use super::api_key_mutation_service as transactions;
     let db = db.clone();
@@ -301,8 +375,8 @@ pub async fn enqueue(
     let admission = session
         .start_transaction()
         .and_run2(async move |session| {
-            transactions::transaction_result(
-                Box::pin(enqueue_in_session(
+            let result = async {
+                let admission = Box::pin(enqueue_in_session(
                     &db,
                     &owner,
                     &conversation,
@@ -310,8 +384,32 @@ pub async fn enqueue(
                     public_text.as_deref(),
                     session,
                 ))
-                .await,
-            )
+                .await?;
+                if admission.accepted && remember_reply {
+                    let origin = event
+                        .reply_to
+                        .first()
+                        .ok_or_else(super::channel_meta_service::grants::incomplete)?;
+                    let source = event.source_event_ids.first().ok_or_else(super::channel_meta_service::grants::incomplete)?;
+                    let grant = event.channel_contexts.iter().find(|context| &context.source_event_id == source).and_then(|context| context.meta_grant.as_ref())
+                        .ok_or_else(super::channel_meta_service::grants::incomplete)?;
+                    let grant = bson::to_bson(grant).map_err(|_| super::channel_meta_service::grants::incomplete())?;
+                    let preference = bson::to_bson(origin)
+                        .map_err(|_| AppError::Internal("Failed to encode chat".into()))?;
+                    db.collection::<bson::Document>(
+                        crate::models::assistant_conversation::COLLECTION_NAME,
+                    )
+                    .update_one(
+                        doc! {"_id": &conversation, "user_id": &owner},
+                        doc! {"$set": {"reply_channel": preference, "reply_channel_meta_grant": grant}},
+                    )
+                    .session(session)
+                    .await?;
+                }
+                Ok(admission)
+            }
+            .await;
+            transactions::transaction_result(result)
         })
         .await
         .map_err(transactions::map_transaction_error)?;
@@ -356,6 +454,14 @@ pub(crate) async fn enqueue_in_session(
     // Transaction retries must revalidate the original unaccepted
     // origin. Never leak queued=true from an aborted attempt.
     let mut event = incoming.clone();
+    if let Some(member) = event
+        .reply_to
+        .first()
+        .and_then(|o| o.org_execution.as_deref())
+        .filter(|e| !e.guest)
+    {
+        event.member_use = member.member_use;
+    }
     let rows = db.collection::<AssistantConversation>(CONVERSATIONS);
     let mut row = rows
         .find_one(doc! {"_id": &conversation, "user_id": &owner})
@@ -379,6 +485,12 @@ pub(crate) async fn enqueue_in_session(
                 && turn.channel_adapter_origin.is_none()
                 && turn.trigger_run_id.is_none()
                 && matching(turn.question_key.as_deref())
+                && compatible_grants(
+                    turn.channel_context
+                        .iter()
+                        .chain(turn.events.iter().flat_map(|event| &event.channel_contexts)),
+                    &event.channel_contexts,
+                )
                 && (if turn.origin == crate::models::assistant_conversation::TurnOrigin::User {
                     // A personal channel repeat may join the owner's app/home
                     // answer without changing its primary destination or turn.
@@ -437,6 +549,7 @@ pub(crate) async fn enqueue_in_session(
             && !e.source_event_ids.is_empty()
             && matching(e.question_key.as_deref())
             && compatible_sources(e.reply_to.first(), event.reply_to.first())
+            && compatible_grants(e.channel_contexts.iter(), &event.channel_contexts)
     }) {
         if pending.source_event_ids.len() > engine::MAX_ALSO_DELIVER {
             return Ok(EnqueueAdmission::default());
@@ -499,8 +612,28 @@ pub(crate) async fn enqueue_in_session(
         .await?
         .ok_or_else(|| AppError::Forbidden("Channel source authority changed".into()))?;
     let trace_request = if let Some(turn) = &bound_turn {
-        bind_in_session(db, session, &source, owner, conversation, turn).await?
+        bind_in_session(db, session, &source, owner, conversation, turn)
+            .await?
+            .trace_request
     } else {
+        if super::channel_adapters::meta::is_meta(&accepted_origin.platform) {
+            let grant: crate::models::channel_meta::GrantRef = bson::from_bson(
+                source_row
+                    .get("meta_grant")
+                    .cloned()
+                    .ok_or_else(super::channel_meta_service::grants::incomplete)?,
+            )
+            .map_err(|_| super::channel_meta_service::grants::incomplete())?;
+            let supplied = incoming
+                .channel_contexts
+                .iter()
+                .find(|context| context.source_event_id == source)
+                .and_then(|context| context.meta_grant.as_ref());
+            if supplied != Some(&grant) {
+                return Err(super::channel_meta_service::grants::incomplete());
+            }
+            super::channel_meta_service::scopes::fence_reference(db, session, &grant, true).await?;
+        }
         rows.update_one(
             doc! {"_id": &conversation, "user_id": &owner},
             doc! {"$set": {"pending_events": bson::to_bson(&row.pending_events)
@@ -526,6 +659,10 @@ pub(crate) async fn enqueue_in_session(
             &format!("org-channel-source:{source}"),
             text,
             "user",
+            incoming
+                .channel_contexts
+                .first()
+                .and_then(|source| source.text_completeness),
         )
         .await?;
     }
@@ -538,6 +675,25 @@ pub(crate) async fn enqueue_in_session(
 
 /// Home owner chats can share work across destinations. Native children retain
 /// their exact agent/generation/child authority, never a text-only match.
+fn compatible_grants<'a>(
+    existing: impl Iterator<Item = &'a crate::models::assistant_conversation::ChannelTurnContext>,
+    incoming: &'a [crate::models::assistant_conversation::ChannelTurnContext],
+) -> bool {
+    let scope = |context: &'a crate::models::assistant_conversation::ChannelTurnContext| {
+        context
+            .meta_grant
+            .as_ref()
+            .map(|grant| (grant.bot_id.as_str(), grant.grant_id.as_str()))
+    };
+    let expected = incoming.first().and_then(scope);
+    let mut existing = existing.map(scope).peekable();
+    if existing.peek().is_none() && expected.is_some() {
+        return false;
+    }
+    existing.all(|item| item == expected)
+        && incoming.iter().all(|context| scope(context) == expected)
+}
+
 fn compatible_sources(
     a: Option<&crate::models::assistant_conversation::ChannelOrigin>,
     b: Option<&crate::models::assistant_conversation::ChannelOrigin>,
@@ -774,11 +930,22 @@ pub(crate) fn admission(
     sender_id: &str,
     addressed: Option<bool>,
 ) -> Admission {
-    let owner = row.owner_sender_ids.iter().any(|id| id == sender_id);
+    chat_admission(row, chat.kind.as_deref(), Some(chat), sender_id, addressed)
+}
+
+pub(super) fn chat_admission(
+    row: &NyxbotChannel,
+    kind: Option<&str>,
+    chat: Option<&NyxbotThread>,
+    sender: &str,
+    addressed: Option<bool>,
+) -> Admission {
+    let owner = row.owner_sender_ids.iter().any(|id| id == sender);
+    let members = chat.and_then(|c| c.members.as_deref());
     // When the platform cannot tell, the owner's messages count as addressed
     // and nobody else's do.
     let addressed = addressed.unwrap_or(owner);
-    if chat.kind.as_deref() == Some("private") {
+    if kind == Some("private") {
         return if owner {
             Admission::Owner
         } else if row.private_chats.as_deref() == Some("everyone") {
@@ -787,20 +954,17 @@ pub(crate) fn admission(
             Admission::Refuse
         };
     }
-    if !(addressed
-        || chat.kind.as_deref() == Some("private")
-        || chat.reply_mode.as_deref() == Some("all"))
-    {
+    if !(addressed || chat.and_then(|c| c.reply_mode.as_deref()) == Some("all")) {
         Admission::Silent
     } else if owner {
         Admission::Owner
-    } else if match chat.members.as_deref() {
+    } else if match members {
         Some("everyone") => true,
         Some(_) => false,
-        None => chat.owner_seen,
+        None => chat.is_some_and(|c| c.owner_seen),
     } {
         Admission::Guest
-    } else if chat.members.is_none() && addressed && chat.kind.as_deref() == Some("group") {
+    } else if members.is_none() && addressed && kind == Some("group") {
         // A broadcast channel's posts come from the channel, never the owner:
         // no promise that cannot come true.
         Admission::Waiting
@@ -962,12 +1126,15 @@ async fn target_in_session(
             return Ok(None);
         }
     }
+    let mut target = doc! {
+        "channel_id": &channel.id, "user_id": &row.user_id, "partition": &origin.partition,
+    };
+    if !super::channel_guest_access::is_hosted_conversation(&row.id) {
+        target.insert("conversation_id", row.id.as_str());
+    }
     let Some(thread) = db
         .collection::<NyxbotThread>(THREADS)
-        .find_one(doc! {
-            "channel_id": &channel.id, "user_id": &row.user_id, "partition": &origin.partition,
-            "conversation_id": &row.id,
-        })
+        .find_one(target)
         .session(&mut *session)
         .await?
     else {
@@ -990,4 +1157,33 @@ async fn target_in_session(
         && row.group_id.is_none()
         && row.platform_thread.is_none();
     Ok((own_chat || private_home).then_some((channel, thread)))
+}
+
+#[cfg(test)]
+mod grant_compatibility_tests {
+    use super::compatible_grants;
+    use crate::models::{assistant_conversation::ChannelTurnContext, channel_meta::GrantRef};
+
+    #[test]
+    fn identical_questions_from_independently_erasable_inboxes_stay_separate() {
+        fn context(bot: &str, grant: Option<&str>) -> ChannelTurnContext {
+            bson::from_document(bson::doc! {
+                "meta_grant": grant.map(|grant| bson::to_bson(&GrantRef {
+                    bot_id:bot.to_owned(), grant_id: grant.to_owned(), generation:1
+                }).unwrap()),
+                "source_event_id":"event","channel_id":"home","channel_bot_id":bot,
+                "conversation_kind":"private","sender_kind":"human","guest":false,"original_message":true,
+            }).unwrap()
+        }
+        let first = [context("first", Some("a"))];
+        let second = [context("second", Some("b"))];
+        let successor = [context("first", Some("b"))];
+        let ordinary = [context("other", None)];
+        assert!(compatible_grants(first.iter(), &first));
+        assert!(compatible_grants(ordinary.iter(), &ordinary));
+        assert!(!compatible_grants(first.iter(), &second));
+        assert!(!compatible_grants(first.iter(), &successor));
+        assert!(!compatible_grants(first.iter(), &ordinary));
+        assert!(!compatible_grants([].iter(), &first));
+    }
 }

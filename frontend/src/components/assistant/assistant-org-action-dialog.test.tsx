@@ -158,20 +158,22 @@ describe("AssistantOrgActionDialog", () => {
     expect(mockPost).not.toHaveBeenCalled();
   });
 
-  it("runs org.member_add and proves the member count increased", async () => {
+  it("runs org.member_add and checks for a pending invitation", async () => {
     mockGet
       .mockResolvedValueOnce(orgEvidence())
-      .mockResolvedValueOnce(orgEvidence({ member_count: 2 }));
+      .mockResolvedValueOnce(orgEvidence({ active_invite_count: 1 }));
     mockPost.mockResolvedValue({
       resource: { orgId: ORG_ID },
       replayed: false,
     });
-    renderDialog("member_add", {
+    const onComplete = renderDialog("member_add", {
       orgId: ORG_ID,
       userId: USER_ID,
       role: "member",
     });
     await clickSubmit();
+    await userEvent.click(await screen.findByRole("button", { name: "Done" }));
+    expect(onComplete).toHaveBeenCalledWith(ORG_ID);
     expect(mockPost).toHaveBeenCalledWith(
       "/assistant/actions/org/org/member-add",
       expect.objectContaining({ userId: USER_ID, role: "member" }),
@@ -181,7 +183,7 @@ describe("AssistantOrgActionDialog", () => {
   it("shows and forwards org.member_add allowedServiceIds while dropping unsupported isAdmin", async () => {
     mockGet
       .mockResolvedValueOnce(orgEvidence())
-      .mockResolvedValueOnce(orgEvidence({ member_count: 2 }));
+      .mockResolvedValueOnce(orgEvidence({ active_invite_count: 1 }));
     mockPost.mockResolvedValue({
       resource: { orgId: ORG_ID },
       replayed: false,

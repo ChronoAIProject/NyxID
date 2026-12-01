@@ -34,6 +34,7 @@ pub struct GroupMemberResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) mention_handle: Option<String>,
     pub(crate) display_name: Option<String>,
+    pub(crate) avatar: Option<crate::services::assistant_avatar_service::AvatarView>,
     pub(crate) kind: AgentKind,
     pub(crate) destroyed: bool,
     pub(crate) unavailable: bool,
@@ -70,11 +71,14 @@ pub struct GroupAgentRef {
     id: String,
     name: String,
     display_name: Option<String>,
+    avatar: Option<crate::services::assistant_avatar_service::AvatarView>,
     kind: AgentKind,
 }
 
 #[derive(Serialize)]
 pub struct GroupMessageResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_proposal: Option<super::assistant_group_tasks::ProposalResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     requester_user_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,16 +111,25 @@ pub(crate) fn message_response(
                 .or_else(|| row.agent_name.clone())
                 .unwrap_or_default(),
             display_name: known.and_then(|agent| agent.display_name.clone()),
+            avatar: known.and_then(|agent| {
+                crate::services::assistant_avatar_service::view(agent.avatar.as_ref())
+            }),
             kind: known.map_or(AgentKind::Specialist, |agent| agent.kind),
         }
     });
     GroupMessageResponse {
+        task_proposal: row.task_proposal.map(Into::into),
         requester_user_id:row.collaboration.as_ref().and_then(|b|b.original_requester_id.clone()),
         execution_mode:row.collaboration.as_ref().and_then(|b|b.execution.as_ref().map(|a|a.lane)),
         feedback: None,
         activities: row.activities.into_iter().map(Into::into).collect(),
         author: row.author_user_id.map(|id| json!({"id": id,"display_name":row.author_display_name.unwrap_or_else(||"Member".into())})),
-        attachments: row.attachments.into_iter().map(Into::into).collect(),
+        attachments: row.attachments.into_iter().map(|mut item| {
+            // The shared post is common to every recipient. Coverage belongs
+            // to the individual execution that inspected the file.
+            item.pdf = None;
+            item.into()
+        }).collect(),
         id: row.id,
         seq: row.seq,
         role: row.role,
@@ -154,6 +167,7 @@ async fn group_response(state: &AppState, group: AssistantGroup) -> AppResult<Gr
                 id: agent.id.clone(),
                 name: agent.name.clone(),
                 display_name: agent.display_name.clone(),
+                avatar: crate::services::assistant_avatar_service::view(agent.avatar.as_ref()),
                 kind: agent.kind,
                 destroyed: agent.destroyed_at.is_some(),
                 unavailable: !agent.available,
@@ -250,7 +264,7 @@ async fn advance_inner(state: &AppState, owner: &str, group_id: &str, background
         }
         if group.followers.iter().any(|f| f.automation.is_some()) {
             crate::services::trigger_schedule::group::recover(&state.db, &group).await?;
-            let current = groups::get(&state.db, owner, group_id).await?;
+            let current = groups::get_for_automation_dispatch(&state.db, owner, group_id).await?;
             for (work, agent_id) in crate::services::trigger_schedule::group::queued(&current) {
                 let _claim = if background {
                     let Some(work) = state.shutdown.background() else {
@@ -439,7 +453,7 @@ async fn run_member_with_work(
     if groups::members(&state.db, owner, group)
         .await?
         .iter()
-        .any(|m| m.id == agent_id && m.shared && !m.available)
+        .any(|m| m.id == agent_id && !m.available)
     {
         if durable {
             crate::services::assistant_wake_service::group::retire(
@@ -475,6 +489,7 @@ async fn run_member_with_work(
         execution_enrollment: false,
         execution_parent: None,
         channel_context: None,
+        capacity: None,
         owner_instruction_source: None,
         media_event_ids: Vec::new(),
         channel_uploads: Vec::new(),
@@ -522,13 +537,36 @@ async fn run_member_with_work(
     #[cfg(test)]
     crate::services::durable_wake_tests::after("member_prepared").await;
     let limit = team_pool_limit(state, owner).await + 1;
-    let attempt = start_server_turn(state, owner, start, Pool::Team { owner, limit });
-    let result = if durable {
+    let attempt = crate::services::assistant_group_task::proposal::with_source_window(
+        since,
+        newest,
+        start.text.clone(),
+        start_server_turn(state, owner, start, Pool::Team { owner, limit }),
+    );
+    let org_revision = if work.is_none() && agent.user_id != owner {
+        Some(crate::models::org_membership::MemberUse {
+            eligibility_revision: group
+                .pending_eligibility_revisions
+                .get(agent_id)
+                .copied()
+                .unwrap_or(0),
+            org_use_revision: group
+                .pending_org_use_revisions
+                .get(agent_id)
+                .copied()
+                .unwrap_or(0),
+        })
+    } else {
+        None
+    };
+    let result = if durable || org_revision.is_some() {
         crate::services::assistant_wake_service::group::with_member(
             crate::services::assistant_wake_service::group::Member {
                 group_id: group.id.clone(),
                 agent_id: agent_id.to_owned(),
                 upper_seq: newest,
+                org_revision,
+                durable,
             },
             attempt,
         )
@@ -537,6 +575,7 @@ async fn run_member_with_work(
         attempt.await
     };
     let started = match result {
+        Err(AppError::AssistantTurnRequired) if work.is_some() => return Ok(()),
         Err(AppError::NotFound(_) | AppError::Forbidden(_)) => {
             if durable {
                 crate::services::assistant_wake_service::group::retire(
@@ -691,7 +730,7 @@ pub(crate) async fn member_settled(
                     })
                     .collect();
                 let handed = spend_handoffs(state, owner, group_id, mentioned).await?;
-                groups::address(&state.db, owner, group_id, &handed).await?;
+                groups::address_members(&state.db, owner, group_id, &handed, &members).await?;
             }
             None => {}
             Some("cancelled") => {
@@ -893,6 +932,11 @@ async fn post_with_uploads(
         None => confirm_in_group(state, owner, &group, text).await?,
         Some(_) => None,
     };
+    let ordinary_default = explicit.is_none()
+        && mentioned.is_empty()
+        && group.last_recipient_ids.is_empty()
+        && author.is_none()
+        && crate::services::assistant_group_task::proposal::is_owner_post();
     let mut addressed = match (&confirmed, explicit) {
         // A confirmation answers one card: its member plus anyone it names.
         (Some(_), _) => mentioned,
@@ -916,6 +960,12 @@ async fn post_with_uploads(
     }
     if addressed.is_empty() && author.is_none() && available_ids.contains(&group.lead_agent_id) {
         addressed.push(group.lead_agent_id.clone());
+    }
+    if addressed.is_empty()
+        && ordinary_default
+        && let Some(id) = available_ids.first()
+    {
+        addressed.push(id.clone());
     }
     let message = match follower.filter(|_| !addressed.is_empty()) {
         Some(follower) => {
@@ -958,7 +1008,7 @@ async fn post_with_uploads(
     // cannot post from inside) restores the hand-off budget. Follow-up loops
     // stay bounded by NyxBot's event-turn guards and the hourly cap.
     groups::reset_hops(&state.db, owner, group_id).await?;
-    groups::address(&state.db, owner, group_id, &addressed).await?;
+    groups::address_members(&state.db, owner, group_id, &addressed, &members).await?;
     advance(state, owner, group_id).await;
     Ok((message, addressed))
 }
@@ -1036,9 +1086,9 @@ async fn confirm_in_group(
                 identifier(&decided.summary),
                 decided.id,
                 if allowed {
-                    "Retry it now with that acknowledgement_id."
+                    format!("Retry it now with that acknowledgement_id. {}", crate::services::assistant_acknowledgement_service::allowed_card_continuation())
                 } else {
-                    "Do not retry it."
+                    "Do not retry it.".to_owned()
                 }
             ),
             None,
@@ -1316,10 +1366,10 @@ pub async fn update_group(
             "Participant settings require an organization group".into(),
         ));
     }
-    let group = groups::update(
-        &state.db,
+    let group = update_personal(
+        &state,
         &owner,
-        &id,
+        &access.group,
         body.name.as_deref(),
         body.member_agent_ids.as_deref(),
     )
@@ -1354,11 +1404,11 @@ pub async fn delete_group(
         return Ok(StatusCode::NO_CONTENT);
     }
     let access = crate::services::org_group_service::get(&state.db, &owner, &id, None).await?;
-    stop_group_threads(&state, &access).await?;
+    let attempts = stop_group_threads(&state, &access).await?;
     if access.org.is_some() {
         crate::services::org_group_service::delete(&state.db, &access).await?;
     } else {
-        groups::delete(&state.db, &owner, &id).await?;
+        groups::delete_prepared(&state.db, &owner, &id, attempts).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1368,23 +1418,51 @@ pub async fn delete_group(
 pub(crate) async fn stop_group_threads(
     state: &AppState,
     access: &crate::services::org_group_service::Access,
-) -> AppResult<()> {
+) -> AppResult<groups::RetirementWindows> {
     let rows = if access.org.is_some() {
         crate::services::org_group_service::threads(&state.db, &access.group).await?
     } else {
         groups::member_threads(&state.db, &access.group.user_id, &access.group.id).await?
     };
+    let mut attempts = groups::RetirementWindows::new();
     for row in rows {
-        engine::request_stop(&state.db, &row.user_id, &row.id).await?;
+        groups::stop_member_for_retirement(&state.db, &row, |target| async move { super::assistant_nyxagent::survivor::cancel(state, &target).await }, &mut attempts).await?;
         super::mcp_transport::async_operations::cancel_conversation(state, &row.user_id, &row.id)
             .await?;
         super::machine_cancel::conversation(state, &row.user_id, &row.id).await?;
     }
-    Ok(())
+    Ok(attempts)
+}
+
+pub(crate) async fn update_personal(
+    state: &AppState,
+    owner: &str,
+    group: &AssistantGroup,
+    name: Option<&str>,
+    member_ids: Option<&[String]>,
+) -> AppResult<AssistantGroup> {
+    if crate::services::assistant_group_kind::classify(group)
+        != crate::services::assistant_group_kind::GroupKind::Personal
+    {
+        return Err(AppError::ValidationError(
+            "Use the group's membership settings".into(),
+        ));
+    }
+    let (name, members) = groups::prepare_update(&state.db, owner, name, member_ids).await?;
+    groups::update_prepared(
+        &state.db,
+        owner,
+        group,
+        name,
+        members,
+        |target| async move { super::assistant_nyxagent::survivor::cancel(state, &target).await },
+    )
+    .await
 }
 
 #[derive(Deserialize, Default)]
 pub struct MessagesQuery {
+    pub proposal_source_ids: Option<String>,
     #[serde(default)]
     limit: Option<i64>,
     #[serde(default)]
@@ -1425,6 +1503,35 @@ pub async fn list_messages(
     Box::pin(crate::services::machine_activity_service::refresh_group_jobs(&state.db, &mut rows))
         .await?;
     let agents = team::agents(&state.db, &group_owner, true).await?;
+    let proposal_sources: Vec<String> = query
+        .proposal_source_ids
+        .as_deref()
+        .filter(|ids| !ids.is_empty())
+        .map(|ids| ids.split(',').map(str::to_owned).collect())
+        .unwrap_or_default();
+    if proposal_sources.len() > 12
+        || proposal_sources
+            .iter()
+            .any(|id| uuid::Uuid::parse_str(id).is_err())
+    {
+        return Err(AppError::ValidationError(
+            "Read at most twelve exact task proposal source IDs".into(),
+        ));
+    }
+    let task_proposal_messages: Vec<_> = if access.org.is_none() && query.before_seq.is_none() {
+        crate::services::assistant_group_task::proposal::transcript_updates(
+            &state.db,
+            &owner,
+            &id,
+            &proposal_sources,
+        )
+        .await?
+        .into_iter()
+        .map(|row| message_response(row, &agents))
+        .collect()
+    } else {
+        Vec::new()
+    };
     let pending_actions = if access.org.is_some() {
         org_pending_actions(&state, &access).await?
     } else {
@@ -1476,6 +1583,7 @@ pub async fn list_messages(
         "group": group_response_for(&state, access).await?,
         "pending_actions": pending_actions,
         "messages": messages,
+        "task_proposal_messages": task_proposal_messages,
         "before_seq": before_seq,
     })))
 }
@@ -1518,15 +1626,19 @@ pub async fn post_message(
             ),
         ));
     }
-    let (message, addressed) = post_with_uploads(
-        &state,
-        &owner,
-        &id,
-        &body.text,
-        None,
-        &body.attachment_ids,
-        body.recipient_agent_ids.as_deref(),
-        None,
+    let human = super::login_client_context::require_first_party_human(&auth).is_ok();
+    let (message, addressed) = crate::services::assistant_group_task::proposal::owner_post(
+        human,
+        post_with_uploads(
+            &state,
+            &owner,
+            &id,
+            &body.text,
+            None,
+            &body.attachment_ids,
+            body.recipient_agent_ids.as_deref(),
+            None,
+        ),
     )
     .await?;
     let agents = team::agents(&state.db, &message.user_id, true).await?;

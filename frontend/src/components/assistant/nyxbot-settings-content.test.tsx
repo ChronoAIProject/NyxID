@@ -397,7 +397,7 @@ it("confirms destructive actions by default and saves only a changed access mode
   expect(full).toHaveAttribute("aria-checked", "true");
   expect(
     within(page).getByText(
-      /deletes keys, channel bots, services and\s+nodes and changes access without asking you first/,
+      "Automatically approves actions within the agent's existing permissions and records them in chat. Protected organization connections can still require your instruction or approval.",
     ),
   ).toBeVisible();
   const save = within(page).getByRole("button", { name: "Save changes" });
@@ -460,6 +460,8 @@ it("validates specialist limits against the server limits before saving", async 
   await confirmChanges();
   expect(await within(page).findByText("Must be at most 32")).toBeVisible();
   expect(writes).toEqual([]);
+  const continuations = screen.getByRole("spinbutton", { name: "Automatic task continuations" });
+  expect(live.closest("[data-grouped-list]")).not.toBe(continuations.closest("[data-grouped-list]"));
   fireEvent.change(live, { target: { value: "12" } });
   await user.click(within(page).getByRole("button", { name: "Save changes" }));
   await confirmChanges();
@@ -996,4 +998,41 @@ it("counts the same all-scope inventory, including organisation bots, shown in C
   expect(await screen.findByRole("listitem", { name: "Home bot connection" })).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Connect another bot" }));
   expect(screen.getByText("Dev Notifications", { exact: true })).toBeVisible();
+});
+
+it("gates built-in specialist settings and saves only the selected mode", async () => {
+  const user = renderPage("tasks");
+  await screen.findByRole("heading", { name: "Tasks & specialists", level: 2 });
+  expect(
+    screen.queryByRole("combobox", { name: "Built-in skills for specialists" }),
+  ).not.toBeInTheDocument();
+  act(() =>
+    useAuthStore.getState().setUser({
+      ...useAuthStore.getState().user!,
+      capabilities: { enabled_features: [FEATURE_FLAG.SYSTEM_SKILLS] },
+    }),
+  );
+  const choice = await screen.findByRole("combobox", {
+    name: "Built-in skills for specialists",
+  });
+  expect(choice).toHaveTextContent("Use NyxBot’s choices as the default");
+  await user.click(choice);
+  await user.click(
+    await screen.findByRole("option", {
+      name: "Apply NyxBot’s choices to all specialists",
+    }),
+  );
+  const save = screen.getByRole("button", { name: "Save changes" });
+  expect(save).toBeEnabled();
+  await user.click(save);
+  await confirmChanges();
+  await waitFor(() =>
+    expect(
+      writes.some(
+        (write) =>
+          JSON.stringify(write.body) ===
+          JSON.stringify({ system_skills_for_specialists: "override" }),
+      ),
+    ).toBe(true),
+  );
 });

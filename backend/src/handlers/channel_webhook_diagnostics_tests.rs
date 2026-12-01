@@ -57,6 +57,7 @@ async fn rejections(state: &AppState, key: &str) -> i64 {
 #[tokio::test]
 async fn only_authenticated_deliveries_write_bot_diagnostics() {
     let (state, adapter, server, owner, connection) = fixture().await;
+    let _delivery_origin = crate::services::resource_adapter::register_test_origin(&server.uri());
     credentials(&state, &adapter, &owner).await;
     let bot = insert_bot(&state, &owner, &connection).await;
     let body = dm(&bot.id, "700");
@@ -182,6 +183,7 @@ async fn only_authenticated_deliveries_write_bot_diagnostics() {
 
 #[tokio::test]
 async fn lark_challenge_is_not_inbound_and_first_webhook_without_route_is_observed() {
+    use crate::handlers::credential_record_fixtures::BotSecret;
     use crate::models::{channel_bot::ChannelBot, user::UserType};
     let db = crate::test_utils::connect_transaction_test_database("lark_setup_evidence").await;
     let state = crate::test_utils::test_app_state(db.clone());
@@ -190,19 +192,16 @@ async fn lark_challenge_is_not_inbound_and_first_webhook_without_route_is_observ
         .insert_one(crate::test_utils::test_user(&owner, UserType::Person))
         .await
         .unwrap();
-    let encrypted = state
-        .encryption_keys
-        .encrypt(b"verification-token")
-        .await
-        .unwrap();
-    let bot: ChannelBot = bson::from_document(doc! {
+    let mut bot: ChannelBot = bson::from_document(doc! {
         "_id": uuid::Uuid::new_v4().to_string(), "user_id":owner,"platform":"lark","label":"Lark",
         "platform_bot_id":"cli_app", "platform_bot_username":"bot", "bot_token_encrypted":bson::Binary {
             subtype:bson::spec::BinarySubtype::Generic, bytes: vec![] },
-        "lark_verification_token_encrypted":bson::Binary {subtype:bson::spec::BinarySubtype::Generic,bytes:encrypted},
         "webhook_secret_hash":"hash","webhook_registered":false,"status":"pending_webhook","is_active":true,
         "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
     }).unwrap();
+    BotSecret::LarkVerificationToken
+        .set(&state.encryption_keys, &mut bot, b"verification-token")
+        .await;
     db.collection::<ChannelBot>("channel_bots")
         .insert_one(&bot)
         .await
@@ -493,6 +492,7 @@ async fn x_2043_both_official_encrypted_shapes_are_metadata_only_and_notice_is_b
     use crate::models::channel_bot::{ChannelBot, XChannelEvent};
     use serde_json::json;
     let (state, adapter, server, owner, connection) = fixture().await;
+    let _delivery_origin = crate::services::resource_adapter::register_test_origin(&server.uri());
     credentials(&state, &adapter, &owner).await;
     let mut bot = insert_bot(&state, &owner, &connection).await;
     bot.webhook_registered = true;
@@ -586,6 +586,7 @@ async fn x_2043_both_official_encrypted_shapes_are_metadata_only_and_notice_is_b
 #[tokio::test]
 async fn x_2043_callback_failure_duplicate_and_owner_fence_are_visible_without_replay() {
     let (state, adapter, server, owner, connection) = fixture().await;
+    let _delivery_origin = crate::services::resource_adapter::register_test_origin(&server.uri());
     credentials(&state, &adapter, &owner).await;
     let mut bot = insert_bot(&state, &owner, &connection).await;
     bot.webhook_registered = true;
@@ -774,6 +775,7 @@ async fn x_2043_disabled_and_native_authority_refusals_are_bound_to_the_signed_b
 #[tokio::test]
 async fn x_2043_route_key_and_storage_refusals_never_dispatch_content() {
     let (state, adapter, server, owner, connection) = fixture().await;
+    let _delivery_origin = crate::services::resource_adapter::register_test_origin(&server.uri());
     credentials(&state, &adapter, &owner).await;
     let bot = insert_bot(&state, &owner, &connection).await;
     state

@@ -33,6 +33,8 @@ pub struct AttachmentInput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "provenance", content = "contract", rename_all = "snake_case")]
 pub enum Projection {
+    ImagePublication,
+    BaseAttachmentRead,
     Stored(AttachmentInput),
     Managed(ManagedOperation),
     Refused,
@@ -83,6 +85,8 @@ pub fn is_attachment_operation(endpoint: &McpToolEndpoint) -> bool {
 pub fn untrusted(endpoint: &McpToolEndpoint) -> Option<Projection> {
     if super::lark_im_tool::image_candidate(endpoint) {
         Some(Projection::ImRefused)
+    } else if super::lark_base_attachment_read::candidate(endpoint) {
+        Some(Projection::Refused)
     } else {
         is_attachment_operation(endpoint).then_some(Projection::Refused)
     }
@@ -133,6 +137,15 @@ pub fn stored_projection(
     catalog: Option<&DownstreamService>,
     endpoint: &McpToolEndpoint,
 ) -> Option<Projection> {
+    if super::lark_base_attachment_read::candidate(endpoint) {
+        return Some(
+            if super::lark_base_attachment_read::trusted(catalog, endpoint) {
+                Projection::BaseAttachmentRead
+            } else {
+                Projection::Refused
+            },
+        );
+    }
     if let Some(kind) = super::lark_im_tool::stored(catalog, endpoint) {
         return Some(Projection::Im(kind));
     }
@@ -250,7 +263,7 @@ pub fn stored_projections(catalog: Option<&DownstreamService>, endpoints: &mut [
     }
 }
 
-pub(super) mod multipart;
+pub(crate) mod multipart;
 use super::assistant_acknowledgement_service::ChatAuthority;
 use super::assistant_upload_service::{self as uploads, byte_budget};
 use super::mcp_service::{McpToolService, McpToolSource};
@@ -261,6 +274,7 @@ pub struct Binding {
     attachment_id: String,
     _reservation: byte_budget::ByteReservation,
     raw: Option<(String, Value)>,
+    scope_json: Option<Vec<u8>>,
 }
 impl Binding {
     pub(crate) fn raw(
@@ -275,7 +289,11 @@ impl Binding {
             attachment_id,
             _reservation: reservation,
             raw: Some((snapshot, display)),
+            scope_json: None,
         }
+    }
+    pub(super) fn scope_json(&self) -> Option<&[u8]> {
+        self.scope_json.as_deref()
     }
     pub(crate) fn is_raw(&self) -> bool {
         self.raw.is_some()
@@ -310,9 +328,14 @@ pub async fn filter_discovery(
     services: &mut [McpToolService],
 ) -> AppResult<()> {
     for service in services.iter_mut() {
-        service
-            .endpoints
-            .retain(|endpoint| !matches!(endpoint.attachment_input, Some(Projection::ImRefused)));
+        service.endpoints.retain(|endpoint| {
+            !matches!(endpoint.attachment_input, Some(Projection::ImRefused))
+                && (!super::lark_base_attachment_read::candidate(endpoint)
+                    || matches!(
+                        endpoint.attachment_input,
+                        Some(Projection::BaseAttachmentRead)
+                    ))
+        });
     }
     if !services
         .iter()
@@ -344,20 +367,28 @@ pub async fn filter_discovery(
     Ok(())
 }
 
-pub async fn materialize(
+pub(super) use multipart::UploadArguments;
+
+pub(super) async fn require_upload_chat<'a>(
     db: &Database,
-    keys: &crate::crypto::aes::EncryptionKeys,
-    chat: Option<&ChatAuthority>,
+    chat: Option<&'a ChatAuthority>,
     service: &McpToolService,
     endpoint: &McpToolEndpoint,
-    args: &Value,
-) -> AppResult<Materialized> {
+) -> AppResult<&'a ChatAuthority> {
     eligibility::require_eligible(db, chat, service, endpoint).await?;
     if !matches!(endpoint.attachment_input, Some(Projection::Stored(_))) {
         return Err(Reason::UntrustedContract.error());
     }
-    let chat = chat.ok_or_else(|| Reason::NotLive.error())?;
-    let id = args["attachment_id"].as_str().ok_or_else(|| {
+    chat.ok_or_else(|| Reason::NotLive.error())
+}
+
+pub(super) async fn materialize(
+    db: &Database,
+    keys: &crate::crypto::aes::EncryptionKeys,
+    chat: &ChatAuthority,
+    upload: UploadArguments<'_>,
+) -> AppResult<Materialized> {
+    let id = upload.args["attachment_id"].as_str().ok_or_else(|| {
         AppError::BadRequest(
             "attachment_write_attachment_id_required: Supply an attachment_id from this owner chat"
                 .into(),
@@ -370,7 +401,7 @@ pub async fn materialize(
         .ok()
         .filter(|n| *n > 0 && *n <= super::attachment_extraction::MAX_BYTES)
         .ok_or_else(|| diagnostics::Reason::AttachmentSize.error(AppError::BadRequest("attachment_write_invalid_attachment_size: Choose a nonempty attachment within upload limits".into())))?;
-    let fields = multipart::fields(args, attachment.label(), size)?;
+    let fields = upload.fields(&attachment.filename(), size)?;
     let reservation = byte_budget::reserve(size).await?;
     let bytes = uploads::egress_bytes(db, keys, chat, &attachment)
         .await
@@ -384,6 +415,7 @@ pub async fn materialize(
             attachment_id: id.into(),
             _reservation: reservation,
             raw: None,
+            scope_json: upload.scope_json,
         },
     })
 }

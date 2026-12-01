@@ -18,6 +18,10 @@
     "display/colors": [],
     "privacy": [
       "/users/me/preferences/analytics"
+    ],
+    "notifications": [
+      "/notifications/devices",
+      "/notifications/settings"
     ]
   },
   "billing": {
@@ -43,42 +47,6 @@
     "usage": [],
     "usage/charts": [],
     "usage/explorer": []
-  },
-  "agent": {
-    "root": [
-      "/assistant/nyxagent/agents/agent-researcher",
-      "/assistant/nyxagent/models",
-      "/assistant/nyxagent/settings"
-    ],
-    "overview/persona": [],
-    "overview/voice": [],
-    "overview/automations": [
-      "/triggers"
-    ],
-    "grants/services": [
-      "/assistant/nyxagent/agents/agent-researcher/guest-readiness",
-      "/assistant/nyxagent/grant-services",
-      "/keys"
-    ],
-    "grants/machines": [
-      "/assistant/nyxagent/agents/agent-researcher/machines",
-      "/nodes",
-      "/saved-logins?available=true"
-    ],
-    "grants/connections": [
-      "/keys"
-    ],
-    "skills": [
-      "/assistant/nyxagent/agents/agent-researcher/skills",
-      "/assistant/nyxagent/agents/agent-researcher/skills/history"
-    ],
-    "memory": [],
-    "channels": [
-      "/assistant/nyxagent/channels",
-      "/channel-bots?scope=all",
-      "/orgs"
-    ],
-    "grants": []
   },
   "base": {
     "account": {
@@ -115,30 +83,6 @@
         "/api-keys/usage?days=7"
       ],
       "billing": []
-    },
-    "agent": {
-      "root": [
-        "/assistant/nyxagent/agents/agent-researcher",
-        "/assistant/nyxagent/agents/agent-researcher/guest-readiness",
-        "/assistant/nyxagent/agents/agent-researcher/machines",
-        "/assistant/nyxagent/agents/agent-researcher/skills",
-        "/assistant/nyxagent/agents/agent-researcher/skills/history",
-        "/assistant/nyxagent/channels",
-        "/assistant/nyxagent/grant-services",
-        "/assistant/nyxagent/models",
-        "/assistant/nyxagent/settings",
-        "/channel-bots?scope=all",
-        "/keys",
-        "/nodes",
-        "/orgs",
-        "/saved-logins?available=true",
-        "/triggers"
-      ],
-      "overview": [],
-      "grants": [],
-      "skills": [],
-      "memory": [],
-      "channels": []
     }
   }
 }

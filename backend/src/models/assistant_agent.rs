@@ -107,6 +107,16 @@ pub struct AssistantAgent {
     /// Polymorphic owner: a person or organization User. Only specialists may be org-owned.
     pub user_id: String,
     pub kind: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_maintainer_user_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_user_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub org_access_revision: i64,
+    #[serde(default)]
+    pub org_use_revision: i64,
+    #[serde(default)]
+    pub org_maintain_revision: i64,
     /// Display name. Specialists use a short unique slug-like name.
     pub name: String,
     /// A specialist's role and scope (bounded, shown to the owner).
@@ -137,6 +147,9 @@ pub struct AssistantAgent {
     pub skills: Vec<super::catalog_skill_revision::SkillReference>,
     #[serde(default)]
     pub skills_revision: i64,
+    /// Own choices for built-in skills; absent keys inherit.
+    #[serde(default)]
+    pub system_skill_overrides: BTreeMap<String, bool>,
     #[serde(default)]
     pub skill_metadata: BTreeMap<String, AgentSkillMetadata>,
     /// Includes revisions for services returned to all operations.
@@ -172,6 +185,9 @@ pub struct AssistantAgent {
     /// A friendly name the user chose ("Luna"); `name` stays the @handle.
     #[serde(default)]
     pub display_name: Option<String>,
+    /// Cosmetic configuration; absent derives a client-side default.
+    #[serde(default)]
+    pub avatar: Option<super::assistant_avatar::Avatar>,
     /// Personality and tone the user asked for. Style only, never authority.
     #[serde(default)]
     pub persona: Option<String>,
@@ -200,6 +216,13 @@ pub struct AgentSkillMetadata {
 }
 
 impl AssistantAgent {
+    pub(crate) fn member_use(&self, eligibility_revision: i64) -> super::org_membership::MemberUse {
+        super::org_membership::MemberUse {
+            org_use_revision: self.org_use_revision,
+            eligibility_revision,
+        }
+    }
+
     pub fn is_nyxbot(&self) -> bool {
         self.kind == AgentKind::Nyxbot
     }

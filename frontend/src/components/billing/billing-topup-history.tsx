@@ -31,12 +31,27 @@ import { useTopUpHistory, openInvoiceReceipt } from "@/hooks/use-billing";
 import { openExternal } from "@/lib/navigation";
 import { ErrorBanner } from "@/components/shared/error-banner";
 import { Skeleton } from "@/components/ui/skeleton";
-const date = (value: string) => new Date(value).toLocaleDateString(getFormattingLocale());
+const date = (value: string) =>
+  new Date(value).toLocaleDateString(getFormattingLocale());
 
-export function BillingTopUpHistory({ ownerId, presentation = "page" }: { ownerId?: string; presentation?: "page" | "panel" }) {
+export function BillingTopUpHistory({
+  ownerId,
+  presentation = "page",
+}: {
+  ownerId?: string;
+  presentation?: "page" | "panel";
+}) {
   useUiTranslation();
   const [period, setPeriod] = useState<BillingUsagePeriod>("30d");
-  return <TopUpHistory key={`${ownerId ?? "personal"}:${period}`} period={period} onPeriod={setPeriod} ownerId={ownerId} presentation={presentation} />;
+  return (
+    <TopUpHistory
+      key={`${ownerId ?? "personal"}:${period}`}
+      period={period}
+      onPeriod={setPeriod}
+      ownerId={ownerId}
+      presentation={presentation}
+    />
+  );
 }
 
 function TopUpHistory({
@@ -63,9 +78,11 @@ function TopUpHistory({
       await openInvoiceReceipt(invoiceId, ownerId);
     } catch (error) {
       toast.error(
-        translateErrorMessage(error instanceof Error
-          ? error.message
-          : "The receipt is not ready yet; try again shortly"),
+        translateErrorMessage(
+          error instanceof Error
+            ? error.message
+            : "The receipt is not ready yet; try again shortly",
+        ),
       );
     }
   }
@@ -85,6 +102,14 @@ function TopUpHistory({
         : payment.status === "paid"
           ? "Pending sync"
           : "—";
+  const transferred = (payment: (typeof visible)[number]) =>
+    payment.transferred_out_credits &&
+    payment.transferred_out_credits !== "0" ? (
+      <span className="block type-secondary text-muted-foreground">
+        {translateUi("Transferred to organizations")} ·{" "}
+        {credits(payment.transferred_out_credits)}
+      </span>
+    ) : null;
   const action = (payment: (typeof visible)[number]) =>
     payment.status === "pending" && !!payment.checkout_url ? (
       <Button
@@ -95,7 +120,13 @@ function TopUpHistory({
             rememberBillingCheckout(actorId, ownerId, presentation);
             openExternal(payment.checkout_url!);
           } catch (error) {
-            toast.error(translateErrorMessage(error instanceof Error ? error.message : "Unable to resume payment"));
+            toast.error(
+              translateErrorMessage(
+                error instanceof Error
+                  ? error.message
+                  : "Unable to resume payment",
+              ),
+            );
           }
         }}
       >{translateUi(BILLING_FIELD_LABELS.resumePayment)}</Button>
@@ -159,11 +190,15 @@ function TopUpHistory({
             <TableHeader>
               <TableRow>
                 <TableHead>{translateUi("Date")}</TableHead>
-                <TableHead className="text-right">{translateUi("Credits")}</TableHead>
+                <TableHead className="text-right">
+                  {translateUi("Credits")}
+                </TableHead>
                 <TableHead>{translateUi("Credit expiry")}</TableHead>
                 <TableHead>{translateUi("Invoice")}</TableHead>
                 <TableHead>{translateUi("Status")}</TableHead>
-                <TableHead className="text-right">{translateUi("Actions")}</TableHead>
+                <TableHead className="text-right">
+                  {translateUi("Actions")}
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -173,6 +208,7 @@ function TopUpHistory({
                     <TableCell>{timestamp(payment.created_at)}</TableCell>
                     <TableCell className="text-right">
                       {number(payment.amount_credits)}
+                      {transferred(payment)}
                     </TableCell>
                     <TableCell>{expiry(payment)}</TableCell>
                     <TableCell>{payment.invoice_number ?? "—"}</TableCell>
@@ -187,7 +223,9 @@ function TopUpHistory({
                   <TableCell
                     colSpan={6}
                     className="py-8 text-center text-muted-foreground"
-                  >{translateUi("No top-ups yet.")}</TableCell>
+                  >
+                    {translateUi("No top-ups yet.")}
+                  </TableCell>
                 </TableRow>
               )}
             </TableBody>
@@ -198,7 +236,11 @@ function TopUpHistory({
             visible.map((payment) => (
               <div key={payment.id} className="mobile-topup">
                 <div>
-                  <strong>{number(payment.amount_credits)}{translateUi(" credits")}</strong>
+                  <strong>
+                    {number(payment.amount_credits)}
+                    {translateUi(" credits")}
+                  </strong>
+                  {transferred(payment)}
                   {status(payment)}
                 </div>
                 <dl className="split-facts">
@@ -219,12 +261,18 @@ function TopUpHistory({
               </div>
             ))
           ) : (
-            <p className="py-8 text-center text-14 text-muted-foreground">{translateUi("No top-ups yet.")}</p>
+            <p className="py-8 text-center text-14 text-muted-foreground">
+              {translateUi("No top-ups yet.")}
+            </p>
           )}
         </div>
         {pageCount > 1 && (
           <div className="payments-controls mt-3">
-            <span>{translateUi("Page ")}{currentPage}{translateUi(" of ")}{pageCount}
+            <span>
+              {translateUi("Page ")}
+              {currentPage}
+              {translateUi(" of ")}
+              {pageCount}
             </span>
             <div>
               <Button
@@ -232,13 +280,17 @@ function TopUpHistory({
                 size="sm"
                 disabled={currentPage === 1 || historyQuery.isFetching}
                 onClick={() => setPage(currentPage - 1)}
-              >{translateUi("Previous")}</Button>
+              >
+                {translateUi("Previous")}
+              </Button>
               <Button
                 variant="outline"
                 size="sm"
                 disabled={currentPage === pageCount || historyQuery.isFetching}
                 onClick={() => setPage(currentPage + 1)}
-              >{translateUi("Next")}</Button>
+              >
+                {translateUi("Next")}
+              </Button>
             </div>
           </div>
         )}

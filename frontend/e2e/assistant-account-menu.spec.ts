@@ -1,6 +1,21 @@
-import { billingWallet, billingUsage, billingGrant, billingAllowance, billingCatalog, billingRow } from "../src/test/billing-fixture";
+import { billingBenefitPreview, billingWallet, billingUsage, billingGrant, billingAllowance, billingCatalog, billingRow } from "../src/test/billing-fixture";
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { openAccountMenu, openAssistant, sendMessage, stopButton } from "./helpers";
+import { openAccountMenu, openNyxBotSettings, openAssistant, sendMessage, stopButton } from "./helpers";
+
+async function selectAccountSection(page: Page, label: string) {
+  const panel = page.getByRole("dialog", { name: "Account Settings", exact: true });
+  const workspace = panel.locator("[data-section-workspace]");
+  await expect.poll(() => workspace.evaluate(element => element.getAttribute("data-wide") === String(element.getBoundingClientRect().width >= 672))).toBe(true);
+  const navigation = panel.getByRole("navigation", { name: "Account Settings", exact: true });
+  if (await navigation.isVisible()) {
+    await navigation.getByRole("button", { name: label, exact: true }).click();
+  } else {
+    const back = panel.getByRole("button", { name: "Account Settings", exact: true });
+    if (await back.isVisible()) await back.click();
+    await panel.locator(`[data-drawer-page-trigger="${label.toLowerCase()}"]`).click();
+  }
+  await expect(panel.getByRole("heading", { name: label, exact: true }).first()).toBeVisible();
+}
 
 async function setTextScale(scope: Page | Locator, scale: number) {
   const slider = scope.getByRole("slider", { name: "Text size", exact: true });
@@ -70,6 +85,7 @@ test.beforeEach(async ({ page, context }) => {
   );
   const fixtures: Record<string, unknown> = {
     "/billing/wallet": billingWallet(),
+    "/billing/benefits": billingBenefitPreview(),
     "/billing/usage": billingUsage([billingRow({ model: "Example model", api_key_name: "Chat agent", api_key_id: "key-1" })]),
     "/billing/grants": { grants: [billingGrant()], page: 1, per_page: 10, total: 1 },
     "/billing/allowances": { allowances: [billingAllowance()] },
@@ -78,6 +94,7 @@ test.beforeEach(async ({ page, context }) => {
     "/onboarding/bindings": { bindings: [] },
     "/platform-personal-bindings": { bindings: [], next_before_id: null },
     "/keys": { keys: [] },
+    "/triggers": { triggers: [] },
     "/billing/bill": { owner_id: "test-user", currency: "USD", from: "2026-10-01", to: "2026-11-01", charges: [], subtotal: "0", taxes: [], tax_total: "0", rounding: "0", total: "0" },
     "/billing/invoices": { owner_id: "test-user", page: 1, per_page: 10, total: 0, invoices: [] },
   };
@@ -87,6 +104,7 @@ test.beforeEach(async ({ page, context }) => {
   await context.route("**/api/v1/assistant/nyxagent/machines?**", (route) => route.fulfill({ json: [] }));
   await context.route("**/api/v1/assistant/nyxagent/cma-sessions?**", (route) => route.fulfill({ json: { sessions: [] } }));
   await context.route("**/api/v1/orgs", (route) => route.fulfill({ json: { orgs: [] } }));
+  await context.route("**/api/v1/channel-bots/*/guest-setup", route => route.fulfill({ json: { available: false, enabled: false, bot_revision: 0 } }));
   await context.route("**/api/v1/channel-bots?**", (route) => route.fulfill({ json: { bots: [], total: 0 } }));
 });
 
@@ -108,12 +126,12 @@ for (const width of [320, 390, 768, 1024, 1280]) {
         .getByRole("menuitem", { name: "Settings", exact: true })
         .click();
       await expect(
-        page.getByRole("heading", { name: "Account Settings" }),
+        page.getByRole("dialog", { name: "Account Settings" }),
       ).toBeVisible();
       await expect(
         page.getByRole("button", { name: "Close chats" }),
       ).toHaveCount(0);
-      await page.getByRole("tab", { name: "Display", exact: true }).click();
+      await selectAccountSection(page, "Display");
       await setTextScale(page, textScale);
       for (const label of [
         "Profile",
@@ -122,11 +140,10 @@ for (const width of [320, 390, 768, 1024, 1280]) {
         "MCP",
         "Display",
         "Privacy",
+        "Notifications",
       ]) {
-        const tab = page.getByRole("tab", { name: label, exact: true });
-        await tab.click();
-        await expect(tab).toHaveAttribute("data-state", "active");
-        await expect(page.getByRole("tabpanel")).toBeVisible();
+        await selectAccountSection(page, label);
+        await expect(page.locator(`[data-grouped-section="${label.toLowerCase()}"]:visible`)).toBeVisible();
         expect(new URL(page.url()).pathname).toBe("/assistant");
         expect(new URL(page.url()).searchParams.get("panel")).toBe("settings");
         const bounds = await page.getByRole("dialog").evaluate((main) => ({
@@ -139,83 +156,92 @@ for (const width of [320, 390, 768, 1024, 1280]) {
   }
 }
 
-test("account menus navigate to NyxBot settings and dismiss same-URL keyboard navigation", async ({
-  page,
-}) => {
+for (const width of [390, 1280]) {
+  test(`the header bell opens unread activity at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await openAssistant(page, { faults: { nyxagentEnabled: true, notificationsEnabled: true } });
+    const unreadBell = page.getByRole("button", { name: "Notifications, 1 unread", exact: true });
+    await unreadBell.click();
+    const feed = page.getByRole("dialog", { name: "Notifications", exact: true });
+    await expect(feed.getByText("Your morning calendar briefing is ready.")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(unreadBell).toBeFocused();
+
+    if (width < 768) {
+      await page.getByRole("button", { name: "Open chats" }).click();
+      const drawer = page.locator("aside").filter({ has: page.getByRole("button", { name: "Close chats" }) });
+      await drawer.getByRole("button", { name: "Notifications, 1 unread" }).click();
+    } else {
+      await page.getByRole("button", { name: "Hide sidebar" }).click();
+      await unreadBell.click();
+    }
+    await feed.getByRole("button", { name: "Mark all notifications as read" }).click();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("button", { name: "Notifications", exact: true })).toBeVisible();
+  });
+}
+
+test("the mobile account menu opens notification preferences inside Settings", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
-      await expect(page.getByRole("button", { name: "Account menu", includeHidden: true })).toBeAttached();
+  await openAccountMenu(page);
+  const menu = page.getByRole("menu");
+  await expect(menu.getByRole("menuitem")).toHaveText(["Settings", "Billing", "Usage", "Open Studio", "Log out"]);
+  await menu.getByRole("menuitem", { name: "Settings", exact: true }).press("Enter");
+  const settings = page.getByRole("dialog", { name: "Account Settings" });
+  await settings.getByRole("button", { name: "Notifications", exact: true }).click();
+  await expect(settings.getByRole("switch", { name: "Mentions in groups" })).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe("/assistant");
+  await expect(page.getByRole("button", { name: "Close chats" })).toHaveCount(0);
   await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "Open chats" }).click();
-  await page.getByRole("button", { name: "Account menu" }).click();
-  await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
-  await expect(
-    page.getByRole("heading", { name: "Account Settings" }),
-  ).toBeVisible();
-  await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "Open chats" }).click();
-  await page.getByRole("button", { name: "Account menu" }).click();
-  await page
-    .getByRole("menuitem", { name: "NyxBot settings", exact: true })
-    .click();
-  await expect(
-    page.getByRole("heading", { name: "NyxBot settings" }),
-  ).toBeVisible();
-  await expect(page.getByRole("button", { name: "Close chats" })).toHaveCount(
-    0,
-  );
-  await expect(page.getByRole("dialog", { name: "NyxBot settings" })).toBeVisible();
+  await openAccountMenu(page);
+  await expect(menu).toBeVisible();
+});
 
-  await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "Open chats" }).click();
-  await page.getByRole("button", { name: "Account menu" }).click();
-  const nyxbot = page.getByRole("menuitem", {
-    name: "NyxBot settings",
-    exact: true,
+test("the former Studio notification settings link opens the Notifications tab", async ({ page }) => {
+  const fixtures: Record<string, unknown> = {
+    "/nodes": { nodes: [] },
+    "/notifications/settings": { telegram_enabled: false, push_enabled: true, approval_required: true, approval_timeout_secs: 60, grant_expiry_days: 30 },
+    "/notifications/devices": { devices: [], push_enabled: true },
+    "/user-services": { services: [] },
+    "/approvals/service-configs": { configs: [] },
+  };
+  for (const [path, json] of Object.entries(fixtures)) {
+    await page.route(`**/api/v1${path}*`, (route) => route.fulfill({ json }));
+  }
+  await openAssistant(page, { faults: { nyxagentEnabled: true } });
+  await page.goto("/approvals/settings");
+  await expect(page).toHaveURL(/\/settings\?tab=notifications$/);
+  await expect(page.getByRole("navigation", { name: "Account Settings" }).getByRole("button", { name: "Notifications", exact: true })).toHaveAttribute("aria-current", "page");
+});
+
+test.describe("mobile billing checkout", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  test("a personal wallet can open checkout while usage history is still loading", async ({ page }) => {
+    await page.route("**/api/v1/billing/usage?**", () => { /* Leave usage history pending. */ });
+    const checkoutUrl = "https://checkout.example.test/fixture";
+    await page.route(checkoutUrl, (route) => route.fulfill({ body: "Hosted checkout" }));
+    await page.route("**/api/v1/billing/topup", (route) => {
+      const { amount_credits, idempotency_key } = route.request().postDataJSON();
+      expect(amount_credits).toBe(20);
+      expect(idempotency_key).toBeTruthy();
+      return route.fulfill({ json: {
+        owner_id: "test-user", amount_credits, idempotency_key, checkout_url: checkoutUrl,
+        status: "checkout_created", reused: false,
+      } });
+    });
+    await openAssistant(page, { faults: { nyxagentEnabled: true } });
+    await page.getByRole("button", { name: "Open chats" }).tap();
+    await page.getByRole("button", { name: "Account menu" }).tap();
+    await page.getByRole("menuitem", { name: "Billing", exact: true }).tap();
+    const billing = page.getByRole("dialog").filter({ has: page.locator(".billing-page") });
+    const addCredits = billing.getByRole("button", { name: "Add credits", exact: true });
+    await expect(addCredits).toBeEnabled();
+    await addCredits.tap();
+    await page.getByRole("button", { name: "Continue to payment" }).tap();
+    await expect(page).toHaveURL(checkoutUrl);
   });
-  await nyxbot.focus();
-  await nyxbot.press("Enter");
-  await expect(page.getByRole("dialog", { name: "NyxBot settings" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Close chats" })).toHaveCount(
-    0,
-  );
-
-  await page.keyboard.press("Escape");
-  await openAccountMenu(page);
-  await expect(
-    page.getByRole("menuitem", {
-      name: "Notification settings (opens in Studio)",
-    }),
-  ).toBeVisible();
-  await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
-  await expect(
-    page.getByRole("heading", { name: "Account Settings" }),
-  ).toBeVisible();
-  await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "Open chats" }).click();
-  await page.getByRole("button", { name: "Account menu" }).click();
-  const settings = page.getByRole("menuitem", {
-    name: "Settings",
-    exact: true,
-  });
-  await settings.focus();
-  await settings.press("Enter");
-  await expect(page.getByRole("dialog", { name: "Account Settings" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Close chats" })).toHaveCount(
-    0,
-  );
-
-  await page.keyboard.press("Escape");
-  await openAccountMenu(page);
-  await page
-    .getByRole("menuitem", { name: "NyxBot settings", exact: true })
-    .click();
-  await expect(
-    page.getByRole("heading", { name: "NyxBot settings" }),
-  ).toBeVisible();
-  await page.keyboard.press("Escape");
-  await openAccountMenu(page);
-  await expect(page.getByRole("menu")).toBeVisible();
 });
 
 test("keeps the shell visible while account content loads", async ({
@@ -241,7 +267,7 @@ test("keeps the shell visible while account content loads", async ({
   ).toBeAttached();
   release?.();
   await expect(
-    page.getByRole("heading", { name: "Account Settings" }),
+    page.getByRole("dialog", { name: "Account Settings" }),
   ).toBeVisible();
 });
 
@@ -294,25 +320,20 @@ for (const width of [320, 390, 768, 1024, 1280]) {
       await page
         .getByRole("menuitem", { name: "Settings", exact: true })
         .click();
-      await page.getByRole("tab", { name: "Display", exact: true }).click();
+      await selectAccountSection(page, "Display");
       await setTextScale(page, textScale);
       await page.keyboard.press("Escape");
-      await openAccountMenu(page);
-      await page
-        .getByRole("menuitem", { name: "NyxBot settings", exact: true })
-        .click();
+      await openNyxBotSettings(page);
       await expect(
         page.getByRole("heading", { name: "NyxBot settings" }),
       ).toBeVisible();
       await expect(page).toHaveTitle("nyxid - Home");
       await expect(page.getByRole("dialog", { name: "NyxBot settings" })).toBeVisible();
 
-      await expectUsable(
-        page.getByRole("combobox", {
-          name: "Access mode",
-          exact: true,
-        }),
-      );
+      await page.getByRole("button", { name: /^Permissions/ }).click();
+      await expectUsable(page.getByRole("radiogroup", { name: "Access mode", exact: true }));
+      await page.getByRole("button", { name: "NyxBot settings", exact: true }).click();
+      await page.getByRole("button", { name: "Tasks & specialists", exact: true }).click();
       for (const label of [
         "Automatic task continuations",
         "Specialists working at once",
@@ -339,12 +360,8 @@ for (const width of [320, 390, 768, 1024, 1280]) {
       await review.getByRole("button", { name: "Save changes", exact: true }).click();
       await expect(bar).toHaveCount(0);
 
-      await expectUsable(
-        page.getByRole("button", { name: "Timezone and automation budgets" }),
-      );
-      await page
-        .getByRole("button", { name: "Timezone and automation budgets" })
-        .click();
+      await page.getByRole("button", { name: "NyxBot settings", exact: true }).click();
+      await page.getByRole("button", { name: /^Automations/ }).click();
       const timezone = page.getByRole("combobox", {
         name: "Timezone",
         exact: true,
@@ -376,11 +393,11 @@ for (const width of [320, 390, 768, 1024, 1280]) {
       await expect(review).toContainText("Runs per hour");
       await review.getByRole("button", { name: "Save changes", exact: true }).click();
       await expect(bar).toHaveCount(0);
-      await page
-        .getByRole("button", { name: "Timezone and automation budgets" })
-        .click();
+      await page.getByRole("button", { name: "NyxBot settings", exact: true }).click();
+      await page.getByRole("button", { name: /^Automations/ }).click();
       await expect(hourly).toHaveValue("4");
-
+      await page.getByRole("button", { name: "NyxBot settings", exact: true }).click();
+      await page.getByRole("button", { name: /^Chats & channels/ }).click();
       await page.getByRole("button", { name: "Connect another bot", exact: true }).click();
       const available = page.getByRole("list", {
         name: "Channel bots you can connect",
@@ -498,7 +515,7 @@ for (const width of [320, 390, 768, 1024, 1280]) {
 }
 
 for (const width of [390, 1280]) {
-  test(`the account menu reaches Settings and NyxBot settings at ${width}px`, async ({
+  test(`the sidebar reaches Settings and NyxBot settings at ${width}px`, async ({
     page,
   }) => {
     await page.setViewportSize({ width, height: 900 });
@@ -509,13 +526,10 @@ for (const width of [390, 1280]) {
       .getByRole("menuitem", { name: "Settings", exact: true })
       .click();
     await expect(
-      page.getByRole("heading", { name: "Account Settings" }),
+      page.getByRole("dialog", { name: "Account Settings" }),
     ).toBeVisible();
     await page.keyboard.press("Escape");
-    await openAccountMenu(page);
-    await page
-      .getByRole("menuitem", { name: "NyxBot settings", exact: true })
-      .click();
+    await openNyxBotSettings(page);
     await expect(
       page.getByRole("heading", { name: "NyxBot settings" }),
     ).toBeVisible();
@@ -541,12 +555,13 @@ test("direct entry and reload initialize the NyxBot page fixtures without a latc
   await expect(
     page.getByRole("heading", { name: "NyxBot settings" }),
   ).toBeVisible();
+  await page.getByRole("button", { name: "Tasks & specialists", exact: true }).click();
   await expect(
     page.getByRole("spinbutton", { name: "Live specialists", exact: true }),
   ).toHaveValue("8");
   await page.reload();
   await expect(
-    page.getByRole("heading", { name: "NyxBot settings" }),
+    page.getByRole("heading", { name: "Tasks & specialists" }),
   ).toBeVisible();
   await expect(
     page.getByRole("spinbutton", { name: "Live specialists", exact: true }),
@@ -570,10 +585,7 @@ test("keeps the shell visible while lazy NyxBot page content loads", async ({
   );
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
       await expect(page.getByRole("button", { name: "Account menu", includeHidden: true })).toBeAttached();
-  await openAccountMenu(page);
-  await page
-    .getByRole("menuitem", { name: "NyxBot settings", exact: true })
-    .click();
+  await openNyxBotSettings(page);
   await expect(
     page.getByRole("status").filter({ hasText: "Loading NyxBot settings..." }),
   ).toBeVisible();
@@ -595,7 +607,7 @@ for (const width of [320, 390, 768, 1024, 1280]) {
       await openAccountMenu(page);
       await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
       const settings = page.getByRole("dialog", { name: "Account Settings" });
-      await settings.getByRole("tab", { name: "Display" }).click();
+      await selectAccountSection(page, "Display");
       await setTextScale(settings, textScale);
       await page.keyboard.press("Escape");
       // On narrow viewports the account button sits in the closed drawer, so
@@ -603,7 +615,7 @@ for (const width of [320, 390, 768, 1024, 1280]) {
       const trigger = width < 768 ? "Open chats" : "Account menu";
       await openAccountMenu(page);
       await page.getByRole("menuitem", { name: "Billing", exact: true }).click();
-      const billing = page.getByRole("dialog", { name: "Billing & Usage" });
+      const billing = page.getByRole("dialog").filter({ has: page.locator(".billing-page") });
       await expect(billing).toBeVisible();
       const addCredits = billing.getByRole("button", { name: "Add credits", exact: true });
       await expectUsable(addCredits);
@@ -613,9 +625,9 @@ for (const width of [320, 390, 768, 1024, 1280]) {
       await page.keyboard.press("Escape");
       await expect(topup).toHaveCount(0);
       await billing.getByRole("tab", { name: "Usage" }).click();
-      await expect(billing.getByText("Usage overview", { exact: true })).toBeVisible();
-      await billing.getByText("Explore by service, model or agent").click();
-      await billing.locator("summary").filter({ hasText: "Example LLM" }).first().click();
+      await expect(billing.locator(".tab-usage-summary")).toBeVisible();
+      await billing.getByRole("button", { name: "Usage explorer", exact: true }).click();
+      await billing.locator("summary").filter({ hasText: "Example LLM", visible: true }).first().click();
       await billing.getByRole("combobox", { name: "Group by", exact: true }).click();
       await page.getByRole("option", { name: "Model", exact: true }).click();
       await expect(billing.getByText("Example model", { exact: true })).toBeVisible();
@@ -637,10 +649,10 @@ test("Settings deep link reload and Back preserve the current chat", async ({ pa
   await openAccountMenu(page);
   await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
   const panel = page.getByRole("dialog", { name: "Account Settings" });
-  await panel.getByRole("tab", { name: "Security" }).click();
+  await selectAccountSection(page, "Security");
   const address = page.url();
   await page.reload();
-  await expect(panel.getByRole("tab", { name: "Security" })).toHaveAttribute("data-state", "active");
+  await expect(panel.getByRole("navigation", { name: "Account Settings" }).getByRole("button", { name: "Security" })).toHaveAttribute("aria-current", "page");
   expect(page.url()).toBe(address);
   await page.goBack();
   await expect(panel).toHaveCount(0);
@@ -694,7 +706,7 @@ test("an agent deep link keeps its panel through the latest-thread redirect", as
   expect(agent).toBeTruthy();
   await page.goto(`/assistant?mock=1&agent=${agent}&panel=settings&panelTab=security`);
   const panel = page.getByRole("dialog", { name: "Account Settings" });
-  await expect(panel.getByRole("tab", { name: "Security" })).toHaveAttribute("data-state", "active");
+  await expect(panel.getByRole("navigation", { name: "Account Settings" }).getByRole("button", { name: "Security" })).toHaveAttribute("aria-current", "page");
   await expect.poll(() => new URL(page.url()).searchParams.get("c")).toMatch(/^nyxa-/);
   expect(new URL(page.url()).searchParams.get("panel")).toBe("settings");
   await page.keyboard.press("Escape");
@@ -708,7 +720,7 @@ test("rendered assistant settings links open over their current chat and keep ne
   await expect.poll(() => new URL(page.url()).searchParams.get("c")).toMatch(/^nyxa-/);
   const conversation = new URL(page.url()).searchParams.get("c");
   await page.evaluate((id) => {
-    const key = "nyxagent-http-fixture-v4";
+    const key = "nyxagent-http-fixture-v5";
     const state = JSON.parse(sessionStorage.getItem(key) ?? "null") as { rows: [string, { history: { messages: { role: string; text: string }[] } }][] };
     const row = state.rows.find(([rowId]) => rowId === id);
     const message = row?.[1].history.messages.find((item) => item.role === "assistant");
@@ -727,7 +739,7 @@ test("rendered assistant settings links open over their current chat and keep ne
   await page.bringToFront();
   expect(new URL(page.url()).searchParams.get("panel")).toBeNull();
   await link.click();
-  await expect(page.getByRole("dialog", { name: "Account Settings" }).getByRole("tab", { name: "Security" })).toHaveAttribute("data-state", "active");
+  await expect(page.getByRole("dialog", { name: "Account Settings" }).getByRole("navigation", { name: "Account Settings" }).getByRole("button", { name: "Security" })).toHaveAttribute("aria-current", "page");
   expect(new URL(page.url()).searchParams.get("c")).toBe(conversation);
   await page.keyboard.press("Escape");
   await expect(link).toBeFocused();

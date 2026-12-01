@@ -1,3 +1,4 @@
+import type { AvatarConfig } from "@/lib/assistant/agent-avatar-model";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import {
@@ -27,6 +28,7 @@ import {
   stripAttachmentMention,
   type AttachmentMention,
 } from "@/lib/assistant/attachment-mentions";
+import { autoFocusAllowed } from "@/lib/assistant/composer-focus";
 import { isAdmittedSendError } from "@/lib/assistant/send-admission";
 import { useComposerDictation } from "./composer-dictation";
 import type { AudioActivity } from "@/lib/microphone-capture";
@@ -103,21 +105,6 @@ function cssPixels(value: string): number {
 }
 
 /**
- * Whether the composer may take focus without being asked to.
- *
- * On a touch device, focusing a textarea raises the on-screen keyboard over
- * half the screen. Opening a conversation to read it is the common case there,
- * so autofocus would cost a dismiss on nearly every visit; a pointer is the
- * closest available proxy for "typing is cheap here".
- */
-function autoFocusAllowed(): boolean {
-  if (typeof window === "undefined") return false;
-  // No matchMedia (jsdom, older engines) means no evidence of a touch device.
-  if (typeof window.matchMedia !== "function") return true;
-  return !window.matchMedia("(pointer: coarse)").matches;
-}
-
-/**
  * Whether focus is sitting on nothing in particular.
  *
  * Only the turn-end restore consults this. A turn can end while the reader is
@@ -164,6 +151,7 @@ export interface ComposerMention {
   readonly name: string;
   readonly kind: AssistantAgentKind | "person";
   readonly display_name?: string | null;
+  readonly avatar?: AvatarConfig | null;
   readonly shared?: boolean;
   readonly owner_name?: string | null;
 }
@@ -212,6 +200,8 @@ interface ChatComposerProps {
   readonly onLongText?: (text: string) => string | undefined;
   /** The text a saved draft keeps, when it differs from what is on screen. */
   readonly draftText?: (content: string) => string;
+  /** Refuse before clearing the editor, persisted draft or pending uploads. */
+  readonly beforeSend?: () => boolean;
   readonly onSend: (content: string) => Promise<void>;
   readonly onContentChange?: (content: string) => void;
   readonly onStop: () => Promise<void>;
@@ -257,6 +247,7 @@ function DraftedChatComposer({
   attachmentMentions,
   onLongText,
   draftText,
+  beforeSend,
   onSend,
   onContentChange,
   onStop,
@@ -882,6 +873,7 @@ function DraftedChatComposer({
       dictation.active
     )
       return;
+    if (beforeSend && !beforeSend()) return;
     cancelScheduledSave();
     const userId = ownerUserIdRef.current;
     const key = draftKeyRef.current;
@@ -1140,7 +1132,7 @@ function DraftedChatComposer({
                 className={`relative flex min-w-0 flex-1 gap-x-1.5 gap-y-0.5 ${
                   expanded
                     ? "flex-col items-stretch"
-                    : "composer-compact items-start"
+                    : "composer-compact items-center"
                 }`}
               >
                 {!expanded && attachmentButton && (
@@ -1366,7 +1358,7 @@ function DraftedChatComposer({
                     <div
                       data-composer-settings
                       ref={settingsRef}
-                      className="min-w-0 max-w-[4.5rem] sm:max-w-[10rem]"
+                      className="min-w-0 max-w-[6rem] sm:max-w-[10rem]"
                     >
                       {footerControls}
                     </div>

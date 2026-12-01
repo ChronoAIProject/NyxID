@@ -1,12 +1,10 @@
 import "@/i18n";
-import type { ComponentProps } from "react";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider, useSearch } from "@tanstack/react-router";
+import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { AgentDetailsSheet } from "@/components/assistant/nyxbot-agent-details";
 import { SettingsPage } from "./settings";
 import { BillingPage } from "./billing";
 import { reviewOwner, settingsReviewResponse } from "@/test/settings-review-fixture";
@@ -31,11 +29,7 @@ afterEach(() => {
   globalThis.__nyxidAssistantHttpMock = undefined;
   useAuthStore.setState({ user: null });
 });
-function AgentRoute() {
-  const search = useSearch({ strict: false }) as { details?: ComponentProps<typeof AgentDetailsSheet>["tab"] };
-  return <AgentDetailsSheet agentId="agent-researcher" agents={[]} open tab={search.details} onOpenChange={() => {}} onDeleted={() => {}} />;
-}
-async function open(surface: "account" | "billing" | "agent", section?: string) {
+async function open(surface: "account" | "billing", section?: string) {
   const requests: string[] = [];
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   useAuthStore.setState({ user: structuredClone(reviewOwner) });
@@ -50,8 +44,8 @@ async function open(surface: "account" | "billing" | "agent", section?: string) 
   globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => response(endpoint);
   const settle = () => settleSettingsReviewQueries(client);
   const root = createRootRoute();
-  const pathname = surface === "account" ? "/settings" : surface === "billing" ? "/billing" : "/assistant";
-  const route = createRoute({ getParentRoute: () => root, path: pathname, component: () => surface === "account" ? <SettingsPage /> : surface === "billing" ? <BillingPage /> : <AgentRoute />, validateSearch: (search: Record<string, unknown>) => search });
+  const pathname = surface === "account" ? "/settings" : "/billing";
+  const route = createRoute({ getParentRoute: () => root, path: pathname, component: () => surface === "account" ? <SettingsPage /> : <BillingPage />, validateSearch: (search: Record<string, unknown>) => search });
   const router = createRouter({ routeTree: root.addChildren([route]), history: createMemoryHistory({ initialEntries: [pathname + (section ? `?tab=${section}` : "")] }) });
   render(<QueryClientProvider client={client}><TooltipProvider><RouterProvider router={router} /></TooltipProvider></QueryClientProvider>);
   onTestFinished(async () => {
@@ -59,12 +53,12 @@ async function open(surface: "account" | "billing" | "agent", section?: string) 
     client.clear();
   });
   await act(() => router.load());
-  if (surface === "agent") await screen.findByRole("tab", { name: "Overview" });
-  else if (surface === "account") await screen.findByRole("region", { name: "Account settings" });
+  if (surface === "account") await screen.findByRole("region", { name: "Account settings" });
   else await screen.findByRole("tab", { name: "Billing" });
   await settle();
   const go = async (next?: string) => {
-    await act(() => router.navigate({ to: pathname, search: surface === "agent" ? { details: next as ComponentProps<typeof AgentDetailsSheet>["tab"] } : surface === "account" ? { tab: next } : { tab: next?.split("/")[0], section: next?.includes("/") ? next as BillingSection : undefined }, replace: true }));
+    await act(() => router.navigate({ to: pathname, search: surface === "account" ? { tab: next } : { tab: next?.split("/")[0], section: next?.includes("/") ? next as BillingSection : undefined }, replace: true }));
+    if (next === "notifications") await screen.findByRole("switch", { name: "Mentions in groups" });
     await settle();
   };
   return { go, requests, settle, user: userEvent.setup({ delay: null }) };
@@ -77,7 +71,7 @@ async function record(surface: string, data: unknown) {
 it("keeps exact account requests limited to visible summaries and first-visited pages", async () => {
   const { go, requests } = await open("account");
   const stages: Record<string, string[]> = { root: requests.splice(0).sort() };
-  const pages = captureBase ? ["profile", "security", "sessions", "mcp", "display", "privacy"] : ["profile", "security", "security/delete", "sessions", "mcp", "display", "display/layout", "display/colors", "privacy"];
+  const pages = captureBase ? ["profile", "security", "sessions", "mcp", "display", "privacy"] : ["profile", "security", "security/delete", "sessions", "notifications", "mcp", "display", "display/layout", "display/colors", "privacy"];
   for (const section of pages) { await go(section); stages[section] = requests.splice(0).sort(); }
   if (captureBase) await record("account-requests", stages);
   else { expect(stages).toEqual(requestsBaseline.account); }
@@ -91,7 +85,7 @@ it("keeps wide account requests behind their first category visit, with Profile 
   const { go, requests } = await open("account");
   expect(screen.getByRole("textbox", { name: "Name" })).toBeVisible();
   const stages: Record<string, string[]> = { root: requests.splice(0).sort() };
-  for (const section of ["profile", "security", "security/delete", "sessions", "mcp", "display", "display/layout", "display/colors", "privacy"]) {
+  for (const section of ["profile", "security", "security/delete", "sessions", "notifications", "mcp", "display", "display/layout", "display/colors", "privacy"]) {
     await go(section); stages[section] = requests.splice(0).sort();
   }
   expect(stages).toEqual({ ...requestsBaseline.account, root: ["/users/me"], sessions: ["/sessions"] });
@@ -115,19 +109,6 @@ it("keeps billing requests lazy and does not refetch when moving among retained 
   }
 }, CONTRACT_TIMEOUT);
 
-it("keeps agent detail requests behind their first visit", async () => {
-  const { go, requests } = await open("agent");
-  const stages: Record<string, string[]> = { root: requests.splice(0).sort() };
-  const tabs: Record<string, string> = { overview: "Overview", grants: "Access", skills: "Skills", memory: "Memory", channels: "Channels" };
-  for (const section of captureBase ? Object.keys(tabs) : ["overview/persona", "overview/voice", "overview/automations", "grants", "grants/services", "grants/machines", "grants/connections", "skills", "memory", "channels"]) {
-    await go(section);
-    if (!captureBase && section.includes("/"))
-      expect(document.querySelector(`[data-grouped-section="${section}"]:not([hidden])`)).not.toBeNull();
-    stages[section] = requests.splice(0).sort();
-  }
-  if (captureBase) await record("agent-requests", stages);
-  else { expect(stages).toEqual(requestsBaseline.agent); }
-}, CONTRACT_TIMEOUT);
 
 it("preserves every base billing label and figure exactly once across the focused pages", async () => {
   const { go, settle, user } = await open("billing");
@@ -168,26 +149,5 @@ it("preserves every base billing label and figure exactly once across the focuse
     const summary = document.querySelector(".tab-usage-summary")!;
     expect(compact.querySelector("p")!.textContent).toBe(summary.querySelector("strong")!.textContent);
     expect(compact.querySelectorAll("p")[2]!.textContent).toBe(summary.querySelector("dd")!.textContent);
-  }
-}, CONTRACT_TIMEOUT);
-
-it("keeps gated agent reads behind the corresponding first visit", async () => {
-  const { go, requests, settle } = await open("agent");
-  requests.splice(0);
-  act(() => useAuthStore.setState({ user: { ...reviewOwner, capabilities: { ...reviewOwner.capabilities, enabled_features: [
-    "assistant:model-controls", "assistant:voice-agent-key", "assistant:agent-learning",
-    "assistant:operation-scopes", "assistant:guest-operation-scopes",
-  ] } } }));
-  await settle();
-  expect(requests).toEqual([]);
-  const agentPath = "/assistant/nyxagent/agents/agent-researcher";
-  const cases = [
-    ["grants", [`${agentPath}/voice-service`]],
-    ["grants/services", [`${agentPath}/operations`, `${agentPath}/guest-readiness`, `${agentPath}/guest-operations`, "/assistant/nyxagent/grant-services", "/keys"]],
-    ["skills", [`${agentPath}/learning`, `${agentPath}/learning/proposals`, `${agentPath}/skills`, `${agentPath}/skills/history`]],
-  ] as const;
-  for (const [section, expected] of cases) {
-    await go(section);
-    expect(requests.splice(0).sort()).toEqual([...expected].sort());
   }
 }, CONTRACT_TIMEOUT);

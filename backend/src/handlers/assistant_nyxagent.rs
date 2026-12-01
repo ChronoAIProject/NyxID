@@ -15,11 +15,9 @@ use futures::StreamExt;
 use mongodb::bson::doc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    convert::Infallible,
-    time::{Duration, Instant},
-};
+#[cfg(test)]
+use std::time::Instant;
+use std::{collections::HashMap, convert::Infallible, time::Duration};
 #[cfg(test)]
 use tokio::sync::Mutex;
 use tokio::sync::broadcast;
@@ -113,6 +111,14 @@ struct ActivityDecisionResponse {
 }
 
 #[derive(Serialize)]
+struct MemoryRecoveryResponse {
+    failed_activity_id: String,
+    part: u8,
+    total: u8,
+    committed: bool,
+}
+
+#[derive(Serialize)]
 pub struct ActivityResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<ActivityDecisionResponse>,
@@ -123,7 +129,9 @@ pub struct ActivityResponse {
     started_at: DateTime<Utc>,
     ended_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    failure: Option<crate::models::assistant_conversation::ToolFailure>,
+    failure: Option<crate::models::assistant_conversation::ActivityFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_recovery: Option<MemoryRecoveryResponse>,
 }
 impl From<crate::models::assistant_conversation::TurnActivity> for ActivityResponse {
     fn from(row: crate::models::assistant_conversation::TurnActivity) -> Self {
@@ -140,6 +148,15 @@ impl From<crate::models::assistant_conversation::TurnActivity> for ActivityRespo
             started_at: row.started_at,
             ended_at: row.ended_at,
             failure: row.failure,
+            memory_recovery: row
+                .memory_recovery
+                .filter(|part| !part.unlinked)
+                .map(|part| MemoryRecoveryResponse {
+                    failed_activity_id: part.failed_activity_id,
+                    part: part.part,
+                    total: part.total,
+                    committed: part.committed,
+                }),
         }
     }
 }
@@ -161,13 +178,21 @@ pub struct AttachmentResponse {
     image_input_reason: Option<String>,
     origin: String,
     pages: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pdf: Option<crate::models::assistant_upload::PdfCoverage>,
     id: String,
     content_type: String,
     size: i64,
     label: String,
 }
 impl From<crate::models::assistant_conversation::TurnAttachment> for AttachmentResponse {
-    fn from(row: crate::models::assistant_conversation::TurnAttachment) -> Self {
+    fn from(mut row: crate::models::assistant_conversation::TurnAttachment) -> Self {
+        if let Some(pdf) = &mut row.pdf {
+            crate::services::assistant_upload_service::pdf_vision::discard_unconfirmed_images(
+                pdf,
+                "image_delivery_unconfirmed",
+            );
+        }
         Self {
             filename: row.artifact.filename,
             source: row.artifact.source,
@@ -179,6 +204,7 @@ impl From<crate::models::assistant_conversation::TurnAttachment> for AttachmentR
             image_input_reason: row.image_input_reason,
             origin: row.origin,
             pages: row.pages,
+            pdf: row.pdf,
             id: row.id,
             content_type: row.content_type,
             size: row.size,
@@ -193,12 +219,15 @@ pub(crate) async fn mark_expired_attachments(
     attachments: Vec<&mut AttachmentResponse>,
 ) -> AppResult<()> {
     let ids = attachments.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
-    let expired = Box::pin(crate::services::assistant_upload_retention::expired_ids(
-        db, user, &ids,
-    ))
+    let availability = Box::pin(
+        crate::services::assistant_upload_retention::transcript_availability(db, user, &ids),
+    )
     .await?;
     for attachment in attachments {
-        attachment.expired = expired.contains(&attachment.id);
+        attachment.expired = availability.expired.contains(&attachment.id);
+        if let Some(expiry) = availability.cma_expiry.get(&attachment.id) {
+            attachment.expires_at = Some(*expiry);
+        }
     }
     Ok(())
 }
@@ -258,6 +287,8 @@ impl From<crate::models::assistant_conversation::StreamReply> for StreamReplyRes
 }
 #[derive(Serialize)]
 pub struct ActiveTurnResponse {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    continued_after_restart: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply: Option<StreamReplyResponse>,
     /// Waiting for one of the owner's running slots; also reported through
@@ -285,6 +316,7 @@ pub struct AgentRefResponse {
     pub kind: crate::models::assistant_agent::AgentKind,
     pub name: String,
     pub display_name: Option<String>,
+    pub avatar: Option<crate::services::assistant_avatar_service::AvatarView>,
     /// Destroyed agents' threads are read-only.
     pub destroyed: bool,
 }
@@ -321,6 +353,8 @@ pub struct ConversationResponse {
     context_reset_at: Option<DateTime<Utc>>,
     context_reset_reason: Option<String>,
     role: crate::models::assistant_conversation::AgentRole,
+    /// Presentation eligibility only; never an execution or permission grant.
+    handoff_eligible: bool,
     /// The agent this thread belongs to; `None` only when it could not be
     /// resolved (legacy rows resolve to the owner's NyxBot).
     agent: Option<AgentRefResponse>,
@@ -361,6 +395,7 @@ impl ConversationResponse {
                 kind: agent.kind,
                 name: agent.name.clone(),
                 display_name: agent.display_name.clone(),
+                avatar: crate::services::assistant_avatar_service::view(agent.avatar.as_ref()),
                 destroyed: agent.destroyed_at.is_some(),
             })
             .or(self.agent);
@@ -386,6 +421,10 @@ impl ConversationResponse {
 impl From<AssistantConversation> for ConversationResponse {
     fn from(row: AssistantConversation) -> Self {
         let active_turn = engine::live_turn(&row, Utc::now()).map(|turn| ActiveTurnResponse {
+            continued_after_restart: turn
+                .restart_admission
+                .as_ref()
+                .is_some_and(|source| source.continued_after_restart),
             reply: None,
             queued: turn.queued_at.is_some(),
             waiting_for_capacity: turn.waiting_for_capacity || turn.queued_at.is_some(),
@@ -426,6 +465,7 @@ impl From<AssistantConversation> for ConversationResponse {
                 .collect(),
         });
         Self {
+            handoff_eligible: engine::handoff_thread_eligible(&row),
             platform_thread: row
                 .platform_thread
                 .as_ref()
@@ -449,6 +489,7 @@ impl From<AssistantConversation> for ConversationResponse {
                 kind: crate::models::assistant_agent::AgentKind::Specialist,
                 name: "Shared agent".into(),
                 display_name: None,
+                avatar: None,
                 destroyed: false,
             }),
             pending_events: row.pending_events.len(),
@@ -533,7 +574,18 @@ pub struct ChannelDeliveryResponse {
 }
 
 #[derive(Serialize)]
+struct ChannelBotNoticeResponse {
+    kind: String,
+    platform: String,
+    bot_label: Option<String>,
+    bot_username: Option<String>,
+    agent: Option<String>,
+}
+
+#[derive(Serialize)]
 pub struct TurnMetadataResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    channel_bot_notices: Vec<Option<ChannelBotNoticeResponse>>,
     failure_reason: Option<TurnFailureReasonResponse>,
     channel_delivery: Option<ChannelDeliveryResponse>,
     attempts: Option<u32>,
@@ -696,6 +748,8 @@ impl ActionOutcomeResponse {
 
 #[derive(Serialize)]
 pub struct MessageResponse {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    continued_after_restart: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     artifact_delivery: Option<ArtifactDeliveryResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -739,6 +793,10 @@ pub struct AutomationRunResponse {
 impl From<AssistantMessage> for MessageResponse {
     fn from(row: AssistantMessage) -> Self {
         Self {
+            continued_after_restart: row
+                .turn_metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.continued_after_restart),
             artifact_delivery: None,
             action_outcome: ActionOutcomeResponse::from_message(&row),
             platform_origin: row
@@ -764,6 +822,19 @@ impl From<AssistantMessage> for MessageResponse {
             upstream_error_code: row.upstream_error_code,
             error_detail: row.error_detail.map(ErrorDetailResponse::from),
             turn_metadata: row.turn_metadata.map(|data| TurnMetadataResponse {
+                channel_bot_notices: data
+                    .channel_bot_notices
+                    .into_iter()
+                    .map(|notice| {
+                        notice.map(|n| ChannelBotNoticeResponse {
+                            kind: n.kind,
+                            platform: n.platform,
+                            bot_label: n.bot_label,
+                            bot_username: n.bot_username,
+                            agent: n.agent,
+                        })
+                    })
+                    .collect(),
                 failure_reason: data.failure_reason.map(|reason| TurnFailureReasonResponse {
                     model_route: reason.model_route.map(|d| ModelRouteDiagnosticResponse {
                         reason: d.reason,
@@ -936,7 +1007,7 @@ pub struct HistoryQuery {
     limit: Option<i64>,
     before_seq: Option<i64>,
 }
-fn limit(value: Option<i64>) -> AppResult<i64> {
+pub(super) fn limit(value: Option<i64>) -> AppResult<i64> {
     let value = value.unwrap_or(50);
     if !(1..=100).contains(&value) {
         return Err(AppError::BadRequest(
@@ -1130,8 +1201,26 @@ pub async fn history(
         )
         .await?;
     }
-    let mut approvals =
-        engine::approval_history(&state.db, &user_id, &conversation.credential_api_key_id).await?;
+    let approval_ids: Vec<_> = rows
+        .iter()
+        .flat_map(|row| &row.activities)
+        .chain(
+            conversation
+                .active_turn
+                .iter()
+                .flat_map(|turn| &turn.activities),
+        )
+        .filter_map(|activity| activity.decision.as_ref())
+        .filter(|decision| decision.kind == "approval")
+        .map(|decision| decision.id.as_str())
+        .collect();
+    let mut approvals = engine::approval_history(
+        &state.db,
+        &user_id,
+        &conversation.credential_api_key_id,
+        &approval_ids,
+    )
+    .await?;
     if let Some(card) = query.card {
         engine::include_execution_card(
             &state.db,
@@ -1317,7 +1406,7 @@ pub async fn history(
         acknowledgements: acknowledgements.into_iter().map(Into::into).collect(),
         approvals: approval_history
             .iter()
-            .filter(|row| row.status == "pending")
+            .filter(|row| row.status == "pending" && row.expires_at > Utc::now())
             .cloned()
             .collect(),
         approval_history,
@@ -1354,6 +1443,7 @@ pub struct ContextResponse {
     pub conversation_id: String,
     pub agent_id: Option<String>,
     pub binding_state: &'static str,
+    pub session_input_chars: Option<u32>,
     pub reset_reason: Option<String>,
     pub reset_at: Option<DateTime<Utc>>,
     pub active_turn_id: Option<String>,
@@ -1409,6 +1499,14 @@ impl From<engine::CheckpointSummary> for ContextResponse {
             conversation_id: summary.conversation.id,
             agent_id: summary.conversation.agent_id,
             binding_state: summary.binding_state,
+            session_input_chars: match summary.conversation.nyxagent_session_id.as_ref() {
+                None => Some(0),
+                Some(session) => summary
+                    .conversation
+                    .nyxagent_instruction_binding
+                    .filter(|binding| &binding.session_id == session)
+                    .and_then(|binding| binding.session_input_chars),
+            },
             reset_reason: summary.conversation.context_reset_reason,
             reset_at: summary.conversation.context_reset_at,
             pending_actions: summary.pending_actions,
@@ -1450,6 +1548,7 @@ pub async fn attachment(
 ) -> AppResult<Response> {
     let user_id = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user_id).await?;
+    engine::require_public_conversation(&id)?;
     auth.ensure_live_assistant_turn(&state.db, "assistant.attachment")
         .await?;
     if Uuid::parse_str(&attachment_id).is_err() {
@@ -1544,7 +1643,7 @@ pub async fn artifact_delivery(
             "Artifact recovery requires an empty body".into(),
         ));
     }
-    let row = engine::get(&state.db, &user, &id).await?;
+    let row = engine::get_public(&state.db, &user, &id).await?;
     if row.active_turn.is_some() {
         return Err(AppError::AssistantTurnActive);
     }
@@ -1599,7 +1698,11 @@ pub struct AcknowledgementResponse {
 impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
     for AcknowledgementResponse
 {
-    fn from(row: crate::models::assistant_acknowledgement::AssistantAcknowledgement) -> Self {
+    fn from(mut row: crate::models::assistant_acknowledgement::AssistantAcknowledgement) -> Self {
+        let mandatory = acknowledgements::mandatory_confirmation(&row);
+        if let Some(confirmation) = &mut row.confirmation {
+            confirmation.mandatory = mandatory;
+        }
         let status = acknowledgements::presentation_status(&row).to_owned();
         Self {
             review_path: crate::services::assistant_links::AssistantPage::ReviewCard { conversation: &row.conversation_id, card: &row.id }.path(),
@@ -1648,13 +1751,33 @@ pub async fn decide_acknowledgement(
     Path((id, ack_id)): Path<(String, String)>,
     Json(body): Json<AcknowledgementDecision>,
 ) -> AppResult<Json<AcknowledgementResponse>> {
+    engine::require_public_conversation(&id)?;
     let user = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user).await?;
-    if let Some(card) = state.db.collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
-        .find_one(doc! {"_id":&ack_id,"user_id":&user,"conversation_id":&id,"authored_skill":{"$ne":bson::Bson::Null}}).await? {
-        super::login_client_context::require_first_party_human(&auth)?;
-        let card = Box::pin(super::assistant_agent_learning::decide_authored_with_scope(&state, &auth, card, matches!(body.decision, Decision::Allow), body.accept_reduced_scope)).await?;
-        return Ok(Json(card.into()));
+    if let Some(card) = state
+        .db
+        .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+        )
+        .find_one(doc! {"_id":&ack_id,"user_id":&user,"conversation_id":&id})
+        .await?
+    {
+        if card.authored_skill.is_some()
+            || acknowledgements::mandatory_confirmation(&card).is_some()
+        {
+            super::login_client_context::require_first_party_human(&auth)?;
+        }
+        if card.authored_skill.is_some() {
+            let card = Box::pin(super::assistant_agent_learning::decide_authored_with_scope(
+                &state,
+                &auth,
+                card,
+                matches!(body.decision, Decision::Allow),
+                body.accept_reduced_scope,
+            ))
+            .await?;
+            return Ok(Json(card.into()));
+        }
     }
     let row = acknowledgements::decide(
         &state.db,
@@ -1730,6 +1853,7 @@ pub async fn change_model(
     let artifacts_enabled = features.iter().any(|key| {
         key == crate::services::feature_flag_service::ASSISTANT_GENERATED_ARTIFACTS_FLAG_KEY
     });
+    engine::require_public_conversation(&id)?;
     require_available_model(&state, &auth, &body.model).await?;
     let (before, row) = engine::change_model(&state.db, &owner, &id, &body.model).await?;
     engine::audit_model_change(
@@ -1785,7 +1909,25 @@ pub async fn stop(
 ) -> AppResult<StatusCode> {
     let user_id = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user_id).await?;
-    match engine::request_stop_target(&state.db, &user_id, &id).await? {
+    let target = engine::get_public(&state.db, &user_id, &id).await?;
+    let stopped = engine::request_stop_row_target(&state.db, &target).await?;
+    if let Some(row) = stopped.as_ref().filter(|row| {
+        row.active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.restart_admission.is_some())
+    }) {
+        let state = state.clone();
+        let row = row.clone();
+        state
+            .shutdown
+            .clone()
+            .spawn(async move { survivor::cancel(&state, &row).await });
+    }
+    match if target.automation_v2 {
+        engine::StopTarget::Scoped(stopped.map(Box::new))
+    } else {
+        engine::StopTarget::Legacy
+    } {
         engine::StopTarget::Scoped(snapshot) => {
             super::mcp_transport::async_operations::drain_cancellations(&state, &user_id, &id)
                 .await?;
@@ -1821,7 +1963,7 @@ pub async fn delete(
 ) -> AppResult<StatusCode> {
     let user_id = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user_id).await?;
-    let target = engine::get(&state.db, &user_id, &id).await?;
+    let target = engine::get_public(&state.db, &user_id, &id).await?;
     // Preserve the existing voice live-slot rule before recording a stop. The
     // delete service repeats this check in its transaction for race safety.
     if state
@@ -1850,7 +1992,11 @@ pub async fn delete(
         related.push(child?);
     }
     for row in &related {
-        engine::request_stop(&state.db, &user_id, &row.id).await?;
+        if let Some(stopped) = engine::request_stop_row_target(&state.db, row).await? {
+            survivor::cancel(&state, &stopped).await;
+        } else if row.stopped_window.is_some() {
+            survivor::cancel(&state, row).await;
+        }
         super::mcp_transport::async_operations::cancel_conversation(&state, &user_id, &row.id)
             .await?;
         super::machine_cancel::conversation(&state, &user_id, &row.id).await?;
@@ -1919,18 +2065,23 @@ pub struct ModelResponse {
     id: String,
     label: String,
     available: bool,
+    #[serde(skip)]
+    inference_credential: Option<InferenceCredential>,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_modalities: Option<Vec<String>>,
 }
-use crate::services::assistant_nyxagent_model_cache::{MODELS, ModelInfo};
+#[cfg(test)]
+use crate::services::assistant_nyxagent_model_cache::MODELS;
+use crate::services::assistant_nyxagent_model_cache::{InferenceCredential, ModelInfo};
 impl From<ModelInfo> for ModelResponse {
     fn from(row: ModelInfo) -> Self {
         Self {
             id: row.id,
             label: row.label,
             available: row.available,
+            inference_credential: row.inference_credential,
             description: row.description,
             input_modalities: row.input_modalities,
         }
@@ -1942,59 +2093,16 @@ impl From<ModelResponse> for ModelInfo {
             id: row.id,
             label: row.label,
             available: row.available,
+            inference_credential: row.inference_credential,
             description: row.description,
             input_modalities: row.input_modalities,
         }
     }
 }
 
-/// Keep upstream display metadata; the routing alias is not a model name.
+#[cfg(test)]
 fn model_response(row: &Value) -> Option<ModelResponse> {
-    let id = row["id"]
-        .as_str()
-        .filter(|id| engine::valid_legacy_model(id))?;
-    let label = ["display_name", "label", "name"]
-        .into_iter()
-        .filter_map(|key| row[key].as_str())
-        .map(str::trim)
-        .find(|name| !name.is_empty());
-    Some(ModelResponse {
-        id: id.into(),
-        label: label
-            .unwrap_or_else(|| {
-                if id == engine::DEFAULT_MODEL {
-                    "Default model"
-                } else {
-                    id.trim_start_matches("nyxagent/")
-                }
-            })
-            .into(),
-        available: row["available"].as_bool() != Some(false),
-        description: row["description"].as_str().map(str::to_owned),
-        input_modalities: input_modalities(row),
-    })
-}
-
-// Malformed optional metadata is unknown, never proof that images are unsupported.
-fn input_modalities(row: &Value) -> Option<Vec<String>> {
-    let values = row["input_modalities"]
-        .as_array()
-        .filter(|values| values.len() <= 16)?;
-    values
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .filter(|value| {
-                    !value.is_empty()
-                        && value.len() <= 32
-                        && value
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                })
-                .map(str::to_owned)
-        })
-        .collect()
+    ModelInfo::parse(row).map(ModelResponse::from)
 }
 
 /// The models NyxAgent currently offers this owner, or `None` when its list
@@ -2006,81 +2114,46 @@ pub(crate) async fn live_models(
     auth: &AuthUser,
     policy: Option<BillingRoutePolicy>,
 ) -> Option<Vec<ModelResponse>> {
+    live_model_info(state, auth, policy, None)
+        .await
+        .map(|rows| rows.into_iter().map(ModelResponse::from).collect())
+}
+
+async fn metadata_credential(state: &AppState, auth: &AuthUser) -> AppResult<AssistantCredential> {
+    credentials::load_existing(&state.db, &state.encryption_keys, &auth.user_id.to_string())
+        .await?
+        .ok_or_else(|| AppError::NotFound("Assistant credential not provisioned".into()))
+}
+
+async fn live_model_info(
+    state: &AppState,
+    auth: &AuthUser,
+    policy: Option<BillingRoutePolicy>,
+    credential: Option<&AssistantCredential>,
+) -> Option<Vec<ModelInfo>> {
     let user_id = auth.user_id.to_string();
-    let cache_key = format!("{}:{user_id}", state.db.name());
-    if let Some((time, models)) = MODELS.lock().await.get(&cache_key)
-        && time.elapsed() < Duration::from_secs(60)
-    {
-        return models
-            .clone()
-            .map(|rows| rows.into_iter().map(ModelResponse::from).collect());
-    }
-    let loaded: AppResult<Vec<ModelResponse>> = async {
-        let credential = credentials::load_existing(&state.db, &state.encryption_keys, &user_id)
-            .await?
-            .ok_or_else(|| AppError::NotFound("Assistant credential not provisioned".into()))?;
-        let response = tokio::time::timeout(
-            Duration::from_secs(10),
-            proxy(
-                state,
-                auth,
-                &credential,
-                "GET",
-                "v1/models?include_capabilities=true",
-                None,
-                None,
-                policy,
-            ),
+    crate::services::assistant_nyxagent_model_cache::load(&state.db, &user_id, async {
+        let loaded;
+        let credential = match credential {
+            Some(credential) => credential,
+            None => {
+                loaded = metadata_credential(state, auth).await?;
+                &loaded
+            }
+        };
+        proxy(
+            state,
+            auth,
+            credential,
+            "GET",
+            "v1/models?include_capabilities=true",
+            None,
+            None,
+            policy,
         )
         .await
-        .map_err(|_| AppError::Internal("Assistant profiles unavailable".into()))??;
-        if !response.status().is_success() {
-            return Err(AppError::Internal("Assistant profiles unavailable".into()));
-        }
-        let bytes = tokio::time::timeout(
-            Duration::from_secs(10),
-            axum::body::to_bytes(response.into_body(), 65536),
-        )
-        .await
-        .map_err(|_| AppError::Internal("Assistant profiles unavailable".into()))?
-        .map_err(|_| AppError::Internal("Assistant profiles unavailable".into()))?;
-        let data: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| AppError::Internal("Assistant profiles unavailable".into()))?;
-        let rows: Vec<_> = data["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(model_response)
-            .take(50)
-            .collect();
-        if rows.is_empty() {
-            return Err(AppError::Internal("Assistant profiles unavailable".into()));
-        }
-        Ok(rows)
-    }
-    .await;
-    let rows = loaded.ok();
-    let mut cache = MODELS.lock().await;
-    if cache.len() >= 64 {
-        cache.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(60));
-        if cache.len() >= 64
-            && let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, (time, _))| *time)
-                .map(|(key, _)| key.clone())
-        {
-            cache.remove(&oldest);
-        }
-    }
-    cache.insert(
-        cache_key,
-        (
-            Instant::now(),
-            rows.clone()
-                .map(|rows| rows.into_iter().map(ModelInfo::from).collect()),
-        ),
-    );
-    rows
+    })
+    .await
 }
 
 /// Validate a model selection against the live list. When NyxAgent's list is
@@ -2181,6 +2254,7 @@ pub async fn models(
                 id: engine::DEFAULT_MODEL.into(),
                 label: "Default model".into(),
                 available: true,
+                inference_credential: None,
                 description: None,
                 input_modalities: None,
             }]
@@ -2209,9 +2283,35 @@ async fn proxy(
         path,
         body,
         turn_id,
+        None,
         policy,
+        None,
     )
     .await
+}
+
+fn subscriber_control(method: &str, path: &str) -> bool {
+    if matches!(
+        (method, path),
+        ("GET", "v1/responses/lookup") | ("POST", "v1/responses/cancel")
+    ) {
+        return true;
+    }
+    let Some((id, operation)) = path
+        .strip_prefix("v1/responses/resp_")
+        .and_then(|path| path.split_once('/'))
+    else {
+        return false;
+    };
+    let Some((session, response)) = id.split_once('_') else {
+        return false;
+    };
+    [session, response].iter().all(|part| {
+        part.len() == 32
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }) && matches!((method, operation), ("GET", "events") | ("POST", "cancel"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2223,7 +2323,9 @@ async fn proxy_raw(
     path: &str,
     body: Option<Value>,
     turn_id: Option<&str>,
+    destination: Option<crate::services::platform_manager_contract::NyxAgentDestination>,
     policy: Option<BillingRoutePolicy>,
+    turn_usage: Option<&crate::models::usage_meter::TurnUsageIdentity>,
 ) -> AppResult<Response> {
     let service =
         assistant_service::resolve_admin_service_by_slug(&state.db, engine::SERVICE_SLUG).await?;
@@ -2278,8 +2380,19 @@ async fn proxy_raw(
     if let Some(policy) = policy {
         request.extensions_mut().insert(policy);
     }
+    if let Some(identity) = turn_usage {
+        request.extensions_mut().insert(identity.clone());
+    }
     if let Some(proof) = platform_model {
         request.extensions_mut().insert(proof);
+    }
+    if let Some(destination) = destination {
+        if turn_id.is_some() && subscriber_control(method, path) {
+            request
+                .extensions_mut()
+                .insert(super::proxy::NyxAgentSubscriberControl);
+        }
+        request.extensions_mut().insert(destination);
     }
     if method == "POST" && path == "v1/responses" {
         request
@@ -2305,13 +2418,31 @@ async fn proxy_raw(
 struct HttpNyxAgentEgress {
     state: AppState,
     auth: AuthUser,
+    turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
 }
 
+#[cfg(test)]
 pub(crate) fn http_egress(
     state: AppState,
     auth: AuthUser,
 ) -> std::sync::Arc<dyn crate::services::platform_manager_contract::NyxAgentEgress> {
-    std::sync::Arc::new(HttpNyxAgentEgress { state, auth })
+    std::sync::Arc::new(HttpNyxAgentEgress {
+        state,
+        auth,
+        turn_usage: None,
+    })
+}
+
+pub(crate) fn turn_http_egress(
+    row: &AssistantConversation,
+    state: AppState,
+    auth: AuthUser,
+) -> std::sync::Arc<dyn crate::services::platform_manager_contract::NyxAgentEgress> {
+    std::sync::Arc::new(HttpNyxAgentEgress {
+        state,
+        auth,
+        turn_usage: crate::services::billing::turn_usage_identity(row),
+    })
 }
 
 #[async_trait::async_trait]
@@ -2481,6 +2612,14 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
         }))
     }
 
+    async fn channel_retry_expiry(
+        &self,
+        row: &AssistantConversation,
+        source: &str,
+    ) -> AppResult<chrono::DateTime<Utc>> {
+        super::nyxbot::late_delivery::retry_expiry(&self.state, row, source).await
+    }
+
     fn admission_acknowledged(
         &self,
         row: &AssistantConversation,
@@ -2531,7 +2670,9 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
                     request.body,
                     (!request.idempotency_key.is_empty())
                         .then_some(request.idempotency_key.as_str()),
+                    request.destination,
                     request.billing_policy,
+                    self.turn_usage.as_deref().filter(|id| id.turn_id == *turn),
                 )
                 .await
             },
@@ -2556,7 +2697,9 @@ pub async fn turns(
     }
     // Ownership is checked before provisioning or touching a credential.
     let org_access = if let Some(id) = &input.conversation_id {
-        engine::get_authorized(&state.db, &user_id, id).await?.1
+        engine::get_public_authorized(&state.db, &user_id, id)
+            .await?
+            .1
     } else {
         None
     };
@@ -2568,6 +2711,18 @@ pub async fn turns(
     start.org_access = org_access;
     if super::login_client_context::require_first_party_human(&auth).is_ok() {
         start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
+        if parts
+            .headers
+            .get("x-nyxid-chat-capabilities")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim() == "nyxbot-handoff-v1")
+            })
+        {
+            start.note = Some(engine::HANDOFF_UI_NOTE.into());
+        }
         start.title_language = parts
             .headers
             .get("accept-language")
@@ -2602,6 +2757,9 @@ pub async fn turns(
 pub(crate) const SERVER_TURN_POLICY: BillingRoutePolicy =
     BillingRoutePolicy::Metered(crate::services::billing::route_inventory::BillingIngress::Proxy);
 
+#[path = "assistant_nyxagent_survivor.rs"]
+pub(crate) mod survivor;
+
 /// Claim a turn and run it detached. The caller subscribes to the returned
 /// receiver before any event is emitted, so even an immediate completion is
 /// observable. `auth` is the owner acting (a browser session, or the owner
@@ -2628,26 +2786,60 @@ pub(crate) async fn start_turn_with_voice(
     voice_request_id: Option<&str>,
 ) -> AppResult<(AssistantConversation, broadcast::Receiver<Value>)> {
     let user_id = auth.user_id.to_string();
-    let mut row = if voice_request_id.is_some() {
-        Box::pin(engine::begin_turn_with_voice(
-            &state.db,
-            &user_id,
-            start,
-            &state.encryption_keys,
-            voice_request_id,
-        ))
-        .await?
+    let mut admitted = start.clone();
+    admitted.capacity = permit.token().cloned();
+    use crate::models::assistant_conversation::TurnOrigin;
+    use crate::services::security_readiness_service as readiness;
+    let team_candidate = matches!(start.origin, TurnOrigin::Orchestrator | TurnOrigin::Group)
+        && start.automation_work.is_none()
+        && start.automation_parent.is_none();
+    let team_ready = readiness::team_restart_enrollment_ready();
+    let channel_candidate = start.origin == TurnOrigin::Channel
+        && start.owner_instruction_source
+            == Some(engine::OwnerInstructionSource::VerifiedPrivateChannel)
+        && start.org_access.is_none()
+        && !start.guest;
+    let channel_ready = channel_candidate && readiness::chat_restart_enrollment_ready();
+    if (start.origin == TurnOrigin::Event && readiness::turn_restart_enrollment_ready())
+        || (team_candidate && team_ready)
+        || channel_ready
+    {
+        let _ = crate::services::assistant_notification_service::enabled(&state.db, &user_id).await;
+    }
+    let metadata = if engine::restart_enabled(&state.db, &user_id)
+        && (!team_candidate || team_ready)
+        && voice_request_id.is_none()
+        && !start.guest
+        && (channel_ready
+            || (start.channel.is_none()
+                && start.reply_channel.is_none()
+                && start.origin != TurnOrigin::Channel))
+        && start.invocation_id.is_none()
+    {
+        Some(Box::pin(restart_metadata(state, &auth, policy)).await)
     } else {
-        Box::pin(engine::begin_turn(
-            &state.db,
-            &user_id,
-            start,
-            &state.encryption_keys,
-        ))
-        .await?
+        None
     };
+    let claim = Box::pin(engine::claim_turn(
+        &state.db,
+        &user_id,
+        &admitted,
+        &state.encryption_keys,
+        voice_request_id,
+        metadata,
+    ))
+    .await?;
+    let mut row = claim.conversation;
+    let credential = claim.credential;
     #[cfg(test)]
     crate::test_utils::pause_committed_admission(&state.db).await;
+    let (sender, receiver) = broadcast::channel(256);
+    if !crate::services::assistant_turn_restart::owns_subscriber(
+        &row,
+        &crate::services::assistant_engine_worker::instance().id,
+    ) {
+        return Ok((row, receiver));
+    }
     if let Some(watch) = crate::services::async_service_operation::bound(&state.db, &row).await? {
         crate::services::async_service_operation::apply_delivery(&mut row, &watch);
     }
@@ -2657,30 +2849,76 @@ pub(crate) async fn start_turn_with_voice(
     {
         text.push_str(&prelude);
     }
-    let credential =
-        credentials::load_for_conversation(&state.db, &state.encryption_keys, &user_id, &row.id)
-            .await?
-            .ok_or_else(|| AppError::NotFound("Assistant credential not found".into()))?;
-    let (sender, receiver) = broadcast::channel(256);
-    state.shutdown.spawn(
-        run_turn(
-            state.clone(),
-            auth,
-            row.clone(),
-            text,
-            credential,
-            policy,
-            permit,
-            Events {
-                checkpoint: None,
-                sender,
-                cursor: 0,
-                reset_notified: false,
+    credentials::validate_claimed(&state.db, &row, &credential).await?;
+    let driver = run_turn(
+        state.clone(),
+        auth,
+        row.clone(),
+        text,
+        credential,
+        policy,
+        permit,
+        Events {
+            checkpoint: None,
+            sender,
+            cursor: 0,
+            reset_notified: false,
+        },
+    )
+    .in_current_span();
+    state.shutdown.spawn(driver);
+    Ok((row, receiver))
+}
+
+pub(super) async fn restart_metadata(
+    state: &AppState,
+    auth: &AuthUser,
+    policy: Option<BillingRoutePolicy>,
+) -> engine::RestartMetadata {
+    use crate::services::assistant_nyxagent_runtime as runtime;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut credential = None;
+    let deployment = tokio::time::timeout_at(deadline, async {
+        let slot = &mut credential;
+        let (destination, value) = runtime::fetch_capabilities(
+            state,
+            runtime::CapabilityLookup::Admission,
+            |destination| async move {
+                let credential = slot.insert(metadata_credential(state, auth).await?);
+                proxy_raw(
+                    state,
+                    auth,
+                    credential.raw_key.as_str(),
+                    "GET",
+                    "v1/capabilities",
+                    None,
+                    None,
+                    Some(destination),
+                    policy,
+                    None,
+                )
+                .await
             },
         )
-        .in_current_span(),
-    );
-    Ok((row, receiver))
+        .await?;
+        runtime::reattach_deployment(destination, &value)
+    })
+    .await
+    .ok()
+    .flatten();
+    let models = if deployment.is_some() {
+        tokio::time::timeout_at(
+            deadline,
+            live_model_info(state, auth, policy, credential.as_ref()),
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    engine::RestartMetadata { deployment, models }
 }
 
 fn subscribe_events(mut receiver: broadcast::Receiver<Value>) -> Response {
@@ -2812,6 +3050,16 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
     Ok(response)
 }
 
+fn manager_egress(
+    state: &AppState,
+) -> std::sync::Arc<dyn crate::services::platform_manager_contract::NyxAgentEgress> {
+    crate::services::assistant_nyxagent_egress::producer(
+        state.clone(),
+        crate::services::platform_personal_binding_service::producer(state.clone()),
+        super::agent_skills::preload_context(state.clone()),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_turn(
     state: AppState,
@@ -2828,13 +3076,9 @@ pub(crate) async fn run_turn(
         .as_ref()
         .is_some_and(|turn| turn.platform_origin.is_some())
     {
-        crate::services::assistant_nyxagent_egress::producer(
-            state.clone(),
-            crate::services::platform_personal_binding_service::producer(state.clone()),
-            super::agent_skills::preload_context(state.clone()),
-        )
+        manager_egress(&state)
     } else {
-        http_egress(state.clone(), auth.clone())
+        turn_http_egress(&row, state.clone(), auth.clone())
     };
     let settled = crate::services::assistant_nyxagent_runtime::run_owner_turn(
         state.clone(),
@@ -2903,7 +3147,7 @@ async fn execute_turn(
     partial: &mut String,
     instruction_context: &mut Option<crate::services::assistant_instruction_context::Prepared>,
 ) -> Result<engine::TurnResult, TurnError> {
-    let egress = http_egress(state.clone(), auth.clone());
+    let egress = turn_http_egress(row, state.clone(), auth.clone());
     let context = crate::services::assistant_nyxagent_runtime::owner_context(row)
         .map_err(|_| TurnError::new("assistant_unavailable"))?;
     crate::services::assistant_nyxagent_runtime::execute_owner_turn(
@@ -2918,6 +3162,7 @@ async fn execute_turn(
         block_id,
         partial,
         instruction_context,
+        None,
     )
     .await
 }

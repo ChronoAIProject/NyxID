@@ -3063,7 +3063,12 @@ async fn collaboration_only_explicit_images_survive_private_thread_cleanup() {
             data_encrypted: vec![],
             created_at: Utc::now(),
         };
-        image.data_encrypted = f.state.encryption_keys.encrypt(b"png!").await.unwrap();
+        crate::services::assistant_record_service::set_fixture_image_data(
+            &f.state.encryption_keys,
+            &mut image,
+            b"png!",
+        )
+        .await;
         f.state
             .db
             .collection::<image::AssistantAttachment>(image::COLLECTION_NAME)
@@ -3080,6 +3085,7 @@ async fn collaboration_only_explicit_images_survive_private_thread_cleanup() {
             chat_delivery: Some(delivery),
             image_input: None,
             image_input_reason: None,
+            pdf: None,
             image_inspection: Some(false),
             pages: None,
         });
@@ -3245,6 +3251,64 @@ async fn collaboration_service_approval_resumes_its_request_and_cannot_outlive_d
         response.collaboration.unwrap()["your_request_ids"],
         serde_json::json!([binding.request_id])
     );
+    // Reject only this decision occurrence after the continuation and its fences.
+    let db = &f.state.db;
+    svc::security_effect_service::ensure_indexes(db)
+        .await
+        .unwrap();
+    let intents = crate::models::security_effect_intent::COLLECTION_NAME;
+    let groups = db.collection::<bson::Document>(GROUPS);
+    let before = groups
+        .find_one(doc! {"_id":&group.id})
+        .await
+        .unwrap()
+        .unwrap();
+    db.run_command(
+        doc! {"collMod":intents,"validator":{"event.event_type":{"$ne":"approval_decision"}}},
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        svc::approval_service::process_decision(
+            db,
+            &f.state.config,
+            &f.state.http_client,
+            None,
+            None,
+            &id,
+            true,
+            None,
+            None,
+            "web"
+        )
+        .await,
+        Err(crate::errors::AppError::DatabaseError(_))
+    ));
+    let after = groups
+        .find_one(doc! {"_id":&group.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        before.get("collaboration_fence"),
+        after.get("collaboration_fence")
+    );
+    assert!(
+        requests::pending(db, Some(&group.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        svc::approval_service::get_request(db, &id)
+            .await
+            .unwrap()
+            .status,
+        "pending"
+    );
+    db.run_command(doc! {"collMod":intents,"validator":{}})
+        .await
+        .unwrap();
     let updated = svc::approval_service::process_decision(
         &f.state.db,
         &f.state.config,
@@ -3260,6 +3324,16 @@ async fn collaboration_service_approval_resumes_its_request_and_cannot_outlive_d
     .await
     .unwrap();
     assert_eq!(updated.status, "approved");
+    assert_eq!(
+        db.collection::<bson::Document>(intents)
+            .count_documents(
+                doc! {"event.event_type":"approval_decision","event.event_data.request_id":&id}
+            )
+            .await
+            .unwrap(),
+        1
+    );
+
     let pending = requests::pending(&f.state.db, Some(&group.id))
         .await
         .unwrap();
@@ -3420,6 +3494,7 @@ async fn collaboration_model_runtime_uses_requester_key_and_refuses_after_revoca
         "block",
         &mut String::new(),
         &mut None,
+        None,
     )
     .await
     .unwrap();
@@ -3453,7 +3528,8 @@ async fn collaboration_model_runtime_uses_requester_key_and_refuses_after_revoca
             &mut events,
             "block",
             &mut String::new(),
-            &mut None
+            &mut None,
+            None,
         )
         .await
         .is_err()
@@ -3807,6 +3883,9 @@ async fn execution_proposal_shared_private_and_group_resume_keep_requester_and_p
             .collection("service_approval_configs")
             .insert_one(
                 crate::models::service_approval_config::ServiceApprovalConfig {
+                    disabled: false,
+                    grant_expiry_days: None,
+                    approvers: Default::default(),
                     id: Uuid::new_v4().to_string(),
                     user_id: f.member.clone(),
                     service_id: catalog.id.clone(),
@@ -4391,4 +4470,43 @@ async fn durable_wake_review_changed_slot_keeps_reply_without_handoff() {
 #[tokio::test]
 async fn durable_wake_review_changed_request_authority_keeps_reply_without_handoff() {
     refused_settlement_handoff("wake_changed_request").await;
+}
+
+#[tokio::test]
+async fn eligibility_revision_fences_collaboration_queue_and_execution_slot() {
+    let (f, _, group) = setup("eligibility_collab_queue").await;
+    let (agent, _) = f.create().await;
+    let group = change(
+        &f,
+        &f.admin,
+        &group,
+        Change::AddAgent {
+            agent_id: agent.id.clone(),
+            proposed_by: f.admin.clone(),
+        },
+    )
+    .await
+    .group
+    .unwrap();
+    let group = join(&f, &group, &f.member).await;
+    let db = &f.state.db;
+    let targets = [agent.id.clone()];
+    let enqueue = || requests::enqueue_ready(db, &f.member, &group.id, "Request", Some(&targets));
+    let first = enqueue().await.unwrap();
+    let admitted = admit_test(&f, &f.member, &group.id, &first.id, &agent.id)
+        .await
+        .unwrap();
+    let waiting = enqueue().await.unwrap();
+    f.repromote_member().await;
+    assert!(
+        admit_test(&f, &f.member, &group.id, &waiting.id, &agent.id)
+            .await
+            .is_err()
+    );
+    let fresh = enqueue().await.unwrap();
+    let next = admit_test(&f, &f.member, &group.id, &fresh.id, &agent.id)
+        .await
+        .unwrap();
+    assert_ne!(admitted.slot().authority, next.slot().authority);
+    db.drop().await.unwrap();
 }

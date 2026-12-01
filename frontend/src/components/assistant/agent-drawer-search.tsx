@@ -1,4 +1,3 @@
-import { useSearchReveal } from "@/hooks/use-search-reveal";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { CompactScroll } from "@/components/ui/compact-title";
@@ -17,6 +16,7 @@ import { createPortal } from "react-dom";
 import { Search, X } from "lucide-react";
 import {
   DrawerSearchContext,
+  DrawerNavigationContext,
   DRAWER_SEARCH_TABS,
   drawerMatchRanges,
   matchDrawerEntries,
@@ -33,9 +33,7 @@ import { Button } from "@/components/ui/button";
 export function DrawerSearchProvider({
   children,
   query,
-  fallbackEntries = [],
 }: {
-  readonly fallbackEntries?: readonly DrawerSearchEntry[];
   readonly children: ReactNode;
   readonly query: string;
 }) {
@@ -44,6 +42,8 @@ export function DrawerSearchProvider({
     ReadonlyMap<string, readonly DrawerSearchEntry[]>
   >(new Map());
   const pages = useRef(new Map<string, DrawerSearchPage>());
+  const navigation = useRef<((id: string) => Promise<void>) | null>(null);
+  const navigate = useCallback(async (id: string) => { await navigation.current?.(id); }, []);
   const register = useCallback(
     (id: string, value: readonly DrawerSearchEntry[]) =>
       setEntries((current) => new Map(current).set(id, value)),
@@ -75,9 +75,11 @@ export function DrawerSearchProvider({
       }}
     >
       <DrawerSearchResultsContext.Provider
-        value={{ entries: [...fallbackEntries, ...[...entries.values()].flat()], pages }}
+        value={{ entries: [...entries.values()].flat(), pages, navigation }}
       >
+        <DrawerNavigationContext value={navigate}>
         {children}
+        </DrawerNavigationContext>
       </DrawerSearchResultsContext.Provider>
     </DrawerSearchContext.Provider>
   );
@@ -85,6 +87,7 @@ export function DrawerSearchProvider({
 const DrawerSearchResultsContext = createContext<{
   entries: DrawerSearchEntry[];
   pages: RefObject<Map<string, DrawerSearchPage>>;
+  navigation: RefObject<((id: string) => Promise<void>) | null>;
 } | null>(null);
 function Match({
   text,
@@ -134,7 +137,7 @@ export function AgentDrawerSearch({
 }) {
   useUiTranslation();
   const context = useContext(DrawerSearchResultsContext)!;
-  const searchLabel = `Search ${title} agent details`;
+  const searchLabel = translateUi("Search {{agent}} agent details", { agent: title });
   const input = useRef<HTMLInputElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const [placeholder, setPlaceholder] = useState(searchLabel);
@@ -149,7 +152,7 @@ export function AgentDrawerSearch({
       const style = getComputedStyle(node);
       context.font = style.font;
       const width = node.clientWidth - parseFloat(style.paddingLeft || "0") - parseFloat(style.paddingRight || "0");
-      setPlaceholder([searchLabel, `Search ${title}`, "Search agent"].find((text) => context.measureText(text).width <= width) ?? "Search");
+      setPlaceholder([searchLabel, translateUi("Search {{agent}}", { agent: title }), translateUi("Search agent")].find((text) => context.measureText(text).width <= width) ?? translateUi("Search"));
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -157,7 +160,8 @@ export function AgentDrawerSearch({
     return () => observer.disconnect();
   }, [open, searchLabel, title, host]);
   const buttons = useRef(new Map<string, HTMLButtonElement>());
-  const setPending = useSearchReveal(container, Boolean(query.trim()), input);
+  const [pending, setPending] = useState<DrawerSearchEntry>();
+  const [highlighted, setHighlighted] = useState<HTMLElement>();
   const [opening, setOpening] = useState(false);
   const searching = Boolean(query.trim());
   const matches = matchDrawerEntries(context.entries, query);
@@ -198,6 +202,41 @@ export function AgentDrawerSearch({
     container.addEventListener("keydown", keydown, true);
     return () => container.removeEventListener("keydown", keydown, true);
   }, [container, searching, setQuery, setOpen]);
+  useEffect(() => {
+    if (!pending || !container || searching) return;
+    let frame = 0, attempts = 0;
+    const focus = () => {
+      const target =
+        pending.target?.() ??
+        [
+          ...container.querySelectorAll<HTMLElement>(
+            "[data-drawer-search-target]",
+          ),
+        ].find((element) => element.dataset.drawerSearchTarget === pending.id);
+      if (target?.isConnected && !target.closest("[hidden],[inert]")) {
+        target.scrollIntoView?.({ block: "center", behavior: "instant" });
+        if (!target.matches("input, textarea, select, button, a[href], [tabindex]")) target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        setHighlighted(target);
+        setPending(undefined);
+      } else if (++attempts < 120) frame = requestAnimationFrame(focus);
+      else {
+        input.current?.focus();
+        setPending(undefined);
+      }
+    };
+    frame = requestAnimationFrame(focus);
+    return () => {
+      cancelAnimationFrame(frame);
+
+    };
+  }, [pending, container, searching]);
+  useEffect(() => {
+    if (!highlighted) return;
+    highlighted.setAttribute("data-search-highlight", "");
+    const timer = setTimeout(() => setHighlighted(undefined), 1600);
+    return () => { clearTimeout(timer); highlighted.removeAttribute("data-search-highlight"); };
+  }, [highlighted]);
   async function reveal(entry: DrawerSearchEntry) {
     if (opening) return;
     setOpening(true);
@@ -221,6 +260,13 @@ export function AgentDrawerSearch({
       setOpening(false);
     }
   }
+  useLayoutEffect(() => {
+    context.navigation.current = async (id) => {
+      const entry = context.entries.find((candidate) => candidate.id === id);
+      if (entry) await reveal(entry);
+    };
+    return () => { context.navigation.current = null; };
+  });
   function move(event: React.KeyboardEvent, id?: string) {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     if (!ordered.length) return;
@@ -301,8 +347,8 @@ export function AgentDrawerSearch({
             </p>
           ) : (
             groups.map(({ label, rows }) => (
-              <GroupedList key={label} title={label}>
-                <ul aria-label={translateUi("{{value1}} search results", { value1: label })}>
+              <GroupedList key={label} title={translateUi(label)}>
+                <ul aria-label={translateUi("{{value1}} search results", { value1: translateUi(label) })}>
                   {rows.map((entry) => (
                     <GroupedRow
                       key={entry.id}
@@ -314,7 +360,7 @@ export function AgentDrawerSearch({
                         <button
                           type="button"
                           className="flex min-h-11 w-full px-4 py-2.5 text-left focus-visible:outline-none"
-                          aria-label={`${entry.title} ${entry.breadcrumb ?? DRAWER_SEARCH_TABS[entry.tab]}`}
+                          aria-label={`${entry.title} ${entry.breadcrumb ?? translateUi(DRAWER_SEARCH_TABS[entry.tab])}`}
                           ref={(element) => {
                             if (element) buttons.current.set(entry.id, element);
                             else buttons.current.delete(entry.id);
@@ -331,7 +377,7 @@ export function AgentDrawerSearch({
                               <Match
                                 text={
                                   entry.breadcrumb ??
-                                  DRAWER_SEARCH_TABS[entry.tab]
+                                  translateUi(DRAWER_SEARCH_TABS[entry.tab])
                                 }
                                 query={query}
                               />

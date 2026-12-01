@@ -91,6 +91,7 @@ export const billingTopUpStatusSchema = z.enum([
 ]);
 
 export const billingReadOnlyBlockSchema = z.object({
+  org_credit_funding_available: z.boolean().optional(),
   charging_enabled: z.boolean(),
   lago_configured: z.boolean(),
   source: z.literal("usage_meter"),
@@ -172,6 +173,7 @@ export const billingWalletResponseSchema = z.object({
   reserved: creditsSchema.optional(),
   pending_debits: creditsSchema.optional(),
   pending_expiry: creditsSchema.optional(),
+  pending_transfers: creditsSchema.optional(),
   available: creditsSchema.optional(),
   available_with_overdraft: creditsSchema.optional(),
   overdraft_cap: creditsSchema.optional(),
@@ -201,8 +203,21 @@ export const provisionBillingWalletRequestSchema = z.object({
   owner_id: z.string().min(1).optional(),
 });
 
+export const MIN_TOP_UP_CREDITS = 10;
+export const MAX_TOP_UP_CREDITS = 10_000_000;
+export const TOP_UP_PRESETS_USD = [20, 50, 100, 500] as const;
+export const DEFAULT_TOP_UP_CREDITS = TOP_UP_PRESETS_USD[0];
+
+export const topUpAmountSchema = z
+  .number()
+  .int()
+  .min(MIN_TOP_UP_CREDITS)
+  .max(MAX_TOP_UP_CREDITS);
+
 export const topUpBillingRequestSchema = z.object({
-  amount_credits: z.number().int().positive().max(10_000_000),
+  // The transport also supports retries of purchases below today's minimum.
+  // New-purchase UI validation uses topUpAmountSchema; the server owns replay.
+  amount_credits: z.number().int().positive().max(MAX_TOP_UP_CREDITS),
   idempotency_key: z.string().trim().min(8).max(128),
   owner_id: z.string().min(1).optional(),
 });
@@ -242,6 +257,7 @@ export const topUpHistoryEntrySchema = z.object({
   paid_at: z.string().nullable().optional(),
   credits_expire_at: z.string().nullable().optional(),
   expired_credits: creditsSchema.optional(),
+  transferred_out_credits: creditsSchema.optional(),
   expired_credits_micros: z.number().int().nonnegative().default(0),
   credits_expired_at: z.string().nullable().optional(),
 });

@@ -1,28 +1,21 @@
-import { useCappedItems } from "@/hooks/use-capped-items";
-import { useTriggers } from "@/hooks/use-triggers";
-import { agentDetailsSearchTerms } from "@/lib/settings-search";
-import { useSectionSearchParam } from "@/hooks/use-section-search-param";
-import { SectionPages } from "@/components/ui/section-pages";
-import { AGENT_DETAILS_SECTIONS, AGENT_DETAILS_TITLES, AGENT_PROFILE_FIELDS, AGENT_NOTES_LABEL, agentDetailsAvailability, agentDetailsSections, type AgentDetailsSection } from "@/lib/assistant/agent-details-sections";
-import { useRouter } from "@tanstack/react-router";
-import { UserRound, ShieldCheck, MessageSquare, AudioLines, CalendarClock, Monitor, Plug, BookOpen, Brain } from "lucide-react";
+import { useMachineAccess } from "@/hooks/use-machine-access";
+import { Link } from "@tanstack/react-router";
+import { OrgAgentMemberAccess } from "./org-agent-member-access";
 import { OrgGuestGrantsAdoption } from "./org-guest-grants-adoption";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { Label } from "@/components/ui/label";
 import { useKeys } from "@/hooks/use-keys";
-import { useMachineAccess } from "@/hooks/use-machine-access";
-import { connectionsForAgent } from "@/lib/assistant/connection-context";
 import { useNodes } from "@/hooks/use-nodes";
 import { useSavedLogins } from "@/hooks/use-saved-logins";
-import { describeChanges, changeList, labelValue, recordChanges, type ChangeField } from "@/lib/grouped-form-changes";
+import { describeChanges, changeList, labelValue, recordChanges } from "@/lib/grouped-form-changes";
 import { DrawerSectionInfoContext } from "@/lib/drawer-section-info";
-import { useCompactTitle } from "@/lib/compact-title";
 import { CompactTitleProvider, CompactChrome, CompactScroll } from "@/components/ui/compact-title";
+import { useCompactTitle } from "@/lib/compact-title";
 import { FormViewport } from "@/components/ui/form-viewport";
 import { useVisualViewportBounds } from "@/lib/form-viewport";
 import { DrawerSearchProvider, AgentDrawerSearch } from "./agent-drawer-search";
-import { DrawerSearchTabContext, type DrawerSearchTab } from "@/lib/drawer-search";
+import { DrawerSearchTabContext, DrawerNavigationContext, useDrawerSearchTarget, type DrawerSearchTab } from "@/lib/drawer-search";
 import {
   GroupedFormActions,
   GroupedFormScope,
@@ -42,18 +35,19 @@ import { MachineCapabilities } from "./machine-capabilities";
 import { AgentOperationScopes } from "./agent-operation-scopes";
 import { MachineGrantPicker } from "./machine-grant-picker";
 import { AgentAutomations } from "./automation-preferences";
-import { useCallback, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ComponentProps } from "react";
+import { createPortal } from "react-dom";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useQueryClient } from "@tanstack/react-query";
 import { Trash2, X } from "lucide-react";
 import {
   GroupedList,
-  GroupedDisclosure,
   GroupedRow,
   GroupedInput,
   GroupedTextarea,
   GroupedSelectTrigger,
   GroupedFooter,
+  GroupedDisclosure,
 } from "@/components/ui/grouped-list";
 import {
   SegmentedControl,
@@ -103,6 +97,11 @@ import {
   ServiceGrantPicker,
 } from "@/components/assistant/nyxbot-agent-forms";
 import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
+import { AvatarRenderer } from "./avatar/avatar-renderer";
+import { AvatarPreviewContext, type AvatarPreview } from "./avatar/avatar-preview-context";
+import { useDocumentTheme } from "@/lib/assistant/use-avatar-environment";
+import { useRosterActivity } from "@/hooks/use-agent-activity";
+import { AgentAvatarEditor } from "@/components/assistant/agent-avatar-editor";
 import {
   nyxBotQueryKeys,
   useDeleteNyxBotAgent,
@@ -110,6 +109,7 @@ import {
   useForgetNyxBotMemory,
   useRememberNyxBotMemory,
   useNyxBotAgent,
+  useNyxBotChannels,
   useGuestReadiness,
   useNyxBotSettings,
   useNyxAgentModels,
@@ -126,6 +126,7 @@ import {
   AGENT_STATUS_LABEL,
   agentHandle,
   agentTitle,
+  effectiveAccessMode,
 } from "@/lib/assistant/nyxbot-labels";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
@@ -156,13 +157,13 @@ function errorMessage(error: unknown, fallback: string): string {
  * Who can widen a specialist's access, and why the agent itself cannot. Org
  * agents are maintained by the organization: only its maintainers approve.
  */
-export function accessAuthorityCopy(
+function accessAuthorityCopy(
   agent: AssistantAgent,
   requestMode: "denied" | "routed_to_nyxbot" | undefined,
 ): string {
-  const sandbox = "This specialist is sandboxed: it cannot grant access to itself or to other agents.";
+  const sandbox = translateUi("This specialist is sandboxed: it cannot grant access to itself or to other agents.");
   const direct =
-    "When you talk to it directly, it tells you what it is missing and continues; you grant access here.";
+    translateUi("When you talk to it directly, it tells you what it is missing and continues; you grant access here.");
   if (agent.owner_kind === "org") {
     const org = agent.owner_name ?? "the organization";
     return agent.can_maintain === false
@@ -176,6 +177,13 @@ export function accessAuthorityCopy(
 
 const GRANTS_SECTION_ID = "agent-details-grants";
 const SKILLS_SECTION_ID = "agent-details-skills";
+
+function orgPermissionDescription(agent: AssistantAgent) {
+  if (agent.can_use && !agent.can_maintain) return translateUi("You can chat with this specialist. Its settings are read-only.");
+  if (!agent.can_use && agent.can_maintain) return translateUi("You can maintain this specialist. Chat access is restricted.");
+  if (!agent.can_use) return translateUi("You can view this specialist's profile.");
+  return translateUi("Chats are private to you. Memory is shared with the organization.");
+}
 
 function isNoAccess(error: unknown): boolean {
   return error instanceof ApiError && (error.status === 403 || error.status === 404);
@@ -235,6 +243,7 @@ function AgentDetailsSheetContent({
   agents,
   proposalId,
   connectionId,
+  machineId,
   tab,
   open,
   onOpenChange,
@@ -244,13 +253,13 @@ function AgentDetailsSheetContent({
   readonly agents: readonly AssistantAgent[];
   readonly proposalId?: string;
   readonly connectionId?: string;
-  readonly tab?: AgentDetailsSection;
+  readonly machineId?: string;
+  readonly tab?: AgentDetailsTab;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onDeleted: () => void;
 }) {
   useUiTranslation();
-  const compact = useCompactTitle();
   const viewportBounds = useVisualViewportBounds();
   const [detailContainer, setDetailContainer] = useState<HTMLDivElement | null>(
     null,
@@ -258,6 +267,9 @@ function AgentDetailsSheetContent({
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchHost, setSearchHost] = useState<HTMLDivElement | null>(null);
+  const [avatarPreview, setAvatarPreview] = useState<AvatarPreview | null>(null);
+  const avatarTheme = useDocumentTheme();
+  const compact = useCompactTitle();
   const session = `${agentId}:${open}`;
   const [previousSession, setPreviousSession] = useState(session);
   if (previousSession !== session) {
@@ -266,10 +278,17 @@ function AgentDetailsSheetContent({
     setSearchOpen(false);
   }
   const detail = useNyxBotAgent(agentId, open);
+  const activityMood = useRosterActivity(detail.dataUpdatedAt, open);
   const returnFocus = useRef<HTMLElement | null>(null);
-  const agent = detail.data?.agent;
-  const settings = useNyxBotSettings(open);
-  const requestMode = settings.data?.specialist_access_requests;
+  const savedAgent = isNoAccess(detail.error) ? undefined : detail.data?.agent;
+  const listed = agents.find((item) => item.id === agentId);
+  const agent = savedAgent?.owner_kind === "org" && listed ? {
+    ...savedAgent,
+    can_use: listed.can_use === false ? false : savedAgent.can_use,
+    can_maintain: listed.can_maintain === false ? false : savedAgent.can_maintain,
+    can_govern: listed.can_govern === false ? false : savedAgent.can_govern,
+  } : savedAgent;
+  const requestMode = useNyxBotSettings(open).data?.specialist_access_requests;
   const noAccess = detail.error ? isNoAccess(detail.error) : false;
   const guard = useGroupedDraftGuard();
   async function close() {
@@ -307,12 +326,14 @@ function AgentDetailsSheetContent({
           }
         }}
       >
-        <CompactChrome data-agent-header="" data-search-open={searchOpen} className="relative z-30 px-4 pb-2 pt-3">
+        <CompactChrome data-agent-header="" data-search-open={searchOpen} className="relative z-30 px-4 pb-3 pt-3">
           <SheetHeader className="space-y-0 text-left">
             <SheetTitle className="sr-only">{translateUi("Agent details")}</SheetTitle>
-            <div className="agent-header-row relative flex min-h-8 items-center gap-2">
+            <div className={`agent-header-row relative flex min-h-8 items-center ${compact ? "gap-3" : "gap-4"}`}>
               {agent ? <>
-                <span className="agent-header-avatar flex size-8 shrink-0 items-center justify-center"><AgentAvatar agent={agent} size="lg" /></span>
+                <span className={`agent-header-avatar flex shrink-0 items-center justify-center ${compact ? "size-8" : "size-11"}`}>
+                  {avatarPreview?.agentId === agent.id ? <AvatarRenderer config={avatarPreview.config} kind={agent.kind} theme={avatarTheme} mood={avatarPreview.mood} eventKey={avatarPreview.eventKey} pixels={compact ? 32 : 44} animated={!compact} label={translateUi("Avatar preview")} className="block size-full"/> : <AgentAvatar agent={agent} size={compact ? "lg" : "xl"} animated={!compact} mood={activityMood(agent)} />}
+                </span>
                 <p title={agentTitle(agent)} className={`agent-header-name min-w-0 truncate type-card-title ${searchOpen ? "max-w-[30%] shrink" : "flex-1"}`}>{agentTitle(agent)}</p>
               </> : <span className="min-w-0 flex-1 type-card-title">{translateUi("Agent details")}</span>}
               <div ref={setSearchHost} className={searchOpen ? "min-w-0 flex-1" : "shrink-0"} />
@@ -320,13 +341,12 @@ function AgentDetailsSheetContent({
                 <button type="button" aria-label={translateUi("Close agent details")} data-icon-button="" className="agent-header-icon"><X aria-hidden className="size-4" /></button>
               </SheetClose>
             </div>
-            <div className={`agent-header-subtitle pl-10 pt-1 ${compact ? "pointer-events-none absolute left-4 right-4 top-11" : ""}`} aria-hidden={compact || undefined}>
+            <div className="agent-header-subtitle pt-2">
               {agent ? <>
                 <SheetDescription className="text-13 text-text-tertiary">
-                  {[agentHandle(agent), agent.kind === "nyxbot" ? "Personal agent" : "Specialist", AGENT_STATUS_LABEL[agent.status], `${agent.memory_count} ${agent.memory_count === 1 ? "memory" : "memories"}`].filter(Boolean).join(" · ")}
-                  {agent.kind === "specialist" ? <span className="block">{translateUi("Created by ")}{agent.created_by === "nyxbot" ? translateUi("NyxBot") : translateUi("you")}</span> : null}
+                  {avatarPreview?.agentId === agent.id ? translateUi("Avatar preview") : [agentHandle(agent), translateUi(agent.kind === "nyxbot" ? "Personal agent" : "Specialist"), AGENT_STATUS_LABEL[agent.status], agent.owner_kind === "org" && agent.can_maintain === false ? undefined : translateUi(agent.memory_count === 1 ? "{{count}} memory" : "{{count}} memories", { count: agent.memory_count })].filter(Boolean).join(" · ")}
+                  {agent.kind === "specialist" ? <span className="agent-header-created block">{translateUi("Created by {{creator}}", { creator: agent.created_by === "nyxbot" ? translateUi("NyxBot") : translateUi("you") })}</span> : null}
                 </SheetDescription>
-                <ReadOnlyNote agent={agent} />
               </> : <SheetDescription>{noAccess ? translateUi("This agent is not available to you.") : translateUi("Loading agent...")}</SheetDescription>}
             </div>
           </SheetHeader>
@@ -351,25 +371,25 @@ function AgentDetailsSheetContent({
           </div>
         ) : null}
         {agent ? (
-          <AgentDetailsContent
-            key={agent.id}
+          <AvatarPreviewContext value={setAvatarPreview}><AgentDetailsContent
+            key={`${agent.id}:${agent.can_maintain}:${agent.can_govern}`}
             searchHost={searchHost}
             searchOpen={searchOpen}
             setSearchOpen={setSearchOpen}
             query={query}
             setQuery={setQuery}
             agent={agent}
-            summaries={!detail.error}
             agents={agents}
             proposalId={proposalId}
             connectionId={connectionId}
+            machineId={machineId}
             tab={tab}
             requestMode={requestMode}
             memory={detail.data?.memory ?? []}
             onDeleted={onDeleted}
             onClose={() => void close()}
             detailContainer={detailContainer}
-          />
+          /></AvatarPreviewContext>
         ) : null}
         <GroupedDraftDialog />
       </SheetContent>
@@ -386,7 +406,6 @@ const DRAWER_TABS = [
 ] as const;
 
 function AgentDetailsContent({
-  summaries,
   searchHost,
   searchOpen,
   setSearchOpen,
@@ -396,6 +415,7 @@ function AgentDetailsContent({
   agents,
   proposalId,
   connectionId,
+  machineId,
   tab,
   requestMode,
   memory,
@@ -403,12 +423,12 @@ function AgentDetailsContent({
   onClose,
   detailContainer,
 }: {
-  readonly summaries: boolean;
   readonly agent: AssistantAgent;
   readonly agents: readonly AssistantAgent[];
   readonly proposalId?: string;
   readonly connectionId?: string;
-  readonly tab?: AgentDetailsSection;
+  readonly machineId?: string;
+  readonly tab?: AgentDetailsTab;
   readonly requestMode?: "denied" | "routed_to_nyxbot";
   readonly searchHost: HTMLElement | null;
   readonly searchOpen: boolean;
@@ -423,22 +443,19 @@ function AgentDetailsContent({
   useUiTranslation();
   const searching = Boolean(query.trim());
   const orgChannels = useFeature(FEATURE_FLAG.ORG_SPECIALIST_CHANNELS);
-  const voiceEnabled = useFeature(FEATURE_FLAG.VOICE_AGENT_KEY);
-  const learningEnabled = useFeature(FEATURE_FLAG.AGENT_LEARNING);
-  const advancedControls = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_CONTROLS);
-  const owner = useAuthStore((state) => state.user?.id);
-  // The owner detail response already includes linked routes, including legacy org channels.
-  const hasOrgChannel = agent.owner_kind === "org" && agent.channels.length > 0;
-  const canManageGuests = agent.owner_kind !== "org" || (orgChannels && agent.org_role === "admin");
-  const incoming: AgentDetailsSection =
-    proposalId && (!tab || tab === "skills") ? "skills" : (tab ?? "overview");
-  const [active, setActive] = useState<DrawerSearchTab>(incoming.split("/")[0] as DrawerSearchTab);
+  const linkedChannels = useNyxBotChannels(agent.owner_kind === "org");
+  const hasOrgChannel = linkedChannels.data?.some(
+    (row) => row.agent_id === agent.id && row.org_specialist,
+  );
+  const canManageGuests =
+    agent.owner_kind !== "org" || (orgChannels && agent.org_role === "admin");
+  const [active, setActive] = useState<DrawerSearchTab>(
+    tab ?? (proposalId ? "skills" : "overview"),
+  );
   const panels = useRef<HTMLDivElement>(null);
   const [pageContainer, setPageContainer] = useState<HTMLDivElement | null>(null);
-  const setPanels = useCallback((element: HTMLDivElement | null) => {
-    panels.current = element;
-    setPageContainer(element);
-  }, []);
+  const [editingAvatar, setEditingAvatar] = useState(false);
+  const [progressHost, setProgressHost] = useState<HTMLDivElement | null>(null);
   const readOnly = agent.status === "destroyed" || agent.can_maintain === false;
   const tabs = DRAWER_TABS.filter(([value]) =>
     value === "channels"
@@ -449,26 +466,21 @@ function AgentDetailsContent({
         ? Boolean(agent.share_role) || agent.can_maintain !== false
         : true,
   );
-  const selected = tabs.some(([value]) => value === active) ? active : "overview";
-  const router = useRouter();
-  const [section, setSection] = useState<AgentDetailsSection>(incoming);
+  const selected = tabs.some(([value]) => value === active)
+    ? active
+    : "overview";
+  const incoming = tab ?? (proposalId ? "skills" : "overview");
   const [previousIncoming, setPreviousIncoming] = useState(incoming);
   if (previousIncoming !== incoming) {
     setPreviousIncoming(incoming);
-    setActive(incoming.split("/")[0] as DrawerSearchTab);
-    setSection(incoming);
+    setActive(incoming);
   }
-  const focusedTab = useRef<string | undefined>(undefined);
   useEffect(() => {
     setQuery("");
-    const root = incoming.split("/")[0];
-    const changedTab = focusedTab.current !== root;
-    focusedTab.current = root;
-    if (!changedTab || incoming.includes("/") || (connectionId && incoming === "channels")) return;
-    const focusPanel = () =>
-      panels.current
-        ?.querySelector<HTMLElement>("[data-panel]:not([hidden]) h2")
-        ?.focus({ preventScroll: true });
+    if (connectionId && incoming === "channels") return;
+    const focusPanel = () => panels.current
+      ?.querySelector<HTMLElement>("[data-panel]:not([hidden]) h2")
+      ?.focus({ preventScroll: true });
     focusPanel();
     const frame = requestAnimationFrame(focusPanel);
     return () => cancelAnimationFrame(frame);
@@ -479,382 +491,234 @@ function AgentDetailsContent({
       ?.querySelector<HTMLElement>("[data-panel]:not([hidden]) [data-panel-scroll]")
       ?.scrollTo?.({ top: 0 });
   }, [selected, connectionId]);
-  const availability = agentDetailsAvailability(agent, {
-    orgChannels,
-    hasOrgChannel,
-    voice: voiceEnabled,
-    learning: learningEnabled,
-    owner,
-  });
-  const page = agentDetailsSections.available(section, availability) ?? "overview";
-  const [visited, setVisited] = useState(() => new Set(agentDetailsSections.ancestry(page)));
-  if (!visited.has(page)) setVisited(new Set([...visited, ...agentDetailsSections.ancestry(page)]));
-  const automationCache = useTriggers(undefined, false);
-  const automationCount = automationCache.data && !automationCache.error ? automationCache.data.triggers.filter(row => row.delivery.type === "assistant" && row.delivery.agent_id === agent.id).length : undefined;
-  const connectionsCache = useKeys({ enabled: false });
-  const connectionsCount = connectionsCache.data && !connectionsCache.error
-    ? connectionsForAgent(agent, connectionsCache.data).length : undefined;
-  const machinesCache = useMachineAccess(agent.id, false);
-  const machinesCount = agent.kind === "specialist" && agent.machines
-    ? agent.machines.length
-    : machinesCache.data && !machinesCache.error ? machinesCache.data.length : undefined;
-  const personaWords = (agent.persona?.trim() || (agent.kind === "nyxbot" ? agent.description.trim() : "")).split(/\s+/);
-  const personaSummary = personaWords[0]
-    ? `${personaWords.slice(0, 4).join(" ")}${personaWords.length > 4 ? "…" : ""}`
-    : translateUi("Not set");
-  const savedSummaries: Partial<Record<AgentDetailsSection, string>> = {
-    "overview/persona": personaSummary,
-    "overview/voice": translateUi(agent.voice_instructions?.trim() ? "Set" : "Not set"),
-    "overview/automations": automationCount === undefined ? undefined : String(automationCount),
-    "grants/services": agent.kind === "nyxbot" ? translateUi("Full access") : String(agent.services.length),
-    "grants/machines": machinesCount === undefined ? undefined : String(machinesCount),
-    "grants/connections": connectionsCount === undefined ? undefined : String(connectionsCount),
-  };
-  function navigateSection(next: AgentDetailsSection = "overview") {
-    if (!router) {
-      setSection(next);
-      setActive(next.split("/")[0] as DrawerSearchTab);
-    }
-    if (router)
-      void router.navigate({
-        to: "/assistant",
-        search: (previous) => ({
-          ...previous,
-          agent: agent.id,
-          details: next,
-          proposal: next === "skills" ? previous.proposal : undefined,
-        }),
-        state: previous => previous,
-        replace: true,
-        resetScroll: false,
-      });
-  }
-
-  const icons = {
-    overview: UserRound,
-    grants: ShieldCheck,
-    skills: BookOpen,
-    memory: Brain,
-    channels: MessageSquare,
-  };
-  function rows(root: AgentDetailsTab) {
-    return (
-      <GroupedList>
-        {AGENT_DETAILS_SECTIONS.filter(
-          (child) => agentDetailsSections.parent(child) === root && availability[child] !== false && !(agent.share_role && child === "overview/persona"),
-        ).map((child) => {
-          const Icon = child.endsWith("voice") ? AudioLines
-            : child.endsWith("automations") ? CalendarClock
-              : child.endsWith("machines") ? Monitor
-                : child.endsWith("connections") ? Plug : icons[root];
-          const summary = savedSummaries[child];
-          return (
-            <GroupedDisclosure
-              key={child}
-              leading={<Icon aria-hidden />}
-              accessory={
-                summaries && summary ? (
-                  <span className="max-w-36 truncate text-13 text-text-tertiary" title={summary}>{summary}</span>
-                ) : undefined
-              }
-              data-drawer-page-trigger={child}
-              onClick={() => navigateSection(child)}
-              search={{
-                id: child,
-                title: AGENT_DETAILS_TITLES[child],
-                keywords: translateUi(AGENT_DETAILS_TITLES[child]),
+  return (
+    <DrawerSectionInfoContext value={true}><DrawerSearchProvider query={query}>
+    <GroupedFormScope viewport>
+    <FormViewport className="flex min-h-0 flex-1 flex-col">
+    <SegmentedControl
+      value={selected}
+      onValueChange={(value) => setActive(value as DrawerSearchTab)}
+      className="flex min-h-0 flex-1 flex-col gap-0"
+    >
+      <AgentDrawerSearch host={searchHost} open={searchOpen} setOpen={setSearchOpen} title={agentTitle(agent)} query={query} setQuery={setQuery} selected={selected} selectTab={setActive} container={detailContainer} />
+      <div ref={setPageContainer} className={`relative order-1 flex min-h-0 flex-col gap-2 ${searching ? "shrink-0" : "flex-1"}`}>
+      <CompactChrome className="px-4">
+        <SegmentedControlList aria-label={translateUi("Agent details sections")} className="gap-0.5 p-0.5">
+          {tabs.map(([value, label]) => (
+            <SegmentedControlTrigger key={value} value={value} className="min-h-6 px-1.5 py-1 text-14 [[data-compact=true]_&]:py-0.5">
+              {translateUi(label === "Memory" ? "Agent memory" : label)}
+            </SegmentedControlTrigger>
+          ))}
+        </SegmentedControlList>
+      </CompactChrome>
+      <div
+        ref={panels}
+        hidden={searching}
+        style={searching ? { display: "none" } : undefined}
+        className="min-h-0 flex-1 overflow-hidden px-4"
+      >
+        {tabs.map(([value, label]) => (
+          <SegmentedControlContent
+            key={value}
+            forceMount
+            value={value}
+            hidden={selected !== value}
+            data-panel={value}
+            className="h-full min-h-0 flex-col space-y-0 data-[state=active]:flex data-[state=inactive]:hidden"
+          >
+            <h2 tabIndex={-1} className="sr-only outline-none">
+              {translateUi(label === "Memory" ? "Agent memory" : label)}
+            </h2>
+            <DrawerSearchTabContext.Provider value={value}>
+            <GroupedDetailContext.Provider
+              value={{
+                container: pageContainer,
+                visible: selected === value && !searching,
               }}
             >
-              {translateUi(AGENT_DETAILS_TITLES[child])}
-            </GroupedDisclosure>
-          );
-        })}
-      </GroupedList>
-    );
-  }
-  function ownership() {
-    return (
-        <>
-          <GroupedList
-            title={translateUi("Ownership")}
-            footer={
-              agent.owner_kind === "org"
-                ? translateUi(
-                    "Maintained by Admins and Members. Your role: {{value1}}.{{value2}}",
-                    {
-                      value1: translateUi(agent.org_role ?? "member"),
-                      value2:
-                        agent.can_maintain === false
-                          ? translateUi(" Read-only; viewers cannot maintain or chat.")
-                          : translateUi(
-                              " Chats are private to you; memory is shared with the organization.",
-                            ),
-                    },
-                  )
-                : agent.share_role
-                  ? translateUi("Your role: {{value1}}. Your chats and notes stay private.", {
-                      value1: agent.share_role,
-                    })
-                  : undefined
-            }
-          >
-            <GroupedRow
-              title={
-                agent.owner_kind === "org"
-                  ? (agent.owner_name ?? agent.owner_id)
-                  : agent.share_role
-                    ? translateUi("Shared by {{value1}}", {
-                        value1: agent.owner_name ?? agent.owner_id,
-                      })
-                    : translateUi("Personal agent")
-              }
-            />
-          </GroupedList>
-          <ShareAgentDialog agent={agent} />
-          {!agent.share_role && agent.kind === "specialist" && agent.can_maintain !== false && (
-            <Lifecycle agent={agent} onDeleted={onDeleted} />
-          )}
-        </>
-      );
-  }
-  function detailPage(
-    value: AgentDetailsSection,
-    renderGrants: (section: GrantsSection) => ReactNode,
-    renderProfile: (section: ProfileSection) => ReactNode,
-  ) {
-    if (value in AGENT_PROFILE_FIELDS)
-      return agent.share_role ? (
-        <SharedAgentProfile agent={agent} />
-      ) : (
-        renderProfile(value as ProfileSection)
-      );
-    if (value === "overview/automations") return <AgentAutomations agentId={agent.id} />;
-    if (value === "grants/services")
-      return <> {agent.share_role ? (
-        <SharedConsentCards agentId={agent.id} />
-      ) : agent.kind === "specialist" ? (
-        renderGrants("services")
-      ) : (
-        <GroupedList
-          footer={translateUi(
-            "NyxBot runs with full access to your connected services and account, and is the only agent that can grant access to specialists. Machine capabilities are assigned separately. Its access mode decides when it asks you first.",
-          )}
-        >
-          <GroupedRow
-            search={{
-              id: "nyxbot-full-access",
-              title: "Connected services and account",
-              breadcrumb: "Access",
-              keywords: "Full access",
-            }}
-            title={translateUi("Connected services and account")}
-            accessory={translateUi("Full access")}
-          />
-        </GroupedList>
-      )}
-        {!agent.share_role && agent.kind === "specialist" && agent.can_maintain !== false && <>
-          <AgentOperationScopes agentId={agent.id} disabled={readOnly} drillIn visible={page === "grants/services"} onClose={onClose} detailContainer={pageContainer} />
-          {agent.owner_kind !== "org" && <CollaborationGuestControls agentId={agent.id} disabled={readOnly} />}
-          {canManageGuests && <>
-            {renderGrants("guests")}
-            <AgentOperationScopes agentId={agent.id} disabled={readOnly} guests drillIn visible={page === "grants/services"} onClose={onClose} detailContainer={pageContainer} />
-          </>}
-        </>}
-      </>;
-    if (value === "grants/machines")
-      return (
-        <>
-          {agent.kind === "specialist" && renderGrants("machines")}
-          {(agent.kind === "nyxbot" || agent.can_maintain !== false) && (
-            <MachineCapabilities agentId={agent.id} disabled={readOnly} />
-          )}
-        </>
-      );
-    if (value === "grants/connections") return <AgentConnections agent={agent} />;
-    return null;
-  }
-  return (
-    <>
-      {router && <AgentDetailsAddress agentId={agent.id} section={section} page={page} />}
-      <ProfileEditor agent={agent} modelsEnabled={visited.has("overview")}>
-        {(renderProfile) => (
-          <GrantsEditor agent={agent} requestMode={requestMode} visited={visited}>
-            {(renderGrants) => (
-              <DrawerSectionInfoContext value={true}>
-                <DrawerSearchProvider
-                  query={query}
-                  fallbackEntries={AGENT_DETAILS_SECTIONS.filter(
-                    value => availability[value] !== false && !visited.has(value),
-                  ).flatMap(value =>
-                    agentDetailsSearchTerms(value, agent, advancedControls, { voice: voiceEnabled, learning: learningEnabled, orgChannels, owner: owner ?? "" }).slice(1).map((title, index) => ({
-                      id: `unvisited/${value}/${index}`,
-                      title,
-                      tab: value.split("/")[0] as AgentDetailsTab,
-                      pages: agentDetailsSections.ancestry(value),
-                      breadcrumb: translateUi(AGENT_DETAILS_TITLES[value]),
-                      reveal: () => navigateSection(value),
-                      target: () => pageContainer?.querySelector<HTMLElement>(`[data-grouped-section="${value}"] h2`) ?? null,
-                    })),
-                  )}
-                >
-                  <GroupedFormScope viewport>
-                    <FormViewport className="flex min-h-0 flex-1 flex-col">
-                      <SegmentedControl
-                        value={selected}
-                        onValueChange={(value) => navigateSection(value as AgentDetailsSection)}
-                        className="flex min-h-0 flex-1 flex-col gap-0"
+              <GroupedFormScope collect>
+                <CompactScroll data-panel-scroll="" active={selected === value && !searching} className="assistant-scrollbar flex-1 space-y-6 pb-6">
+                  <ReadOnlyNote agent={agent} />
+                  {value === "overview" ? (
+                    <>
+                      <GroupedList
+                        title={translateUi("Ownership")}
+                        search={{ id: "ownership", title: translateUi("Ownership"), keywords: [agent.owner_kind === "org" ? agent.owner_name ?? agent.owner_id : agent.share_role ? `Shared by ${agent.owner_name ?? agent.owner_id}` : "Personal agent", agent.org_role, agent.share_role].filter(Boolean).join(" ") }}
+                        footer={
+                          agent.owner_kind === "org"
+                            ? agent.can_use !== undefined && agent.can_maintain !== undefined
+                              ? orgPermissionDescription(agent)
+                              : translateUi("Maintained by Admins and Members. Your role: {{value1}}.{{value2}}", { value1: translateUi(agent.org_role ?? "member"), value2: agent.can_maintain === false ? translateUi(" Read-only; viewers cannot maintain or chat.") : translateUi(" Chats are private to you; memory is shared with the organization.") })
+                            : agent.share_role
+                              ? translateUi("Your role: {{value1}}. Your chats and notes stay private.", { value1: agent.share_role })
+                              : undefined
+                        }
                       >
-                        <AgentDrawerSearch
-                          host={searchHost}
-                          open={searchOpen}
-                          setOpen={setSearchOpen}
-                          title={agentTitle(agent)}
-                          query={query}
-                          setQuery={setQuery}
-                          selected={selected}
-                          selectTab={(value) => navigateSection(value)}
-                          container={detailContainer}
+                        <GroupedRow
+                          title={
+                            agent.owner_kind === "org"
+                              ? (agent.owner_name ?? agent.owner_id)
+                              : agent.share_role
+                                ? translateUi("Shared by {{value1}}", { value1: agent.owner_name ?? agent.owner_id })
+                                : translateUi("Personal agent")
+                          }
                         />
-                        <div
-                          className={`relative order-1 flex min-h-0 flex-col gap-2 ${searching ? "shrink-0" : "flex-1"}`}
-                        >
-                          <CompactChrome className="px-4">
-                            <SegmentedControlList
-                              aria-label={translateUi("Agent details sections")}
-                              className="gap-0.5 p-0.5"
+                        {!agent.share_role ? <ApprovalSummary agent={agent} /> : null}
+                      </GroupedList>
+                      {agent.share_role ? (
+                        <SharedAgentProfile agent={agent} />
+                      ) : (
+                        <ProfileForm agent={agent} />
+                      )}
+                      {!agent.share_role && !tabs.some(([tab]) => tab === "channels") ? <div ref={setProgressHost} /> : null}
+                      <AgentAvatarEditor agent={agent} onEditingChange={setEditingAvatar} />
+                      {agent.kind === "specialist" && agent.owner_kind === "org" && agent.owner_id && agent.can_govern === true && (
+                        <OrgAgentMemberAccess orgId={agent.owner_id} agentId={agent.id} />
+                      )}
+                      <ShareAgentDialog agent={agent} />
+                      {!agent.share_role && agent.can_use !== false ? (
+                        <AgentAutomations agentId={agent.id} />
+                      ) : null}
+                      {!agent.share_role &&
+                      agent.kind === "specialist" &&
+                      agent.can_maintain !== false ? (
+                        <Lifecycle agent={agent} onDeleted={onDeleted} />
+                      ) : null}
+                    </>
+                  ) : value === "grants" ? (
+                    <>
+                      {agent.share_role ? (
+                        <SharedConsentCards agentId={agent.id} />
+                      ) : (
+                        <>
+                          <ApprovalBehaviorForm agent={agent} />
+                          {agent.kind === "specialist" ? (
+                            <>
+                              {agent.owner_kind === "org" && agent.can_maintain === false ? (
+                                <ReadOnlyGrants agent={agent} requestMode={requestMode} />
+                              ) : <GrantsForm
+                                agent={agent}
+                                requestMode={requestMode}
+                              />}
+                              {agent.can_maintain !== false ? (
+                                <>
+                                  <AgentOperationScopes
+                                    agentId={agent.id}
+                                    disabled={readOnly}
+                                    drillIn
+                                    visible={selected === "grants" && !searching}
+                                    onClose={onClose}
+                                    detailContainer={pageContainer}
+                                  />
+                                  {agent.owner_kind !== "org" ? (
+                                    <CollaborationGuestControls
+                                      agentId={agent.id}
+                                      disabled={readOnly}
+                                    />
+                                  ) : null}
+                                  {canManageGuests ? (
+                                    <AgentOperationScopes
+                                      agentId={agent.id}
+                                      disabled={readOnly}
+                                      guests
+                                      drillIn
+                                      visible={selected === "grants" && !searching}
+                                      onClose={onClose}
+                                      detailContainer={pageContainer}
+                                    />
+                                  ) : null}
+                                </>
+                              ) : null}
+                            </>
+                          ) : (
+                            <GroupedList
+                              title={translateUi("Access")}
+                              footer={translateUi("NyxBot can use your connected services and account, and is the only agent that can grant access to specialists. Machine capabilities are assigned separately. Approval behavior controls when it asks before acting.")}
                             >
-                              {tabs.map(([value, label]) => (
-                                <SegmentedControlTrigger
-                                  key={value}
-                                  value={value}
-                                  className="min-h-6 px-1.5 py-1 text-14 [[data-compact=true]_&]:py-0.5"
-                                >
-                                  {translateUi(label === "Memory" ? "Agent memory" : label)}
-                                </SegmentedControlTrigger>
-                              ))}
-                            </SegmentedControlList>
-                          </CompactChrome>
-                          <div
-                            ref={setPanels}
-                            hidden={searching}
-                            style={searching ? { display: "none" } : undefined}
-                            className="relative min-h-0 flex-1 overflow-hidden px-4"
-                          >
-                            {tabs.map(([value, label]) => (
-                              <SegmentedControlContent
-                                key={value}
-                                forceMount
-                                value={value}
-                                hidden={selected !== value}
-                                data-panel={value}
-                                className="h-full min-h-0 flex-col space-y-0 data-[state=active]:flex data-[state=inactive]:hidden"
-                              >
-                                <h2 tabIndex={-1} className="sr-only outline-none">
-                                  {translateUi(label === "Memory" ? "Agent memory" : label)}
-                                </h2>
-                                <DrawerSearchTabContext.Provider value={value}>
-                                  <GroupedDetailContext.Provider
-                                    value={{
-                                      container: pageContainer,
-                                      visible: selected === value && !searching,
-                                    }}
-                                  >
-                                    <GroupedFormScope collect>
-                                      <CompactScroll
-                                        data-panel-scroll=""
-                                        active={selected === value && !searching}
-                                        className="assistant-scrollbar flex-1 space-y-6 pb-6"
-                                      >
-                                        {value === "overview" && visited.has(value) ? (
-                                          <>
-                                            {agent.share_role ? <SharedAgentProfile agent={agent} /> : renderProfile("overview")}
-                                            {rows(value)}
-                                            {ownership()}
-                                          </>
-                                        ) : value === "grants" && visited.has(value) ? (
-                                          <>{rows(value)}<AgentVoiceService agent={agent} /></>
-                                        ) : value === "skills" && visited.has(value) ? (
-                                          <>
-                                            <AgentSkills id={SKILLS_SECTION_ID} agentId={agent.id} readOnly={readOnly || Boolean(agent.share_role)} />
-                                            {!agent.share_role && <AgentLearningReview key={proposalId ?? ""} agentId={agent.id} proposalId={proposalId} readOnly={readOnly} />}
-                                          </>
-                                        ) : value === "memory" && visited.has(value) ? (
-                                          agent.share_role ? (
-                                            <SharedAgentMemory agent={agent} />
-                                          ) : (
-                                            <MemoryList agent={agent} memory={memory} />
-                                          )
-                                        ) : value === "channels" && visited.has(value) ? (
-                                          <ChannelBotsManager
-                                            agents={agents}
-                                            agent={agent}
-                                            connectionId={
-                                              selected === "channels" ? connectionId : undefined
-                                            }
-                                          />
-                                        ) : null}
-                                      </CompactScroll>
-                                      <SectionPages
-                                        sections={AGENT_DETAILS_SECTIONS}
-                                        titles={AGENT_DETAILS_TITLES}
-                                        root={value}
-                                        rootTitle={AGENT_DETAILS_TITLES[value]}
-                                        selected={page}
-                                        navigate={navigateSection}
-                                        available={availability}
-                                        render={(value) =>
-                                          detailPage(value, renderGrants, renderProfile)
-                                        }
-                                      />
-                                      <GroupedFormBar />
-                                    </GroupedFormScope>
-                                  </GroupedDetailContext.Provider>
-                                </DrawerSearchTabContext.Provider>
-                              </SegmentedControlContent>
-                            ))}
-                          </div>
-                        </div>
-                      </SegmentedControl>
-                    </FormViewport>
-                    <GroupedFormBar viewport />
-                  </GroupedFormScope>
-                </DrawerSearchProvider>
-              </DrawerSectionInfoContext>
-            )}
-          </GrantsEditor>
-        )}
-      </ProfileEditor>
-    </>
+                              <GroupedRow
+                                search={{ id: "nyxbot-full-access", title: translateUi("Connected services and account"), breadcrumb: "Access", keywords: "Full access" }}
+                                title={translateUi("Connected services and account")}
+                                accessory={translateUi("Full access")}
+                              />
+                            </GroupedList>
+                          )}
+                          {agent.kind === "nyxbot" ||
+                          agent.can_maintain !== false ? (
+                            <MachineCapabilities
+                              agentId={agent.id}
+                              agent={agent}
+                              initialMachineId={machineId}
+                              disabled={readOnly}
+                            />
+                          ) : null}
+                          <AgentConnections agent={agent} />
+                          <AgentVoiceService agent={agent} />
+                        </>
+                      )}
+                    </>
+                  ) : value === "skills" ? (
+                    <>
+                      <AgentSkills
+                        id={SKILLS_SECTION_ID}
+                        agentId={agent.id}
+                        readOnly={readOnly || Boolean(agent.share_role)}
+                        kind={agent.kind}
+                      />
+                      {!agent.share_role && !(agent.owner_kind === "org" && agent.can_maintain === false) ? (
+                        <AgentLearningReview
+                          key={proposalId ?? ""}
+                          agentId={agent.id}
+                          proposalId={proposalId}
+                          readOnly={readOnly}
+                        />
+                      ) : null}
+                    </>
+                  ) : value === "memory" ? (
+                    agent.share_role ? (
+                      <SharedAgentMemory agent={agent} />
+                    ) : (
+                      <MemoryList agent={agent} memory={memory} />
+                    )
+                  ) : (
+                    <>
+                      <ChannelBotsManager agents={agents} agent={agent} connectionId={selected === "channels" ? connectionId : undefined} />
+                      <div ref={setProgressHost} />
+                    </>
+                  )}
+                </CompactScroll>
+                <GroupedFormBar />
+              </GroupedFormScope>
+            </GroupedDetailContext.Provider>
+            </DrawerSearchTabContext.Provider>
+          </SegmentedControlContent>
+        ))}
+      </div>
+      </div>
+    </SegmentedControl>
+    </FormViewport>
+    {!agent.share_role ? <DrawerSearchTabContext value={tabs.some(([tab]) => tab === "channels") ? "channels" : "overview"}>
+      <ChannelProgressForm agent={agent} container={progressHost} breadcrumb={tabs.some(([tab]) => tab === "channels") ? "Channels" : "Overview"} />
+    </DrawerSearchTabContext> : null}
+    {!editingAvatar && <GroupedFormBar viewport />}
+    </GroupedFormScope>
+    </DrawerSearchProvider></DrawerSectionInfoContext>
   );
-}
-
-/** Canonicalize addresses only within a router; standalone sheets keep local navigation. */
-function AgentDetailsAddress({ agentId, section, page }: { agentId: string; section: AgentDetailsSection; page: AgentDetailsSection }) {
-  const router = useRouter();
-  const { value: raw, settled } = useSectionSearchParam("details");
-  useEffect(() => {
-    if (settled && (section !== page || (raw !== undefined && raw !== page)))
-      void router.navigate({ to: "/assistant", search: previous => ({ ...previous, agent: agentId, details: page }), state: previous => previous, replace: true, resetScroll: false });
-  }, [settled, section, page, raw, router, agentId]);
-  return null;
 }
 
 /** The access-mode select's value for "follow the workspace mode". */
 const INHERIT = "inherit";
 
-type ProfileSection = keyof typeof AGENT_PROFILE_FIELDS;
-
-function ProfileEditor({ agent, modelsEnabled, children }: { readonly agent: AssistantAgent; readonly modelsEnabled: boolean; readonly children: (render: (section: ProfileSection) => ReactNode) => ReactNode }) {
+function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
   useUiTranslation();
   const advancedControls = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_CONTROLS);
   const update = useUpdateNyxBotAgent();
-  const models = useNyxAgentModels(advancedControls && modelsEnabled, { agentId: agent.id });
-  const workspaceSettings = useNyxBotSettings(false);
-  const workspaceMode = workspaceSettings.error ? undefined : workspaceSettings.data?.access_mode;
+  const models = useNyxAgentModels(advancedControls, { agentId: agent.id });
+  const navigate = useContext(DrawerNavigationContext);
+  const deviceVoice = useFeature(FEATURE_FLAG.VOICE_AGENT_KEY) && agent.owner_kind !== "org" && agent.status !== "destroyed";
   const nyxbot = agent.kind === "nyxbot";
   const readOnly = agent.status === "destroyed" || agent.can_maintain === false;
-  const form = useAppForm<AssistantAgentProfile>({
-    resolver: zodResolver(assistantAgentProfileSchema(agent.kind)),
+  const form = useAppForm<Omit<AssistantAgentProfile, "access_mode_override" | "channel_checking_notice">>({
+    resolver: zodResolver(assistantAgentProfileSchema(agent.kind).omit({ access_mode_override: true, channel_checking_notice: true })),
     resetOptions: { keepDirtyValues: true },
     values: {
       name: agent.name,
@@ -863,18 +727,12 @@ function ProfileEditor({ agent, modelsEnabled, children }: { readonly agent: Ass
       persona: agent.persona ?? "",
       voice_instructions: agent.voice_instructions ?? "",
       model: agent.model ?? "",
-      access_mode_override: agent.access_mode_override ?? null,
-      channel_checking_notice: agent.channel_checking_notice ?? false,
     },
   });
   const [error, setError] = useState<string>();
   const { dirtyFields } = form.formState;
-  const modeOverride = form.watch("access_mode_override");
-  const inheritedModeLabel = workspaceMode
-    ? translateUi("Workspace setting ({{mode}})", { mode: translateUi(ACCESS_MODE_LABEL[workspaceMode]) })
-    : translateUi("Workspace setting");
 
-  async function save(values: AssistantAgentProfile) {
+  async function save(values: Omit<AssistantAgentProfile, "access_mode_override" | "channel_checking_notice">) {
     setError(undefined);
     const dirty = dirtyFields;
     try {
@@ -887,12 +745,6 @@ function ProfileEditor({ agent, modelsEnabled, children }: { readonly agent: Ass
         ...(dirty.persona ? { persona: values.persona } : {}),
         ...(dirty.voice_instructions ? { voice_instructions: values.voice_instructions } : {}),
         ...(dirty.model ? { model: values.model } : {}),
-        ...(dirty.access_mode_override
-          ? { access_mode_override: values.access_mode_override }
-          : {}),
-        ...(dirty.channel_checking_notice
-          ? { channel_checking_notice: values.channel_checking_notice }
-          : {}),
       });
       form.reset(values, { keepDirtyValues: false });
     } catch (cause) {
@@ -900,403 +752,546 @@ function ProfileEditor({ agent, modelsEnabled, children }: { readonly agent: Ass
     }
   }
 
-  const fields = {
-    name: (
-      <FormField
-        control={form.control}
-        name="name"
-        render={({ field }) => (
-          <GroupedRow
-            search={{
-              id: "profile-name",
-              title: "Name",
-              breadcrumb: "Overview › Profile",
-              keywords: String(field.value ?? ""),
-            }}
-            asChild
-            className="grouped-field"
+  return (
+    <section aria-label={translateUi("Profile")} className="space-y-3">
+      <Form {...form}>
+        <form
+          aria-label={translateUi("Profile")}
+          noValidate
+          onSubmit={form.handleSubmit(save)}
+          className="space-y-3"
+        >
+          <GroupedList
+            title={translateUi("Profile")}
+            footer={
+              error ? (
+                <p role="alert" className="text-destructive">
+                  {translateUi(error)}
+                </p>
+              ) : undefined
+            }
           >
-            <FormItem>
-              <FormLabel>{translateUi(AGENT_PROFILE_FIELDS.overview.name)}</FormLabel>
-              <FormControl>
-                <GroupedInput
-                  maxLength={32}
-                  disabled={readOnly}
-                  {...field}
-                  onChange={(event) => field.onChange(event.target.value.toLowerCase())}
-                />
-              </FormControl>
-              <FormDescription className="basis-full type-secondary text-text-tertiary">
-                {translateUi("The @handle used in groups and by NyxBot.")}
-              </FormDescription>
-              <GroupedFooter>
-                <FormMessage />
-              </GroupedFooter>
-            </FormItem>
-          </GroupedRow>
-        )}
-      />
-    ),
-    display_name: (
-      <FormField
-        control={form.control}
-        name="display_name"
-        render={({ field }) => (
-          <GroupedRow
-            search={{
-              id: "profile-display_name",
-              title: "Display name",
-              breadcrumb: "Overview › Profile",
-              keywords: String(field.value ?? ""),
-            }}
-            asChild
-            className="grouped-field"
-          >
-            <FormItem>
-              <FormLabel>
-                {translateUi(AGENT_PROFILE_FIELDS.overview.display_name)}
-              </FormLabel>
-              <FormControl>
-                <GroupedInput
-                  maxLength={ASSISTANT_AGENT_DISPLAY_NAME_MAX}
-                  disabled={readOnly}
-                  autoComplete="off"
-                  placeholder={nyxbot ? translateUi("NyxBot") : agent.name}
-                  {...field}
-                />
-              </FormControl>
-              <FormDescription className="basis-full type-secondary text-text-tertiary">
-                {translateUi("Shown instead of ")}
-                {nyxbot ? translateUi("NyxBot") : translateUi("@{{name}}", { name: agent.name })}
-                {translateUi(". Leave empty to use it. ")}
-              </FormDescription>
-              <GroupedFooter>
-                <FormMessage />
-              </GroupedFooter>
-            </FormItem>
-          </GroupedRow>
-        )}
-      />
-    ),
-    model: (
-      <FormField
-        control={form.control}
-        name="model"
-        render={({ field }) => (
-          <GroupedRow
-            search={{
-              id: "profile-model",
-              title: "Model",
-              breadcrumb: "Overview › Profile",
-              keywords: `${field.value ?? ""} ${
-                models.data
-                  ?.filter((model) => model.id === field.value)
-                  .map(modelDisplayName)
-                  .join(" ") ?? ""
-              }`,
-            }}
-            asChild
-            className="grouped-field"
-          >
-            <FormItem>
-              <FormLabel>{translateUi(AGENT_PROFILE_FIELDS.overview.model)}</FormLabel>
-              <ModelSelect
-                grouped
-                label={translateUi("Agent model")}
-                agentId={agent.id}
-                value={field.value}
-                disabled={readOnly}
-                onChange={field.onChange}
+            {nyxbot ? null : (
+              <FormField
+                control={form.control}
+                name="name"
+                render={({ field }) => (
+                  <GroupedRow search={{ id: "profile-name", title: translateUi("Name"), breadcrumb: translateUi("Overview") + " › " + translateUi("Profile"), keywords: String(field.value ?? "") }} asChild className="grouped-field">
+                    <FormItem>
+                      <FormLabel>{translateUi("Name")}</FormLabel>
+                      <FormControl>
+                        <GroupedInput
+                          maxLength={32}
+                          disabled={readOnly}
+                          {...field}
+                          onChange={(event) =>
+                            field.onChange(event.target.value.toLowerCase())
+                          }
+                        />
+                      </FormControl>
+                      <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("The @handle used in groups and by NyxBot.")}</FormDescription>
+                      <GroupedFooter>
+                        <FormMessage />
+                      </GroupedFooter>
+                    </FormItem>
+                  </GroupedRow>
+                )}
               />
-              <FormDescription className="basis-full type-secondary text-text-tertiary">
-                {translateUi(
-                  "Used by this agent's new threads. Each thread can switch from its composer.",
+            )}
+            <FormField
+              control={form.control}
+              name="display_name"
+              render={({ field }) => (
+                <GroupedRow search={{ id: "profile-display_name", title: translateUi("Display name"), breadcrumb: translateUi("Overview") + " › " + translateUi("Profile"), keywords: String(field.value ?? "") }} asChild className="grouped-field">
+                  <FormItem>
+                    <FormLabel>{translateUi("Display name")}</FormLabel>
+                    <FormControl>
+                      <GroupedInput
+                        maxLength={ASSISTANT_AGENT_DISPLAY_NAME_MAX}
+                        disabled={readOnly}
+                        autoComplete="off"
+                        placeholder={nyxbot ? translateUi("NyxBot") : agent.name}
+                        {...field}
+                      />
+                    </FormControl>
+                    <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Shown instead of ")}{nyxbot ? translateUi("NyxBot") : translateUi("@{{name}}", { name: agent.name })}{translateUi(". Leave empty to use it. ")}</FormDescription>
+                    <GroupedFooter>
+                      <FormMessage />
+                    </GroupedFooter>
+                  </FormItem>
+                </GroupedRow>
+              )}
+            />
+            {advancedControls && (
+              <FormField
+                control={form.control}
+                name="model"
+                render={({ field }) => (
+                  <GroupedRow search={{ id: "profile-model", title: translateUi("Model"), breadcrumb: translateUi("Overview") + " › " + translateUi("Profile"), keywords: `${field.value ?? ""} ${models.data?.filter((model) => model.id === field.value).map(modelDisplayName).join(" ") ?? ""}` }} asChild className="grouped-field">
+                    <FormItem>
+                      <FormLabel>{translateUi("Model")}</FormLabel>
+                      <ModelSelect
+                        grouped
+                        label={translateUi("Agent model")}
+                        agentId={agent.id}
+                        value={field.value}
+                        disabled={readOnly}
+                        onChange={field.onChange}
+                      />
+                      <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Used by this agent's new threads. Each thread can switch from its composer.")}</FormDescription>
+                      <GroupedFooter>
+                        <FormMessage />
+                      </GroupedFooter>
+                    </FormItem>
+                  </GroupedRow>
                 )}
-              </FormDescription>
-              <GroupedFooter>
-                <FormMessage />
-              </GroupedFooter>
-            </FormItem>
-          </GroupedRow>
-        )}
-      />
+              />
+            )}
+            <FormField
+              control={form.control}
+              name="description"
+              render={({ field }) => (
+                <GroupedRow search={{ id: "profile-description", title: translateUi("Instructions"), breadcrumb: translateUi("Overview") + " › " + translateUi("Profile"), keywords: `Role purpose notes description ${field.value ?? ""}` }} asChild className="grouped-field">
+                  <FormItem>
+                    <FormLabel>{translateUi("Instructions")}</FormLabel>
+                    <FormControl>
+                      <GroupedTextarea
+                        className="min-h-20"
+                        maxLength={2048}
+                        disabled={readOnly}
+                        placeholder={
+                          nyxbot
+                            ? translateUi("How NyxBot should work with you (optional).")
+                            : undefined
+                        }
+                        {...field}
+                      />
+                    </FormControl>
+                    <FormDescription className="basis-full type-secondary text-text-tertiary">{nyxbot ? translateUi("How this agent should work with you. Memory keeps facts and preferences; Skills provide reusable procedures.") : translateUi("Define this specialist’s role, purpose and working instructions. Memory keeps facts and preferences; Skills provide reusable procedures.")}</FormDescription>
+                    <GroupedFooter><FormMessage /></GroupedFooter>
+                  </FormItem>
+                </GroupedRow>
+              )}
+            />
+          </GroupedList>
+          <GroupedList title={translateUi("Tone and style")} search={false}>
+            <FormField
+              control={form.control}
+              name="persona"
+              render={({ field }) => (
+                <GroupedRow search={{ id: "profile-persona", title: translateUi("Tone and style"), breadcrumb: "Overview", keywords: `Persona personality communication ${field.value ?? ""}` }} asChild className="grouped-field">
+                  <FormItem>
+                    <FormLabel>{translateUi("Tone and style")}</FormLabel>
+                    <FormControl>
+                      <GroupedTextarea
+                        className="min-h-20"
+                        maxLength={ASSISTANT_AGENT_PERSONA_MAX}
+                        disabled={readOnly}
+                        placeholder={PERSONA_HINT}
+                        {...field}
+                      />
+                    </FormControl>
+                    <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Personality and tone only; it never changes what the agent may do.")}</FormDescription>
+                    <GroupedFooter>
+                      <FormMessage />
+                    </GroupedFooter>
+                  </FormItem>
+                </GroupedRow>
+              )}
+            />
+          </GroupedList>
+          <GroupedList title={translateUi("Call instructions")} search={false}>
+            <FormField
+              control={form.control}
+              name="voice_instructions"
+              render={({ field }) => (
+                <GroupedRow search={{ id: "profile-voice-instructions", title: translateUi("Call instructions"), breadcrumb: "Overview", keywords: `Voice phone device ${field.value ?? ""}` }} asChild className="grouped-field">
+                  <FormItem>
+                    <FormLabel>{translateUi("Call instructions")}</FormLabel>
+                    <FormControl>
+                      <GroupedTextarea
+                        className="min-h-20"
+                        maxLength={ASSISTANT_AGENT_VOICE_INSTRUCTIONS_MAX}
+                        disabled={readOnly}
+                        placeholder={translateUi("How to handle calls and use connected services (optional).")}
+                        {...field}
+                      />
+                    </FormControl>
+                    <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Guidance for this Bot across all voice clients and connected services. Applies to new calls using its existing permissions.")}</FormDescription>
+                    <GroupedFooter><FormMessage /></GroupedFooter>
+                  </FormItem>
+                </GroupedRow>
+              )}
+            />
+          </GroupedList>
+          {deviceVoice && navigate ? <GroupedList><GroupedDisclosure onClick={() => void navigate("device-voice")}>{translateUi("Set up optional Device voice")}</GroupedDisclosure></GroupedList> : null}
+          {readOnly ? null : (
+            <GroupedFormActions
+          changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "name", label: translateUi("Name") }, { key: "display_name", label: translateUi("Display name") }, { key: "description", label: translateUi("Instructions") }, { key: "persona", label: translateUi("Tone and style") }, { key: "voice_instructions", label: translateUi("Call instructions") }, { key: "model", label: translateUi("Model"), format: (value) => models.data?.find((model) => model.id === value) ? modelDisplayName(models.data.find((model) => model.id === value)!) : value ? String(value) : translateUi("Default model") }])}
+              label={translateUi("profile")}
+              dirty={form.formState.isDirty}
+              pending={update.isPending}
+              saveLabel={translateUi("Save")}
+              save={form.handleSubmit(save)}
+              discard={() => {
+                form.reset(undefined, { keepDirtyValues: false });
+                setError(undefined);
+              }}
+            />
+          )}
+        </form>
+      </Form>
+    </section>
+  );
+}
+
+function ApprovalBehaviorForm({ agent }: { readonly agent: AssistantAgent }) {
+  useUiTranslation();
+  const workspace = useNyxBotSettings();
+  const workspaceMode = workspace.data?.access_mode;
+  const readOnly = agent.status === "destroyed" || agent.can_maintain === false;
+  const update = useUpdateNyxBotAgent();
+  const [error, setError] = useState<string>();
+  const form = useAppForm<Pick<AssistantAgentProfile, "access_mode_override">>({
+    resolver: zodResolver(
+      assistantAgentProfileSchema(agent.kind).pick({
+        access_mode_override: true,
+      }),
     ),
-    access_mode_override: (
-      <GroupedRow
-        title={translateUi(AGENT_PROFILE_FIELDS.overview.access_mode_override)}
-        search={{ id: "profile-access_mode_override", title: AGENT_PROFILE_FIELDS.overview.access_mode_override, breadcrumb: "Overview › Profile", keywords: [inheritedModeLabel, ...Object.values(ACCESS_MODE_LABEL).map(label => translateUi(label))].join(" ") }}
-        accessory={
-        <Select value={modeOverride ?? INHERIT} disabled={readOnly}
-          onValueChange={value => form.setValue("access_mode_override", value === INHERIT ? null : nyxAgentAccessModeSchema.parse(value))}>
-          <GroupedSelectTrigger aria-label={translateUi("Agent access mode")} className="ml-auto w-auto max-w-full">
-            <SelectValue>{modeOverride ? translateUi(ACCESS_MODE_LABEL[modeOverride]) : inheritedModeLabel}</SelectValue>
-          </GroupedSelectTrigger>
-          <SelectContent>
-            <SelectItem value={INHERIT}>{inheritedModeLabel}</SelectItem>
-            {nyxAgentAccessModeSchema.options.map(value => <SelectItem key={value} value={value} textValue={translateUi(ACCESS_MODE_LABEL[value])}>
-              <span>{translateUi(ACCESS_MODE_LABEL[value])}<span className="block text-13 text-text-tertiary">{translateUi(ACCESS_MODE_DESCRIPTION[value])}</span></span>
-            </SelectItem>)}
-          </SelectContent>
-        </Select>
-        }
-      />
-    ),
-    channel_checking_notice: (
-      <FormField
-        control={form.control}
-        name="channel_checking_notice"
-        render={({ field }) => (
-          <GroupedRow
-            search={{
-              id: "profile-channel_checking_notice",
-              title: "Channel progress reply",
-              breadcrumb: "Overview › Profile",
-              keywords: field.value ? "On" : "Off",
-            }}
-            asChild
-            className="grouped-field"
-          >
-            <FormItem>
-              <div className="flex items-center justify-between gap-3">
-                <FormLabel className="text-foreground">
-                  {translateUi(AGENT_PROFILE_FIELDS.overview.channel_checking_notice)}
-                </FormLabel>
-                <FormControl>
-                  <Switch
-                    checked={field.value ?? false}
-                    onCheckedChange={field.onChange}
+    resetOptions: { keepDirtyValues: true },
+    values: { access_mode_override: agent.access_mode_override ?? null },
+  });
+  const save = form.handleSubmit(async (values) => {
+    setError(undefined);
+    try {
+      await update.mutateAsync({ id: agent.id, ...values });
+      form.reset(values, { keepDirtyValues: false });
+    } catch (cause) {
+      setError(errorMessage(cause, "Could not save. Try again."));
+    }
+  });
+  return (
+    <Form {...form}>
+      <form
+        aria-label={translateUi("Approval behavior")}
+        onSubmit={save}
+        className="space-y-3"
+      >
+        <GroupedList
+          title={translateUi("Approval behavior")}
+          search={false}
+          footer={
+            <>
+              <p>
+                {translateUi(
+                  "Controls when this agent asks before acting within its service and machine permissions. It does not grant more capabilities.",
+                )}
+              </p>
+              <p>
+                {form.watch("access_mode_override") == null
+                  ? translateUi("Source: workspace setting")
+                  : translateUi("Source: agent override")}
+              </p>
+              {workspace.error && form.watch("access_mode_override") == null ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={() => void workspace.refetch()}
+                >
+                  {translateUi("Retry workspace setting")}
+                </Button>
+              ) : null}
+              {error ? (
+                <p role="alert" className="text-destructive">
+                  {translateUi(error)}
+                </p>
+              ) : null}
+            </>
+          }
+        >
+          <FormField
+            control={form.control}
+            name="access_mode_override"
+            render={({ field }) => (
+              <GroupedRow
+                search={{
+                  id: "profile-access_mode_override",
+                  title: translateUi("Approval behavior"),
+                  breadcrumb: "Access",
+                  keywords: `approvals permissions ask before acting ${field.value ? ACCESS_MODE_LABEL[field.value] : `Workspace setting ${workspaceMode ? ACCESS_MODE_LABEL[workspaceMode] : ""}`}`,
+                }}
+                asChild
+                className="!flex-row !flex-wrap !items-center !gap-3"
+              >
+                <FormItem>
+                  <FormLabel className="mr-auto text-foreground">
+                    {translateUi("Approval behavior")}
+                  </FormLabel>
+                  <Select
+                    value={field.value ?? INHERIT}
                     disabled={readOnly}
-                  />
-                </FormControl>
-              </div>
-              <FormDescription className="basis-full type-secondary text-text-tertiary">
-                {translateUi(
-                  "After five seconds, send “Got it, let me check and get back to you.” if an external check is needed. Attached skill reads and tool discovery do not trigger it. The completed answer follows in the same chat.",
-                )}
-              </FormDescription>
-            </FormItem>
-          </GroupedRow>
-        )}
-      />
-    ),
-    description: (
-      <FormField
-        control={form.control}
-        name="description"
-        render={({ field }) => (
-          <GroupedRow
-            search={{
-              id: "profile-description",
-              title: nyxbot ? "Notes" : "Role",
-              breadcrumb: "Overview › Profile",
-              keywords: `Description ${field.value ?? ""}`,
+                    onValueChange={(value) =>
+                      field.onChange(
+                        value === INHERIT
+                          ? null
+                          : nyxAgentAccessModeSchema.parse(value),
+                      )
+                    }
+                  >
+                    <FormControl>
+                      <GroupedSelectTrigger
+                        aria-label={translateUi("Agent approval behavior")}
+                      >
+                        <SelectValue />
+                      </GroupedSelectTrigger>
+                    </FormControl>
+                    <SelectContent>
+                      <SelectItem value={INHERIT}>
+                        {translateUi("Workspace setting")}
+                        {workspaceMode
+                          ? translateUi(" ({{value}})", {
+                              value: ACCESS_MODE_LABEL[workspaceMode],
+                            })
+                          : ""}
+                      </SelectItem>
+                      {nyxAgentAccessModeSchema.options.map((option) => (
+                        <SelectItem key={option} value={option}>
+                          {ACCESS_MODE_LABEL[option]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <FormDescription className="basis-full type-secondary text-text-tertiary">
+                    {field.value != null || workspaceMode
+                      ? translateUi(
+                          ACCESS_MODE_DESCRIPTION[
+                            effectiveAccessMode(workspaceMode, field.value)
+                          ],
+                        )
+                      : workspace.isPending
+                        ? translateUi("Loading workspace approval behavior…")
+                        : translateUi(
+                            "Workspace approval behavior is unavailable. Retry to see the effective setting.",
+                          )}
+                  </FormDescription>
+                  <GroupedFooter>
+                    <FormMessage />
+                  </GroupedFooter>
+                </FormItem>
+              </GroupedRow>
+            )}
+          />
+        </GroupedList>
+        {!readOnly ? (
+          <GroupedFormActions
+            label={translateUi("Approval behavior")}
+            dirty={form.formState.isDirty}
+            pending={update.isPending}
+            save={save}
+            discard={() => {
+              form.reset(undefined, { keepDirtyValues: false });
+              setError(undefined);
             }}
-            asChild
-            className="grouped-field"
-          >
-            <FormItem>
-              <FormLabel>
-                {nyxbot
-                  ? translateUi(AGENT_NOTES_LABEL)
-                  : translateUi(AGENT_PROFILE_FIELDS.overview.description)}
-              </FormLabel>
-              <FormControl>
-                <GroupedTextarea
-                  className={nyxbot ? "min-h-20" : "min-h-9"}
-                  rows={nyxbot ? 3 : 1}
-                  maxLength={2048}
-                  disabled={readOnly}
-                  placeholder={
-                    nyxbot ? translateUi("How NyxBot should work with you (optional).") : undefined
-                  }
-                  {...field}
-                />
-              </FormControl>
-              <GroupedFooter>
-                <FormMessage />
-              </GroupedFooter>
-            </FormItem>
-          </GroupedRow>
-        )}
-      />
+            changes={() =>
+              describeChanges(form.formState.defaultValues, form.getValues(), [
+                {
+                  key: "access_mode_override",
+                  label: translateUi("Approval behavior"),
+                  format: labelValue(ACCESS_MODE_LABEL, translateUi("Workspace setting")),
+                },
+              ])
+            }
+          />
+        ) : null}
+      </form>
+    </Form>
+  );
+}
+
+function ChannelProgressForm({
+  agent,
+  container,
+  breadcrumb,
+}: {
+  readonly agent: AssistantAgent;
+  readonly container: HTMLElement | null;
+  readonly breadcrumb: string;
+}) {
+  useUiTranslation();
+  const readOnly = agent.status === "destroyed" || agent.can_maintain === false;
+  const update = useUpdateNyxBotAgent();
+  const [error, setError] = useState<string>();
+  const form = useAppForm<
+    Pick<AssistantAgentProfile, "channel_checking_notice">
+  >({
+    resolver: zodResolver(
+      assistantAgentProfileSchema(agent.kind).pick({
+        channel_checking_notice: true,
+      }),
     ),
-    persona: (
-      <FormField
-        control={form.control}
-        name="persona"
-        render={({ field }) => (
-          <GroupedRow
-            search={{
-              id: "profile-persona",
-              title: "Persona",
-              breadcrumb: "Overview › Profile",
-              keywords: String(field.value ?? ""),
-            }}
-            asChild
-            className="grouped-field"
-          >
-            <FormItem>
-              <FormLabel>{translateUi(AGENT_PROFILE_FIELDS["overview/persona"].persona)}</FormLabel>
-              <FormControl>
-                <GroupedTextarea
-                  className="min-h-20"
-                  maxLength={ASSISTANT_AGENT_PERSONA_MAX}
-                  disabled={readOnly}
-                  placeholder={PERSONA_HINT}
-                  {...field}
-                />
-              </FormControl>
-              <FormDescription className="basis-full type-secondary text-text-tertiary">
-                {translateUi("Personality and tone only; it never changes what the agent may do.")}
-              </FormDescription>
-              <GroupedFooter>
-                <FormMessage />
-              </GroupedFooter>
-            </FormItem>
-          </GroupedRow>
-        )}
-      />
-    ),
-    voice_instructions: (
-      <FormField
-        control={form.control}
-        name="voice_instructions"
-        render={({ field }) => (
-          <GroupedRow
-            search={{
-              id: "profile-voice-instructions",
-              title: "Voice instructions",
-              breadcrumb: "Overview › Profile",
-              keywords: String(field.value ?? ""),
-            }}
-            asChild
-            className="grouped-field"
-          >
-            <FormItem>
-              <FormLabel>
-                {translateUi(AGENT_PROFILE_FIELDS["overview/voice"].voice_instructions)}
-              </FormLabel>
-              <FormControl>
-                <GroupedTextarea
-                  className="min-h-20"
-                  maxLength={ASSISTANT_AGENT_VOICE_INSTRUCTIONS_MAX}
-                  disabled={readOnly}
-                  placeholder={translateUi(
-                    "How to handle calls and use connected services (optional).",
-                  )}
-                  {...field}
-                />
-              </FormControl>
-              <FormDescription className="basis-full type-secondary text-text-tertiary">
-                {translateUi(
-                  "Guidance for this Bot across all voice clients and connected services. Applies to new calls using its existing permissions.",
-                )}
-              </FormDescription>
-              <GroupedFooter>
-                <FormMessage />
-              </GroupedFooter>
-            </FormItem>
-          </GroupedRow>
-        )}
-      />
-    ),
-  };
-  function render(section: ProfileSection) {
-    const keys = Object.keys(AGENT_PROFILE_FIELDS[section]) as (keyof AssistantAgentProfile)[];
-    return (
-      <section aria-label={translateUi("Profile")} className="space-y-3">
+    resetOptions: { keepDirtyValues: true },
+    values: { channel_checking_notice: agent.channel_checking_notice ?? false },
+  });
+  const save = form.handleSubmit(async (values) => {
+    setError(undefined);
+    try {
+      await update.mutateAsync({ id: agent.id, ...values });
+      form.reset(values, { keepDirtyValues: false });
+    } catch (cause) {
+      setError(errorMessage(cause, "Could not save. Try again."));
+    }
+  });
+  return container
+    ? createPortal(
         <Form {...form}>
           <form
-            aria-label={translateUi(AGENT_DETAILS_TITLES[section])}
-            noValidate
-            onSubmit={form.handleSubmit(save)}
+            aria-label={translateUi("Channel progress reply")}
+            onSubmit={save}
             className="space-y-3"
           >
-            {(section === "overview" ? ["identity", "behaviour"] : ["text"]).map(group => (
-              <GroupedList key={group} title={section === "overview" ? translateUi(group === "identity" ? "Identity" : "Behaviour") : undefined}
-                footer={error && group !== "behaviour" ? <p role="alert" className="text-destructive">{translateUi(error)}</p> : undefined}>
-                {Object.keys(AGENT_PROFILE_FIELDS[section]).filter(name => {
-                  if ((name === "name" && nyxbot) || (name === "model" && !advancedControls)) return false;
-                  if (name === "description") return nyxbot ? section === "overview/persona" : section === "overview" && group === "identity";
-                  return section !== "overview" || (group === "behaviour") === ["access_mode_override", "channel_checking_notice"].includes(name);
-                }).map(name => <span key={name} className="contents">{fields[name as keyof typeof fields]}</span>)}
-              </GroupedList>
-            ))}
-            {readOnly ? null : (
+            <GroupedList
+              title={translateUi("Channel progress reply")}
+              search={false}
+              footer={
+                error ? (
+                  <p role="alert" className="text-destructive">
+                    {translateUi(error)}
+                  </p>
+                ) : undefined
+              }
+            >
+              <FormField
+                control={form.control}
+                name="channel_checking_notice"
+                render={({ field }) => (
+                  <GroupedRow
+                    search={{
+                      id: "profile-channel_checking_notice",
+                      title: translateUi("Channel progress reply"),
+                      breadcrumb,
+                      keywords: field.value ? "On" : "Off",
+                    }}
+                    asChild
+                    className="grouped-field"
+                  >
+                    <FormItem>
+                      <div className="flex items-center justify-between gap-3">
+                        <FormLabel className="text-foreground">
+                          {translateUi("Channel progress reply")}
+                        </FormLabel>
+                        <FormControl>
+                          <Switch
+                            checked={field.value ?? false}
+                            onCheckedChange={field.onChange}
+                            disabled={readOnly}
+                          />
+                        </FormControl>
+                      </div>
+                      <FormDescription className="basis-full type-secondary text-text-tertiary">
+                        {translateUi(
+                          "Applies across this agent’s channels. When a turn has run for at least five seconds and external work has been observed, send a short progress reply; the completed answer follows in the same chat. Skill reads and tool discovery do not trigger it.",
+                        )}
+                      </FormDescription>
+                    </FormItem>
+                  </GroupedRow>
+                )}
+              />
+            </GroupedList>
+            {!readOnly ? (
               <GroupedFormActions
+                label={translateUi("Channel progress reply")}
+                dirty={form.formState.isDirty}
+                pending={update.isPending}
+                save={save}
+                discard={() => {
+                  form.reset(undefined, { keepDirtyValues: false });
+                  setError(undefined);
+                }}
                 changes={() =>
                   describeChanges(
                     form.formState.defaultValues,
                     form.getValues(),
-                    (
-                      [
-                        { key: "name", label: "Name" },
-                        { key: "display_name", label: "Display name" },
-                        { key: "description", label: "Role / description" },
-                        { key: "persona", label: "Persona" },
-                        { key: "voice_instructions", label: "Voice instructions" },
-                        { key: "channel_checking_notice", label: "Channel progress reply" },
-                        {
-                          key: "model",
-                          label: "Model",
-                          format: (value) =>
-                            models.data?.find((model) => model.id === value)
-                              ? modelDisplayName(models.data.find((model) => model.id === value)!)
-                              : String(value || "Default model"),
-                        },
-                        {
-                          key: "access_mode_override",
-                          label: "Access mode",
-                          format: labelValue(ACCESS_MODE_LABEL, "Workspace setting"),
-                        },
-                      ] satisfies ChangeField<keyof AssistantAgentProfile>[]
-                    ).filter((field) => keys.includes(field.key)),
+                    [
+                      {
+                        key: "channel_checking_notice",
+                        label: translateUi("Channel progress reply"),
+                      },
+                    ],
                   )
                 }
-                label={translateUi("profile")}
-                dirty={keys.some((key) => Boolean(dirtyFields[key]))}
-                pending={update.isPending}
-                saveLabel={translateUi("Save")}
-                save={form.handleSubmit(save)}
-                discard={() => {
-                  keys.forEach((key) => form.resetField(key));
-                  setError(undefined);
-                }}
               />
-            )}
+            ) : null}
           </form>
-        </Form>
-      </section>
-    );
-  }
-  return children(render);
+        </Form>,
+        container,
+      )
+    : null;
 }
 
-type GrantsSection = "services" | "machines" | "guests";
+function ApprovalSummary({ agent }: { readonly agent: AssistantAgent }) {
+  useUiTranslation();
+  const navigate = useContext(DrawerNavigationContext);
+  const workspace = useNyxBotSettings();
+  const mode = agent.access_mode_override ?? workspace.data?.access_mode;
+  return (
+    <GroupedDisclosure
+      onClick={() => void navigate?.("profile-access_mode_override")}
+    >
+      <span className="block">
+        {translateUi("Approval behavior")}:{" "}
+        {mode
+          ? ACCESS_MODE_LABEL[mode]
+          : workspace.isPending
+            ? translateUi("Loading…")
+            : translateUi("Unavailable")}
+        <span className="block type-secondary text-text-tertiary">
+          {agent.access_mode_override == null
+            ? translateUi("Source: workspace setting")
+            : translateUi("Source: agent override")}
+        </span>
+      </span>
+    </GroupedDisclosure>
+  );
+}
 
-/** One replacement payload and draft across the Access pages. */
-function GrantsEditor({
+function ReadOnlyGrants({ agent, requestMode }: { readonly agent: AssistantAgent; readonly requestMode?: "denied" | "routed_to_nyxbot" }) {
+  const cachedNodes = useNodes({ enabled: false }).data;
+  const target = useDrawerSearchTarget({ id: "agent-service-access", title: translateUi("Service and guest access"), breadcrumb: "Access" });
+  return (<section ref={target} tabIndex={-1} aria-label={translateUi("Access grants")}>
+                                  <GroupedList title={translateUi("Services")}>
+                                    {agent.services.map((id) => <GroupedRow key={id} title={id} accessory={agent.org_role === "admin" ? agent.guest_access[id] : undefined} />)}
+                                  </GroupedList>
+                                  {Boolean(agent.machines?.length) && <GroupedList title={translateUi("Machines")} footer={translateUi("Detailed workspace separation and per-machine capability settings are visible only to maintainers.")}>
+                                    {agent.machines?.map((id) => <GroupedRow key={id} title={cachedNodes?.find(node => node.id === id)?.name ?? id} />)}
+                                  </GroupedList>}
+                                  <section aria-label={translateUi("Access authority")} className="p-4 type-secondary">{accessAuthorityCopy(agent, requestMode)}</section>
+                                </section>);
+}
+
+function GrantsForm({
   agent,
   requestMode,
-  visited,
-  children,
 }: {
-  readonly visited: ReadonlySet<AgentDetailsSection>;
   readonly agent: AssistantAgent;
   readonly requestMode?: "denied" | "routed_to_nyxbot";
-  readonly children: (render: (section: GrantsSection) => ReactNode) => ReactNode;
 }) {
   useUiTranslation();
+  const navigate = useContext(DrawerNavigationContext);
+  const searchTarget = useDrawerSearchTarget({ id: "agent-service-access", title: translateUi("Service and guest access"), breadcrumb: "Access", keywords: "permissions guest service actions" });
   const orgChannels = useFeature(FEATURE_FLAG.ORG_SPECIALIST_CHANNELS);
   const canManageGuests =
     agent.owner_kind !== "org" || (orgChannels && agent.org_role === "admin");
-  const readiness = useGuestReadiness(agent.id, visited.has("grants/services") && agent.owner_kind !== "org" && !agent.share_role && agent.can_maintain !== false);
+  const readiness = useGuestReadiness(agent.id, agent.owner_kind !== "org" && !agent.share_role && agent.can_maintain !== false);
   const grants = useSetNyxBotAgentGrants();
-  const inventory = useKeys({ enabled: visited.has("grants/services") });
-  const nodes = useNodes({ enabled: visited.has("grants/machines") });
-  const logins = useSavedLogins("all", visited.has("grants/machines"));
+  const inventory = useKeys();
+  const nodes = useNodes();
+  const logins = useSavedLogins("all");
   const serviceName = (id: string) => { const key = inventory.data?.find((key) => key.id === id || key.slug === id); return key?.name || key?.label || id; };
   const readOnly = agent.status === "destroyed" || agent.can_maintain === false;
+  const machineAccess = useMachineAccess(agent.id, !readOnly);
+  const machineEditing = useFeature(FEATURE_FLAG.MACHINE_CAPABILITIES);
+  const machineContexts = useFeature(FEATURE_FLAG.MACHINE_CONTEXTS);
+  const canReviewMachines = machineEditing || machineContexts || Boolean(machineAccess.data?.length || machineAccess.error);
   const form = useAppForm<AssistantAgentGrants>({
     resolver: zodResolver(assistantAgentGrantsSchema),
     resetOptions: { keepDirtyValues: true },
@@ -1338,18 +1333,16 @@ function GrantsEditor({
     }
   }
 
-  function render(section: GrantsSection) {
-    const keys: (keyof AssistantAgentGrants)[] = section === "services" ? ["services", "account_read"] : section === "machines" ? ["machines", "logins"] : ["guest_access"];
-    return (
-    <section id={`${GRANTS_SECTION_ID}-${section}`} aria-label={translateUi(section === "services" ? "Grants" : section === "machines" ? "Machine assignments" : "Guest access")} className="space-y-3">
+  return (
+    <section ref={searchTarget} id={GRANTS_SECTION_ID} aria-label={translateUi("Access grants")} className="space-y-3">
       <Form {...form}>
         <form
-          aria-label={translateUi(section === "services" ? "Grants" : section === "machines" ? "Machine assignments" : "Guest access")}
+          aria-label={translateUi("Access grants")}
           noValidate
           onSubmit={form.handleSubmit(save)}
           className="space-y-3"
         >
-          {section === "services" && <FormField
+          <FormField
             control={form.control}
             name="services"
             render={({ field }) => (
@@ -1375,8 +1368,8 @@ function GrantsEditor({
                 />
               </FormItem>
             )}
-          />}
-          {section === "machines" && (
+          />
+          {(
             ["machines", ...(agent.owner_kind === "org" ? [] : ["logins"])] as (
               | "machines"
               | "logins"
@@ -1396,12 +1389,13 @@ function GrantsEditor({
                     value={field.value ?? []}
                     onChange={field.onChange}
                     disabled={readOnly}
+                    footer={kind === "machines" ? <div className="space-y-2"><p>{translateUi(dirtyFields.machines ? "Save machine assignments first, then review workspace separation and capabilities below." : "Save machine assignments, then review workspace separation and allowed capabilities. Selecting a machine does not by itself make every tool available.")}</p>{navigate && !readOnly && canReviewMachines ? <button type="button" className="type-button underline underline-offset-4" onClick={() => void navigate("agent-machine-access")}>{translateUi("Review machine access")}</button> : null}</div> : <div className="space-y-2"><p>{translateUi("Saved logins work only in Secure browser on assigned machines, never Developer browser. On separated machines, also allow each login under Machine access below.")}</p><Link to="/assistant/machines" search={{ tab: "logins" }}>{translateUi("Manage saved logins")}</Link></div>}
                   />
                 </FormItem>
               )}
             />
           ))}
-          {section === "guests" && services.length && canManageGuests ? (
+          {services.length && canManageGuests ? (
             <FormField
               control={form.control}
               name="guest_access"
@@ -1418,7 +1412,7 @@ function GrantsEditor({
               )}
             />
           ) : null}
-          {section === "services" && agent.owner_kind !== "org" ? (
+          {agent.owner_kind !== "org" ? (
             <FormField
               control={form.control}
               name="account_read"
@@ -1435,7 +1429,7 @@ function GrantsEditor({
                       </>
                     }
                   >
-                    <GroupedRow search={{ id: "account-read", title: "Read my account", breadcrumb: "Access › Account", keywords: field.value ? "On" : "Off" }}>
+                    <GroupedRow search={{ id: "account-read", title: translateUi("Read my account"), breadcrumb: translateUi("Access") + " › " + translateUi("Account"), keywords: field.value ? "On" : "Off" }}>
                       <div className="mr-auto">
                         <FormLabel className="text-foreground">{translateUi("Read my account")}</FormLabel>
                       </div>
@@ -1454,27 +1448,25 @@ function GrantsEditor({
           ) : null}
           {readOnly ? null : (
             <GroupedFormActions
-          changes={() => [...describeChanges(form.formState.defaultValues, form.getValues(), ([{ key: "services", label: "Services", list: (value) => changeList(value).map(serviceName) }, { key: "machines", label: "Machines", list: (value) => changeList(value).map((id) => nodes.data?.find((node) => node.id === id)?.name ?? id) }, { key: "logins", label: "Saved logins", list: (value) => changeList(value).map((id) => logins.data?.find((login) => login.id === id)?.label ?? id) }, { key: "account_read", label: "Read my account" }] satisfies ChangeField<keyof AssistantAgentGrants>[]).filter(field => keys.includes(field.key))), ...(section === "guests" ? recordChanges(form.formState.defaultValues?.guest_access, form.getValues("guest_access"), (key) => `Guest access · ${serviceName(key)}`, labelValue(GUEST_ACCESS_LABEL, "Use but not change or delete")) : [])]}
+          changes={() => [...describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "services", label: translateUi("Services"), list: (value) => changeList(value).map(serviceName) }, { key: "machines", label: translateUi("Machines"), list: (value) => changeList(value).map((id) => nodes.data?.find((node) => node.id === id)?.name ?? id) }, { key: "logins", label: translateUi("Saved logins"), list: (value) => changeList(value).map((id) => logins.data?.find((login) => login.id === id)?.label ?? id) }, { key: "account_read", label: translateUi("Read my account") }]), ...recordChanges(form.formState.defaultValues?.guest_access, form.getValues("guest_access"), (key) => `${translateUi("Guest access")} · ${serviceName(key)}`, labelValue(GUEST_ACCESS_LABEL, translateUi("Use but not change or delete")))]}
               label={translateUi("grants")}
-              dirty={keys.some(key => Boolean(dirtyFields[key]))}
+              dirty={form.formState.isDirty}
               pending={grants.isPending}
               saveLabel={translateUi("Save grants")}
               save={form.handleSubmit(save)}
               discard={() => {
-                keys.forEach(key => form.resetField(key));
+                form.reset(undefined, { keepDirtyValues: false });
                 setError(undefined);
               }}
             />
           )}
         </form>
       </Form>
-      {section === "guests" && agent.owner_kind === "org" && canManageGuests && !readOnly ? (
+      {agent.owner_kind === "org" && canManageGuests && !readOnly ? (
         <OrgGuestGrantsAdoption agentId={agent.id} disabled={form.formState.isDirty || grants.isPending} />
       ) : null}
     </section>
   );
-  }
-  return children(render);
 }
 
 const GUEST_ACCESS_LABEL: Record<AssistantGuestAccess, string> = {
@@ -1502,7 +1494,6 @@ function GuestAccessList({
   readonly footer?: React.ReactNode;
 }) {
   useUiTranslation();
-  const visible = useCappedItems(services, 3);
   return (
     <GroupedList
       title={translateUi("What others in its chats may do")}
@@ -1512,10 +1503,10 @@ function GuestAccessList({
       }
     >
       <div role="list" aria-label={translateUi("Guest access")}>
-        {visible.items.map((slug) => {
+        {services.map((slug) => {
           const id = `guest-access-${slug}`;
           return (
-            <GroupedRow key={slug} role="listitem" search={{ id: `guest-${slug}`, title: slug, breadcrumb: "Access › Guest access", keywords: GUEST_ACCESS_LABEL[value[slug] ?? "use"] }}>
+            <GroupedRow key={slug} role="listitem" search={{ id: `guest-${slug}`, title: slug, breadcrumb: translateUi("Access") + " › " + translateUi("Guest access"), keywords: GUEST_ACCESS_LABEL[value[slug] ?? "use"] }}>
               <Label
                 htmlFor={id}
                 className="min-w-0 flex-1 break-words text-foreground"
@@ -1546,7 +1537,6 @@ function GuestAccessList({
           );
         })}
       </div>
-      {visible.remaining > 0 && <GroupedRow asChild interactive><button type="button" onClick={visible.showAll}>{translateUi("Show all")}</button></GroupedRow>}
     </GroupedList>
   );
 }
@@ -1559,7 +1549,6 @@ function MemoryList({
   readonly memory: readonly AssistantAgentMemoryNote[];
 }) {
   useUiTranslation();
-  const visible = useCappedItems(memory);
   const forget = useForgetNyxBotMemory();
   const [error, setError] = useState<string>();
   const name = agentTitle(agent);
@@ -1595,6 +1584,7 @@ function MemoryList({
 
   return (
     <section aria-label={translateUi("Agent memory")} className="space-y-6">
+      <p className="px-4 type-secondary text-text-tertiary">{translateUi("Memory keeps facts and preferences across chats. Use Instructions for working behavior and Skills for reusable procedures.")}</p>
       {agent.status !== "destroyed" ? (
         <form
           aria-label={
@@ -1629,7 +1619,7 @@ function MemoryList({
               </>
             }
           >
-            <GroupedRow search={{ id: "memory-note", title: editing ? "Edit note" : "Add a note", breadcrumb: "Memory", keywords: memoryForm.watch("text") }} className="grouped-field">
+            <GroupedRow search={{ id: "memory-note", title: translateUi(editing ? "Edit note" : "Add a note"), breadcrumb: "Memory", keywords: memoryForm.watch("text") }} className="grouped-field">
               <Label
                 htmlFor="shared-memory-note"
               >
@@ -1652,7 +1642,7 @@ function MemoryList({
             </GroupedRow>
           </GroupedList>
           <GroupedFormActions
-            changes={() => describeChanges(memoryForm.formState.defaultValues, memoryForm.getValues(), [{ key: "text", label: "Note" }])}
+            changes={() => describeChanges(memoryForm.formState.defaultValues, memoryForm.getValues(), [{ key: "text", label: translateUi("Note") }])}
             label={translateUi("memory note")}
             dirty={memoryForm.formState.isDirty}
             pending={remember.isPending}
@@ -1690,7 +1680,7 @@ function MemoryList({
           }
         >
           <div role="list" aria-label={translateUi("{{value1}} memory", { value1: name })}>
-            {visible.items.map((note) => (
+            {memory.map((note) => (
               <GroupedRow search={{ id: `memory-${note.id}`, title: note.text, breadcrumb: "Memory" }} key={note.id} role="listitem" className="items-start">
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <p className="whitespace-pre-wrap break-words text-14 text-foreground">
@@ -1723,7 +1713,6 @@ function MemoryList({
               </GroupedRow>
             ))}
           </div>
-          {visible.remaining > 0 && <GroupedRow asChild interactive><button type="button" onClick={visible.showAll}>{translateUi("Show all")}</button></GroupedRow>}
         </GroupedList>
       ) : (
         <GroupedList
@@ -1788,7 +1777,7 @@ function Lifecycle({
           : translateUi("Stops its work, revokes its access and disconnects its channel bots. Its threads stay readable.")
       }
     >
-      <GroupedRow search={{ id: "lifecycle", title: destroyed ? "Delete permanently" : "Destroy", breadcrumb: "Overview" }} asChild interactive className="text-destructive">
+      <GroupedRow search={{ id: "lifecycle", title: translateUi(destroyed ? "Delete permanently" : "Destroy"), breadcrumb: "Overview" }} asChild interactive className="text-destructive">
         <button
           type="button"
           onClick={() => {

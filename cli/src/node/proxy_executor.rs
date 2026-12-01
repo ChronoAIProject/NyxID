@@ -57,6 +57,30 @@ const STREAMING_CONTENT_TYPES: &[&str] = &[
 /// Threshold above which responses are streamed rather than buffered (256 KB).
 const STREAM_SIZE_THRESHOLD: u64 = 256 * 1024;
 
+async fn verify_proxy_request(
+    request: &serde_json::Value,
+    signing_secret: Option<&str>,
+    replay_guard: &tokio::sync::Mutex<ReplayGuard>,
+) -> std::result::Result<(), &'static str> {
+    let secret = signing_secret
+        .filter(|key| key.len() == 64)
+        .ok_or("Node HTTP proxy requires a configured signing secret")?;
+    let (Some(timestamp), Some(nonce), Some(signature)) = (
+        request["timestamp"].as_str(),
+        request["nonce"].as_str().filter(|nonce| !nonce.is_empty()),
+        request["signature"].as_str(),
+    ) else {
+        return Err("Node HTTP proxy requires a signed request");
+    };
+    if !signing::verify_request_signature(request, secret, signature) {
+        return Err("HMAC signature verification failed");
+    }
+    if !replay_guard.lock().await.check(timestamp, nonce) {
+        return Err("Request rejected: replay or expired timestamp");
+    }
+    Ok(())
+}
+
 /// Execute a proxy request and return the WS response message(s).
 ///
 /// For non-streaming responses, returns a single `proxy_response` JSON string.
@@ -199,8 +223,11 @@ async fn execute_proxy_request_inner(
     }
     if upload.is_none()
         && (target_selected || request.get("signature_version").is_some())
-        && (request["signature_version"].as_u64() != Some(2)
-            || signing_secret.is_none()
+        && (!(if target_selected {
+            request["signature_version"].as_u64() == Some(2)
+        } else {
+            request["signature_version"].as_u64() == Some(3)
+        }) || signing_secret.is_none()
             || request["signature"].as_str().is_none())
     {
         metrics.record_error();
@@ -208,7 +235,11 @@ async fn execute_proxy_request_inner(
             tx,
             proxy_error_response(
                 request_id,
-                "Target-selected requests require HTTP signature v2",
+                if target_selected {
+                    "Target-selected requests require HTTP signature v2"
+                } else {
+                    "Ordinary versioned requests require HTTP signature v3"
+                },
                 403,
                 false,
             ),
@@ -216,59 +247,25 @@ async fn execute_proxy_request_inner(
         .await;
         return;
     }
-    // 1. Verify HMAC signature if signing is enabled
-    if let Some(secret) = signing_secret {
-        let timestamp = request["timestamp"].as_str();
-        let nonce = request["nonce"].as_str();
-        let signature = request["signature"].as_str();
-
-        if timestamp.is_some() || nonce.is_some() || signature.is_some() {
-            let Some(signature) = signature else {
-                metrics.record_error();
-                let _ = send_ws_message(
-                    tx,
-                    proxy_error_response(request_id, "Missing HMAC signature", 403, false),
-                )
-                .await;
-                return;
-            };
-
-            if !signing::verify_request_signature(request, secret, signature) {
-                metrics.record_error();
-                let _ = send_ws_message(
-                    tx,
-                    proxy_error_response(
-                        request_id,
-                        "HMAC signature verification failed",
-                        403,
-                        false,
-                    ),
-                )
-                .await;
-                return;
-            }
-
-            // Replay protection
-            let timestamp = timestamp.unwrap_or("");
-            let nonce = nonce.unwrap_or("");
-            let mut guard = replay_guard.lock().await;
-            if !guard.check(timestamp, nonce) {
-                metrics.record_error();
-                let _ = send_ws_message(
-                    tx,
-                    proxy_error_response(
-                        request_id,
-                        "Request rejected: replay or expired timestamp",
-                        403,
-                        false,
-                    ),
-                )
-                .await;
-                return;
-            }
-        }
+    // Streaming uploads arrive with a separately verified opening and body.
+    if upload.is_none()
+        && let Err(message) = verify_proxy_request(request, signing_secret, replay_guard).await
+    {
+        metrics.record_error();
+        let _ = send_ws_message(tx, proxy_error_response(request_id, message, 403, false)).await;
+        return;
     }
 
+    if !credentials.permits_destination(
+        service_slug,
+        base_url,
+        request["path"].as_str().unwrap_or("/"),
+        false,
+    ) {
+        metrics.record_error();
+        let _ = send_ws_message(tx, destination_refusal(request_id)).await;
+        return;
+    }
     // 2. Look up credentials for this service
     let cred = match credentials.get(service_slug) {
         Some(c) => c,
@@ -302,9 +299,21 @@ async fn execute_proxy_request_inner(
         .await;
         return;
     }
+    let fixed_transfer = request["target_id"].as_str() == Some("nyxid:zoho-lark-transfer");
+    let zoho_transfer = fixed_transfer && is_zoho_transfer_read(request, base_url);
+    if fixed_transfer && !zoho_transfer && !is_lark_transfer_request(request, base_url) {
+        metrics.record_error();
+        let _ = send_ws_message(tx, destination_refusal(request_id)).await;
+        return;
+    }
     if target_selected
         && !cred.header().is_some_and(|(name, value)| {
-            name.eq_ignore_ascii_case("Authorization") && value.starts_with("Bearer ")
+            name.eq_ignore_ascii_case("Authorization")
+                && if zoho_transfer {
+                    value.starts_with("Zoho-oauthtoken ")
+                } else {
+                    value.starts_with("Bearer ")
+                }
         })
     {
         metrics.record_error();
@@ -353,9 +362,9 @@ async fn execute_proxy_request_inner(
     };
 
     let normalized_path = if path.starts_with('/') {
-        path.to_string()
+        nyxid_service_adapters::SecretText::from(path)
     } else {
-        format!("/{path}")
+        nyxid_service_adapters::SecretText::concat(&["/", path])
     };
 
     if let Some(key) = cred.ifttt_key() {
@@ -386,19 +395,21 @@ async fn execute_proxy_request_inner(
             },
             None => None,
         };
-        let ifttt_headers = request["headers"]
-            .as_object()
-            .map(|headers| {
-                headers
-                    .iter()
-                    .filter_map(|(name, value)| {
-                        value
-                            .as_str()
-                            .map(|value| (name.clone(), value.to_string()))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let ifttt_headers = zeroize::Zeroizing::new(
+            request["headers"]
+                .as_object()
+                .map(|headers| {
+                    headers
+                        .iter()
+                        .filter_map(|(name, value)| {
+                            value
+                                .as_str()
+                                .map(|value| (name.clone(), value.to_string()))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        );
         match ifttt_client
             .forward(
                 effective_base_url,
@@ -446,29 +457,26 @@ async fn execute_proxy_request_inner(
         return;
     }
 
-    // Path-prefix injection: prepend /{prefix}{credential} to the URL path
-    let final_path = if let Some((prefix, credential)) = cred.path_prefix() {
-        format!("/{prefix}{credential}{normalized_path}")
-    } else {
-        normalized_path
-    };
+    let url = credential_url(
+        effective_base_url.trim_end_matches('/'),
+        &normalized_path,
+        query,
+        cred,
+    );
 
-    let mut url = format!("{}{}", effective_base_url.trim_end_matches('/'), final_path);
-    if let Some(q) = query
-        && !q.is_empty()
-    {
-        url = format!("{url}?{q}");
+    if !credentials.permits_wire_url(service_slug, &url, false) {
+        metrics.record_error();
+        let _ = send_ws_message(tx, destination_refusal(request_id)).await;
+        return;
     }
-
-    // Handle query_param injection by appending to URL
-    if let Some((param_name, param_value)) = cred.query_param() {
-        url = append_query_param(&url, param_name, param_value);
-    }
-
     let method = reqwest::Method::from_bytes(method_str.as_bytes()).unwrap_or(reqwest::Method::GET);
     let destination_client;
     let http_client = if target_selected || upload.as_ref().is_some_and(|upload| upload.git()) {
-        destination_client = match target_http_client() {
+        destination_client = match target_http_client(
+            fixed_transfer
+                && method_str == "POST"
+                && path == "/open-apis/drive/v1/files/upload_all",
+        ) {
             Ok(client) => client,
             Err(error) => {
                 let _ = send_ws_message(
@@ -488,7 +496,7 @@ async fn execute_proxy_request_inner(
     } else {
         http_client
     };
-    let mut req_builder = http_client.request(method.clone(), &url);
+    let mut req_builder = http_client.request(method.clone(), url.as_str());
 
     // 4. Collect forwarded headers. We accumulate them in `forwarded_headers`
     //    as well as applying them to the builder so SigV4 can sign over the
@@ -501,9 +509,12 @@ async fn execute_proxy_request_inner(
     //    keeping caller values would produce duplicate headers on the
     //    wire (Codex review BLOCKER 8).
     let is_aws_sigv4 = cred.aws_sigv4_credential().is_some();
-    let mut forwarded_headers: Vec<(String, String)> = Vec::new();
+    let mut forwarded_headers = zeroize::Zeroizing::new(Vec::new());
     if let Some(headers) = request["headers"].as_object() {
         for (name, value) in headers {
+            if name.eq_ignore_ascii_case("host") {
+                continue;
+            }
             if let Some(v) = value.as_str() {
                 if is_aws_sigv4 {
                     let lower = name.to_ascii_lowercase();
@@ -518,7 +529,9 @@ async fn execute_proxy_request_inner(
                     }
                 }
                 req_builder = with_sensitive_header(req_builder, name, v);
-                forwarded_headers.push((name.clone(), v.to_string()));
+                if is_aws_sigv4 {
+                    forwarded_headers.push((name.clone(), v.to_string()));
+                }
             }
         }
     }
@@ -613,10 +626,51 @@ async fn execute_proxy_request_inner(
     }
 
     // 7. Execute request
-    match req_builder.send().await {
-        Ok(response) => {
+    let binding = credentials.destination_binding(service_slug).cloned();
+    match REDIRECT_BINDING.scope(binding, req_builder.send()).await {
+        Ok(mut response) => {
+            if nyxid_service_adapters::response_location::HEADERS
+                .iter()
+                .any(|name| response.headers().contains_key(*name))
+            {
+                let initial = reqwest::Url::parse(&url).ok();
+                let url_credential = cred
+                    .path_prefix()
+                    .or_else(|| cred.query_param())
+                    .map(|(_, v)| v);
+                for name in nyxid_service_adapters::response_location::HEADERS {
+                    let safe = response.headers().get_all(name).iter().all(|value| {
+                        let Ok(reference) = value.to_str() else {
+                            return false;
+                        };
+                        // reqwest may have followed a redirect. Forward the reference only
+                        // if it has the same meaning at both ends of that redirect chain.
+                        initial.as_ref().is_some_and(|initial| {
+                            initial.join(reference).ok().is_some_and(|destination| {
+                                let external_download = name == "location"
+                                    && response.status().is_redirection()
+                                    && destination.origin() != initial.origin()
+                                    && destination.origin() != response.url().origin();
+                                let same_service = !base_url.is_empty()
+                                    && initial.origin() == response.url().origin();
+                                (external_download || same_service)
+                                    && response.url().join(reference).ok().as_ref()
+                                        == Some(&destination)
+                            })
+                        }) && !url_credential.is_some_and(|credential| {
+                            nyxid_service_adapters::response_location::carries_credential(
+                                reference, credential,
+                            )
+                        })
+                    });
+                    if !safe {
+                        response.headers_mut().remove(name);
+                    }
+                }
+            }
             let status = response.status().as_u16();
-            let is_streaming = streamed_request || should_stream_response(&response, status);
+            let is_streaming =
+                fixed_transfer || streamed_request || should_stream_response(&response, status);
 
             if is_streaming {
                 stream_proxy_response(
@@ -674,34 +728,150 @@ async fn execute_proxy_request_inner(
     }
 }
 
+fn is_zoho_transfer_read(request: &serde_json::Value, origin: &str) -> bool {
+    if !matches!(
+        origin,
+        "https://mail.zoho.com"
+            | "https://mail.zoho.eu"
+            | "https://mail.zoho.in"
+            | "https://mail.zoho.com.au"
+            | "https://mail.zoho.jp"
+            | "https://mail.zohocloud.ca"
+            | "https://mail.zoho.sa"
+            | "https://mail.zoho.com.cn"
+    ) || request["method"].as_str() != Some("GET")
+        || !request["query"].is_null()
+    {
+        return false;
+    }
+    let Some(path) = request["path"].as_str() else {
+        return false;
+    };
+    let segments: Vec<&str> = path.split('/').collect();
+    let id = |segment: &str| {
+        segment
+            .parse::<u64>()
+            .is_ok_and(|value| value > 0 && value.to_string() == segment)
+    };
+    match segments.as_slice() {
+        [
+            "",
+            "api",
+            "accounts",
+            account,
+            "folders",
+            folder,
+            "messages",
+            message,
+            "attachmentinfo",
+        ] => [account, folder, message]
+            .into_iter()
+            .all(|segment| id(segment)),
+        [
+            "",
+            "api",
+            "accounts",
+            account,
+            "folders",
+            folder,
+            "messages",
+            message,
+            "attachments",
+            attachment,
+        ] => [account, folder, message, attachment]
+            .into_iter()
+            .all(|segment| id(segment)),
+        _ => false,
+    }
+}
+
+fn is_lark_transfer_request(request: &serde_json::Value, origin: &str) -> bool {
+    origin == "https://open.larksuite.com"
+        && match (request["method"].as_str(), request["path"].as_str()) {
+            (Some("GET"), Some("/open-apis/drive/v1/files")) => true,
+            (
+                Some("POST"),
+                Some(
+                    "/open-apis/drive/v1/files/upload_prepare"
+                    | "/open-apis/drive/v1/files/upload_all",
+                ),
+            ) => request["query"].is_null(),
+            _ => false,
+        }
+}
+
 #[cfg(any(test, feature = "node-proxy-test"))]
 tokio::task_local! { pub static TARGET_HTTP_CLIENT_BUILDER: std::sync::Arc<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>; }
 
-fn target_http_client() -> std::result::Result<Client, String> {
+fn target_http_client(fixed_upload: bool) -> std::result::Result<Client, String> {
     #[cfg(any(test, feature = "node-proxy-test"))]
     if let Ok(builder) = TARGET_HTTP_CLIENT_BUILDER.try_with(|build| build()) {
-        return Ok(build_target_http_client(builder));
+        return build_target_http_client(builder, fixed_upload).map_err(|e| e.to_string());
+    }
+    if fixed_upload {
+        return crate::tls::client_builder()
+            .map_err(|e| e.to_string())
+            .and_then(|builder| {
+                build_target_http_client(builder, true).map_err(|e| e.to_string())
+            });
     }
     static CLIENT: std::sync::LazyLock<std::result::Result<Client, String>> =
         std::sync::LazyLock::new(|| {
             crate::tls::client_builder()
-                .map(build_target_http_client)
                 .map_err(|e| e.to_string())
+                .and_then(|builder| {
+                    build_target_http_client(builder, false).map_err(|e| e.to_string())
+                })
         });
     CLIENT.clone()
 }
 
-fn build_target_http_client(builder: reqwest::ClientBuilder) -> Client {
+fn build_target_http_client(
+    builder: reqwest::ClientBuilder,
+    fixed_upload: bool,
+) -> std::result::Result<Client, reqwest::Error> {
+    let builder = if fixed_upload {
+        builder
+            .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(0)
+    } else {
+        builder
+    };
     builder
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(10))
         .pool_idle_timeout(std::time::Duration::from_secs(90))
         .build()
-        .expect("target HTTP client")
+}
+
+// reqwest evaluates its client-wide redirect policy while polling the individual request.
+tokio::task_local! { static REDIRECT_BINDING: Option<super::destination::DestinationBinding>; }
+
+fn node_redirect(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
+    let next = attempt.url();
+    let same_origin = attempt
+        .previous()
+        .first()
+        .is_some_and(|initial| initial.origin() == next.origin());
+    let approved = REDIRECT_BINDING
+        .try_with(|binding| {
+            binding
+                .as_ref()
+                .is_none_or(|binding| binding.permits_url(next.clone(), false))
+        })
+        .unwrap_or(false);
+    if !same_origin || !approved || !next.username().is_empty() || next.password().is_some() {
+        attempt.stop()
+    } else if attempt.previous().len() > 10 {
+        attempt.error("Too many redirects")
+    } else {
+        attempt.follow()
+    }
 }
 
 pub fn build_http_client() -> Result<Client> {
     Ok(crate::tls::client_builder()?
+        .redirect(reqwest::redirect::Policy::custom(node_redirect))
         .connect_timeout(std::time::Duration::from_secs(10))
         .pool_idle_timeout(std::time::Duration::from_secs(90))
         .build()?)
@@ -855,6 +1025,16 @@ fn proxy_error_response(request_id: &str, error: &str, status: u16, retryable: b
 /// failure (e.g. a locally-missing credential) from generic node/proxy
 /// errors without string-matching. Older backends that don't know
 /// about the tag simply ignore the extra field.
+pub(super) fn destination_refusal(request_id: &str) -> String {
+    proxy_error_response_with_reason(
+        request_id,
+        "Destination refused by node credential binding",
+        403,
+        false,
+        Some("node_credential_destination_mismatch"),
+    )
+}
+
 fn proxy_error_response_with_reason(
     request_id: &str,
     error: &str,
@@ -880,11 +1060,65 @@ fn proxy_error_response_with_reason(
     payload.to_string()
 }
 
-pub fn append_query_param(url: &str, param_name: &str, param_value: &str) -> String {
-    let separator = if url.contains('?') { "&" } else { "?" };
-    let encoded_name = urlencoding::encode(param_name);
-    let encoded_value = urlencoding::encode(param_value);
-    format!("{url}{separator}{encoded_name}={encoded_value}")
+pub(super) fn credential_url(
+    base: &str,
+    normalized_path: &str,
+    query: Option<&str>,
+    credential: &super::credential_store::ServiceCredential,
+) -> nyxid_service_adapters::SecretText {
+    let (separator, prefix, secret) = credential
+        .path_prefix()
+        .map_or(("", "", ""), |(prefix, value)| ("/", prefix, value));
+    let query = query.filter(|q| !q.is_empty());
+    let url = nyxid_service_adapters::SecretText::concat(&[
+        base,
+        separator,
+        prefix,
+        secret,
+        normalized_path,
+        if query.is_some() { "?" } else { "" },
+        query.unwrap_or_default(),
+    ]);
+    match credential.query_param() {
+        Some((name, value)) => append_query_param(&url, name, value),
+        None => url,
+    }
+}
+
+pub fn append_query_param(
+    url: &str,
+    param_name: &str,
+    param_value: &str,
+) -> nyxid_service_adapters::SecretText {
+    nyxid_service_adapters::SecretText::with_query_param(url, param_name, param_value)
+}
+
+#[cfg(test)]
+pub(super) const TEST_SIGNING_SECRET: &str =
+    "3737373737373737373737373737373737373737373737373737373737373737";
+
+#[cfg(test)]
+pub(super) fn signed_test_request(request: &serde_json::Value) -> serde_json::Value {
+    signed_test_request_at(request, chrono::Utc::now())
+}
+
+#[cfg(test)]
+fn signed_test_request_at(
+    request: &serde_json::Value,
+    timestamp: chrono::DateTime<chrono::Utc>,
+) -> serde_json::Value {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut request = request.clone();
+    request["timestamp"] = timestamp.to_rfc3339().into();
+    request["nonce"] = uuid::Uuid::new_v4().to_string().into();
+    let message = ["timestamp", "nonce", "method", "path", "query", "body"]
+        .map(|name| request[name].as_str().unwrap_or_default())
+        .join("\n");
+    let mut mac = Hmac::<Sha256>::new_from_slice(&[0x37; 32]).unwrap();
+    mac.update(message.as_bytes());
+    request["signature"] = hex::encode(mac.finalize().into_bytes()).into();
+    request
 }
 
 #[cfg(test)]
@@ -940,16 +1174,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn release_contract_proxy_requires_authentication_before_credential_lookup() {
+        use super::super::{config::NodeConfig, secret_backend::SecretBackend};
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let backend = SecretBackend::new("file", "node", dir.path()).unwrap();
+        let config: NodeConfig = serde_json::from_value(serde_json::json!({
+            "server":{"url":"ws://localhost"}, "node":{"id":"node","auth_token_encrypted":""}
+        }))
+        .unwrap();
+        let credentials = CredentialStore::from_config_with_backend(&config, &backend).unwrap();
+        let request = serde_json::json!({"request_id":"test","service_slug":"unconfigured"});
+        let (tx, mut rx) = mpsc::channel(1);
+        let signed = signed_test_request(&request);
+        let mut tampered = signed.clone();
+        tampered["path"] = "/different".into();
+        let mut empty_nonce = signed.clone();
+        empty_nonce["nonce"] = "".into();
+        let expired =
+            signed_test_request_at(&request, chrono::Utc::now() - chrono::Duration::hours(1));
+        let replay = tokio::sync::Mutex::new(ReplayGuard::new());
+        let key = Some(TEST_SIGNING_SECRET);
+        let no_key = "Node HTTP proxy requires a configured signing secret";
+        let unsigned = "Node HTTP proxy requires a signed request";
+        let bad_mac = "HMAC signature verification failed";
+        let stale = "Request rejected: replay or expired timestamp";
+        for (frame, local_secret, status, message) in [
+            (&request, key, 403, unsigned),
+            (&request, None, 403, no_key),
+            (&signed, None, 403, no_key),
+            (&signed, Some("short"), 403, no_key),
+            (&empty_nonce, key, 403, unsigned),
+            (&tampered, key, 403, bad_mac),
+            (&expired, key, 403, stale),
+            (
+                &signed,
+                key,
+                502,
+                "No credentials configured for service 'unconfigured'",
+            ),
+            (&signed, key, 403, stale),
+        ] {
+            execute_proxy_request(
+                frame,
+                &credentials,
+                local_secret,
+                &replay,
+                &NodeMetrics::new(),
+                &tx,
+                false,
+                &build_http_client().unwrap(),
+            )
+            .await;
+            let NodeWsMessage::Text(frame) = rx.recv().await.unwrap() else {
+                panic!("expected response");
+            };
+            let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(frame["type"], "proxy_error");
+            assert_eq!(frame["request_id"], "test");
+            assert_eq!(frame["status"], status);
+            assert_eq!(frame["error"], message);
+            assert_eq!(frame["retryable"], status == 502);
+        }
+    }
+
+    #[tokio::test]
     async fn node_endpoint_2126_server_target_wins_over_stale_local_target() {
         use super::super::{config::NodeConfig, secret_backend::SecretBackend};
         use super::*;
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
-            matchers::{header, method, path},
+            matchers::{method, path},
         };
         let old = MockServer::start().await;
         let new = MockServer::start().await;
-        let secret = uuid::Uuid::new_v4().to_string();
         Mock::given(method("GET"))
             .and(path("/health"))
             .respond_with(ResponseTemplate::new(200))
@@ -958,7 +1256,6 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/health"))
-            .and(header("Authorization", secret.as_str()))
             .respond_with(ResponseTemplate::new(200))
             .expect(1)
             .mount(&new)
@@ -970,21 +1267,15 @@ mod tests {
         }))
         .unwrap();
         config
-            .add_header_credential_via(
-                "monitor",
-                "Authorization",
-                &secret,
-                Some(&old.uri()),
-                &backend,
-            )
+            .set_no_auth_via("monitor", Some(&old.uri()), &backend)
             .unwrap();
         let credentials = CredentialStore::from_config_with_backend(&config, &backend).unwrap();
         let request = serde_json::json!({"request_id":uuid::Uuid::new_v4().to_string(), "service_slug":"monitor", "base_url":new.uri(), "method":"GET", "path":"/health", "headers":{}});
         let (tx, mut rx) = mpsc::channel(8);
         execute_proxy_request(
-            &request,
+            &signed_test_request(&request),
             &credentials,
-            None,
+            Some(TEST_SIGNING_SECRET),
             &tokio::sync::Mutex::new(ReplayGuard::new()),
             &NodeMetrics::new(),
             &tx,
@@ -997,6 +1288,102 @@ mod tests {
         };
         let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
         assert_eq!(frame["status"], 200);
+    }
+
+    #[tokio::test]
+    async fn destination_binding_checks_legacy_frames_and_stops_redirects() {
+        use super::super::{config::NodeConfig, secret_backend::SecretBackend};
+        use super::*;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method, path},
+        };
+
+        let allowed = MockServer::start().await;
+        let other = MockServer::start().await;
+        let value = uuid::Uuid::new_v4().to_string();
+        let base = format!("{}/api", allowed.uri());
+        Mock::given(method("GET"))
+            .and(path("/api/ping"))
+            .and(header("X-Local", value.as_str()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(2)
+            .mount(&allowed)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/redirect"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", other.uri()))
+            .expect(1)
+            .mount(&allowed)
+            .await;
+        for (path_name, location) in [("inside", "/api/ping"), ("outside-prefix", "/outside")] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/{path_name}")))
+                .respond_with(ResponseTemplate::new(302).insert_header("Location", location))
+                .expect(1)
+                .mount(&allowed)
+                .await;
+        }
+        Mock::given(path("/outside"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&allowed)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretBackend::new("file", "node", dir.path()).unwrap();
+        let mut config = NodeConfig::new("ws://localhost".into(), "node".into(), "file".into());
+        config
+            .add_header_credential_via("monitor", "X-Local", &value, Some(&base), &vault)
+            .unwrap();
+        let store = CredentialStore::from_config_with_backend(&config, &vault).unwrap();
+        let client = build_http_client().unwrap();
+        let replay = tokio::sync::Mutex::new(ReplayGuard::new());
+        let metrics = NodeMetrics::new();
+        let check = async |store: &CredentialStore, base: &str, path: &str| {
+            let (tx, mut rx) = mpsc::channel(8);
+            let request = signed_test_request(&serde_json::json!({
+                "request_id": "local", "service_slug":"monitor", "base_url": base,
+                "method":"GET", "path":path, "headers":{}
+            }));
+            execute_proxy_request(
+                &request,
+                store,
+                Some(TEST_SIGNING_SECRET),
+                &replay,
+                &metrics,
+                &tx,
+                false,
+                &client,
+            )
+            .await;
+            let NodeWsMessage::Text(msg) = rx.recv().await.unwrap() else {
+                panic!("expected text")
+            };
+            serde_json::from_str::<serde_json::Value>(&msg).unwrap()
+        };
+        assert_eq!(check(&store, "", "/ping").await["status"], 204);
+        assert_eq!(check(&store, &base, "/redirect").await["status"], 302);
+        assert_eq!(check(&store, &base, "/inside").await["status"], 204);
+        assert_eq!(check(&store, &base, "/outside-prefix").await["status"], 302);
+        // Withhold the secret from this snapshot. A denial must precede missing-credential handling.
+        config
+            .credential_generation_fences
+            .0
+            .entry("monitor".into())
+            .or_default()
+            .insert("slot".into(), 1);
+        let fenced = CredentialStore::from_config_with_backend(&config, &vault).unwrap();
+        assert!(fenced.get("monitor").is_none());
+        for (base, path) in [
+            (other.uri(), "/ping"),
+            (allowed.uri(), "/outside"),
+            (allowed.uri().replacen("http:", "https:", 1), "/api/ping"),
+        ] {
+            let frame = check(&fenced, &base, path).await;
+            assert_eq!(frame["reason"], "node_credential_destination_mismatch");
+            assert_eq!(frame["retryable"], false);
+        }
+        assert!(other.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1143,9 +1530,9 @@ mod tests {
         let metrics = NodeMetrics::new();
         let http_client = build_http_client().unwrap();
         execute_proxy_request_with_ifttt_client(
-            &request,
+            &signed_test_request(&request),
             &credentials,
-            None,
+            Some(TEST_SIGNING_SECRET),
             &guard,
             &metrics,
             &tx,
@@ -1169,9 +1556,9 @@ mod tests {
         request["path"] = "trigger/event_only".into();
         request["body"] = "".into();
         execute_proxy_request_with_ifttt_client(
-            &request,
+            &signed_test_request(&request),
             &credentials,
-            None,
+            Some(TEST_SIGNING_SECRET),
             &guard,
             &metrics,
             &tx,
@@ -1197,9 +1584,9 @@ mod tests {
             request["method"] = method.into();
             request["path"] = path.into();
             execute_proxy_request_with_ifttt_client(
-                &request,
+                &signed_test_request(&request),
                 &credentials,
-                None,
+                Some(TEST_SIGNING_SECRET),
                 &guard,
                 &metrics,
                 &tx,
@@ -1231,7 +1618,7 @@ mod tests {
         let url = append_query_param("https://example.com/api", "api key", "a=b&c d#fragment");
 
         assert_eq!(
-            url,
+            url.as_str(),
             "https://example.com/api?api%20key=a%3Db%26c%20d%23fragment"
         );
     }
@@ -1239,7 +1626,7 @@ mod tests {
     #[test]
     fn append_query_param_preserves_existing_query_string() {
         let url = append_query_param("https://example.com/api?x=1", "token", "abc");
-        assert_eq!(url, "https://example.com/api?x=1&token=abc");
+        assert_eq!(url.as_str(), "https://example.com/api?x=1&token=abc");
     }
 
     #[test]
@@ -1295,6 +1682,6 @@ mod tests {
     #[test]
     fn append_query_param_handles_empty_url() {
         let url = append_query_param("", "k", "v");
-        assert_eq!(url, "?k=v");
+        assert_eq!(url.as_str(), "?k=v");
     }
 }

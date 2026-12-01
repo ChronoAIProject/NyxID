@@ -1,3 +1,5 @@
+pub(crate) mod invite;
+
 use chrono::Utc;
 use mongodb::bson::{self, doc};
 use serde::Deserialize;
@@ -5,7 +7,9 @@ use uuid::Uuid;
 
 use crate::config::AppConfig;
 use crate::errors::{AppError, AppResult};
-use crate::models::user::{COLLECTION_NAME as USERS, User};
+use crate::models::user::{
+    COLLECTION_NAME as USERS, PROVIDER_DISPLAY_NAME, User, UserProfileConfig,
+};
 
 /// Supported social login providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +48,7 @@ pub struct SocialProfile {
     pub avatar_url: Option<String>,
 }
 
-fn configured_callback_base<'a>(config: &'a AppConfig, origin: Option<&str>) -> &'a str {
+pub(crate) fn configured_callback_base<'a>(config: &'a AppConfig, origin: Option<&str>) -> &'a str {
     // Callers pass a server-selected request origin, never a client redirect URL.
     config
         .accepted_base_urls()
@@ -315,8 +319,10 @@ struct GitHubUser {
 
 #[derive(Deserialize)]
 struct GitHubEmail {
-    email: String,
+    email: Option<String>,
+    #[serde(default)]
     primary: bool,
+    #[serde(default)]
     verified: bool,
 }
 
@@ -329,15 +335,30 @@ struct GoogleUserInfo {
     picture: Option<String>,
 }
 
+pub struct FetchedSocialProfile {
+    pub profile: SocialProfile,
+    /// GitHub can supply a login handle as the stored default without supplying a name.
+    pub has_provider_name: bool,
+}
+
 /// Fetch the user profile from the social provider using the access token.
 pub async fn fetch_user_profile(
     provider: SocialProvider,
     access_token: &str,
     http_client: &reqwest::Client,
-) -> AppResult<SocialProfile> {
+) -> AppResult<FetchedSocialProfile> {
     match provider {
         SocialProvider::GitHub => fetch_github_profile(access_token, http_client).await,
-        SocialProvider::Google => fetch_google_profile(access_token, http_client).await,
+        SocialProvider::Google => {
+            let profile = fetch_google_profile(access_token, http_client).await?;
+            Ok(FetchedSocialProfile {
+                has_provider_name: profile
+                    .display_name
+                    .as_deref()
+                    .is_some_and(|n| !n.trim().is_empty()),
+                profile,
+            })
+        }
         SocialProvider::Apple => Err(AppError::SocialAuthFailed(
             "Apple does not support userinfo endpoint. Use ID token flow.".to_string(),
         )),
@@ -373,7 +394,7 @@ pub fn profile_from_apple_id_token(
 async fn fetch_github_profile(
     access_token: &str,
     http_client: &reqwest::Client,
-) -> AppResult<SocialProfile> {
+) -> AppResult<FetchedSocialProfile> {
     let user: GitHubUser = http_client
         .get("https://api.github.com/user")
         .header("Authorization", format!("Bearer {access_token}"))
@@ -398,13 +419,20 @@ async fn fetch_github_profile(
     // address.
     let email = fetch_github_primary_email(access_token, http_client).await?;
 
-    Ok(SocialProfile {
-        provider: SocialProvider::GitHub,
-        provider_id: user.id.to_string(),
-        email,
-        display_name: user.name.or(Some(user.login)),
-        avatar_url: user.avatar_url,
-    })
+    Ok(github_social_profile(user, email))
+}
+
+fn github_social_profile(user: GitHubUser, email: String) -> FetchedSocialProfile {
+    FetchedSocialProfile {
+        has_provider_name: user.name.as_deref().is_some_and(|n| !n.trim().is_empty()),
+        profile: SocialProfile {
+            provider: SocialProvider::GitHub,
+            provider_id: user.id.to_string(),
+            email,
+            display_name: user.name.or(Some(user.login)),
+            avatar_url: user.avatar_url,
+        },
+    }
 }
 
 async fn fetch_github_primary_email(
@@ -429,15 +457,18 @@ async fn fetch_github_primary_email(
             AppError::SocialAuthFailed("Invalid email response from GitHub".to_string())
         })?;
 
-    // Prefer primary + verified, then any verified
-    if let Some(primary) = emails.iter().find(|e| e.primary && e.verified) {
-        return Ok(primary.email.clone());
-    }
-    if let Some(verified) = emails.iter().find(|e| e.verified) {
-        return Ok(verified.email.clone());
-    }
+    verified_github_email(&emails)
+}
 
-    Err(AppError::SocialAuthNoEmail)
+fn verified_github_email(emails: &[GitHubEmail]) -> AppResult<String> {
+    emails
+        .iter()
+        .filter(|e| e.verified)
+        .filter_map(|e| Some((e.primary, e.email.as_deref()?.trim())))
+        .filter(|(_, email)| validator::ValidateEmail::validate_email(email))
+        .min_by_key(|(primary, _)| !primary)
+        .map(|(_, email)| email.to_owned())
+        .ok_or(AppError::SocialAuthNoEmail)
 }
 
 async fn fetch_google_profile(
@@ -499,6 +530,16 @@ enum SocialLoginOutcome {
     CreateNew(User),
 }
 
+fn sync_provider_name(update: &mut bson::Document, user: &User, profile: &SocialProfile) {
+    if let Some(name) = &profile.display_name
+        && (user.display_name.is_none()
+            || user.display_name == user.profile_config.provider_display_name)
+    {
+        update.insert("display_name", name);
+        update.insert(PROVIDER_DISPLAY_NAME, name);
+    }
+}
+
 /// Pure business-logic resolver: given DB lookup results and the incoming
 /// social profile, determine what action `find_or_create_user` should take.
 ///
@@ -519,9 +560,7 @@ fn resolve_social_login(
             "last_login_at": bson::DateTime::from_chrono(now),
             "updated_at": bson::DateTime::from_chrono(now),
         };
-        if let Some(ref name) = profile.display_name {
-            update.insert("display_name", name);
-        }
+        sync_provider_name(&mut update, &user, profile);
         if let Some(ref avatar) = profile.avatar_url {
             update.insert("avatar_url", avatar);
         }
@@ -549,11 +588,7 @@ fn resolve_social_login(
             "last_login_at": bson::DateTime::from_chrono(now),
             "updated_at": bson::DateTime::from_chrono(now),
         };
-        if user.display_name.is_none()
-            && let Some(ref name) = profile.display_name
-        {
-            update.insert("display_name", name);
-        }
+        sync_provider_name(&mut update, &user, profile);
         if user.avatar_url.is_none()
             && let Some(ref avatar) = profile.avatar_url
         {
@@ -580,6 +615,7 @@ fn resolve_social_login(
         avatar_url: profile.avatar_url.clone(),
         email_verified: true,
         email_verification_token: None,
+        email_verification_expires_at: None,
         password_reset_token: None,
         password_reset_expires_at: None,
         is_active: true,
@@ -596,7 +632,10 @@ fn resolve_social_login(
         created_at: now,
         updated_at: now,
         last_login_at: Some(now),
-        profile_config: Default::default(),
+        profile_config: UserProfileConfig {
+            provider_display_name: profile.display_name.clone(),
+            ..Default::default()
+        },
     };
 
     Ok(SocialLoginOutcome::CreateNew(new_user))
@@ -639,9 +678,7 @@ pub struct FindOrCreateUserResult {
 
 /// Find an existing user by social identity or email, or create a new one.
 ///
-/// NOTE: The returned `User` struct reflects the state *before* the update.
-/// Only `user.id` should be relied upon from the return value for downstream
-/// operations (e.g. session creation). Profile fields may be stale.
+/// The returned user includes the profile as stored by this login.
 ///
 /// When `allow_new_users` is `false`, first-time social sign-ups are rejected
 /// with `SocialAuthRegistrationClosed`. This mirrors the invite-code gate on
@@ -684,38 +721,13 @@ pub async fn find_or_create_user_with_invite(
     };
 
     match resolve_social_login(existing_social, existing_email, profile)? {
-        SocialLoginOutcome::UpdateReturning {
-            ref user,
-            ref update,
-        } => {
-            users
-                .update_one(doc! { "_id": &user.id }, doc! { "$set": update })
-                .await?;
-            Ok(FindOrCreateUserResult {
-                user: user.clone(),
-                was_newly_created: false,
-            })
-        }
-        SocialLoginOutcome::LinkToExisting {
-            ref user,
-            ref update,
-        } => {
-            users
-                .update_one(doc! { "_id": &user.id }, doc! { "$set": update })
-                .await
-                .map_err(map_social_link_error)?;
-            Ok(FindOrCreateUserResult {
-                user: user.clone(),
-                was_newly_created: false,
-            })
-        }
+        SocialLoginOutcome::UpdateReturning { user, update }
+        | SocialLoginOutcome::LinkToExisting { user, update } => Ok(FindOrCreateUserResult {
+            user: update_social_profile(&users, &user, update).await?,
+            was_newly_created: false,
+        }),
         SocialLoginOutcome::CreateNew(mut new_user) => {
             if !allow_new_users {
-                // Registration is gated by invite codes (issue #179). Social
-                // providers don't carry an invite code through the OAuth
-                // redirect, so first-time social sign-ups are blocked when
-                // the gate is enabled: the user must register via
-                // email+invite first, then link their social provider.
                 tracing::info!(
                     provider = %profile.provider.as_str(),
                     "First-time social sign-up rejected: invite code required"
@@ -741,6 +753,12 @@ pub async fn find_or_create_user_with_invite(
                     .await
                     .map_err(map_social_link_error)?;
             }
+            super::billing::schedules::eligibility::after_user_created(
+                db,
+                &new_user.id,
+                new_user.created_at,
+            )
+            .await;
             tracing::info!(
                 user_id = %new_user.id,
                 provider = %profile.provider.as_str(),
@@ -754,9 +772,64 @@ pub async fn find_or_create_user_with_invite(
     }
 }
 
+async fn update_social_profile(
+    users: &mongodb::Collection<User>,
+    user: &User,
+    mut update: bson::Document,
+) -> AppResult<User> {
+    use mongodb::options::ReturnDocument;
+
+    if update.contains_key("display_name") {
+        // A profile save can confirm the same text between lookup and write.
+        let expected = doc! {
+            "_id": &user.id,
+            "display_name": &user.display_name,
+            PROVIDER_DISPLAY_NAME: &user.profile_config.provider_display_name,
+        };
+        if let Some(updated) = users
+            .find_one_and_update(expected, doc! { "$set": &update })
+            .return_document(ReturnDocument::After)
+            .await
+            .map_err(map_social_link_error)?
+        {
+            return Ok(updated);
+        }
+        update.remove("display_name");
+        update.remove(PROVIDER_DISPLAY_NAME);
+    }
+
+    users
+        .find_one_and_update(doc! { "_id": &user.id }, doc! { "$set": update })
+        .return_document(ReturnDocument::After)
+        .await
+        .map_err(map_social_link_error)?
+        .ok_or(AppError::SocialAuthDeactivated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_login_fallback_is_not_a_signup_name() {
+        for (name, has_provider_name) in [(None, false), (Some("  "), false), (Some("Octo"), true)]
+        {
+            let fetched = github_social_profile(
+                GitHubUser {
+                    id: 1,
+                    login: "octocat".into(),
+                    name: name.map(str::to_owned),
+                    avatar_url: None,
+                },
+                "octo@example.test".into(),
+            );
+            assert_eq!(fetched.has_provider_name, has_provider_name);
+            assert_eq!(
+                fetched.profile.display_name.as_deref(),
+                name.or(Some("octocat"))
+            );
+        }
+    }
 
     #[test]
     fn provider_from_str_valid() {
@@ -800,8 +873,10 @@ mod tests {
         google_secret: Option<&str>,
     ) -> AppConfig {
         AppConfig {
+            crash_reporting: Default::default(),
             port: 3001,
             shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+            admin_setup_secret_hash: None,
             auth_device_eight_char_codes: false,
             resource_request_proof_enabled: false,
             base_url: "http://localhost:3001".to_string(),
@@ -881,6 +956,7 @@ mod tests {
             android_app_package: None,
             android_app_sha256_cert_fingerprints: Vec::new(),
             mobile_app_return_schemes: Vec::new(),
+            mobile_social_redirect_uris: Vec::new(),
             apns_sandbox: true,
             key_provider: "local".to_string(),
             aws_kms_key_arn: None,
@@ -890,6 +966,8 @@ mod tests {
             instance_name: "test-backend".to_string(),
             automation_continuation_v2_enabled: false,
             security_rollout: Default::default(),
+            admin_mfa_enforcement: Default::default(),
+            auth_verification_legacy_cutoff_at: None,
             internal_bind_addr: "127.0.0.1:3002".to_string(),
             internal_advertise_url: "http://127.0.0.1:3002".to_string(),
             internal_dispatch_hmac_key: None,
@@ -915,6 +993,7 @@ mod tests {
             node_max_ws_connections: 100,
             node_max_stream_duration_secs: 300,
             node_hmac_signing_enabled: true,
+            zoho_lark_transfer_prerelease_drained: false,
             proxy_max_body_size: 100 * 1024 * 1024,
             llm_max_body_size: 10 * 1024 * 1024,
             proxy_stream_idle_timeout_secs: 60,
@@ -951,6 +1030,7 @@ mod tests {
             billing_enabled: false,
             billing_allocations_enabled: false,
             lago_api_url: None,
+            lago_wallet_transfer_v1: false,
             lago_api_key: None,
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,
@@ -1108,6 +1188,7 @@ mod tests {
             avatar_url: None,
             email_verified: true,
             email_verification_token: None,
+            email_verification_expires_at: None,
             password_reset_token: None,
             password_reset_expires_at: None,
             is_active: true,
@@ -1138,6 +1219,52 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn social_relogin_keeps_name_saved_in_profile() {
+        use crate::handlers::users::{UpdateProfileRequest, update_me};
+        use crate::test_utils::{connect_test_database, test_app_state, test_auth_user};
+        use axum::{Json, extract::State};
+
+        let db = connect_test_database("social_profile_name").await.unwrap();
+        let state = test_app_state(db.clone());
+        for provider in [
+            SocialProvider::GitHub,
+            SocialProvider::Google,
+            SocialProvider::Apple,
+        ] {
+            let mut profile = SocialProfile {
+                provider,
+                email: format!("{}@example.test", provider.as_str()),
+                ..github_profile()
+            };
+            let signup = find_or_create_user(&db, &profile, true).await.unwrap();
+            assert!(signup.was_newly_created);
+            let id = &signup.user.id;
+            let saved = update_me(
+                State(state.clone()),
+                test_auth_user(id),
+                Json(UpdateProfileRequest {
+                    display_name: Some("小明".into()),
+                    avatar_url: None,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(saved.display_name.as_deref(), Some("小明"));
+            profile.avatar_url = Some("https://example.test/new-avatar".into());
+            let login = find_or_create_user(&db, &profile, false).await.unwrap();
+            assert_eq!(&login.user.id, id);
+            let stored = db
+                .collection::<User>(USERS)
+                .find_one(doc! {"_id": id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.display_name.as_deref(), Some("小明"), "{provider:?}");
+            assert_eq!(stored.avatar_url, profile.avatar_url);
+        }
+    }
+
     #[test]
     fn resolve_returning_social_user() {
         let user = make_test_user("user@example.com", Some("github"), Some("gh_12345"));
@@ -1154,6 +1281,82 @@ mod tests {
             }
             other => panic!("expected UpdateReturning, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn stale_social_login_respects_confirmation_of_the_prefilled_name() {
+        use crate::handlers::users::{UpdateProfileRequest, update_me};
+        use crate::test_utils::{connect_test_database, test_app_state, test_auth_user};
+        use axum::{Json, extract::State};
+
+        let db = connect_test_database("confirm_social_name").await.unwrap();
+        let users = db.collection::<User>(USERS);
+        let state = test_app_state(db.clone());
+        let mut profile = github_profile();
+        let signup = find_or_create_user(&db, &profile, true).await.unwrap().user;
+        let confirmed = profile.display_name.replace("$Renamed".into());
+        profile.avatar_url = Some("https://example.test/later".into());
+        let SocialLoginOutcome::UpdateReturning { user, update } =
+            resolve_social_login(Some(signup), None, &profile).unwrap()
+        else {
+            panic!("expected a returning user")
+        };
+
+        let saved = update_me(
+            State(state),
+            test_auth_user(&user.id),
+            Json(UpdateProfileRequest {
+                display_name: confirmed.clone(),
+                avatar_url: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.display_name, confirmed);
+        let updated = update_social_profile(&users, &user, update).await.unwrap();
+        assert_eq!(updated.display_name, confirmed);
+        assert_eq!(updated.avatar_url, profile.avatar_url);
+        assert_eq!(
+            find_or_create_user(&db, &profile, false)
+                .await
+                .unwrap()
+                .user
+                .display_name,
+            confirmed
+        );
+    }
+
+    #[tokio::test]
+    async fn social_name_refresh_respects_admin_edits_and_clears() {
+        use crate::services::admin_user_service::update_user;
+        let db = crate::test_utils::connect_test_database("admin_social_name")
+            .await
+            .unwrap();
+        let mut profile = github_profile();
+        let user = find_or_create_user(&db, &profile, true).await.unwrap().user;
+        profile.display_name = Some("$Renamed".into());
+        let refreshed = find_or_create_user(&db, &profile, false)
+            .await
+            .unwrap()
+            .user;
+        assert_eq!(refreshed.display_name, profile.display_name);
+        update_user(&db, &user.id, Some("$Renamed"), None, None)
+            .await
+            .unwrap();
+        profile.display_name = Some("Later".into());
+        let confirmed = find_or_create_user(&db, &profile, false)
+            .await
+            .unwrap()
+            .user;
+        assert_eq!(confirmed.display_name.as_deref(), Some("$Renamed"));
+        update_user(&db, &user.id, Some("  "), None, None)
+            .await
+            .unwrap();
+        let refilled = find_or_create_user(&db, &profile, false)
+            .await
+            .unwrap()
+            .user;
+        assert_eq!(refilled.display_name, profile.display_name);
     }
 
     #[test]
@@ -1287,6 +1490,26 @@ mod tests {
                 assert!(!update.contains_key("display_name"));
             }
             other => panic!("expected LinkToExisting, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_and_older_profile_edits_keep_their_display_names() {
+        let mut profile = github_profile();
+        let mut user = make_test_user(&profile.email, Some("github"), Some(&profile.provider_id));
+        user.display_name = Some("Local name".into());
+        for last_default in [None, Some("Earlier provider name".to_owned())] {
+            user.profile_config.provider_display_name = last_default;
+            for provider_name in [Some("Changed provider name"), Some("Local name"), None] {
+                profile.display_name = provider_name.map(String::from);
+                let SocialLoginOutcome::UpdateReturning { update, .. } =
+                    resolve_social_login(Some(user.clone()), None, &profile).unwrap()
+                else {
+                    panic!("expected a returning user")
+                };
+                assert!(!update.contains_key("display_name"));
+                assert!(!update.contains_key(PROVIDER_DISPLAY_NAME));
+            }
         }
     }
 

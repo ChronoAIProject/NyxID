@@ -51,6 +51,8 @@ pub struct Update {
     /// Internal tool fence; never deserialized from REST or MCP.
     pub snapshot: Option<Option<bson::Document>>,
     pub notification_push: Option<PushPatch>,
+    pub system_skills_for_specialists:
+        Option<crate::models::assistant_settings::SystemSkillsForSpecialists>,
     pub voice: Option<Option<crate::models::assistant_voice::VoicePreferences>>,
     pub max_auto_continuations: Option<i32>,
     pub timezone: Option<String>,
@@ -245,6 +247,14 @@ pub async fn update(db: &Database, user_id: &str, update: Update) -> AppResult<A
         );
         defaults.remove("notifications");
     }
+    if let Some(value) = update.system_skills_for_specialists {
+        set.insert(
+            "system_skills_for_specialists",
+            bson::to_bson(&value)
+                .map_err(|_| AppError::Internal("Settings serialization failed".into()))?,
+        );
+        defaults.remove("system_skills_for_specialists");
+    }
     if let Some(push) = update.notification_push {
         defaults.remove("notifications");
         if matches!(update.snapshot, Some(None)) {
@@ -345,6 +355,8 @@ pub async fn audit(
             "previous_access_mode": before.access_mode,
             "specialist_access_requests": after.specialist_access_requests,
             "previous_specialist_access_requests": before.specialist_access_requests,
+            "system_skills_for_specialists": after.system_skills_for_specialists,
+            "previous_system_skills_for_specialists": before.system_skills_for_specialists,
         })),
     )
     .await;
