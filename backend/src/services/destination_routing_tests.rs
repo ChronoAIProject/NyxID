@@ -164,8 +164,12 @@ impl Echo {
                         && value["request"].as_str().unwrap().starts_with("PUT ")
                         && sheets_values.is_some()
                     {
-                        *sheets_values.as_ref().unwrap().lock().unwrap() =
-                            serde_json::from_slice(&body).unwrap();
+                        let mut updated: Value = serde_json::from_slice(&body).unwrap();
+                        let mut cells = sheets_values.as_ref().unwrap().lock().unwrap();
+                        if updated.get("range").is_none() {
+                            updated["range"] = cells["range"].clone();
+                        }
+                        *cells = updated;
                         json!({"updatedCells":2}).to_string()
                     } else {
                         value.to_string()
