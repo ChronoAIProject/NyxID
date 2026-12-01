@@ -140,10 +140,9 @@ pub async fn compute(
                         .retry_identity
                         .as_ref()
                         .filter(|value| value.starts_with("v2:"))
-                }) {
-                    if !fence.business_identities.contains(identity) {
-                        fence.business_identities.push(identity.clone());
-                    }
+                }) && !fence.business_identities.contains(identity)
+                {
+                    fence.business_identities.push(identity.clone());
                 }
                 for identity in [
                     activity.digest.as_deref(),
