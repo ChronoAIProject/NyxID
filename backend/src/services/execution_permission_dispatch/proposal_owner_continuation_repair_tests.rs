@@ -453,8 +453,9 @@ async fn owner_permission_repair_released_or_delivered_replay_does_not_block_fre
                 .unwrap()
                 .batch
                 .as_ref()
-                .unwrap(),
-            &[fresh.id.clone()]
+                .unwrap()
+                .as_slice(),
+            std::slice::from_ref(&fresh.id)
         );
         assert!(!p.owner_continuation.as_ref().unwrap().blocked);
         assert!(

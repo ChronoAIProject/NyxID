@@ -82,7 +82,7 @@ pub struct Proposal {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OwnerContinuation {
     pub version: u32,
-    /// Complete original decision wake. Absent historical proofs never release.
+    /// Complete unreleased decision cohort. Absent historical proofs never release.
     #[serde(default)]
     pub batch: Option<Vec<String>>,
     #[serde(default)]
