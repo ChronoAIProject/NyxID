@@ -2357,17 +2357,17 @@ async fn proxy_raw(
     turn_usage: Option<&crate::models::usage_meter::TurnUsageIdentity>,
 ) -> AppResult<Response> {
     #[cfg(test)]
-    if method == "GET" && path == "v1/responses/lookup" {
-        if let Ok(row) =
+    if method == "GET"
+        && path == "v1/responses/lookup"
+        && let Ok(row) =
             crate::services::assistant_nyxagent_runtime::LOOKUP_OWNER.try_with(Clone::clone)
-        {
-            crate::services::execution_permission_dispatch::proposals::resume_boundary(
-                &state.db,
-                &row,
-                "before_http_lookup_catalog",
-            )
-            .await;
-        }
+    {
+        crate::services::execution_permission_dispatch::proposals::resume_boundary(
+            &state.db,
+            &row,
+            "before_http_lookup_catalog",
+        )
+        .await;
     }
     let service =
         assistant_service::resolve_admin_service_by_slug(&state.db, engine::SERVICE_SLUG).await?;

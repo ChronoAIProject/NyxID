@@ -609,14 +609,13 @@ async fn owner_permission_resume_recovered_and_fresh_decisions_preserve_independ
                         message.role == "assistant" && message.text == DEFERRED_ANSWER
                     });
                     if current.active_turn.is_none()
-                        && owner_reply.is_some()
-                        && independent.is_some()
+                        && let Some(owner_reply) = owner_reply
+                        && let Some(independent) = independent
                     {
-                        let owner_reply = owner_reply.unwrap();
                         assert_eq!(owner_reply.text, answer(&values()));
                         assert!(owner_reply.error_code.is_none());
-                        assert_ne!(&independent.unwrap().turn_id, final_id);
-                        assert_eq!(independent.unwrap().status, "completed");
+                        assert_ne!(&independent.turn_id, final_id);
+                        assert_eq!(independent.status, "completed");
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;

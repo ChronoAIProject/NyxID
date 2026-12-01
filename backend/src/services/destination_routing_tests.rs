@@ -157,15 +157,15 @@ impl Echo {
                         json!({"error":{"code":500,"status":"INTERNAL"}}).to_string()
                     } else if host == "sheets.googleapis.com"
                         && value["request"].as_str().unwrap().starts_with("GET ")
-                        && sheets_values.is_some()
+                        && let Some(sheets_values) = &sheets_values
                     {
-                        sheets_values.as_ref().unwrap().lock().unwrap().to_string()
+                        sheets_values.lock().unwrap().to_string()
                     } else if host == "sheets.googleapis.com"
                         && value["request"].as_str().unwrap().starts_with("PUT ")
-                        && sheets_values.is_some()
+                        && let Some(sheets_values) = &sheets_values
                     {
                         let mut updated: Value = serde_json::from_slice(&body).unwrap();
-                        let mut cells = sheets_values.as_ref().unwrap().lock().unwrap();
+                        let mut cells = sheets_values.lock().unwrap();
                         if updated.get("range").is_none() {
                             updated["range"] = cells["range"].clone();
                         }

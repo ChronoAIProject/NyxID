@@ -1441,7 +1441,7 @@ async fn retained_unconfirmed_settlement_withholds_actual_terminal_payload() {
                 checkpoint: None,
             },
             std::time::Duration::from_millis(1),
-            || std::future::pending::<AppResult<Option<engine::TurnError>>>(),
+            std::future::pending::<AppResult<Option<engine::TurnError>>>,
         )
         .await;
         assert!(matches!(settled, runtime::SettledExecution::Unconfirmed));
