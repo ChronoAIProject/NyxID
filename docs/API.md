@@ -4794,6 +4794,9 @@ curl -X POST http://localhost:3001/api/v1/llm/gateway/v1/chat/completions \
 
 ### OAuth / OpenID Connect
 
+Authorization error pages map known error codes to fixed translated public messages. Query-supplied messages and unknown codes are discarded. The required-service recovery link accepts only a bounded catalog slug and opens the existing connection flow. Query display names are ignored.
+
+
 NyxID implements the OpenID Connect Authorization Code flow with mandatory PKCE.
 
 #### GET /oauth/authorize
