@@ -347,6 +347,16 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
     for (collection, name, keys) in [
         (
             "assistant_messages",
+            "owner_work_export_turns",
+            doc! {"user_id":1,"role":1,"turn_metadata.work.settled_at":1},
+        ),
+        (
+            "trigger_runs",
+            "owner_work_export_runs",
+            doc! {"user_id":1,"finished_at":1},
+        ),
+        (
+            "assistant_messages",
             "assistant_work_signal_time",
             doc! {"turn_metadata.work.business_system_success":1,"turn_metadata.work.settled_at":1},
         ),
@@ -392,6 +402,12 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         ),
     ] {
         let partial_filter = match collection {
+            "assistant_messages" if name == "owner_work_export_turns" => {
+                Some(doc! {"turn_metadata.work.settled_at":{"$exists":true}})
+            }
+            "trigger_runs" if name == "owner_work_export_runs" => {
+                Some(doc! {"finished_at":{"$type":"date"}})
+            }
             "assistant_messages" => Some(doc! {"turn_metadata.work.owner_id": {"$exists": true}}),
             "trigger_runs" => Some(doc! {"work.owner_id": {"$exists": true}}),
             _ => None,

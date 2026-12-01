@@ -43,6 +43,8 @@ export interface AssistantHttpRequest {
   /** A streaming turn's owner reports one terminal event. */
   readonly reportErrors?: boolean;
   readonly onError?: (error: unknown) => void;
+  /** Preserve the server message for owner-facing machine capability diagnostics. */
+  readonly preserveErrorMessage?: boolean;
 }
 
 export class AssistantHttpError extends ApiError {
@@ -197,6 +199,12 @@ async function mockResponse(
   init: RequestInit,
 ): Promise<Response | undefined> {
   if (!isMockMode()) return undefined;
+  // Admin skill search also uses this transport before the assistant page mounts.
+  if (import.meta.env.DEV && !globalThis.__nyxidAssistantHttpMock &&
+      new URLSearchParams(window.location.search).get("mock") === "1") {
+    const { installAssistantHttpFixtures } = await import("./assistant-http-fixtures");
+    installAssistantHttpFixtures();
+  }
   return globalThis.__nyxidAssistantHttpMock?.({ endpoint, init });
 }
 
@@ -278,11 +286,16 @@ export async function assistantHttp(
   const failure = new AssistantHttpError(response, {
     ...errorBody,
     message: (response.status === 402 ? billingError(errorBody.error)?.message : undefined)
-      ?? assistantRequestErrorMessage(
-        response.status,
-        errorBody.message,
-        errorBody.error,
-      ),
+      ?? (options.preserveErrorMessage &&
+        errorBody.error !== "security_readiness_unavailable" &&
+        response.status !== 401 &&
+        response.status !== 429
+        ? errorBody.message
+        : assistantRequestErrorMessage(
+            response.status,
+            errorBody.message,
+            errorBody.error,
+          )),
   });
   reportError(failure);
   if (response.status === 401 && DEAD_SESSION_CODES.has(errorBody.error_code)) {

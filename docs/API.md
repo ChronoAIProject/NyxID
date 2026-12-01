@@ -1000,9 +1000,9 @@ counters are not reset on success. Limits run before password verification.
 
 #### POST /api/v1/auth/setup
 
-One-time bootstrap endpoint to create the initial admin user. Only works when the users collection is completely empty. After the first user is created, this endpoint returns 403 Forbidden.
+One-time bootstrap endpoint to create the initial admin user. Requires an empty users collection and an unused setup credential.
 
-**Auth:** None
+**Auth:** Operator bearer token configured with `NYXID_ADMIN_SETUP_SECRET`.
 
 **Request Body:**
 
@@ -1030,13 +1030,14 @@ One-time bootstrap endpoint to create the initial admin user. Only works when th
 ```
 
 **Errors:**
-- `1002 forbidden` -- Users already exist (setup already completed)
+- `1002 forbidden` -- Setup is disabled, the credential is missing or incorrect, users exist, or setup has completed
 - `1008 validation_error` -- Invalid email format or password length
 
 **Example:**
 
 ```bash
 curl -X POST http://localhost:3001/api/v1/auth/setup \
+  -H "Authorization: Bearer ${NYXID_ADMIN_SETUP_SECRET}" \
   -H "Content-Type: application/json" \
   -d '{
     "email": "admin@example.com",
@@ -1055,12 +1056,20 @@ Social login supports two modes:
 
 **Flow:**
 
-1. Frontend navigates to `GET /api/v1/auth/social/{provider}` (e.g., via a "Sign in with GitHub" button)
-2. Backend generates a CSRF state token, stores it as a cookie, and redirects (302) to the provider's authorization page
+1. The sign-in page navigates to `GET /api/v1/auth/social/{provider}`. When a user enters an invite on the registration page, the page submits it to the POST endpoint below and navigates to the returned provider URL.
+2. Backend generates a CSRF state token, stores its digest in a cookie, and redirects (302) to the provider's authorization page
 3. User authorizes the application on the provider's site
 4. Provider redirects back to `GET /api/v1/auth/social/{provider}/callback` with `code` and `state` query parameters
 5. Backend validates the state token, exchanges the code for an access token, fetches the user's profile
 6. Backend finds or creates a user, then either creates a browser session and redirects to the frontend or returns tokens via a mobile deep link
+
+#### POST /api/v1/auth/social/{provider}
+
+Start web registration with a JSON body containing `invite_code` and an optional trusted `return_to`. The response sets an HttpOnly state cookie and returns `{"authorization_url":"…"}` with `Cache-Control: no-store`. Navigate the browser to that URL. The invite stays out of the URL.
+
+An invited web start binds the invitation ID to the provider, configured callback origin, and digest of the random state for ten minutes. A callback with the matching state cookie claims the attempt once. A successful new registration consumes one invite use in the transaction that creates the account. An existing social identity or verified email match can sign in without consuming an invite.
+
+During a rolling deployment, if the registration POST returns 404 or 405, the form navigates to the legacy GET endpoint with the `invite_code` query parameter and any `return_to` value. Older clients can continue to use GET. GET starts retain the original HttpOnly invite cookie for callbacks handled by older replicas. POST starts keep the invitation on the API.
 
 #### GET /api/v1/auth/social/{provider}
 
@@ -1074,7 +1083,7 @@ Initiate an OAuth 2.0 authorization flow with a social provider.
 |------------|--------|----------------------------------------|
 | `provider` | string | Social provider: `"github"` or `"google"` |
 
-**Response (302):** Redirects to the provider's authorization page. Sets the `nyx_social_state` HttpOnly cookie containing the CSRF state token.
+**Response (302):** Redirects to the provider's authorization page. Sets the `nyx_social_state` HttpOnly cookie containing the digest of the CSRF state token.
 
 Mobile apps use the mobile-code endpoint below. A legacy mobile start with an
 allowed callback URI receives an update-required redirect.
@@ -1140,12 +1149,15 @@ Possible error keys in the redirect:
 | Code exchange failed              | `social_auth_exchange`        |
 | Profile fetch failed              | `social_auth_profile`         |
 | Social identity could not be linked | `social_auth_conflict`      |
+| New account requires an invite and none was entered | `social_auth_registration_closed` |
+| Invite invalid, used up, deactivated or already redeemed by the same account | `invite_code_invalid`, `invite_code_exhausted`, `invite_code_deactivated`, `invite_code_already_redeemed` |
 | No verified email from provider   | `social_auth_no_email`        |
 | Provider not configured           | `social_auth_unavailable`     |
 | Unsupported provider name         | `social_auth_unsupported`     |
 | Account is deactivated            | `social_auth_deactivated`     |
 
 **Notes:**
+- GitHub uses the `user:email` permission and `/user/emails`. A usable verified primary address takes precedence, followed by the first usable verified address. Private addresses qualify. If none qualify, the callback returns `social_auth_no_email` before reserving an invite.
 - If a user with the same verified email already exists, the social identity is linked to that account
 - If the matched account was previously linked to a different social provider, NyxID re-links it to the current provider
 - `social_auth_conflict` is reserved for write-time identity collisions (for example, if the provider identity is already bound to another account)
@@ -3438,9 +3450,9 @@ This endpoint is not called directly by the frontend. It is the OAuth redirect U
 
 #### POST /api/v1/providers/callback
 
-OAuth callback endpoint for providers that use `response_mode=form_post` (e.g., Apple). Accepts the authorization code and state as a form body instead of query parameters, then redirects the same way as the GET callback.
+OAuth callback endpoint for providers that use `response_mode=form_post` (e.g., Apple). Accepts the authorization code and state as a form body instead of query parameters. Without a matching browser launch proof, it stages the code or normalized provider error and redirects with 303 to `GET /api/v1/providers/callback/continuation/{id}/resume` on `FRONTEND_URL`. The resume route checks any authenticated account, atomically claims the staged result using the launch cookie, and completes the flow. Without proof it redirects to the initiating-user confirmation page. Unavailable or expired continuations also redirect to that page; malformed continuation UUIDs return 404. The [browser operations contract](BROWSER_SSO_OPERATIONS.md#prepare-the-browser-origins) defines cookie scope and host routing.
 
-**Auth:** Required (session cookie)
+**Auth:** Optional session; matching browser launch proof or initiating-user confirmation authorizes completion.
 
 **Form Body:**
 
@@ -4840,6 +4852,11 @@ Token endpoint. Exchanges an authorization code for access, refresh, and ID toke
 
 **Auth:** None (client authenticates via `client_id` and optionally `client_secret`)
 
+Unknown, expired, and already-used authorization codes return HTTP 400
+`invalid_grant`. Replaying an already-used code also revokes the associated
+user/client refresh tokens. Missing required request parameters return
+`invalid_request`.
+
 **Request Body (authorization_code grant):**
 
 | Field           | Type   | Required | Description                              |
@@ -5686,6 +5703,10 @@ Missing, deleted, and inaccessible entries keep their `id` and use
 `deleted: true` with a label numbered in list order (`#1`, `#2`, and so on).
 Use the `deleted` and `disabled` flags to render localized display labels.
 
+For a first-party human session, each item also includes the
+[`authorization` summary](#get-apiv1usersmeconsentsclient_idmachine-grant).
+The list evaluates all clients in the same snapshot as their base consents.
+
 **Auth:** Required
 
 **Response (200):**
@@ -5732,6 +5753,25 @@ client, or consent blocker, then evaluates the grant if the source passes.
 | Client | `client_missing`, `client_disabled`, `client_machine_scope_missing`, `client_proxy_scope_missing` |
 | Consent | `consent_missing`, `consent_expired`, `consent_revision_missing`, `consent_machine_scope_missing`, `consent_proxy_scope_missing` |
 | Grant | `grant_missing`, `grant_revoked`, `grant_expired`, `grant_stale`, `valid` |
+
+The additive `authorization` object is available under the same owner-history
+condition. Its `machine_reason` is the detailed `oauth_machine_status` above.
+Both the list and the detail report the same saved permission state.
+
+| `authorization.status` | First applicable reason | `required_action` |
+| --- | --- | --- |
+| `unavailable` | Owner unavailable, client missing or disabled | `null` |
+| `machine_unavailable` | The registration lacks Machine or REST proxy capability | `null` |
+| `reauthorization_required` | Missing, expired or unversioned consent | Reauthorize from the application |
+| `partially_authorized` | Live consent omits Machine or REST proxy scope | Reauthorize from the application for Machine access |
+| `machine_reauthorization_required` | Missing, revoked, expired or stale Machine grant | Reauthorize from the application for Machine access |
+| `authorized` | Valid source and grant | `null` |
+
+A recovery action has the shape `{"kind":"reauthorize","start":"from_application"}`.
+The application starts a fresh authorization code request with its callback,
+PKCE challenge, state and the required scopes. NyxID signs the consent request
+for the owner to review. A registered callback receives the result. The client
+registration supplies no sign-in launch URL.
 
 A stale grant has a security epoch or consent binding that differs from the
 live source. Proxy capability here means `proxy` or `proxy:*`. The status
@@ -8384,6 +8424,12 @@ Service account tokens do **not** include `sid`, `roles`, `groups`, `permissions
 
 ## Security Rollout Readiness
 
+For the admin endpoints that start and advance an encrypted-record census and
+read its dated report, see [Running a dated census](security/KEY_LIFECYCLE.md#running-a-dated-census). For retirement evaluation,
+request revisions and approval blockers, see [Evaluating retirement](security/KEY_LIFECYCLE.md#evaluating-retirement).
+
+Full admins change the admitted layout with `POST /api/v1/admin/key-lifecycle/rotation`. For its request fields, transitions and the isolated-rig evidence schema, see [Rolling and closing an enrolled rotation](security/KEY_LIFECYCLE.md#rolling-and-closing-an-enrolled-rotation).
+
 ```
 GET /api/v1/admin/security-readiness
 Authorization: Bearer <admin_or_operator_access_token>
@@ -9024,9 +9070,30 @@ Creates or updates a per-service approval override. When set, this value takes p
 }
 ```
 
-| Field               | Type    | Required | Description                              |
-|---------------------|---------|----------|------------------------------------------|
-| `approval_required` | boolean | Yes      | Whether approval is required for this service |
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `approval_required` | boolean, optional | Legacy fallback for a policy with no rules/default. |
+| `approval_mode` | `per_request` or `grant` | Default approval mode; omitted preserves it. |
+| `rules` | ordered array | Whole ordered list of `effect`, `methods`, `resource_pattern`, `verbs`, `mode` and optional `api_key_ids` (maximum 20 IDs per rule, 50 rules). Empty key IDs mean all callers; scoped rules match only the calling NyxID key. |
+| `default_effect` | `auto_allow`, `require_approval`, `deny` or null | Unmatched fallback. Omitted preserves. Null restores the legacy/no-opinion behavior only together with `expected_revision`; without it (older clients), null leaves the stored fallback unchanged and a default-only body still creates a policy. |
+| `grant_expiry_days` | integer 1–365 or null | New remembered approvals use these days. Omitted preserves; null uses the account default. Existing grants retain identity and expiry. |
+| `disabled` | boolean, personal only | Suspend the override without rewriting rules; normal global/account fallback applies. |
+| `expected_revision` | string | Reviewed revision returned by the server; empty means no policy existed. Stale edits return 409, including edits after deletion. Without it, a save keeps the original contract: always written and audited, last write wins, the newer fields are left untouched, and a non-grant policy revokes active service grants and pending grant-mode requests. The same applies to DELETE: without `expected_revision` it revokes every grant for the service (including execution permissions) and expires pending grant-mode requests. |
+
+Rules and days validate and commit together with reconciliation and the audit.
+With `expected_revision`, an identical save is a no-op, only changed rules are
+revalidated, and a stored policy whose connection is gone can still be edited.
+Its reconciliation revokes only ordinary remembered approvals and expires only
+pending requests the new policy no longer requires; explicit execution
+permissions remain, and every use still evaluates the live policy. Key-only rule
+changes keep unrelated grants. New fields require fleet readiness; clients must
+first read `GET /api/v1/approvals/capabilities`. Old replicas return 404 and cannot
+be used to author these fields. List/config responses include `revision`,
+`disabled`, ordered `rules`, nullable `default_effect` and `grant_expiry_days`.
+DELETE accepts `?expected_revision=...` and applies the same stale-edit check;
+with it, removal also keeps explicit execution permissions. This DELETE is
+idempotent: it returns 200 when the policy is already absent, and returns 409
+when a stored policy has a different revision.
 
 **Response (200):**
 
@@ -9050,6 +9117,10 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" \
   -d '{"approval_required": false}' \
   http://localhost:3001/api/v1/approvals/service-configs/a1b2c3d4-e5f6-7890-abcd-ef1234567890
 ```
+
+### Organization membership consent
+
+`POST /api/v1/orgs/{id}/members` returns HTTP 202 and the invitation. The role takes effect when the target accepts. The caller reads invitations at `GET /api/v1/orgs/me/invitations`, then posts to `/api/v1/orgs/me/invitations/{id}/accept` or `/decline`. A member leaves with `POST /api/v1/orgs/{id}/leave` (204). The last active administrator must promote another active member or delete the organization. These recipient and leave actions require a first-party human session. See [organization membership](ORG_MODEL.md).
 
 ### Read or replace an organization service's approvers
 
@@ -9326,6 +9397,27 @@ access and returns `configured`, fleet `readiness`, `rollback_safe` and
 `drain_blockers`. It reads bounded, indexed metadata only; it neither changes
 rollout state nor returns instructions, transcripts, result bodies or credentials.
 
+#### Webhook delivery signing
+
+Webhook targets receive the event ID in both the JSON envelope and
+`X-NyxID-Delivery-Id`. Retries and redeliveries retain this ID.
+`X-NyxID-Signature-V2` has the form `sha256=<lowercase hex>`. Compute
+HMAC-SHA256 with the delivery signing secret over the following byte sequence:
+
+```text
+"nyxid-trigger-v2" || NUL || timestamp || NUL || delivery_id || NUL || raw_body
+```
+
+Each NUL is one zero byte. Use the ASCII bytes of `X-NyxID-Timestamp` and
+`X-NyxID-Delivery-Id` and the exact request body. Select the secret by
+`X-NyxID-Key-Id`, check timestamp freshness and compare signatures in constant
+time before deduplicating by the header ID.
+
+The existing `X-NyxID-Signature` still authenticates `timestamp + "." + raw_body`.
+During a rolling deployment, a receiver accepting that signature can use the
+verified envelope's `event_id` for deduplication. Once all sending replicas
+support v2, receivers using the header ID can require v2 on every delivery.
+
 #### Public ingress
 
 ```http
@@ -9596,12 +9688,25 @@ personal owner and `assistant:cma-sandboxes`. Delegated `account:read` is denied
 for every read, stream and upgrade path. Accepted lifecycle commands return
 `202` while pending; acknowledgement alone is not completion.
 
+Owner Sandbox DTOs on list, detail, label and command responses include the
+non-secret boolean `cancel_creation_available`. It is true only for a held,
+unassociated parent that is neither retiring nor retired, with a matching
+creation journal row bound to the owner, CMA service, local parent reference,
+generation and original idempotency key. That row must create a Sandbox through
+`/api/v1/agents`, have a covered key, have no remote Sandbox or Agent ID, and have
+neither `confirmed` nor `confirmed_not_created` submission state. Uncovered,
+direct `/api/v1/sandboxes`, missing and settled creations return false. Clients
+treat an omitted field as false. List pages use one batched local creation
+lookup, and an unavailable upstream observation retains local eligibility in
+the unknown projection. No covered key or recovery material is returned.
+Commands revalidate current durable authority and generation before execution.
+
 | Method | Path | Behavior |
 | --- | --- | --- |
 | GET | `/sandboxes` | NyxID-created resources and account allocation status |
 | GET | `/sandboxes/{id}` | Live detail with durable unknown/pending facts |
 | PATCH | `/sandboxes/{id}` | Local label change bound to generation |
-| POST | `/sandboxes/{id}/commands` | `pause` or `revive`, bound to generation and one stable `Idempotency-Key`; `recover_creation`, bound to generation |
+| POST | `/sandboxes/{id}/commands` | `pause` or `revive`, bound to generation and one stable `Idempotency-Key`; `recover_creation` or eligible `cancel_creation`, bound to generation and the original creation identity |
 | DELETE | `/sandboxes/{id}` | Retirement intent bound to generation and one stable `Idempotency-Key`; release only after exact retirement observation |
 | GET | `/sandboxes/{id}/events` | Bounded Sandbox lifecycle events |
 | GET | `/cma-agents/{id}` | Exact Agent detail and safe profile |
@@ -10208,7 +10313,9 @@ Request ciphertext, request bytes, idempotency keys, and request hashes are omit
 ### POST `/api/v1/admin/cma-sandbox-reservations/{id}/inspect`
 
 No request body. Performs exact owner-authenticated CMA GET observations using
-saved Sandbox, lifecycle operation and Agent identities. Never lists to infer
+saved Sandbox, lifecycle operation and Agent identities. For a covered creation
+it can also query CMA's read-only creation-outcome endpoint using the original
+request identity. Never lists to infer
 absence, replays a creation, or sends a lifecycle mutation. It writes only an
 admin-attributed audit. Sandbox/creation documents, observation timestamps,
 recovery cooldown and revision fences stay unchanged, on success or failure. Response:
@@ -10219,6 +10326,8 @@ contains owner-retry guidance when applicable), where `outcome.kind` is:
 - `proven_absent`: `evidence: "confirmed_not_created"`, the durable non-creation
   state already established by normal admission/recovery. Legacy rows do not
   retain which accepted refusal produced that state; no subtype is invented.
+  `covered_creation_outcome` identifies authoritative evidence for the original
+  covered creation. Release after an inventory check has its own inspection and audit result.
 - `unknown`: a closed `reason`, such as `resource_not_found_without_creation_proof`,
   `idempotency_window_passed`, `creation_dispatch_time_unknown`, `operation_without_resource`,
   `creation_identity_not_observable_without_replay`, or `gateway_unavailable`.
@@ -10256,12 +10365,29 @@ associated sandbox cannot be released: create Agents in its workspace or ask its
 owner to retire it. Stale fences return HTTP 409/code 1004; erasure fences refuse
 without a change. No new error code or existing refusal change is introduced.
 
+### POST `/api/v1/admin/cma-sandbox-reservations/{id}/release-empty-inventory`
+
+```json
+{"generation":1,"revision":2,"creation_revision":3,"reason":"Support case 2995"}
+```
+
+Releases an eligible held slot after a complete owner inventory check. Supply
+the three integers from inspection and a nonblank audit reason up to 512 UTF-8
+bytes. The reason is retained in the audit chain, so use a case reference or
+operational explanation free of credentials. Success returns `{"reservation": {...}}`.
+HTTP 409 keeps the slot held on stale fences, an ineligible creation, or an
+unexpired or unknown replay window. `cma_inventory_incomplete` covers failed,
+malformed or incomplete reads. `cma_inventory_unlinked_sandbox` identifies an
+unlinked live sandbox. A subsequent inspection of the released generation reports
+`unknown` with reason `released_after_inventory_check`.
+See [Admin inspection of held account slots](chat/12-cma-sessions.md#admin-inspection-of-held-account-slots).
+
 Inspection appends metadata-only `admin_cma_sandbox_reservation_inspected` under
 the admin actor and makes no owner state change. Resolution appends
 `admin_cma_sandbox_reservation_resolved` in the same transaction as the local
 change. Exact CMA GETs use the owner identity only for resource authorization;
 this direct management boundary does not create owner `service_request`/usage
-rows, charge billing or consume the owner's proxy rate limits. Refused resolutions also emit a best-effort metadata audit.
+rows, charge billing or consume the owner's proxy rate limits. Refused `/resolve` attempts also emit a best-effort metadata audit.
 Occupied-slot admission keeps its existing HTTP 409/code 1004/message bytes and
 emits `cma_sandbox_slot_occupied` at most once per owner/reservation per hour across
 upgraded replicas. A bounded process-local suppression cache precedes a separate
@@ -10272,8 +10398,10 @@ with this diagnostic write. No field is added to existing models.
 An old unknown creation cannot be released on a 404, list omission, timeout or
 elapsed time. CMA must supply durable, owner-authenticated evidence tied to that
 exact creation identity that neither a resource nor a pending creation exists.
-The current read contract cannot supply this proof when every remote receipt is
-missing; inspection reports unknown and leaves the slot held.
+For a covered creation, NyxID can use CMA's terminal refusal or closed-period
+`never_received` result for that exact request. An uncovered creation without
+a remote receipt stays unknown. The separately fenced inventory release has its
+own eligibility checks and records an inventory decision.
 
 ## CMA Sandbox billing producer API
 
@@ -10404,3 +10532,78 @@ Retry preserves the original wait clock; it neither attests remote completion
 nor restarts the 24-hour bound. Follow the remote-cleanup operator procedure in
 [PERSONAL_ERASURE_INVENTORY.md](security/PERSONAL_ERASURE_INVENTORY.md) before
 submitting the retry, and poll status for verified progress.
+
+### Assistant built-in skills
+
+Platform administrators manage the ordered public Ornn default skill set. These
+configuration endpoints follow the admin-only profile-routes posture and are
+independent of the rollout flag. Mutations require a first-party human session;
+API keys, service accounts, delegated/relay tokens and OAuth-client tokens are
+refused.
+
+- `GET /api/v1/admin/assistant/system-skills` returns
+  `{revision, skills, updated_by, updated_at}`. An absent document returns revision
+  `0`, `skills: []` and null update fields. Each skill contains `skill_id`, `name`,
+  `version`, `sha256`, `dependencies`, `description` and `size_bytes`.
+- Admin catalog reads use `GET /api/v1/admin/assistant/system-skills/search?q=...&page=1`,
+  `GET /api/v1/admin/assistant/system-skills/{skill_id}/versions?page=1`, and
+  `GET /api/v1/admin/assistant/system-skills/{skill_id}/versions/{version}/preview`.
+  They require a first-party human admin and use that admin's own signed Ornn
+  identity, independently of the personal NyxAgent engine flag. OAuth-client
+  tokens are refused even when the person is an admin. Packages are fetched
+  only through GET requests.
+- `PUT /api/v1/admin/assistant/system-skills` accepts exactly
+  `{"expected_revision":0,"skills":[{"skill":"nyxbot","version":"1.0"}]}`.
+  Up to eight entries, exact GUIDs or unambiguous exact names, literal Ornn
+  major.minor versions; `skills: []` clears the set. Hashes, descriptions and
+  dependency pins are resolved and checked server-side, including public
+  visibility of every dependency. Unknown fields are rejected. Duplicate
+  resolved IDs/names or unconfirmed public visibility return 400; stale revision
+  returns 409 (`System skills changed; reload the current revision`). A save
+  increments the revision and returns the same shape as GET.
+- `PUT /api/v1/assistant/nyxagent/agents/{id}/system-skills/{skill_id}` accepts
+  exactly `{"enabled":true|false|null}` and returns the agent skills response.
+  Requires a first-party human who maintains the agent and whose personal
+  `assistant:system-skills` flag is enabled (403 otherwise). Unknown agent or
+  unavailable membership returns 404. Destroyed agents are refused. A non-null
+  choice requires a configured skill ID; null clears even a stale ID and means
+  inherit. Atomic map-key updates retain at most 32 explicit choices. A specialist
+  write in the acting person's override mode returns 409 with
+  `Built-in skills for specialists are managed by NyxBot settings`.
+- `GET` / `PUT /api/v1/assistant/nyxagent/settings` include
+  `system_skills_for_specialists`, `"default"` (the default) or `"override"`,
+  only when the acting person’s rollout flag is enabled. Agent-list `limits`
+  and native settings-update responses use the same omission rule.
+  Writing this field requires `assistant:system-skills` for the acting person
+  (403 otherwise); other settings remain writable with the flag off.
+  Human settings updates audit the previous and new values. The native
+  `nyxid__update_settings` tool cannot change this field.
+
+With the flag on and a nonempty admin set, GET and PUT
+`/assistant/nyxagent/agents/{id}/skills` and `nyxid__get_agent_skills` add
+`system_skills`, an array of
+`{skill_id,name,version,description,enabled,shadowed_by_pin,override,effective,source}`.
+`override` is this agent's stored boolean or null. `enabled` is the resolved
+choice before pin shadowing; `effective` also excludes shadowed skills and destroyed
+agents. `source` is `agent`, `nyxbot_default`, `nyxbot_override`, `platform`, or
+`pin`. Responses also carry the acting person's `system_skills_for_specialists`
+mode. These fields are omitted when the set is empty or the requester's flag is off.
+NyxBot inherits enabled from the platform. Specialists inherit the acting person's
+NyxBot choice; their own explicit choice wins in default mode and is retained
+but ignored in override mode. Org specialists use the acting member's mode and
+NyxBot. Own pins, including disabled pins, shadow by ID or name. The existing
+skill preview GET and `nyxid__skill_read` share the bound-skill reader, whose
+allowed set adds effective built-ins to enabled attached pins/dependencies.
+It revalidates that live set before dispatch and never follows redirects.
+Org specialists retain the owning-org connection and purpose-limited membership
+callback, with the acting person's signed identity; specialist reads issue no
+resource-request proof. Own-pin write, preload and improve contracts are unchanged.
+Effective built-in guidance changes reset affected sessions once on their next
+turn. Legacy sessions without an instruction fingerprint reset when adopting
+non-empty built-in guidance; authoring and preloaded guidance retain their
+existing legacy-session behavior.
+`assistant_system_skills_updated` audits revision/count/IDs;
+`assistant_system_skill_toggled` audits agent ID/skill ID/enabled (null when cleared) and is included
+in the agent's Skills history. Neither audit contains skill content.
+See [NyxBot built-in skills](chat/09-nyxbot-orchestrator.md#built-in-system-skills)
+for session reset and rollout requirements.

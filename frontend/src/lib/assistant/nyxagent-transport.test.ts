@@ -1436,6 +1436,28 @@ it("retains a settled reply's tool activity as done tool calls", async () => {
   ]);
 });
 
+it.each(["video", "download"] as const)("preserves CMA source and expiry on %s history after reload", async (preview) => {
+  globalThis.__nyxidAssistantHttpMock = () => {
+    const page = history();
+    page.messages[1] = {
+      ...page.messages[1]!,
+      attachments: [{
+        id: "cma-file", content_type: preview === "video" ? "video/mp4" : "application/octet-stream", size: 42,
+        label: "movie.mp4", origin: "tool", source: "cma",
+        preview_kind: preview === "video" ? preview : undefined,
+        expired: true, expires_at: afterReset,
+      }],
+    };
+    return json(page);
+  };
+  const transport = new NyxAgentTransport();
+  await transport.history(id);
+  expect(transport.session(id).messages[1]?.images).toEqual([expect.objectContaining({
+    id: "cma-file", source: "cma", origin: "tool", previewKind: preview === "video" ? preview : undefined,
+    expired: true, expiresAt: afterReset,
+  })]);
+});
+
 it("shows pending proxy approvals raised by the chat key as cards at the tail", async () => {
   globalThis.__nyxidAssistantHttpMock = () => {
     const page = history();

@@ -18,6 +18,8 @@ pub const FOLLOWER_TTL_HOURS: i64 = 24;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AssistantGroup {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pending_eligibility_revisions: std::collections::BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pending_org_use_revisions: std::collections::BTreeMap<String, i64>,
     #[serde(rename = "_id")]
     pub id: String,
@@ -65,6 +67,10 @@ pub struct AssistantGroup {
 /// One message in a group transcript.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GroupMessage {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_task_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_proposal: Option<super::assistant_group_task::TaskProposal>,
     /// Independent of author/owner, including system notices.
     #[serde(default)]
     pub collaboration: Option<super::assistant_group_collaboration::MessageBinding>,
@@ -131,6 +137,8 @@ impl GroupFollower {
 /// when an agent hands work to another member.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GroupRequest {
+    #[serde(default)]
+    pub eligibility_revision: i64,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub org_use_revisions: std::collections::BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,8 +168,8 @@ pub struct AutomationGroupRequest {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AutomationGroupDispatch {
-    #[serde(default)]
-    pub org_use_revision: i64,
+    #[serde(flatten)]
+    pub member_use: super::org_membership::MemberUse,
     pub id: String,
     pub agent_id: String,
     pub state: String,

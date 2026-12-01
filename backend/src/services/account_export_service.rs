@@ -115,6 +115,8 @@ fn is_free_text_field(field: &str) -> bool {
             | "response"
             | "instruction"
             | "instructions"
+            | "completion_criteria"
+            | "deliverables"
             | "memory"
             | "notes"
             | "comment"
@@ -383,6 +385,7 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         }
         "assistant_group_messages" => Some(("assistant", "assistant_group_messages")),
         "assistant_group_read_states" => Some(("assistant", "assistant_group_read_states")),
+        "assistant_group_tasks" => Some(("assistant", "assistant_group_tasks")),
         "assistant_group_requests" => Some(("assistant", "assistant_group_requests")),
         "assistant_groups" => Some(("assistant", "assistant_groups")),
         "assistant_invocation_turns" => Some(("assistant", "assistant_invocation_turns")),
@@ -438,6 +441,8 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "channel_whatsapp_native" => Some(("channels", "channel_whatsapp_native")),
         "cli_pairings" => Some(("account", "cli_pairings")),
         "connect_links" => Some(("account", "connect_links")),
+        "browser_sso_enrollments" => Some(("account", "browser_sso_enrollments")),
+        "browser_sso_grants" => Some(("security", "browser_sso_grants")),
         "consents" => Some(("account", "consents")),
         "credit_grants" => Some(("billing", "credit_grants")),
         "credit_schedule_recipients" => Some(("billing", "credit_schedule_recipients")),
@@ -448,9 +453,11 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "generated_artifact_content_series" => {
             Some(("account", "generated_artifact_content_series"))
         }
+        "image_publications" => Some(("assistant", "image_publications")),
         "invite_codes" => Some(("account_activity", "invite_codes")),
         "invocation_diagnostics" => Some(("account_activity", "invocation_diagnostics")),
         "lark_base_write_photos" => Some(("account", "lark_base_write_photos")),
+        "zoho_lark_transfers" => Some(("account", "zoho_lark_transfers")),
         "lark_base_writes" => Some(("account", "lark_base_writes")),
         "login_approvals" => Some(("security", "login_approvals")),
         "login_codes" => Some(("security", "login_codes")),
@@ -745,8 +752,42 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "role",
             "text",
             "created_at",
+            "task_proposal.id",
+            "task_proposal.assignees.id",
+            "task_proposal.assignees.name",
+            "task_proposal.reviewer.id",
+            "task_proposal.reviewer.name",
+            "task_proposal.contract.deliverables",
+            "task_proposal.contract.completion_criteria",
+            "task_proposal.contract.due_at",
+            "task_proposal.contract.timezone",
+            "task_proposal.status",
+            "task_proposal.task_id",
+            "task_proposal.created_at",
+            "task_proposal.decided_at",
         ],
         "assistant_group_read_states" => &["user_id"],
+        "assistant_group_tasks" => &[
+            "user_id",
+            "group_id",
+            "coordinator_agent_id",
+            "reviewer_agent_id",
+            "assignees.agent_id",
+            "assignees.delivery_message_id",
+            "deliverables",
+            "completion_criteria",
+            "due_at",
+            "timezone",
+            "status",
+            "source_message_id",
+            "review_message_id",
+            "terminal_message_id",
+            "terminal_actor",
+            "deadline_checked_at",
+            "deadline_disposition",
+            "created_at",
+            "updated_at",
+        ],
         "assistant_group_requests" => &["actor_user_id", "created_at"],
         "assistant_groups" => &["user_id", "name", "created_at", "updated_at"],
         "assistant_invocation_turns" => &["user_id", "conversation_id", "state", "created_at"],
@@ -911,6 +952,14 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "completed_at",
             "expires_at",
         ],
+        "browser_sso_enrollments" => &["user_id", "issuer", "subject", "revision"],
+        "browser_sso_grants" => &[
+            "user_id",
+            "client_id",
+            "source_session_id",
+            "expires_at",
+            "revoked",
+        ],
         "consents" => &["user_id", "expires_at"],
         "credit_grants" => &[
             "recipient_user_id",
@@ -949,6 +998,17 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "expires_at",
         ],
         "feature_flag_overrides" => &["created_at", "updated_at"],
+        "image_publications" => &[
+            "user_id",
+            "conversation_id",
+            "company",
+            "state",
+            "stage",
+            "post",
+            "verification",
+            "created_at",
+            "updated_at",
+        ],
         "invite_codes" => &[
             "usages.user_id",
             "usages.used_at",
@@ -963,6 +1023,7 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "expires_at",
         ],
         "lark_base_write_photos" => &["user_id", "created_at", "expires_at"],
+        "zoho_lark_transfers" => &["user_id", "state", "created_at", "updated_at"],
         "lark_base_writes" => &["user_id", "state", "created_at", "updated_at", "expires_at"],
         "login_approvals" => &["user_id", "expires_at"],
         "login_codes" => &["user_id", "status", "created_at", "expires_at"],
@@ -1455,6 +1516,25 @@ async fn resolve_ids(
     Ok((ids, false))
 }
 
+async fn joined_parent_ids(
+    db: &mongodb::Database,
+    parent: &str,
+    owner: Document,
+) -> AppResult<(Vec<Bson>, bool)> {
+    let (mut ids, truncated) = resolve_ids(db, parent, owner).await?;
+    if parent == crate::models::mcp_session::MCP_SESSION_COLLECTION {
+        // A legacy parent can migrate between scope resolution and the child query.
+        let successors: Vec<_> = ids
+            .iter()
+            .filter_map(Bson::as_str)
+            .filter(|id| uuid::Uuid::try_parse(id).is_ok())
+            .map(|id| Bson::String(super::mcp_session_storage::hash(id)))
+            .collect();
+        ids.extend(successors);
+    }
+    Ok((ids, truncated))
+}
+
 /// Resolve private scope once per export, rather than joining each message.
 async fn message_scope(db: &mongodb::Database, person: &str) -> AppResult<(Document, bool)> {
     let mut private = private_conversation_filter("");
@@ -1936,7 +2016,7 @@ async fn build_until(
                 let resolved = if tokio::time::Instant::now() < deadline {
                     tokio::time::timeout_at(
                         deadline,
-                        resolve_ids(db, parent, doc! {*owner_field: account_id}),
+                        joined_parent_ids(db, parent, doc! {*owner_field: account_id}),
                     )
                     .await
                     .ok()
@@ -2704,6 +2784,27 @@ mod tests {
         assert!(value.get("_id").is_none());
         assert_eq!(value["content"]["nested"][0]["amount"], "12.50");
         assert_eq!(value["content"]["message"], "visible sentinel-free content");
+    }
+
+    #[test]
+    fn browser_sso_export_includes_identity_metadata_without_credentials() {
+        let row = doc! {"_id":"CREDENTIAL_SENTINEL", "user_id":"synthetic-person",
+        "issuer":"https://issuer.example.test", "subject":"synthetic-subject", "revision":"synthetic-revision",
+        "client_id":"synthetic-client", "source_session_id":"synthetic-source", "revoked":false,
+        "userinfo_hash":"CREDENTIAL_SENTINEL", "secret_hash":"CREDENTIAL_SENTINEL",
+        "browser_hash":"CREDENTIAL_SENTINEL", "verifier":"CREDENTIAL_SENTINEL", "nonce":"CREDENTIAL_SENTINEL"};
+        let enrollment = safe_item(&row, fields_for("browser_sso_enrollments").unwrap());
+        assert_eq!(enrollment["subject"], "synthetic-subject");
+        let grant = safe_item(&row, fields_for("browser_sso_grants").unwrap());
+        assert_eq!(grant["client_id"], "synthetic-client");
+        assert_eq!(grant["source_session_id"], "synthetic-source");
+        assert!(
+            !serde_json::to_string(&(enrollment, grant))
+                .unwrap()
+                .contains("CREDENTIAL_SENTINEL")
+        );
+        assert!(export_spec("browser_sso_codes").is_none());
+        assert!(export_spec("browser_sso_transactions").is_none());
     }
 
     #[test]

@@ -1,6 +1,8 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { Label } from "@/components/ui/label";
+import { isEligibleMachineSpecialist } from "@/lib/machine-agent-eligibility";
+import { useAuthStore } from "@/stores/auth-store";
+import { Label, FieldHelp } from "@/components/ui/label";
 import { useRemoteMachineAdmission } from "@/hooks/use-remote-machine-admission";
 import { RemoteMachineCreate } from "@/components/machines/remote-machine-create";
 import { MachineSeparationSupport } from "@/components/shared/machine-isolation";
@@ -116,11 +118,12 @@ function MachineSetupContent() {
   const form = useAppForm<MachineChoices>({
     resolver: zodResolver(machineChoicesSchema),
     defaultValues: {
+      owner_id: null,
       separation: "automatic",
       legacy_warning_acknowledged: false,
       name: "my-machine",
-      where: "vm",
-      capabilities: ["shell", "files"],
+      where: "this_computer",
+      capabilities: [],
       grant_to: null,
       automatic_updates: true,
     },
@@ -134,6 +137,7 @@ function MachineSetupContent() {
       prefilled.current = setup.data.id;
       form.reset({
         ...setup.data.choices,
+        owner_id: setup.data.choices.owner_id ?? null,
         separation: setup.data.choices.separation ?? "automatic",
         legacy_warning_acknowledged: false,
         automatic_updates: setup.data.choices.automatic_updates ?? true,
@@ -149,7 +153,14 @@ function MachineSetupContent() {
   }, [setup.data]);
   const updater = useVerifiedUpdaterImage();
   const where = form.watch("where");
+  const organizationOwned = Boolean(form.watch("owner_id"));
   const capabilities = form.watch("capabilities");
+  const ownerId = form.watch("owner_id");
+  const actorId = useAuthStore(state => state.user?.id);
+  const selectedSpecialist = form.watch("grant_to");
+  useEffect(() => {
+    if (selectedSpecialist && agents.data && !agents.data.agents.some(agent => agent.id === selectedSpecialist && isEligibleMachineSpecialist(agent, ownerId, actorId))) form.setValue("grant_to", null);
+  }, [selectedSpecialist, ownerId, actorId, agents.data, form]);
   const locked =
     issuing ||
     Boolean(command) ||
@@ -202,13 +213,8 @@ function MachineSetupContent() {
     >
       <PageHeader
         title={translateUi("Add a machine")}
-        description={
-          hosted
-            ? translateUi("Configure a personal NyxID hosted machine and review its billing and data policies.")
-            : translateUi("Review the choices, then run one command on the machine.")
-        }
+        description={translateUi("Choose where the machine runs.")}
       />
-      {!hosted && <SetupSafety />}
       <Tabs
         value={hosted ? "hosted" : where}
         onValueChange={async (value) => {
@@ -223,7 +229,7 @@ function MachineSetupContent() {
             form.setValue("where", value as MachineChoices["where"]);
         }}
       >
-        <TabsList>
+        <TabsList aria-label={translateUi("Choose where the machine runs.")}>
           <TabsTrigger
             value="this_computer"
             disabled={locked}
@@ -240,10 +246,21 @@ function MachineSetupContent() {
               value="hosted"
               disabled={locked}
               className="px-2 sm:px-3"
-            >{translateUi("NyxID hosted")}</TabsTrigger>
+            >{translateUi("Managed by NyxID")}</TabsTrigger>
           )}
         </TabsList>
       </Tabs>
+      <div className="space-y-1">
+        {!hosted && <h2 className="type-card-title">{organizationOwned ? translateUi("Organization connection") : translateUi("Personal connection")}</h2>}
+        <p className="text-14 text-muted-foreground">{hosted
+          ? translateUi("NyxID creates and runs this machine for you. Review the workspace and billing terms below.")
+          : {
+              this_computer: translateUi("Connect this computer by running the setup command on it."),
+              vm: translateUi("Connect a VM you already manage by running the setup command inside it."),
+              docker: translateUi("Run the setup command on your Docker host to start a machine container."),
+            }[where]}</p>
+      </div>
+      {!hosted && <SetupSafety docker={where === "docker"} />}
       {hosted ? (
         <RemoteMachineCreate
           onCancel={() => void navigate({ to: "/assistant/machines" })}
@@ -268,7 +285,7 @@ function MachineSetupContent() {
                       <OrgScopeSelect
                         grouped
                         value={field.value ?? null}
-                        onChange={field.onChange}
+                        onChange={(value) => field.onChange(value || null)}
                         disabled={locked}
                         label={translateUi("Machine owner")}
                       />
@@ -300,7 +317,7 @@ function MachineSetupContent() {
                     <p>{translateUi("On Linux, provision distinct OS users by running the generated setup command with sudo and --separate-users. Separation also needs a managed browser; enable Browser only if you want to grant that capability. The command preserves your selected capabilities.")}</p>
                   )}
                   {form.watch("separation") === "shared_legacy" && (
-                    <p className="text-warning">{SHARED_LEGACY_WARNING}</p>
+                    <p className="text-warning">{translateUi(SHARED_LEGACY_WARNING)}</p>
                   )}
                 </>
               }
@@ -339,21 +356,21 @@ function MachineSetupContent() {
                 </GroupedRow>
               )}
             </GroupedList>
-            <GroupedList title={translateUi("Enable on this machine")}>
+            <GroupedList title={translateUi("Enable on this machine")} footer={translateUi("Choose at least one tool to connect this machine. Commands run with the operating system user’s permissions.")}>
               {(["shell", "files", "browser", "computer"] as const).map(
                 (capability) => (
                   <GroupedRow key={capability} asChild>
                     <Label>
-                      <span className="flex-1">{labels[capability]}</span>
+                      <span className="flex-1">{translateUi(labels[capability])}{capability === "computer" && !capabilities.includes("browser") ? <FieldHelp className="block">{translateUi("Enable Browser first")}</FieldHelp> : null}</span>
                       <Checkbox
-                        disabled={locked}
+                        disabled={locked || (capability === "computer" && !capabilities.includes("browser"))}
                         checked={capabilities.includes(capability)}
                         onCheckedChange={(checked) =>
                           form.setValue(
                             "capabilities",
                             checked
                               ? [...capabilities, capability]
-                              : capabilities.filter((c) => c !== capability),
+                              : capabilities.filter((c) => c !== capability && !(capability === "browser" && c === "computer")),
                           )
                         }
                       />
@@ -364,7 +381,7 @@ function MachineSetupContent() {
             </GroupedList>
             <GroupedList
               title={translateUi("Specialist access")}
-              footer={translateUi("Agent permissions are configured separately in agent settings. New assignments start with no allowed capabilities.")}
+              footer={translateUi("After the machine connects, open Details in Machines to review the specialist’s workspace and allowed tools.")}
             >
               <FormField
                 control={form.control}
@@ -376,7 +393,7 @@ function MachineSetupContent() {
                       value={field.value ?? "none"}
                       disabled={locked}
                       onValueChange={(value) =>
-                        field.onChange(value === "none" ? null : value)
+                        field.onChange(!value || value === "none" ? null : value)
                       }
                     >
                       <FormControl>
@@ -389,12 +406,11 @@ function MachineSetupContent() {
                         {agents.data?.agents
                           .filter(
                             (agent) =>
-                              agent.kind !== "nyxbot" &&
-                              agent.status !== "destroyed",
+                              isEligibleMachineSpecialist(agent, ownerId, actorId),
                           )
                           .map((agent) => (
                             <SelectItem key={agent.id} value={agent.id}>
-                              {agent.name}
+                              {agent.display_name ?? agent.name}
                             </SelectItem>
                           ))}
                       </SelectContent>
@@ -416,7 +432,7 @@ function MachineSetupContent() {
                     (capabilities.includes("computer") ||
                       capabilities.includes("browser")) && (
                       <p>
-                        {SINGLE_USER_WARNING}{translateUi(" Saved-login typing starts off; allow it later in Nodes settings. Setup asks once for administrator access to install browser policies. On macOS, also allow Screen Recording and Accessibility.")}</p>
+                        {translateUi(SINGLE_USER_WARNING)}{translateUi(" To enable saved-login typing later, open Machines → Details → Settings and rules. Setup asks once for administrator access to install browser policies. On macOS, also allow Screen Recording and Accessibility.")}</p>
                     )}
                 </>
               }
@@ -546,7 +562,7 @@ function MachinePairContent() {
       </form>
       {details ? (
         <div className="space-y-6">
-          <GroupedList title={translateUi("Machine")} footer={MACHINE_SAFETY}>
+          <GroupedList title={translateUi("Machine")} footer={translateUi(MACHINE_SAFETY)}>
             <GroupedRow title={translateUi("Hostname")} accessory={details.hostname} />
             <GroupedRow title={translateUi("Operating system")} accessory={details.os} />
             <GroupedRow title={translateUi("IP address")} accessory={details.ip} />
@@ -587,8 +603,7 @@ function MachinePairContent() {
             ) : (
               <GroupedRow>
                 <p role="status">
-                  {states[status.data?.status ?? decision.data.status] ??
-                    translateUi("Waiting for the machine…")}
+                  {translateUi(states[status.data?.status ?? decision.data.status] ?? "Waiting for the machine…")}
                 </p>
               </GroupedRow>
             )}
@@ -624,22 +639,26 @@ function MachinePairContent() {
   );
 }
 
-function SetupSafety() {
+function SetupSafety({ docker }: { readonly docker: boolean }) {
   useUiTranslation();
   return (
     <GroupedList
       title={translateUi("Before you start")}
       footer={
         <>
-          <p>{SINGLE_USER_SHELL_WARNING}</p>
-          <p>{translateUi("The Docker command downloads NyxID’s seccomp profile and passes --security-opt seccomp to enable Chromium’s user-namespace sandbox. It grants no additional container capabilities.")}</p>
-          <p>{translateUi("The image is pinned to this server’s release. After a server upgrade, recreate the container with the matching image and the same identity and workspace volumes to keep this machine connected.")}</p>
+          {!docker && <p>{translateUi(SINGLE_USER_SHELL_WARNING)}</p>}
+          {docker && (
+            <>
+              <p>{translateUi("The Docker command downloads NyxID’s seccomp profile and passes --security-opt seccomp to enable Chromium’s user-namespace sandbox. It grants no additional container capabilities.")}</p>
+              <p>{translateUi("The image is pinned to this server’s release. After a server upgrade, recreate the container with the matching image and the same identity and workspace volumes to keep this machine connected.")}</p>
+            </>
+          )}
         </>
       }
     >
       <GroupedRow title={translateUi("Review machine access")} />
       <GroupedFooter>
-        <p className="text-warning">{MACHINE_SAFETY}</p>
+        <p className="text-warning">{translateUi(MACHINE_SAFETY)}</p>
       </GroupedFooter>
     </GroupedList>
   );
@@ -662,10 +681,12 @@ function SetupProgress({ setup }: { readonly setup: MachineSetup }) {
         </>
       }
     >
-      <GroupedRow title={states[setup.status] ?? translateUi("Waiting for setup…")} />
-      {setup.status === "selection_required" && (
+      <GroupedRow title={translateUi(states[setup.status] ?? "Waiting for setup…")} />
+      {(setup.machine || setup.status === "selection_required") && (
         <GroupedRow asChild interactive>
-          <Link to="/assistant/machines">{translateUi("Review machine separation")}</Link>
+          <Link to="/assistant/machines" search={{ machine: setup.id, section: setup.status === "selection_required" ? "access" : "settings" }}>
+            {setup.status === "selection_required" ? translateUi("Review machine separation") : translateUi("Open machine settings")}
+          </Link>
         </GroupedRow>
       )}
       {setup.machine && (
@@ -676,13 +697,15 @@ function SetupProgress({ setup }: { readonly setup: MachineSetup }) {
             .join(", ")}
         />
       )}
-      <GroupedRow asChild interactive>
-        {setup.conversation_id ? (
+      {setup.conversation_id ? (
+        <GroupedRow asChild interactive>
           <Link to="/assistant" search={{ c: setup.conversation_id }}>{translateUi("Back to NyxBot")}</Link>
-        ) : (
-          <Link to="/nodes">{translateUi("View nodes")}</Link>
-        )}
-      </GroupedRow>
+        </GroupedRow>
+      ) : !setup.machine && setup.status !== "selection_required" && (
+        <GroupedRow asChild interactive>
+          <Link to="/assistant/machines">{translateUi("Machines")}</Link>
+        </GroupedRow>
+      )}
     </GroupedList>
   );
 }

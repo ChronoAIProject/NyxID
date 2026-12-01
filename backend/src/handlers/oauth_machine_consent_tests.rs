@@ -114,7 +114,7 @@ impl MachineConsentFixture {
         .unwrap()
     }
     async fn token_response(&self, code: &str) -> TokenResponse {
-        token_inner(&self.state, &TelemetryContext::default(), &HeaderMap::new(),
+        token_inner(None,&self.state, &TelemetryContext::default(), &HeaderMap::new(),
             serde_json::from_value(serde_json::json!({
                 "grant_type": "authorization_code", "code": code, "client_id": self.client,
                 "redirect_uri": "https://app.example/callback", "code_verifier": "machine-test-verifier"
@@ -331,6 +331,16 @@ async fn machine_oauth_management_status_follows_signed_client_journey() {
         )
     };
 
+    let inventory_authorization = async |client: &str| {
+        let list = read(&app, &owner, "/api/v1/users/me/consents").await;
+        list["consents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["client_id"] == client)
+            .unwrap()["authorization"]
+            .clone()
+    };
     let base_callback = decide("allow", &authorize().await).await;
     let base_code = base_callback
         .query_pairs()
@@ -344,6 +354,39 @@ async fn machine_oauth_management_status_follows_signed_client_journey() {
         before["oauth_machine_status"],
         "consent_machine_scope_missing"
     );
+    let reconnect = json!({"kind": "reauthorize", "start": "from_application"});
+    assert_eq!(
+        before["authorization"],
+        json!({
+            "status": "partially_authorized",
+            "machine_reason": "consent_machine_scope_missing",
+            "required_action": reconnect
+        })
+    );
+    assert_eq!(
+        inventory_authorization(&f.client).await,
+        before["authorization"]
+    );
+    assert_eq!(
+        inventory_authorization(&control_client).await,
+        json!({
+            "status": "machine_unavailable", "machine_reason": "client_machine_scope_missing", "required_action": null
+        })
+    );
+    let refused = request(
+        &app,
+        &owner,
+        "PUT",
+        &path,
+        "application/json",
+        json!({
+            "expected_revision": 1, "expected_grant_id": "absent", "selection": f.selection()
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(read(&app, &owner, &path).await, before);
     assert_eq!(before["source_validity_reason"], "ineligible");
     assert_eq!(before["grant_validity_reason"], "missing");
 
@@ -365,6 +408,7 @@ async fn machine_oauth_management_status_follows_signed_client_journey() {
     assert_eq!(foreign["source_validity_reason"], "ineligible");
     assert_eq!(absent["source_validity_reason"], "missing");
     for result in [foreign, absent] {
+        assert!(result.get("authorization").is_none());
         assert!(result.get("oauth_machine_status").is_none());
         assert!(result.get("oauth_machine_services").is_none());
         assert!(result["grant"].is_null());
@@ -439,6 +483,16 @@ async fn machine_oauth_management_status_follows_signed_client_journey() {
             .any(|scope| scope == "machine")
     );
     let after = read(&app, &owner, &path).await;
+    assert_eq!(
+        after["authorization"],
+        json!({
+            "status": "authorized", "machine_reason": "valid", "required_action": null
+        })
+    );
+    assert_eq!(
+        inventory_authorization(&f.client).await,
+        after["authorization"]
+    );
     assert_eq!(after["oauth_machine_status"], "valid");
     assert_eq!(after["source_and_grant_valid"], true);
     assert!(after["grant"]["id"].is_string());

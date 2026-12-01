@@ -216,6 +216,7 @@ async fn mcp_proxy_caller_bearer_matches_rest_for_each_auth_type_direct_and_node
             mfa_method: None,
             mfa_assured: Some(false),
             mfa_exemption: None,
+            federation: None,
             id: uuid::Uuid::new_v4().to_string(),
             user_id: f.owner.clone(),
             token_hash: crate::crypto::token::hash_token(&raw_session),

@@ -519,7 +519,9 @@ Deleting a
 group deletes its transcript and member threads; purging an agent removes it
 from its groups. HTTP: `/assistant/nyxagent/groups[/{id}[/messages]]`; NyxBot
 tools: `create_group`, `list_groups`, `post_to_group`, `update_group`,
-`delete_group`.
+`delete_group`. In a personal group, the owner can also create a task with
+explicit delivery receipts, independent review and a single scheduled deadline
+check. See [One-time deadline for a personal group task](../NYXBOT_SCHEDULES.md#one-time-deadline-for-a-personal-group-task).
 
 ## 11. Lifecycle
 
@@ -1793,8 +1795,8 @@ mode with `access_mode_override`.
 
 ### Progress replies during external checks
 
-In an agent’s Profile, **Channel progress reply** enables the optional
-`channel_checking_notice` boolean. A first-party human maintainer can also set
+In Agent details → Channels, **Channel progress reply** enables the optional
+`channel_checking_notice` boolean. When Channels is unavailable, its editor appears in Overview. The setting uses Review changes and Save changes. A first-party human maintainer can also set
 it through `PATCH /api/v1/assistant/nyxagent/agents/{id}`. Omitted fields preserve
 the current value; existing agents default to `false`. This applies to both
 NyxBot and specialists, including their authorized guest channel turns.
@@ -1981,7 +1983,7 @@ An absent bot agent binding means NyxBot. Agent/reason claims are transactional
 and limited to one per 24 hours; metadata receipts expire after 48 hours. No
 model wake-up is needed, no visitor content is included, and no group receives
 the owner's diagnostic. See the engine's guest model route section for the
-closed reasons, runtime fixtures and model-routes.json maintenance contract.
+owner setup, readiness reasons and runtime request fixtures.
 
 ## Protected org connections and hosted personal setup
 
@@ -2003,7 +2005,8 @@ Specialists never mint links, even in routed mode. Their refusal includes only s
 
 Opening private chats to everyone, enabling group members or relinking an open
 bot starts model setup for the linked agent/profile. NyxBot should report the
-returned `guest_readiness`: `setting_up` means preparation is running, `ready`
+returned `guest_readiness`. For `pending`, setup starts automatically when the
+first visitor messages. Status `setting_up` means preparation is running. Status `ready`
 means the model route is ready (not proof of complete business information or testing), and `not_ready` includes the fix for a real failure
 (such as unavailable model credentials or credits). Do not ask owners to send a
 warm-up message. The first admitted visitor waits in a source-bound guest queue,
@@ -2014,7 +2017,13 @@ originating admitted guest lane at admission, before the engine and before
 credential dispatch. Its own hidden conversation/key still own setup and
 settlement; source or policy revocation refuses further work. Setup uses the
 same admitted-turn validator as the guest: subscription stop/expiry alone does
-not revoke either already-admitted turn. A failed attempt
+not revoke either already-admitted turn. Enrolled followed turns preserve the
+ordinary child transcript ID while their hosted execution is bound separately
+to the exact source, actor and destination under the
+[channel guest contract](../CHANNEL_BOT_GUEST_ACCESS_SPEC.md#code-and-storage-boundaries).
+Model-setup queue recovery validates the pending hosted source before its turn
+is bound; admitted delivery validation applies after admission.
+A failed attempt
 without model dispatch retries on the next admitted message after the existing
 60-second backoff; dispatched model failures back off up to 3,600 seconds. Setup failures add a closed optional `failure_step`, projected
 as `failure_reason.guest_setup_step`; public failure codes are unchanged.
@@ -2155,7 +2164,12 @@ per-minute limit. Verified members retain existing access and billing rules.
 
 Binding metadata lives on `org_specialist`, sender verification in
 `org_channel_sender_links`; optional `org_execution` origins carry the exact
-actor/revision through queueing, thread follow, recovery and late delivery.
+actor and binding revision through queueing, thread follow, recovery and late
+delivery. For verified members the challenge, sender link and execution origin
+also capture the member's eligibility revision. Returning to Member or Admin
+requires a fresh confirmation and starts a new hidden group lane. Old queued
+messages, origin-bound deliveries and cards keep the revision captured before
+the change. A member can start new work in their private home with a new key.
 First-party human endpoints under `/assistant/nyxagent/channels/{id}` are
 `GET/PUT org-specialist`, `POST/DELETE member-link`,
 `GET member-link/{challenge}`, and `POST member-link/{challenge}/confirm`.
@@ -2408,3 +2422,86 @@ an enrolled organization-specialist execution lane. See
 [authenticated X outcomes](../CHANNEL_ACTIVITY.md#authenticated-inbound-outcomes-and-x-chat-limits).
 
 Gateway reply-target receipt waits reuse this preparation state: exact 409 `routed_reply_in_progress`, any 5xx, no HTTP response and unreadable/unparseable 2xx allow only the identical same-key operation, with admission recorded only for the exact 409. Marker v2 excludes #2561 workers; v1 upgrades on acquire. A stale sending row needs the frozen request hash v1 and committed target, and retains the original send barrier as its deadline anchor. Every pending wait remains `started` in dispatch lookup. The [receipt and dispatch lookup contract](../CHANNEL_EVENT_GATEWAY.md#reply-target-receipts-and-dispatch-lookup) specifies bounds, automatic compatibility readiness and output suppression after local ownership.
+
+## Built-in (system) skills
+
+Platform admins select up to eight public Ornn skills at **Admin → Built-in
+skills** (`/admin/assistant/system-skills`) or with:
+
+```bash
+nyxid admin assistant system-skills show --output json
+nyxid admin assistant system-skills set --skill nyxbot@1.0 --skill cma@2.0
+nyxid admin assistant system-skills set --clear
+```
+
+The selection is platform-wide, ordered and revision-fenced. NyxID resolves
+exact major.minor versions, SHA-256 hashes and the pinned dependency closure
+through the admin's own signed Ornn identity, verifies every package, and
+refuses roots or dependencies without confirmed public visibility. This does
+not publish skill content. The first save uses revision 0; concurrent saves
+return 409 and require a reload. Audit events contain identifiers and counts,
+never package content.
+
+When the acting person's default-off `assistant:system-skills` flag is enabled,
+NyxBot and all personal and organization specialists receive a separate stable
+built-in guidance block. Guests receive none. Skills remain untrusted guidance
+and confer no grants, approval bypass, model selection or script execution.
+Packages load on demand using `nyxid__skill_read` and the existing bound-skill
+reader, with the normal package, hash and paging checks. Its allowed set is the
+agent's enabled attached pins and their dependencies plus effective built-in
+pins for the acting person. The same live set is checked in the proxy projection
+and immediately before dispatch, including catalog-only reads. Bound package
+reads never follow redirects. Personal agents use their owner's connection;
+organization specialists use the owning org's connection and its existing
+60-second membership callback, retaining the acting person's signed identity.
+Specialists use signed identity without resource-request proofs; eligible
+personal NyxBot reads retain proof issuance. No system skill
+is automatically preloaded. A specialist does not need an Ornn service grant
+for a server-resolved exact package read. This authorizes only that package and
+retains turn fences, operation scopes, approvals and audit. Ordinary Ornn reads
+and proxy calls retain their service-grant checks.
+
+An agent's own attached pin wins by skill ID **or name**, including when that pin
+is disabled. NyxBot's built-in switches are enabled by default. In **NyxBot
+settings → Built-in skills for specialists**, the owner chooses whether those
+switches are the **default** for specialists or **override** all specialists.
+The default mode lets each specialist set its own choice or **Use NyxBot’s
+choice**. Override mode locks specialist controls, retains their saved choices,
+and applies NyxBot's choices until the owner switches back to defaults. An
+organization specialist uses the acting member's personal NyxBot choices and
+mode. No NyxBot yet means enabled by default.
+
+Owners and organization maintainers use the agent's **Skills → Built-in skills**
+section, or `PUT /api/v1/assistant/nyxagent/agents/{id}/system-skills/{skill_id}`
+with `{"enabled":false}` / `{"enabled":true}` for an explicit choice and
+`{"enabled":null}` to inherit. Clearing a stale skill ID is allowed. Writing a
+specialist choice while the acting person's mode is override returns 409:
+`Built-in skills for specialists are managed by NyxBot settings`. The toggle is
+human-only and rollout-gated, and its metadata appears in skill history.
+`nyxid__update_settings` cannot change the specialist mode; there is no native
+tool for toggles. Changing the mode requires the rollout flag; other owner
+settings stay available with the flag off. The built-in Test action is read-only. Attachment, preload,
+improve, draft and learning operate on own pins only. Requesting an effective
+built-in returns instructions to read it immediately and creates no access request.
+Settings and NyxBot choices are loaded only with the flag enabled and a nonempty
+admin set; turn preparation reuses the settings it already needs.
+
+A change in effective built-in guidance resets each affected NyxAgent session
+once on its next turn, using the normal bounded recap. An unchanged effective
+set does not reset a session. Exact package contents are fetched and verified
+against their pins on each read. Legacy sessions without an instruction fingerprint reset once
+when adopting non-empty built-in skill guidance. Authoring and preloaded skill
+guidance retain their existing legacy-session behavior. Once the rollout flag
+is known to be enabled, a database failure loading built-in configuration or
+inheritance fails preparation. If the shared rollout flag lookup fails, optional
+authoring and built-in guidance stay disabled for that turn.
+
+**Rollout:** upgrade every backend replica before enabling
+`assistant:system-skills` for any person; a mixed fleet alternates prompt
+fingerprints and repeatedly resets sessions. Configuration endpoints work with
+the flag off. To roll back, turn the flag off first (one context reset), then
+restore older binaries. The separate `assistant_system_skills` platform document
+and defaulted `AssistantAgent.system_skill_overrides` /
+`AssistantSettings.system_skills_for_specialists` fields remain inert on old
+binaries. All agent and settings writers preserve sibling fields with atomic
+field updates.

@@ -264,8 +264,14 @@ Machine access on a new session does not revoke another session's existing grant
 
 In Authorized Apps, the grant and expiry dates describe base OAuth consent.
 Machine permissions opens the [owner Machine grant read](../API.md#get-apiv1usersmeconsentsclient_idmachine-grant)
-for the selected app. Its effective status comes from the saved client, consent,
-and grant. Initial approval and renewal start in the client’s signed OAuth flow.
+for the selected app. The card and dialog report the same aggregate
+status and first Machine blocker from the owner, registration, consent and grant.
+A client that lacks the required scopes needs a registration change. For a
+recoverable consent or grant, `required_action.start` is `from_application`.
+The app starts a fresh code flow with its own state, PKCE challenge, registered
+callback, Machine and REST proxy scopes. The owner reviews NyxID’s signed
+request and saves the Machine selection. The management PUT edits an existing
+active grant by ID and revision. Only the signed flow can grant or renew consent.
 
 ### Browser delivery and native handoff
 

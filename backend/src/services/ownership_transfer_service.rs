@@ -638,6 +638,28 @@ pub(crate) async fn preview_with_platform(
     result
 }
 
+pub(crate) mod consent;
+
+#[derive(Clone)]
+pub(crate) enum TransferDecision {
+    Propose {
+        audit_actor: crate::services::audit_service::AuditActor,
+        session_id: Option<String>,
+    },
+    Accept {
+        invitation_id: String,
+        recipient: String,
+        enforce_admin_mfa: bool,
+    },
+    #[cfg(test)]
+    ExerciseCommit,
+}
+
+pub(crate) enum TransferOutcome {
+    Pending(crate::models::ownership_transfer::PendingTransfer),
+    Completed(OwnershipTransfer),
+}
+
 pub struct TransferCommand<'a> {
     pub actor: &'a str,
     pub api_key_id: Option<&'a str>,
@@ -656,7 +678,18 @@ pub async fn transfer_with_keys(
     keys: Option<&crate::crypto::aes::EncryptionKeys>,
     command: TransferCommand<'_>,
 ) -> AppResult<OwnershipTransfer> {
-    transfer_with_platform(db, keys, command, access::OwnershipPlatformAccess::Granted).await
+    match transfer_with_platform(
+        db,
+        keys,
+        command,
+        access::OwnershipPlatformAccess::Granted,
+        TransferDecision::ExerciseCommit,
+    )
+    .await?
+    {
+        TransferOutcome::Completed(receipt) => Ok(receipt),
+        TransferOutcome::Pending(_) => unreachable!(),
+    }
 }
 
 pub(crate) async fn transfer_with_platform(
@@ -664,7 +697,8 @@ pub(crate) async fn transfer_with_platform(
     keys: Option<&crate::crypto::aes::EncryptionKeys>,
     command: TransferCommand<'_>,
     platform_access: access::OwnershipPlatformAccess,
-) -> AppResult<OwnershipTransfer> {
+    decision: TransferDecision,
+) -> AppResult<TransferOutcome> {
     let TransferCommand {
         actor,
         api_key_id,
@@ -731,7 +765,7 @@ pub(crate) async fn transfer_with_platform(
             )
             .await?;
             session.commit_transaction().await?;
-            Ok(receipt)
+            Ok(TransferOutcome::Completed(receipt))
         } else {
             Err(AppError::Conflict(
                 "Transfer request ID was already used for another operation".into(),
@@ -752,7 +786,8 @@ pub(crate) async fn transfer_with_platform(
     // Authenticate captured material after ACL admission and before the retrying
     // transaction. The exact raw source predicate fences ownership, ciphertext,
     // markers, headers and formerly absent fields together at commit.
-    let credential_rebind = if kind == ResourceKind::Service {
+    let committing = !matches!(decision, TransferDecision::Propose { .. });
+    let credential_rebind = if committing && kind == ResourceKind::Service {
         let source = db
             .collection::<Document>(SERVICES)
             .find_one(doc! {"_id":&resource_id,"is_active":true})
@@ -823,7 +858,7 @@ pub(crate) async fn transfer_with_platform(
     if kind == ResourceKind::ChannelBot {
         super::durable_wake_tests::after("channel_transfer_after_secret_snapshot").await;
     }
-    let refresh_key_id = if kind == ResourceKind::ChannelBot {
+    let refresh_key_id = if committing && kind == ResourceKind::ChannelBot {
         db.collection::<Document>(BOTS)
             .find_one(doc! { "_id": &resource_id, "platform": "x", "is_active": true })
             .projection(doc! { "connection_id": 1 })
@@ -855,6 +890,7 @@ pub(crate) async fn transfer_with_platform(
             &keys,
             move |transaction, keys| {
                 let keys = *keys;
+                let decision = decision.clone();
                 let db = db.clone();
                 let request_id = request_id.clone();
                 let receipt_matches = receipt_matches.clone();
@@ -868,7 +904,7 @@ pub(crate) async fn transfer_with_platform(
                 let credential_rebind = credential_rebind.clone();
                 let fresh_oauth_handle = fresh_oauth_handle.clone();
                 Box::pin(async move {
-                    let result: AppResult<OwnershipTransfer> = async {
+                    let result: AppResult<TransferOutcome> = async {
             if let Some(receipt) = db
                 .collection::<OwnershipTransfer>(TRANSFERS)
                 .find_one(doc! { "_id": &request_id })
@@ -881,10 +917,10 @@ pub(crate) async fn transfer_with_platform(
                     ));
                 }
                 access::authorize_replay(&db, transaction, &receipt, first_party_human, platform_access).await?;
-                return Ok(receipt);
+                return Ok(TransferOutcome::Completed(receipt));
             }
             let owner = access::resource_owner(&db, transaction, kind, &resource_id).await?;
-            access::authorize_resource(&db, transaction, &actor, api_key_id.as_deref(), first_party_human, kind, &resource_id, &owner, true, platform_access).await?;
+            let platform_authority = access::authorize_resource(&db, transaction, &actor, api_key_id.as_deref(), first_party_human, kind, &resource_id, &owner, true, platform_access).await?;
             let reviewed = inspect(
                 &db,
                 transaction,
@@ -900,12 +936,7 @@ pub(crate) async fn transfer_with_platform(
                     "The resource changed. Review a fresh transfer preview".into(),
                 ));
             }
-            // The fence bumps the bot's route revision, so it must follow the
-            // version check that hashes the bot document.
-            if kind == ResourceKind::ChannelBot {
-                super::platform_bot_authority::fence_personal_routes(&db, &resource_id, &owner, transaction).await?;
-            }
-            if reviewed.moves_oauth_credential
+            if committing && reviewed.moves_oauth_credential
                 && reviewed.oauth_credential_id.as_deref() != refresh_key_id.as_deref()
             {
                 return Err(AppError::Conflict(
@@ -914,6 +945,23 @@ pub(crate) async fn transfer_with_platform(
             }
             if !reviewed.blockers.is_empty() {
                 return Err(AppError::Conflict(reviewed.blockers.join(". ")));
+            }
+            let acceptance_audit = match &decision {
+                TransferDecision::Propose { session_id, audit_actor } => {
+                    let pending = consent::propose(&db, transaction, &reviewed, &request_id, audit_actor,
+                        first_party_human, platform_authority, session_id.as_deref()).await?;
+                    return Ok(TransferOutcome::Pending(pending));
+                }
+                TransferDecision::Accept {invitation_id, recipient, enforce_admin_mfa} => {
+                    Some(consent::claim(&db, transaction, &request_id, invitation_id, recipient, &destination, *enforce_admin_mfa).await?)
+                }
+                #[cfg(test)]
+                TransferDecision::ExerciseCommit => None,
+            };
+            // The fence bumps the bot's route revision, so it must follow the
+            // version check that hashes the bot document.
+            if kind == ResourceKind::ChannelBot {
+                super::platform_bot_authority::fence_personal_routes(&db, &resource_id, &owner, transaction).await?;
             }
             let owner = db
                 .collection::<Document>(USERS)
@@ -1086,7 +1134,12 @@ pub(crate) async fn transfer_with_platform(
                     &db, transaction, &resource_id,
                 ).await?;
             }
+            let accepted_by = match &decision {
+                TransferDecision::Accept { recipient, .. } => Some(recipient.clone()),
+                _ => None,
+            };
             let receipt = OwnershipTransfer {
+                accepted_by,
                 tool_transfer: reviewed.tool_transfer,
                 id: request_id.clone(),
                 actor_user_id: actor.clone(),
@@ -1103,7 +1156,16 @@ pub(crate) async fn transfer_with_platform(
                 .insert_one(&receipt)
                 .session(&mut **transaction)
                 .await?;
-            Ok(receipt)
+            if let Some(actor) = acceptance_audit {
+                crate::services::audit_service::log_actor_event_in_transaction(
+                    &db, transaction, &actor, "admin_ownership_transferred",
+                    serde_json::json!({"transfer_id":receipt.id, "resource_kind":receipt.resource_kind,
+                    "resource_id":receipt.resource_id, "previous_owner_user_id":receipt.previous_owner_user_id,
+                    "new_owner_user_id":receipt.new_owner_user_id, "retired_routes":receipt.retired_routes,
+                    "accepted_by":receipt.accepted_by}),
+                ).await?;
+            }
+            Ok(TransferOutcome::Completed(receipt))
         }
         .await;
                     transaction_result(result)
@@ -1144,7 +1206,7 @@ pub(crate) async fn transfer_with_platform(
                     )
                     .await?;
                     session.commit_transaction().await?;
-                    Ok(receipt)
+                    Ok(TransferOutcome::Completed(receipt))
                 }
                 Some(_) => Err(AppError::Conflict(
                     "Transfer request ID was already used for another operation".into(),

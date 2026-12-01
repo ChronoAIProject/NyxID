@@ -14,7 +14,7 @@ Pick your client below. Use the hosted MCP URL shown in its instructions, or sub
 ### Claude Code
 
 ```bash
-claude mcp add --transport http --scope user nyxid https://nyx-api.chrono-ai.fun/mcp
+claude mcp add --transport http --scope user nyxid https://api.nyxid.ai/mcp
 ```
 
 Open Claude Code, run `/mcp`, select NyxID and complete authentication.
@@ -24,7 +24,7 @@ Open Claude Code, run `/mcp`, select NyxID and complete authentication.
 In **Tools & MCP**, add a custom server to your MCP configuration:
 
 ```json
-{"mcpServers":{"nyxid":{"url":"https://nyx-api.chrono-ai.fun/mcp"}}}
+{"mcpServers":{"nyxid":{"url":"https://api.nyxid.ai/mcp"}}}
 ```
 
 Open the server entry and follow the sign-in prompt.
@@ -32,7 +32,7 @@ Open the server entry and follow the sign-in prompt.
 ### Codex
 
 ```bash
-codex mcp add nyxid --url https://nyx-api.chrono-ai.fun/mcp
+codex mcp add nyxid --url https://api.nyxid.ai/mcp
 codex mcp login nyxid
 ```
 

@@ -1,3 +1,6 @@
+#[path = "assistant_skill_authoring_tests/historical.rs"]
+mod historical;
+
 use super::*;
 use crate::{
     models::{
@@ -21,63 +24,6 @@ mod validation_regressions;
 
 #[path = "assistant_learning_recovery_tests.rs"]
 pub(crate) mod recovery;
-
-pub(crate) async fn contextualize(
-    keys: &crate::crypto::aes::EncryptionKeys,
-    raw: &mut bson::Document,
-) {
-    use crate::crypto::record_field::RecordContext;
-    use bson::{Binary, spec::BinarySubtype};
-    let row: AssistantAgentLearningProposal = bson::from_document(raw.clone()).unwrap();
-    for (name, marker, path) in [
-        (
-            "body_encrypted",
-            "body_context_version",
-            vec!["body_encrypted", &row.agent_id],
-        ),
-        (
-            "scope_encrypted",
-            "scope_context_version",
-            vec!["scope_encrypted", &row.agent_id],
-        ),
-        (
-            "interface_encrypted",
-            "interface_context_version",
-            vec![
-                "publication",
-                "interface_encrypted",
-                &row.agent_id,
-                row.publication
-                    .as_ref()
-                    .map_or("", |p| p.operation_id.as_str()),
-            ],
-        ),
-    ] {
-        let parent = if name == "interface_encrypted" {
-            let Ok(p) = raw.get_document_mut("publication") else {
-                continue;
-            };
-            p
-        } else {
-            &mut *raw
-        };
-        let Ok(bytes) = parent.get_binary_generic(name) else {
-            continue;
-        };
-        let clear = keys.decrypt(bytes).await.unwrap();
-        let ctx =
-            RecordContext::new(PROPOSALS_COLLECTION_NAME, &row.id, &row.owner_id, &path).unwrap();
-        let bytes = keys.encrypt_record(&clear, &ctx).await.unwrap();
-        parent.insert(
-            name,
-            Binary {
-                subtype: BinarySubtype::Generic,
-                bytes,
-            },
-        );
-        parent.insert(marker, 3_i32);
-    }
-}
 
 #[path = "assistant_skill_authoring_meta_lifecycle_tests.rs"]
 mod meta_lifecycle;
@@ -308,6 +254,8 @@ async fn pending_source_read_keeps_one_retryable_proposal_without_a_card() {
         )
         .insert_one(
             crate::models::service_approval_config::ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
                 approvers: Default::default(),
                 id: Uuid::new_v4().to_string(),
                 user_id: f.owner.clone(),
@@ -1405,7 +1353,7 @@ pub(crate) async fn setup_ornn(f: &Fixture) -> MockServer {
         .unwrap();
     server
 }
-async fn mount_publication(
+pub(crate) async fn mount_publication(
     f: &Fixture,
     server: &MockServer,
     row: &AssistantAgentLearningProposal,
@@ -2555,6 +2503,8 @@ async fn authored_approval_uses_signed_person_and_pins_exact_post_then_put_versi
         )
         .insert_one(
             crate::models::service_approval_config::ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
                 approvers: Default::default(),
                 id: Uuid::new_v4().to_string(),
                 user_id: f.owner.clone(),
@@ -5893,6 +5843,8 @@ async fn pending_source_read_timeout_keeps_retryable_reservation_without_a_card(
         )
         .insert_one(
             crate::models::service_approval_config::ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
                 approvers: Default::default(),
                 id: Uuid::new_v4().to_string(),
                 user_id: f.owner.clone(),
@@ -6773,11 +6725,7 @@ async fn unavailable_scope_preview_distinguishes_decryption_parse_and_legacy_row
     let (row, card) = make(&f, input(&f.chat.agent_id)).await;
     for bytes in [
         vec![0, 1, 2],
-        f.state
-            .encryption_keys
-            .encrypt(b"invalid JSON")
-            .await
-            .unwrap(),
+        hex::decode(historical::INVALID_SCOPE).unwrap(),
     ] {
         f.state.db.collection::<bson::Document>(PROPOSALS_COLLECTION_NAME)
             .update_one(doc! {"_id":&row.id}, doc! {"$set":{"scope_encrypted":bson::Binary {subtype:bson::spec::BinarySubtype::Generic,bytes}}, "$unset":{"scope_context_version":""}}).await.unwrap();

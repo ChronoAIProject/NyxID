@@ -1332,7 +1332,7 @@ async fn new_route_key(
     key_service::create_api_key(
         &state.db,
         key_owner,
-        &format!("NyxBot channel route {}", identifier(label)),
+        &engine::bot_key_name("NyxBot channel route", label),
         "read proxy",
         crate::services::api_key_validation::NewKeyExpiry::NeverExpires(
             crate::services::api_key_validation::NonExpiringReason::ManagedNyxbot,
@@ -1856,7 +1856,7 @@ async fn connect_tool_inner(
             "Another NyxID bot, {} ({}), is registered for the same app, and the app delivers \
             events to only one of them. Either {point}, or link the agent to that bot instead \
             and delete the duplicate.",
-            identifier(&twin.label),
+            engine::bot_reference(&twin.label, Some(&twin.platform_bot_username), &twin.id),
             twin.id,
         ));
     }
@@ -2158,9 +2158,12 @@ async fn settle_and_wake(
     kind: &str,
     text: String,
     error: Option<&'static str>,
+    notice: Option<Box<crate::models::assistant_conversation::ChannelBotNotice>>,
 ) -> AppResult<()> {
+    let mut event = crate::services::nyxbot_watch_service::watch_event(watch, kind, text);
+    event.channel_bot = notice;
     if watch.invocation_id.is_some() {
-        if crate::services::machine_service::settle_watch(&state.db, watch, kind, text, error)
+        if crate::services::machine_service::settle_watch_event(&state.db, watch, event, error)
             .await?
         {
             Box::pin(super::assistant_team::wake(
@@ -2199,9 +2202,7 @@ async fn settle_and_wake(
             state,
             &watch.user_id,
             &watch.conversation_id,
-            vec![crate::services::nyxbot_watch_service::watch_event(
-                watch, kind, text,
-            )],
+            vec![event],
         ))
         .await;
     }
@@ -2411,6 +2412,7 @@ async fn channel_bot_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<(
                     "channel_bot_setup_finished",
                     text.into(),
                     Some(code),
+                    None,
                 )
                 .await?;
             }
@@ -2465,6 +2467,18 @@ async fn channel_bot_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<(
     } else {
         String::new()
     };
+    let reference = engine::bot_reference(&bot.label, Some(&bot.platform_bot_username), &bot.id);
+    let notice = engine::channel_bot_notice(
+        if outcome.is_ok() {
+            "channel_bot_linked"
+        } else {
+            "channel_bot_link_failed"
+        },
+        &bot.platform,
+        &bot.label,
+        Some(&bot.platform_bot_username),
+        outcome.as_ref().ok().map(|(agent, _)| agent.name.as_str()),
+    );
     let mut text = match &outcome {
         // Created in Telegram through NyxID: the account that created it is
         // already the owner's, so nothing is left to verify.
@@ -2474,7 +2488,7 @@ async fn channel_bot_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<(
             send a message) to check the first reply. A reply has not been verified yet. Only if they chat from a different account, \
             give them this verification step: {}",
             identifier(&bot.platform),
-            identifier(&bot.label),
+            reference,
             identifier(&agent.name),
             value["link"]
         ),
@@ -2482,7 +2496,7 @@ async fn channel_bot_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<(
             "The {} channel bot {} the user just created is now linked to {}. Give the user \
             its owner-verification step: {}",
             identifier(&bot.platform),
-            identifier(&bot.label),
+            reference,
             identifier(&agent.name),
             value["link"]
         ),
@@ -2490,7 +2504,7 @@ async fn channel_bot_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<(
             "The {} channel bot {} was created but could not be linked ({}). {} Try \
             nyxid__connect_channel_bot with bot_id {}.",
             identifier(&bot.platform),
-            identifier(&bot.label),
+            reference,
             error_code(error),
             gateway_error_guidance(error_code(error)),
             bot.id
@@ -2509,6 +2523,7 @@ async fn channel_bot_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<(
         "channel_bot_linked",
         format!("{}\n{context}", text.chars().take(1200).collect::<String>()),
         outcome.as_ref().err().map(error_code),
+        Some(notice),
     )
     .await?;
     Ok(())
@@ -2548,7 +2563,7 @@ async fn connect_link_watch(state: &AppState, watch: &NyxbotWatch) -> AppResult<
     let Some(watch) = claim(state, watch, doc! {}).await? else {
         return Ok(());
     };
-    settle_and_wake(state, &watch, "connection_finished", text, None).await?;
+    settle_and_wake(state, &watch, "connection_finished", text, None, None).await?;
     Ok(())
 }
 
@@ -3386,22 +3401,28 @@ async fn owner_linked(state: &AppState, row: &NyxbotChannel, method: &str) -> In
             "The user verified their {} account on channel bot {}; it now reaches {} there. \
             No confirmation is needed.",
             identifier(&row.platform),
-            identifier(&row.bot_label),
+            engine::bot_reference(
+                &row.bot_label,
+                row.bot_username.as_deref(),
+                &row.channel_bot_id
+            ),
             identifier(&agent_name)
         );
+        let mut event = crate::services::assistant_team_service::bound_event(
+            "channel_owner_verified",
+            text,
+            None,
+            None,
+        );
+        event.channel_bot = Some(engine::channel_bot_notice(
+            "channel_owner_verified",
+            &row.platform,
+            &row.bot_label,
+            row.bot_username.as_deref(),
+            Some(&agent_name),
+        ));
         crate::services::shutdown::process().spawn(async move {
-            super::assistant_team::notify(
-                &state,
-                &owner,
-                &source,
-                vec![crate::services::assistant_team_service::bound_event(
-                    "channel_owner_verified",
-                    text,
-                    None,
-                    None,
-                )],
-            )
-            .await;
+            super::assistant_team::notify(&state, &owner, &source, vec![event]).await;
         });
     }
     Inbound::Reply(
@@ -3762,6 +3783,7 @@ async fn start_chat_turn(
                 source_event_id: event_key,
                 sender_id: facts.sender_id,
                 audience: facts.audience,
+                shared_room_verified: facts.shared_room_verified,
                 meta_grant_id: meta_grant.as_ref().map(|grant| grant.grant_id.as_str()),
             },
             meta_grant.as_ref(),
@@ -3867,7 +3889,21 @@ async fn start_chat_turn(
         (id, exists)
     };
     if origin.thread.is_some() {
-        let follow_conversation = if channel_guest.is_some() && origin.org_execution.is_none() {
+        let org_follow_lane;
+        let follow_conversation = if channel_guest.is_some() && origin.org_execution.is_some() {
+            // Follow metadata owns the ordinary org transcript lane. The
+            // enrolled guest executes in its separately fenced hosted context.
+            org_follow_lane = crate::services::org_channel_service::transcript::lane_for_grant(
+                &state.db,
+                &origin,
+                &actor,
+                &agent_id,
+                meta_grant.as_ref(),
+            )
+            .await?
+            .0;
+            &org_follow_lane
+        } else if channel_guest.is_some() {
             chat.conversation_id
                 .as_deref()
                 .ok_or_else(crate::services::channel_thread_follow_service::not_found)?
@@ -6877,6 +6913,9 @@ async fn gateway_inbound_inner(
         .is_some_and(|evidence| evidence.guest_sender_verified)
     {
         sender.guest_facts.sender_id = Some(sender.id);
+        sender.guest_facts.shared_room_verified = native_evidence
+            .as_ref()
+            .is_some_and(|evidence| evidence.guest_shared_room_verified);
     }
     if row.gateway_source.is_some() && row.platform == "discord" && kind == "private" {
         sender.native_discord_activity = Some(activity);
@@ -8341,6 +8380,7 @@ async fn trigger_created_watch(state: &AppState, watch: &NyxbotWatch) -> AppResu
                 trigger.id,
             ),
             None,
+            None,
         )
         .await?;
     }
@@ -8412,7 +8452,7 @@ mod custom_event_contract_tests {
 
     fn binding() -> NyxbotEventBinding {
         NyxbotEventBinding {
-            org_use_revision: 0,
+            member_use: Default::default(),
             id: "binding-a".into(),
             user_id: "owner".into(),
             agent_id: "agent".into(),

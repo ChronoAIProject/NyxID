@@ -56,6 +56,233 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 }
 
 #[tokio::test]
+async fn revisions_six_and_seven_completed_jobs_reconcile_combined_inventory_once() {
+    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 7);
+    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 8);
+    let (db, first_owner) = tests::fixture().await;
+    let second_owner = uuid::Uuid::new_v4().to_string();
+    db.collection::<User>(USERS)
+        .insert_one(test_user(&second_owner, UserType::Person))
+        .await
+        .unwrap();
+    let owners = [first_owner, second_owner];
+    let state = test_app_state(db.clone());
+    let mut job_ids = Vec::new();
+    for (owner, prior_revision) in owners.iter().zip([6_i32, 7_i32]) {
+        let accepted = accept(&db, owner, owner, None).await.unwrap();
+        let mut domains = accepted.domains;
+        for domain in &mut domains {
+            domain.status = DomainStatus::Complete;
+            domain.completed_at = Some(accepted.accepted_at);
+        }
+        // Completed jobs retain the write-admission tombstone after source
+        // removal. Schedule against MongoDB's clock, including lease expiry.
+        db.collection::<Document>(USERS)
+            .delete_one(doc! {"_id": owner})
+            .await
+            .unwrap();
+        db.collection::<Document>(JOBS)
+            .update_one(
+                doc! {"_id": &accepted.id},
+                vec![doc! {"$set": {
+                    "status": "complete",
+                    "domains": {"$literal": bson::to_bson(&domains).unwrap()},
+                    "completed_at": "$$NOW",
+                    "local_inventory_revision": prior_revision,
+                    "retry_at": "$$NOW",
+                    "lease_token": bson::Bson::Null,
+                    "lease_expires_at": bson::Bson::Null,
+                }}],
+            )
+            .await
+            .unwrap();
+        job_ids.push(accepted.id);
+    }
+    let other = uuid::Uuid::new_v4().to_string();
+    let collections = [
+        "browser_sso_enrollments",
+        "browser_sso_codes",
+        "browser_sso_grants",
+        "assistant_group_tasks",
+        "zoho_lark_transfers",
+    ];
+    let mut bystanders = Vec::new();
+    for collection in collections {
+        let bystander = doc! {
+            "_id": uuid::Uuid::new_v4().to_string(),
+            "user_id": &other,
+            "fixture_payload": "preserve the other person's record",
+        };
+        let mut rows: Vec<_> = owners
+            .iter()
+            .map(|owner| {
+                doc! {"_id": uuid::Uuid::new_v4().to_string(), "user_id": owner}
+            })
+            .collect();
+        rows.push(bystander.clone());
+        db.collection::<Document>(collection)
+            .insert_many(rows)
+            .await
+            .unwrap();
+        bystanders.push((collection, bystander));
+    }
+
+    // Each claim repairs exactly one historical job through the real worker.
+    for _ in &owners {
+        assert!(
+            super::worker::reconcile_completed_once(&state)
+                .await
+                .unwrap()
+        );
+    }
+    for (collection, bystander) in &bystanders {
+        let rows = db.collection::<Document>(collection);
+        for owner in &owners {
+            assert_eq!(
+                rows.count_documents(doc! {"user_id": owner}).await.unwrap(),
+                0
+            );
+        }
+        assert_eq!(
+            rows.find_one(doc! {}).await.unwrap(),
+            Some(bystander.clone())
+        );
+        assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 1);
+    }
+    let jobs = db.collection::<Document>(JOBS);
+    let admission = db.collection::<Document>(super::super::erasure_admission::COLLECTION);
+    let mut snapshots = Vec::new();
+    for (job_id, owner) in job_ids.iter().zip(&owners) {
+        let repaired = jobs.find_one(doc! {"_id": job_id}).await.unwrap().unwrap();
+        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(8));
+        assert_eq!(repaired.get_str("status"), Ok("complete"));
+        let fence = admission
+            .find_one(doc! {"_id": owner})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fence.get_bool("erasure_accepted"), Ok(true));
+        snapshots.push((repaired, fence));
+    }
+
+    // A second full sweep selects nothing and cannot change either completed
+    // job, admission fence, or the remaining bystander records.
+    assert!(
+        !super::worker::reconcile_completed_once(&state)
+            .await
+            .unwrap()
+    );
+    for ((job_id, owner), (repaired, fence)) in job_ids.iter().zip(&owners).zip(snapshots) {
+        assert_eq!(
+            jobs.find_one(doc! {"_id": job_id}).await.unwrap(),
+            Some(repaired)
+        );
+        assert_eq!(
+            admission.find_one(doc! {"_id": owner}).await.unwrap(),
+            Some(fence)
+        );
+    }
+    for (collection, bystander) in bystanders {
+        let rows = db.collection::<Document>(collection);
+        assert_eq!(rows.find_one(doc! {}).await.unwrap(), Some(bystander));
+        assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 1);
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_browser_sso_enrollment_and_real_erasure_leave_no_identity_orphan() {
+    use crate::config::browser_sso::Upstream;
+    use crate::services::browser_sso_rp;
+    let db = crate::test_utils::connect_test_database("erase_browser_sso_enrollment")
+        .await
+        .unwrap();
+    let owner = uuid::Uuid::new_v4();
+    let adjacent = uuid::Uuid::new_v4();
+    for id in [owner, adjacent] {
+        db.collection::<User>(USERS)
+            .insert_one(test_user(&id.to_string(), UserType::Person))
+            .await
+            .unwrap();
+    }
+    let mut state = test_app_state(db.clone());
+    state.config.browser_sso.upstream = Some(Upstream {
+        issuer: "https://synthetic-issuer.example.test".into(),
+        browser_origin: url::Url::parse("https://synthetic-issuer.example.test").unwrap(),
+        client_id: uuid::Uuid::new_v4().to_string(),
+        client_secret: zeroize::Zeroizing::new("synthetic-client-secret-at-least-32-bytes".into()),
+        status_max_age_secs: 300,
+        http: reqwest::Client::new(),
+    });
+    browser_sso_rp::initialize(&db, &state.config)
+        .await
+        .unwrap();
+    let subject = uuid::Uuid::new_v4();
+    let neighbor_subject = uuid::Uuid::new_v4();
+    browser_sso_rp::enroll(&db, &state.config, neighbor_subject, adjacent, false)
+        .await
+        .unwrap();
+    let adjacent_before = db
+        .collection::<Document>(browser_sso_rp::ENROLLMENTS)
+        .find_one(doc! {"user_id": adjacent.to_string()})
+        .await
+        .unwrap()
+        .unwrap();
+    let owner_id = owner.to_string();
+    let (enrollment, deletion) = tokio::join!(
+        browser_sso_rp::enroll(&db, &state.config, subject, owner, false),
+        accept(&db, &owner_id, &owner_id, None),
+    );
+    match deletion {
+        Ok(job) => assert_eq!(job.status, ErasureStatus::Accepted),
+        Err(AppError::Conflict(message)) => {
+            // Acceptance truthfully refuses a definite owner-write conflict.
+            // A fresh request after that write settles must close admission.
+            assert_eq!(message, "Security state changed; restart the operation");
+            enrollment.expect("the contending enrollment committed");
+            assert!(status(&db, &owner_id).await.unwrap().is_none());
+            assert!(
+                db.collection::<Document>(USERS)
+                    .find_one(doc! {"_id": &owner_id, "is_active": true})
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(
+                accept(&db, &owner_id, &owner_id, None)
+                    .await
+                    .unwrap()
+                    .status,
+                ErasureStatus::Accepted
+            );
+        }
+        Err(error) => panic!("unexpected erasure acceptance failure: {error}"),
+    }
+    until_source_removed(&state, &owner_id).await;
+    assert!(
+        db.collection::<Document>(browser_sso_rp::ENROLLMENTS)
+            .find_one(doc! {"user_id": &owner_id})
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        browser_sso_rp::enroll(&db, &state.config, subject, owner, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.collection::<Document>(browser_sso_rp::ENROLLMENTS)
+            .find_one(doc! {"user_id": adjacent.to_string()})
+            .await
+            .unwrap()
+            .unwrap(),
+        adjacent_before
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn p2_2_quick_access_is_erased_with_the_person_without_changing_a_bystander() {
     let (db, owner) = tests::fixture().await;
     let other = uuid::Uuid::new_v4().to_string();
@@ -565,6 +792,32 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
         include_str!("../../../test_data/account-export-models.json"),
     )
     .unwrap();
+    // Redacted collections otherwise use selector-only rows below. Exercise
+    // embedded proposal content on the real private-owner deletion path too.
+    let mut bystander_proposal = None;
+    for person in [&owner, &other] {
+        let mut message: crate::models::assistant_group::GroupMessage =
+            bson::from_document(model_inputs["assistant_group_messages"][0].clone()).unwrap();
+        message.id = format!("proposal-source-{person}");
+        message.group_id = format!("nyxg-{}", uuid::Uuid::new_v4().simple());
+        message.user_id = person.clone();
+        message.author_user_id = None;
+        message.role = "user".into();
+        message.org_group = false;
+        message.collaboration = None;
+        let proposal = message.task_proposal.as_ref().unwrap();
+        assert!(!proposal.contract.deliverables.is_empty());
+        assert!(!proposal.assignees.is_empty());
+        assert!(!proposal.intent_digest.is_empty());
+        let row = bson::to_document(&message).unwrap();
+        db.collection::<Document>("assistant_group_messages")
+            .insert_one(row.clone())
+            .await
+            .unwrap();
+        if person == &other {
+            bystander_proposal = Some(row);
+        }
+    }
     let mut domain_rows = Vec::new();
     let mut covered_fields = std::collections::BTreeSet::new();
     for (collection, fields) in super::local::inventory_owner_fields(&owner) {
@@ -871,6 +1124,21 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
         "joined-child fixture drifted from registry"
     );
     let mut joined_children = Vec::new();
+    // MCP children remain joined to a person under either session storage format.
+    let legacy = uuid::Uuid::new_v4().to_string();
+    let hashed = crate::services::mcp_session_storage::hash(&uuid::Uuid::new_v4().to_string());
+    for key in [legacy, hashed] {
+        let child_id = format!("{key}:1");
+        db.collection::<Document>("mcp_sessions")
+            .insert_one(doc! {"_id":&key,"user_id":&owner})
+            .await
+            .unwrap();
+        db.collection::<Document>("mcp_session_notifications")
+            .insert_one(doc! {"_id":&child_id,"session_id":&key,"sequence":1_i64})
+            .await
+            .unwrap();
+        joined_children.push(("mcp_session_notifications", child_id));
+    }
     for (index, (child, parent, field)) in joined_cases.into_iter().enumerate() {
         let parent_owner_field = crate::services::personal_data_registry::find(parent)
             .and_then(|entry| match entry.owner {
@@ -946,6 +1214,23 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
     assert_eq!(
         status(&db, &owner).await.unwrap().unwrap().status,
         ErasureStatus::Complete
+    );
+    let messages = db.collection::<Document>("assistant_group_messages");
+    assert!(
+        messages
+            .find_one(doc! {"_id":format!("proposal-source-{owner}")})
+            .await
+            .unwrap()
+            .is_none(),
+        "owner proposal source and embedded contract must be erased"
+    );
+    assert_eq!(
+        messages
+            .find_one(doc! {"_id":format!("proposal-source-{other}")})
+            .await
+            .unwrap(),
+        bystander_proposal,
+        "bystander proposal must remain byte-for-byte intact"
     );
     for (id, used, maintained) in [
         ("acl-user", true, false),
@@ -1290,7 +1575,7 @@ async fn stuck_source_cleanup_recovers_without_repair_or_replaying_completed_dom
     db.collection::<Document>(JOBS).insert_one(doc! {
         "_id":&id,"user_id":&owner,"requested_by":&owner,"owner_deletion_policy":bson::Bson::Null,
         "status":"pending","inventory_version":INVENTORY_VERSION,"domains":domains,
-        "local_inventory_revision":super::local::LOCAL_INVENTORY_REVISION,
+        "local_inventory_revision":super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION,
         "accepted_at":at,"updated_at":at,"completed_at":bson::Bson::Null,
         "lease_token":bson::Bson::Null,"lease_expires_at":bson::Bson::Null,"retry_at":bson::Bson::Null,
     }).await.unwrap();
@@ -1535,7 +1820,7 @@ async fn in_flight_old_inventory_reconciles_before_source_and_survives_legacy_wr
         assert_eq!(complete.status, ErasureStatus::Complete);
         assert_eq!(
             complete.local_inventory_revision,
-            super::local::LOCAL_INVENTORY_REVISION
+            super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION
         );
         assert_delivery_bystanders_unchanged(&db, &preserved).await;
         assert_eq!(
@@ -1839,6 +2124,18 @@ async fn accepted_worker_erases_independent_multidomain_graph_and_retains_shared
     let mut removed = Vec::<(&str, bson::Bson)>::new();
     for (collection, mut row) in [
         (
+            "browser_sso_enrollments",
+            doc! {"_id":"cross-environment-enrollment","user_id":&owner,"issuer":"https://synthetic-issuer.test","subject":"synthetic-subject","revision":"synthetic-revision"},
+        ),
+        (
+            "browser_sso_codes",
+            doc! {"_id":"synthetic-code-hash","user_id":&owner,"source_session_id":"synthetic-source","expires_at":bson::DateTime::now()},
+        ),
+        (
+            "browser_sso_grants",
+            doc! {"_id":"synthetic-grant-hash","user_id":&owner,"source_session_id":"synthetic-source","revoked":false,"expires_at":bson::DateTime::now()},
+        ),
+        (
             "async_service_operation_artifacts",
             doc! {"_id":"pending-file","user_id":&owner,"conversation_id":"deleted-thread","data_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:vec![1,2,3]}},
         ),
@@ -1995,6 +2292,18 @@ async fn accepted_worker_erases_independent_multidomain_graph_and_retains_shared
         .unwrap();
     db.collection::<Document>("durable_operation_executions").insert_one(doc! {"_id":"never-dispatched","user_id":&owner,"grant_id":"durable-grant","status":"reserved","request_digest":"personal-request"}).await.unwrap();
     let retained = [
+        (
+            "browser_sso_enrollments",
+            doc! {"_id":"adjacent-enrollment","user_id":&other,"issuer":"https://synthetic-issuer.test","subject":"adjacent-subject","revision":"adjacent-revision"},
+        ),
+        (
+            "browser_sso_codes",
+            doc! {"_id":"adjacent-code-hash","user_id":&other},
+        ),
+        (
+            "browser_sso_grants",
+            doc! {"_id":"adjacent-grant-hash","user_id":&other},
+        ),
         (
             "consent_revocation_fences",
             doc! {"_id":format!("{other}:revoked-app"),"user_id":&other,"client_id":"revoked-app","revoked_at":bson::DateTime::now(),"version":uuid::Uuid::new_v4().to_string()},
@@ -2661,6 +2970,30 @@ async fn notification_feed_is_erased_for_exact_person_and_blocks_completion_if_l
             .unwrap()
             .is_some()
     );
+    let retained_transfers =
+        db.collection::<Document>(crate::models::billing_credit_transfer::COLLECTION_NAME);
+    let rows=(0..40).map(|i|doc! {"_id":format!("erase-note-{i}"),"actor_user_id":&owner,"source_owner_id":&owner,
+        "destination_owner_id":"org","note":"personal text","status":"completed","amount":crate::models::credits::Credits::from_whole(1),
+        "idempotency_key":format!("erase-{i}")}).collect::<Vec<_>>();
+    retained_transfers.insert_many(rows).await.unwrap();
+    assert!(!local::source(&db, &job).await.unwrap());
+    assert_eq!(
+        retained_transfers
+            .count_documents(doc! {"source_owner_id":&owner,"note":{"$ne":null}})
+            .await
+            .unwrap(),
+        8
+    );
+    assert!(!local::source(&db, &job).await.unwrap());
+    assert_eq!(
+        retained_transfers
+            .count_documents(doc! {"source_owner_id":&owner,"note":null})
+            .await
+            .unwrap(),
+        40
+    );
+    assert!(local::source(&db, &job).await.unwrap());
+    assert_eq!(retained_transfers.count_documents(doc! {"source_owner_id":&owner,"amount":crate::models::credits::Credits::from_whole(1)}).await.unwrap(),40);
     let leftover = crate::test_utils::seed_notification_purge_probe(&db, &owner, doc! {}).await;
     assert!(!local::source(&db, &job).await.unwrap());
     db.collection::<Document>("assistant_notifications")
@@ -3029,7 +3362,9 @@ async fn insert_pending_personal_stop(
         completed: false,
         claim_id: None,
         lease_expires_at: None,
-        retry_at: now,
+        // The claim compares against MongoDB's $$NOW; a host-clock timestamp
+        // can be slightly ahead. This fixture must be immediately claimable.
+        retry_at: chrono::DateTime::UNIX_EPOCH,
         created_at: now,
     };
     db.collection::<PlatformPersonalStopEffect>(STOP_EFFECTS)

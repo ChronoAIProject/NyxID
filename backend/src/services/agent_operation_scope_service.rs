@@ -12,7 +12,7 @@ mod discovery;
 pub(crate) use discovery::PageRequest;
 
 use crate::{
-    errors::{AppError, AppResult},
+    errors::{AppError, AppResult, operation_scope::ScopeReason},
     models::{
         agent_operation_scope::{
             AgentOperationScope, OperationScopes, OperationSelection, ScopedOperation,
@@ -62,9 +62,9 @@ fn ensure_reviewed(
         .as_deref()
         .is_some_and(|expected| expected != contract_digest(scope))
     {
-        return Err(AppError::Conflict(
-            "Operations changed since this selection was reviewed; review it again".into(),
-        ));
+        return Err(
+            ScopeReason::ContractChanged.conflict(input.expected_revision, input.expected_revision)
+        );
     }
     Ok(())
 }
@@ -130,11 +130,7 @@ pub async fn require_configuration_enabled(db: &Database, owner: &str) -> AppRes
     )
     .await?
     {
-        // Keep this separate from Forbidden, which the native tool translates
-        // into an owner widening card.
-        return Err(AppError::ValidationError(
-            "Operation scope configuration is not enabled yet. Existing operation limits still apply.".into(),
-        ));
+        return Err(ScopeReason::Disabled.invalid("Operation scope configuration is not enabled yet. Existing operation limits still apply."));
     }
     Ok(())
 }
@@ -467,25 +463,22 @@ async fn compile_for(
         .chain(holder.platform_service_ids)
         .any(|id| id == service)
     {
-        return Err(AppError::ValidationError(
-            "Operation scopes require an existing service grant".into(),
-        ));
+        return Err(ScopeReason::ServiceUnavailable
+            .invalid("Operation scopes require an existing service grant"));
     }
     if input.expected_revision != holder.revision {
-        return Err(AppError::Conflict(
-            "Operation scope changed; reload its revision".into(),
-        ));
+        return Err(ScopeReason::RevisionChanged.conflict(input.expected_revision, holder.revision));
     }
     if input.endpoint_ids.len() + input.rules.len() > 256 || input.expected_revision < 0 {
-        return Err(AppError::ValidationError(
-            "Select at most 256 operations and a valid revision".into(),
-        ));
+        return Err(
+            ScopeReason::SizeLimit.invalid("Select at most 256 operations and a valid revision")
+        );
     }
     if input.all_operations {
         if !input.endpoint_ids.is_empty() || !input.rules.is_empty() {
-            return Err(AppError::ValidationError(
-                "All operations cannot include a selection".into(),
-            ));
+            return Err(
+                ScopeReason::SelectionMixed.invalid("All operations cannot include a selection")
+            );
         }
         return Ok(None);
     }
@@ -510,9 +503,8 @@ async fn compile_for(
         .await?;
     let endpoints: Vec<ServiceEndpoint> = cursor.stream(&mut *session).try_collect().await?;
     if !input.rules.is_empty() && !endpoints.is_empty() {
-        return Err(AppError::ValidationError(
-            "Select stable endpoint IDs when endpoint rows exist".into(),
-        ));
+        return Err(ScopeReason::RulesInvalid
+            .invalid("Select stable endpoint IDs when endpoint rows exist"));
     }
     let catalog_slug = if let Some(id) = &catalog_service_id {
         db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
@@ -532,7 +524,7 @@ async fn compile_for(
     };
     let mut operations = Vec::new();
     let mut ids = BTreeSet::new();
-    for id in &input.endpoint_ids {
+    for (index, id) in input.endpoint_ids.iter().enumerate() {
         if !ids.insert(id) {
             continue;
         }
@@ -540,24 +532,35 @@ async fn compile_for(
             .iter()
             .find(|row| &row.id == id && row.is_active)
             .ok_or_else(|| {
-                AppError::ValidationError(
-                    "Selected endpoint is unavailable for this service".into(),
-                )
+                ScopeReason::EndpointUnavailable.invalid(format!(
+                    "selection.endpoint_ids[{index}] is unavailable for this service."
+                ))
             })?;
+        let invalid_contract = |_| {
+            ScopeReason::RulesInvalid.invalid(format!(
+                "selection.endpoint_ids[{index}] has an unsupported method or path contract."
+            ))
+        };
         let rule = proxy_authorization::rule_from_endpoint(
             &endpoint.method,
             &endpoint.path,
             endpoint.parameters.as_ref(),
-        )?;
+        )
+        .map_err(invalid_contract)?;
         let policy =
-            proxy_authorization::normalize_policy(ProxyOperationPolicy { rules: vec![rule] })?;
+            proxy_authorization::normalize_policy(ProxyOperationPolicy { rules: vec![rule] })
+                .map_err(invalid_contract)?;
         let metadata = mcp_service::stored_endpoint_metadata(endpoint, catalog_slug.as_deref());
         let rule = policy.rules[0].clone();
         let inputs = match input.inputs.get(id) {
             Some(inputs) if !inputs.is_empty() => {
                 inputs
                     .validate(&rule.method, &template_variables(&rule.path_template))
-                    .map_err(|error| AppError::ValidationError(error.to_string()))?;
+                    .map_err(|error| {
+                        ScopeReason::InputsInvalid.invalid(format!(
+                            "Input limits for selection.endpoint_ids[{index}]: {error}"
+                        ))
+                    })?;
                 Some(inputs.clone())
             }
             _ => None,
@@ -572,19 +575,23 @@ async fn compile_for(
         });
     }
     if input.inputs.keys().any(|id| !ids.contains(id)) {
-        return Err(AppError::ValidationError(
-            "Input limits must name selected endpoint IDs".into(),
-        ));
+        return Err(
+            ScopeReason::InputsInvalid.invalid("Input limits must name selected endpoint IDs")
+        );
     }
     for rule in &input.rules {
         if rule.target_id.is_some() || !rule.path_parameter_constraints.is_empty() {
-            return Err(AppError::ValidationError(
-                "Operation scope rules cannot select targets or parameter grammars".into(),
-            ));
+            return Err(ScopeReason::RulesInvalid
+                .invalid("Operation scope rules cannot select targets or parameter grammars"));
         }
     }
     let policy = proxy_authorization::normalize_policy(ProxyOperationPolicy {
         rules: input.rules.clone(),
+    })
+    .map_err(|_| {
+        ScopeReason::RulesInvalid.invalid(
+            "selection.rules must use a supported HTTP method and a root-anchored path template.",
+        )
     })?;
     for rule in policy.rules {
         let operation = ScopedOperation {
@@ -597,10 +604,9 @@ async fn compile_for(
         }
     }
     Ok(Some(AgentOperationScope {
-        revision: input
-            .expected_revision
-            .checked_add(1)
-            .ok_or_else(|| AppError::Conflict("Operation revision exhausted".into()))?,
+        revision: input.expected_revision.checked_add(1).ok_or_else(|| {
+            ScopeReason::Conflict.conflict(input.expected_revision, input.expected_revision)
+        })?,
         catalog_service_id,
         operations,
     }))
@@ -649,9 +655,8 @@ fn read_only_selection(
         selected.endpoint_ids.push(endpoint.id.clone());
     }
     if selected.endpoint_ids.len() > 256 {
-        return Err(AppError::ValidationError(
-            "Read-only snapshot exceeds 256 operations. Select explicit endpoint IDs.".into(),
-        ));
+        return Err(ScopeReason::SizeLimit
+            .invalid("Read-only snapshot exceeds 256 operations. Select explicit endpoint IDs."));
     }
     selected.endpoint_ids.sort();
     Ok(selected)
@@ -675,6 +680,8 @@ pub(crate) async fn preview_digest(
     input: SpecialistSelection<'_>,
 ) -> AppResult<String> {
     let agent = team::maintained_agent(db, owner, agent_id).await?;
+    super::org_agent_service::authorize_service(db, owner, Some(&agent.user_id), Some(service))
+        .await?;
     preview_agent_digest(db, &agent, service, input).await
 }
 
@@ -1454,21 +1461,20 @@ pub(crate) async fn apply_in_session<'a>(
     ensure_reviewed(input, scope.as_ref())?;
     if widens(agent.operation_scopes.get(service), scope.as_ref()) {
         if edit.read_only {
-            return Err(AppError::Conflict(
-                "A saved read operation changed its contract. Review the explicit selection."
-                    .into(),
-            ));
+            return Err(ScopeReason::ContractChanged
+                .conflict(input.expected_revision, revision(&agent, service)));
         }
         if !allow_widening {
-            return Err(AppError::Forbidden(
-                "Widening operation access requires an owner action card".into(),
-            ));
+            return Err(AppError::OperationScope {
+                reason: ScopeReason::Widening,
+                source: Box::new(AppError::Forbidden(ScopeReason::Widening.to_string())),
+                revisions: None,
+            });
         }
     }
-    let next = input
-        .expected_revision
-        .checked_add(1)
-        .ok_or_else(|| AppError::Conflict("Operation revision exhausted".into()))?;
+    let next = input.expected_revision.checked_add(1).ok_or_else(|| {
+        ScopeReason::Conflict.conflict(input.expected_revision, input.expected_revision)
+    })?;
     agent
         .operation_scope_revisions
         .insert(service.to_owned(), next);
@@ -1481,9 +1487,7 @@ pub(crate) async fn apply_in_session<'a>(
         }
     }
     if agent.operation_scope_revisions.len() > 256 {
-        return Err(AppError::ValidationError(
-            "At most 256 scoped services per agent".into(),
-        ));
+        return Err(ScopeReason::SizeLimit.invalid("At most 256 scoped services per agent"));
     }
     let encode = |value| {
         bson::to_bson(value)
@@ -1556,7 +1560,7 @@ pub async fn selection_summary<'a>(
                 .iter()
                 .find(|op| &op.endpoint_id == id)
                 .ok_or_else(|| {
-                    AppError::ValidationError("Selected operation is unavailable".into())
+                    ScopeReason::EndpointUnavailable.invalid("Selected operation is unavailable")
                 })?;
             labels.push(format!("{} {}", endpoint.method, endpoint.path));
         }
@@ -1867,9 +1871,9 @@ pub async fn set_key(
             filter.insert(format!("{field}.revision"), current);
         }
     }
-    let next = current
-        .checked_add(1)
-        .ok_or_else(|| AppError::Conflict("Operation revision exhausted".into()))?;
+    let next = current.checked_add(1).ok_or_else(|| {
+        ScopeReason::Conflict.conflict(input.expected_revision, input.expected_revision)
+    })?;
     let update = match &scope {
         Some(scope) => doc! {"$set": {
             &field: bson::to_bson(scope)

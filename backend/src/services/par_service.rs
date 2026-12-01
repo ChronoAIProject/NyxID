@@ -99,6 +99,22 @@ pub async fn create_request_with_service_access(
     Ok((request_uri, PAR_TTL_SECS))
 }
 
+/// Look up whether a browser must return a silent result before login.
+pub async fn inspect_request(
+    db: &mongodb::Database,
+    request_uri: &str,
+    client_id: &str,
+) -> AppResult<Option<PushedAuthorizationRequest>> {
+    Ok(db
+        .collection::<PushedAuthorizationRequest>(PAR_COLLECTION)
+        .find_one(doc! {
+            "_id": hash_request_uri(request_uri),
+            "expires_at": {"$gt": bson::DateTime::now()},
+            "client_id": client_id,
+        })
+        .await?)
+}
+
 /// Atomically consume a request_uri. Returns the persisted params.
 /// Single-use: the row is deleted on success.
 pub async fn consume_request(

@@ -119,6 +119,14 @@ async fn run_main() {
         if let Some(outcome) = e.downcast_ref::<commands::nyxbot::OutcomeExit>() {
             std::process::exit(outcome.0);
         }
+        if let Some(refusal) = e.downcast_ref::<commands::update::ManagedInstallRefusal>() {
+            if refusal.json || json_output_from_argv {
+                println!("{}", error_format::render_error(&e, true));
+            } else {
+                eprintln!("{}", error_format::render_error(&e, false));
+            }
+            std::process::exit(1);
+        }
         if let Some(error) = e.downcast_ref::<auth::login_exchange::LoginFailure>() {
             if json_output_from_argv {
                 println!("{}", error.json());

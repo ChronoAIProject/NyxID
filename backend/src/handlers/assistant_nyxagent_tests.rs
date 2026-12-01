@@ -202,6 +202,7 @@ async fn new_user_nyxagent_chat_transport_completes_without_approval_preferences
             Some("new-user-turn"),
             None,
             Some(SERVER_TURN_POLICY),
+            None,
         )
         .await
         .unwrap();
@@ -248,6 +249,7 @@ async fn pinned_nyxagent_request_refuses_a_changed_destination_before_forwarding
             Some("pinned-window"),
             Some(NyxAgentDestination::for_service(&service.id, url)),
             Some(SERVER_TURN_POLICY),
+            None,
         )
         .await;
         if succeeds {
@@ -3071,6 +3073,10 @@ async fn approval_wait_2705_history_surfaces_every_linked_proxy_card() {
             .await
             .unwrap();
     let request = |label: &str, status: &str, minutes: i64| ApprovalRequest {
+        fresh_decision: false,
+        caller_api_key_id: None,
+        approval_protocol: None,
+        grant_expiry_days_snapshot: None,
         org_policy: None,
         activity_outcome: None,
         activity_execution: None,
@@ -3207,6 +3213,8 @@ async fn cards_decided_during_a_turn_are_reported_to_the_next_turn_exactly_once(
         .unwrap();
     let ack = |kind: &str, status: &str, decided: Option<DateTime<Utc>>| AssistantAcknowledgement {
         meta_contexts: Vec::new(),
+        eligibility_revision: 0,
+        target_eligibility_revisions: Default::default(),
         org_maintenance_targets: Default::default(),
         org_maintain_revision: 0,
         activity_execution: None,
@@ -4562,7 +4570,7 @@ async fn optional_image_preparation_read_failure_does_not_start_a_round() {
         !images
             .prepare(
                 &state,
-                http_egress(state.clone(), test_auth_user(OWNER)).as_ref(),
+                turn_http_egress(&row, state.clone(), test_auth_user(OWNER)).as_ref(),
                 &crate::services::assistant_nyxagent_runtime::owner_context(&row).unwrap(),
                 &row,
                 &credential,
@@ -5019,15 +5027,19 @@ fn activity_response_failure_contract_omits_absent_http_status() {
             memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             digest: None,
             machine: None,
             id: "activity".into(),
             label: "tool".into(),
             status: "error".into(),
-            failure: Some(ToolFailure {
-                reason: None,
-                kind: kind.into(),
-                status,
+            failure: Some(crate::models::assistant_conversation::ActivityFailure {
+                classification: ToolFailure {
+                    reason: None,
+                    kind: kind.into(),
+                    status,
+                },
+                provider_detail: None,
             }),
             started_at: Utc::now(),
             ended_at: None,

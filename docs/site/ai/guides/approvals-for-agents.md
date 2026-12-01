@@ -32,13 +32,13 @@ Via API:
 
 ```bash
 # Per-request
-curl -X PUT https://nyx-api.chrono-ai.fun/api/v1/approvals/service-configs/<SERVICE_ID> \
+curl -X PUT https://api.nyxid.ai/api/v1/approvals/service-configs/<SERVICE_ID> \
   -H "Authorization: Bearer $NYXID_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"approval_required": true}'
 
 # Grant mode
-curl -X PUT https://nyx-api.chrono-ai.fun/api/v1/approvals/service-configs/<SERVICE_ID> \
+curl -X PUT https://api.nyxid.ai/api/v1/approvals/service-configs/<SERVICE_ID> \
   -H "Authorization: Bearer $NYXID_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"approval_required": true, "approval_mode": "grant"}'
@@ -68,8 +68,8 @@ For a held (default) request, if the approval is rejected, expires, or times out
   "error": "approval_failed",
   "error_code": 7001,
   "request_id": "b1c2d3e4-...",
-  "approve_url": "https://nyx.chrono-ai.fun/assistant/approvals",
-  "message": "Approval failed: Approval request was rejected. Review the approval request and its history at https://nyx.chrono-ai.fun/assistant/approvals",
+  "approve_url": "https://nyxid.ai/assistant/approvals",
+  "message": "Approval failed: Approval request was rejected. Review the approval request and its history at https://nyxid.ai/assistant/approvals",
   "details": { "code": "approval_denied", "status": "rejected", "request_id": "b1c2d3e4-..." }
 }
 ```
@@ -88,7 +88,7 @@ A well-behaved agent should:
 ### Polling for approval status
 
 ```bash
-curl https://nyx-api.chrono-ai.fun/api/v1/approvals/requests/<REQUEST_ID>/status \
+curl https://api.nyxid.ai/api/v1/approvals/requests/<REQUEST_ID>/status \
   -H "Authorization: Bearer $NYXID_API_KEY"
 ```
 
@@ -124,7 +124,7 @@ Install the NyxID app on iOS or Android, sign in, and enable push notifications.
 
 ### Web console
 
-Pending approvals are always visible at `https://nyx.chrono-ai.fun/approvals/history` regardless of notification configuration.
+Pending approvals are always visible at `https://nyxid.ai/approvals/history` regardless of notification configuration.
 
 ## Approving and denying requests
 
@@ -142,7 +142,7 @@ See the [CLI decision contract](/docs/cli/reference/others#approval) for denial 
 **API:**
 
 ```bash
-curl -X POST https://nyx-api.chrono-ai.fun/api/v1/approvals/requests/<REQUEST_ID>/decide \
+curl -X POST https://api.nyxid.ai/api/v1/approvals/requests/<REQUEST_ID>/decide \
   -H "Authorization: Bearer $NYXID_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"approved": true}'

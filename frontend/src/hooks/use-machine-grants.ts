@@ -88,7 +88,7 @@ export function useSaveMachineGrant(source: MachineGrantSource) {
       if (useAuthStore.getState().user?.id !== owner) return;
       await Promise.all([
         query.resetQueries({ queryKey: ["machine-grants", owner] }),
-        query.invalidateQueries({ queryKey: ["api-keys"] }),
+        query.invalidateQueries({ queryKey: source.kind === "oauth" ? ["consents", "me", owner] : ["api-keys"] }),
       ]);
     },
     onError: (error, { owner }) => {
@@ -101,8 +101,10 @@ export function useRevokeMachineGrant(source: MachineGrantSource) {
   return useGrantOwnerMutation(source, {
     mutationFn: async ({ owner, path, body }: { owner: string; path: string; body: { expected_revision: number; expected_grant_id: string } }) => readGrantResponse(await apiClient(path, { method: "DELETE", body, ...authority(owner) }), path),
     retry: false,
-    onSuccess: (_data, { owner }) => {
-      if (useAuthStore.getState().user?.id === owner) return query.resetQueries({ queryKey: ["machine-grants", owner] });
+    onSuccess: async (_data, { owner }) => {
+      if (useAuthStore.getState().user?.id !== owner) return;
+      await query.resetQueries({ queryKey: ["machine-grants", owner] });
+      if (source.kind === "oauth") await query.invalidateQueries({ queryKey: ["consents", "me", owner] });
     },
   });
 }

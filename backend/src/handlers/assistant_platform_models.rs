@@ -211,6 +211,7 @@ pub(crate) async fn execute(
     .await?;
     execution::Authority::check(&access, &plan).await?;
     let context = execution::Context {
+        assistant_chat: live.assistant_chat.as_deref(),
         db: &state.db,
         keys: &state.encryption_keys,
         billing: &state.billing,
@@ -246,6 +247,7 @@ pub(crate) async fn execute(
     let worker_cancel = cancel.clone();
     crate::services::shutdown::process().spawn_cleanup(async move {
         let context = execution::Context {
+            assistant_chat: live.assistant_chat.as_deref(),
             db: &state.db,
             keys: &state.encryption_keys,
             billing: &state.billing,

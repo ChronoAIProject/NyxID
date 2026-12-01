@@ -45,6 +45,8 @@ crate::exact_credit_model! {
     ]
     #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
     pub struct CreditSchedule {
+        #[serde(default)]
+        pub allow_org_transfer: bool,
         #[serde(rename = "_id")]
         pub id: String,
         pub amount_credits: i64,

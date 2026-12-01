@@ -14,7 +14,7 @@ export declare function buildAuthorizeUrl(config: NyxIdPluginConfig, input: {
     state: string;
     challenge: string;
     scope?: string;
-}): string;
+}, frontendUrl?: string): string;
 export declare function buildProxyUrl(baseUrl: string, service: string, apiPath: string): string;
 export declare function decodeJwtPayload(token: string): Record<string, unknown> | null;
 export declare function isTokenFresh(token: string | undefined, expiresAt: number | undefined): boolean;

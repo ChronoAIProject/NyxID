@@ -624,7 +624,7 @@ mod tests {
 
     /// Frozen from 28fd2c44, including the original eight api-google operations.
     /// Six Drive contracts were deliberately corrected for automatic activation;
-    /// every other historical operation retains its original pin.
+    /// the Sheets metadata read also accepts repeated A1 ranges.
     #[test]
     fn google_upload_projection_and_full_http_contracts_are_pinned() {
         let contracts: serde_json::Value = serde_json::from_str(include_str!(

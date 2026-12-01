@@ -15,6 +15,7 @@ import {
   router,
 } from "./router";
 import { isPublicPath } from "./lib/public-paths";
+import { claimSkillSetup, clearPendingSkillSetup, createSkillSetup } from "./lib/assistant/skill-template-handoff";
 
 it.each(["/cli-auth?port=1e2", "/CLI-AUTH?port=%2080"])(
   "validates the original CLI port in %s before search coercion",
@@ -27,6 +28,15 @@ it.each(["/cli-auth?port=1e2", "/CLI-AUTH?port=%2080"])(
     expect(isolated.latestLocation.search).not.toHaveProperty("port");
   },
 );
+
+it("registers the skill gallery as a public route", () => {
+  expect(router.getMatchedRoutes("/testing").foundRoute?.fullPath).toBe("/testing");
+  expect(isPublicPath("/testing")).toBe(true);
+  expect(router.getMatchedRoutes("/testing/welcome").foundRoute?.fullPath).toBe("/testing/welcome");
+  expect(isPublicPath("/testing/welcome")).toBe(true);
+  expect(isPublicPath("/testing/private")).toBe(false);
+  expect(isPublicPath("/assistant")).toBe(false);
+});
 
 it("captures a caught assistant route-loading error and deduplicates its rendering fallback", async () => {
   const route = Object.values(router.routesById).find((r) => r.fullPath === "/assistant");
@@ -159,6 +169,23 @@ import type { User } from "./types/api";
 
 const initialAuth = useAuthStore.getState();
 afterEach(() => useAuthStore.setState(initialAuth));
+
+it.each([false, true])("keeps direct sign-in accessible and handles pending skill intent (matching return: %s)", (matchingReturn) => {
+  const auth = Object.values(router.routesById).find(route => route.id === "/auth");
+  if (!auth?.options.beforeLoad) throw new Error("Auth guard missing");
+  useAuthStore.setState({ isAuthenticated: true, isLoading: false });
+  const setup = createSkillSetup("research-paper-writing-rigor");
+  const search = new URLSearchParams({ direct: "true" });
+  if (matchingReturn) {
+    search.set("return_to", `/assistant?skill=${setup.skill}&skillSetup=${setup.skillSetup}`);
+  }
+  try {
+    expect(auth.options.beforeLoad({ location: { pathname: "/login", searchStr: `?${search}` } } as never)).toBeUndefined();
+    expect(claimSkillSetup(setup, "direct-login-user")).toBe(matchingReturn);
+  } finally {
+    clearPendingSkillSetup();
+  }
+});
 
 const catalogUser: User = {
   id: "catalog-user",

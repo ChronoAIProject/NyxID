@@ -21,6 +21,57 @@ pub const API_GROUP: &str = "agents.x-k8s.io";
 pub const API_VERSION: &str = "v1beta1";
 pub const KIND: &str = "Sandbox";
 
+/// A denial returned by the Sandbox write itself. Unstructured failures and
+/// scheduling delays are not evidence of a refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ProvisioningRefusal {
+    #[error("sandbox quota exceeded")]
+    QuotaExceeded,
+    #[error("sandbox capacity unavailable")]
+    CapacityUnavailable,
+}
+
+impl ProvisioningRefusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::QuotaExceeded => "create_quota_exceeded",
+            Self::CapacityUnavailable => "create_capacity_unavailable",
+        }
+    }
+
+    fn from_status(status: &Value, http: StatusCode, name: &str) -> Option<Self> {
+        if status["kind"] != "Status"
+            || status["apiVersion"] != "v1"
+            || status["status"] != "Failure"
+            || status["code"].as_u64() != Some(http.as_u16().into())
+        {
+            return None;
+        }
+        match (http, status["reason"].as_str()?) {
+            (StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS, "QuotaExceeded") => {
+                Some(Self::QuotaExceeded)
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS,
+                "CapacityUnavailable",
+            ) => Some(Self::CapacityUnavailable),
+            // The built-in resourcequota admission plugin wraps exceeded quota
+            // in apierrors.NewForbidden, with the exact GroupResource and name.
+            (StatusCode::FORBIDDEN, "Forbidden")
+                if status["details"]["group"] == API_GROUP
+                    && status["details"]["kind"] == "sandboxes"
+                    && status["details"]["name"] == name
+                    && status["message"].as_str()?.starts_with(&format!(
+                        "sandboxes.{API_GROUP} {name:?} is forbidden: exceeded quota: "
+                    )) =>
+            {
+                Some(Self::QuotaExceeded)
+            }
+            _ => None,
+        }
+    }
+}
+
 fn dns_subdomain(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 253
@@ -840,6 +891,26 @@ impl VolumeAttachmentObservation {
 }
 
 impl SandboxObservation {
+    pub fn provisioning_refusal(&self) -> Option<ProvisioningRefusal> {
+        let mut ready = self
+            .conditions
+            .iter()
+            .filter(|c| c.condition_type == "Ready");
+        let condition = ready.next()?;
+        if ready.next().is_some()
+            || condition.status != "False"
+            || self.generation? <= 0
+            || condition.observed_generation != self.generation
+        {
+            return None;
+        }
+        match condition.reason.as_deref()? {
+            "QuotaExceeded" => Some(ProvisioningRefusal::QuotaExceeded),
+            "CapacityUnavailable" => Some(ProvisioningRefusal::CapacityUnavailable),
+            _ => None,
+        }
+    }
+
     pub fn from_object(object: &Value) -> Result<Self> {
         let metadata = object
             .get("metadata")
@@ -1542,6 +1613,36 @@ impl SandboxApi {
         Ok(Some(observation))
     }
 
+    async fn apply_response(
+        response: reqwest::Response,
+        context: ObservationContext,
+        name: &str,
+    ) -> Result<SandboxObservation> {
+        let status = response.status();
+        if let Err(error) = context.check_status(&response) {
+            if matches!(
+                status,
+                StatusCode::FORBIDDEN
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::SERVICE_UNAVAILABLE
+            ) && let Ok(body) = Self::observation_json(response, context).await
+                && let Some(reason) = ProvisioningRefusal::from_status(&body, status, name)
+            {
+                return Err(reason.into());
+            }
+            return Err(error);
+        }
+        let context = context.received(&response);
+        SandboxObservation::from_object(&Self::observation_json(response, context).await?).map_err(
+            |_| {
+                context.error(
+                    ObservationStage::ValidateItem,
+                    ObservationErrorKind::InvalidResponse,
+                )
+            },
+        )
+    }
+
     pub async fn apply(&self, intent: &SandboxIntent) -> Result<SandboxObservation> {
         intent.validate()?;
         // API-level admission only; PVC binding/provisioning remains observed
@@ -1562,15 +1663,7 @@ impl SandboxApi {
         let context =
             ObservationContext::new(ObservationResourceKind::Sandbox, ObservationVerb::Patch);
         let response = self.observation_send(request, context).await?;
-        let context = context.check_status(&response)?;
-        SandboxObservation::from_object(&Self::observation_json(response, context).await?).map_err(
-            |_| {
-                context.error(
-                    ObservationStage::ValidateItem,
-                    ObservationErrorKind::InvalidResponse,
-                )
-            },
-        )
+        Self::apply_response(response, context, &intent.name).await
     }
 
     /// Apply only when the live object still has the expected UID. This is the
@@ -1642,15 +1735,7 @@ impl SandboxApi {
         let context =
             ObservationContext::new(ObservationResourceKind::Sandbox, ObservationVerb::Patch);
         let response = self.observation_send(request, context).await?;
-        let context = context.check_status(&response)?;
-        SandboxObservation::from_object(&Self::observation_json(response, context).await?).map_err(
-            |_| {
-                context.error(
-                    ObservationStage::ValidateItem,
-                    ObservationErrorKind::InvalidResponse,
-                )
-            },
-        )
+        Self::apply_response(response, context, &intent.name).await
     }
 
     pub async fn delete(&self, namespace: &str, name: &str) -> Result<bool> {
@@ -4039,6 +4124,42 @@ mod tests {
             invalid.profile = profile.into();
             assert!(invalid.validate().is_err());
         }
+    }
+
+    #[test]
+    fn provisioning_refusal_requires_a_specific_negative_result() {
+        let status = json!({"apiVersion":"v1","kind":"Status","status":"Failure","code":403,
+            "reason":"Forbidden","details":{"group":API_GROUP,"kind":"sandboxes","name":"machine"},
+            "message":"permission denied; no quota or capacity information"});
+        assert_eq!(
+            ProvisioningRefusal::from_status(&status, StatusCode::FORBIDDEN, "machine"),
+            None
+        );
+        let mut status = status;
+        status["reason"] = json!("QuotaExceeded");
+        assert_eq!(
+            ProvisioningRefusal::from_status(&status, StatusCode::SERVICE_UNAVAILABLE, "machine"),
+            None
+        );
+        let mut observation = SandboxObservation {
+            generation: Some(3),
+            conditions: vec![Condition {
+                condition_type: "Ready".into(),
+                status: "False".into(),
+                reason: Some("CapacityUnavailable".into()),
+                observed_generation: Some(2),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(observation.provisioning_refusal(), None);
+        observation.conditions[0].observed_generation = Some(3);
+        assert_eq!(
+            observation.provisioning_refusal(),
+            Some(ProvisioningRefusal::CapacityUnavailable)
+        );
+        observation.conditions[0].reason = Some("Pending".into());
+        assert_eq!(observation.provisioning_refusal(), None);
     }
 
     #[tokio::test]

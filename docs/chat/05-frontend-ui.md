@@ -2,7 +2,54 @@
 
 Last verified against Aevatar console commit `e7ba2e6eb` (2026-08-25).
 
+## Agent details
+
+Agent details retains Overview, Access, Skills, Memory and Channels in the existing grouped drawer. Available controls follow live ownership, sharing role, maintainer rights, lifecycle and feature flags.
+
+| Tab | Organization |
+| --- | --- |
+| Overview | Ownership and saved approval source; Profile with identity, model and working Instructions; Tone and style; Call instructions; authorized avatar, governance, sharing, automations and lifecycle controls. |
+| Access | Approval behavior first, followed by service grants, guest operations, machines, saved logins, account connections and optional Device voice. Organization members without maintenance rights can read their allowed grants; shared users manage their own connection consent. |
+| Skills | Attached and built-in skills, Find skills, preload settings, history and learning proposals. Skill access checks verify package readability. |
+| Memory | Personal or organization notes, or role-appropriate private and published team memory for shared agents. |
+| Channels | Eligible connections, registration, owner verification, audience, per-chat posting, diagnostics and the agent-wide Channel progress reply draft. When Channels is unavailable, the progress editor appears in Overview. |
+
+Instructions, approval override and channel progress retain independent drafts across tabs, nested pages and search. Review changes shows each changed section and translated field/value labels while preserving user content. Save changes reports partial success independently; Discard resets remaining drafts to saved values. The visible pinned summary names changed sections. Cross-links and search share the same draft guards, reveal path and focus handling; the readable Access target also exists for organization non-maintainers.
+
+
+Machine assignments link to the nested workspace/capability editor; machine rows
+show assignment, mode, enabled tools and pending updates. `details=grants` accepts
+`machine=<node>` to reveal that editor. Machine and channel-connection targets
+survive latest-conversation adoption when an agent link opens from a fresh page.
+Machine-local saved-logins controls show
+inherited, none and explicit choices, with specialist-grant and organization
+boundaries and separated-browser reset disclosure. Capability drafts survive
+refresh failures and external revision changes. Revisions with unchanged machine
+permissions and authority retain drafts and adopt the new revision; changed
+permissions require explicit recovery. The initial machine link is consumed once,
+so returning to Access after Back does not reopen it. A blocked draft names its machine
+and provides inline refresh/reload. Saves adopt the server-accepted values and
+revision. Owner mode requests show the returned approval card inline outside the capability-save form and provide **Open owner approval card** for the same NyxBot card. They retain their independent owner approval path. See [Machine nodes](../MACHINE_NODES.md#shared-machines-action-cards-and-activity)
+for the governing machine contract.
+
+The expanded Agent details avatar is 44px; compact chrome uses 32px. Selected
+service, machine and login checkmarks inherit the row text color. Read-only
+explanations scroll with tab content. Machine cards separate identity/connection
+from metadata. Connected and hosted machines share the Machines → Details sheet, with one visible header and close control, and scrolling tabs that reveal the selected section.
+
+Connection, verification, audience, memory Forget/Delete and skill actions report their immediate outcomes separately. They are not undone by discarding staged forms. Adding or editing a memory note uses its registered Review changes / Save changes form. Learning is analysis of eligible conversations, and may yield a private proposal or none. A publication request can immediately publish and attach under the approving chat’s Full access mode; otherwise the server returns its confirmation card. Threshold editing is available only while learning is enabled, accepts integers 1–50 and displays the server-accepted value after saving.
+
+Register a bot inside Agent details keeps the selected agent and retained drafts. Continue returns to Available bots; registration, connection and messaging-account verification remain separate steps. An organization specialist locks the registration owner. Managed Telegram setup resumes only requests for that owner; unrelated saved requests can be managed separately and cannot change the contextual scope or complete this registration. Choosing another platform remains available.
+
+Search uses translated static labels, full or compact accessible prompts and breadcrumbs, including the Agent memory label. User-provided names, note text and skill titles remain verbatim. Section help caches only its finite static reverse lookup and refreshes when language or catalogs change.
+
 The assistant page presents one continuous transcript, an anchored composer, and a conversation sidebar. Network and stream states change the same surface in place; loading, thinking, streaming, terminal, and recovery states do not replace the application shell.
+
+The sidebar creation menu opens modal agent and crew dialogs without retaining
+a separate background pointer lock after they close. Keyboard focus enters the
+dialog’s first control. Cancel or Escape returns focus to its Create opener in
+the expanded sidebar, compact rail or mobile drawer. Successful creation leaves
+focus to the destination instead of restoring the opener during navigation.
 
 The NyxBot sidebar lists visible personal and organization specialists, with
 their activity and pending-request indicators. This roster is account-wide;
@@ -190,7 +237,7 @@ browser artifacts as inert fenced text.
 | Fresh direct channel setup | Existing bot setup dialog | Explicit finish verifies metadata and sends a continuation to the source chat |
 | Telegram request recovery | Existing bot setup dialog, retaining the exact request ID | Plain Back to chat; existing server watch or app webhook owns completion |
 | Agent Key creation | Existing key form and one-time result dialog | Explicit Back to chat verifies the resource ID and sends a continuation to the source chat |
-| Agent details / Grants | Existing sheet over the selected chat | Existing permission controls |
+| Agent details / Access | Existing sheet over the selected chat | Existing permission controls |
 | Automations, Machines, Saved logins and canonical Studio management links | Existing route within the same app | Existing page controls; Back returns to chat |
 
 The shared platform completion contract accepts only a resource kind and UUID.

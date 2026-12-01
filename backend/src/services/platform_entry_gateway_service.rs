@@ -744,12 +744,11 @@ pub(crate) async fn evaluate_selected_transport(
             }
         }
     }
-    if write_fence && db.collection::<Document>(GATEWAYS).update_one(doc! {
+    Ok(!write_fence || db.collection::<Document>(GATEWAYS).update_one(doc! {
         "_id":channel_id,"profile_id":profile,"state":"active","revision":row.revision,
         "configuration":bson::to_bson(configuration).map_err(|_|refused())?,"provider_api_key_id":&row.provider_api_key_id,
         "route_api_key_id":&row.route_api_key_id,"callback_url":&row.callback_url,"binding_id":&row.binding_id},
-        doc! {"$inc":{"effect_revision":1_i64}}).session(&mut *session).await?.matched_count!=1{return Ok(false);}
-    Ok(true)
+        doc! {"$inc":{"effect_revision":1_i64}}).session(&mut *session).await?.matched_count == 1)
 }
 pub(crate) async fn fence_selected_transport(
     db: &mongodb::Database,
@@ -1037,7 +1036,7 @@ async fn setup_bytes(
     Ok(bytes)
 }
 
-fn stored_transport(source: &Document) -> AppResult<PlatformEntryGateway> {
+pub(in crate::services) fn stored_transport(source: &Document) -> AppResult<PlatformEntryGateway> {
     let row: PlatformEntryGateway = bson::from_document(source.clone()).map_err(|_| refused())?;
     if row
         .secret_context_versions
@@ -1083,7 +1082,7 @@ pub(super) async fn migrate_request(
     .await
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(in crate::services) fn sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("sha256:{:x}", Sha256::digest(bytes))
 }

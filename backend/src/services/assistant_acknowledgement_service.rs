@@ -330,6 +330,23 @@ pub(super) async fn cached_full_access(
     Ok(mode == crate::models::assistant_settings::AccessMode::Autopilot)
 }
 
+/// Legacy archive cards retain the same mandatory owner floor as newly typed cards.
+pub fn mandatory_confirmation(
+    row: &AssistantAcknowledgement,
+) -> Option<crate::models::assistant_acknowledgement::MandatoryConfirmation> {
+    use crate::models::assistant_acknowledgement::MandatoryConfirmation;
+    if row.kind != "action" {
+        return None;
+    }
+    row.confirmation
+        .as_ref()
+        .and_then(|confirmation| confirmation.mandatory.clone())
+        .or_else(|| {
+            (row.tool_name.as_deref() == Some(super::zoho_lark_transfer::chat::TOOL))
+                .then_some(MandatoryConfirmation::ZohoLarkArchive)
+        })
+}
+
 /// Retire owner asks on policy writes and once at startup. Walk only pending
 /// owner-action rows, in bounded batches, and resolve each governing mode once.
 /// Retirement is expiry; the action has not run and has no success receipt yet.
@@ -339,11 +356,14 @@ pub async fn retire_full_access_confirmations(
     agent: Option<&str>,
 ) -> AppResult<()> {
     let sweep_time = bson::DateTime::now();
-    let mut filter = doc! {
+    let ordinary = doc! {
         "kind": "action", "decider": "user", "status": "pending",
         "confirmation.reason": {"$nin":["org_connection","delegation"]},
-        "created_at": {"$lte": sweep_time},
+        "tool_name": {"$ne": super::zoho_lark_transfer::chat::TOOL},
+        "confirmation.mandatory": {"$ne": bson::to_bson(&crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive).expect("closed confirmation kind")},
     };
+    let mut filter = ordinary.clone();
+    filter.insert("created_at", doc! {"$lte": sweep_time});
     if let Some(user) = user {
         filter.insert("user_id", user);
     }
@@ -387,9 +407,11 @@ pub async fn retire_full_access_confirmations(
             }
         }
         if !ids.is_empty() {
+            let mut update_filter = ordinary.clone();
+            update_filter.insert("_id", doc! {"$in": ids.clone()});
             collection
                 .update_many(
-                    doc! {"_id": {"$in": ids.clone()}, "status": "pending", "confirmation.reason":{"$nin":["org_connection","delegation"]}},
+                    update_filter,
                     doc! {"$set": {"status": "expired", "expires_at": sweep_time}},
                 )
                 .await?;
@@ -805,6 +827,8 @@ async fn record_auto_allowed_from_origin(
         meta_contexts: origin
             .map(|source| source.meta_contexts.clone())
             .unwrap_or_default(),
+        eligibility_revision: 0,
+        target_eligibility_revisions: Default::default(),
         org_maintenance_targets: Default::default(),
         org_maintain_revision: 0,
         activity_execution: None,
@@ -824,6 +848,8 @@ async fn record_auto_allowed_from_origin(
         decided_by: Some("access_mode".into()),
         confirmation: Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
+                mandatory: None,
+                image_publication: None,
                 risk: auto.class.as_str().into(),
                 access_mode: Some(auto.mode),
                 reason: auto.reason.into(),
@@ -983,6 +1009,21 @@ pub async fn confirm_action_with(
         None,
         Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
+                mandatory: (tool == super::zoho_lark_transfer::chat::TOOL)
+                    .then_some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
+                image_publication: if tool == "nyxid.service_execution" {
+                    args["operation"]["image_publication_review"]
+                        .as_object()
+                        .map(|_| {
+                            serde_json::from_value(
+                                args["operation"]["image_publication_review"].clone(),
+                            )
+                            .map_err(|_| AppError::BadRequest("Invalid publication review".into()))
+                        })
+                        .transpose()?
+                } else {
+                    None
+                },
                 risk: need.class.as_str().into(),
                 access_mode: need.mode,
                 reason: if need.org_instruction == OrgInstructionRequirement::Required {
@@ -1133,6 +1174,7 @@ mod access_mode_tests {
     fn webhook_policy_floor_remains_independent_of_owner_mode() {
         let mut chat = ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,
@@ -1176,6 +1218,7 @@ mod access_mode_tests {
 
 #[derive(Clone)]
 pub struct ChatAuthority {
+    pub(crate) turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
     pub(crate) key_version: i64,
     pub(crate) voice_parent_conversation_id: Option<String>,
     pub channel_guest: Option<crate::models::channel_guest_access::GuestTurn>,
@@ -1456,7 +1499,7 @@ async fn notify_nyxbot_denied(
                     Some(&chat.agent_id),
                 ).for_invocation(chat.invocation_id.as_deref());
                 event.source_owner_id = Some(super::org_agent_service::ordinary_member_org(&conversation).unwrap_or(&conversation.user_id).to_owned());
-                event.source_org_use_revision = conversation.org_use_revision;
+                event.set_source_member_use(conversation.member_use);
                 super::assistant_nyxagent::append_events_in_session(
                     &db, &chat.user_id, &home, &[event], session,
                 ).await?;
@@ -1556,7 +1599,9 @@ pub async fn notify_nyxbot_request(
                     return Ok(None);
                 }
                 if access.as_ref().is_some_and(|a| {
-                    !a.can_maintain() || a.maintain_revision() != request.org_maintain_revision
+                    !a.can_maintain()
+                        || a.eligibility_revision() != request.eligibility_revision
+                        || a.maintain_revision() != request.org_maintain_revision
                 }) {
                     return Err(AppError::Forbidden(ORG_MAINTAINER_REQUIRED.into()));
                 }
@@ -1566,7 +1611,7 @@ pub async fn notify_nyxbot_request(
                         .unwrap_or(&conversation.user_id)
                         .to_owned(),
                 );
-                notice.source_org_use_revision = conversation.org_use_revision;
+                notice.set_source_member_use(conversation.member_use);
                 let pending = db
                     .collection::<bson::Document>(ACKS)
                     .find_one(doc! {"_id": &request.id, "user_id": &chat.user_id,
@@ -1902,6 +1947,7 @@ pub(crate) async fn chat_for_key_version(
         .unwrap_or((None, false));
     Ok(Some(ChatAuthority {
         key_version: version,
+        turn_usage: live.and_then(|_| super::billing::turn_usage_identity(&conversation)),
         voice_parent_conversation_id: conversation.voice_parent_conversation_id.clone(),
         channel_guest,
         platform_model_context: live.and_then(|t| t.platform_model_context.clone()),
@@ -2634,6 +2680,7 @@ fn maintained_target<'a>(
 ) -> Option<&'a str> {
     let args = args?;
     match tool? {
+        super::assistant_agent_learning_review::TOOL => args["agent_id"].as_str(),
         "nyxid__update_subagent"
         | "nyxid__destroy_subagent"
         | "nyxid__grant_subagent"
@@ -2716,8 +2763,8 @@ async fn fence_card_target(
     tx: &mut ClientSession,
     actor: &str,
     id: &str,
-    expected: Option<i64>,
-) -> AppResult<Option<i64>> {
+    expected: Option<(i64, i64)>,
+) -> AppResult<Option<(i64, i64)>> {
     let Some(agent) = db
         .collection::<crate::models::assistant_agent::AssistantAgent>(
             crate::models::assistant_agent::COLLECTION_NAME,
@@ -2746,11 +2793,13 @@ async fn fence_card_target(
             Ok(None)
         };
     }
-    if expected.is_some_and(|rev| rev != agent.org_maintain_revision) {
+    let eligibility =
+        super::org_agent_service::fence_maintenance_revision(db, tx, actor, &agent).await?;
+    let revisions = (agent.org_maintain_revision, eligibility);
+    if expected.is_some_and(|rev| rev != revisions) {
         return Err(AppError::Forbidden(ORG_MAINTAINER_REQUIRED.into()));
     }
-    super::org_agent_service::fence_maintenance(db, tx, actor, &agent).await?;
-    Ok(Some(agent.org_maintain_revision))
+    Ok(Some(revisions))
 }
 
 async fn prepare_request_candidate(
@@ -2798,6 +2847,8 @@ async fn prepare_request_candidate(
     let orchestrated = !chat.is_orchestrator() && request.kind != "action";
     let candidate = AssistantAcknowledgement {
         meta_contexts: Vec::new(),
+        eligibility_revision: 0,
+        target_eligibility_revisions: Default::default(),
         org_maintenance_targets: if request.kind == "action" {
             Box::pin(card_targets(
                 db,
@@ -3005,6 +3056,7 @@ async fn request_candidate_inner(
     let mut row = candidate.clone();
     row.routing = routing;
     row.meta_contexts = selected.contexts;
+    row.eligibility_revision = access.as_ref().map_or(0, |a| a.eligibility_revision());
     row.org_maintain_revision = access.as_ref().map_or(0, |a| a.maintain_revision());
     row.org_maintenance_targets.clear();
     for id in candidate.org_maintenance_targets.keys() {
@@ -3014,7 +3066,11 @@ async fn request_candidate_inner(
         if let Some(revision) =
             Box::pin(fence_card_target(db, session, &chat.user_id, id, None)).await?
         {
-            row.org_maintenance_targets.insert(id.clone(), revision);
+            row.org_maintenance_targets.insert(id.clone(), revision.0);
+            if revision.1 != 0 {
+                row.target_eligibility_revisions
+                    .insert(id.clone(), revision.1);
+            }
         }
     }
     row.invocation_id = origin
@@ -3075,6 +3131,15 @@ async fn request_candidate_inner(
             bson::to_bson(&row.meta_contexts)
                 .map_err(|_| super::channel_meta_service::grants::incomplete())?,
         );
+    }
+    if !row.target_eligibility_revisions.is_empty() {
+        filter.insert(
+            "target_eligibility_revisions",
+            bson::to_bson(&row.target_eligibility_revisions).map_err(|_| not_found())?,
+        );
+    }
+    if row.eligibility_revision != 0 {
+        filter.insert("eligibility_revision", row.eligibility_revision);
     }
     if !row.org_maintenance_targets.is_empty() {
         filter.insert(
@@ -3425,9 +3490,12 @@ fn choose_reply(
     code: Option<&str>,
     since: Option<DateTime<Utc>>,
 ) -> Option<AssistantAcknowledgement> {
-    let mut matches = pending.into_iter().filter(|ack| match code {
-        Some(code) => confirm_code(&ack.id) == code,
-        None => since.is_none_or(|since| ack.created_at > since),
+    let mut matches = pending.into_iter().filter(|ack| {
+        mandatory_confirmation(ack).is_none()
+            && match code {
+                Some(code) => confirm_code(&ack.id) == code,
+                None => since.is_none_or(|since| ack.created_at > since),
+            }
     });
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
@@ -3732,6 +3800,11 @@ pub(crate) async fn decide_in_session(
         .session(&mut *session)
         .await?
         .ok_or_else(not_found)?;
+    if mandatory_confirmation(&row).is_some() && (voice.is_some() || by_nyxbot) {
+        return Err(AppError::Forbidden(
+            "Review the complete archive request on its owner card".into(),
+        ));
+    }
     if row.authored_skill.is_some() && (voice.is_some() || by_nyxbot) {
         return Err(AppError::Forbidden(
             "Review the complete skill draft on its owner card".into(),
@@ -3743,7 +3816,13 @@ pub(crate) async fn decide_in_session(
             session,
             user,
             target,
-            Some(*revision),
+            Some((
+                *revision,
+                row.target_eligibility_revisions
+                    .get(target)
+                    .copied()
+                    .unwrap_or(0),
+            )),
         ))
         .await?;
     }
@@ -3793,6 +3872,7 @@ pub(crate) async fn decide_in_session(
     }
     let chat = ChatAuthority {
         key_version: target.credential_version_floor(),
+        turn_usage: None,
         voice_parent_conversation_id: target.voice_parent_conversation_id.clone(),
         channel_guest: None,
         platform_model_context: None,
@@ -3839,7 +3919,8 @@ pub(crate) async fn decide_in_session(
     // cards created before delegation supported org specialists.
     let (_, key, access) = Box::pin(fence(db, &chat, session)).await?;
     if access.as_ref().is_some_and(|a| {
-        (by_nyxbot && !a.can_maintain())
+        a.eligibility_revision() != row.eligibility_revision
+            || (by_nyxbot && !a.can_maintain())
             || (a.shared().is_none()
                 && row.kind != "action"
                 && (!a.can_maintain() || a.maintain_revision() != row.org_maintain_revision))
@@ -4004,7 +4085,7 @@ pub(crate) async fn decide_in_session(
         Box::pin(super::assistant_invocation_service::decision_in_session(
             db,
             session,
-            target.org_use_revision,
+            target.member_use,
             &row,
         ))
         .await?
@@ -4185,7 +4266,7 @@ async fn consume_action_with_reason(
     let mut session = db.client().start_session().await?;
     session.start_transaction().and_run2(async move |session| {
         let operation = async {
-            let (conversation, _, _) = Box::pin(fence(&db, &chat, session)).await?;
+            let (conversation, _, access) = Box::pin(fence(&db, &chat, session)).await?;
             let mut filter = doc! {"_id": &id, "user_id": &chat.user_id, "conversation_id": &chat.conversation_id,
                     "api_key_id": &chat.api_key_id, "kind": "action", "tool_name": &tool,
                     "arguments_digest": &digest,
@@ -4196,24 +4277,7 @@ async fn consume_action_with_reason(
             if let Some(reason) = reason.as_deref() {
                 filter.insert("confirmation.reason", reason);
             }
-            let mut revisions = std::collections::BTreeMap::new();
-            for target in maintenance.keys() {
-                if conversation.owns_agent(target) { continue; }
-                if let Some(revision) = Box::pin(fence_card_target(&db,session,&chat.user_id,target,None)).await? {
-                    revisions.insert(target, revision);
-                }
-            }
-            if revisions.is_empty() {
-                filter.insert("org_maintenance_targets", bson::Bson::Null);
-            } else {
-                let captured = bson::to_bson(&revisions).map_err(|_| not_found())?;
-                if revisions.values().all(|revision| *revision == 0) {
-                    // A legacy card stores only the digest. Re-evaluate its exact arguments at consumption.
-                    filter.insert("$or", bson::bson!([{"org_maintenance_targets":null},{"org_maintenance_targets":captured}]));
-                } else {
-                    filter.insert("org_maintenance_targets", captured);
-                }
-            }
+            Box::pin(bind_card_authority(&db, session, &chat.user_id, &conversation, access.as_deref(), &maintenance, &mut filter)).await?;
             let result = db.collection::<AssistantAcknowledgement>(ACKS).update_one(
                 filter,
                 doc! {"$set": {"status": "used", "activity_execution": bson::to_bson(&super::assistant_activity_decision::execution(&chat)).expect("execution metadata")}},
@@ -4227,6 +4291,46 @@ async fn consume_action_with_reason(
     }).await.map_err(mutations::map_transaction_error)
 }
 
+async fn bind_card_authority(
+    db: &Database,
+    session: &mut ClientSession,
+    actor: &str,
+    conversation: &AssistantConversation,
+    access: Option<&super::org_agent_service::RequestAccess>,
+    targets: &std::collections::BTreeMap<String, i64>,
+    filter: &mut bson::Document,
+) -> AppResult<()> {
+    if let Some(access) = access {
+        filter.insert("$expr", doc! {"$eq":[{"$ifNull":["$eligibility_revision",0_i64]},access.eligibility_revision()]});
+    }
+    let mut maintenance = std::collections::BTreeMap::new();
+    let mut eligibility = std::collections::BTreeMap::new();
+    for target in targets.keys().filter(|id| !conversation.owns_agent(id)) {
+        if let Some((policy, member)) =
+            Box::pin(fence_card_target(db, session, actor, target, None)).await?
+        {
+            maintenance.insert(target, policy);
+            if member != 0 {
+                eligibility.insert(target, member);
+            }
+        }
+    }
+    let captured = |value| bson::to_bson(value).map_err(|_| not_found());
+    if eligibility.is_empty() {
+        filter.insert("target_eligibility_revisions", bson::Bson::Null);
+    } else {
+        filter.insert("target_eligibility_revisions", captured(&eligibility)?);
+    }
+    if maintenance.is_empty() {
+        filter.insert("org_maintenance_targets", bson::Bson::Null);
+    } else if maintenance.values().all(|revision| *revision == 0) {
+        filter.insert("$or", bson::bson!([{"org_maintenance_targets":null},{"org_maintenance_targets":captured(&maintenance)?}]));
+    } else {
+        filter.insert("org_maintenance_targets", captured(&maintenance)?);
+    }
+    Ok(())
+}
+
 /// Consume inside the caller's durable effect transaction. Learning uses this
 /// to bind one human card to exactly one publication operation before egress.
 pub(crate) async fn consume_action_in_session(
@@ -4237,15 +4341,30 @@ pub(crate) async fn consume_action_in_session(
     arguments: &Value,
     session: &mut ClientSession,
 ) -> AppResult<bool> {
-    Box::pin(fence(db, chat, session)).await?;
-    let result = db
-        .collection::<AssistantAcknowledgement>(ACKS)
-        .update_one(
-            doc! {"_id": id, "user_id": &chat.user_id, "conversation_id": &chat.conversation_id,
-            "api_key_id": &chat.api_key_id, "kind": "action", "tool_name": tool,
-            "arguments_digest": arguments_digest(arguments), "status": "allowed",
-            "invocation_id": &chat.invocation_id,
-            "decider": "user", "decided_by": {"$eq": "user", "$ne": "access_mode"}, "expires_at": {"$gt": bson::DateTime::now()}},
+    let (conversation, _, access) = Box::pin(fence(db, chat, session)).await?;
+    let targets = Box::pin(card_targets(
+        db,
+        Some(tool),
+        Some(arguments),
+        &chat.agent_id,
+    ))
+    .await?;
+    let mut filter = doc! {"_id": id, "user_id": &chat.user_id, "conversation_id": &chat.conversation_id,
+    "api_key_id": &chat.api_key_id, "kind": "action", "tool_name": tool,
+    "arguments_digest": arguments_digest(arguments), "status": "allowed",
+    "invocation_id": &chat.invocation_id,
+    "decider": "user", "decided_by": {"$eq":"user","$ne":"access_mode"}, "expires_at": {"$gt": bson::DateTime::now()}};
+    Box::pin(bind_card_authority(
+        db,
+        session,
+        &chat.user_id,
+        &conversation,
+        access.as_deref(),
+        &targets,
+        &mut filter,
+    ))
+    .await?;
+    let result = db.collection::<AssistantAcknowledgement>(ACKS).update_one(filter,
             doc! {"$set": {"status": "used", "activity_execution": bson::to_bson(&super::assistant_activity_decision::execution(chat)).expect("execution metadata")}},
         )
         .session(&mut *session)
@@ -4357,6 +4476,37 @@ mod reply_selection_tests {
             "new"
         );
         assert!(choose_reply(vec![stale], None, Some(now)).is_none());
+    }
+
+    #[test]
+    fn zoho_lark_transfer_mandatory_cards_require_owner_card_not_reply() {
+        let mut archive = pending("archive", Utc::now());
+        archive.tool_name = Some(super::super::zoho_lark_transfer::chat::TOOL.into());
+        for typed in [false, true] {
+            if typed {
+                archive.confirmation = Some(crate::models::assistant_acknowledgement::ActionConfirmation {
+                    mandatory: Some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
+                    image_publication: None, risk: "sensitive".into(), access_mode: None,
+                    reason: "policy".into(),
+                });
+            }
+            assert!(choose_reply(vec![archive.clone()], None, None).is_none());
+            assert!(
+                choose_reply(
+                    vec![archive.clone()],
+                    Some(&confirm_code(&archive.id)),
+                    None
+                )
+                .is_none()
+            );
+        }
+        let ordinary = pending("ordinary", Utc::now());
+        assert_eq!(
+            choose_reply(vec![archive, ordinary.clone()], None, None)
+                .unwrap()
+                .id,
+            ordinary.id
+        );
     }
 }
 

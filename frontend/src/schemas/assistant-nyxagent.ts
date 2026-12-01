@@ -1,4 +1,5 @@
 import { historyEnum, isolateHistoryItems } from "./assistant-history-compat";
+import { groupTaskProposalSchema } from "./group-task";
 import { discordIntakeSchema } from "./channel-bot-health";
 import { executionProposalSchema } from "./execution-proposal";
 import { collaborationGroupSchema, collaborationDecisionSchema } from "./collaboration-group";
@@ -25,7 +26,12 @@ export const nyxAgentTurnActivitySchema = z.object({
   status: historyEnum(["running", "completed", "error"]),
   started_at: z.string(),
   ended_at: z.string().nullable().default(null),
-  failure: z.object({ reason: z.string().max(64).nullish().transform((value) => value ?? undefined).optional(), kind: z.string(), status: z.number().int().nullish().transform((value) => value ?? undefined).optional() }).nullish(),
+  failure: z.object({
+    kind: z.string(),
+    reason: z.string().max(64).nullish().transform((value) => value ?? undefined).optional(),
+    status: z.number().int().nullish().transform((value) => value ?? undefined).optional(),
+    provider_detail: z.string().max(160).optional().catch(undefined),
+  }).nullish(),
   memory_recovery: z.object({
     failed_activity_id: z.uuid(),
     part: z.number().int().min(1).max(10),
@@ -151,6 +157,10 @@ export const nyxAgentConversationSchema = z.object({
   agent: nyxAgentConversationAgentSchema.nullable().default(null),
   /** Wake-up events queued for this thread's next turn. */
   pending_events: z.number().int().nonnegative().default(0),
+  gallery_skill: z.object({
+    slug: z.string(),
+    state: z.enum(["queued", "admitted", "cancelled", "unavailable"]),
+  }).optional(),
   /** Set on threads that answer one of the user's channel bots. */
   channel: nyxAgentChannelOriginSchema.nullable().default(null),
 });
@@ -185,7 +195,17 @@ const nyxAgentFailureReasonSchema = z.object({
   nyxid_error_code: z.number().int().nullish(),
 });
 export type NyxAgentFailureReason = z.infer<typeof nyxAgentFailureReasonSchema>;
+const channelBotNoticeSchema = z.object({
+  kind: z.string(),
+  platform: z.string(),
+  bot_label: z.string().nullish(),
+  bot_username: z.string().nullish(),
+  agent: z.string().nullish(),
+});
+export type ChannelBotNotice = z.infer<typeof channelBotNoticeSchema>;
+
 const turnMetadataSchema = z.object({
+  channel_bot_notices: z.array(channelBotNoticeSchema.nullable().catch(null)).optional(),
   attempts: z.number().int().nonnegative().nullish(),
   capacity_wait_ms: z.number().nonnegative().nullish(),
   failure_reason: nyxAgentFailureReasonSchema.nullish(),
@@ -253,6 +273,12 @@ export type NyxAgentAccessMode = z.infer<typeof nyxAgentAccessModeSchema>;
 
 /** Why an action card was raised: its risk, the access mode that asked, and which policy. */
 export const nyxAgentActionConfirmationSchema = z.object({
+  mandatory: z.literal("zoho_lark_archive").nullish().catch(undefined),
+  image_publication: z.object({
+    draft_id: z.string().uuid(), company: z.string(), company_url: z.string().url().nullish(), caption: z.string(),
+    attachment_id: z.string().uuid(), conversation_id: z.string(),
+    content_type: z.enum(["image/png", "image/jpeg"]), label: z.string(),
+  }).nullish(),
   risk: z.enum(["read", "change", "sensitive", "destructive"]),
   access_mode: nyxAgentAccessModeSchema.nullish(),
   reason: z.enum(["access_mode", "webhook", "policy", "approval", "org_connection", "delegation"]).catch("access_mode"),
@@ -449,6 +475,7 @@ export const nyxAgentSettingsSchema = z.object({
   specialist_access_requests: z.enum(["denied", "routed_to_nyxbot"]).default("denied"),
   /** Additive: per-kind push switches for the Notifications feed; absent on older servers. */
   notifications: notificationSettingsSchema.optional(),
+  system_skills_for_specialists: z.enum(["default", "override"]).optional(),
 });
 export type NyxAgentSettings = z.infer<typeof nyxAgentSettingsSchema>;
 export type NyxAgentSettingsUpdate = Partial<
@@ -468,6 +495,7 @@ export type NyxAgentSettingsUpdate = Partial<
     | "max_group_handoffs_per_hour"
     | "specialist_access_requests"
     | "notifications"
+    | "system_skills_for_specialists"
   >
 >;
 
@@ -492,6 +520,7 @@ export function nyxAgentSettingsFormSchema(limits: {
     max_group_handoffs: whole(0, limits.max_group_handoffs_limit),
     max_group_handoffs_per_hour: whole(0, limits.max_group_handoffs_per_hour_limit),
     specialist_access_requests: z.enum(["denied", "routed_to_nyxbot"]),
+    system_skills_for_specialists: z.enum(["default", "override"]),
   });
 }
 export type NyxAgentSettingsForm = z.infer<ReturnType<typeof nyxAgentSettingsFormSchema>>;
@@ -520,11 +549,15 @@ export const ASSISTANT_AGENT_PERSONA_MAX = 2000;
 export const ASSISTANT_AGENT_VOICE_INSTRUCTIONS_MAX = 2000;
 
 export const guestReadinessSchema = z.object({
-  status: z.enum(["ready", "setting_up", "not_ready"]),
+  status: z.enum(["ready", "pending", "setting_up", "not_ready"]),
   reason: z.string().nullish(),
   fix: z.string().nullish(),
 });
 export type GuestReadiness = z.infer<typeof guestReadinessSchema>;
+export function isGuestSetupPending(readiness: { status: string; reason?: string | null }) {
+  return readiness.status === "pending" ||
+    (readiness.status === "not_ready" && readiness.reason === "profile_unknown");
+}
 export const agentConfigurationSchema = z.object({
   instructions_present: z.boolean(),
   persona_present: z.boolean(),
@@ -967,6 +1000,7 @@ export type AssistantGroup = z.infer<typeof assistantGroupSchema>;
 export const assistantGroupListSchema = z.object({ groups: z.array(assistantGroupSchema) });
 
 export const assistantGroupMessageSchema = z.object({
+  task_proposal: groupTaskProposalSchema.optional().catch(undefined),
   requester_user_id: z.string().optional(),
   execution_mode: z.enum(["owner", "org_member", "shared", "guest"]).optional(),
   feedback: z.object({ vote: z.enum(["up", "down"]), comment: z.string().nullable().optional(), updated_at: z.string().optional() }).nullable().optional(),
@@ -1007,6 +1041,7 @@ export const assistantGroupPendingActionSchema = z.object({
 export type AssistantGroupPendingAction = z.infer<typeof assistantGroupPendingActionSchema>;
 
 export const assistantGroupMessagesSchema = z.object({
+  task_proposal_messages: z.array(assistantGroupMessageSchema).optional(),
   collaboration_decisions: z.array(collaborationDecisionSchema).optional(),
   group: assistantGroupSchema,
   pending_actions: z.array(assistantGroupPendingActionSchema).default([]),

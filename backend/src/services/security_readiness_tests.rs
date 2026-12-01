@@ -3,6 +3,7 @@ use crate::services::feature_flag_service as flags;
 
 pub(super) fn local(name: &str, generation: &str, roster: &[&str], required: bool) -> Runtime {
     Runtime {
+        retirement_cohort: None,
         turn_restart_ready_until: Default::default(),
         identity: ReplicaIdentity {
             instance_name: name.into(),
@@ -179,6 +180,7 @@ async fn membership_enablement_preserves_configured_flags_when_readiness_becomes
             .unwrap()
     );
     let membership = OrgMembership {
+        eligibility_revision: 0,
         id: uuid::Uuid::new_v4().to_string(),
         org_user_id: org,
         member_user_id: user.clone(),

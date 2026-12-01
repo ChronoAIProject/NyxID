@@ -1,3 +1,5 @@
+import type { AppAuthorization } from "@/schemas/machine-grants";
+
 export interface Role {
   readonly id: string;
   readonly name: string;
@@ -53,6 +55,7 @@ export interface UserGroupsResponse {
 }
 
 export interface Consent {
+  readonly authorization?: AppAuthorization;
   readonly id: string;
   readonly client_id: string;
   readonly client_name: string;

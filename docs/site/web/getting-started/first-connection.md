@@ -7,7 +7,7 @@ description: Connect GitHub in Studio, scope an Agent Key to that connection and
 
 ### 1. Sign in
 
-Sign in to NyxID with the account that will own the connection. If your instance requires an invitation to register, use the code supplied by your workspace. You also need a GitHub account you can authorize. [Register with an invitation or recover a first sign-in](/docs/web/getting-started/sign-up#create-an-account)
+On [nyxid.ai](https://nyxid.ai), sign in with the Google, GitHub or Apple account that will own the connection. Hosted registration is open. On a self-hosted instance, enter an invitation if your workspace requires one. You also need a GitHub account you can authorize. [Register with an invitation or recover a first sign-in](/docs/web/getting-started/sign-up#create-an-account)
 
 ### 2. Add an AI Service
 
@@ -20,14 +20,14 @@ Sign in to NyxID with the account that will own the connection. If your instance
 
 Open **Agent Keys** on the same page. Choose **Create API Key** and give the key a recognizable name, such as `github-profile-check`. Select the same owner as the connection, select the `proxy` scope, leave **Allow all services** off and choose only the GitHub connection. Create the key and save the full value privately when it appears.
 
-The service selection limits which connection the key can use. The example below reads a profile. Other operations on that connection may also be authorized by the key's service permissions, the GitHub credential and the applicable approval policies. For an existing key, inspect **Service Scope** in its details.
+The service selection limits which connection the key can use. The example below reads a profile. Other operations on that connection may also be authorized by the key's service permissions, the GitHub credential and the applicable approval policies. New keys start with an empty service list. To grant an existing key access to another connection, update **Service Scope** in its details.
 
 ### 4. Run the verification curl
 
 In Bash, set the slug to the value you copied. Enter the full **NyxID Agent Key** at the hidden prompt. The GitHub credential is already stored with the connection.
 
 ```bash
-NYXID_API_ORIGIN='https://nyx-api.chrono-ai.fun'
+NYXID_API_ORIGIN='https://api.nyxid.ai'
 SERVICE_SLUG='api-github'
 read -rs -p 'NyxID Agent Key: ' AGENT_KEY; echo
 curl --fail-with-body -sS -H "X-API-Key: $AGENT_KEY" \

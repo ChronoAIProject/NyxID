@@ -65,8 +65,16 @@ final class WatchAppModel {
   private(set) var setupCode: String?
   private var lastPairingCode: String?
 
+  /// Automatic Voice replies while the app is in the background (headphones only).
   var speakReplies: Bool {
     didSet { UserDefaults.standard.set(speakReplies, forKey: Keys.speakReplies) }
+  }
+
+  var inputMode: WatchInputMode {
+    didSet {
+      UserDefaults.standard.set(inputMode.rawValue, forKey: Keys.inputMode)
+      if inputMode == .dictation { ReplySpeaker.shared.stop() }
+    }
   }
 
   /// The NyxID web app, for handing a chat to the iPhone.
@@ -80,12 +88,15 @@ final class WatchAppModel {
 
   private enum Keys {
     static let speakReplies = "speakReplies"
+    static let inputMode = "inputMode"
     static let frontendURL = "frontendURL"
   }
 
   init(api: WatchAPI = WatchAPI(storage: KeychainSessionStorage())) {
     self.api = api
     self.speakReplies = UserDefaults.standard.object(forKey: Keys.speakReplies) as? Bool ?? true
+    self.inputMode = UserDefaults.standard.string(forKey: Keys.inputMode)
+      .flatMap(WatchInputMode.init(rawValue:)) ?? .dictation
     self.frontendURL = UserDefaults.standard.string(forKey: Keys.frontendURL).flatMap(URL.init(string:))
     Task { await bootstrap() }
   }

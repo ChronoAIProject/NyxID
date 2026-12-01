@@ -106,9 +106,7 @@ pub(crate) async fn inbound_context(
         && inbound.conversation_type == "group"
         && super::channel_platform::canonical_platform(&bot.platform) == "telegram";
     if telegram_group {
-        let gateway = doc! {"transport":"gateway", "gateway_source":null, "route_id":{"$type":"string"},
-        "platform":"telegram", "$or":[{"bot_owner_id":&bot.user_id},
-            {"bot_owner_id":null,"user_id":&bot.user_id}]};
+        let gateway = super::channel_routing_service::telegram_gateway_source_filter(&bot.user_id);
         filter.insert("$or", vec![direct, gateway]);
     } else {
         filter.extend(direct);

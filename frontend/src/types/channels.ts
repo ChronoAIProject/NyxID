@@ -199,6 +199,7 @@ export interface ChannelConversationItem {
   readonly default_agent: boolean;
   readonly allow_agent_initiated: boolean;
   readonly guest_access_state?: string;
+  readonly route_warning?: string;
   readonly capabilities: OutboundCapabilities;
   readonly is_active: boolean;
   readonly last_message_at: string | null;

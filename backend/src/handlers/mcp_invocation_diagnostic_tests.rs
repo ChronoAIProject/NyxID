@@ -26,6 +26,7 @@ fn conversation_auth(
     auth.api_key_credential_id = Some(credential_id.to_owned());
     auth.diagnostic_credential = Some(proxy_service::CallerToken::from_verified(raw_key));
     auth.chat = Some(ChatAuthority {
+        turn_usage: None,
         channel_guest: None,
         key_version: 0,
         platform_model_context: None,
@@ -75,6 +76,7 @@ async fn invocation_diagnostic_direct_universal_and_agent_key_errors_preserve_or
         (false, true, false, 400),
         (false, true, false, 401),
         (false, true, false, 403),
+        (true, true, false, 403),
         (true, true, false, 404),
         (true, true, false, 422),
         (true, true, false, 429),
@@ -82,11 +84,21 @@ async fn invocation_diagnostic_direct_universal_and_agent_key_errors_preserve_or
         let (mut state, actor, id, server) = fixture().await;
         state.config.invocation_diagnostics_enabled = enabled;
         let downstream = MockServer::start().await;
+        let (reply, expected_text) = if status == 403 {
+            (
+                ResponseTemplate::new(status)
+                    .set_body_raw("<p>private upstream detail</p>", "text/html"),
+                "The upstream service returned HTTP 403 Forbidden. HTML error page omitted.".into(),
+            )
+        } else {
+            (
+                ResponseTemplate::new(status).set_body_string("original tool permission error"),
+                format!("Error ({status}): original tool permission error"),
+            )
+        };
         Mock::given(method("GET"))
             .and(path("/invalid-operation"))
-            .respond_with(
-                ResponseTemplate::new(status).set_body_string("original tool permission error"),
-            )
+            .respond_with(reply)
             .expect(1)
             .mount(&downstream)
             .await;
@@ -143,13 +155,7 @@ async fn invocation_diagnostic_direct_universal_and_agent_key_errors_preserve_or
             serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
         assert_eq!(body["result"]["isError"], true, "{body}");
         let content = body["result"]["content"].as_array().unwrap();
-        assert!(
-            content[0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("original tool permission error"),
-            "{body}"
-        );
+        assert_eq!(content[0]["text"], expected_text);
         if !should_issue {
             assert_eq!(content.len(), 1, "no diagnostic prompt noise: {body}");
             assert!(body["result"].get("structuredContent").is_none());

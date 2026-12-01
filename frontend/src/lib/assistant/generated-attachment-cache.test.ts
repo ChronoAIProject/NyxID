@@ -96,6 +96,19 @@ it("revokes on expiry, idle eviction and account change", async () => {
   account.release();
 });
 
+it("rearms expiry timers beyond the browser maximum delay", async () => {
+  vi.useFakeTimers();
+  const expiry = acquireGeneratedAttachment(
+    "/long-expiry",
+    new Date(Date.now() + 2_147_483_647 + 100).toISOString(),
+  );
+  await expiry.ready;
+  await vi.advanceTimersByTimeAsync(2_147_483_647);
+  expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
+});
+
 it("fits eight known small files together and rejects bytes exceeding their reservation", async () => {
   const leases = Array.from({ length: 8 }, (_, n) =>
     acquireGeneratedAttachment(`/small/${n}`, undefined, 32),

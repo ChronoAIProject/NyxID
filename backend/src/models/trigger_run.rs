@@ -32,9 +32,13 @@ impl RunOutcome {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TriggerRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<super::trigger_schedule::TriggerSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_specialist_owner_id: Option<String>,
-    #[serde(default)]
-    pub org_use_revision: i64,
+    #[serde(flatten)]
+    pub member_use: super::org_membership::MemberUse,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator: Option<CoordinatorState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -24,7 +24,7 @@ use validator::Validate;
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult};
-use crate::models::org_invite::OrgInvite;
+use crate::models::org_invite::{InviteRecipient, OrgInvite};
 use crate::models::org_membership::{MemberScopeSource, OrgMembership, OrgRole};
 use crate::models::user::User;
 use crate::mw::auth::AuthUser;
@@ -258,6 +258,7 @@ impl MemberAuthorizationEvidenceResponse {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct InviteResponse {
+    pub targeted: bool,
     pub id: String,
     pub nonce: String,
     pub role: OrgRoleWire,
@@ -399,15 +400,23 @@ async fn membership_to_response(
 }
 
 fn invite_to_response(invite: OrgInvite, redeemer: Option<&User>) -> InviteResponse {
+    let email_bound = invite
+        .targeted
+        .as_ref()
+        .is_some_and(|t| matches!(t.recipient, InviteRecipient::VerifiedEmail(_)));
+    let redeemer = redeemer.filter(|_| !email_bound);
     InviteResponse {
+        targeted: invite.targeted.is_some(),
         id: invite.id,
         nonce: invite.nonce,
         role: invite.role.into(),
         scope_source: invite.scope_source.into(),
         allowed_service_ids: invite.allowed_service_ids,
-        created_by: invite.created_by,
+        created_by: invite
+            .targeted
+            .map_or(invite.created_by, |target| target.issuer_id),
         expires_at: invite.expires_at.to_rfc3339(),
-        redeemed_by: invite.redeemed_by,
+        redeemed_by: invite.redeemed_by.filter(|_| !email_bound),
         redeemed_by_email: redeemer.map(|u| u.email.clone()),
         redeemed_by_display_name: redeemer.and_then(|u| u.display_name.clone()),
         redeemed_at: invite.redeemed_at.map(|d| d.to_rfc3339()),
@@ -573,6 +582,7 @@ async fn effective_assignment_scope(
     allowed_service_ids: Option<Vec<String>>,
 ) -> AppResult<Option<Vec<String>>> {
     let candidate = OrgMembership {
+        eligibility_revision: 0,
         id: String::new(),
         org_user_id: org_user_id.to_string(),
         member_user_id: String::new(),
@@ -933,43 +943,171 @@ pub async fn get_member_authorization(
 
 /// POST /api/v1/orgs/{org_id}/members
 ///
-/// Direct add (without invite). Useful for admin tooling. End-user flows
-/// should prefer the invite path so the new member explicitly opts in.
+/// Issue a targeted invitation for an existing person.
 pub async fn add_member(
     State(state): State<AppState>,
     auth_user: AuthUser,
     Path(org_id): Path<String>,
     Json(body): Json<AddMemberRequest>,
-) -> AppResult<(StatusCode, Json<MemberResponse>)> {
-    let actor = auth_user.user_id.to_string();
-    let scope_source =
-        resolve_scope_source_for_create(body.scope_source, body.allowed_service_ids.as_ref());
-    let requested_scope = effective_assignment_scope(
-        &state.db,
+) -> AppResult<(StatusCode, Json<InviteResponse>)> {
+    let target = uuid::Uuid::parse_str(&body.user_id)
+        .map_err(|_| AppError::ValidationError("user_id must be a UUID".into()))?;
+    issue_target(
+        &state,
+        &auth_user,
         &org_id,
-        body.role.into(),
-        scope_source,
-        body.allowed_service_ids.clone(),
-    )
-    .await?;
-    require_delegable_scope(&state.db, &actor, &org_id, &requested_scope).await?;
-    let membership = org_service::create_membership_as(
-        &state.db,
-        &org_id,
-        &body.user_id,
-        body.role.into(),
-        scope_source,
+        InviteRecipient::UserId(target.to_string()),
+        body.role,
+        body.scope_source,
         body.allowed_service_ids,
-        &audit_service::AuditActor::from_auth_user(&auth_user),
+    )
+    .await
+}
+
+#[derive(Deserialize, Validate)]
+pub struct EmailInviteRequest {
+    #[validate(email, length(max = 254))]
+    pub email: String,
+    pub role: OrgRoleWire,
+    pub scope_source: Option<MemberScopeSourceWire>,
+    pub allowed_service_ids: Option<Vec<String>>,
+}
+
+pub async fn invite_by_email(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Path(org_id): Path<String>,
+    Json(body): Json<EmailInviteRequest>,
+) -> AppResult<(StatusCode, Json<InviteResponse>)> {
+    body.validate()
+        .map_err(|_| AppError::ValidationError("Enter a valid email address".into()))?;
+    issue_target(
+        &state,
+        &auth_user,
+        &org_id,
+        InviteRecipient::VerifiedEmail(body.email.trim().to_lowercase()),
+        body.role,
+        body.scope_source,
+        body.allowed_service_ids,
+    )
+    .await
+}
+
+async fn issue_target(
+    state: &AppState,
+    auth: &AuthUser,
+    org: &str,
+    recipient: InviteRecipient,
+    role: OrgRoleWire,
+    source: Option<MemberScopeSourceWire>,
+    allowed: Option<Vec<String>>,
+) -> AppResult<(StatusCode, Json<InviteResponse>)> {
+    let scope = resolve_scope_source_for_create(source, allowed.as_ref());
+    let requested =
+        effective_assignment_scope(&state.db, org, role.into(), scope, allowed.clone()).await?;
+    require_delegable_scope(&state.db, &auth.user_id.to_string(), org, &requested).await?;
+    let invite = org_invite_service::issue(
+        &state.db,
+        org,
+        role.into(),
+        scope,
+        allowed,
+        None,
+        &audit_service::AuditActor::from_auth_user(auth),
+        Some(recipient),
     )
     .await?;
+    Ok((StatusCode::ACCEPTED, Json(invite_to_response(invite, None))))
+}
 
-    let user = fetch_user(&state.db, &body.user_id).await?;
+#[derive(Serialize)]
+pub struct PendingInvitation {
+    id: String,
+    org_id: String,
+    org_name: String,
+    role: OrgRoleWire,
+    expires_at: String,
+}
 
-    Ok((
-        StatusCode::CREATED,
-        Json(membership_to_response(&state.db, membership, user.as_ref()).await?),
+pub async fn pending_invitations(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> AppResult<Json<Vec<PendingInvitation>>> {
+    crate::mw::auth::require_first_party_human(&auth)?;
+    let invites = org_invite_service::pending_for(&state.db, &auth.user_id.to_string()).await?;
+    let ids: Vec<&str> = invites.iter().map(|i| i.org_user_id.as_str()).collect();
+    use futures::TryStreamExt;
+    let names: std::collections::HashMap<String, String> = state
+        .db
+        .collection::<User>(crate::models::user::COLLECTION_NAME)
+        .find(mongodb::bson::doc! {"_id": {"$in": ids}, "user_type": "org"})
+        .await?
+        .map_ok(|u| (u.id, u.display_name.unwrap_or_default()))
+        .try_collect()
+        .await?;
+    Ok(Json(
+        invites
+            .into_iter()
+            .filter_map(|i| {
+                Some(PendingInvitation {
+                    org_name: names.get(&i.org_user_id)?.clone(),
+                    id: i.id,
+                    org_id: i.org_user_id,
+                    role: i.role.into(),
+                    expires_at: i.expires_at.to_rfc3339(),
+                })
+            })
+            .collect(),
     ))
+}
+
+pub async fn accept_invitation(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<RedeemInviteResponse>> {
+    crate::mw::auth::require_first_party_human(&auth)?;
+    let membership = org_invite_service::accept_target(
+        &state.db,
+        &id,
+        &audit_service::AuditActor::from_auth_user(&auth),
+    )
+    .await?;
+    Ok(Json(RedeemInviteResponse {
+        org_id: membership.org_user_id,
+        role: membership.role.into(),
+    }))
+}
+
+pub async fn decline_invitation(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<StatusCode> {
+    crate::mw::auth::require_first_party_human(&auth)?;
+    org_invite_service::decline_target(
+        &state.db,
+        &id,
+        &audit_service::AuditActor::from_auth_user(&auth),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn leave_org(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(org_id): Path<String>,
+) -> AppResult<StatusCode> {
+    crate::mw::auth::require_first_party_human(&auth)?;
+    org_service::revoke_membership_as(
+        &state.db,
+        &org_id,
+        &auth.user_id.to_string(),
+        &audit_service::AuditActor::from_auth_user(&auth),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// PATCH /api/v1/orgs/{org_id}/members/{member_id}
@@ -1267,6 +1405,56 @@ mod tests {
     // serde's default `Option<Option<T>>` deserialization, `null` and
     // "field absent" both collapsed to outer `None`, so the service layer
     // skipped the update entirely. The nullable_field helper disambiguates.
+
+    #[tokio::test]
+    async fn self_leave_uses_the_revocation_fence_and_requires_a_human() {
+        let db = connect_test_database("org_consent_leave").await.unwrap();
+        let org = Uuid::new_v4().to_string();
+        let admin = Uuid::new_v4().to_string();
+        let member = Uuid::new_v4().to_string();
+        db.collection::<User>(USERS)
+            .insert_many([
+                test_user(&org, UserType::Org),
+                test_user(&admin, UserType::Person),
+                test_user(&member, UserType::Person),
+            ])
+            .await
+            .unwrap();
+        db.collection::<OrgMembership>(ORG_MEMBERSHIPS)
+            .insert_many([
+                test_membership(&org, &admin, OrgRole::Admin, None),
+                test_membership(&org, &member, OrgRole::Member, None),
+            ])
+            .await
+            .unwrap();
+        let state = test_app_state(db.clone());
+        let mut key = test_auth_user(&member);
+        key.auth_method = crate::mw::auth::AuthMethod::ApiKey;
+        assert!(
+            super::leave_org(State(state.clone()), key, Path(org.clone()))
+                .await
+                .is_err()
+        );
+        assert!(
+            matches!(super::leave_org(State(state.clone()), test_auth_user(&admin), Path(org.clone())).await,
+            Err(AppError::Conflict(message)) if message.contains("last active admin"))
+        );
+        assert_eq!(
+            super::leave_org(State(state), test_auth_user(&member), Path(org.clone()))
+                .await
+                .unwrap(),
+            axum::http::StatusCode::NO_CONTENT
+        );
+        let row = db
+            .collection::<OrgMembership>(ORG_MEMBERSHIPS)
+            .find_one(doc! {"org_user_id":org, "member_user_id":member})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.revoked_at.is_some());
+        assert_eq!(row.eligibility_revision, 1);
+        db.drop().await.unwrap();
+    }
 
     #[tokio::test]
     async fn scoped_admin_cannot_widen_authority_and_member_cannot_self_escalate() {
@@ -1717,6 +1905,7 @@ mod tests {
 
         let now = Utc::now();
         let invite = OrgInvite {
+            targeted: None,
             id: "inv-1".to_string(),
             org_user_id: "org-1".to_string(),
             nonce: "abc123".to_string(),
@@ -1752,6 +1941,7 @@ mod tests {
 
         let now = Utc::now();
         let invite = OrgInvite {
+            targeted: None,
             id: "inv-2".to_string(),
             org_user_id: "org-1".to_string(),
             nonce: "def456".to_string(),
@@ -1817,6 +2007,7 @@ mod tests {
 
         let now = Utc::now();
         let invite = OrgInvite {
+            targeted: None,
             id: "inv-3".to_string(),
             org_user_id: "org-1".to_string(),
             nonce: "ghi789".to_string(),

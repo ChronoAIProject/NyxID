@@ -148,11 +148,7 @@ async fn check_locations(node_routed: bool) {
             service.service_category = "internal".into();
             service.auth_method = method.into();
             service.auth_key_name = if method == "path" { "bot" } else { "key" }.into();
-            service.credential_encrypted = state
-                .encryption_keys
-                .encrypt(TOKEN.as_bytes())
-                .await
-                .unwrap();
+            set_catalog_credential(&state.encryption_keys, &mut service, TOKEN.as_bytes()).await;
         }
         db.collection::<downstream_service::DownstreamService>(downstream_service::COLLECTION_NAME)
             .insert_one(&service)
@@ -191,8 +187,14 @@ async fn check_locations(node_routed: bool) {
             .unwrap();
             let store = CredentialStore::from_config_with_backend(&config, &backend).unwrap();
             node_tasks = Some(
-                start_node_executor_with_credentials(state.clone(), &node, store, cases.len())
-                    .await,
+                start_node_executor_with_credentials(
+                    state.clone(),
+                    &node,
+                    store,
+                    cases.len(),
+                    None,
+                )
+                .await,
             );
         }
         for (case, status, _, expected) in &cases {
