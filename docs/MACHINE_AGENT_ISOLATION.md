@@ -95,7 +95,7 @@ the node has no recorded choice, while rechecking live ACLs. Later node enableme
 organization promotion, and capability expansion cannot extend this snapshot.
 Existing assignment restrictions and removal tombstones win.
 
-Machine settings links each eligible agent to its separation controls. Missing
+Machines → Details → Access opens each eligible agent’s separation controls for connected and hosted machines. Missing
 selection appears in the API, settings, setup progress, and NyxBot tool/watch
 results, with an owner action and no execution retry loop. The human action card
 contains the full legacy warning before approving a new legacy assignment or a
@@ -789,10 +789,10 @@ version files remain unchanged and the merge is uncommitted.
 
 The graphical opt-in is deliberately an owner action, not a settings-side mode
 mutation. When `assistant:machine-contexts` is enabled and a supported v2
-machine advertises separated support, Assistant → Machines shows **Separate
+machine advertises separated support, Assistant → Machines → Details → Access shows **Separate
 workspace and browser for this agent**. The request is posted to the owner's
 NyxBot home thread as the same `nyxid__machine_capabilities` action card used by
-the assistant. Only an allowed card applies the fenced selection; a denied or
+the assistant. The machine detail view renders that card inline outside the capability-save form and links to it in NyxBot through **Open owner approval card**. Only an allowed card applies the fenced selection; a denied or
 expired card leaves the legacy assignment unchanged. The flag is default-off and
 existing machines remain `shared_legacy`.
 

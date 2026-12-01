@@ -1,4 +1,6 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect as playwrightExpect, test, type Page } from "@playwright/test";
+
+const expect = playwrightExpect.configure({ timeout: 20_000 });
 import { mockDashboard } from "./managed-onboarding-fixtures";
 import { billingWallet } from "../src/test/billing-fixture";
 import type { RemoteMachine } from "../src/schemas/machines";
@@ -59,7 +61,7 @@ async function machineApi(
     const request = route.request();
     const url = new URL(request.url());
     if (
-      url.origin === "http://localhost:4627" &&
+      url.origin === "http://localhost:4611" &&
       request.method() === "GET" &&
       ["document", "script", "stylesheet", "image", "font", "other"].includes(
         request.resourceType(),
@@ -273,7 +275,7 @@ for (const width of [1440, 390]) {
       await page.goto("/assistant/machines");
       await page
         .getByRole("button", {
-          name: width < 768 ? "View details" : `View ${machine.name}`,
+          name: `Details for ${machine.name}`,
           exact: true,
         })
         .click();
@@ -306,7 +308,7 @@ for (const width of [1440, 390]) {
       // Development StrictMode replays mount effects. Every attempt must use
       // the existing owner desktop endpoint, without opening another surface.
       expect([...new Set(desktopRequests)]).toEqual([
-        `ws://localhost:4627/api/v1/assistant/nyxagent/machines/${machine.node_id}/desktop`,
+        `ws://localhost:4611/api/v1/assistant/nyxagent/machines/${machine.node_id}/desktop`,
       ]);
       await noHorizontalOverflow(page);
     });
@@ -334,29 +336,40 @@ for (const width of [1440, 390]) {
   }, testInfo) => {
     await page.setViewportSize({ width, height: 1000 });
     await machineApi(page);
+    await page.route("**/api/v1/nodes", (route) => route.fulfill({ json: { nodes: [{
+      id: "personal-mac",
+      name: "Personal Mac",
+      owner: { kind: "user", id: "test-user", display_name: "Fixture owner" },
+      status: "online",
+      is_connected: true,
+      machine: { shell: true, os: "macos", arch: "arm64", roots: ["/workspace"] },
+    }] } }));
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto("/assistant/machines");
-    await expect(
-      page.getByRole("region", { name: "Remote machines" }),
-    ).toBeVisible();
+    const hosted = page.getByRole("article", { name: machine.name! });
+    const personal = page.getByRole("article", { name: "Personal Mac" });
+    await expect(hosted.getByText("Managed by NyxID")).toBeVisible();
+    await expect(personal.getByText("Personal connection")).toBeVisible();
+    await expect(personal.getByRole("button", { name: "Details for Personal Mac" })).toBeVisible();
     await noHorizontalOverflow(page);
     await page.screenshot({
       path: testInfo.outputPath("machines-list.png"),
       fullPage: true,
       animations: "disabled",
     });
-    if (width < 768)
-      await page
-        .getByRole("button", { name: "View details", exact: true })
-        .click();
-    else
-      await page
-        .getByRole("button", {
-          name: `View ${machine.name}`,
-          exact: true,
-        })
-        .click();
+    await personal.getByRole("button", { name: "Details for Personal Mac" }).click();
+    const connectedDetail = page.getByRole("dialog", { name: "Machine details" });
+    await expect(connectedDetail.getByRole("heading", { name: "Personal Mac" })).toBeVisible();
+    await expect(connectedDetail.getByText("Personal connection")).toBeVisible();
+    await connectedDetail.getByRole("tab", { name: "Access", exact: true }).click();
+    await expect(connectedDetail.getByRole("tabpanel")).toBeVisible();
+    await noHorizontalOverflow(page);
+    await connectedDetail.getByRole("button", { name: "Close" }).click();
+    await personal.getByRole("button", { name: "Activity" }).click();
+    await expect(connectedDetail.getByRole("tab", { name: "Activity" })).toHaveAttribute("aria-selected", "true");
+    await connectedDetail.getByRole("button", { name: "Close" }).click();
+    await page.getByRole("button", { name: `Details for ${machine.name}`, exact: true }).click();
     const detail = page.getByRole("dialog");
     await expect(detail.getByText("WSS status unknown")).toBeVisible();
     await expect(
@@ -391,12 +404,13 @@ for (const width of [1440, 390]) {
     const writes = await machineApi(page, true);
     await page.goto("/assistant/machines");
     await page
-      .getByRole("button", { name: "Create remote machine", exact: true })
+      .getByRole("button", { name: "Add a machine", exact: true })
       .click();
-    await expect(page).toHaveURL(/\/assistant\/machines\/new\?where=hosted/);
+    await expect(page).toHaveURL(/\/assistant\/machines\/new$/);
+    await page.getByRole("tab", { name: "Managed by NyxID" }).click();
     await expect(page.getByRole("tab")).toHaveCount(4);
     await expect(
-      page.getByRole("tab", { name: "NyxID hosted" }),
+      page.getByRole("tab", { name: "Managed by NyxID" }),
     ).toHaveAttribute("aria-selected", "true");
     expect(
       await page.getByRole("tablist").evaluate((list) => {
@@ -413,18 +427,24 @@ for (const width of [1440, 390]) {
     await expect(
       page.getByRole("button", { name: "Create my setup command" }),
     ).toHaveCount(0);
-    await expect(
-      create.getByText(
-        /Temporary storage is managed by the deployment environment/,
-      ),
-    ).toBeVisible();
-    await expect(create.getByText(/2 GiB temporary storage/)).toHaveCount(0);
+    await expect(create.getByText(/Runtime is free in your personal slot/)).toBeVisible();
+    await expect(create.getByText(/Save files in \/workspace/)).toBeVisible();
+    const technicalDetails = create.getByText("Technical details and policies", { exact: true });
+    const quota = create.getByText(/Namespace quota:/);
+    await expect(quota).toBeHidden();
+    await technicalDetails.click();
+    await expect(quota).toBeVisible();
+    await expect(create.getByText(/Temporary storage is managed by the deployment environment/)).toBeVisible();
+    await technicalDetails.click();
     await create.getByLabel("Machine name").fill("remote-research");
-    await create.getByRole("checkbox", { name: /^Browser/ }).check();
+    await expect(create.getByRole("checkbox", { name: /^Browser/ })).toBeChecked();
+    for (const name of [/^Commands/, /^Files/, /^Computer/]) {
+      await expect(create.getByRole("checkbox", { name })).not.toBeChecked();
+    }
     await expect(create.getByText("Eligible", { exact: true })).toBeVisible();
     await expect(
       create.getByText(/Paid creation requires a live synchronized quote/),
-    ).toBeVisible();
+    ).toBeHidden();
     const submit = create.getByRole("button", {
       name: "Create free remote machine",
     });
@@ -437,8 +457,8 @@ for (const width of [1440, 390]) {
       animations: "disabled",
     });
     await create
-      .getByRole("checkbox", { name: /I accept the shared environment/ })
-      .check();
+      .getByRole("switch", { name: /I accept the shared environment/ })
+      .click();
     await page.screenshot({
       path: testInfo.outputPath("machine-create-reviewed.png"),
       fullPage: true,
@@ -448,7 +468,7 @@ for (const width of [1440, 390]) {
     await expect.poll(() => writes.length).toBe(1);
     expect(writes[0]?.body).toEqual({
       name: "remote-research",
-      capabilities: ["shell", "files", "browser"],
+      capabilities: ["browser"],
       specialist_id: null,
       free_slot: true,
       profile_version: "remote-machine",
@@ -487,7 +507,7 @@ for (const width of [1440, 390]) {
     ).toHaveCount(0);
     await operation.getByRole("button", { name: "Close", exact: true }).click();
     await expect(
-      page.getByRole("heading", { name: "Remote machine details" }),
+      page.getByRole("heading", { name: "Machine details" }),
     ).toBeVisible();
     await expect(
       page.getByRole("heading", { name: "remote-research", exact: true }),
@@ -605,7 +625,7 @@ for (const width of [1440, 390]) {
     await page.goto("/assistant/machines");
     await page
       .getByRole("button", {
-        name: width < 768 ? "View details" : `View ${machine.name}`,
+        name: `Details for ${machine.name}`,
         exact: true,
       })
       .click();
@@ -745,7 +765,7 @@ for (const width of [1440, 390]) {
     await page.goto("/assistant/machines");
     await page
       .getByRole("button", {
-        name: width < 768 ? "View details" : `View ${machine.name}`,
+        name: `Details for ${machine.name}`,
         exact: true,
       })
       .click();
@@ -772,10 +792,10 @@ for (const width of [1440, 390]) {
     await expect(approve).toBeDisabled();
     expect(decisions).toHaveLength(0);
     await review
-      .getByRole("checkbox", {
+      .getByRole("switch", {
         name: "I reviewed this identity and safe request summary.",
       })
-      .check();
+      .click();
     await expect(approve).toBeEnabled();
     await page.screenshot({
       path: testInfo.outputPath("machine-confirmation-bound-review.png"),
@@ -817,7 +837,7 @@ for (const featureMode of ["absent", "off"] as const) {
     await expect(
       page.getByRole("heading", { name: "Add a machine" }),
     ).toBeVisible();
-    await expect(page.getByRole("tab", { name: "NyxID hosted" })).toHaveCount(
+    await expect(page.getByRole("tab", { name: "Managed by NyxID" })).toHaveCount(
       0,
     );
     for (const name of ["This computer", "Remote VM", "Docker"])

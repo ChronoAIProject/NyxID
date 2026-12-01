@@ -8,6 +8,7 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { confirmChanges } from "@/test-helpers/confirm-changes";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+vi.mock("@/components/machines/machine-context-review", () => ({ MachineContextReview: ({ receipt }: { receipt: { acknowledgement_id: string } }) => <div>Review {receipt.acknowledgement_id}</div> }));
 import { MachineCapabilities, MachineCapabilityForm } from "./machine-capabilities";
 import type { MachineAccess } from "@/schemas/machine-access";
 const { save, contextSave, feature, query, saving } = vi.hoisted(() => ({ save: vi.fn(), contextSave: vi.fn(), feature: vi.fn(), query: vi.fn(), saving: { current: false } }));
@@ -171,7 +172,9 @@ describe("machine capability editor", () => {
       node: "node",
       selection: { mode: "separated", expected_revision: 3, capabilities: off, saved_login_ids: [] },
     }));
-    expect(screen.getByText("Owner approval requested in the NyxBot Assistant thread.")).toBeInTheDocument();
+    const review = screen.getByText("Review 11111111-1111-4111-8111-111111111111");
+    expect(review).toBeInTheDocument();
+    expect(review.closest("form")).toBeNull();
   });
 });
 
@@ -193,18 +196,20 @@ it("keeps missing evidence actionable with flags off and requires affirmative le
   expect(screen.getByText(/may read node tokens, signing secrets and stored credentials/)).toBeInTheDocument();
 });
 
-it("keeps owner selection available with capability editing off and disables it for a read-only view", () => {
+it("keeps owner selection available with capability editing off and removes the pending review in a read-only view", async () => {
   const pending = { ...machine, mode: "selection_required" as const, selection_required: true };
   const view = render(<MachineCapabilityForm machine={pending} agentId="agent" capabilityEditing={false} />);
   const consent = screen.getByRole("switch", { name: /I explicitly choose shared legacy/ });
   expect(consent).toBeEnabled();
   fireEvent.click(consent);
-  expect(screen.getByRole("button", { name: "Request shared legacy owner approval" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Request shared legacy owner approval" }));
+  expect(await screen.findByText("Review 11111111-1111-4111-8111-111111111111")).toBeInTheDocument();
   expect(
     screen.queryByRole("button", { name: "Save capabilities" }),
   ).not.toBeInTheDocument();
   view.rerender(<MachineCapabilityForm machine={pending} agentId="agent" capabilityEditing={false} disabled />);
   expect(consent).toBeDisabled();
+  expect(screen.queryByText("Review 11111111-1111-4111-8111-111111111111")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Request shared legacy owner approval" })).toBeDisabled();
 });
 

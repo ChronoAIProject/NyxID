@@ -12,6 +12,7 @@ import {
 import { SHARED_LEGACY_WARNING } from "@/schemas/machines";
 import { MachineSeparationSupport } from "@/components/shared/machine-isolation";
 import { Link } from "@tanstack/react-router";
+import { MachineContextReview } from "@/components/machines/machine-context-review";
 import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
 import type { UseFormReturn } from "react-hook-form";
 import { MachineGrantPicker } from "./machine-grant-picker";
@@ -304,11 +305,7 @@ export function MachineCapabilityForm({
     <GroupedRow asChild interactive><button type="button" disabled={disabled || unavailable || dirty || stale || !legacyAccepted || pending} onClick={() => void requestContext("shared_legacy")}>{translateUi("Request shared legacy owner approval")}</button></GroupedRow>
   </> : null;
   return (
-    <form
-      className="space-y-6"
-      aria-label={translateUi("{{value1}} capabilities", { value1: machine.name })}
-      onSubmit={save}
-    >
+    <div className="space-y-6">
       {unavailable && onRefresh ? (
         <GroupedList footer={
           <div className="space-y-2">
@@ -384,11 +381,6 @@ export function MachineCapabilityForm({
             {!machine.protocol_v2 ? (
               <p role="status">{translateUi("Update this machine before changing capabilities. Its existing access continues.")}</p>
             ) : null}
-            {error ? (
-              <p role="alert" className="text-destructive">
-                {translateUi(error)}
-              </p>
-            ) : null}
           </>
         }
       >
@@ -418,9 +410,11 @@ export function MachineCapabilityForm({
         ) : null}
         {machine.mode === "separated" && separationAvailable && legacyControls ? <><GroupedRow asChild interactive><button type="button" aria-expanded={showLegacy} onClick={() => setShowLegacy(value => !value)}>{translateUi("Switch to shared legacy access (advanced)")}</button></GroupedRow>{showLegacy ? legacyControls : null}</> : legacyControls}
       </GroupedList>
+      {contextRequest && !disabled && machine.can_edit ? <MachineContextReview key={contextRequest.acknowledgement_id} receipt={contextRequest} /> : null}
+      <form className="space-y-6" aria-label={translateUi("{{value1}} capabilities", { value1: machine.name })} onSubmit={save}>
       <GroupedList
         title={translateUi("Allowed capabilities")}
-        footer={<><p>{translateUi("Shell commands can read and write anything their OS user can access, even with file tools off. Saving changes cancels this agent’s current work on this machine.")}</p><p>{translateUi("Turning off Secure browser also turns off Full computer control and Developer browser.")}</p>{needsSelection ? <p>{translateUi("Choose workspace mode above before editing capabilities.")}</p> : null}</>}
+        footer={<><p>{translateUi("Shell commands can read and write anything their OS user can access, even with file tools off. Saving changes cancels this agent’s current work on this machine.")}</p><p>{translateUi("Turning off Secure browser also turns off Full computer control and Developer browser.")}</p>{needsSelection ? <p>{translateUi("Choose workspace mode above before editing capabilities.")}</p> : null}{error ? <p role="alert" className="text-destructive">{translateUi(error)}</p> : null}</>}
       >
         <fieldset disabled={blocked || pending} className="min-w-0">
           <Label asChild><legend className="sr-only">{translateUi("Allowed capabilities")}</legend></Label>
@@ -463,7 +457,8 @@ export function MachineCapabilityForm({
         save={save}
         discard={resetToCurrent}
       />
-    </form>
+      </form>
+    </div>
   );
 }
 

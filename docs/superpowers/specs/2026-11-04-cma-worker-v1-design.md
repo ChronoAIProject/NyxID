@@ -227,7 +227,7 @@ NyxID validates and retains MP4 responses using [the private attachment contract
 
 ## Frontend and Desktop transport
 
-The frontend routes are `/assistant/sandboxes`, `/assistant/sandboxes/$sandboxId`, and `/assistant/cma-agents/$agentId`. Agent links may include an exact `response` and `tab=desktop`. The page presents the assistant's conversation; a supplied response is a precise navigation target, not a reason to substitute the latest task. Sandboxes appear in the feature-gated sidebar/search alongside the existing Machines navigation.
+The frontend routes are `/assistant/sandboxes`, `/assistant/sandboxes/$sandboxId`, and `/assistant/cma-agents/$agentId`. Agent links may include an exact `response` and `tab=desktop`. The page presents the assistant's conversation; a supplied response is a precise navigation target, not a reason to substitute the latest task. NyxBot manages the environment as part of the task. The execution view links to its associated Environment. An explicit search for “Sandbox” or “Sandboxes” opens the feature-gated inventory for owner recovery, including when creation stopped before an Agent was available.
 
 Sandbox list/detail cover created-resource states, allocation status, nullable capacity/activity, local rename, stable-key lifecycle commands and retirement confirmation. External linking/claim UI and routes are removed. The removed billing disclaimer and fee cards are not shown. Sandbox pages contain no Agent management or Desktop controls and do not allocate resources on open.
 
