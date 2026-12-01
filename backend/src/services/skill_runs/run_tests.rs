@@ -471,7 +471,18 @@ async fn denying_the_card_fails_step_three_and_starts_no_turn() {
     let after = row(&f).await;
     assert!(after.pending_events.is_empty());
     assert!(after.active_turn.is_none());
-    waits::audit_decision(&f.state.db, &decided).await;
+    acks::audit_decision(
+        &f.state.db,
+        &crate::services::audit_service::AuditActor {
+            user_id: f.owner.clone(),
+            ip_address: None,
+            user_agent: None,
+            api_key_id: None,
+            api_key_name: None,
+        },
+        &decided,
+    )
+    .await;
     assert_eq!(audits(&f, "assistant_skill_run_failed").await.len(), 1);
     waits::audit_decision(&f.state.db, &decided).await;
     assert_eq!(audits(&f, "assistant_skill_run_failed").await.len(), 1);
@@ -2183,6 +2194,83 @@ async fn wait_denial_and_expiry_fold_pending_details_before_ending_the_run() {
         assert!(ended.pending_detail.is_none());
         assert!(!steps::flush(&f.state.db, &f.owner, &run.id).await.unwrap());
         assert_eq!(fetch(&f, &run.id).await.revision, ended.revision);
+        f.state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn approval_waits_keep_retained_proposals_but_expire_synchronous_waiters() {
+    for (version, background, retained) in [
+        (0, false, false),
+        (1, false, true),
+        (2, false, false),
+        (2, true, true),
+        (3, false, true),
+        (4, false, true),
+    ] {
+        let (f, ornn) = ready("skill_run_approval_lifetime", &[RESEARCH]).await;
+        let run = started(&f, &ornn).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut approval = doc! {"_id": &id, "user_id": &f.owner, "status": "pending",
+        "expires_at": bson::DateTime::from_chrono(chrono::Utc::now()+chrono::Duration::hours(1))};
+        if version != 0 {
+            let mut envelope = doc! {"version": version};
+            envelope.insert(
+                format!("v{version}"),
+                doc! {"background_allowed": background, "failure_code": "task_unavailable"},
+            );
+            approval.insert("execution_proposal", envelope);
+        }
+        f.state
+            .db
+            .collection::<bson::Document>(APPROVALS)
+            .insert_one(approval)
+            .await
+            .unwrap();
+        waits::bound(&f.state.db, &chat(&f).await, "approval", &id, false, None)
+            .await
+            .unwrap();
+        let mut next = fetch(&f, &run.id).await;
+        waits::reconcile(
+            &f.state.db,
+            None,
+            &mut next,
+            chrono::Utc::now(),
+            waits::Mode::TurnEnd,
+        )
+        .await
+        .unwrap();
+        steps::bump(&mut next, chrono::Utc::now());
+        assert_eq!(
+            next.state,
+            if retained {
+                RunState::Waiting
+            } else {
+                RunState::Failed
+            }
+        );
+        if version != 0 {
+            f.state
+                .db
+                .collection::<bson::Document>(APPROVALS)
+                .update_one(doc! {"_id": &id}, doc! {"$set": {"status": "expired"}})
+                .await
+                .unwrap();
+            let mut current = fetch(&f, &run.id).await;
+            waits::reconcile(
+                &f.state.db,
+                None,
+                &mut current,
+                chrono::Utc::now(),
+                waits::Mode::Background,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                current.steps[0].outcome.as_ref().unwrap().reason.as_deref(),
+                Some("task_unavailable")
+            );
+        }
         f.state.db.drop().await.unwrap();
     }
 }

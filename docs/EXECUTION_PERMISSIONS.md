@@ -401,7 +401,8 @@ Disabling rollout does not silently revoke or broaden them.
 
 The transaction rechecks actor enrollment, source/key, live task/audience,
 shared behavior and endpoint/connection authority, then commits the card decision,
-`ApprovalGrant.execution` and a server-authored resume event together. A queue
+`ApprovalGrant.execution` and any server-authored resume event together.
+Skill-run decision and wake integration follows the [skill-run wait contract](SKILL_TEMPLATES.md#waits). A queue
 failure rolls everything back. Exact decision replay returns the committed result;
 a changed revision, digest, choice or idempotency key conflicts. Legacy decision
 handlers, Telegram callbacks and legacy decision waiters reject any proposal

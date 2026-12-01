@@ -332,6 +332,16 @@ async fn bind(
     now: DateTime<Utc>,
     admitted: &mut Admitted,
 ) -> AppResult<()> {
+    let approvals = admitted
+        .events
+        .iter()
+        .filter_map(|event| {
+            event
+                .id
+                .strip_prefix("execution-decision:")
+                .map(str::to_owned)
+        })
+        .collect::<Vec<_>>();
     let audits = &mut admitted.audits;
     let run = db
         .collection::<AssistantSkillRun>(RUNS)
@@ -403,7 +413,10 @@ async fn bind(
         Some(&mut *session),
         &mut next,
         now,
-        waits::Mode::Admission { acknowledgement },
+        waits::Mode::Admission {
+            acknowledgement,
+            approvals: &approvals,
+        },
     )
     .await?;
     next.turn_id = Some(turn_id.to_owned());

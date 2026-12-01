@@ -167,7 +167,7 @@ pub(super) async fn fence_source(
     db: &Database,
     session: &mut ClientSession,
     row: &ApprovalRequest,
-) -> AppResult<()> {
+) -> AppResult<Option<AssistantConversation>> {
     let p = proposal(row)?;
     if row.expires_at <= Utc::now() || p.delivery_abandoned {
         return Err(refused());
@@ -279,6 +279,7 @@ pub(super) async fn fence_source(
     {
         return Err(refused());
     }
+    let mut source = None;
     if let Some(conversation) = &p.conversation_id {
         let c = db
             .collection::<AssistantConversation>("assistant_conversations")
@@ -371,8 +372,9 @@ pub(super) async fn fence_source(
             )
             .await?;
         }
+        source = Some(c);
     }
-    Ok(())
+    Ok(source)
 }
 
 pub(super) async fn review_v2(

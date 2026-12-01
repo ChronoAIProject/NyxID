@@ -330,17 +330,22 @@ with the first step running.
 ## Waits
 
 What the server sees wins over what the agent reports. When the bound turn
-raises an action card, a proxy approval or a hosted connect link, the step
+raises an action card, an execution-permission proposal, a proxy approval or
+a hosted connect link, the step
 holds as `waiting` with `wait: {kind, id}` (`acknowledgement`, `approval`,
 `connect_link`, or `question` for a question the agent asked). While a server
 wait holds the step, the agent can change only its detail.
 
 - Using the owner's allow continues the step. A decision never starts a turn
-  by itself: the action card's own continuation (or the owner's next message)
-  carries the work on.
+  by itself: the card or execution proposal's own continuation (or the
+  owner's next message) carries the work on. A denied or expired proposal adds no
+  explaining turn, including during background delivery repair.
 - A declined card or approval fails the step (`declined`); an expired one
-  fails it (`expired`). A proxy approval still pending when its turn ends
-  fails the step with reason `approval_wait_timed_out`.
+  fails it (`expired`), retaining its server failure code as the reason. A
+  synchronous proxy approval still pending when its turn ends fails the step
+  with reason `approval_wait_timed_out`. A retained execution proposal stays
+  waiting across that turn ending; its exact approved continuation makes
+  the step run again.
 - A connect link is re-read at least every minute until it completes or ends.
 
 Wait registration and execution-side removal use DB-only transactions, joining

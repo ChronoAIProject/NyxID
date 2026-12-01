@@ -1832,7 +1832,6 @@ pub async fn decide_acknowledgement(
         &row,
     )
     .await;
-    crate::services::skill_runs::waits::audit_decision(&state.db, &row).await;
     // A user decision on a subagent's request resumes the subagent.
     if row.decider == "orchestrator" && row.invocation_id.is_none() {
         super::assistant_team::permission_decided(&state, &user, &row).await;

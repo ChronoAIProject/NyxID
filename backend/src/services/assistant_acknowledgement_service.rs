@@ -4439,6 +4439,7 @@ pub async fn audit_decision(
         })),
     )
     .await;
+    super::skill_runs::waits::audit_decision(db, row).await;
 }
 
 /// Confirm exact changing actions initiated by untrusted webhook data. Native

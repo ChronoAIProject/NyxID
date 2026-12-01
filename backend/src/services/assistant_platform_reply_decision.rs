@@ -68,7 +68,6 @@ pub(crate) async fn decide_owner_reply(
             decided,
         )
         .await;
-        crate::services::skill_runs::waits::audit_decision(db, decided).await;
     }
     Ok(decided)
 }

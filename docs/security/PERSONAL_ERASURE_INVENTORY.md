@@ -460,9 +460,8 @@ contain the sentinel name/email; both immutable-chain fixtures remain identical.
 The personal-data registry covers production collection constants and literal collection calls. Tests resolve aliases and associated constants, reject unregistered literals and constants, reject stale entries, compare every local inventory owner predicate with its registry entry, check export mappings and retained policy phrases, and keep the orphan sweep registry-driven. The worker tests cover bounded passes, lease fencing and completed-job reconciliation. The integration table covers seeded local, joined-child and redacted rows, bystanders, organization ownership, retained rows and interruption/resume when the MongoDB test replica set is available. The worker reconciliation pass
 also revisits completed jobs created before the current local-inventory revision
 under the surviving admission barrier, so mixed-fleet completion does not leave
-newly covered personal rows behind. Revision 7 revisits jobs stamped with
-revision 6 because the group-task and skill-run inventories independently
-used that revision. The reconciliation removes any remaining crash reports,
+newly covered personal rows behind. Effective local-inventory revision 8
+revisits completed jobs stamped below 8. The reconciliation removes any remaining crash reports,
 skill cards, and skill runs by exact personal owner.
 
 ## Model-reference discovery appendix

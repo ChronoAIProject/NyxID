@@ -27,7 +27,10 @@ use crate::{
 
 /// What NyxID currently sees for one wait.
 enum Seen {
-    Hold { expires_at: DateTime<Utc> },
+    Hold {
+        expires_at: DateTime<Utc>,
+        turn_bound: bool,
+    },
     Allowed,
     Declined,
     Expired(Option<String>),
@@ -40,9 +43,12 @@ async fn find(
     filter: Document,
 ) -> AppResult<Option<Document>> {
     let rows = db.collection::<Document>(collection);
-    let query = rows
-        .find_one(filter)
-        .projection(doc! {"status": 1, "expires_at": 1, "expiry_reason": 1, "last_error": 1});
+    let query = rows.find_one(filter).projection(
+        doc! {"status": 1, "expires_at": 1, "expiry_reason": 1, "last_error": 1,
+        "execution_proposal.version": 1, "execution_proposal.v2.background_allowed": 1,
+        "execution_proposal.v1.failure_code": 1, "execution_proposal.v2.failure_code": 1,
+        "execution_proposal.v3.failure_code": 1, "execution_proposal.v4.failure_code": 1},
+    );
     Ok(match session {
         Some(session) => query.session(session).await?,
         None => query.await?,
@@ -69,16 +75,42 @@ async fn seen(
         // the thread owner.
         WaitKind::Approval => (APPROVALS, doc! {"_id": id, "user_id": owner}),
         WaitKind::ConnectLink => (CONNECT_LINKS, doc! {"_id": id, "user_id": owner}),
-        WaitKind::Question => return Ok(Seen::Hold { expires_at: now }),
+        WaitKind::Question => {
+            return Ok(Seen::Hold {
+                expires_at: now,
+                turn_bound: false,
+            });
+        }
     };
     let Some(row) = find(db, session, collection, filter).await? else {
         return Ok(Seen::Expired(None));
     };
-    let reason = |field: &str| row.get_str(field).ok().map(str::to_owned);
+    let proposal = row.get_document("execution_proposal").ok();
+    let version = proposal.and_then(|p| p.get_i32("version").ok());
+    let turn_bound = kind == WaitKind::Approval
+        && (proposal.is_none()
+            || (version == Some(2)
+                && !proposal
+                    .and_then(|p| p.get_document("v2").ok())
+                    .is_some_and(|p| p.get_bool("background_allowed").unwrap_or(false))));
+    let reason = || {
+        row.get_str("expiry_reason")
+            .or_else(|_| row.get_str("last_error"))
+            .ok()
+            .or_else(|| {
+                proposal
+                    .and_then(|p| p.get_document(&format!("v{}", version?)).ok())
+                    .and_then(|p| p.get_str("failure_code").ok())
+            })
+            .map(str::to_owned)
+    };
     Ok(match (kind, row.get_str("status").unwrap_or_default()) {
         (_, "pending") => match expiry(&row) {
-            Some(at) if at > now => Seen::Hold { expires_at: at },
-            _ => Seen::Expired(reason("expiry_reason").or_else(|| reason("last_error"))),
+            Some(at) if at > now => Seen::Hold {
+                expires_at: at,
+                turn_bound,
+            },
+            _ => Seen::Expired(reason()),
         },
         (WaitKind::Acknowledgement, "allowed" | "used")
         | (WaitKind::Approval, "approved")
@@ -86,7 +118,7 @@ async fn seen(
         (WaitKind::Acknowledgement, "denied")
         | (WaitKind::Approval, "rejected")
         | (WaitKind::ConnectLink, "cancelled") => Seen::Declined,
-        _ => Seen::Expired(reason("expiry_reason").or_else(|| reason("last_error"))),
+        _ => Seen::Expired(reason()),
     })
 }
 
@@ -113,7 +145,10 @@ pub enum Mode<'a> {
     /// An eligible turn is being admitted and bound to the run. A connect link
     /// completed meanwhile, or the continuation of the exact allowed card,
     /// continues its step now.
-    Admission { acknowledgement: Option<&'a str> },
+    Admission {
+        acknowledgement: Option<&'a str>,
+        approvals: &'a [String],
+    },
     /// The bound turn is ending: a proxy approval still pending cannot outlive
     /// it (`approval_wait_timed_out`).
     TurnEnd,
@@ -149,9 +184,9 @@ pub async fn reconcile(
                 continue;
             };
             match seen(db, session.as_deref_mut(), &owner, wait.kind, id, now).await? {
-                Seen::Hold { .. }
-                    if matches!(mode, Mode::TurnEnd) && wait.kind == WaitKind::Approval =>
-                {
+                Seen::Hold {
+                    turn_bound: true, ..
+                } if matches!(mode, Mode::TurnEnd) => {
                     fail(
                         step,
                         code::EXPIRED,
@@ -177,11 +212,16 @@ pub async fn reconcile(
             continue;
         }
         let continues = match mode {
-            Mode::Admission { acknowledgement } => step.waits.iter().any(|wait| {
+            Mode::Admission {
+                acknowledgement,
+                approvals,
+            } => step.waits.iter().any(|wait| {
                 wait.allowed
                     && (wait.kind == WaitKind::ConnectLink
                         || (wait.kind == WaitKind::Acknowledgement
-                            && acknowledgement.is_some_and(|ack| wait.id.as_deref() == Some(ack))))
+                            && acknowledgement.is_some_and(|ack| wait.id.as_deref() == Some(ack)))
+                        || (wait.kind == WaitKind::Approval
+                            && approvals.iter().any(|id| wait.id.as_ref() == Some(id))))
             }),
             _ => false,
         };
@@ -345,7 +385,7 @@ pub async fn bound(
     }
     let now = Utc::now();
     if !executing {
-        if let Seen::Hold { expires_at } = seen(
+        if let Seen::Hold { expires_at, .. } = seen(
             db,
             session.as_deref_mut(),
             &chat.user_id,
@@ -440,7 +480,7 @@ pub async fn connect_link(db: &Database, chat: &ChatAuthority, link_id: &str) ->
     if gate(chat).is_none() {
         return Ok(());
     }
-    if let Seen::Hold { expires_at } = seen(
+    if let Seen::Hold { expires_at, .. } = seen(
         db,
         None,
         &chat.user_id,
@@ -467,49 +507,22 @@ pub async fn decided_in_session(
     let Some(run_id) = ack.skill_run_id.as_deref() else {
         return Ok(());
     };
-    let Some(run) = db
-        .collection::<AssistantSkillRun>(RUNS)
-        .find_one(doc! {"_id": run_id, "user_id": &ack.user_id, "open": true})
-        .session(&mut *session)
-        .await?
+    let Some(records) = decide_wait_in_session(
+        db,
+        session,
+        &ack.user_id,
+        &ack.conversation_id,
+        run_id,
+        WaitKind::Acknowledgement,
+        &ack.id,
+        WaitDecision::from(allow),
+    )
+    .await?
     else {
         return Ok(());
     };
-    let now = Utc::now();
-    let mut next = run.clone();
-    let mut changed = false;
-    for step in next.steps.iter_mut() {
-        let Some(index) = step.waits.iter().position(|w| {
-            w.kind == WaitKind::Acknowledgement && w.id.as_deref() == Some(ack.id.as_str())
-        }) else {
-            continue;
-        };
-        if !matches!(step.state, StepState::Waiting | StepState::Paused) {
-            continue;
-        }
-        changed = true;
-        if allow {
-            step.waits[index].allowed = true;
-            if step.state == StepState::Waiting
-                && !step.server_wait_pending()
-                && !question_pending(step)
-            {
-                step.state = StepState::Paused;
-            }
-        } else {
-            fail(step, code::DECLINED, None, now);
-        }
-    }
-    if !changed {
-        return Ok(());
-    }
-    steps::fold_pending(&mut next);
-    steps::bump(&mut next, now);
-    if steps::store(db, Some(&mut *session), &run, &mut next, doc! {}).await? {
-        steps::clear_marker(db, Some(&mut *session), &next).await?;
-        // Keep the committed before/after metadata with the decision, rather
-        // than reconstructing it from a run that can stop or resume later.
-        let records = mongodb::bson::to_bson(&steps::audits(&run, &next))
+    if !records.is_empty() {
+        let records = mongodb::bson::to_bson(&records)
             .map_err(|error| AppError::Internal(error.to_string()))?;
         db.collection::<Document>(ACKS)
             .update_one(
@@ -520,6 +533,171 @@ pub async fn decided_in_session(
             .await?;
     }
     Ok(())
+}
+
+/// Metadata describing only the transitions committed by a decision.
+pub type DecisionAudits = Vec<(&'static str, serde_json::Value)>;
+
+/// An execution proposal decision joins its own authority/intent transaction.
+/// Loaded thread markers gate all reads, including when the rollout flag is off.
+pub async fn approval_decided_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    source: &crate::models::assistant_conversation::AssistantConversation,
+    approval: &str,
+    allow: bool,
+) -> AppResult<Option<DecisionAudits>> {
+    let Some(run_id) = source.open_skill_run_id.as_deref() else {
+        return Ok(None);
+    };
+    decide_wait_in_session(
+        db,
+        session,
+        &source.user_id,
+        &source.id,
+        run_id,
+        WaitKind::Approval,
+        approval,
+        WaitDecision::from(allow),
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum WaitDecision<'a> {
+    Allow,
+    Deny,
+    Expire(Option<&'a str>),
+}
+impl From<bool> for WaitDecision<'_> {
+    fn from(allow: bool) -> Self {
+        if allow { Self::Allow } else { Self::Deny }
+    }
+}
+
+/// Retire a terminal proposal's explanatory delivery even if the wait sweep
+/// already ended its run. The bounded thread history retains the wait identity.
+pub async fn approval_ended_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    source: &crate::models::assistant_conversation::AssistantConversation,
+    approval: &str,
+    rejected: bool,
+    reason: Option<&str>,
+) -> AppResult<Option<DecisionAudits>> {
+    if !source.skill_activity {
+        return Ok(None);
+    }
+    let Some(run) = db
+        .collection::<AssistantSkillRun>(RUNS)
+        .find_one(
+            doc! {"user_id": &source.user_id, "conversation_id": &source.id,
+            "steps.waits": {"$elemMatch": {"kind": "approval", "id": approval}}},
+        )
+        .session(&mut *session)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if !run.open {
+        return Ok(Some(vec![]));
+    }
+    store_wait_decision(
+        db,
+        session,
+        run,
+        WaitKind::Approval,
+        approval,
+        if rejected {
+            WaitDecision::Deny
+        } else {
+            WaitDecision::Expire(reason)
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decide_wait_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    owner: &str,
+    conversation: &str,
+    run_id: &str,
+    kind: WaitKind,
+    id: &str,
+    decision: WaitDecision<'_>,
+) -> AppResult<Option<DecisionAudits>> {
+    let Some(run) = db
+        .collection::<AssistantSkillRun>(RUNS)
+        .find_one(
+            doc! {"_id": run_id, "user_id": owner, "conversation_id": conversation, "open": true},
+        )
+        .session(&mut *session)
+        .await?
+    else {
+        return Ok(None);
+    };
+    store_wait_decision(db, session, run, kind, id, decision).await
+}
+
+async fn store_wait_decision(
+    db: &Database,
+    session: &mut ClientSession,
+    run: AssistantSkillRun,
+    kind: WaitKind,
+    id: &str,
+    decision: WaitDecision<'_>,
+) -> AppResult<Option<DecisionAudits>> {
+    let now = Utc::now();
+    let mut next = run.clone();
+    let mut changed = false;
+    for step in next.steps.iter_mut() {
+        let Some(index) = step
+            .waits
+            .iter()
+            .position(|w| w.kind == kind && w.id.as_deref() == Some(id))
+        else {
+            continue;
+        };
+        if !matches!(step.state, StepState::Waiting | StepState::Paused) {
+            continue;
+        }
+        changed = true;
+        if matches!(decision, WaitDecision::Allow) {
+            step.waits[index].allowed = true;
+            if step.state == StepState::Waiting
+                && !step.server_wait_pending()
+                && !question_pending(step)
+            {
+                step.state = StepState::Paused;
+            }
+        } else {
+            let (code, reason) = match decision {
+                WaitDecision::Expire(reason) => (code::EXPIRED, reason),
+                _ => (code::DECLINED, None),
+            };
+            fail(step, code, reason, now);
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    steps::fold_pending(&mut next);
+    steps::bump(&mut next, now);
+    if !steps::store(
+        db,
+        Some(&mut *session),
+        &run,
+        &mut next,
+        doc! {"open": true},
+    )
+    .await?
+    {
+        return Ok(None);
+    }
+    steps::clear_marker(db, Some(session), &next).await?;
+    Ok(Some(steps::audits(&run, &next)))
 }
 
 /// After a decision commits: emit only its committed transition metadata,

@@ -426,8 +426,10 @@ pub(crate) async fn run_waits_at(db: &Database, limit: i64, now: DateTime<Utc>) 
         crate::services::durable_wake_tests::after("skill_run_wait_read").await;
         let mut next = run.clone();
         if waits::reconcile(db, None, &mut next, now, waits::Mode::Background).await? {
-            steps::fold_pending(&mut next);
             steps::bump(&mut next, now);
+            if !next.open {
+                steps::fold_pending(&mut next);
+            }
             if steps::store_ending(db, &run, &mut next, doc! {}).await? {
                 steps::emit(db, &run.user_id, None, &steps::audits(&run, &next)).await;
             }
