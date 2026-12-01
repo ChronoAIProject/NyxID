@@ -2225,6 +2225,8 @@ async fn model_card_fallback(
     )
     .await
     .map_err(|error| {
+        #[cfg(test)]
+        eprintln!("Model callback finalizer failed: {error:?}");
         if super::execution_permission_dispatch::proposals::retained_turn(row) {
             retained_guard_error(error, "model_callback")
         } else {
