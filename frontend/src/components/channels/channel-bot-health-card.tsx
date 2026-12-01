@@ -134,6 +134,7 @@ export function ChannelBotHealthCard({ botId }: { readonly botId: string }) {
         <Row label={translateUi("Intake evidence")} value={`${data.discord_intake.state}${data.discord_intake.code ? ` (${data.discord_intake.code})` : ""}`} />
         <Row label={translateUi("Last confirmed inbound")} value={when(data.discord_intake.last_inbound_at)} />
         {data.discord_intake.handed_over_at && <Row label={translateUi("Handed over")} value={when(data.discord_intake.handed_over_at)} />}
+        {data.discord_intake.last_connection_failure && <Row label={translateUi("Last Discord connection failure")} value={`${when(data.discord_intake.last_connection_failure.at)} (${data.discord_intake.last_connection_failure.code})`} />}
         {data.discord_intake.block_reason && <Row label={translateUi("Intake blocked by")} value={data.discord_intake.block_reason} />}
       </>}
       <Row

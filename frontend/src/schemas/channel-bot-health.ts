@@ -13,6 +13,7 @@ export const discordIntakeSchema = z.object({
   state: z.string(),
   code: z.string().nullable(),
   block_reason: z.string().nullable(),
+  last_connection_failure: z.object({ code: z.string(), at: z.string() }).optional(),
   handed_over_at: z.string().nullable(),
   last_inbound_at: z.string().nullable(),
 });

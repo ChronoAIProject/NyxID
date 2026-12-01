@@ -332,6 +332,7 @@
   "Interactions Endpoint URL (optional)": "Interactions Endpoint URL (optional)",
   "Keep manager": "Keep manager",
   "Keep this setup and destination. Do not restart NyxBot, create another assistant or start another setup request.": "Keep this setup and destination. Do not restart NyxBot, create another assistant or start another setup request.",
+  "Last Discord connection failure": "Last Discord connection failure",
   "Last Message": "Last Message",
   "Last NyxID relay Gateway state": "Last NyxID relay Gateway state",
   "Last check: ": "Last check: ",

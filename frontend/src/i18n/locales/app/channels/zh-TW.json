@@ -332,6 +332,7 @@
   "Interactions Endpoint URL (optional)": "Interactions Endpoint URL（選填）",
   "Keep manager": "保留管理機器人",
   "Keep this setup and destination. Do not restart NyxBot, create another assistant or start another setup request.": "請保留此設定和目標。不要重新啟動 NyxBot、建立另一個助理或發起另一個設定請求。",
+  "Last Discord connection failure": "最近一次 Discord 連線失敗",
   "Last Message": "最後一則訊息",
   "Last NyxID relay Gateway state": "上次 NyxID 中繼閘道狀態",
   "Last check: ": "上次檢查： ",

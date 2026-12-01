@@ -68,6 +68,18 @@ pub struct GatewayIntake {
     pub last_inbound_at: Option<DateTime<Utc>>,
 }
 
+/// Latest failed attempt or confirmed READY observation, ordered across serving instances.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiscordAttemptObservation {
+    pub binding_id: String,
+    pub gateway_channel_id: String,
+    pub bot_id: String,
+    #[serde(default)]
+    pub failure_code: Option<String>,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub at: DateTime<Utc>,
+}
+
 /// Last conclusive native Discord connection observation, scoped to the
 /// adopted provider binding and remote channel. No upstream prose is retained.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -115,6 +127,8 @@ pub struct NyxbotChannel {
     pub gateway_intake: Option<GatewayIntake>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_discord_connection: Option<DiscordConnectionObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_discord_attempt: Option<DiscordAttemptObservation>,
     #[serde(default)]
     pub gateway_bot_mentions: GatewayBotMentionSupport,
     #[serde(default)]

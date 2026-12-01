@@ -790,6 +790,11 @@ old and new ingress readers. See [Discord intake health](CHANNEL_BOT_RELAY.md#di
 `channel:discord-gateway` controls NyxID's relay WebSocket ingress.
 `nyxbot:gateway-discord` selects **native Discord** only after authenticated
 `/channel-capabilities` discovery and a bot-token `/users/@me` identity check.
+Before creating the native source, NyxID also reads `/applications/@me` with the
+bot token and verifies the application ID and Message Content entitlement. Either
+application flag, `GATEWAY_MESSAGE_CONTENT` (bit 18) or
+`GATEWAY_MESSAGE_CONTENT_LIMITED` (bit 19), qualifies. A definite refusal
+records `discord_message_content_required` through the relay fallback path.
 The source uses intents `37377`, and passes `discord_bot_token` plus the dedicated
 provider `agent_key`. `gateway_bot_mentions` stays off. Upstream group intake is
 broad enough for followed threads; NyxID's local policy decides whether to act.

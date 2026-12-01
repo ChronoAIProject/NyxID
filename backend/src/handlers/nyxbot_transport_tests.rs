@@ -132,6 +132,7 @@ pub(super) async fn native_discord_identity(
         .lock()
         .unwrap()
         .insert(row.channel_bot_id.clone(), http.uri());
+    native_tests::discord_application(&http, 1 << 19).await;
     Mock::given(path("/users/@me"))
         .and(header("authorization", "Bot test-discord-token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100","bot":true})))
