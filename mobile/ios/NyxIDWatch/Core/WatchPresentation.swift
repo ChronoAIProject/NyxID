@@ -1,5 +1,25 @@
 import Foundation
 
+/// Both modes use watchOS text input. Voice also reads the submitted turn's
+/// answer aloud; Dictation keeps the exchange in text.
+enum WatchInputMode: String, CaseIterable, Identifiable {
+  case voice
+  case dictation
+
+  var id: String { rawValue }
+  var title: String { self == .voice ? "Voice" : "Dictation" }
+  var symbol: String { self == .voice ? "waveform" : "mic.fill" }
+
+  /// Switching modes never starts playback for a question submitted in the
+  /// other mode. Background playback retains the headphones-only preference.
+  func readsReply(
+    submittedIn mode: WatchInputMode, foreground: Bool,
+    headphones: Bool, backgroundReplies: Bool
+  ) -> Bool {
+    self == .voice && mode == .voice && (foreground || (headphones && backgroundReplies))
+  }
+}
+
 /// "now", "5m", "3h", "Yesterday", "Mon", "3 Nov": enough on a watch.
 enum RelativeTime {
   static func short(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
