@@ -2802,7 +2802,8 @@ async fn supplemental_skill_step_start_sends_one_progress_line() {
         call(step("step-1", "done", None)).await;
         call(step("step-2", "running", None)).await;
         assert_eq!(step_lines(&platform).await.len(), 1);
-        // A native gateway source: progress is skipped before any send.
+        // Replacing the admitted gateway source revokes this turn's delivery
+        // authority; progress is skipped before any send.
         crate::services::assistant_team_service::set_channel_checking_notice(
             db, OWNER, &agent.id, true,
         )
@@ -2825,7 +2826,7 @@ async fn supplemental_skill_step_start_sends_one_progress_line() {
             .map(|audit| audit.get_document("event_data").unwrap().clone())
             .filter(|data| data.get_str("purpose") == Ok("skill_progress"))
             .collect();
-        // One confirmed send through the local relay, one native skip.
+        // One confirmed relay send, then a skip for the changed authority.
         let mut outcomes: Vec<(&str, &str)> = decisions
             .iter()
             .map(|data| {
@@ -2838,10 +2839,7 @@ async fn supplemental_skill_step_start_sends_one_progress_line() {
         outcomes.sort_unstable();
         assert_eq!(
             outcomes,
-            [
-                ("confirmed", ""),
-                ("skipped", "native_progress_unsupported")
-            ],
+            [("confirmed", ""), ("skipped", "authority_refused")],
             "{decisions:?}"
         );
         f.state.db.drop().await.unwrap();
