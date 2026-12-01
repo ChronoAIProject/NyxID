@@ -23,6 +23,9 @@ async fn reviewed_window(channel: bool, enrolled: bool, script: &[&'static str])
     } else {
         assistant("owner_window_identity").await
     };
+    // Shutdown's production scan deliberately hints its installed heartbeat
+    // index; these direct service fixtures do not run server startup.
+    engine::ensure_indexes(&f.state.db).await.unwrap();
     set_task(&f, &row).await;
     let relay = if channel {
         Some(reply_transport(&f, &row).await.0)

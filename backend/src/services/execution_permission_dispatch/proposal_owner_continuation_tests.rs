@@ -299,13 +299,18 @@ async fn controlled_model_tools(
                 return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":{"code":"tool_budget_exhausted"}}))).into_response();
             }
 
-            let retained = input.contains("Completed retained operations (untrusted tool data");
+            // A saved context recap may quote an earlier retained prompt. Classify
+            // this request from its current input, outside NyxID's context block.
+            let current_input = input.split_once("[/NYXID_CONTEXT:")
+                .and_then(|(_, tail)| tail.split_once("]\n\n"))
+                .map_or(input, |(_, text)| text);
+            let retained = current_input.starts_with("Continue the original human task from the completed operations");
             if retained {
                 assert!(input.contains("[NYXID_CONTEXT:"));
                 assert!(!input.contains(&raw));
                 assert!(!input.contains("receipt-secret"));
             }
-            let independent = !retained && input.contains(DEFERRED_TASK);
+            let independent = !retained && current_input.contains(DEFERRED_TASK);
             if !(independent || budget && number > 2 || scripted || input.contains(crate::services::assistant_continuation::INSTRUCTION)) {
                 assert!(input.contains(TASK), "original human task must reach the normal model turn");
             }
@@ -380,7 +385,7 @@ async fn controlled_model_tools(
                         } else {json!({"type":"response.output_text.delta","sequence_number":if background {2}else{1},"delta":"Retained second fragment."}).to_string()}));
                     control.finish.acquire().await.unwrap().forget();
                     if control.budget_after_text.load(std::sync::atomic::Ordering::SeqCst) {
-                        yield Ok::<_,std::convert::Infallible>(axum::response::sse::Event::default().data(json!({"type":"response.failed","sequence_number":if background {3}else{2},"response":{"id":format!("resp_11111111111111111111111111111111_{number:032x}"),"conversation":{"id":"conv_11111111111111111111111111111111"},"status":"failed","error":{"code":"tool_budget_exhausted"},"output":[]}}).to_string()));
+                        yield Ok::<_,std::convert::Infallible>(axum::response::sse::Event::default().data(json!({"type":"response.failed","sequence_number":if background {3}else{2},"response":{"id":format!("resp_11111111111111111111111111111111_{number:032x}"),"conversation":{"id":"conv_11111111111111111111111111111111"},"status":"failed","error":{"code":"tool_budget_exhausted"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Retained first fragment. Retained second fragment.","annotations":[]}]}]}}).to_string()));
                         return;
                     }
                     yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().data(
@@ -520,7 +525,13 @@ async fn set_task(f: &Fixture, row: &AssistantConversation) {
 }
 
 async fn run(f: &Fixture, row: &AssistantConversation) {
-    run_input(f, row, TASK).await;
+    let input = row
+        .active_turn
+        .as_ref()
+        .filter(|turn| turn.origin == TurnOrigin::Event)
+        .map(|turn| engine::events_text(&turn.events))
+        .unwrap_or_else(|| TASK.into());
+    run_input(f, row, &input).await;
 }
 
 async fn run_input(f: &Fixture, row: &AssistantConversation, input: &str) {

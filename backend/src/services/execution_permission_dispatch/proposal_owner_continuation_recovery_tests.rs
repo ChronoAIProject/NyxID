@@ -187,8 +187,15 @@ async fn assert_provider_joins(
         assert_eq!(wire[index].url.path(), RANGE);
         assert_eq!(
             effect.generated_correlation.as_deref(),
-            Some(observed[index].request_id.as_str())
+            effect
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("x-request-id"))
+                .map(|(_, value)| value.as_str())
         );
+        // Turn tracing replaces correlation after semantic validation. The
+        // provider's physical request UUID remains joined to this exact attempt.
+        assert!(Uuid::parse_str(&observed[index].request_id).is_ok());
         assert_eq!(
             wire[index]
                 .headers
@@ -1189,7 +1196,10 @@ async fn owner_permission_resume_rotated_key_drops_stale_decision_and_settles_un
     let mut start: engine::TurnStart = (&event_request).into();
     start.origin = TurnOrigin::Event;
     let drained = engine::begin_turn(&f.state.db, &f.owner, start, &f.state.encryption_keys).await;
-    assert!(matches!(drained, Err(AppError::Conflict(_))));
+    assert!(
+        matches!(drained, Err(AppError::Conflict(_))),
+        "stale-key queue result: {drained:?}"
+    );
     let current = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
     assert!(current.active_turn.is_none());
     assert!(current.pending_events.is_empty());
@@ -2703,7 +2713,7 @@ async fn outer_runner_authority_cases(changes: &[&'static str]) {
             "state":"running","services":[],"created_at":bson::DateTime::now(),
             "expires_at":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::hours(1)),
         }).await.unwrap();
-        let protected = if change == "scoped_stop" {
+        let protected = if matches!(change, "stop" | "scoped_stop") {
             Some(owner_runner_lifecycle::protected_job(&f, &row, &job).await)
         } else {
             None
@@ -2741,6 +2751,12 @@ async fn outer_runner_authority_cases(changes: &[&'static str]) {
             )
             .await;
         } else if matches!(change, "stop" | "scoped_stop") {
+            // Retained Stop owns only jobs issued by its captured turn. Keep
+            // the earlier automation job as an unchanged protected companion.
+            f.state.db.collection::<Document>("machine_jobs").update_one(
+                doc! {"_id": &job},
+                doc! {"$set": {"issuing_turn_id": &admitted.active_turn.as_ref().unwrap().turn_id}},
+            ).await.unwrap();
             let status = crate::handlers::assistant_nyxagent::stop(
                 axum::extract::State(f.state.clone()),
                 test_utils::test_auth_user(&f.owner),
@@ -2759,11 +2775,13 @@ async fn outer_runner_authority_cases(changes: &[&'static str]) {
                 if change == "scoped_stop" {
                     nyxid_machine::Operation::CancelExact
                 } else {
-                    nyxid_machine::Operation::Cancel
+                    nyxid_machine::Operation::JobCancel
                 }
             );
             if change == "scoped_stop" {
                 assert_eq!(cancelled.parameters["job_ids"], json!([job]));
+            } else {
+                assert_eq!(cancelled.parameters["job_id"], job);
             }
             assert_eq!(cancelled.parameters["conversation_id"], row.id);
             assert_eq!(

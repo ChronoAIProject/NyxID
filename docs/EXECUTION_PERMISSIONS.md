@@ -323,7 +323,9 @@ owner continuations described in [Exact resume and recovery](#exact-resume-and-r
 Identical calls within one server
 turn are conservatively one occurrence; a model request ID cannot override this.
 A task has at most 32 proposal rows. NyxID-generated proxy correlation IDs are excluded from gap/scope identity,
-while retention and send-time checks preserve their exact outbound bytes. Only
+while retention and send-time checks preserve the prepared correlation. Physical
+turn egress applies the server-owned correlation contract in [Turn traces](TURN_TRACE.md#identity-and-trust).
+Only
 the trusted server-generated marker allows this; caller-supplied IDs remain
 exact, reviewed and Operation-only.
 
