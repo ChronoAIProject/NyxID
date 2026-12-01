@@ -5429,7 +5429,7 @@ async fn forward_request_with_egress_guard_inner(
         guard.claim_supervisor(&request).await.map_err(ForwardRequestError::PreDispatchRejected)?;
     }
     if let Some(guard) = dispatch_guard.as_ref() {
-        guard.before_send(&request).await.map_err(ForwardRequestError::PreDispatchRejected)?;
+        guard.prepare_request(&mut request).await.map_err(ForwardRequestError::PreDispatchRejected)?;
     }
     if let Some(permit) = &target.execution_permission {
         permit.before_send(target).await.map_err(ForwardRequestError::PreDispatchRejected)?;
