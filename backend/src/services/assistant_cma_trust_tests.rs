@@ -1204,3 +1204,8 @@ async fn cma_refusal_early_auth_cannot_settle_two_outstanding_dispatches() {
     assert_absent(&f, first.creation.as_ref().unwrap()).await;
     f.db.drop().await.unwrap();
 }
+
+mod store_failed {
+    use super::*;
+    include!("assistant_cma_store_failed_tests.rs");
+}

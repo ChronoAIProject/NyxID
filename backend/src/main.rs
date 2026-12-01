@@ -34,6 +34,7 @@ mod startup_signal_tests;
 mod telemetry;
 mod telemetry_erasure_cli;
 mod turn_trace;
+mod unique_json;
 
 #[cfg(test)]
 mod test_utils;
