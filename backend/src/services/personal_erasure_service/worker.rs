@@ -97,7 +97,7 @@ async fn claim_completed_reconciliation(db: &Database) -> AppResult<Option<Perso
         .await?)
 }
 
-async fn reconcile_completed_once(state: &crate::AppState) -> AppResult<bool> {
+pub(super) async fn reconcile_completed_once(state: &crate::AppState) -> AppResult<bool> {
     let durable = super::super::transaction_service::durable_database(&state.db);
     let db = &durable;
     let Some(job) = claim_completed_reconciliation(db).await? else {

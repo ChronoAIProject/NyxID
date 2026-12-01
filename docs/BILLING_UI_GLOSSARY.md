@@ -2,7 +2,7 @@
 
 What every term on `/billing` actually means, where the number comes from, and how it is grouped, and which details are expandable.
 
-**Scope:** the logged-in Billing page (https://nyx.chrono-ai.fun/billing). Source of truth is the
+**Scope:** the logged-in Billing page (https://nyxid.ai/billing). Source of truth is the
 code in this worktree — `frontend/src/pages/billing.tsx` + `backend/src/handlers/billing.rs`.
 The usage descriptions include personal platform-key billing, free meters, and exact funding costs.
 

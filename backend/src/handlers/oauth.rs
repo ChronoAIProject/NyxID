@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{FromRequestParts, Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -33,10 +33,10 @@ use crate::models::user_service::UserService;
 use crate::models::user_service::COLLECTION_NAME as USER_SERVICES;
 use crate::mw::auth::{AuthMethod, AuthUser, OptionalAuthUser};
 use crate::services::{
-    audit_service, consent_service, incremental_consent_service, oauth_broker_service,
-    oauth_client_service, oauth_consent_request_service, oauth_resource_service, oauth_service,
-    par_service, service_account_service, social_token_exchange_service, token_exchange_service,
-    user_service_service,
+    audit_service, browser_sso_provider, consent_service, incremental_consent_service,
+    oauth_broker_service, oauth_client_service, oauth_consent_request_service,
+    oauth_resource_service, oauth_service, par_service, service_account_service,
+    social_token_exchange_service, token_exchange_service, user_service_service,
 };
 use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event, hash_short_id};
 
@@ -804,7 +804,7 @@ pub async fn authorize(
             if is_browser_mode {
                 let error_url = format!(
                     "{}/error?code=invalid_request&message={}",
-                    state.config.frontend_url,
+                    state.config.frontend_url.trim_end_matches('/'),
                     urlencoding::encode(&rejection.body_text()),
                 );
                 return Ok(redirect_302(&error_url));
@@ -813,12 +813,26 @@ pub async fn authorize(
         }
     };
 
-    if params.request_uri.is_some() && opt_auth.0.is_none() {
+    if browser_sso_provider::is_configured(&state.config, &params.client_id) {
+        return authorize_browser_sso(&state, opt_auth, &params, is_browser_mode).await;
+    }
+
+    if let Some(request_uri) = params.request_uri.as_deref()
+        && opt_auth.0.is_none()
+    {
         if is_browser_mode {
+            if state.config.browser_sso.isolated_cookies
+                && let Some(record) =
+                    par_service::inspect_request(&state.db, request_uri, &params.client_id).await?
+                && parse_prompt(record.prompt.as_deref()).contains("none")
+            {
+                let params = resolve_pushed_authorize_params(&state, params).await?;
+                return authorize_inner(&state, opt_auth, &params, true, None).await;
+            }
             let return_to = build_authorize_url(&state.config.frontend_url, &params);
             let login_url = format!(
                 "{}/login?return_to={}",
-                state.config.frontend_url,
+                state.config.frontend_url.trim_end_matches('/'),
                 urlencoding::encode(&return_to),
             );
             return Ok(redirect_302(&login_url));
@@ -890,6 +904,137 @@ pub async fn authorize(
         }
         Err(err) => Err(err),
     }
+}
+
+fn restricted_authorize_shape(params: &AuthorizeQuery) -> bool {
+    params.response_type == "code"
+        && params.scope.as_deref() == Some("openid")
+        && params.code_challenge_method.as_deref() == Some("S256")
+        && params.code_challenge.as_deref().is_some_and(|challenge| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(challenge)
+                .is_ok_and(|bytes| bytes.len() == 32)
+        })
+        && [params.nonce.as_deref(), params.state.as_deref()]
+            .into_iter()
+            .all(|value| {
+                value.is_some_and(|value| {
+                    (16..=256).contains(&value.len())
+                        && value
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+                })
+            })
+        && params.request_uri.is_none()
+        && params.resource.is_empty()
+        && params.binding_grant_id.is_none()
+        && params.external_subject_platform.is_none()
+        && params.external_subject_tenant.is_none()
+        && params.external_subject_external_user_id.is_none()
+        && params.service_access_mode.is_none()
+        && !params.include_granted_scopes
+        && params.requested_service_ids.is_empty()
+}
+
+async fn authorize_browser_sso(
+    state: &AppState,
+    auth: OptionalAuthUser,
+    params: &AuthorizeQuery,
+    browser: bool,
+) -> AppResult<Response> {
+    let client =
+        browser_sso_provider::registration(&state.db, &state.config, &params.client_id).await?;
+    if client.redirect_uri != params.redirect_uri {
+        return Err(AppError::InvalidRedirectUri);
+    }
+    let prompts = parse_prompt(params.prompt.as_deref());
+    let silent = prompts.contains("none");
+    if !browser
+        || !restricted_authorize_shape(params)
+        || prompts
+            .iter()
+            .any(|prompt| !matches!(*prompt, "none" | "consent"))
+        || (silent && prompts.len() > 1)
+    {
+        return Ok(redirect_302(&build_callback_error_url(
+            params,
+            "invalid_request",
+            "The browser SSO request or prompt is unsupported",
+        )));
+    }
+    let signed_in = auth
+        .0
+        .filter(|auth| auth.auth_method == AuthMethod::Session);
+    let Some(auth) = signed_in else {
+        if silent {
+            return Ok(redirect_302(&build_callback_error_url(
+                params,
+                "login_required",
+                "Sign in required",
+            )));
+        }
+        let mut return_params = params.clone();
+        return_params.prompt = prompts.contains("consent").then(|| "consent".into());
+        let return_to = build_authorize_url(&state.config.frontend_url, &return_params);
+        return Ok(redirect_302(&format!(
+            "{}/login?return_to={}",
+            state.config.frontend_url.trim_end_matches('/'),
+            urlencoding::encode(&return_to)
+        )));
+    };
+    let user_id = auth.user_id.to_string();
+    let consent =
+        consent_service::check_consent(&state.db, &user_id, &params.client_id, "openid").await?;
+    if consent.is_none() || prompts.contains("consent") {
+        if silent {
+            return Ok(redirect_302(&build_callback_error_url(
+                params,
+                "consent_required",
+                "Consent required",
+            )));
+        }
+        let url = build_review_consent_url(
+            state,
+            &user_id,
+            params,
+            browser_sso_provider::DISPLAY_NAME,
+            "openid",
+            &AppDefaultServiceHints::default(),
+        )
+        .await?;
+        return Ok(redirect_302(&url));
+    }
+    let reference = consent_service::ensure_issuance_reference(
+        &state.db,
+        consent.as_ref().ok_or_else(browser_sso_provider::denied)?,
+    )
+    .await?;
+    browser_sso_code_response(state, &auth, params, &client, &reference).await
+}
+
+async fn browser_sso_code_response(
+    state: &AppState,
+    auth: &AuthUser,
+    params: &AuthorizeQuery,
+    client: &browser_sso_provider::Registration,
+    consent: &crate::models::consent::ProtectedConsentRef,
+) -> AppResult<Response> {
+    let code = browser_sso_provider::issue_code(
+        state,
+        client,
+        auth,
+        params
+            .code_challenge
+            .as_deref()
+            .ok_or_else(browser_sso_provider::denied)?,
+        params
+            .nonce
+            .as_deref()
+            .ok_or_else(browser_sso_provider::denied)?,
+        consent,
+    )
+    .await?;
+    Ok(redirect_302(&build_callback_url(params, &code)))
 }
 
 /// POST /oauth/authorize/decision
@@ -1027,7 +1172,7 @@ async fn authorize_decision_inner(
             let return_to = build_authorize_url(&state.config.frontend_url, &params);
             let login_url = format!(
                 "{}/login?return_to={}",
-                state.config.frontend_url,
+                state.config.frontend_url.trim_end_matches('/'),
                 urlencoding::encode(&return_to),
             );
             return Ok(redirect_302(&login_url));
@@ -1050,6 +1195,42 @@ async fn authorize_decision_inner(
     } else {
         verify_consent_request(&state, consent_request, &user_id_str)?
     };
+    if browser_sso_provider::is_configured(&state.config, &params.client_id) {
+        let client =
+            browser_sso_provider::registration(&state.db, &state.config, &params.client_id).await?;
+        if client.redirect_uri != params.redirect_uri
+            || !restricted_authorize_shape(&params)
+            || auth_user.auth_method != AuthMethod::Session
+        {
+            return Err(browser_sso_provider::denied());
+        }
+        if form.decision == "deny" {
+            return Ok(redirect_302(&build_callback_error_url(
+                &params,
+                "access_denied",
+                "Consent declined",
+            )));
+        }
+        if form.decision != "allow" || !form.resource.is_empty() {
+            return Err(AppError::BadRequest(
+                "Invalid browser SSO consent decision".into(),
+            ));
+        }
+        let consent = consent_service::grant_consent_union_with_machine(
+            &state.db,
+            &user_id_str,
+            &params.client_id,
+            "openid",
+            false,
+            Some(Vec::new()),
+            None,
+            params.consent_request_iat,
+            params.consent_request_fence.clone(),
+        )
+        .await?;
+        let reference = consent_service::protected_reference(&consent)?;
+        return browser_sso_code_response(&state, &auth_user, &params, &client, &reference).await;
+    }
     let external_subject = validate_external_subject_params(
         params.external_subject_platform.as_deref(),
         params.external_subject_tenant.as_deref(),
@@ -1316,7 +1497,7 @@ async fn authorize_inner(
                 let return_to = build_authorize_url(&state.config.frontend_url, params);
                 let login_url = format!(
                     "{}/login?return_to={}",
-                    state.config.frontend_url,
+                    state.config.frontend_url.trim_end_matches('/'),
                     urlencoding::encode(&return_to),
                 );
                 tracing::info!(
@@ -1666,7 +1847,7 @@ fn oauth_success_page(redirect_url: &str) -> Response {
 }
 
 /// Returns true when the request explicitly asks for JSON (API / XHR clients).
-fn accepts_json(headers: &HeaderMap) -> bool {
+pub(crate) fn accepts_json(headers: &HeaderMap) -> bool {
     headers
         .get("accept")
         .and_then(|v| v.to_str().ok())
@@ -1751,6 +1932,7 @@ async fn resolve_pushed_authorize_params(
 /// Reconstruct the full authorize URL so it can be used as a `return_to` target
 /// after the user logs in on the frontend.
 fn build_authorize_url(base_url: &str, params: &AuthorizeQuery) -> String {
+    let base_url = base_url.trim_end_matches('/');
     if let Some(request_uri) = params.request_uri.as_deref() {
         return format!(
             "{}/oauth/authorize?client_id={}&request_uri={}",
@@ -2095,6 +2277,7 @@ fn build_consent_url(
     consent_request: Option<&str>,
     default_service_hints: &AppDefaultServiceHints,
 ) -> String {
+    let frontend_url = frontend_url.trim_end_matches('/');
     let mut url = format!(
         "{}/oauth-consent?response_type={}&client_id={}&client_name={}&redirect_uri={}",
         frontend_url,
@@ -2478,10 +2661,63 @@ pub async fn token(
     headers: HeaderMap,
     Form(body): Form<TokenRequest>,
 ) -> Response {
+    if let Some(id) = body.client_id.as_deref()
+        && browser_sso_provider::is_configured(&state.config, id)
+    {
+        let result = redeem_browser_sso(&state, &headers, &body, id).await;
+        let response = match result {
+            Ok(tokens) => Json(tokens).into_response(),
+            Err(error) => oauth_error_response(error),
+        };
+        return crate::mw::browser_cookies::private_response(response);
+    }
     match token_inner(ip, &state, &tele, &headers, body).await {
         Ok(json) => json.into_response(),
         Err(err) => oauth_error_response(err),
     }
+}
+
+async fn redeem_browser_sso(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &TokenRequest,
+    client_id: &str,
+) -> AppResult<browser_sso_provider::RestrictedTokens> {
+    if body.grant_type != "authorization_code"
+        || !body.resource.is_empty()
+        || body.scope.is_some()
+        || body.subject_token.is_some()
+        || body.subject_token_type.is_some()
+        || body.refresh_token.is_some()
+        || body.provider.is_some()
+        || body.allow_all_services.is_some()
+        || !body.allowed_service_ids.is_empty()
+        || body.allow_all_nodes.is_some()
+        || !body.allowed_node_ids.is_empty()
+        || headers.contains_key(header::AUTHORIZATION)
+        || headers.contains_key("DPoP")
+    {
+        return Err(AppError::BadRequest(
+            "Unsupported browser SSO token request".into(),
+        ));
+    }
+    browser_sso_provider::redeem(
+        state,
+        client_id,
+        body.client_secret
+            .as_deref()
+            .ok_or_else(browser_sso_provider::denied)?,
+        body.code
+            .as_deref()
+            .ok_or_else(browser_sso_provider::invalid_grant)?,
+        body.redirect_uri
+            .as_deref()
+            .ok_or_else(browser_sso_provider::invalid_grant)?,
+        body.code_verifier
+            .as_deref()
+            .ok_or_else(browser_sso_provider::invalid_grant)?,
+    )
+    .await
 }
 
 fn authorization_code_grant_error(error: AppError) -> AppError {
@@ -3103,8 +3339,27 @@ async fn token_inner(
 ///
 /// OpenID Connect UserInfo Endpoint. Returns claims about the authenticated user.
 /// Includes roles/groups/permissions if the token's scope includes those scopes.
-pub async fn userinfo(
-    State(state): State<AppState>,
+pub async fn userinfo(State(state): State<AppState>, request: Request) -> AppResult<Response> {
+    let (mut parts, _) = request.into_parts();
+    if let Some(value) = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+        && let Some((scheme, token)) = value.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
+        && browser_sso_provider::is_userinfo_token(token)
+    {
+        let subject = browser_sso_provider::subject(&state, token).await?;
+        return Ok(crate::mw::browser_cookies::private_response(
+            Json(serde_json::json!({"sub": subject})).into_response(),
+        ));
+    }
+    let auth_user = AuthUser::from_request_parts(&mut parts, &state).await?;
+    Ok(ordinary_userinfo(state, auth_user).await?.into_response())
+}
+
+async fn ordinary_userinfo(
+    state: AppState,
     auth_user: AuthUser,
 ) -> AppResult<Json<UserinfoResponse>> {
     let user_id_str = auth_user.user_id.to_string();

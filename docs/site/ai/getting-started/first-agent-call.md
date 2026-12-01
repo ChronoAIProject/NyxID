@@ -37,7 +37,7 @@ nyxid service list
 Use your NyxID API key (or a session token from `nyxid login`) as the `Authorization` header. NyxID authenticates the request, looks up your stored OpenAI credential, and injects it before forwarding to OpenAI.
 
 ```bash
-curl -s https://nyx-api.chrono-ai.fun/api/v1/proxy/s/llm-openai/v1/chat/completions \
+curl -s https://api.nyxid.ai/api/v1/proxy/s/llm-openai/v1/chat/completions \
   -H "Authorization: Bearer $NYXID_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -63,7 +63,7 @@ nyxid proxy request llm-openai v1/chat/completions \
 The proxy URL pattern is:
 
 ```
-https://nyx-api.chrono-ai.fun/api/v1/proxy/s/{slug}/{path}
+https://api.nyxid.ai/api/v1/proxy/s/{slug}/{path}
 ```
 
 Where `{slug}` is your service slug (`llm-openai`) and `{path}` is passed through to the upstream base URL. NyxID prepends the stored base URL (`https://api.openai.com/v1`) so the full upstream request goes to `https://api.openai.com/v1/chat/completions`.
@@ -103,7 +103,7 @@ Every proxied request is logged. To see the request you just made:
 
 ```bash
 # Web console
-# Navigate to: https://nyx.chrono-ai.fun → Admin → Audit Log
+# Navigate to: https://nyxid.ai → Admin → Audit Log
 
 # CLI (if you have admin access)
 nyxid admin audit-log --limit 5

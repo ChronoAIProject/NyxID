@@ -335,6 +335,14 @@ export function AuthFlow({
             </div>
           )}
 
+          {publicConfig?.browser_sso_enabled && (
+            <Button asChild variant="outline" className="mb-3 w-full">
+              <a href={`/api/v1/auth/browser-sso/start${returnTo ? `?return_to=${encodeURIComponent(returnTo)}` : ""}`}>
+                {translateUi("Continue with NyxID production")}
+              </a>
+            </Button>
+          )}
+
           <LoginMethods
             allowAppHandoff={allowAppHandoff}
             enableEmailLogin={enableEmailLogin}

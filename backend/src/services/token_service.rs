@@ -177,6 +177,7 @@ fn build_reused_refresh_response(
 }
 
 /// Create a new session and issue JWT tokens.
+#[cfg(test)]
 pub async fn create_session(
     db: &mongodb::Database,
     user_id: &str,
@@ -212,7 +213,7 @@ pub(crate) async fn create_session_with_transaction_and_assurance(
     transaction: Option<&mut mongodb::ClientSession>,
     mfa_assured: bool,
 ) -> AppResult<IssuedSession> {
-    create_session_with_transaction_and_mfa_authority(
+    create_browser_session(
         db,
         user_id,
         ip_address,
@@ -220,11 +221,31 @@ pub(crate) async fn create_session_with_transaction_and_assurance(
         transaction,
         mfa_assured,
         None,
+        false,
     )
     .await
 }
 
-pub(crate) async fn create_session_with_transaction_and_mfa_authority(
+pub(crate) fn browser_session_hash(raw: &str, isolated: bool) -> String {
+    let hash = hash_token(raw);
+    if isolated {
+        format!("browser-v1:{hash}")
+    } else {
+        hash
+    }
+}
+
+pub(crate) fn mfa_challenge_hash(raw: &str, isolated_browser: bool) -> String {
+    let hash = hash_token(raw);
+    if isolated_browser {
+        format!("browser-mfa-v1:{hash}")
+    } else {
+        hash
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_browser_session(
     db: &mongodb::Database,
     user_id: &str,
     ip_address: Option<&str>,
@@ -232,11 +253,12 @@ pub(crate) async fn create_session_with_transaction_and_mfa_authority(
     transaction: Option<&mut mongodb::ClientSession>,
     mfa_assured: bool,
     mfa_exemption: Option<crate::models::session::MfaExemption>,
+    isolated: bool,
 ) -> AppResult<IssuedSession> {
     Uuid::parse_str(user_id).map_err(|e| AppError::Internal(format!("Invalid user_id: {e}")))?;
 
     let session_token = generate_random_token();
-    let session_token_hash = hash_token(&session_token);
+    let session_token_hash = browser_session_hash(&session_token, isolated);
     let session_id = Uuid::new_v4().to_string();
     let now = Utc::now();
     let session_expires = now + Duration::seconds(SESSION_TTL_SECS);
@@ -247,6 +269,7 @@ pub(crate) async fn create_session_with_transaction_and_mfa_authority(
         mfa_method: None,
         mfa_assured: Some(mfa_assured),
         mfa_exemption,
+        federation: None,
         id: session_id.clone(),
         user_id: user_id.to_string(),
         token_hash: session_token_hash,
@@ -432,6 +455,7 @@ pub async fn prepare_session_tokens_with_assurance(
         mfa_method: None,
         mfa_assured: Some(mfa_assured),
         mfa_exemption: None,
+        federation: None,
         id: Uuid::new_v4().to_string(),
         user_id: user_id.to_owned(),
         token_hash: hash_token(&generate_random_token()),
@@ -580,7 +604,7 @@ pub async fn start_social_mfa_challenge(
     Ok(challenge)
 }
 
-async fn insert_mfa_pending_session_with_method(
+pub(crate) async fn insert_mfa_pending_session_with_method(
     db: &mongodb::Database,
     user_id: &str,
     temp_token_hash: &str,
@@ -596,6 +620,7 @@ async fn insert_mfa_pending_session_with_method(
         mfa_method: method.map(str::to_owned),
         mfa_assured: Some(false),
         mfa_exemption: None,
+        federation: None,
         id: session_id.clone(),
         user_id: user_id.to_string(),
         token_hash: temp_token_hash.to_string(),
@@ -927,7 +952,13 @@ pub async fn refresh_tokens_for_client(
                             "Refresh token reuse detected, revoking session"
                         );
                         if let Some(ref session_id) = stored.session_id {
-                            revoke_session(db, session_id, mcp_sessions).await?;
+                            revoke_session(
+                                db,
+                                session_id,
+                                RevocationReason::RefreshReplay,
+                                mcp_sessions,
+                            )
+                            .await?;
                         }
                         return Err(
                             Refusal::RefreshReused.unauthorized("Refresh token has been revoked")
@@ -943,7 +974,13 @@ pub async fn refresh_tokens_for_client(
                     "Refresh token reuse detected (explicitly revoked), revoking session"
                 );
                 if let Some(ref session_id) = stored.session_id {
-                    revoke_session(db, session_id, mcp_sessions).await?;
+                    revoke_session(
+                        db,
+                        session_id,
+                        RevocationReason::RefreshReplay,
+                        mcp_sessions,
+                    )
+                    .await?;
                 }
                 return Err(Refusal::RefreshRevoked.unauthorized("Refresh token has been revoked"));
             }
@@ -955,7 +992,13 @@ pub async fn refresh_tokens_for_client(
                     "Refresh token reuse detected (outside grace period), revoking session"
                 );
                 if let Some(ref session_id) = stored.session_id {
-                    revoke_session(db, session_id, mcp_sessions).await?;
+                    revoke_session(
+                        db,
+                        session_id,
+                        RevocationReason::RefreshReplay,
+                        mcp_sessions,
+                    )
+                    .await?;
                 }
                 return Err(Refusal::RefreshReused.unauthorized("Refresh token has been revoked"));
             }
@@ -1420,38 +1463,56 @@ pub(crate) async fn revoke_session_in_transaction(
     Ok(())
 }
 
-/// Revoke a session and all its associated refresh tokens.
-///
-/// Uses batch update where possible to avoid N+1 queries.
-/// When `mcp_sessions` is provided, also cascades to MCP sessions for the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevocationReason {
+    Logout,
+    Security,
+    RefreshReplay,
+}
+
+/// End the local session and its refresh and MCP authority. Security events
+/// also invalidate downstream sign-in grants, including after session cleanup.
 pub async fn revoke_session(
     db: &mongodb::Database,
     session_id: &str,
+    reason: RevocationReason,
     mcp_sessions: Option<&McpSessionStore>,
 ) -> AppResult<()> {
-    // Look up the session to get the user_id for MCP cascade
-    let session_doc = db
-        .collection::<Session>(SESSIONS)
-        .find_one(doc! { "_id": session_id })
-        .await?;
-
-    // Revoke the session
-    db.collection::<Session>(SESSIONS)
-        .update_one(
-            doc! { "_id": session_id },
-            doc! { "$set": { "revoked": true } },
-        )
-        .write_concern(mongodb::options::WriteConcern::majority())
-        .await?;
-
-    // Revoke all refresh tokens for this session in a batch
-    db.collection::<RefreshToken>(REFRESH_TOKENS)
-        .update_many(
-            doc! { "session_id": session_id, "revoked": false },
-            doc! { "$set": { "revoked": true } },
-        )
-        .write_concern(mongodb::options::WriteConcern::majority())
-        .await?;
+    let sessions = db.collection::<Session>(SESSIONS);
+    let refresh = db.collection::<RefreshToken>(REFRESH_TOKENS);
+    let session_doc = sessions.find_one(doc! {"_id": session_id}).await?;
+    if reason == RevocationReason::Logout {
+        sessions
+            .update_one(doc! {"_id": session_id}, doc! {"$set": {"revoked": true}})
+            .write_concern(mongodb::options::WriteConcern::majority())
+            .await?;
+        refresh
+            .update_many(
+                doc! {"session_id": session_id, "revoked": false},
+                doc! {"$set": {"revoked": true}},
+            )
+            .write_concern(mongodb::options::WriteConcern::majority())
+            .await?;
+    } else {
+        let mut tx = db.client().start_session().await?;
+        tx.start_transaction()
+            .write_concern(mongodb::options::WriteConcern::majority())
+            .await?;
+        let result: AppResult<()> = async {
+            sessions.update_one(doc! {"_id": session_id},
+                doc! {"$set": {"revoked": true}, "$inc": {"browser_sso_security_generation": 1_i64}})
+                .session(&mut tx).await?;
+            refresh.update_many(doc! {"session_id": session_id, "revoked": false},
+                doc! {"$set": {"revoked": true}}).session(&mut tx).await?;
+            super::browser_sso_provider::revoke_source(db, &mut tx, session_id).await?;
+            Ok(())
+        }.await;
+        if let Err(error) = result {
+            tx.abort_transaction().await?;
+            return Err(error);
+        }
+        super::transaction_service::commit(&mut tx).await?;
+    }
 
     // Cascade: end the user's MCP sessions that authenticate without a bearer
     if let (Some(mcp), Some(session)) = (mcp_sessions, &session_doc) {
@@ -1459,7 +1520,7 @@ pub async fn revoke_session(
             .await?;
     }
 
-    tracing::info!(session_id = %session_id, "Session revoked");
+    tracing::info!(session_id = %session_id, ?reason, "Session revoked");
 
     Ok(())
 }
@@ -1599,7 +1660,9 @@ mod tests {
             )
             .await
             .unwrap();
-            revoke_session(&db, &tokens.session_id, None).await.unwrap();
+            revoke_session(&db, &tokens.session_id, RevocationReason::Security, None)
+                .await
+                .unwrap();
             if expired {
                 db.collection::<Session>(SESSIONS).update_one(doc! {"_id": &tokens.session_id},
                     doc! {"$set": {"revoked": false, "expires_at": bson::DateTime::from_chrono(Utc::now() - Duration::seconds(1))}}).await.unwrap();
@@ -2397,7 +2460,9 @@ mod tests {
             .await
             .unwrap();
 
-        revoke_session(&db, &issued.session_id, None).await.unwrap();
+        revoke_session(&db, &issued.session_id, RevocationReason::Security, None)
+            .await
+            .unwrap();
 
         let session = db
             .collection::<Session>(SESSIONS)

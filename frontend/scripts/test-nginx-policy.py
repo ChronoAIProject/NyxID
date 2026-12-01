@@ -86,7 +86,8 @@ class PolicyInputs(unittest.TestCase):
         self.assertIn("gzip off;", location)
         self.assertIn("proxy_buffering off;", location)
         self.assertIn("proxy_pass http://backend:3001;", location)
-        self.assertIn("proxy_set_header Host $host;", location)
+        self.assertIn("proxy_set_header Host $http_host;", location)
+        self.assertIn("proxy_set_header X-Forwarded-Host $http_host;", location)
 
     def test_connector_continuation_ids_are_redacted(self):
         config = self.render({})["default.conf"]

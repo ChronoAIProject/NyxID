@@ -6,6 +6,8 @@ use crate::AppState;
 #[derive(Serialize)]
 pub struct RuntimeConfigResponse {
     pub api_base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    browser_origin: Option<String>,
     pub release_integrity: ReleaseIntegrityRuntimeConfig,
 }
 
@@ -21,11 +23,15 @@ pub struct ReleaseIntegrityRuntimeConfig {
 /// Returns public runtime values the frontend cannot safely infer from its own
 /// origin in split-origin deployments.
 pub async fn get_runtime_config(State(state): State<AppState>) -> Json<RuntimeConfigResponse> {
-    Json(runtime_config_response(
+    let mut config = runtime_config_response(
         &state.config.base_url,
         state.config.release_integrity_manifest_url.as_deref(),
         state.config.jwt_relay_reply_ttl_secs,
-    ))
+    );
+    if state.config.browser_sso.isolated_cookies {
+        config.browser_origin = Some(state.config.frontend_url.trim_end_matches('/').into());
+    }
+    Json(config)
 }
 
 fn runtime_config_response(
@@ -39,6 +45,7 @@ fn runtime_config_response(
         .map(str::to_string);
     RuntimeConfigResponse {
         api_base_url: base_url.trim_end_matches('/').to_string(),
+        browser_origin: None,
         release_integrity: ReleaseIntegrityRuntimeConfig {
             enabled: manifest_url.is_some(),
             manifest_url,
