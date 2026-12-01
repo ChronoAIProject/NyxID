@@ -171,7 +171,21 @@ pub(super) async fn bind_batch(
                         "version":2, "batch":*batch, "blocked":!typed_wake,
                         "released_turn_id":bson::Bson::Null,
                     }}})).session(&mut *session).await?.matched_count != 1 {
-                        return Err(conflict());
+                        // A duplicate resume may observe the unbound snapshot
+                        // before another live caller commits this exact cohort.
+                        // Keep its marker (including later blocked/released state)
+                        // intact and reload it after this transaction.
+                        let existing = db.collection::<ApprovalRequest>(REQUESTS)
+                            .find_one(version.selector(doc! {
+                                "_id":id, "user_id":&row.user_id, "status":"approved",
+                                "execution_proposal.v1.key_id":&row.credential_api_key_id,
+                                "execution_proposal.v1.conversation_id":&row.id,
+                                "execution_proposal.v1.task.task":bson::to_bson(&task.task).map_err(encoding)?,
+                                "execution_proposal.v1.task.epoch":task.epoch,
+                                "execution_proposal.v1.owner_continuation.version":2,
+                                "execution_proposal.v1.owner_continuation.batch":*batch,
+                            })).session(&mut *session).await?;
+                        if existing.is_none() { return Err(conflict()); }
                     }
                 }
                 Ok(())

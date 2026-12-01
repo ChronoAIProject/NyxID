@@ -1778,6 +1778,12 @@ async fn all_reviews(j: &Journey, count: usize) -> Vec<(ApprovalRequest, String)
 #[tokio::test]
 async fn supervisor_write_parallel_occurrences_cannot_borrow_a_decision() {
     let j = Box::pin(setup_journey("api-feishu-bot", false)).await;
+    // Both requests snapshot the owner's notification policy. Seed its ordinary
+    // settings before racing reviews so fixture-only first-use insertion cannot
+    // invalidate one snapshot before its review reaches the original chat.
+    crate::services::notification_service::get_or_create_channel(&j.state.db, OWNER)
+        .await
+        .unwrap();
     let result = start(&j, 2).await;
     let mut reviews = all_reviews(&j, 2).await;
     reviews.sort_by_key(|(r, _)| r.resource.clone());

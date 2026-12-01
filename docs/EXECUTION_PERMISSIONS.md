@@ -497,7 +497,9 @@ batched wake must have a successful, available receipt
 and a version-2 pending `owner_continuation` marker. Before any provider dispatch,
 a worker-fenced transaction binds the sorted, distinct IDs of the complete
 fresh continuation cohort to every eligible actionable member, after continuation
-readiness is resolved. A wake containing an ordinary event binds blocked markers.
+readiness is resolved. Concurrent duplicate resumes observe an identical committed
+cohort without replacing its marker or clearing blocked/released state; a different
+cohort conflicts. A wake containing an ordinary event binds blocked markers.
 Provider completion preserves this immutable batch proof and never replaces it
 with a smaller recovery wake. A marker alone is not success evidence: release
 also requires each committed successful result. Recovery must present the same
