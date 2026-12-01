@@ -12,6 +12,7 @@ For deployment-specific guidance on these variables, see [DEPLOYMENT.md](DEPLOYM
 |----------|-------------|---------|
 | `DATABASE_URL` | MongoDB connection string | `mongodb://localhost:27017/nyxid?replicaSet=nyxid-rs&directConnection=true` |
 | `NYXID_BOOTSTRAP_DATABASE_URL` | Read-only MongoDB connection used for key-lifecycle admission before application initialization. Configure a principal limited to lifecycle singleton, proof, collection-identity and replica-set identity reads. Set this variable for enrolled databases. Before enrollment, admission uses one indexed read on the existing application connection. | `mongodb://bootstrap@localhost:27017/nyxid?authSource=admin&readPreference=primary` |
+| `NYXID_ROTATION_PROPOSAL_FILE` | Optional restricted JSON file containing the proposed secondary key. A full-admin preparation reads it by proposal UUID. See [Rolling and closing an enrolled rotation](security/KEY_LIFECYCLE.md#rolling-and-closing-an-enrolled-rotation). | `/run/secrets/nyxid-rotation.json` |
 | `NYXID_DEPLOYMENT_REVISION` | Exact release revision admitted by the enrolled key lifecycle. Enrolled startup and one-shot commands refuse when it is absent or differs from the recorded scope. | `release-2026-11-26` |
 | `ENCRYPTION_KEY` | 32-byte hex AES-256 key (64 hex chars); required for `local`, optional legacy/local fallback with KMS | Output of `openssl rand -hex 32` |
 
@@ -778,6 +779,12 @@ and worker payloads at 16 MiB. Ordinary API JSON extractors retain the app-wide 
 All manual forwarding limits return the structured `request_body_too_large` error (HTTP
 413, code 11700) and state the effective byte limit.
 
+## Archive draft compatibility
+
+| Variable | Default | Description |
+|---|---|---|
+| `ZOHO_LARK_TRANSFER_PRERELEASE_DRAINED` | `false` | Acknowledge that older unreleased archive draft writers have stopped before proving matching historical transfer rows. Empty ledgers and resources with no matching legacy rows need no acknowledgement. This does not resolve ambiguous history or authorize another upload. See [Archive one Zoho Mail attachment in Lark Drive](API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive). |
+
 ## SSH Tunneling (Optional)
 
 | Variable | Default | Description |
@@ -1044,3 +1051,18 @@ private maps are retained only when upload is configured or
 `sourceMappingURL`. The frontend image publication workflow passes optional
 GitHub secret `CRASH_ARTIFACTS_SENTRY` as BuildKit `crash_artifacts_sentry`.
 Missing/empty secrets perform no upload or uploader dependency installation.
+### Organization credit funding
+
+`experimental:org-credit-funding` defaults off. Enable it only after the
+`billing:org-credit-funding-v1` capability is serving across the full fleet.
+Grant and schedule authoring requires the same readiness before persisting
+`allow_org_transfer=true`. Existing grants and schedules remain opt-out.
+
+`LAGO_WALLET_TRANSFER_CAPABILITY=disabled|v1` defaults to disabled. The v1
+setting requires the pinned provider extension, including atomic purchased
+transfer and explicit purchase-lot expiry support. Wallet transfer submission
+returns code 13600 (`credit_transfer_unsupported`) on the default provider.
+Keep the upgraded readers, workers and provider available until outstanding
+operations settle and retained transfer purchase lots can continue to expire.
+
+Linked funding allows multiple pending member offers but only one active or paused sponsor per organization and one live offer per donor/organization pair. Each party may pause independently.

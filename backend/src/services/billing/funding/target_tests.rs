@@ -120,6 +120,8 @@ async fn member_removal_blocks_new_funding_but_preserves_admitted_reservations()
             actor_user_id: "person".into(),
             api_key_id: None,
             assistant_source: None,
+            turn_usage: None,
+            requested_model_label: None,
             user_service_id: None,
             service_id: Some("service".into()),
             service_slug: Some("service".into()),

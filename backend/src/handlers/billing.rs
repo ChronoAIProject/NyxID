@@ -25,6 +25,11 @@ use crate::models::service_billing::BillingMetric;
 use crate::models::usage_meter::COLLECTION_NAME as USAGE_METER;
 use crate::mw::auth::AuthUser;
 
+#[path = "billing_usage_groups.rs"]
+mod usage_groups;
+#[path = "billing_work_export.rs"]
+pub mod work_export;
+
 type HmacSha256 = Hmac<Sha256>;
 
 const LAGO_SIGNATURE_HEADER: &str = "x-lago-signature";
@@ -32,8 +37,11 @@ const LAGO_SIGNATURE_ALGORITHM_HEADER: &str = "x-lago-signature-algorithm";
 const LAGO_UNIQUE_KEY_HEADER: &str = "x-lago-unique-key";
 const LAGO_HMAC_SHA256_ALGORITHM: &str = "hmac";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct UsageQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub group_by: Option<String>,
     pub owner_id: Option<String>,
     pub machine_id: Option<String>,
     pub job_id: Option<String>,
@@ -50,12 +58,28 @@ pub struct BillingUsageResponse {
     pub period: String,
     pub covers_from: DateTime<Utc>,
     pub rows: Vec<BillingUsageRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub covers_to: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<usage_groups::UsageGroup>>,
     pub totals: BillingUsageTotals,
     pub billing: BillingReadOnlyBlock,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BillingUsageRow {
+    pub conversation_id: Option<String>,
+    pub model_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_id: Option<String>,
+    pub model_calls: i64,
+    pub tool_calls: i64,
+    #[serde(skip)]
+    model_tokens: Option<crate::models::service_billing::TokenBreakdown>,
     /// A verified organization channel guest, never a platform sender ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub org_channel_guest: Option<crate::models::org_channel::GuestUsage>,
@@ -68,7 +92,7 @@ pub struct BillingUsageRow {
     pub metric: BillingMetric,
     pub lago_metric_code: String,
     pub layer: String,
-    /// Downstream model for LLM-shaped usage; None for other services.
+    /// Compatibility field containing the same owner-visible selection as model_label.
     pub model: Option<String>,
     /// Agent (API key) the usage is attributed to; None for session auth.
     pub api_key_id: Option<String>,
@@ -121,6 +145,7 @@ pub struct BillingUsageTotals {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BillingReadOnlyBlock {
+    pub org_credit_funding_available: bool,
     pub charging_enabled: bool,
     pub lago_configured: bool,
     pub source: String,
@@ -148,6 +173,7 @@ pub struct BillingWalletResponse {
     pub reserved_credits: i64,
     pub pending_lago_debits: i64,
     pub pending_topup_expiry_credits: i64,
+    pub pending_transfer_out_credits: i64,
     pub available_credits: i64,
     pub available_with_overdraft_credits: i64,
     pub has_payment_instrument: bool,
@@ -164,6 +190,7 @@ pub struct BillingWalletResponse {
     pub reserved: Credits,
     pub pending_debits: Credits,
     pub pending_expiry: Credits,
+    pub pending_transfers: Credits,
     pub available: Credits,
     pub available_with_overdraft: Credits,
     pub overdraft_cap: Credits,
@@ -176,6 +203,7 @@ pub struct WalletViewResponse {
     pub reserved: Credits,
     pub pending_debits: Credits,
     pub pending_expiry: Credits,
+    pub pending_transfers: Credits,
     pub available: Credits,
     pub overdraft_cap: Credits,
     pub unit: &'static str,
@@ -217,6 +245,7 @@ pub struct TopUpHistoryEntry {
     pub credits_expire_at: Option<chrono::DateTime<Utc>>,
     pub expired_credits_micros: i64,
     pub expired_credits: Credits,
+    pub transferred_out_credits: Credits,
     pub credits_expired_at: Option<chrono::DateTime<Utc>>,
 }
 
@@ -249,6 +278,9 @@ pub struct InvoiceDownloadResponse {
     params(
         ("owner_id" = Option<String>, Query, description = "Organization owner; requires org admin"),
         ("period" = Option<String>, Query, description = "Usage period: 24h, 7d, 30d, 90d, or all; periods longer than 30 days align to whole UTC days and use permanent rollups; allowance quantity is reported only for rows with detail_retained: true"),
+        ("from" = Option<String>, Query, description="Inclusive RFC3339 start, paired with to"),
+        ("to" = Option<String>, Query, description="Exclusive RFC3339 end, up to 31 days after from"),
+        ("group_by" = Option<String>, Query, description="Comma-separated day, turn, conversation, agent, trigger"),
         ("bucket" = Option<String>, Query, description = "`day` splits rows by UTC day")
     ),
     responses(
@@ -261,6 +293,22 @@ pub async fn get_usage(
     auth_user: AuthUser,
     Query(query): Query<UsageQuery>,
 ) -> AppResult<Json<BillingUsageResponse>> {
+    if query.group_by.is_some() || query.from.is_some() || query.to.is_some() {
+        return tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            owner_usage(&state, &auth_user, query),
+        )
+        .await
+        .map_err(|_| AppError::AdminUsageQueryTimeout)?;
+    }
+    owner_usage(&state, &auth_user, query).await
+}
+
+async fn owner_usage(
+    state: &AppState,
+    auth_user: &AuthUser,
+    query: UsageQuery,
+) -> AppResult<Json<BillingUsageResponse>> {
     let actor_id = auth_user.user_id.to_string();
     let owner_id = if let Some(owner_id) = query.owner_id.as_deref() {
         let owner = state
@@ -268,12 +316,31 @@ pub async fn get_usage(
             .owner_resolver()
             .resolve_for_wallet_management(&actor_id, Some(owner_id))
             .await?;
-        ensure_billing_rollout(&state, &owner.owner_id, &actor_id).await?;
+        ensure_billing_rollout(state, &owner.owner_id, &actor_id).await?;
         owner.owner_id
     } else {
-        actor_id
+        actor_id.clone()
     };
-    let period = query.period.unwrap_or_else(|| "30d".to_string());
+    let window = if query.from.is_some() || query.to.is_some() {
+        Some(
+            crate::services::admin_usage_service::AdminUsageQuery {
+                from: query.from,
+                to: query.to,
+                period: query.period.clone(),
+                ..Default::default()
+            }
+            .validate(Utc::now())?
+            .window,
+        )
+    } else {
+        None
+    };
+    let period = window
+        .as_ref()
+        .map(|w| w.period.clone())
+        .or(query.period)
+        .unwrap_or_else(|| "30d".to_string());
+    let group = usage_groups::Grouping::parse(query.group_by.as_deref())?;
     let machine_id = query
         .machine_id
         .map(|id| {
@@ -299,12 +366,17 @@ pub async fn get_usage(
             ));
         }
     };
-    let requested_since = period_start(&period);
+    let by_day = by_day || group.day;
+    let requested_since = window
+        .as_ref()
+        .map_or_else(|| period_start(&period), |w| w.from);
+    let until = window.as_ref().map(|w| w.to);
     let long_period = matches!(period.as_str(), "90d" | "all");
     let filtered_long = long_period && (machine_id.is_some() || job_id.is_some());
     let boundary = usage_rollup_boundary(Utc::now());
+    let historical = window.is_some() && requested_since < Utc::now() - Duration::days(30);
     let db = state.db.clone();
-    let (mut rows, use_rollups, since) = if long_period && !filtered_long {
+    let (mut rows, use_rollups, since) = if (long_period && !filtered_long) || historical {
         let owner_for_read = owner_id.clone();
         let period_for_read = period.clone();
         let machine_for_read = machine_id.clone();
@@ -329,6 +401,9 @@ pub async fn get_usage(
                         job_id.as_deref(),
                         by_day,
                         context,
+                        until,
+                        group,
+                        historical,
                     )
                     .await
                 }
@@ -354,6 +429,9 @@ pub async fn get_usage(
             job_id.as_deref(),
             by_day,
             context,
+            until,
+            group,
+            historical,
         )
         .await?
     };
@@ -379,6 +457,35 @@ pub async fn get_usage(
         allowance_quantity: rows.iter().map(|row| row.allowance_quantity).sum(),
     };
 
+    let org_credit_funding_available = if crate::mw::auth::require_first_party_human(auth_user)
+        .is_ok()
+        && state.billing.billing_enabled()
+    {
+        use crate::services::billing::transfers;
+        if owner_id == actor_id {
+            crate::services::feature_flag_service::personal_flag_enabled(
+                &state.db,
+                &actor_id,
+                transfers::FLAG,
+            )
+            .await
+            .unwrap_or(false)
+                && crate::services::security_readiness_service::require_serving(
+                    &state.db,
+                    transfers::READINESS,
+                )
+                .await
+                .is_ok()
+        } else if let Ok(role) = transfers::member_role(&state.db, &actor_id, &owner_id).await {
+            transfers::check_rollout(&state.db, &actor_id, &owner_id, role)
+                .await
+                .is_ok()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     Ok(Json(BillingUsageResponse {
         machine_id,
         job_id,
@@ -391,15 +498,30 @@ pub async fn get_usage(
         } else {
             requested_since
         },
+        covers_to: until,
+        groups: group.summarize(&rows)?,
         rows,
         totals,
         billing: BillingReadOnlyBlock {
+            org_credit_funding_available,
             charging_enabled: state.billing.billing_enabled() && state.billing.lago_configured(),
             lago_configured: state.billing.lago_configured(),
             source: "usage_meter".to_string(),
             rates_are_approximate: true,
         },
     }))
+}
+
+#[utoipa::path(get,path="/api/v1/billing/usage/turns",tag="Billing",
+    params(("owner_id"=Option<String>,Query),("period"=Option<String>,Query),("from"=Option<String>,Query),("to"=Option<String>,Query)),
+    responses((status=200,body=BillingUsageResponse)),security(("bearer_auth"=[])))]
+pub async fn get_turn_usage(
+    state: State<AppState>,
+    auth: AuthUser,
+    Query(mut query): Query<UsageQuery>,
+) -> AppResult<Json<BillingUsageResponse>> {
+    query.group_by = Some("turn".into());
+    get_usage(state, auth, Query(query)).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -413,6 +535,9 @@ async fn read_usage_rows(
     job_id: Option<&str>,
     by_day: bool,
     context: crate::services::admin_usage_service::RollupReadContext,
+    until: Option<DateTime<Utc>>,
+    group: usage_groups::Grouping,
+    historical: bool,
 ) -> AppResult<(Vec<BillingUsageRow>, bool, DateTime<Utc>)> {
     #[cfg(test)]
     if context.use_snapshot
@@ -427,12 +552,23 @@ async fn read_usage_rows(
         ));
     }
     let long_period = matches!(period, "90d" | "all");
-    let use_rollups =
-        long_period && context.daily_ready && machine_id.is_none() && job_id.is_none();
-    let since = if use_rollups {
+    let use_rollups = ((long_period && context.daily_ready) || historical)
+        && machine_id.is_none()
+        && job_id.is_none();
+    let since = if use_rollups && !historical {
         utc_midnight_at_or_before(requested_since)
     } else {
         requested_since
+    };
+    use crate::services::billing::usage_rollup::hour;
+    let (summary_from, summary_to) = if historical {
+        let start = hour(since);
+        (
+            start + Duration::hours(i64::from(start < since)),
+            hour(until.unwrap_or(boundary).min(boundary)),
+        )
+    } else {
+        (since, boundary)
     };
     let mut match_doc = doc! {
         "billing_owner_id": owner_id,
@@ -440,6 +576,12 @@ async fn read_usage_rows(
         "created_at": { "$gte": bson::DateTime::from_chrono(since) },
         "status": { "$in": ["finalized", "dead_letter"] },
     };
+    if let Some(end) = until {
+        match_doc
+            .get_document_mut("created_at")
+            .expect("date range")
+            .insert("$lt", bson::DateTime::from_chrono(end));
+    }
     if use_rollups {
         // Keep the owner and created_at equality/range prefix usable by the
         // existing {billing_owner_id: 1, created_at: -1} index. The residual
@@ -447,7 +589,8 @@ async fn read_usage_rows(
         match_doc.insert(
             "$and",
             vec![doc! { "$or": [
-                { "created_at": { "$gte": bson::DateTime::from_chrono(boundary) } },
+                { "created_at": { "$gte": bson::DateTime::from_chrono(summary_to) } },
+                { "created_at": { "$lt": bson::DateTime::from_chrono(summary_from) } },
                 { "rollup_pending": { "$in": [true, null] } },
             ] }],
         );
@@ -466,9 +609,10 @@ async fn read_usage_rows(
         ],
     );
 
-    let pipeline = vec![
+    let mut pipeline = vec![
         doc! { "$match": match_doc },
         doc! { "$set": {
+            "primary": { "$eq": ["$transaction_id", { "$concat": ["$billing_request_id", ":platform"] }] },
             "exact_cost": crate::services::billing::amounts::funding_cost_present(),
             "consumed_grant_micros": { "$sum": { "$map": {
                 "input": { "$ifNull": ["$funding.grant_consumptions", []] },
@@ -515,6 +659,15 @@ async fn read_usage_rows(
                     // optional on the ledger, so absent values group together.
                     "model": "$model",
                     "api_key_id": "$api_key_id",
+                    "model_label": {"$cond": [
+                        {"$eq": ["$assistant_source","other"]},
+                        "$requested_model_label",
+                        "$turn_usage.model_label"
+                    ]},
+                    "conversation_id": "$turn_usage.conversation_id",
+                    "turn_id": group.turn_key(),
+                    "agent_id": "$turn_usage.agent_id",
+                    "run_id": group.run_key(),
                     "org_channel_guest": "$org_channel_guest",
                     "machine_usage": "$machine_usage",
                     // Rows without a wallet were metered for observability
@@ -561,6 +714,11 @@ async fn read_usage_rows(
                 "legacy_reservation_allowance": { "$sum": reservation_cost("$consumed_allowance_quantity") },
                 "legacy_grant_micros": { "$sum": { "$cond": ["$exact_cost", 0, "$consumed_grant_micros"] } },
                 "legacy_allowance_quantity": { "$sum": { "$cond": ["$exact_cost", 0, "$consumed_allowance_quantity"] } },
+                "model_calls": {"$sum":{"$cond":[{"$and":["$primary",{"$eq":["$assistant_source","model"]}]},1,0]}},
+                "tool_calls": {"$sum":{"$cond":[{"$and":["$primary",{"$eq":["$assistant_source","tool"]}]},1,0]}},
+                "model_input": usage_groups::model_tokens("prompt_tokens"),
+                "model_cached": usage_groups::model_tokens("cached_tokens"),
+                "model_output": usage_groups::model_tokens("completion_tokens"),
                 "events": { "$sum": 1 },
                 // Token-class observability sums; absent on non-LLM rows
                 // and rows written before breakdown capture shipped.
@@ -572,13 +730,39 @@ async fn read_usage_rows(
         },
         doc! { "$sort": { "_id.service_slug": 1, "_id.layer": 1, "_id.metric": 1, "_id.day": 1 } },
     ];
+    if group.trigger {
+        pipeline.push(doc! {"$lookup":{
+            "from":crate::models::trigger_run::COLLECTION_NAME, "localField":"_id.run_id",
+            "foreignField":"_id", "pipeline":[{"$match":{"user_id":owner_id}},{"$project":{"trigger_id":1}}],"as":"run"
+        }});
+        pipeline.push(doc! {"$set":{"_id.trigger_id":{"$first":"$run.trigger_id"}}});
+    }
+    if group.enabled() || until.is_some() {
+        pipeline.push(doc! {"$limit": usage_groups::ROW_LIMIT + 1});
+    }
     // Both aggregates must use one atClusterTime when a fold is active.
     let mut snapshot = if context.use_snapshot {
         Some(db.client().start_session().snapshot(true).await?)
     } else {
         None
     };
+    if historical {
+        let edge_hours: std::collections::BTreeSet<_> = [Some(since), until]
+            .into_iter()
+            .flatten()
+            .filter(|time| *time < boundary && *time != hour(*time))
+            .map(hour)
+            .collect();
+        for edge in edge_hours {
+            usage_groups::verify_raw_hour(db, owner_id, edge, snapshot.as_mut()).await?;
+        }
+    }
     let documents = usage_documents(db, USAGE_METER, pipeline, snapshot.as_mut()).await?;
+    if (group.enabled() || until.is_some()) && documents.len() > usage_groups::ROW_LIMIT as usize {
+        return Err(AppError::ValidationError(
+            "Too many usage rows. Choose a narrower window".into(),
+        ));
+    }
     let mut rows = Vec::new();
     for doc in documents {
         let Some(id_doc) = doc.get_document("_id").ok() else {
@@ -604,7 +788,21 @@ async fn read_usage_rows(
         )
         .await?;
         let costs = usage_costs(&doc, billable, pricing)?;
+        let label = id_doc.get_str("model_label").ok().map(str::to_owned);
         rows.push(BillingUsageRow {
+            conversation_id: id_doc.get_str("conversation_id").ok().map(str::to_owned),
+            turn_id: id_doc.get_str("turn_id").ok().map(str::to_owned),
+            agent_id: id_doc.get_str("agent_id").ok().map(str::to_owned),
+            trigger_id: id_doc.get_str("trigger_id").ok().map(str::to_owned),
+            model_calls: doc_i64(&doc, "model_calls").unwrap_or(0),
+            tool_calls: doc_i64(&doc, "tool_calls").unwrap_or(0),
+            model_tokens: Some(crate::models::service_billing::TokenBreakdown {
+                prompt_tokens: doc_i64(&doc, "model_input").unwrap_or(0),
+                cached_tokens: doc_i64(&doc, "model_cached").unwrap_or(0),
+                completion_tokens: doc_i64(&doc, "model_output").unwrap_or(0),
+                cache_creation_tokens: 0,
+            }),
+            model_label: label.clone(),
             org_channel_guest: id_doc
                 .get_document("org_channel_guest")
                 .ok()
@@ -623,7 +821,7 @@ async fn read_usage_rows(
             metric,
             lago_metric_code,
             layer: id_doc.get_str("layer").unwrap_or("platform").to_string(),
-            model,
+            model: label,
             api_key_id: id_doc.get_str("api_key_id").ok().map(ToString::to_string),
             api_key_name: None,
             quantity,
@@ -665,12 +863,13 @@ async fn read_usage_rows(
         read.notify_one();
         resume.notified().await;
     }
-    if use_rollups {
-        let mut older = aggregate_daily_usage(
+    if use_rollups && summary_from < summary_to {
+        let mut older = aggregate_rollup_usage(
             db,
             owner_id,
-            since,
-            boundary,
+            summary_from,
+            summary_to,
+            historical,
             by_day,
             context.rollup_normalized,
             snapshot.as_mut(),
@@ -990,6 +1189,7 @@ pub async fn list_topups(
                 credits_expire_at: session.credits_expire_at,
                 expired_credits_micros: session.expired_credits.display_micros(),
                 expired_credits: session.expired_credits,
+                transferred_out_credits: session.transferred_out_credits,
                 credits_expired_at: session.credits_expired_at,
             }
         })
@@ -1372,34 +1572,52 @@ async fn usage_documents(
     session: Option<&mut mongodb::ClientSession>,
 ) -> AppResult<Vec<Document>> {
     let collection = db.collection::<Document>(collection);
-    let aggregate = collection.aggregate(pipeline);
+    use crate::services::admin_usage_service::query_error;
+    let aggregate = collection
+        .aggregate(pipeline)
+        .allow_disk_use(true)
+        .max_time(std::time::Duration::from_secs(10));
     match session {
         Some(session) => Ok(aggregate
             .session(&mut *session)
-            .await?
+            .await
+            .map_err(query_error)?
             .stream(session)
             .try_collect()
-            .await?),
-        None => Ok(aggregate.await?.try_collect().await?),
+            .await
+            .map_err(query_error)?),
+        None => aggregate
+            .await
+            .map_err(query_error)?
+            .try_collect()
+            .await
+            .map_err(query_error),
     }
 }
 
-async fn aggregate_daily_usage(
+#[allow(clippy::too_many_arguments)]
+async fn aggregate_rollup_usage(
     db: &mongodb::Database,
     owner_id: &str,
     since: DateTime<Utc>,
     boundary: DateTime<Utc>,
+    hourly: bool,
     by_day: bool,
     rollup_normalized: bool,
     session: Option<&mut mongodb::ClientSession>,
 ) -> AppResult<Vec<BillingUsageRow>> {
+    let (collection, bucket) = if hourly {
+        (crate::models::usage_rollup_hourly::COLLECTION_NAME, "hour")
+    } else {
+        (crate::models::usage_rollup_daily::COLLECTION_NAME, "day")
+    };
     let day_key = if by_day {
-        Bson::String("$day".into())
+        Bson::Document(doc! {"$dateTrunc":{"date":format!("${bucket}"),"unit":"day"}})
     } else {
         Bson::Null
     };
     let pipeline = vec![
-        doc! { "$match": { "owner": owner_id, "day": { "$gte": bson::DateTime::from_chrono(since), "$lt": bson::DateTime::from_chrono(boundary) } } },
+        doc! { "$match": { "owner": owner_id, bucket: { "$gte": bson::DateTime::from_chrono(since), "$lt": bson::DateTime::from_chrono(boundary) } } },
         // The admin tier reader selects exact mirrors after normalization and
         // handles nested/legacy mirrors before the marker. Keep this user
         // reader on that same expression so both tiers remain parity-safe.
@@ -1419,13 +1637,7 @@ async fn aggregate_daily_usage(
             "prompt_tokens": { "$sum": "$prompt_tokens" }, "completion_tokens": { "$sum": "$completion_tokens" }, "cached_tokens": { "$sum": "$cached_tokens" }, "cache_creation_tokens": { "$sum": "$cache_creation_tokens" },
         } },
     ];
-    let documents = usage_documents(
-        db,
-        crate::models::usage_rollup_daily::COLLECTION_NAME,
-        pipeline,
-        session,
-    )
-    .await?;
+    let documents = usage_documents(db, collection, pipeline, session).await?;
     let mut rows = Vec::new();
     for doc in documents {
         let id = doc
@@ -1449,6 +1661,14 @@ async fn aggregate_daily_usage(
         .await?;
         let costs = usage_costs(&doc, billable, pricing)?;
         rows.push(BillingUsageRow {
+            model_label: None,
+            conversation_id: None,
+            agent_id: None,
+            turn_id: None,
+            trigger_id: None,
+            model_calls: 0,
+            tool_calls: 0,
+            model_tokens: None,
             org_channel_guest: None,
             machine_usage: None,
             operation: None,
@@ -1457,7 +1677,7 @@ async fn aggregate_daily_usage(
             metric,
             lago_metric_code: id.get_str("lago_metric_code").unwrap_or("").to_string(),
             layer: id.get_str("layer").unwrap_or("platform").to_string(),
-            model: id.get_str("model").ok().map(ToString::to_string),
+            model: None,
             api_key_id: None,
             api_key_name: None,
             quantity: doc_i64(&doc, "quantity").unwrap_or(0),
@@ -1691,6 +1911,7 @@ impl WalletViewResponse {
             reserved: wallet.reserved_credits,
             pending_debits: wallet.pending_lago_debits,
             pending_expiry: wallet.pending_topup_expiry_credits,
+            pending_transfers: wallet.pending_transfer_out_credits,
             overdraft_cap: wallet.overdraft_cap_credits,
             unit: "credits",
         })
@@ -1708,6 +1929,7 @@ impl BillingWalletResponse {
             reserved: wallet.reserved_credits,
             pending_debits: wallet.pending_lago_debits,
             pending_expiry: wallet.pending_topup_expiry_credits,
+            pending_transfers: wallet.pending_transfer_out_credits,
             available: available_credits,
             available_with_overdraft: available_with_overdraft_credits,
             overdraft_cap: wallet.overdraft_cap_credits,
@@ -1718,6 +1940,7 @@ impl BillingWalletResponse {
             reserved_credits: wallet.reserved_credits.display_whole(),
             pending_lago_debits: wallet.pending_lago_debits.display_whole(),
             pending_topup_expiry_credits: wallet.pending_topup_expiry_credits.display_whole(),
+            pending_transfer_out_credits: wallet.pending_transfer_out_credits.display_whole(),
             available_credits: available_credits.display_whole(),
             available_with_overdraft_credits: available_with_overdraft_credits.display_whole(),
             has_payment_instrument: wallet.has_payment_instrument,

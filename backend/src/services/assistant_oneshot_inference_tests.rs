@@ -965,7 +965,7 @@ pub(crate) async fn utility_fixture() -> (AppState, DownstreamService, MockServe
     Mock::given(method("GET"))
         .and(path("/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[
-            {"id":"gpt-6-luna"},{"id":"gpt-4.1-mini"},{"id":"gpt-4o-mini"},{"id":"gpt-4.1"}]})))
+            {"id":"gpt-6.2-sol"},{"id":"gpt-4.1-mini"},{"id":"gpt-4o-mini"},{"id":"gpt-4.1"}]})))
         .with_priority(2)
         .mount(&mock)
         .await;
@@ -1006,7 +1006,7 @@ pub(crate) async fn utility_completion(mock: &MockServer) {
     Mock::given(method("POST")).and(path("/chat/completions"))
         .respond_with(|request: &wiremock::Request| {
             let body: Value = request.body_json().unwrap();
-            if body["model"] != "gpt-6-luna" || body["reasoning_effort"] != "none" {
+            if body["model"] != "gpt-6.2-sol" || body["reasoning_effort"] != "low" {
                 return ResponseTemplate::new(400);
             }
             if body["max_completion_tokens"].as_u64().unwrap_or(0) < 1024 {
@@ -1196,7 +1196,7 @@ async fn assistant_oneshot_utility_400_falls_back_without_charging_refused_gener
     let other = other_service(&state, &service).await;
     Mock::given(method("POST"))
         .and(wiremock::matchers::body_partial_json(
-            json!({"model":"gpt-6-luna"}),
+            json!({"model":"gpt-6.2-sol"}),
         ))
         .respond_with(ResponseTemplate::new(400))
         .expect(1)

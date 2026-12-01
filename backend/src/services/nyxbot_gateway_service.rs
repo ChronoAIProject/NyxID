@@ -171,14 +171,18 @@ pub(crate) async fn creator_gateway_permissions(
 /// for this actor-scoped mint and the catalog's registered confidential caller.
 /// The 120-second bearer is never logged or stored; the provider key is separate.
 pub(crate) fn creator_bearer(state: &AppState, owner: &str) -> AppResult<Zeroizing<String>> {
+    creator_bearer_with(&state.jwt_keys, &state.config, owner)
+}
+
+pub(super) fn creator_bearer_with(
+    keys: &crate::crypto::jwt::JwtKeys,
+    config: &crate::config::AppConfig,
+    owner: &str,
+) -> AppResult<Zeroizing<String>> {
     let user_id =
         Uuid::parse_str(owner).map_err(|_| AppError::Internal("Invalid channel owner".into()))?;
-    crate::crypto::jwt::generate_nyxbot_gateway_creator_token(
-        &state.jwt_keys,
-        &state.config,
-        &user_id,
-    )
-    .map(Zeroizing::new)
+    crate::crypto::jwt::generate_nyxbot_gateway_creator_token(keys, config, &user_id)
+        .map(Zeroizing::new)
 }
 
 pub(crate) struct GatewayResponse {

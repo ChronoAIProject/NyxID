@@ -272,6 +272,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "assistant_group_requests" => {
             roundtrip::<crate::models::assistant_group::GroupRequest>(row)
         }
+        "assistant_group_tasks" => roundtrip::<crate::models::assistant_group_task::GroupTask>(row),
         "assistant_groups" => roundtrip::<crate::models::assistant_group::AssistantGroup>(row),
         "assistant_invocation_turns" => {
             roundtrip::<crate::models::assistant_invocation::InvocationTurn>(row)
@@ -393,6 +394,9 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "feature_flag_overrides" => {
             roundtrip::<crate::models::feature_flag_override::FeatureFlagOverride>(row)
         }
+        "image_publications" => {
+            roundtrip::<crate::models::image_publication::ImagePublication>(row)
+        }
         "invite_codes" => roundtrip::<crate::models::invite_code::InviteCode>(row),
         "invocation_diagnostics" => {
             roundtrip::<crate::models::invocation_diagnostic::InvocationDiagnostic>(row)
@@ -400,6 +404,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "lark_base_write_photos" => {
             roundtrip::<crate::models::lark_base_write_photo::LarkBaseWritePhoto>(row)
         }
+        "zoho_lark_transfers" => roundtrip::<crate::models::zoho_lark_transfer::Transfer>(row),
         "lark_base_writes" => roundtrip::<crate::models::lark_base_write::LarkBaseWrite>(row),
         "login_approvals" => roundtrip::<crate::models::login_approval::LoginApproval>(row),
         "login_codes" => roundtrip::<crate::models::login_code::LoginCode>(row),
@@ -1338,4 +1343,49 @@ fn crash_reports_export_metadata_without_frames_or_delivery_state() {
     }
     assert_eq!(item.as_object().unwrap().len(), 5);
     assert_eq!(item["report"].as_object().unwrap().len(), 8);
+}
+
+#[test]
+fn zoho_lark_transfer_modern_and_legacy_exports_keep_only_four_owner_fields() {
+    const COLLECTION: &str = "zoho_lark_transfers";
+    let fields = fields_for(COLLECTION).unwrap();
+    assert_eq!(fields, &["user_id", "state", "created_at", "updated_at"]);
+    assert!(matches!(
+        personal_data_registry::find(COLLECTION)
+            .unwrap()
+            .export_selector,
+        personal_data_registry::ExportSelector::Person("user_id")
+    ));
+    let rows = &inputs()[COLLECTION];
+    assert!(rows.iter().any(|row| !row.contains_key("resource_key")));
+    assert!(
+        rows.iter()
+            .any(|row| row.get_document("resource_identity").is_ok()
+                && row.get_str("resource_key").is_ok())
+    );
+    for input in rows {
+        let stored = stored_fixture(COLLECTION, input).unwrap();
+        let exported = safe_item(&stored, fields);
+        let object = exported.as_object().unwrap();
+        assert_eq!(object.len(), 4);
+        for field in fields {
+            assert!(object.contains_key(*field));
+        }
+        assert_eq!(exported["user_id"], stored.get_str("user_id").unwrap());
+        for omitted in [
+            "resource_identity",
+            "resource_key",
+            "scope_key",
+            "scope",
+            "review",
+            "confirmation",
+            "attempt",
+            "file_token",
+        ] {
+            assert!(
+                !object.contains_key(omitted),
+                "internal archive field {omitted} must stay private"
+            );
+        }
+    }
 }

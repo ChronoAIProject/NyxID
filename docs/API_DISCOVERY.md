@@ -191,6 +191,128 @@ separate `assistant:attachment-writes` gate. Confirmed binary files captured wit
 byte and memory limits return compact file handles in owner turns without a flag.
 Textual candidates and unavailable capture preserve the legacy response reader.
 
+### Archive one Zoho Mail attachment in Lark Drive
+
+In a live personal NyxBot turn, `nyx__archive_zoho_attachment` takes a closed
+`selection` of the seven IDs below. Tool listing, search, direct calls and
+`nyx__call_tool` use the same contract. A human action card displays the exact
+selection, filename and size in every access mode. After Allow, retry with the
+same selection and its `acknowledgement_id`. The card binds the stored review
+and both credential bindings. NyxBot receives the status and successful file
+token. Denial, a stopped turn and changed authority prevent dispatch.
+
+The mandatory archive card preserves ordinary personal service approval policy.
+With the absent/default Writes-only preference in Nyxmode, Allow on that card
+can be followed by separate ordinary approvals for Lark `upload_prepare` and
+`upload_all`. Each request evaluates its own policy once through the normal
+proxy pipeline. Explicit deny effects, grants and live user/turn gates still
+apply; both selected legs recheck current Deny rules for the calling API key at
+egress, including a Deny installed while a POST waits for its owner. The archive
+card does not bypass them. First-party session execution keeps its ordinary
+personal approval semantics.
+
+Archive action cards carry `confirmation.mandatory: "zoho_lark_archive"` and
+remain visible and decidable in Full access. Full-access retirement preserves
+these cards, including legacy archive cards identified by their exact tool
+name. The card explains that archiving the attachment requires the owner's
+confirmation in Full access. Normal expiry and one-use consumption still apply. The owner uses the
+card's existing full-review and Allow controls; agent, voice and chat-reply
+decisions cannot approve the archive card. Clients load the updated frontend
+to apply this classification; an already loaded older bundle needs a refresh.
+
+A first-party user runs `nyxid service archive-zoho-attachment --help` for the
+required selectors. Supply the two personal service connection IDs shown by
+`nyxid keys`, the Zoho account, folder, message and attachment IDs, and the
+Lark Drive folder token. The CLI displays the exact source, filename, byte
+count and destination for confirmation. The terminal review is separate from
+standard output, which carries the status and, on success, the Drive file token.
+
+`POST /api/v1/zoho-lark-transfers/review` checks the two selected connections
+and provider metadata. The response binds a short-lived confirmation to those
+resources and their credential bindings. `POST /api/v1/zoho-lark-transfers/{id}/confirm`
+accepts only the confirmation. After approval the server rechecks the source
+and folder, reads bounded bytes into private memory and uploads the original
+file to the selected Drive folder. No operation exposes those bytes, a
+download URL, a chat attachment or a readable temporary handle.
+
+The helper supports personal `api-zoho-mail` and `api-lark` connections. It
+uses the selected message's attachment metadata and content APIs. Lark's
+metadata-only upload preparation checks edit access to the selected folder.
+The file upload uses `/drive/v1/files/upload_all`, parent type `explorer` and
+the exact folder token. The attachment must fit both Lark's 20 MiB single-file
+limit and the configured proxy request limit including multipart framing.
+The selected node must be online and support signed HTTP v2. The node loads its
+operator-managed credential from the service's slug slot and applies the local
+destination policy. The transfer uses the same logical node across replicas and
+reconnects.
+
+One durable intent per owner and provider resource serializes the external
+write. Its unique key includes the authorized Zoho regional API base, account,
+message and attachment IDs, and the authorized Lark API base and absolute
+folder token. Zoho folder ID addresses and re-authorizes the selected message;
+it does not define the duplicate key. A moved message must still pass fresh
+metadata verification at the selected folder. Regional hosts and different
+accounts/resources remain independent, even when numeric IDs coincide. Lark
+[defines each folder token as its unique identifier](https://open.larksuite.com/document/ukTMukTMukTM/uUDN04SN0QjL1QDN/files/guide/introduction);
+the relative `root` alias is refused. No profile lookup or extra profile OAuth
+permission is required. Provider behavior for moving a selected message is
+part of restricted live acceptance.
+
+Connection aliases, deletion/re-addition and credential epoch rotation do not
+create a second intent for the same proved resource. Every review still binds
+all seven selectors and both current credential bindings. Changing a pending
+selection rotates its confirmation. Concurrent aliases share the same unique
+resource mutex; an active attempt retains its exact reviewed connections and
+node, and cannot adopt another alias's approval. Successful and uncertain
+replays require fresh authorized source and destination metadata, including
+when confirming a duplicate or waiting for an active attempt. The server never
+returns a historical token merely from a transfer ID or an unproved route.
+
+Human approval waits retain a renewable preparing admission while the caller
+and active turn remain live. The three-minute dispatch lease begins only at
+the final direct HTTP send or signed node dispatch barrier, after request
+preparation and live authority checks. A proven failure, denial, expiry or
+credential-target refusal before a possible send expires that confirmation
+and permits a fresh owner review. Cancellation, Stop and live authority checks
+remain effective during waiting. A crash or failure after possible dispatch
+preserves uncertainty; it never permits blind resend. A successful
+acknowledgement stores the provider file token. A lost acknowledgement or
+interrupted dispatch with no durable provider identity reports `uncertain`.
+A filename match does not resolve it.
+
+The fixed Lark Upload All POST uses a fresh client with automatic retries,
+connection reuse and redirects disabled on both direct and signed-node paths.
+The backend retains its checked DNS, TLS and no-proxy destination policy. The
+node retains its existing local TLS trust and proxy configuration. Metadata
+reads, upload preparation and ordinary proxy clients keep their existing
+transport policies. Only a direct first-hop transport error classified as a
+connect failure proves that no upload body was sent and releases the
+confirmation. REST returns HTTP 503 with `error: "lark_transfer_unavailable"`,
+`error_code: 13500` and the fixed message "Lark Drive is temporarily unavailable.
+No file was uploaded. Review the transfer again before retrying." NyxBot returns
+a tool error with the same key and message; a fresh identical selection can
+obtain a new owner card. This temporary provider refusal contains no host, IP
+or transport detail and is excluded from internal proxy-fault accounting.
+Other transport failures, timeouts without that proof,
+disconnects after the body and uncertain provider responses keep the write
+fence. Node transport errors retain their existing conservative classification.
+
+Released installations have no older archive writer and require no rollout
+acknowledgement. An installation that ran an earlier unreleased draft stops
+and drains those draft writers before executing this resource-key protocol;
+older draft writers do not participate in its alias mutex. Matching historical
+rows without provider namespace proof refuse before provider access unless
+`ZOHO_LARK_TRANSFER_PRERELEASE_DRAINED=true` acknowledges that drain. The
+server then requires the exact historical selection and unchanged credential
+bindings plus fresh matching metadata to adopt a row. Unknown realms, changed
+historical bindings and duplicate legacy groups remain conflicts without an
+upload or receipt disclosure; acknowledgement does not select a winning token.
+The nonunique raw-resource lookup covers legacy `scope_key` rows in every state,
+including success, uncertainty and dispatching, across mailbox folders. Proven
+distinct modern realms coexist. The final wire guard also checks for matching
+ambiguous legacy history. Existing owner erasure and the metadata-only export
+projection apply to these internal resource identity fields.
+
 The Lark/Feishu `bitable_media_upload` operation has a separate live-chat
 capability. It appears in MCP `tools/list`, search and `nyx__call_tool` only for
 owner chat keys with `assistant:attachment-writes` enabled (default off). Both
@@ -257,6 +379,102 @@ and JSON-body paths do not need this option). Drive and Lark/Feishu overlays use
 file/document IDs or tokens, not multi-segment path parameters.
 
 The spec is fetched through a hardened path with DNS pinning, 5MB response size limit, redirect policy, and 60-second caching. Specs may be JSON or YAML: JSON is parsed first and behaves as before; any other body is read as a single YAML 1.2 document (`yes`/`no` stay strings, integer response codes become string keys, anchors, aliases and `<<` merge keys expand) and must be a mapping with an `openapi`, `swagger`, or `asyncapi` field, so text or HTML pages are never taken for a spec. Expanded YAML is bounded separately from the response size (1,000,000 nodes, 10 MiB of text, 64 levels of nesting), which rejects alias bombs. At most four YAML documents are parsed at once per server; a request that waits more than 10 seconds for a slot is answered with 429, while JSON specs never wait. Failures report `Spec was not valid JSON or YAML: <reason>`. The manual `POST /services/{id}/discover-endpoints` route uses the same parser.
+
+### Connector image publication
+
+The compiled LinkedIn connector exposes `publish_image_attachment` to live,
+non-guest owner chat keys on a SYSTEM `api-linkedin` catalog connection. It
+requires the published, unmodified hosted operation, a server-held connection
+credential and the trusted LinkedIn API destination. Custom services cannot
+opt in by naming an operation. A mounted instance specification retains its
+operations. When the instance mounts NyxID's hosted LinkedIn spec, the
+published catalog row supplies the image tool. Pausing that row removes the
+tool from chat discovery. An independently supplied operation with the same
+name keeps its own contract. Existing operations on independently
+managed provider media retain their contracts. A ready preview includes the
+draft ID and the authenticated original image. Status returns the draft receipt.
+The provider image ID stays private until creation has a usable post receipt.
+The chat operation is excluded from config, exact, background and ordinary
+external MCP execution.
+
+Use this tool in the originating NyxBot conversation. `preview` accepts a PNG
+or JPEG `attachment_id`, an `author` URN, the full literal caption and a
+UUID `request_id`. Use one request ID for retries of the same revision, including
+lost responses and pending processing. A deliberate new revision uses a new
+request ID. An edit also supplies the prior `draft_id`; replacing that draft
+expires its pending/allowed publication cards and contends with its dispatch
+barrier. Other drafts are independent. Reuse the original attachment when editing
+the caption. The request ID binds exact attachment identity, content, authority
+and contract; changing any requires a new revision. A cancelled revision stays
+cancelled on replay, and a deliberate new revision can reuse its content.
+
+Preparation applies the existing file-egress confirmation policy separately:
+Auto and Ask every time require a card; Full access retains its automatic
+receipt. It initializes, transfers and verifies readiness before returning a
+ready immutable `draft_id`. Chat normalizes `author` to the existing `company` wire field before binding the request. Stored draft contracts retain the same catalog generation. Status, cancellation and publication use the author bound to the draft. Image processing is polled for up to 12 reads with
+two-second intervals inside a 75-second preparation budget. Pending processing
+can resume with the same request ID or `status` without reuploading. A failed
+upload can retry before publication. The ready preview and the publication card
+show the exact author, full caption and authenticated original image;
+card metadata persists across reload. `cancel` closes an unsubmitted draft.
+`publish` supplies
+the same inputs and draft ID and always requires a one-use human decision in
+that chat, including Full access. An approval binds the exact connection,
+authority, page, caption, file identity and plaintext digest. A new payload or
+changed authority requires a new preview and approval. No cross-thread file
+handoff is implied by specialist delegation.
+
+The backend owns temporary upload URLs and never exposes them to model
+arguments or routine logs. For a personal profile, the LinkedIn adapter uses the selected member credential to register a feed-share image with `/v2/assets`, uploads the original bytes to the signed URL, and checks the registered asset ID and feed-share recipe. NyxID sends the signed upload without a bearer token. After confirmation, it creates a public image post through `/v2/ugcPosts` with the literal caption. A personal connection needs `w_member_social`; the profile URN uses the connected member’s `sub` from `get_profile`. A provider refusal to read back the UGC post leaves the creation receipt available for independent verification.
+
+For a company page, the LinkedIn adapter initializes an organization
+image and uploads original bytes to the exact HTTPS URL on the compiled LinkedIn
+recipient set with redirects disabled. The Images upload receives only the selected
+connection's OAuth bearer and the original MIME; proxy identity, delegation,
+catalog-default and caller headers are omitted. The adapter explicitly selects
+upload credential mode and required headers; no adapter inherits another's bearer
+policy. Readiness is checked again after publication approval.
+Only `AVAILABLE` for the selected organization permits post creation. Upload
+expiry limits byte transfer; it does not invalidate an already ready image.
+Provider calls reuse connection credential resolution, billing, audit and
+live egress fences. Publication has a durable dispatch barrier; a repeated
+approval cannot submit again. A timeout, lost response, missing receipt ID or
+process interruption after that barrier retains an unknown or unverified
+outcome. Creation status and a usable ID are persisted immediately on receipt of
+headers, without reading the unused create body. A 201 without a usable ID remains
+created but unverified. Proven pre-dispatch refusal can return to ready for a new
+human decision. `status` needs only a draft ID, can read back a known post ID after
+reconnect or attachment expiry, and never recreates the post. A stored digest of
+the adapter's wire caption supports verification without retaining another copy
+of the caption in the publication ledger. LinkedIn little-text characters are
+escaped to preserve the literal visible caption. A verified receipt matches author,
+caption, image and returned post identity (when present), and includes the
+validated `x-restli-id` post URN and derived feed link. Creation evidence and
+current readback status are separate facts, with creation, latest check and last
+verified timestamps. Error responses never derive a feed link. Known provider
+validation, authentication, unsupported method/media and throttling refusals are
+failed tool results. Timeouts, conflicts and 5xx create responses remain
+ambiguous and cannot be resent. A known creation remains successful when optional
+readback fails. Receipt replays and local cancellation release unused billing
+reservations; they cannot record a successful provider operation. Audit metadata
+distinguishes provider effects, the logical result and verification. Failure stages, fixed codes and HTTP status are reported without provider
+bodies, tokens, temporary URLs or arbitrary internal error strings.
+
+LinkedIn company publication uses a BYO connection with the organization's
+`w_organization_social` permission and the appropriate LinkedIn app approval.
+Post readback additionally requires `r_organization_social`; lack of that optional
+read permission preserves creation evidence and reports unverified status.
+NyxID's deliberately restricted first-party LinkedIn OAuth scope allowlist does
+not acquire these permissions. Existing member text and analytics contracts are
+preserved. The metadata-only ledger has unique request keys and owner/thread
+indexes, remains for the conversation lifetime to retain dispatch barriers, and
+is deleted with the conversation or owner erasure. It does not delete LinkedIn
+posts or uploaded images.
+
+The provider wire contract lives in `service-adapters::image_publication`;
+NyxID owns attachment authorization, immutable drafts, approval and dispatch
+persistence. A fixture adapter exercises reuse without another production
+connector.
 
 ### Rich catalog metadata
 
@@ -416,6 +634,115 @@ Two related requests remain separate follow-ups:
   quota contract. No such grant is added here; existing service and confirmation
   policies continue to apply. A pre-generated public image URL works without
   changing image-generation authority.
+
+## Reading Lark Base record attachments
+
+The hosted user OAuth catalogs `api-lark` and `api-feishu` publish
+`bitable_attachment_read`. A specialist with the operation selected on its
+connected account can read a Base document during a live turn, including a
+scheduled invocation. Select the reader's endpoint ID in the specialist's
+operation scope. Path input limits can restrict the Base, table, record and
+field. The connection's current Lark permissions also apply to each read.
+The operation downloads and extracts text without modifying records or files.
+Normal BYO OAuth onboarding retains the catalog's hosted OpenAPI URL. The
+reader binds to the genuine published stored operation and its durable ID and
+generation when that URL exactly matches the catalog's compiled Lark or Feishu
+member. Existing connections with no mounted spec also use the stored reader.
+Custom mounts, another hosted member, changed contracts and withdrawn operations
+cannot provide this managed capability; other mounted operations keep their
+ordinary discovery behavior. Every read rechecks the binding and the selected
+OAuth credential's owner and provider.
+
+Give the tool `app_token`, `table_id`, `record_id` and `field_id`. Omit
+`file_token` for a single attachment. For multiple attachments, supply the
+token of one file in that field. NyxID reads the field schema and record on
+each call, rechecks the stable field ID, name and attachment type after reading
+the record, verifies file membership, then uses the
+selected file's media token and provider permission context to download it
+through the same connection. NyxID accepts a bounded `bitablePerm` object
+from the provider's official media URL or the attachment's `extra` metadata.
+The permission context's `tableId` must match the selected table. A context
+containing `attachments` must include the selected field ID, record ID and
+file token; a context with only `tableId` and `rev` is also accepted. If both
+sources carry a permission context, they must agree. Ordinary reads can omit
+the context. An intervening field rename returns `FIELD_CHANGED` before media
+download; retry with the current field ID. A caller supplies fixed
+resource identifiers. The download uses the official host and path with
+redirects disabled.
+
+The result contains `file_name`, `mime_type`, `size` in bytes, untrusted
+document `text`, `page`, `total_pages`, `chunk`, `total_chunks`, `has_more`
+and `ocr_used: false`. Page and chunk are one-based and default to 1. On a
+PDF, read chunks in order through `total_chunks`, then advance to the next
+physical page and reset `chunk` to 1. DOCX and UTF-8 TXT use logical pages
+of up to 1,024 Unicode characters with a single chunk each. A PDF chunk
+has the same character bound. A page with unsupported encoding or malformed
+page content is unread as a whole; no prefix from that page is returned. Other
+physical pages remain readable, and `total_pages` includes unread pages. Hard
+size, text and parser-resource bounds apply to the document even when an earlier
+page is requested. The worker's declared standard-font fallback and positioned
+text rules are defined in the [document contract](chat/10-uploads.md#documents-and-untrusted-content).
+
+The reader returns the following primary error codes with sanitized messages;
+provider payloads, file contents and credentials are excluded:
+
+| Code | Trigger |
+| --- | --- |
+| `LARK_ATTACHMENT_GRANT_REQUIRED` | The live turn, selected operation scope, published catalog contract, connection or pinned user OAuth principal is absent, refused or changes during the read. |
+| `INVALID_ARGUMENTS` | Unknown or malformed arguments, invalid resource identifiers, or zero page/chunk numbers. |
+| `FILE_TOKEN_REQUIRED` | The selected field contains multiple attachments and `file_token` is omitted. |
+| `FIELD_NOT_ATTACHMENT` | The selected stable field ID is not an attachment field (type 17). |
+| `ATTACHMENT_NOT_IN_FIELD` | The selected record field is empty, absent or does not contain the requested file token. |
+| `FIELD_LIST_LIMIT_EXCEEDED` | The selected field is not found within five field-list pages of at most 100 items each. |
+| `FIELD_CHANGED` | Rechecking the stable field ID after reading the record resolves a different field name. A missing field or changed type uses `FIELD_NOT_FOUND` or `FIELD_NOT_ATTACHMENT`. |
+| `BASE_NOT_FOUND` | Lark reports WrongBaseToken (`1254003`) or BaseIdNotFound (`1254040`). |
+| `TABLE_NOT_FOUND` | Lark reports WrongTableId (`1254004`) or TableIdNotFound (`1254041`), or the field-list child returns an uncoded HTTP 404. |
+| `RECORD_NOT_FOUND` | Lark reports WrongRecordId (`1254006`) or RecordIdNotFound (`1254043`), or the record child returns an uncoded HTTP 404. |
+| `FIELD_NOT_FOUND` | Lark reports WrongFieldId (`1254009`) or a field-not-found code (`1254044`/`1254045`), or a completed field listing lacks the selected ID. |
+| `LARK_FORBIDDEN` | A child returns HTTP 401/403 or a recognized provider permission-denial code. |
+| `FILE_NOT_FOUND` | The media download returns HTTP 404. |
+| `LARK_UNAVAILABLE` | A provider request or response stream cannot complete. |
+| `LARK_INVALID_RESPONSE` | Metadata is malformed, oversized or inconsistent; a permission context or media URL is invalid; a download redirects, has an unrecognized provider error or its byte count differs from the reported size. |
+| `LARK_RATE_LIMITED` | A child returns HTTP 429 (including a non-JSON response) or provider code `1254290`. |
+| `UNSUPPORTED_MEDIA_TYPE` | The declared file format, filename, media response type or actual bytes do not identify a supported PDF, DOCX or UTF-8 TXT document. |
+| `FILE_TOO_LARGE` | Provider size, Content-Length or actual streamed download exceeds 20 MiB. |
+| `PAGE_LIMIT_EXCEEDED` | A PDF contains more than 200 physical pages. |
+| `TEXT_LIMIT_EXCEEDED` | Extraction exceeds one million Unicode characters, including decoded text on a page later classified as unread. |
+| `DOCUMENT_EXPANSION_LIMIT` | DOCX expansion exceeds 40 MiB or 1,000 entries, or a PDF page exceeds the Form depth, invocation, cumulative decoded-byte or flattened-operator bound in the document contract. |
+| `OCR_REQUIRED` | The requested PDF page contains painted content but no readable text layer. OCR is not run. |
+| `NO_TEXT_FOUND` | The requested page is blank or a supported text document contains no non-whitespace text. |
+| `TEXT_EXTRACTION_FAILED` | The document cannot be parsed, is encrypted, or the requested PDF page has unsupported encoding/content. |
+| `PAGE_OUT_OF_RANGE` | The requested physical/logical page or chunk does not exist. |
+| `TIMEOUT` | The 30-second call deadline or eight-second parser deadline expires. |
+
+Reads accept up to 20 MiB and 200 PDF pages, with at most one million
+extracted characters. The [document worker](chat/10-uploads.md#documents-and-untrusted-content)
+processes bytes through pipes. Only the requested slice returns from the
+worker. NyxID creates no chat upload, file, cached extraction or result
+handle for this operation. The call deadline is 30 seconds including child
+requests and worker admission. Parser work also has its own eight-second wall
+deadline. A continuation checks current Base contents and authority again.
+
+Startup catalog sync publishes this reader for `api-lark` and `api-feishu`.
+Complete the backend fleet upgrade before exposing or granting it. An older
+binary does not recognize the managed reader row: it lists it as an ordinary
+operation, including in `/mcp/config`, and forwards its reserved path to Lark,
+which returns 404. A mixed fleet therefore cannot provide consistent discovery
+or reads. Current binaries retain the full authority checks above.
+
+Rollback can retain the catalog rows and existing operation selections; on an
+older binary the reader appears as an ordinary reserved GET and returns 404.
+If an operator needs to suppress that stale discovery, the operator can remove
+only the stored `bitable_attachment_read` rows from `api-lark` and `api-feishu`
+through the catalog endpoint API with a human Admin session. Resolve each catalog
+ID with `GET /api/v1/services?include_inactive=true`, find its reader endpoint ID
+with `GET /api/v1/services/{service_id}/endpoints`, delete that row with
+`DELETE /api/v1/services/{service_id}/endpoints/{endpoint_id}`, and verify its
+absence. Preserve other operations and connections. Current-binary startup or
+catalog discovery/sync restores the seeded reader, so optional suppression
+requires checking for restored rows during the cutover. Reauthor the reader's
+operation selection only if its row was deleted and recreated with a new durable
+endpoint identity. This reader has no dedicated rollout flag.
 
 ## Managed Lark Base writes
 
@@ -759,6 +1086,14 @@ owner's UI; a restricted key seeing only the owner's Discovery #2 and #4 sees MC
 ranks 1 and 2, in the same relative order. Guest connected search/list includes
 only granted UserManaged/Platform connections and drops Internal catalog entries;
 native `nyxid` virtual tools retain their separate guest authorization.
+
+Large onboarding results use the native tools' completion contracts, not the
+length of a visible preview. Service result recovery follows
+[retained result parts](chat/08-nyxagent-engine.md#tool-images); pinned skill
+files use [source-bound reads and targeted pin verification](AGENT_SKILLS.md#packages-and-disclosure),
+and saved operation selections use [snapshot pagination](AGENT_OPERATION_SCOPES.md#native-discovery-pagination-2271).
+Recover read output without repeating completed setup writes; report source or
+saved configuration that remains unverified as incomplete.
 
 The minimal grouped GET and human-only scoped PUT/hidden DELETE are documented
 in [API.md](API.md#agent-discovery-order-per-service-group). Relay REST reads and

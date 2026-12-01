@@ -88,6 +88,68 @@ class ReaderTests(unittest.TestCase):
         self.assertNotIn("approval_required", json.dumps(result))
         self.assertNotIn("secret-canary", json.dumps(result))
 
+    def test_rfc3339_fractional_timestamps_preserve_monotonic_duration(self):
+        cases = [
+            ("2026-11-19T21:51:23.509329997Z", "2026-11-19T21:51:23.509329+00:00"),
+            ("2026-11-20T05:51:23.509329997+08:00", "2026-11-19T21:51:23.509329+00:00"),
+        ]
+        for digits in ["1", "12", "123", "1234", "12345", "123456", "1234567", "12345678"]:
+            for zone in ["Z", "+08:00"]:
+                hour = "21" if zone == "Z" else "13"
+                cases.append((f"2026-11-19T21:51:23.{digits}{zone}",
+                              f"2026-11-19T{hour}:51:23.{digits[:6].ljust(6, '0')}+00:00"))
+        for timestamp, expected in cases:
+            with self.subTest(timestamp=timestamp):
+                cleaned = trace.clean_record(record(timestamp=timestamp, duration_ms=4321))
+                self.assertEqual(cleaned["timestamp"], expected)
+                self.assertEqual(cleaned["duration_ms"], 4321)
+
+    def test_invalid_fractional_and_non_string_timestamps_are_rejected(self):
+        invalid = [None, 42, True, [], {},
+                   "2026-11-19T21:51:23.1234567890Z",
+                   "2026-11-19T21:51:23.1234567890+08:00",
+                   "2026-11-19T21:51:23.Z", "2026-11-19T21:51:23.xZ",
+                   "2026-11-19T21:51:23.12.3Z", "2026-11-19T21:51:23,123Z",
+                   "2026-11-19T21:51:23.123", "2026-11-19T21:51:23.123+08:00.1",
+                   "2026-11-19T21:51:23.123Z\n"]
+        for timestamp in invalid:
+            with self.subTest(timestamp=timestamp):
+                self.assertIsNone(trace.clean_record(record(timestamp=timestamp)))
+        missing = record()
+        del missing["timestamp"]
+        self.assertIsNone(trace.clean_record(missing))
+
+    def test_skill_preload_span_retains_duration_and_discards_content(self):
+        rows, invalid, truncated = read([
+            record(stage="skill_preload", body="secret-canary", path="secret-canary"),
+            record(stage="skill_preload", phase="end", outcome="completed", duration_ms=123,
+                   body="secret-canary", path="secret-canary"),
+        ])
+        self.assertEqual(invalid, 0)
+        self.assertFalse(truncated)
+        self.assertEqual(len(rows), 2)
+        result = trace.report(TURN, rows)
+        self.assertEqual(result["steps"][0]["stage"], "skill_preload")
+        self.assertEqual(result["steps"][0]["duration_ms"], 123)
+        self.assertFalse(result["steps"][0]["incomplete"])
+        self.assertNotIn("secret-canary", json.dumps(rows))
+        self.assertNotIn("secret-canary", json.dumps(result))
+
+    def test_counterpart_runtime_spans_remain_separate_from_model(self):
+        values = []
+        for index, stage in enumerate(["runtime_prepare", "runtime_start", "model"], 1):
+            common = dict(service="nyxagent", stage=stage, span_id=f"{index:016x}",
+                          body="secret-canary")
+            values.extend([record(**common), record(**common, phase="end",
+                           outcome="completed", duration_ms=index * 10)])
+        rows, invalid, _ = read(values)
+        self.assertEqual(invalid, 0)
+        result = trace.report(TURN, rows)
+        self.assertEqual([(s["stage"], s["duration_ms"]) for s in result["steps"]],
+                         [("runtime_prepare", 10), ("runtime_start", 20), ("model", 30)])
+        self.assertNotIn("secret-canary", json.dumps(rows))
+        self.assertNotIn("secret-canary", trace.render_text(result))
+
     def test_clock_skew_is_not_used_as_duration(self):
         rows, _, _ = read([record(timestamp="2026-11-07T01:00:01Z"), record(phase="end", outcome="completed", duration_ms=5)])
         result = trace.report(TURN, rows)

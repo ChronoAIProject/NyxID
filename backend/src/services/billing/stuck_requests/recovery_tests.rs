@@ -364,6 +364,8 @@ async fn mixed(f: &Fixture) -> String {
     issue_grants(
         &f.db,
         IssueCreditGrantInput {
+            allow_org_transfer: false,
+
             amount_credits: 1,
             target_kind: BillingTargetKind::SelectedUsers,
             target_user_ids: vec![f.owner.clone()],

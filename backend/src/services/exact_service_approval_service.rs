@@ -257,6 +257,7 @@ pub async fn create_request(
         approval_target.is_auto_connected,
         Some(&input.user_service_id),
         chat.as_ref(),
+        caller.api_key_id.as_deref(),
     )
     .await?;
     let pending = match outcome {
@@ -339,6 +340,8 @@ pub async fn create_request(
         pending.resolution.grant_scope.clone(),
     )
     .with_exact_service(binding);
+    operation.fresh_decision = pending.resolution.fresh_decision;
+    operation.caller_api_key_id = caller.api_key_id.clone();
     operation.org_policy = pending.resolution.policy_stamp();
     operation.assistant_group = super::org_group_service::approval_binding(
         &state.db,
@@ -1362,7 +1365,7 @@ async fn resolve_exact_catalog(
                     &service.service_id,
                     super::agent_operation_scope_service::mcp_catalog_id(service),
                     prepared.method().as_str(),
-                    &prepared.canonical_path()?,
+                    &prepared.operation_scope_path()?,
                 ),
             )
             .await?;
@@ -1739,6 +1742,7 @@ async fn approval_policy_is_live(
             Default::default(),
             Some(&resolution.service().service_id),
             request.assistant_group.as_ref().map(|g|g.actor_user_id.as_str()),
+            caller.api_key_id.as_deref(),
         )
         .await?,
         approval_service::ApprovalOutcome::NeedsApproval(pending)
@@ -2259,6 +2263,7 @@ mod tests {
             "exact-client",
             false,
             target.is_auto_connected,
+            None,
         )
         .await
         .unwrap();
@@ -2301,6 +2306,8 @@ mod tests {
         )
         .insert_one(
             crate::models::service_approval_config::ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
                 approvers: Default::default(),
                 id: uuid::Uuid::new_v4().to_string(),
                 user_id: actor_id.clone(),
@@ -2331,6 +2338,7 @@ mod tests {
             "exact-client",
             false,
             target.is_auto_connected,
+            None,
         )
         .await
         .unwrap();
@@ -2353,6 +2361,10 @@ mod tests {
             .map(|value| value.request_key.clone())
             .unwrap_or_else(|| format!("generic-{id}"));
         ApprovalRequest {
+            fresh_decision: false,
+            caller_api_key_id: None,
+            approval_protocol: None,
+            grant_expiry_days_snapshot: None,
             org_policy: None,
             activity_outcome: None,
             activity_execution: None,
@@ -2414,6 +2426,9 @@ mod tests {
             None,
             approval_service::ApprovalRequestOperation {
                 supervisor_write: None,
+                fresh_decision: false,
+                caller_api_key_id: None,
+                protocol: None,
                 org_policy: None,
                 connected_request_id: None,
                 connected_deadline: None,

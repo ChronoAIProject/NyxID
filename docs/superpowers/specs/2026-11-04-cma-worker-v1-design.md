@@ -49,6 +49,11 @@ The Agent lifecycle and older generic Sandbox command use different idempotency 
 
 Ordinary CMA REST/MCP admission and final dispatch bind the resolved catalog service ID and exact actual base URL to the catalog deployment. They allow stable differences between the connection's identity configuration and the catalog's identity configuration, including the three identity include flags. The request still uses the resolved connection's identity configuration, and applicable generic approval/execution checks continue to compare that connection with its live authority. The gateway pins the complete catalog fingerprint within each operation, and creation confirmation/recovery compare the persisted catalog snapshot with the live catalog. Native catalog-snapshot checks retain that complete fingerprint comparison. No identity defaults, production configuration or creation retry windows change.
 
+CMA classifies the once-decoded policy path and binds a parsed URL built from
+the actual admitted wire path and query. Immediately before the send, the guard
+compares the final request URL to that binding along with the method, body
+digest and applicable idempotency key. This also applies to read operations.
+
 Concrete and universal MCP calls retain the typed provider outcome through async submission tracking. `ProviderOutcomeUnknown` produces the existing `submission_uncertain` reason; a proven unreachable provider or pre-dispatch refusal retains `submission_failed`. The existing card renders uncertain submission as unconfirmed. This classification does not release a creation's slot, change its original key/body or authorize a new attempt.
 - `assistant_cma_agent_service` registers owner-authenticated observations and resolves exact local Agent references. It validates immutable parents/generations and exposes safe detail and Desktop capability projections. It does not choose, create, or delete an Agent itself.
 - `assistant_cma_tools` provides the native bridges. Its live grant/key/access-mode/input checks run at the actual gateway request boundary, including real paginated queries and attachment JSON.
@@ -200,15 +205,29 @@ The producer-owned execution boundary validates the full tagged control union.
 The controls snapshot does not invent pending approval IDs; approval identities
 come from bound Agent events.
 
+For answer deliverables, a specialist with the owner's CMA grant can select
+`GET /api/v1/agents/{id}/answers/{answer_id}/deliverables` and
+`GET /api/v1/agents/{id}/answers/{answer_id}/deliverables/{delivery_id}/download`
+from that document. Pass the completed answer's event ID as a parameter, such
+as `event:42`, and use the delivery ID returned by the list. In a live owner
+turn the file response becomes an encrypted attachment handle. A granted Drive
+media upload can consume the handle under its own operation and approval rules.
+Older replicas can refuse the colon-bearing request during a rolling upgrade.
+The operations use the existing grant, scope and attachment records.
+
 The three native tools are `nyxid__list_cma_resources`, `nyxid__cma_save_attachment`, and `nyxid__cma_guide`. Listing returns only created resources, preserves pagination and fresh creation-key behavior, and does not reserve/select resources. Attachment copying reads an original file from the current conversation, applies action policy and verifies the selected Agent. Its path is relative to CMA's `/home/` API root; it returns path, absolute_path, size and SHA256 without raw bytes. An identical existing file is idempotent; different content is not overwritten. These bridges exclude guests, shared/collaboration and organization contexts and require the live personal feature/grant authority.
 
-`nyxid__cma_guide` returns versioned local Markdown from `docs/assistant/CMA_WORKER_GUIDE.md` after the existing live-authority and eligibility checks. Its native discovery description names cloud environments, cloud assistants and shared desktops, including creating an assistant without running a task. It requires no Ornn installation/binding and performs no provider requests, resource queries/allocation or confirmation-card creation. Only CMA native tool descriptions point to the guide; general catalog operation descriptions do not name assistant-only tools. Detailed operation rules have one source in the guide. Models read instructions and current resources on demand; the generic turn runtime performs no CMA guidance or snapshot injection, and eligibility changes do not enter the stable instruction fingerprint.
+`nyxid__cma_guide` returns versioned local Markdown from `docs/assistant/CMA_WORKER_GUIDE.md` after the existing live-authority and eligibility checks. Its native discovery description covers short-video production from supplied images and captions, MP4 export, cloud environments, cloud assistants and shared desktops, including creating an assistant without running a task. It requires no Ornn installation/binding and performs no provider requests, resource queries/allocation or confirmation-card creation. Only CMA native tool descriptions point to the guide; general catalog operation descriptions do not name assistant-only tools. Detailed operation rules have one source in the guide. Models read instructions and current resources on demand; the generic turn runtime performs no CMA guidance or snapshot injection, and eligibility changes do not enter the stable instruction fingerprint.
 
 Observed external callbacks retain their existing `cma_operation` validation.
 
+Web chat video delivery uses the discovered CMA `GET /api/v1/agents/{id}/files/download`
+operation. The producer authenticates the selected Agent and returns its file bytes.
+NyxID validates and retains MP4 responses using [the private attachment contract](../../chat/10-uploads.md#cma-video-files).
+
 ## Frontend and Desktop transport
 
-The frontend routes are `/assistant/sandboxes`, `/assistant/sandboxes/$sandboxId`, and `/assistant/cma-agents/$agentId`. Agent links may include an exact `response` and `tab=desktop`. The page presents the assistant's conversation; a supplied response is a precise navigation target, not a reason to substitute the latest task. Sandboxes appear in the feature-gated sidebar/search alongside the existing Machines navigation.
+The frontend routes are `/assistant/sandboxes`, `/assistant/sandboxes/$sandboxId`, and `/assistant/cma-agents/$agentId`. Agent links may include an exact `response` and `tab=desktop`. The page presents the assistant's conversation; a supplied response is a precise navigation target, not a reason to substitute the latest task. NyxBot manages the environment as part of the task. The execution view links to its associated Environment. An explicit search for “Sandbox” or “Sandboxes” opens the feature-gated inventory for owner recovery, including when creation stopped before an Agent was available.
 
 Sandbox list/detail cover created-resource states, allocation status, nullable capacity/activity, local rename, stable-key lifecycle commands and retirement confirmation. External linking/claim UI and routes are removed. The removed billing disclaimer and fee cards are not shown. Sandbox pages contain no Agent management or Desktop controls and do not allocate resources on open.
 

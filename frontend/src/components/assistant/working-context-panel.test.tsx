@@ -8,7 +8,8 @@ const ID = "nyxa-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const context = {
   conversation_id: ID,
   agent_id: "agent-1",
-  binding_state: "reset",
+  binding_state: "bound",
+  session_input_chars: 12345,
   reset_reason: "turn_failed",
   active_turn_id: null,
   pending_actions: [],
@@ -49,6 +50,7 @@ describe("WorkingContextPanel", () => {
     expect(screen.getByText("Completed since then: mail__send")).toBeInTheDocument();
     expect(screen.getByText("Failed or interrupted: drive__upload")).toBeInTheDocument();
     expect(screen.getByText("Running now: None")).toBeInTheDocument();
+    expect(screen.getByText("12,345 characters of NyxID input in this session")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Manage memory notes" }));
     expect(onManageMemory).toHaveBeenCalledWith("agent-1");
   });
@@ -56,7 +58,7 @@ describe("WorkingContextPanel", () => {
   it("confirms a reset, then refreshes the transcript", async () => {
     const fetch = vi.fn()
       .mockResolvedValueOnce(json(context))
-      .mockResolvedValueOnce(json({ ...context, reset_reason: "user_reset", checkpoint: null }));
+      .mockResolvedValueOnce(json({ ...context, binding_state: "reset", reset_reason: "user_reset", checkpoint: null, session_input_chars: 0 }));
     vi.stubGlobal("fetch", fetch);
     const onReset = vi.fn();
     renderPanel({ onReset });
@@ -67,7 +69,15 @@ describe("WorkingContextPanel", () => {
     await waitFor(() => expect(onReset).toHaveBeenCalledOnce());
     expect(String(fetch.mock.calls[1]?.[0])).toContain(`/conversations/${ID}/context/reset`);
     expect(await screen.findByText("Goal: No goal recorded")).toBeInTheDocument();
+    expect(screen.getByText("0 characters of NyxID input in this session")).toBeInTheDocument();
     expect(screen.getByText("Last reset: You reset the working context.")).toBeInTheDocument();
+  });
+
+  it("shows an unavailable length for an older session", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ ...context, session_input_chars: undefined })));
+    renderPanel();
+    fireEvent.click(screen.getByText("Working context"));
+    expect(await screen.findByText("Session input length unavailable")).toBeInTheDocument();
   });
 
   it("shows a reset failure instead of failing silently", async () => {

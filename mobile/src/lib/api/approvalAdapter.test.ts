@@ -167,3 +167,8 @@ test("owner-chat destination survives the mobile adapter and only live pending r
   }
   assert.equal(getChallengeActionState(mapBackendRequestToChallenge({...fixture, expires_at: "2099-01-01"})).canDecide, true);
 });
+
+test("the adapter preserves the request's frozen policy duration", () => {
+  const detail=mapBackendRequestToChallenge({...fixture,grant_expiry_days:2});
+  assert.equal(detail.grant_expiry_days,2);
+});

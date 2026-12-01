@@ -146,6 +146,7 @@ describe("feature flag catalog", () => {
       SKILL_PIN_DISABLE: "assistant:skill-pin-disable",
       SKILL_RUNS: "assistant:skill-runs",
       ORG_AGENTS: "assistant:org-agents",
+      ORG_CREDIT_FUNDING: "experimental:org-credit-funding",
       SHARED_AGENTS: "assistant:shared-agents",
       ASSISTANT_NOTIFICATIONS: "assistant:notifications",
       ASSISTANT_AVATARS: "assistant:avatars",

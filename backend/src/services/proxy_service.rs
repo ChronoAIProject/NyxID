@@ -4912,6 +4912,18 @@ async fn return_or_follow_same_origin(
     Ok(response)
 }
 
+async fn begin_fixed_transfer_dispatch(
+    guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
+) -> Result<(), ForwardRequestError> {
+    if let Some(guard) = guard {
+        guard
+            .begin_zoho_lark_dispatch()
+            .await
+            .map_err(ForwardRequestError::PreDispatchRejected)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_request_with_egress_guard_inner(
     redirects: Redirects,
@@ -4934,6 +4946,12 @@ async fn forward_request_with_egress_guard_inner(
     dispatch_caller: Option<&super::service_dispatch_registry::DispatchCaller<'_>>,
     catalog_route: Option<&super::lark_attachment_tool::routing::BotRoute>,
 ) -> Result<reqwest::Response, ForwardRequestError> {
+    let fixed_upload = egress_guard.is_some_and(|guard| guard.is_zoho_lark_upload());
+    let redirects = if fixed_upload {
+        Redirects::Return
+    } else {
+        redirects
+    };
     let mut operation = crate::turn_trace::Operation::start(
         crate::turn_trace::TurnContext::current(),
         crate::turn_trace::Stage::ProxyHeaders,
@@ -5012,7 +5030,9 @@ async fn forward_request_with_egress_guard_inner(
         ForwardRequestError::PreDispatchRejected(failure.into())
     })?;
     let clients = target.http_clients(&url, method.as_str(), path, false).map_err(ForwardRequestError::PreDispatchRejected)?;
-    let client = if super::credential_verification::checking() {
+    let client = if fixed_upload {
+        clients.single_attempt()?
+    } else if super::credential_verification::checking() {
         clients.verification()?
     } else {
         clients.ordinary()?
@@ -5417,6 +5437,7 @@ async fn forward_request_with_egress_guard_inner(
     if let Some(context) = &target.execution_request {
         context.native_dispatched();
     }
+    begin_fixed_transfer_dispatch(egress_guard).await?;
     let follow = guest_guard.is_none() && dispatch_guard.is_none() && resource_proof.is_none()
         && target.execution_permission.is_none()
         && !egress_guard.is_some_and(|g| g.has_supervisor()) && redirects == Redirects::SameOrigin

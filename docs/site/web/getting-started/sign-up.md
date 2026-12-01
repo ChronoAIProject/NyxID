@@ -1,25 +1,18 @@
 ---
 title: Sign up & sign in
-description: Create a NyxID account with an invite code, sign in via SSO or email, and find Assistant and Studio.
+description: Create a NyxID account with Google, GitHub, or Apple, and find Assistant and Studio.
 ---
 
-NyxID is available as a hosted service at `https://nyx.chrono-ai.fun` (no setup required) or self-hosted via Docker. This page covers the hosted path. For self-host, bring up the stack first — see the self-host setup guide — then come back here; the sign-in and workspace sections apply identically.
+NyxID is available as a hosted service at `https://nyx.chrono-ai.fun` (no setup required) or self-hosted via Docker. This page covers the hosted path. For self-host, bring up the stack first — see the self-host setup guide — then use the sign-in methods your administrator enabled.
 
 ## Create an account
 
-Early access to the hosted instance requires an invite code.
+Hosted sign-up is open. You can register without an invite code.
 
-1. Open **[nyx.chrono-ai.fun/register](https://nyx.chrono-ai.fun/register)** in a new tab.
-2. Enter invite code: `NYX-FGNY85AF`
-3. Sign in with **Google**, **GitHub**, or **Apple** — or create an account with an email address and password.
+1. Open the [hosted registration page](https://nyx.chrono-ai.fun/register).
+2. Choose **Google**, **GitHub**, or **Apple** and sign in with that provider.
 
-:::note
-Social sign-in (Google / GitHub / Apple) is the fastest path. Password-based registration requires email verification before you can proceed.
-:::
-
-:::tip
-If you're on a self-hosted instance that was started with `AUTO_VERIFY_EMAIL=true` (the recommended dev default), email verification is skipped automatically.
-:::
+On a self-hosted instance, enter an invite code if prompted. If the instance offers email and password registration, follow its email verification instructions.
 
 ## Sign in
 
@@ -27,7 +20,7 @@ Return visits: open **[nyx.chrono-ai.fun](https://nyx.chrono-ai.fun)** and use t
 
 ### Forgot password
 
-On the login page, click **Forgot password**. NyxID sends a reset link to your registered email address. The link is single-use and expires after 1 hour.
+For a hosted account, reset your password with the provider you used to sign in. On instances with email and password sign-in enabled, click **Forgot password** on the NyxID login page. NyxID sends a reset link to your registered email address. The link is single-use and expires after 1 hour.
 
 ## Assistant and Studio at a glance
 

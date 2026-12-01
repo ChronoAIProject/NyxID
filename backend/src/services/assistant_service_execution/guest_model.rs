@@ -143,14 +143,15 @@ pub(super) async fn require(
     else {
         return refuse(db, chat, Reason::AgentUnavailable).await;
     };
-    if let Some(bound) = crate::services::assistant_guest_model_setup::recorded_route(
+    let setup_route = crate::services::assistant_guest_model_setup::recorded_route(
         db,
         &chat.user_id,
         &chat.agent_id,
         &row.model,
     )
-    .await?
-        && bound == route(db, chat, &row.model, connection, target, operation).await?
+    .await?;
+    if let Some(bound) = &setup_route
+        && *bound == route(db, chat, &row.model, connection, target, operation).await?
     {
         return Ok(());
     }
@@ -172,12 +173,12 @@ pub(super) async fn require(
         }
         return refuse(db, chat, Reason::RouteMismatch).await;
     }
-    match super::guest_model_defaults::matches(db, chat, &row.model, connection, target, operation)
-        .await?
-    {
-        None => Ok(()),
-        Some(reason) => refuse(db, chat, reason).await,
-    }
+    let reason = if setup_route.is_some() {
+        Reason::RouteMismatch
+    } else {
+        Reason::OwnerSetupRequired
+    };
+    refuse(db, chat, reason).await
 }
 
 /// Only normal owner model admission establishes a route. Each thread retains

@@ -1,13 +1,18 @@
 import { parseAutomationSearch } from "@/lib/automation-search";
 
+export type MachineDetailSection = "overview" | "access" | "activity" | "settings";
+
 export function parseMachinesSearch(search: Record<string, unknown>): {
   tab?: "logins";
   machine?: string;
   operation?: string;
   confirmation?: string;
+  section?: MachineDetailSection;
 } {
   return {
     tab: search.tab === "logins" ? ("logins" as const) : undefined,
+    ...((search.section === "access" || search.section === "activity" || search.section === "settings")
+      ? { section: search.section } : {}),
     ...(typeof search.machine === "string" &&
     /^[a-zA-Z0-9-]{1,128}$/.test(search.machine)
       ? { machine: search.machine }

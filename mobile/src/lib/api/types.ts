@@ -4,6 +4,7 @@ export type ApprovalDecisionChannel = "web" | "telegram" | "mobile";
 
 export type ChallengeItem = {
   decision_destination?: "originating_owner_chat" | null;
+  grant_expiry_days?: number | null;
   id: string;
   title: string;
   action: string;

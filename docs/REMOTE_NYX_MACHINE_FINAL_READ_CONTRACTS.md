@@ -1,5 +1,7 @@
 # Remote Machine source recovery and owner read contracts
 
+For the steps owners follow in the web app to create a hosted machine, configure agent access and verify a browser task, see the [Machines owner guide](MACHINE_NODES.md#owner-guide-for-the-machines-workspace).
+
 ## Backend Kubernetes credentials (2026-10-15 scoped goal and acceptance)
 
 Add explicitly selected Google metadata access-token authentication for trusted
@@ -49,7 +51,7 @@ The sole rollout key is `experimental:remote-machines`, default **false** in pro
 
 | Operation | Flag requirement | Existing authority and safety |
 |---|---|---|
-| Hosted setup fourth choice/list create entry; direct hosted form | Current authenticated person's flag ON; absent/loading/OFF fail closed | Keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
+| Managed by NyxID option in Add a machine and direct hosted form | Current authenticated person's flag ON; absent/loading/OFF fail closed | Keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
 | `POST /api/v1/remote-machine-quotes`, `POST /api/v1/remote-machines` | Personal actor ON before quote/funding/resource effects, including retries | First-party human, personal-owner and existing profile/consent/idempotency checks remain |
 | User Resume or Rekey, dedicated and generic action routes | Personal actor ON before platform, replay, funding or outbox effects | Rekey can restore a paused runtime, so it shares this admission gate; re-enabling preserves exact replay |
 | Runtime-rate stage/resync/retire writes | Personal actor ON after first-party human and platform-admin checks | Ordinary users, operators, external/delegated callers and API keys gain no write permission |
@@ -62,6 +64,14 @@ Flag denial uses the existing `forbidden` error (HTTP 403, numeric code 1002), w
 Admission is checked narrowly at HTTP boundaries using one service helper. Do not gate the whole Remote Machine router, shared owner eligibility, or background services. Open create/resume dialogs must close or become ineligible when the flag, authenticated actor or auth readiness changes; quote/create/resume/rekey dispatch checks current eligibility and the actor against the captured intent owner. There is no hosted rekey button today; the existing rekey mutation hook enforces this gate.
 
 Local acceptance requires real mounted API tests with signed authentication, persisted flags and a new disposable transaction-capable MongoDB 8 replica set. Positive fixtures explicitly opt in; no registry test-default-on and no generic 4xx substitute for exact denial/profile validation. Cover absent/OFF/ON ordinary/admin users, personal isolation, rate-write role/auth boundaries, zero effects/provider calls on denial, successful free/paid admission, and OFF-after-establishment ongoing safety. Frontend component/hook and browser tests use disclosed HTTP doubles and do not establish backend enforcement. Local validation coverage and pending environment acceptance are summarized in the [MVP acceptance checklist](REMOTE_NYX_MACHINE_MVP_PLAN.md#本地验证与环境验收).
+
+## Pending create recovery
+
+The provisioning deadline is 15 minutes from acceptance, including time spent waiting for the first delivery. An earlier saved deadline wins. The local safety worker checks every ten seconds independently of cluster connectivity. An overdue operation fails on its next safety pass, including after a service outage. Under load the worker visits machines in bounded batches. An owner’s operation-detail read at or after the deadline also commits the due safety pause before returning the create result, without waiting for the batch cursor or contacting Kubernetes. Explicit provider quota or capacity refusals end the create immediately. A missing object, an unreadable response, or a pending Pod alone supplies no such reason.
+
+The manager admits up to ten evidence checks on the original create, normally a minute apart. A check has the existing 45-second observation budget. Retry advances the next check for the displayed attempt count. Repeated clicks, a lost reply and concurrent managers share the same operation, machine, sandbox name, generation, dispatch journal and runtime contract. Retry cannot extend the deadline or replenish the budget. Older workers' recorded retries count toward the limit. A confirmed Ready machine completes normally.
+
+Cancel ends a pending create through the existing safety pause. Timeout, exhaustion and refusal use the same stop and accounting fences. The create has a terminal result while stopping and accounting can continue independently. The owner retains the workspace and can review Resume after pause is confirmed. A pending submission, slot or charge retains its existing evidence requirements.
 
 ## Controlled profile and runtime rate contract (2026-10-15)
 
@@ -83,7 +93,7 @@ Restore `cli/Dockerfile.machine` byte-for-byte to this branch's HEAD. Move its h
 
 ## Single current full Machine contract (2026-10-15; written before implementation)
 
-The undeployed development variants have no compatibility or migration path. The sole profile is `remote-machine`, product policy `remote-machine-mvp`, individual data policy `remote-machine-data`, and account deletion policy `machine-data-provider-revocation-v2`. Fixed resources remain 2 vCPU, 2 GiB RAM and a 20 GiB persistent `/workspace`. Temporary capacity is undeclared (`ephemeral_gib: null`), never zero or a historical numeric allocation. Commands/Files default on; Browser/Computer are optional, with Computer requiring Browser.
+The undeployed development variants have no compatibility or migration path. The sole profile is `remote-machine`, product policy `remote-machine-mvp`, individual data policy `remote-machine-data`, and account deletion policy `machine-data-provider-revocation-v2`. Fixed resources remain 2 vCPU, 2 GiB RAM and a 20 GiB persistent `/workspace`. Temporary capacity is undeclared (`ephemeral_gib: null`), never zero or a historical numeric allocation. The API defaults to Commands and Files when the request omits capabilities. The web form explicitly selects Browser for a new machine. Computer requires Browser.
 
 The single Sandbox shape omits both ephemeral-storage request/limit keys and home/tmp disk emptyDir sizeLimit keys. Protected identity Memory/token volumes, permissions, CPU/RAM/PVC, network constraints, optional RuntimeClass and exact immutable owner/Machine/workspace identity remain. CREATE requires the currently approved image; UPDATE retains the exact admitted image. A current Machine saved with image A must still quote, replay, resume and rekey using A after deployment changes to B. Missing prior-object evidence cannot authorize old-digest recreation or implicit upgrades. Temporary quota demand remains unknown, separately from create versus retained-PVC resume demand.
 
@@ -180,7 +190,7 @@ The UI displays telemetry source, timestamps, components, missing reasons and in
 
 ## Hosted creation and full-image read contract (revision5)
 
-The single hosted form lives under `/assistant/machines/new`, the fourth option after This computer, Remote VM and Docker. Personal ownership is derived from the authenticated current person. Name uses existing Machine validation and is display metadata, independent of stable Node/Machine UUID and technical Sandbox name. Commands/Files default on; Browser/Computer default off. At least one capability is selected; Computer requires Browser. Optional specialist defaults to none. Name, normalized capabilities and specialist selection survive free/paid quote and retry and are bound into creation idempotency.
+The single hosted form lives under `/assistant/machines/new`, the fourth option after This computer, Remote VM and Docker. Personal ownership is derived from the authenticated current person. Name uses existing Machine validation and is display metadata, independent of stable Node/Machine UUID and technical Sandbox name. A fresh web form selects Browser only. The owner can enable Commands, Files or Computer during creation. At least one capability is required, and Computer requires Browser. Optional specialist defaults to none. Name, normalized capabilities and specialist selection survive free/paid quote and retry and are bound into creation idempotency.
 
 The `remote-machine` profile describes the full Machine resource contract, not a capability grant. The separate immutable `capabilities` array drives bootstrap, Node configuration and exact live capability matching, including Browser-only and Browser/Computer configurations.
 
@@ -202,7 +212,7 @@ Policy/setup describes the shared full Machine image and separates installed com
 
 `remote_machine_configuration` applies the selected personal specialist only after the Machine becomes Ready. The existing transactional grant service retains its feature-flag defaults: the capability editor starts new grants disabled, while the legacy path snapshots the permitted Machine capabilities. The durable `pending` assignment retries separately from runtime readiness; `assigned` is never re-applied after a later user revocation. Management reads check the live assignment and report `permissions_required` rather than interpreting the original assignment as current permission. A destroyed or inaccessible specialist yields the fixed `specialist_assignment_unavailable` category and does not expose internal errors.
 
-Current accepted create requests compare the complete normalized intent, including default name, Commands/Files capabilities and no specialist. Changed choices conflict in both outage preflight and transactional creation; no replay changes a reserved Machine or quote.
+Accepted create requests compare the complete normalized intent. New web submissions explicitly select Browser by default. Requests that omit capabilities, including historical retries, use the established Commands/Files default. Both use the default name and an empty specialist assignment when those fields are omitted. Changed choices conflict in both outage preflight and transactional creation; no replay changes a reserved Machine or quote.
 
 The final hosted image is `cli/Dockerfile.machine-hosted`, containing the complete Machine build and pinned Heca/CMA tools while sharing desktop/browser/cua resources and startup. The ordinary Dockerfile and entrypoint retain their original contents. Hosted startup uses `hosted-entrypoint.sh`. NyxID CLI, Node subcommands, gh and Chromium require attributable executable/version checks. Installation, process startup, authorized operation and functional regression are separate claims. Full-image tests use exactly 2 CPU/2 GiB RAM; Docker workspace and temporary-storage enforcement must be described as actually configured, not inferred from directory names. Kubernetes 20 GiB PVC and environment-managed temporary-storage semantics remain selected-cluster acceptance where unavailable locally. Workspace persists through pause/resume; HOME/tmp and default browser profile/download directories are temporary. All descendants follow managed Node/Pod stop and expiry. No automatic upgrades or extra Agent Server.
 

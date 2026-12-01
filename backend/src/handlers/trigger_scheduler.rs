@@ -115,6 +115,9 @@ fn recheck_at(run: &TriggerRun, job: &Document) -> chrono::DateTime<Utc> {
 }
 
 async fn run_job_once(state: &AppState, job: &Document) -> AppResult<()> {
+    if job.get_str("kind").ok() == Some(crate::services::assistant_group_task::JOB_KIND) {
+        return Box::pin(super::assistant_group_task_worker::run(state, job)).await;
+    }
     if job.get_str("kind").ok() == Some("pause_notice") {
         return deliver_pause_notice(state, job).await;
     }

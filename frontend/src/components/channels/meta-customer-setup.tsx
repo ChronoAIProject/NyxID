@@ -1,3 +1,4 @@
+import { isGuestSetupPending } from "@/schemas/assistant-nyxagent";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { OrgSpecialistChannelSettings } from "@/components/assistant/org-specialist-channel-settings";
 import { useState } from "react";
@@ -198,7 +199,9 @@ function CustomerSetupForm({ botId, orgId }: SetupProps) {
               ? t(
                   "Guest model is ready. Review the specialist's guest tool grants before continuing.",
                 )
-              : readiness.guest_readiness.fix ||
+              : isGuestSetupPending(readiness.guest_readiness)
+                ? t("Setup starts automatically when the first visitor sends a message.")
+                : readiness.guest_readiness.fix ||
                 t(
                   "Guest model setup is pending. Check the specialist's Model and Grants settings, then retry.",
                 )}

@@ -1416,6 +1416,27 @@ pub enum ServicePreferenceCommands {
     },
 }
 
+#[derive(clap::Args, Debug, serde::Serialize)]
+pub struct ArchiveZohoSelection {
+    /// Personal Zoho Mail service ID from nyxid keys
+    #[arg(long)]
+    pub source_connection_id: String,
+    #[arg(long)]
+    pub account_id: String,
+    #[arg(long)]
+    pub folder_id: String,
+    #[arg(long)]
+    pub message_id: String,
+    #[arg(long)]
+    pub attachment_id: String,
+    /// Personal Lark service ID from nyxid keys
+    #[arg(long)]
+    pub destination_connection_id: String,
+    /// Exact Lark Drive folder token
+    #[arg(long)]
+    pub destination_folder_token: String,
+}
+
 #[derive(Subcommand)]
 // The `Add` variant has accreted a lot of flags as catalog adds have
 // gained capabilities (org targeting, OpenAPI spec URL, WS frame
@@ -1428,6 +1449,13 @@ pub enum ServicePreferenceCommands {
 // not load-bearing — accept the lint here.
 #[allow(clippy::large_enum_variant)]
 pub enum ServiceCommands {
+    /// Archive one Zoho Mail attachment in a Lark Drive folder after reviewing both resources
+    ArchiveZohoAttachment {
+        #[command(flatten)]
+        selection: ArchiveZohoSelection,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
     /// Set per-service agent order (enforced for NyxBot, advisory for other clients)
     Preference {
         #[command(subcommand)]
@@ -2261,6 +2289,58 @@ impl BillingUsagePeriodArg {
 
 #[derive(Subcommand)]
 pub enum BillingCommands {
+    /// Preview your eligible personal contributions
+    TransferSources {
+        #[arg(long)]
+        org: String,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Contribute existing personal credits to an organization
+    Transfer {
+        #[arg(long)]
+        to_org: String,
+        #[arg(long, value_parser = ["grant", "wallet"])]
+        source: String,
+        #[arg(long)]
+        grant_id: Option<String>,
+        #[arg(long)]
+        amount: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Read a contribution receipt, including pending recovery status
+    TransferShow {
+        id: String,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// List contribution receipts
+    Transfers {
+        #[arg(long)]
+        owner_id: Option<String>,
+        #[arg(long, requires = "owner_id")]
+        mine_only: bool,
+        #[arg(long, default_value = "30d", value_parser = ["24h", "7d", "30d", "90d", "all"])]
+        period: String,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        #[arg(long, default_value_t = 20)]
+        per_page: u32,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Manage bounded personal sponsorship
+    FundingLink {
+        #[command(subcommand)]
+        command: FundingLinkCommands,
+    },
     /// Inspect self-scoped managed execution metadata
     Executions {
         #[command(subcommand)]
@@ -2280,8 +2360,31 @@ pub enum BillingCommands {
     /// Show billing usage and estimated cost
     Usage {
         /// Usage period
-        #[arg(long, value_enum, default_value = "30d")]
+        #[arg(long, value_enum, conflicts_with = "from")]
         period: Option<BillingUsagePeriodArg>,
+        /// Inclusive RFC3339 start
+        #[arg(long, requires = "to")]
+        from: Option<String>,
+        /// Exclusive RFC3339 end (maximum window of 31 days)
+        #[arg(long, requires = "from")]
+        to: Option<String>,
+        /// Comma-separated day, conversation, agent, trigger or turn
+        #[arg(long)]
+        group_by: Option<String>,
+        /// Organization billing owner (requires org admin)
+        #[arg(long)]
+        owner_id: Option<String>,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Export completed chat turns and scheduled run outcomes as JSON
+    WorkExport {
+        /// Inclusive RFC3339 start
+        #[arg(long)]
+        from: chrono::DateTime<chrono::Utc>,
+        /// Exclusive RFC3339 end (defaults to seven days after the start)
+        #[arg(long)]
+        to: Option<chrono::DateTime<chrono::Utc>>,
         #[command(flatten)]
         auth: AuthArgs,
     },
@@ -2661,7 +2764,7 @@ pub enum OrgMemberCommands {
         #[command(flatten)]
         auth: AuthArgs,
     },
-    /// Add a member directly by user ID (admin only). Prefer `org invite create`.
+    /// Invite a person by user ID. Membership starts when they accept.
     Add {
         /// Org ID
         org_id: String,
@@ -4807,6 +4910,17 @@ pub enum NodeCredentialCommands {
         /// Inline secret value (skips interactive prompt; NOT recommended)
         #[arg(long, hide = true)]
         value: Option<String>,
+    },
+    /// Replace the destinations approved locally for this service
+    Rebind {
+        /// Select a node-key SSH credential by principal
+        #[arg(long)]
+        principal: Option<String>,
+        #[arg(long)]
+        service: String,
+        /// Allowed base URL, including an optional path prefix (repeatable)
+        #[arg(long, required = true)]
+        url: Vec<String>,
     },
     /// Change a node-managed service's endpoint using your owner login, preserving its secret
     SetUrl {

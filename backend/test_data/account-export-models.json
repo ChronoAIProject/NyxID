@@ -755,6 +755,25 @@
   ],
   "assistant_group_messages": [
     {
+      "owner_task_source": true,
+      "task_proposal": {
+        "id": "fixture-proposal",
+        "intent_digest": "private-deduplication-digest",
+        "contract": {
+          "assignee_agent_ids": ["fixture-assignee"],
+          "reviewer_agent_id": "fixture-reviewer",
+          "deliverables": ["Complete deliverable"],
+          "completion_criteria": "Independent review",
+          "due_at": {"$date": {"$numberLong": "1700000000000"}},
+          "timezone": "UTC"
+        },
+        "assignees": [{"id": "fixture-assignee", "name": "Writer"}],
+        "reviewer": {"id": "fixture-reviewer", "name": "Reviewer"},
+        "status": "approved",
+        "task_id": "fixture-task",
+        "created_at": {"$date": {"$numberLong": "1700000000000"}},
+        "decided_at": {"$date": {"$numberLong": "1700000000000"}}
+      },
       "author_user_id": "fixture-value",
       "_id": "fixture-value",
       "group_id": "fixture-value",
@@ -787,6 +806,63 @@
       "pending_agent_ids": [],
       "hops_remaining": 1,
       "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
+  "assistant_group_tasks": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "group_id": "fixture-value",
+      "coordinator_agent_id": "fixture-value",
+      "reviewer_agent_id": "fixture-value",
+      "completion_criteria": "fixture-value",
+      "source_message_id": "fixture-value",
+      "review_message_id": "fixture-value",
+      "terminal_message_id": "fixture-value",
+      "create_digest": "fixture-value",
+      "assignees": [
+        {
+          "agent_id": "fixture-specialist",
+          "delivery_message_id": "fixture-receipt"
+        }
+      ],
+      "committed_receipts": [
+        {
+          "agent_id": "fixture-specialist",
+          "api_key_id": "fixture-key",
+          "binding": {
+            "thread_id": "fixture-thread",
+            "turn_id": "fixture-turn"
+          },
+          "request_digest": "fixture-digest",
+          "message_id": "fixture-receipt"
+        }
+      ],
+      "deliverables": [
+        "fixture deliverable"
+      ],
+      "timezone": "UTC",
+      "status": "completed",
+      "terminal_actor": "reviewer",
+      "deadline_checked_at": {"$date": {"$numberLong": "1700000000000"}},
+      "deadline_disposition": "coordinator_admitted",
+      "round": 1,
+      "deadline_revision": 1,
+      "due_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "updated_at": {
         "$date": {
           "$numberLong": "1700000000000"
         }
@@ -2014,6 +2090,45 @@
         }
       },
       "updated_by": "fixture-value"
+    }
+  ],
+  "image_publications": [
+    {
+      "_id": "fixture-value",
+      "key": "fixture-value",
+      "user_id": "fixture-value",
+      "conversation_id": "fixture-value",
+      "connection_id": "fixture-value",
+      "authority": "fixture-value",
+      "contract": "fixture-value",
+      "company": "fixture-value",
+      "caption_sha256": "fixture-value",
+      "wire_caption_sha256": "fixture-value",
+      "attempt": "fixture-value",
+      "lease_until": {
+        "$date": {
+          "$numberLong": "1700000090000"
+        }
+      },
+      "attachment_id": "fixture-value",
+      "content_sha256": "fixture-value",
+      "metadata_identity": "fixture-value",
+      "state": "fixture-value",
+      "image": "fixture-value",
+      "post": "fixture-value",
+      "stage": "fixture-value",
+      "verification": "fixture-value",
+      "http_status": 201,
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "updated_at": {
+        "$date": {
+          "$numberLong": "1700000001000"
+        }
+      }
     }
   ],
   "invite_codes": [
@@ -4992,6 +5107,95 @@
             "$numberLong": "1700000000000"
           }
         }
+      }
+    }
+  ],
+  "zoho_lark_transfers": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "scope_key": "fixture-value",
+      "scope": {
+        "source_connection_id": "fixture-value",
+        "account_id": "fixture-value",
+        "folder_id": "fixture-value",
+        "message_id": "fixture-value",
+        "attachment_id": "fixture-value",
+        "destination_connection_id": "fixture-value",
+        "destination_folder_token": "fixture-value"
+      },
+      "review": {
+        "filename": "fixture.pdf",
+        "size": 1,
+        "source_binding": "fixture-value",
+        "destination_binding": "fixture-value"
+      },
+      "confirmation": "fixture-value",
+      "state": "succeeded",
+      "attempt": "fixture-value",
+      "file_token": "fixture-value",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "updated_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "deadline_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    },
+    {
+      "_id": "00000000-0000-4000-8000-000000000001",
+      "user_id": "fixture-value",
+      "scope_key": "223d8443ef0e29701212947af47a4b7236c2834e27cbc14a0b4d5dcb3a11c0c7",
+      "scope": {
+        "source_connection_id": "fixture-value",
+        "account_id": "101",
+        "folder_id": "202",
+        "message_id": "303",
+        "attachment_id": "404",
+        "destination_connection_id": "fixture-value",
+        "destination_folder_token": "fldcnSyntheticArchive"
+      },
+      "review": {
+        "filename": "synthetic-archive.bin",
+        "size": 1,
+        "source_binding": "synthetic-source-binding",
+        "destination_binding": "synthetic-destination-binding"
+      },
+      "confirmation": "fixture-value",
+      "state": "succeeded",
+      "attempt": "fixture-value",
+      "file_token": "synthetic-file-token",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "updated_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "deadline_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "resource_key": "223d8443ef0e29701212947af47a4b7236c2834e27cbc14a0b4d5dcb3a11c0c7",
+      "resource_identity": {
+        "source_namespace": "https://mail.zoho.eu/api",
+        "destination_namespace": "https://open.larksuite.com/open-apis",
+        "account_id": "101",
+        "message_id": "303",
+        "attachment_id": "404",
+        "destination_folder_token": "fldcnSyntheticArchive"
       }
     }
   ]

@@ -330,6 +330,23 @@ pub(super) async fn cached_full_access(
     Ok(mode == crate::models::assistant_settings::AccessMode::Autopilot)
 }
 
+/// Legacy archive cards retain the same mandatory owner floor as newly typed cards.
+pub fn mandatory_confirmation(
+    row: &AssistantAcknowledgement,
+) -> Option<crate::models::assistant_acknowledgement::MandatoryConfirmation> {
+    use crate::models::assistant_acknowledgement::MandatoryConfirmation;
+    if row.kind != "action" {
+        return None;
+    }
+    row.confirmation
+        .as_ref()
+        .and_then(|confirmation| confirmation.mandatory.clone())
+        .or_else(|| {
+            (row.tool_name.as_deref() == Some(super::zoho_lark_transfer::chat::TOOL))
+                .then_some(MandatoryConfirmation::ZohoLarkArchive)
+        })
+}
+
 /// Retire owner asks on policy writes and once at startup. Walk only pending
 /// owner-action rows, in bounded batches, and resolve each governing mode once.
 /// Retirement is expiry; the action has not run and has no success receipt yet.
@@ -339,11 +356,14 @@ pub async fn retire_full_access_confirmations(
     agent: Option<&str>,
 ) -> AppResult<()> {
     let sweep_time = bson::DateTime::now();
-    let mut filter = doc! {
+    let ordinary = doc! {
         "kind": "action", "decider": "user", "status": "pending",
         "confirmation.reason": {"$nin":["org_connection","delegation"]},
-        "created_at": {"$lte": sweep_time},
+        "tool_name": {"$ne": super::zoho_lark_transfer::chat::TOOL},
+        "confirmation.mandatory": {"$ne": bson::to_bson(&crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive).expect("closed confirmation kind")},
     };
+    let mut filter = ordinary.clone();
+    filter.insert("created_at", doc! {"$lte": sweep_time});
     if let Some(user) = user {
         filter.insert("user_id", user);
     }
@@ -387,9 +407,11 @@ pub async fn retire_full_access_confirmations(
             }
         }
         if !ids.is_empty() {
+            let mut update_filter = ordinary.clone();
+            update_filter.insert("_id", doc! {"$in": ids.clone()});
             collection
                 .update_many(
-                    doc! {"_id": {"$in": ids.clone()}, "status": "pending", "confirmation.reason":{"$nin":["org_connection","delegation"]}},
+                    update_filter,
                     doc! {"$set": {"status": "expired", "expires_at": sweep_time}},
                 )
                 .await?;
@@ -826,6 +848,8 @@ async fn record_auto_allowed_from_origin(
         decided_by: Some("access_mode".into()),
         confirmation: Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
+                mandatory: None,
+                image_publication: None,
                 risk: auto.class.as_str().into(),
                 access_mode: Some(auto.mode),
                 reason: auto.reason.into(),
@@ -985,6 +1009,21 @@ pub async fn confirm_action_with(
         None,
         Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
+                mandatory: (tool == super::zoho_lark_transfer::chat::TOOL)
+                    .then_some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
+                image_publication: if tool == "nyxid.service_execution" {
+                    args["operation"]["image_publication_review"]
+                        .as_object()
+                        .map(|_| {
+                            serde_json::from_value(
+                                args["operation"]["image_publication_review"].clone(),
+                            )
+                            .map_err(|_| AppError::BadRequest("Invalid publication review".into()))
+                        })
+                        .transpose()?
+                } else {
+                    None
+                },
                 risk: need.class.as_str().into(),
                 access_mode: need.mode,
                 reason: if need.org_instruction == OrgInstructionRequirement::Required {
@@ -1135,6 +1174,7 @@ mod access_mode_tests {
     fn webhook_policy_floor_remains_independent_of_owner_mode() {
         let mut chat = ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,
@@ -1178,6 +1218,7 @@ mod access_mode_tests {
 
 #[derive(Clone)]
 pub struct ChatAuthority {
+    pub(crate) turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
     pub(crate) key_version: i64,
     pub(crate) voice_parent_conversation_id: Option<String>,
     pub channel_guest: Option<crate::models::channel_guest_access::GuestTurn>,
@@ -1906,6 +1947,7 @@ pub(crate) async fn chat_for_key_version(
         .unwrap_or((None, false));
     Ok(Some(ChatAuthority {
         key_version: version,
+        turn_usage: live.and_then(|_| super::billing::turn_usage_identity(&conversation)),
         voice_parent_conversation_id: conversation.voice_parent_conversation_id.clone(),
         channel_guest,
         platform_model_context: live.and_then(|t| t.platform_model_context.clone()),
@@ -3448,9 +3490,12 @@ fn choose_reply(
     code: Option<&str>,
     since: Option<DateTime<Utc>>,
 ) -> Option<AssistantAcknowledgement> {
-    let mut matches = pending.into_iter().filter(|ack| match code {
-        Some(code) => confirm_code(&ack.id) == code,
-        None => since.is_none_or(|since| ack.created_at > since),
+    let mut matches = pending.into_iter().filter(|ack| {
+        mandatory_confirmation(ack).is_none()
+            && match code {
+                Some(code) => confirm_code(&ack.id) == code,
+                None => since.is_none_or(|since| ack.created_at > since),
+            }
     });
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
@@ -3755,6 +3800,11 @@ pub(crate) async fn decide_in_session(
         .session(&mut *session)
         .await?
         .ok_or_else(not_found)?;
+    if mandatory_confirmation(&row).is_some() && (voice.is_some() || by_nyxbot) {
+        return Err(AppError::Forbidden(
+            "Review the complete archive request on its owner card".into(),
+        ));
+    }
     if row.authored_skill.is_some() && (voice.is_some() || by_nyxbot) {
         return Err(AppError::Forbidden(
             "Review the complete skill draft on its owner card".into(),
@@ -3822,6 +3872,7 @@ pub(crate) async fn decide_in_session(
     }
     let chat = ChatAuthority {
         key_version: target.credential_version_floor(),
+        turn_usage: None,
         voice_parent_conversation_id: target.voice_parent_conversation_id.clone(),
         channel_guest: None,
         platform_model_context: None,
@@ -4425,6 +4476,37 @@ mod reply_selection_tests {
             "new"
         );
         assert!(choose_reply(vec![stale], None, Some(now)).is_none());
+    }
+
+    #[test]
+    fn zoho_lark_transfer_mandatory_cards_require_owner_card_not_reply() {
+        let mut archive = pending("archive", Utc::now());
+        archive.tool_name = Some(super::super::zoho_lark_transfer::chat::TOOL.into());
+        for typed in [false, true] {
+            if typed {
+                archive.confirmation = Some(crate::models::assistant_acknowledgement::ActionConfirmation {
+                    mandatory: Some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
+                    image_publication: None, risk: "sensitive".into(), access_mode: None,
+                    reason: "policy".into(),
+                });
+            }
+            assert!(choose_reply(vec![archive.clone()], None, None).is_none());
+            assert!(
+                choose_reply(
+                    vec![archive.clone()],
+                    Some(&confirm_code(&archive.id)),
+                    None
+                )
+                .is_none()
+            );
+        }
+        let ordinary = pending("ordinary", Utc::now());
+        assert_eq!(
+            choose_reply(vec![archive, ordinary.clone()], None, None)
+                .unwrap()
+                .id,
+            ordinary.id
+        );
     }
 }
 

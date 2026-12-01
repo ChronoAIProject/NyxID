@@ -1299,10 +1299,12 @@ using `voice:{session_id}:responses`. Terminal Responses events checkpoint only
 provider-reported token classes, deduplicated by response ID. Closing drains
 terminal usage, sums known reports and freezes the checkpoint through the
 existing usage meter and claim-fenced settlement path. Duration retains its
-separate windows. Missing tail usage remains platform exposure. The catalog
-sets `delegation_model` independently of the voice model and exposes token
-metrics; backfill upgrades only untouched defaults, preserving administrator
-choices. Administrators can edit the Responses model in the catalog UI.
+separate windows. Missing tail usage remains platform exposure. OpenAI Live uses `gpt-6.2-sol` as its default
+Responses delegation model. Startup fills a missing `delegation_model` on
+older OpenAI Live catalogs and preserves stored models and explicit nulls.
+Administrators can change the Responses model independently of the voice
+model in the catalog UI. Clearing it leaves dictation available and makes
+conversation unavailable until a model is set.
 
 Grok reserves tokens through the existing billing service before each response
 or scripted utterance, using a deterministic session/response-sequence identity.
@@ -1385,6 +1387,35 @@ input acceptance and playback; queued/running tasks drive its thinking phase.
 Retained captions never imply audio activity. End, recovery and inactive calls
 return the halo to rest; Reduce Motion keeps a still glow. This decoration does
 not own or remount media, change next-call preferences, or alter bounded cleanup.
+
+The native panel shows the current call's listening mode (**Hands-free** or
+**Hold to talk**) in its control row. Switching modes changes the current OpenAI call's input gate
+without reconnecting, replacing media, or changing its source or voice. Switching
+out of Hold to talk releases any held input first. Microphone mute and server
+input restrictions remain authoritative. The selector is disabled until the
+call is active and during End, recovery, loss of focus or network connectivity.
+Grok retains Hold to talk only and shows that fixed mode in place of the selector.
+The inline selection affects this call; defaults in Voice preferences and
+account settings continue to apply to the next call.
+
+The in-call controls follow the dictation composer: a slim status line (agent,
+status, timer and, where the header has no Voice preferences action, `⋯`) above
+one 44pt row. In Hands-free the row is the outlined microphone (Mute/Unmute), the
+mode label, the shared dictation level line and a solid End circle. In Hold to
+talk the whole call area (status line and row) is the hold target, with a small
+hint in place of the level line: **Press and hold anywhere to speak**. While held
+the area takes a violet tint, the hint reads **Release to send** beside the live
+level line, and holding survives a thumb drift of up to 48pt. The area's own
+buttons (mode, End, `⋯`) still take their touches first. For assistive
+technology the hint is the accessible **Hold to talk** button with a toggle
+action; the area itself is not one accessible element, so its buttons stay
+reachable. Hands-free never captures from a press on the panel. The mode label is
+quiet secondary text with a ⇅ affordance: one tap switches the current call's
+mode, and Grok shows its fixed mode without
+the affordance, announcing the restriction to assistive technology. There are no
+toggle buttons in the call row; Voice preferences keeps a segmented control for
+next-call defaults. Idle Hold to talk status reads **Ready** instead of
+repeating the control's label.
 
 The full panel has separate **You** and **Assistant** caption regions and a live
 elapsed timer. Speaker mute controls local playback only; microphone mute is a

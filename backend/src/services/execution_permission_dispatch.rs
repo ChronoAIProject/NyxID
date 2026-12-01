@@ -1851,6 +1851,7 @@ pub(crate) fn admit_http<'a>(
                 &target.service.id,
                 descriptor,
                 auto_connected,
+                auth.api_key_id.as_deref(),
             )
             .await?;
             #[cfg(test)]
@@ -2033,6 +2034,7 @@ pub(crate) fn admit_http<'a>(
             false,
             auto_connected,
             auth.assistant_chat.as_deref(),
+            auth.api_key_id.as_deref(),
         )
         .await?;
         if matches!(outcome, super::approval_service::ApprovalOutcome::Denied) {
@@ -2042,7 +2044,7 @@ pub(crate) fn admit_http<'a>(
             return Err(refused());
         }
         let mut floors = Vec::new();
-        if matches!(outcome, super::approval_service::ApprovalOutcome::NeedsApproval(ref p) if !p.resolution.from_org_policy && owner == actor)
+        if matches!(outcome, super::approval_service::ApprovalOutcome::NeedsApproval(ref p) if !p.resolution.from_org_policy && !p.resolution.fresh_decision && owner == actor)
         {
             floors.push(ExecutionFloor::PersonalServiceApproval);
         }
@@ -2225,7 +2227,7 @@ pub(crate) fn approval_outcome(
         && owner == permit.subject.actor_user_id
         && connection
             .is_some_and(|id| permit.satisfies(ExecutionFloor::PersonalServiceApproval, id))
-        && matches!(&outcome, super::approval_service::ApprovalOutcome::NeedsApproval(p) if !p.resolution.from_org_policy && p.primary_owner_user_id == permit.subject.actor_user_id)
+        && matches!(&outcome, super::approval_service::ApprovalOutcome::NeedsApproval(p) if !p.resolution.from_org_policy && !p.resolution.fresh_decision && p.primary_owner_user_id == permit.subject.actor_user_id)
     {
         super::approval_service::ApprovalOutcome::Allowed { required: false }
     } else {
@@ -2265,6 +2267,7 @@ pub(crate) fn approval<'a>(
     bypass: bool,
     auto_connected: bool,
     chat: Option<&'a acks::ChatAuthority>,
+    api_key_id: Option<&'a str>,
 ) -> futures::future::BoxFuture<'a, AppResult<PolicyDecision>> {
     Box::pin(async move {
         let Some(context) = context.filter(|c| c.drain.get().is_some()) else {
@@ -2280,11 +2283,12 @@ pub(crate) fn approval<'a>(
                 auto_connected,
                 connection,
                 chat,
+                api_key_id,
             )
             .await;
         };
         let key = format!(
-            "{actor}:{owner}:{catalog}:{connection:?}:{descriptor:?}:{requester_type:?}:{requester_id}:{bypass}:{auto_connected}"
+            "{actor}:{owner}:{catalog}:{connection:?}:{descriptor:?}:{requester_type:?}:{requester_id}:{bypass}:{auto_connected}:{api_key_id:?}"
         );
         let mut cache = context.policies.lock().await;
         if let Some((_, value)) = cache.iter().find(|(k, _)| k == &key) {
@@ -2321,6 +2325,7 @@ pub(crate) fn approval<'a>(
             auto_connected,
             connection,
             chat,
+            api_key_id,
         )
         .await?;
         if context.supervisor().is_some() {
@@ -2333,6 +2338,7 @@ pub(crate) fn approval<'a>(
                 catalog,
                 descriptor,
                 auto_connected,
+                auth.api_key_id.as_deref(),
             )
             .await?;
             decision = (

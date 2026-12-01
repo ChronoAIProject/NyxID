@@ -1,6 +1,6 @@
 import { Badge } from "@/components/ui/badge";
 import { translateUi } from "@/i18n/use-ui-translation";
-import type { MachineGrantRead, OAuthMachineStatus } from "@/schemas/machine-grants";
+import type { AppAuthorization, MachineGrantRead, OAuthMachineStatus } from "@/schemas/machine-grants";
 
 function effectiveStatus(read: MachineGrantRead, active: boolean): OAuthMachineStatus {
   if (read.oauth_machine_status) {
@@ -54,12 +54,47 @@ function describe(status: ReturnType<typeof effectiveStatus>): [string, string?]
   }
 }
 
+function statusLabel(status: AppAuthorization["status"]): string {
+  switch (status) {
+    case "authorized": return translateUi("Authorized");
+    case "partially_authorized": return translateUi("Partially authorized");
+    case "machine_reauthorization_required": return translateUi("Machine access needs reauthorization");
+    case "reauthorization_required": return translateUi("App consent needs renewal");
+    case "machine_unavailable": return translateUi("Machine access unavailable");
+    case "unavailable": return translateUi("Unavailable");
+  }
+}
+
+export function AppAuthorizationSummary({ authorization }: { readonly authorization: AppAuthorization }) {
+  const [reason, guidance] = describe(authorization.machine_reason);
+  const label = statusLabel(authorization.status);
+  return (
+    <div className="space-y-1 text-13">
+      <div role="status">
+        <Badge variant={authorization.status === "authorized" ? "success" : "secondary"}>{label}</Badge>
+        {reason !== label && <p className="mt-1 text-muted-foreground">{reason}</p>}
+      </div>
+      {authorization.required_action?.start === "from_application" ? (
+        <details>
+          <summary className="cursor-pointer text-primary-text">{translateUi("How to reconnect")}</summary>
+          <p className="mt-1">{translateUi("Only the application can start this sign-in. Open its NyxID connection settings and sign in again. When NyxID asks, choose the Machines to share, save your selection, and approve.")}</p>
+        </details>
+      ) : guidance && authorization.status !== "authorized" && (
+        <p className="text-muted-foreground">{guidance}</p>
+      )}
+    </div>
+  );
+}
+
 export function OAuthMachineStatusSummary({ read, active, checking }: {
   readonly read: MachineGrantRead;
   readonly active: boolean;
   readonly checking: boolean;
 }) {
   const status = effectiveStatus(read, active);
+  if (!checking && read.authorization && read.authorization.machine_reason === status) {
+    return <AppAuthorizationSummary authorization={read.authorization} />;
+  }
   const [label, guidance] = checking
     ? [translateUi("Checking Machine permissions…")]
     : describe(status);

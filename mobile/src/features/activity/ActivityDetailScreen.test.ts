@@ -14,7 +14,7 @@ const nodes = (e: Element): Element[] => [
     .flat(Infinity)
     .flatMap((c) => (c?.props ? nodes(c) : [])),
 ];
-function setup(execution_proposal?: ChallengeDetail["execution_proposal"], approvalMode = "grant", boundary?: Partial<ChallengeDetail>) {
+function setup(execution_proposal?: ChallengeDetail["execution_proposal"], grantExpiryDays?: number, approvalMode = "grant", boundary?: Partial<ChallengeDetail>) {
   const calls: unknown[][] = [];
   const openedUrls: string[] = [];
   let frontendUrl = "https://app.example.test";
@@ -23,6 +23,7 @@ function setup(execution_proposal?: ChallengeDetail["execution_proposal"], appro
   const gate = deferred<void>();
   const data = {
     execution_proposal,
+    grant_expiry_days: grantExpiryDays,
     id: "request-1",
     title: "GitHub",
     action: "Write",
@@ -146,7 +147,7 @@ test("the native approval detail page preserves grant duration and blocks Back d
   assert.equal(e.pair().props.disabled, false);
   const request = e.pair().props.onApprove();
   e.h.flush();
-  assert.deepEqual(e.calls, [["request-1", "APPROVE", 7 * 86400]]);
+  assert.deepEqual(e.calls, [["request-1", "APPROVE"]]);
   assert.equal(e.guard().disabled, true);
   assert.equal(e.pair().props.disabled, true);
   e.gate.resolve();
@@ -159,7 +160,7 @@ test("the native approval detail page preserves grant duration and blocks Back d
 test("denial on the native detail page sends no reusable grant duration", async () => {
   const e = setup();
   const request = e.pair().props.onDeny();
-  assert.deepEqual(e.calls, [["request-1", "DENY", undefined]]);
+  assert.deepEqual(e.calls, [["request-1", "DENY"]]);
   e.gate.resolve();
   await request;
   e.h.unmount();
@@ -203,10 +204,16 @@ test("execution proposal detail retains the redesigned groups and has only a web
   e.h.unmount();
 });
 
+test("the detail displays a request's policy duration ahead of the account setting", () => {
+  const e=setup(undefined,2);
+  assert.equal(e.row("Grant duration").props.value,"2 days");
+  e.h.unmount();
+});
+
 test("per-request approval uses the selected language and keeps request evidence verbatim", (t) => {
   t.after(() => setAppTranslationLanguage("en"));
   setAppTranslationLanguage("zh-CN");
-  const e = setup(undefined, "per_request");
+  const e = setup(undefined, undefined, "per_request");
   t.after(e.h.unmount);
   assert.equal(e.row("批准").props.value, "每次请求");
   assert.equal(e.row("资源").props.value, "repo");
@@ -215,7 +222,7 @@ test("per-request approval uses the selected language and keeps request evidence
 
 test("owner-chat mobile detail is read-only with its source-specific live cue", () => {
   for (const [status, expires_at, live] of [["PENDING", "2099-01-01", true], ["PENDING", "2000-01-01", false], ["APPROVED", "2099-01-01", false], ["DENIED", "2099-01-01", false], ["EXPIRED", "2099-01-01", false]] as const) {
-    const e = setup(undefined, "per_request", {decision_destination: "originating_owner_chat", status, expires_at});
+    const e = setup(undefined, undefined, "per_request", {decision_destination: "originating_owner_chat", status, expires_at});
     assert.equal(e.pair(), undefined);
     assert.equal(e.row("Review in the web app"), undefined);
     assert.equal(e.text().includes("Review this request in your original private chat with NyxBot."), live);
