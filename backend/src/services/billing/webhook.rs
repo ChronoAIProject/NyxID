@@ -577,7 +577,8 @@ async fn apply_provider_snapshot(
     // Reservation/settlement counters may advance while Lago is read. Use the
     // current pending amount below; only provider-visible acknowledgements and
     // balance changes invalidate the read. Millisecond comparison matches BSON.
-    if wallet.snapshot_generation != snapshot.snapshot_generation
+    if wallet.active_wallet_transfer.is_some()
+        || wallet.snapshot_generation != snapshot.snapshot_generation
         || wallet.balance_credits != snapshot.balance_credits
         || wallet.balance_synced_at.timestamp_millis()
             != snapshot.balance_synced_at.timestamp_millis()
@@ -830,6 +831,8 @@ mod tests {
             reserved_credits: crate::models::credits::Credits::from_whole(0),
             pending_lago_debits: crate::models::credits::Credits::from_whole(pending_lago_debits),
             pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+            pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+            active_wallet_transfer: None,
             has_payment_instrument: false,
             overdraft_cap_credits: crate::models::credits::Credits::from_whole(0),
             suspended: false,
@@ -1251,11 +1254,15 @@ mod tests {
     ) -> crate::models::billing_wallet::PurchasedCreditExpiryOperation {
         let now = Utc::now();
         let operation = crate::models::billing_wallet::PurchasedCreditExpiryOperation {
+            provider_targeted: false,
+
             operation_id: "expiry".into(),
             processing_token: "worker".into(),
             lease_until: now + Duration::minutes(10),
             amount: crate::models::credits::Credits::from_whole(1),
             items: vec![crate::models::billing_wallet::PurchasedCreditExpiryItem {
+                transferred_lot_id: None,
+
                 lago_purchase_transaction_id: "purchase".into(),
                 reference_id: "purchase".into(),
                 amount: crate::models::credits::Credits::from_whole(1),

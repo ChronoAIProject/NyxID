@@ -64,6 +64,8 @@ async fn mixed(f: &Fixture) -> crate::services::billing::MeteredProxyContext {
     issue_grants(
         &f.db,
         IssueCreditGrantInput {
+            allow_org_transfer: false,
+
             amount_credits: 1,
             target_kind: BillingTargetKind::SelectedUsers,
             target_user_ids: vec![f.owner.clone()],
@@ -375,6 +377,8 @@ async fn realtime_ws_unused_component_hold_returns_before_nonzero_component_fund
         issue_grants(
             &f.db,
             IssueCreditGrantInput {
+                allow_org_transfer: false,
+
                 amount_credits: 5,
                 target_kind: BillingTargetKind::SelectedUsers,
                 target_user_ids: vec![f.owner.clone()],

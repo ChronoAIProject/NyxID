@@ -297,7 +297,8 @@ async fn grant_current_period(
     let (grant, inserted) = if let Some(grant) = persisted {
         (grant, false)
     } else {
-        let grants = grants_for_recipients(schedule, period, vec![user_id.to_owned()], now);
+        let mut grants = grants_for_recipients(schedule, period, vec![user_id.to_owned()], now);
+        super::super::grants::disable_org_transfer_for_org_recipients(db, &mut grants).await?;
         let outcome = insert_grant_chunk(db, &grants).await?;
         let grant = db
             .collection::<CreditGrant>(CREDIT_GRANTS)

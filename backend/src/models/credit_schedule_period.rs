@@ -21,6 +21,8 @@ crate::exact_credit_model! {
     /// recipient scans, but deterministic grant ids preserve money accuracy.
     #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
     pub struct CreditSchedulePeriod {
+        #[serde(default)]
+        pub allow_org_transfer: bool,
         #[serde(rename = "_id")]
         pub id: String,
         pub schedule_id: String,

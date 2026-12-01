@@ -170,6 +170,7 @@ async fn legacy_schedule_amount_errors_and_sparse_exact_updates_keep_existing_co
         test_auth_user(&admin),
         Path(schedule.id.clone()),
         Json(UpdateCreditScheduleRequest {
+            allow_org_transfer: None,
             is_active: Some(false),
             ..Default::default()
         }),

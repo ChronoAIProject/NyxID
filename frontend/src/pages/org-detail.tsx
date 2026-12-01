@@ -49,6 +49,8 @@ import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label, FieldHelp } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
+import { ContributeCredits, TransferHistory, FundingLinkPanel } from "@/components/billing/billing-org-funding";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { PageHeader } from "@/components/shared/page-header";
 import { useBreadcrumbLabel } from "@/components/layout/dashboard-layout";
 import { ApiError } from "@/lib/api-client";
@@ -336,9 +338,11 @@ export function OrgDetailPage() {
         }
         actions={<div className="flex items-center gap-3">
           <RoleBadge role={org.your_role} />
+          {(isAdmin || org.your_role === "member") && org.enabled_features?.includes(FEATURE_FLAG.ORG_CREDIT_FUNDING) && <ContributeCredits orgId={org.id} />}
           <Button variant="outline" onClick={() => setLeaveOpen(true)}>{translateUi("Leave organization")}</Button>
         </div>}
       />
+      {org.your_role === "member" && org.enabled_features?.includes(FEATURE_FLAG.ORG_CREDIT_FUNDING) && <div className="space-y-3"><FundingLinkPanel orgId={org.id} mineOnly /><TransferHistory orgId={org.id} mineOnly /></div>}
 
       <Dialog open={leaveOpen} onOpenChange={setLeaveOpen}>
         <DialogContent>

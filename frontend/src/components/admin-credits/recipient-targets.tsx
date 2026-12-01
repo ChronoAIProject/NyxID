@@ -19,6 +19,7 @@ import {
 import { GroupPicker, OrgPicker, UserPicker } from "./credit-pickers";
 
 type RecipientTargetValues = {
+  allow_org_transfer?: boolean;
   target_kind: BillingTargetKind;
   target_user_ids: string[];
   target_org_ids?: string[];
@@ -49,8 +50,11 @@ export function RecipientTargetFields({
               onValueChange={(value) => {
                 field.onChange(value);
                 onLookupBlocked?.(false);
-                if (value !== "selected_users")
+                if (value !== "selected_users") {
                   form.setValue("target_user_ids", []);
+                  if (form.getValues("allow_org_transfer"))
+                    form.setValue("allow_org_transfer", false);
+                }
                 if (value !== "org_members")
                   form.setValue("target_org_ids", []);
                 if (value !== "groups") form.setValue("target_group_ids", []);
@@ -62,9 +66,15 @@ export function RecipientTargetFields({
                 </SelectTrigger>
               </FormControl>
               <SelectContent>
-                <SelectItem value="all_users">{t("All billing owners")}</SelectItem>
-                <SelectItem value="selected_users">{t("Selected owners")}</SelectItem>
-                <SelectItem value="org_members">{t("Organization members")}</SelectItem>
+                <SelectItem value="all_users">
+                  {t("All billing owners")}
+                </SelectItem>
+                <SelectItem value="selected_users">
+                  {t("Selected owners")}
+                </SelectItem>
+                <SelectItem value="org_members">
+                  {t("Organization members")}
+                </SelectItem>
                 <SelectItem value="groups">{t("Group members")}</SelectItem>
               </SelectContent>
             </Select>
@@ -79,11 +89,17 @@ export function RecipientTargetFields({
       />
       <p className="text-13 text-muted-foreground">
         {targetKind === "org_members"
-          ? t("Every person in the selected organizations receives the benefit on their personal wallet, including viewers.")
+          ? t(
+              "Every person in the selected organizations receives the benefit on their personal wallet, including viewers.",
+            )
           : targetKind === "groups"
-            ? t("Every person directly in the selected groups receives the benefit on their personal wallet.")
+            ? t(
+                "Every person directly in the selected groups receives the benefit on their personal wallet.",
+              )
             : targetKind === "selected_users"
-              ? t("Select a person for their personal wallet, or an organization for its shared wallet.")
+              ? t(
+                  "Select a person for their personal wallet, or an organization for its shared wallet.",
+                )
               : t("All active person and organization wallets.")}
       </p>
       {targetKind === "org_members" ? (

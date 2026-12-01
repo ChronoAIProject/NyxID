@@ -343,6 +343,8 @@ impl Fixture {
         let grants = issue_grants(
             &self.db,
             IssueCreditGrantInput {
+                allow_org_transfer: false,
+
                 amount_credits: 1,
                 target_kind: BillingTargetKind::SelectedUsers,
                 target_user_ids: vec![self.owner.clone()],

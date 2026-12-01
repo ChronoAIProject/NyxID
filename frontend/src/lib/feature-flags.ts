@@ -29,6 +29,7 @@ export const FEATURE_FLAG = {
   MOBILE_NEW_DOMAINS: "mobile:new-domains",
   AI_ASSISTANT: "experimental:ai-assistant",
   BILLING: "experimental:billing",
+  ORG_CREDIT_FUNDING: "experimental:org-credit-funding",
   CMA_SANDBOX_BILLING: "experimental:cma-sandbox-billing",
   CMA_SANDBOX_RATE_SYNC: "experimental:cma-sandbox-rate-sync",
   INFERENCE_PLATFORM_MODELS: "inference:platform-models",

@@ -84,6 +84,7 @@ function Harness({
     resolver: zodResolver(scheduleFormSchema),
     defaultValues: {
       ...targets,
+      allow_org_transfer:false,
       amount_credits: 10,
       recurrence: "monthly",
       expiry: { kind: "never" },

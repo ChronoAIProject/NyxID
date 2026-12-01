@@ -2289,6 +2289,58 @@ impl BillingUsagePeriodArg {
 
 #[derive(Subcommand)]
 pub enum BillingCommands {
+    /// Preview your eligible personal contributions
+    TransferSources {
+        #[arg(long)]
+        org: String,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Contribute existing personal credits to an organization
+    Transfer {
+        #[arg(long)]
+        to_org: String,
+        #[arg(long, value_parser = ["grant", "wallet"])]
+        source: String,
+        #[arg(long)]
+        grant_id: Option<String>,
+        #[arg(long)]
+        amount: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Read a contribution receipt, including pending recovery status
+    TransferShow {
+        id: String,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// List contribution receipts
+    Transfers {
+        #[arg(long)]
+        owner_id: Option<String>,
+        #[arg(long, requires = "owner_id")]
+        mine_only: bool,
+        #[arg(long, default_value = "30d", value_parser = ["24h", "7d", "30d", "90d", "all"])]
+        period: String,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        #[arg(long, default_value_t = 20)]
+        per_page: u32,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Manage bounded personal sponsorship
+    FundingLink {
+        #[command(subcommand)]
+        command: FundingLinkCommands,
+    },
     /// Inspect self-scoped managed execution metadata
     Executions {
         #[command(subcommand)]

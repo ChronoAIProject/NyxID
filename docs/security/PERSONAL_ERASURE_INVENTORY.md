@@ -9,6 +9,21 @@ reviewable as collections change.
 
 Personal erasure prunes the erased person from each organization specialist’s user and maintainer lists. Each affected capability revision advances once. Organization specialists remain with the organization.
 
+
+Organization credit funding retains `billing_credit_transfers`,
+`billing_funding_links`, and `billing_transferred_purchase_lots` as
+`FinancialBilling` evidence. These rows preserve immutable transfer receipts,
+two-sided consent, exact accounting, and purchased-lot provenance. They are
+excluded from personal-account export as `RetainedRecord`, matching top-up
+sessions; protocol-private provider inputs, receipts, recovery leases, and
+counterparty financial state must not enter the export. The financial history
+APIs apply caller-specific redaction independently. Source erasure scrubs free-text
+transfer `note` values in bounded pages while retaining the receipt amount.
+Non-terminal transfers block owner departure; lifecycle transactions revoke
+future linked contributions. Startup indexes cover each registered owner field:
+transfer actor/source/destination, funding donor/organization, and purchased-lot
+owner/source.
+
 ## Owner-index rollout
 
 These startup additions never drop, rename, or rebuild an existing index. They
@@ -488,7 +503,10 @@ backend/src/models/auth_device_code.rs: COLLECTION_NAME=auth_device_codes, V2_CO
 backend/src/models/authorization_code.rs: COLLECTION_NAME=authorization_codes | external_user_id, user_id
 backend/src/models/billing_lago_carry.rs: COLLECTION_NAME=billing_lago_carry | owner_id
 backend/src/models/billing_ledger.rs: COLLECTION_NAME=billing_ledger | owner_id
+backend/src/models/billing_credit_transfer.rs: COLLECTION_NAME=billing_credit_transfers | actor_user_id, source_owner_id, destination_owner_id
+backend/src/models/billing_funding_link.rs: COLLECTION_NAME=billing_funding_links | donor_user_id, org_id
 backend/src/models/billing_topup_session.rs: COLLECTION_NAME=billing_topup_sessions | owner_id
+backend/src/models/billing_transferred_purchase_lot.rs: COLLECTION_NAME=billing_transferred_purchase_lots | owner_id, source_owner_id
 backend/src/models/billing_wallet.rs: COLLECTION_NAME=billing_wallet | owner_id
 backend/src/models/catalog_delegation_grant.rs: COLLECTION_NAME=catalog_delegation_grants | user_id
 backend/src/models/channel_adapter.rs: BINDINGS=channel_adapter_bindings, SESSIONS=channel_adapter_sessions, EVENTS=channel_adapter_events, CLAIMS=channel_adapter_resource_claims | user_id
