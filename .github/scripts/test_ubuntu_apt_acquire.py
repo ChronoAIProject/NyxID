@@ -1,4 +1,5 @@
 import shlex
+import re
 import os
 import subprocess
 import tempfile
@@ -154,10 +155,13 @@ apt-get() {
   if [[ "$TEST_FAIL_UPDATE" == 1 && "$operation" == update ]]; then return 17; fi
 }
 ''')
-                rendered = (command.replace("/etc/apt", str(system))
-                            .replace("/tmp/", str(build) + "/")
-                            .replace("/var/lib/apt/lists/*", str(root / "unused-lists/*"))
-                            .replace("/usr/lib/chromium/chrome-sandbox", str(root / "unused-sandbox")))
+                paths = {"/etc/apt": str(system), "/tmp/": str(build) + "/",
+                         "/var/lib/apt/lists/*": str(root / "unused-lists/*"),
+                         "/usr/lib/chromium/chrome-sandbox": str(root / "unused-sandbox")}
+                # Match only original Dockerfile paths. A Linux fixture root
+                # itself starts with /tmp and must never be rewritten again.
+                rendered = re.sub("|".join(re.escape(path) for path in paths),
+                                  lambda match: paths[match[0]], command)
                 result = subprocess.run(["bash", "-c", rendered], capture_output=True, text=True,
                                         env={**os.environ, "BASH_ENV": str(harness),
                                              "TEST_OBSERVED": str(root / "observed"),
