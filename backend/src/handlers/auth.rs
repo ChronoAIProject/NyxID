@@ -1366,6 +1366,11 @@ pub async fn cli_token(
             crate::services::mobile_social_service::DeliveryPurpose::Cli,
         )
         .await?;
+        crate::services::billing::schedules::eligibility::after_human_login(
+            &state.db,
+            &user_id_str,
+        )
+        .await;
         return Ok((
             [(header::CACHE_CONTROL, "no-store")],
             Json(serde_json::json!({"code": code})),
