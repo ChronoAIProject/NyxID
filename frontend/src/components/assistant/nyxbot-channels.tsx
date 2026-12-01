@@ -683,7 +683,9 @@ function DiscordGatewayStatus({ row }: { readonly row: NyxAgentChannelAgent }) {
       <p>{translateUi("Last confirmed inbound: ")}{intake.last_inbound_at ? formatDateTime(intake.last_inbound_at) : translateUi("not observed")}.</p>
       {row.gateway_fallback_reason ? <p>{row.gateway_fallback_reason}</p> : null}
       {intake.code === "discord_message_content_intent_required" ? <p>{translateUi("Turn on Message Content Intent, then choose Retry native gateway now in channel settings.")}</p> : null}
-      {intake.code === "discord_native_intents_required" ? <p>{translateUi("Turn on Message Content Intent. Ask an administrator to restart native intake, or disconnect, wait at least three minutes, and link the bot again.")}</p> : null}
+      {intake.code === "discord_native_intents_required" ? <p>{row.org_specialist
+        ? translateUi("Turn on Message Content Intent. Ask an administrator to restart native intake, or an organization admin must disconnect the bot from its agent, wait at least three minutes, and link it again.")
+        : translateUi("Turn on Message Content Intent. Ask an administrator to restart native intake, or disconnect, wait at least three minutes, and link the bot again.")}</p> : null}
       {row.gateway_next_retry_at ? <p>{translateUi("Next automatic retry: ")}{formatDateTime(row.gateway_next_retry_at)}{translateUi(" (while the gateway flag is enabled; deferred while answering).")}</p> : null}
       {row.gateway_retry_available_at ? <p>{translateUi("Manual retry available after ")}{formatDateTime(row.gateway_retry_available_at)}.</p> : null}
       {intake.handed_over_at ? <p>{translateUi("Handed over: ")}{formatDateTime(intake.handed_over_at)}.</p> : null}

@@ -260,7 +260,7 @@ export function ChannelBotSetup({
     const payload = channelBotRegistrationPayload(data, descriptor);
     createBot.mutate(payload, {
       onSuccess: (result) => {
-        if (result.webhook_secret || fullPage || stayInPlace || result.setup_checks?.some((check) => check.state === "missing")) {
+        if (result.webhook_secret || fullPage || stayInPlace || result.setup_checks?.some((check) => check.code === "discord_message_content_intent" && check.state === "missing")) {
           setCreatedBot(result);
           if (fullPage) onComplete?.();
           if (!fullPage) reset();
@@ -354,7 +354,7 @@ export function ChannelBotSetup({
               </div>
             </div>
           )}
-          {createdBot?.setup_checks?.map((check) => (
+          {createdBot?.setup_checks?.filter((check) => check.code === "discord_message_content_intent").map((check) => (
             <p key={check.code} role={check.state === "missing" ? "alert" : "status"} className={check.state === "missing" ? "rounded-lg border border-warning/30 bg-warning/5 p-3 text-13 text-warning" : "text-13 text-muted-foreground"}>
               {check.state === "missing"
                 ? translateUi("Required: turn on Message Content Intent in Discord Developer Portal > Bot > Privileged Gateway Intents before starting message intake.")
@@ -415,7 +415,7 @@ export function ChannelBotSetup({
             >
               {continueLabel ?? (stayInPlace && connectedBotId
                 ? translateUi("Back to chat")
-                : onContinue ? (returnTo ? translateUi("Back to chat") : translateUi("Continue")) : fullPage || createdBot?.setup_checks?.some((check) => check.state === "missing") ? translateUi("Open channel bot") : translateUi("Done"))}
+                : onContinue ? (returnTo ? translateUi("Back to chat") : translateUi("Continue")) : fullPage || createdBot?.setup_checks?.some((check) => check.code === "discord_message_content_intent" && check.state === "missing") ? translateUi("Open channel bot") : translateUi("Done"))}
               {fullPage && <ArrowRight aria-hidden="true" />}
             </Button>
           </div>

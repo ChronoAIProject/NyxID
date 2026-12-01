@@ -4080,7 +4080,7 @@ Discord registration responses from `POST /api/v1/channel-bots` and
 `POST /api/v1/channel-connect-links/complete` include additive `setup_checks`:
 `[{"code":"discord_message_content_intent","state":"enabled"|"missing"|"unknown"}]`.
 The check never refuses registration; unknown means the bounded application
-read could not establish the setting. Clients retain missing-intent guidance before continuing to the bot page.
+read could not establish the setting. Clients retain missing-intent guidance before continuing to the bot page and ignore unrecognized setup check codes.
 
 Tracked bot setup uses `POST /api/v1/channel-connect-links` and the hosted page `/connect/bot/{token}`. Existing [service connection links](#third-party-connector-integration) retain their API and webhook contracts. Reusable `/channel-bots/connect/{platform}` pages remain available; those URLs do not create a tracked callback request.
 

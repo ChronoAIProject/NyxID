@@ -1029,6 +1029,7 @@
   "Tracking progress": "Tracking progress",
   "Truncated": "Truncated",
   "Turn on Message Content Intent, then choose Retry native gateway now in channel settings.": "Turn on Message Content Intent, then choose Retry native gateway now in channel settings.",
+  "Turn on Message Content Intent. Ask an administrator to restart native intake, or an organization admin must disconnect the bot from its agent, wait at least three minutes, and link it again.": "Turn on Message Content Intent. Ask an administrator to restart native intake, or an organization admin must disconnect the bot from its agent, wait at least three minutes, and link it again.",
   "Turn on Message Content Intent. Ask an administrator to restart native intake, or disconnect, wait at least three minutes, and link the bot again.": "Turn on Message Content Intent. Ask an administrator to restart native intake, or disconnect, wait at least three minutes, and link the bot again.",
   "Turn outcome: {{code}}": "Turn outcome: {{code}}",
   "Turning off Secure browser also turns off Full computer control and Developer browser.": "Turning off Secure browser also turns off Full computer control and Developer browser.",

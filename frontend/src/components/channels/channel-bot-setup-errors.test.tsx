@@ -137,3 +137,35 @@ it.each([false, true].flatMap((hosted) => (["enabled", "missing", "unknown"] as 
     client.clear();
   },
 );
+
+it.each([
+  { hosted: false, secret: false },
+  { hosted: true, secret: false },
+  { hosted: false, secret: true },
+])("AC9 ignores an unknown setup check (hosted: $hosted, secret: $secret)", async ({ hosted, secret }) => {
+  vi.stubGlobal("fetch", mocks.fetch);
+  mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({
+    id: "future-check-bot", platform: "discord", platform_bot_username: "fixturebot", status: "pending_webhook",
+    ...(secret ? { webhook_secret: "one-time-fixture" } : {}),
+    setup_checks: [{ code: "future_check", state: "missing" }],
+  }), { headers: { "content-type": "application/json" } }));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  const onOpenChange = vi.fn();
+  render(<QueryClientProvider client={client}><ChannelBotSetup open onOpenChange={onOpenChange} defaultOrgId={null} defaultPlatform="discord" defaultLabel="Support" fullPage={hosted} /></QueryClientProvider>);
+  fireEvent.change(screen.getByLabelText("Bot token"), { target: { value: "fixture-token" } });
+  fireEvent.change(screen.getByLabelText("public_key"), { target: { value: "a".repeat(64) } });
+  const submit = screen.getByRole("button", { name: hosted ? "Create channel bot" : "Add Bot" });
+  await waitFor(() => expect(submit).toBeEnabled());
+  fireEvent.click(submit);
+  if (hosted || secret) {
+    expect(await screen.findByRole("button", { name: hosted ? "Open channel bot" : "Done" })).toBeVisible();
+    expect(onOpenChange).not.toHaveBeenCalled();
+  } else {
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(mocks.navigate).toHaveBeenCalledWith({ to: "/channel-bots/$botId", params: { botId: "future-check-bot" } });
+  }
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByText("Message Content Intent is enabled.")).not.toBeInTheDocument();
+  expect(screen.queryByText(/NyxID could not check Message Content Intent/)).not.toBeInTheDocument();
+  client.clear();
+});

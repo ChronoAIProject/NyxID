@@ -932,7 +932,8 @@ connect-time attempts; a pending preparation cannot be replaced. Only the
 first-party human action and the server sweep allow an unverified owner when
 `platform:discord`, `status:active`, `transport:direct` and
 `gateway_native_activation:discord_message_content_intent_required` all match.
-The assistant tool retains `owner_verification_required` and directs the owner
+The assistant tool returns `owner_verification_required` as an error result,
+records no automatic action receipt for that refusal, and directs the owner
 to **Retry native gateway now** in channel settings. The exception skips only
 sender verification; it never writes owner senders or the existing 24-hour link
 code. All authority, flag, idle, preflight and release/drain fences still apply.

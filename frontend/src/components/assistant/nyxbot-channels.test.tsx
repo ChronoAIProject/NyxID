@@ -616,3 +616,16 @@ it("AC3 enables the API-authorized unverified intent retry and displays intake f
   const retry=screen.getByRole("button",{name:"Retry native gateway now"});expect(retry).toBeEnabled();
   await userEvent.setup().click(retry);expect(data.retryGateway).toHaveBeenCalledWith({channelAgentId:"channel"});
 });
+
+it.each([false, true])("requires the correct actor for native intent recovery (org specialist: %s)", (org) => {
+  data.channels = [nyxAgentChannelAgentSchema.parse({
+    ...connection("active"), platform: "discord", transport: "gateway",
+    org_specialist: org ? { org_id: "team", guest_enabled: false, delegated_service_ids: [], daily_credits: null } : undefined,
+    discord_intake: { receiving_side: "native_gateway", state: "connection_down", code: "discord_native_intents_required", block_reason: "disallowed_intents", handed_over_at: at, last_inbound_at: null },
+  })];
+  render(<ChannelBotsManager agents={[]} />);
+  const personal = "Turn on Message Content Intent. Ask an administrator to restart native intake, or disconnect, wait at least three minutes, and link the bot again.";
+  const organization = "Turn on Message Content Intent. Ask an administrator to restart native intake, or an organization admin must disconnect the bot from its agent, wait at least three minutes, and link it again.";
+  expect(screen.getByText(org ? organization : personal)).toBeVisible();
+  expect(screen.queryByText(org ? personal : organization)).not.toBeInTheDocument();
+});

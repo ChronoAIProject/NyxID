@@ -1029,6 +1029,7 @@
   "Tracking progress": "正在跟踪进度",
   "Truncated": "截断",
   "Turn on Message Content Intent, then choose Retry native gateway now in channel settings.": "开启 Message Content Intent，然后在频道设置中选择“立即重试原生网关”。",
+  "Turn on Message Content Intent. Ask an administrator to restart native intake, or an organization admin must disconnect the bot from its agent, wait at least three minutes, and link it again.": "开启 Message Content Intent。请管理员重启原生消息接收，或由组织管理员将机器人与其代理断开连接，等待至少三分钟后重新关联。",
   "Turn on Message Content Intent. Ask an administrator to restart native intake, or disconnect, wait at least three minutes, and link the bot again.": "开启 Message Content Intent。请管理员重启原生消息接收，或断开连接，等待至少三分钟后重新关联机器人。",
   "Turn outcome: {{code}}": "回复结果：{{code}}",
   "Turning off Secure browser also turns off Full computer control and Developer browser.": "关闭安全浏览器也会关闭完整计算机控制和开发者浏览器。",

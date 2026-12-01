@@ -466,6 +466,95 @@ async fn ac3b_i_assistant_cannot_use_unverified_intent_exception() {
 }
 
 #[tokio::test]
+async fn ac3b_i_tool_dispatch_refusal_is_error_without_mutation_or_action_receipt() {
+    use crate::services::assistant_acknowledgement_service as acks;
+    let (mut state, _, agent) = setup("ac3bi_3176_tool_dispatch").await;
+    let _agent = tokio_util::task::AbortOnDropHandle::new(agent);
+    let row = linked(&state, None, "discord").await;
+    let row = unverified3176(&state, &row).await;
+    let (calls, gateway) = mock_gateway(&mut state, Arc::new(AtomicBool::new(false))).await;
+    let _gateway = tokio_util::task::AbortOnDropHandle::new(gateway);
+    crate::services::assistant_settings_service::update(
+        &state.db,
+        OWNER,
+        crate::services::assistant_settings_service::Update {
+            access_mode: Some(crate::models::assistant_settings::AccessMode::Autopilot),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let conversation = crate::services::assistant_authority_tests::new_orchestrator(
+        &state,
+        OWNER,
+        "Retry my Discord channel",
+    )
+    .await;
+    let chat = acks::for_key(&state.db, OWNER, Some(&conversation.credential_api_key_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let tool = "nyxid__retry_channel_gateway";
+    let args = json!({"channel_agent_id":row.id});
+    let gate = acks::confirmation_needed(
+        &state.db,
+        &chat,
+        acks::ActionFacts::of(acks::classify_owner_action(tool, &args)),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        gate.auto_allowed().is_some(),
+        "the real dispatch must reach the automatic-action gate"
+    );
+    let channels = state.db.collection::<bson::Document>(CHANNELS);
+    let before = channels
+        .find_one(doc! {"_id":&row.id})
+        .await
+        .unwrap()
+        .unwrap();
+    let receipts = state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME);
+    let receipt_filter = doc! {"conversation_id":&conversation.id,"tool_name":tool,
+    "kind":"action","decided_by":"access_mode"};
+    assert_eq!(
+        receipts
+            .count_documents(receipt_filter.clone())
+            .await
+            .unwrap(),
+        0
+    );
+    let (value, is_error) =
+        crate::handlers::assistant_team::execute_tool(&state, &chat, tool, &args).await;
+    assert!(is_error, "refused tool execution is an error: {value}");
+    assert_eq!(value["error"], "conflict");
+    assert_eq!(value["code"], "owner_verification_required");
+    assert_eq!(value["message"], "owner_verification_required");
+    let instructions = value["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Retry native gateway now"));
+    assert!(instructions.contains("channel settings"));
+    assert!(
+        calls.lock().await.is_empty(),
+        "refusal must not call the gateway"
+    );
+    assert_eq!(
+        channels
+            .find_one(doc! {"_id":&row.id})
+            .await
+            .unwrap()
+            .unwrap(),
+        before
+    );
+    assert_eq!(
+        receipts.count_documents(receipt_filter).await.unwrap(),
+        0,
+        "a refused action must not record an automatic success receipt"
+    );
+}
+
+#[tokio::test]
 async fn ac3b_ii_nonhuman_credentials_rejected_on_intent_refused_row() {
     let (state, _, agent) = setup("ac3bii_3176_guard").await;
     let _agent = tokio_util::task::AbortOnDropHandle::new(agent);
