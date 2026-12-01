@@ -1001,6 +1001,7 @@ jobs:
       - run: pnpm check:toolchain-security
       - run: pnpm check:security-bundles
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
         with:
           name: mobile-casa-bundle-modules
           path: mobile/dist/casa-bundle-modules.json
@@ -1038,7 +1039,8 @@ jobs:
         with:
           node-version-file: .node-version
       - run: pnpm --dir mobile install --frozen-lockfile
-      - run: pod install --project-directory=mobile/ios
+      - run: pod install
+        working-directory: mobile/ios
       - run: git diff -- mobile/ios > casa-native-resolution.patch
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

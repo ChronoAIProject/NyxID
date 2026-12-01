@@ -207,7 +207,8 @@ pub async fn list_my_tokens(
 ) -> AppResult<Json<UserTokenListResponse>> {
     let user_id_str = auth_user.user_id.to_string();
     let target_org_user_id =
-        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref()).await?;
+        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref(), true)
+            .await?;
     let effective_user_id = target_org_user_id.as_deref().unwrap_or(&user_id_str);
 
     let summaries = user_token_service::list_user_tokens(&state.db, effective_user_id).await?;
@@ -314,14 +315,15 @@ async fn resolve_oauth_target_org(
     state: &AppState,
     actor: &str,
     target_org_id: Option<&str>,
+    provider_wide: bool,
 ) -> AppResult<Option<String>> {
     let Some(target) = target_org_id else {
         return Ok(None);
     };
     let access = org_service::resolve_owner_access(&state.db, actor, target).await?;
-    if !access.can_write() {
+    if !access.can_write() || (provider_wide && !access.allows_any_resource(&[])) {
         return Err(AppError::OrgRoleInsufficient(
-            "you must be an admin of the target org to manage provider tokens on its behalf"
+            "you must be an unscoped admin for provider-wide changes in the target org to manage provider tokens on its behalf"
                 .to_string(),
         ));
     }
@@ -351,24 +353,38 @@ async fn resolve_oauth_target_org(
 /// safe: the callback simply takes the legacy write path.
 async fn resolve_api_key_for_auth_flow(
     state: &AppState,
+    actor: &str,
     owner_id: &str,
     key_id: Option<&str>,
-) -> Option<crate::models::user_api_key::UserApiKey> {
-    let key_id = key_id?;
-    // Primary path: `key_id` is a `UserService` id (what both wizard
-    // frontends send). Resolve service -> its `api_key_id` -> that
-    // `UserApiKey`'s `connection_id`.
-    if let Ok(service) = user_service_service::get_user_service(&state.db, owner_id, key_id).await
-        && let Some(api_key_id) = service.api_key_id.as_deref()
-        && let Ok(key) = user_api_key_service::get_api_key(&state.db, owner_id, api_key_id).await
+) -> AppResult<Option<crate::models::user_api_key::UserApiKey>> {
+    let access = org_service::resolve_owner_access(&state.db, actor, owner_id).await?;
+    let Some(key_id) = key_id else {
+        // The legacy provider-wide write cannot be confined to a concrete service.
+        if !access.can_write() || !access.allows_any_resource(&[]) {
+            return Err(AppError::NotFound("Provider connection not found".into()));
+        }
+        return Ok(None);
+    };
+    let api_key_id = match user_service_service::get_user_service(&state.db, owner_id, key_id).await
     {
-        return Some(key);
+        Ok(service) => {
+            if !access.can_write() || !access.allows_resource(&service.id) {
+                return Err(AppError::NotFound("Provider connection not found".into()));
+            }
+            service
+                .api_key_id
+                .ok_or_else(|| AppError::NotFound("Provider connection not found".into()))?
+        }
+        Err(AppError::NotFound(_)) => key_id.to_string(),
+        Err(error) => return Err(error),
+    };
+    let key =
+        super::user_api_keys_external::resolve_api_key_write_target(state, actor, &api_key_id)
+            .await?;
+    if key.user_id != owner_id {
+        return Err(AppError::NotFound("Provider connection not found".into()));
     }
-    // Fallback: `key_id` may already be a `UserApiKey` id (the original
-    // param contract). Preserved so no existing caller regresses.
-    user_api_key_service::get_api_key(&state.db, owner_id, key_id)
-        .await
-        .ok()
+    Ok(Some(key))
 }
 
 /// GET /api/v1/providers/{provider_id}/connect/oauth
@@ -404,15 +420,21 @@ pub async fn initiate_oauth_connect(
     // on behalf of the org -- the resulting token lives under the org's
     // user_id and is visible to every org member via the proxy fallback.
     let target_org_user_id =
-        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref()).await?;
+        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref(), false)
+            .await?;
 
     // Multi-connection: if the wizard passed the placeholder `key_id`,
     // thread its `connection_id` so the callback writes the token onto
     // that key. `None` (legacy provider-connect flows) keeps the
     // `user_provider_tokens` write path.
     let effective_owner = target_org_user_id.as_deref().unwrap_or(&user_id_str);
-    let flow_key =
-        resolve_api_key_for_auth_flow(&state, effective_owner, query.key_id.as_deref()).await;
+    let flow_key = resolve_api_key_for_auth_flow(
+        &state,
+        &user_id_str,
+        effective_owner,
+        query.key_id.as_deref(),
+    )
+    .await?;
     let connection_id = flow_key.as_ref().and_then(|key| key.connection_id.clone());
 
     let initiate_result = user_token_service::initiate_oauth_connect(
@@ -1483,7 +1505,8 @@ pub async fn disconnect_provider(
     };
     options.validate()?;
     let target_org_user_id =
-        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref()).await?;
+        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref(), true)
+            .await?;
     let effective_user_id = target_org_user_id.as_deref().unwrap_or(&user_id_str);
 
     let audit_actor = audit_service::AuditActor::from_auth_user(&auth_user);
@@ -1575,7 +1598,8 @@ pub async fn manual_refresh(
 ) -> AppResult<Json<ConnectResponse>> {
     let user_id_str = auth_user.user_id.to_string();
     let target_org_user_id =
-        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref()).await?;
+        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref(), true)
+            .await?;
     let effective_user_id = target_org_user_id.as_deref().unwrap_or(&user_id_str);
 
     // Attempt to get active token (which triggers lazy refresh for expired OAuth tokens)
@@ -1628,15 +1652,21 @@ pub async fn request_device_code(
 
     // See `initiate_oauth_connect` for the org-targeting contract.
     let target_org_user_id =
-        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref()).await?;
+        resolve_oauth_target_org(&state, &user_id_str, query.target_org_id.as_deref(), false)
+            .await?;
 
     // Multi-connection: thread the placeholder's `connection_id` (if the
     // wizard passed `key_id`) so the device-code completion writes the
     // token onto that key. `None` keeps the legacy `user_provider_tokens`
     // path. See `initiate_oauth_connect` for the full rationale.
     let effective_owner = target_org_user_id.as_deref().unwrap_or(&user_id_str);
-    let flow_key =
-        resolve_api_key_for_auth_flow(&state, effective_owner, query.key_id.as_deref()).await;
+    let flow_key = resolve_api_key_for_auth_flow(
+        &state,
+        &user_id_str,
+        effective_owner,
+        query.key_id.as_deref(),
+    )
+    .await?;
     let connection_id = flow_key.as_ref().and_then(|key| key.connection_id.clone());
 
     let result = user_token_service::request_device_code(
@@ -2400,6 +2430,86 @@ mod tests {
         let json = serde_json::to_value(&response).expect("serialization");
 
         assert!(json.get("metadata").is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_auth_flow_checks_exact_service_scope_and_never_falls_back_on_denial() {
+        use crate::models::org_membership::{COLLECTION_NAME as MEMBERS, OrgMembership, OrgRole};
+        use crate::models::user::User;
+        let db = connect_test_database("casa_provider_scope")
+            .await
+            .expect("MongoDB required");
+        let org = Uuid::new_v4().to_string();
+        let actor = Uuid::new_v4().to_string();
+        db.collection::<User>(USERS)
+            .insert_many([
+                test_user(&org, UserType::Org),
+                test_user(&actor, UserType::Person),
+            ])
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        let mut keys = Vec::new();
+        for label in ["allowed", "hidden"] {
+            let key = test_pending_oauth_api_key(&Uuid::new_v4().to_string(), &org, "provider");
+            let mut service = crate::test_utils::test_user_service(
+                &Uuid::new_v4().to_string(),
+                &org,
+                label,
+                &Uuid::new_v4().to_string(),
+                None,
+                None,
+            );
+            service.api_key_id = Some(key.id.clone());
+            ids.push(service.id.clone());
+            keys.push(key.id.clone());
+            db.collection::<crate::models::user_service::UserService>(
+                crate::models::user_service::COLLECTION_NAME,
+            )
+            .insert_one(service)
+            .await
+            .unwrap();
+            db.collection::<UserApiKey>(USER_API_KEYS)
+                .insert_one(key)
+                .await
+                .unwrap();
+        }
+        db.collection::<OrgMembership>(MEMBERS)
+            .insert_one(crate::test_utils::test_membership(
+                &org,
+                &actor,
+                OrgRole::Admin,
+                Some(vec![ids[0].clone()]),
+            ))
+            .await
+            .unwrap();
+        let state = test_app_state(db.clone());
+        assert_eq!(
+            resolve_api_key_for_auth_flow(&state, &actor, &org, Some(&ids[0]))
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            keys[0]
+        );
+        for id in [&ids[1], &keys[1], &Uuid::new_v4().to_string()] {
+            assert!(
+                resolve_api_key_for_auth_flow(&state, &actor, &org, Some(id))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            resolve_api_key_for_auth_flow(&state, &actor, &org, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_oauth_target_org(&state, &actor, Some(&org), true)
+                .await
+                .is_err()
+        );
+        assert_eq!(get_api_key(&db, &keys[1]).await.status, "pending_auth");
     }
 
     #[tokio::test]

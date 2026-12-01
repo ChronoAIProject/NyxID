@@ -1827,6 +1827,12 @@ impl AppError {
     }
 
     /// The same client-safe payload for JSON responses and streaming errors.
+    /// User-visible text for HTTP, tool results and streaming transports.
+    /// Internal diagnostics stay in protected server logs.
+    pub fn public_message(&self) -> String {
+        self.response_body().message
+    }
+
     pub fn response_body(&self) -> ErrorResponse {
         if let Self::BillingRecoveryFailed { source, .. }
         | Self::BillingRecoveryWaiting { source } = self

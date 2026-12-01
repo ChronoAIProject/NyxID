@@ -361,19 +361,19 @@ impl JwtKeys {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|_| AppError::Unauthorized("Invalid token".into()))?;
         if header.alg != Algorithm::RS256 {
-            return Err(AppError::Unauthorized("Invalid token algorithm".into()));
+            return Err(AppError::Unauthorized("Invalid token".into()));
         }
         let kid = header
             .kid
             .as_deref()
-            .ok_or_else(|| AppError::Unauthorized("Missing token key identifier".into()))?;
+            .ok_or_else(|| AppError::Unauthorized("Invalid token".into()))?;
         if kid == self.kid {
             return Ok(&self.decoding);
         }
         self.retained
             .get(kid)
             .map(|(key, _)| key)
-            .ok_or_else(|| AppError::Unauthorized("Unknown token key identifier".into()))
+            .ok_or_else(|| AppError::Unauthorized("Invalid token".into()))
     }
 
     pub fn public_keys(&self, legacy_active: &serde_json::Value) -> Vec<serde_json::Value> {

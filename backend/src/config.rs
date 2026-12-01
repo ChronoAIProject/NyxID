@@ -3057,26 +3057,31 @@ mod mobile_app_return_scheme_tests {
         ] {
             for invalid in ["0", "-1", "86401", "9223372036854775807", "invalid"] {
                 assert!(
-                    std::panic::catch_unwind(|| token_lifetime(name, Some(invalid), 900, true))
-                        .is_err(),
+                    std::panic::catch_unwind(|| super::token_lifetime(
+                        name,
+                        Some(invalid),
+                        900,
+                        true
+                    ))
+                    .is_err(),
                     "{name} {invalid}"
                 );
             }
             for valid in ["1", "86400"] {
                 assert_eq!(
-                    token_lifetime(name, Some(valid), 900, true),
+                    super::token_lifetime(name, Some(valid), 900, true),
                     valid.parse::<i64>().unwrap()
                 );
             }
-            assert_eq!(token_lifetime(name, None, 900, true), 900);
+            assert_eq!(super::token_lifetime(name, None, 900, true), 900);
         }
         assert_eq!(
-            token_lifetime("JWT_REFRESH_TTL_SECS", Some("604800"), 604800, false),
+            super::token_lifetime("JWT_REFRESH_TTL_SECS", Some("604800"), 604800, false),
             604800
         );
         for invalid in ["0", "-1", "9223372036854775807", "invalid"] {
             assert!(
-                std::panic::catch_unwind(|| token_lifetime(
+                std::panic::catch_unwind(|| super::token_lifetime(
                     "JWT_REFRESH_TTL_SECS",
                     Some(invalid),
                     604800,

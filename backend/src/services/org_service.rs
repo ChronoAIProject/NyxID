@@ -1115,6 +1115,22 @@ pub enum OwnerAccess {
 }
 
 impl OwnerAccess {
+    /// Effective concrete-service restriction, shared by list and action gates.
+    pub fn service_scope(&self) -> Option<&[String]> {
+        match self {
+            Self::Direct => None,
+            Self::Forbidden => Some(&[]),
+            Self::AsOrgAdmin {
+                allowed_service_ids,
+                ..
+            }
+            | Self::AsOrgMember {
+                allowed_service_ids,
+                ..
+            } => allowed_service_ids.as_deref(),
+        }
+    }
+
     pub(crate) fn eligibility_revision(&self) -> i64 {
         match self {
             Self::AsOrgAdmin {

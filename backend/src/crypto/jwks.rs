@@ -127,20 +127,13 @@ impl VerifyError {
     }
 
     fn into_app_error(self) -> AppError {
-        match self {
-            Self::NoMatchingKey => {
-                AppError::ExternalTokenInvalid("No matching key found for token".to_string())
+        match &self {
+            Self::Other(detail) => {
+                tracing::debug!(%detail, "External ID token verification rejected")
             }
-            Self::InvalidSignature => {
-                AppError::ExternalTokenInvalid("Token signature is invalid".to_string())
-            }
-            Self::Expired => AppError::ExternalTokenInvalid("Token has expired".to_string()),
-            Self::InvalidAudience => AppError::ExternalTokenInvalid("Invalid audience".to_string()),
-            Self::InvalidIssuer => AppError::ExternalTokenInvalid("Invalid issuer".to_string()),
-            Self::Other(message) => {
-                AppError::ExternalTokenInvalid(format!("Token verification failed: {message}"))
-            }
+            other => tracing::debug!(reason = ?other, "External ID token verification rejected"),
         }
+        AppError::ExternalTokenInvalid("External ID token is invalid".into())
     }
 }
 
@@ -289,14 +282,13 @@ impl JwksCache {
     ) -> AppResult<GoogleIdTokenClaims> {
         // Decode header to get kid (without verifying signature yet)
         let header = jsonwebtoken::decode_header(token)
-            .map_err(|e| AppError::ExternalTokenInvalid(format!("Invalid JWT header: {e}")))?;
+            .map_err(|_| AppError::ExternalTokenInvalid("External ID token is invalid".into()))?;
 
         // Only accept RS256
         if header.alg != Algorithm::RS256 {
-            return Err(AppError::ExternalTokenInvalid(format!(
-                "Unsupported algorithm: {:?} (expected RS256)",
-                header.alg
-            )));
+            return Err(AppError::ExternalTokenInvalid(
+                "External ID token is invalid".into(),
+            ));
         }
 
         let kid = header.kid.as_deref();
@@ -331,7 +323,7 @@ impl JwksCache {
         expected_audience: &str,
     ) -> AppResult<AppleIdTokenClaims> {
         let header = jsonwebtoken::decode_header(token)
-            .map_err(|e| AppError::ExternalTokenInvalid(format!("Invalid JWT header: {e}")))?;
+            .map_err(|_| AppError::ExternalTokenInvalid("External ID token is invalid".into()))?;
 
         if header.alg != APPLE_ID_TOKEN_ALGORITHM {
             return Err(AppError::ExternalTokenInvalid(format!(

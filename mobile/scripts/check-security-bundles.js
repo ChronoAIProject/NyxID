@@ -28,10 +28,11 @@ for (const platform of ['ios', 'android']) {
   visit(output);
   if (!sources.size) throw new Error(`${platform} has no bundle source map`);
   const modules = [...sources].sort();
-  if (modules.some(source => /node_modules\/(?:@expo\/cli|image-size|zod\/v3)\//.test(source))) {
-    throw new Error(`${platform} includes an unexpected build-only dependency`);
-  }
-  report.platforms[platform] = {sourceCount: modules.length, sources: modules};
+  const unexpected = modules.filter(source => /node_modules\/(?:@expo\/cli|image-size|zod\/v3)\//.test(source));
+  report.platforms[platform] = {sourceCount: modules.length, sources: modules, unexpected};
 }
 fs.writeFileSync('dist/casa-bundle-modules.json', JSON.stringify(report, null, 2)+'\n');
+for (const [platform, result] of Object.entries(report.platforms)) {
+  if (result.unexpected.length) throw new Error(`${platform} includes unexpected dependencies: ${result.unexpected.join(', ')}`);
+}
 console.log('iOS and Android production-mode JS bundles and source module inventories verified.');

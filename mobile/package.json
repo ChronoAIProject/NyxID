@@ -155,7 +155,8 @@
       "metro-source-map@0.83.5": "0.83.8",
       "metro-symbolicate@0.83.5": "0.83.8",
       "metro-transform-plugins@0.83.5": "0.83.8",
-      "metro-transform-worker@0.83.5": "0.83.8"
+      "metro-transform-worker@0.83.5": "0.83.8",
+      "cross-spawn@^7": "^7.1.0"
     },
     "patchedDependencies": {
       "expo-secure-store@55.0.12": "patches/expo-secure-store@55.0.12.patch",

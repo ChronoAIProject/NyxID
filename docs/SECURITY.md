@@ -950,3 +950,32 @@ A relying party's independently maintained local session, an upstream social
 provider session and offline signature verification have their own boundaries.
 Evidence for those clients must document their logout integration and expiry
 behavior separately.
+
+### Object authorization and public tool failures
+
+Catalog proxy discovery applies the catalog read policy before totals and
+pagination. Requirement, endpoint, documentation and specification reads share
+that policy. Node binding creation checks catalog read authority before writing
+or returning the service name. Organization group deletion requires management
+authority before any member-thread, asynchronous-operation or machine cleanup.
+Scoped administrators' endpoint and pool-candidate listings intersect their
+concrete service scope with any credential restriction.
+
+Provider connection initiation resolves an exact owned key or service, applies
+write authority and the same backing-service restriction, and propagates database
+failures. A supplied missing or forbidden placeholder cannot silently fall back
+to a provider-wide credential write. Legacy provider-wide listing, refresh and
+disconnect require an unscoped organization administrator.
+
+Explicit proxy selectors check owner/organization authority before route-identity
+diagnostics. MCP initialized notifications validate session ownership before
+extending idle expiry. External-subject broker binding lookup requires a
+confidential OAuth client. OAuth refresh revocation matches the original client;
+ordinary OAuth clients cannot revoke a service-account credential class.
+
+User-visible MCP error strings use the HTTP error projection, which hides
+internal and database diagnostics. JWT key/algorithm failures have one public
+invalid-token result. DPoP crypto/header failures share one proof error, while
+method, target and replay checks keep their protocol outcomes. External ID-token
+verification failures use fixed copy. Detailed server diagnostics require
+access-controlled log custody and a separate deployed evidence capture.

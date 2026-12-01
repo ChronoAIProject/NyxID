@@ -1404,6 +1404,7 @@ pub async fn delete_group(
         return Ok(StatusCode::NO_CONTENT);
     }
     let access = crate::services::org_group_service::get(&state.db, &owner, &id, None).await?;
+    access.require_manage()?;
     let attempts = stop_group_threads(&state, &access).await?;
     if access.org.is_some() {
         crate::services::org_group_service::delete(&state.db, &access).await?;

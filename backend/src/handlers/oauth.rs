@@ -3535,12 +3535,13 @@ pub async fn list_bindings_by_external_subject(
         _ => return Ok(empty()),
     };
 
-    if oauth_service::authenticate_client(&state.db, &client_id, Some(&client_secret))
-        .await
-        .is_err()
-    {
-        return Ok(empty());
-    }
+    match oauth_service::authenticate_client(&state.db, &client_id, Some(&client_secret)).await {
+        Ok(client) if client.client_type == "confidential" => {}
+        Ok(_) | Err(AppError::Unauthorized(_)) | Err(AppError::AuthenticationFailed(_)) => {
+            return Ok(empty());
+        }
+        Err(error) => return Err(error),
+    };
 
     let external_subject = validate_external_subject_params(
         query.external_subject_platform.as_deref(),
@@ -3699,15 +3700,18 @@ pub async fn revoke(
             _ => return Ok(StatusCode::OK),
         };
 
-    if oauth_service::authenticate_client(
+    match oauth_service::authenticate_client(
         &state.db,
         &caller_client_id,
         client_secret.as_ref().map(|s| s.as_str()),
     )
     .await
-    .is_err()
     {
-        return Ok(StatusCode::OK);
+        Ok(_) => {}
+        Err(AppError::Unauthorized(_)) | Err(AppError::AuthenticationFailed(_)) => {
+            return Ok(StatusCode::OK);
+        }
+        Err(error) => return Err(error),
     }
 
     // Broker-binding revocation: detect via the explicit token_type_hint or
@@ -3749,29 +3753,23 @@ pub async fn revoke(
 
     if claims.token_type == "refresh" {
         // Revoke the refresh token in the database
-        let _ = state
+        state
             .db
             .collection::<crate::models::refresh_token::RefreshToken>(
                 crate::models::refresh_token::COLLECTION_NAME,
             )
             .update_one(
-                doc! { "jti": &claims.jti, "revoked": false },
+                doc! { "jti": &claims.jti, "client_id": &caller_client_id, "revoked": false },
                 doc! { "$set": { "revoked": true } },
             )
-            .await;
+            .await?;
         return Ok(StatusCode::OK);
     }
 
     // For service account tokens, revoke via the SA tokens collection
     if claims.sa == Some(true) {
-        let _ = state
-            .db
-            .collection::<ServiceAccountToken>(SA_TOKENS)
-            .update_one(
-                doc! { "jti": &claims.jti, "revoked": false },
-                doc! { "$set": { "revoked": true } },
-            )
-            .await;
+        // SA client authority is managed by its own token lifecycle routes.
+        // An ordinary OAuth client cannot revoke another credential class.
         return Ok(StatusCode::OK);
     }
 
