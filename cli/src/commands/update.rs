@@ -28,6 +28,380 @@ const RETAINED_VERSION_COUNT: usize = 3;
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 pub(super) const SOURCE_BUILD_MARKER: &str = ".local-source.json";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackageManager {
+    Homebrew,
+    Npm,
+    Pnpm,
+    Yarn,
+    Cargo,
+}
+
+impl PackageManager {
+    pub(crate) fn slug(self) -> &'static str {
+        match self {
+            Self::Homebrew => "homebrew",
+            Self::Npm => "npm",
+            Self::Pnpm => "pnpm",
+            Self::Yarn => "yarn",
+            Self::Cargo => "cargo",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Homebrew => "Homebrew",
+            Self::Cargo => "Cargo",
+            _ => self.slug(),
+        }
+    }
+
+    fn default_package(self) -> &'static str {
+        match self {
+            Self::Homebrew => "nyxid",
+            _ => "nyxid-cli",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ManagedInstall {
+    pub(crate) manager: PackageManager,
+    pub(crate) binary_path: PathBuf,
+    pub(crate) resolved_path: Option<PathBuf>,
+    pub(crate) package_name: String,
+    pub(crate) upgrade_command: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct ManagedInstallRefusal {
+    pub(crate) managed: ManagedInstall,
+    pub(crate) json: bool,
+}
+
+impl std::fmt::Display for ManagedInstallRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Refusing in-place self-update because nyxid is managed by {} ({}).\n\
+             Upgrade with your package manager instead:\n  {}\n\
+             To refresh installed AI skills only, run:\n  nyxid update --skills-only\n\
+             To force a standalone self-update anyway, re-run with:\n  nyxid update --force",
+            self.managed.manager.display_name(),
+            self.managed.binary_path.display(),
+            self.managed.upgrade_command,
+        )
+    }
+}
+
+impl std::error::Error for ManagedInstallRefusal {}
+
+impl ManagedInstallRefusal {
+    pub(crate) fn json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "error": "managed_install",
+            "status": "refused",
+            "package_manager": self.managed.manager.slug(),
+            "package_manager_display": self.managed.manager.display_name(),
+            "package_name": self.managed.package_name,
+            "binary_path": self.managed.binary_path,
+            "resolved_path": self.managed.resolved_path,
+            "upgrade_command": self.managed.upgrade_command,
+            "skills_only_command": "nyxid update --skills-only",
+            "force_command": "nyxid update --force",
+            "message": self.to_string(),
+        })
+    }
+}
+
+enum InstallManagerOverride {
+    Automatic,
+    Unmanaged,
+    Managed(PackageManager),
+}
+
+fn install_manager_override(
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<InstallManagerOverride> {
+    if env("NYXID_CLI_UNMANAGED_INSTALL").is_some_and(|value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        )
+    }) {
+        return Ok(InstallManagerOverride::Unmanaged);
+    }
+    let value = env("NYXID_INSTALL_MANAGER").unwrap_or_default();
+    Ok(match value.trim().to_ascii_lowercase().as_str() {
+        "" => InstallManagerOverride::Automatic,
+        "none" | "unmanaged" | "standalone" => InstallManagerOverride::Unmanaged,
+        "homebrew" | "brew" => InstallManagerOverride::Managed(PackageManager::Homebrew),
+        "npm" => InstallManagerOverride::Managed(PackageManager::Npm),
+        "pnpm" => InstallManagerOverride::Managed(PackageManager::Pnpm),
+        "yarn" => InstallManagerOverride::Managed(PackageManager::Yarn),
+        "cargo" => InstallManagerOverride::Managed(PackageManager::Cargo),
+        _ => anyhow::bail!(
+            "Unrecognized NYXID_INSTALL_MANAGER; use homebrew, brew, npm, pnpm, yarn, cargo, none, unmanaged, or standalone"
+        ),
+    })
+}
+
+fn install_env(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+}
+
+/// Lexical paths deliberately do not use host-OS Path components: Windows
+/// installations must classify identically in tests running on Unix, and vice versa.
+struct InstallPath {
+    segments: Vec<String>,
+    windows: bool,
+    absolute: bool,
+}
+
+impl InstallPath {
+    fn new(path: &Path) -> Self {
+        let text = path.to_string_lossy().replace('\\', "/");
+        let text = if text
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("//?/UNC/"))
+        {
+            format!("//{}", &text[8..])
+        } else {
+            text.strip_prefix("//?/").unwrap_or(&text).to_owned()
+        };
+        let windows =
+            path.to_string_lossy().contains('\\') || text.as_bytes().get(1) == Some(&b':');
+        let absolute = text.starts_with('/') || text.as_bytes().get(1) == Some(&b':');
+        let root_segments = if text.starts_with("//") {
+            2
+        } else if text.as_bytes().get(1) == Some(&b':') {
+            1
+        } else {
+            0
+        };
+        let mut segments = Vec::new();
+        for segment in text.split('/').filter(|s| !s.is_empty() && *s != ".") {
+            if segment == ".." {
+                if segments.len() > root_segments && segments.last().is_some_and(|s| s != "..") {
+                    segments.pop();
+                } else if !absolute {
+                    segments.push(segment.to_owned());
+                }
+            } else {
+                segments.push(segment.to_owned());
+            }
+        }
+        Self {
+            segments,
+            windows,
+            absolute,
+        }
+    }
+
+    fn eq(&self, left: &str, right: &str) -> bool {
+        if self.windows {
+            left.eq_ignore_ascii_case(right)
+        } else {
+            left == right
+        }
+    }
+
+    fn starts_with(&self, prefix: &Self) -> bool {
+        self.absolute == prefix.absolute
+            && !prefix.segments.is_empty()
+            && self.segments.len() >= prefix.segments.len()
+            && self
+                .segments
+                .iter()
+                .zip(&prefix.segments)
+                .all(|(a, b)| self.eq(a, b))
+    }
+
+    fn contains(&self, pattern: &[&str]) -> bool {
+        self.segments
+            .windows(pattern.len())
+            .any(|window| window.iter().zip(pattern).all(|(a, b)| self.eq(a, b)))
+    }
+
+    fn contains_ignore_ascii_case(&self, pattern: &[&str]) -> bool {
+        self.segments.windows(pattern.len()).any(|window| {
+            window
+                .iter()
+                .zip(pattern)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        })
+    }
+
+    fn under_env(&self, env: &impl Fn(&str) -> Option<String>, name: &str) -> bool {
+        env(name)
+            .filter(|s| !s.trim().is_empty())
+            .is_some_and(|root| self.starts_with(&Self::new(Path::new(&root))))
+    }
+
+    fn manager(&self, env: &impl Fn(&str) -> Option<String>) -> Option<PackageManager> {
+        if self.contains(&[".pnpm"])
+            || self.contains(&["pnpm", "global"])
+            || self.contains(&["Library", "pnpm"])
+            || self.contains(&[".local", "share", "pnpm"])
+            || self.contains(&["AppData", "Local", "pnpm"])
+            || self.under_env(env, "PNPM_HOME")
+        {
+            return Some(PackageManager::Pnpm);
+        }
+        if self.contains_ignore_ascii_case(&[".config", "yarn", "global"])
+            || self.contains_ignore_ascii_case(&["Yarn", "Data", "global"])
+            || self.contains_ignore_ascii_case(&[".yarn", "berry"])
+        {
+            return Some(PackageManager::Yarn);
+        }
+        // npm installed through Homebrew still owns its global packages.
+        if self.contains(&["node_modules"]) || self.contains(&["AppData", "Roaming", "npm"]) {
+            return Some(PackageManager::Npm);
+        }
+        if self.starts_with(&Self::new(Path::new("/opt/homebrew")))
+            || self.starts_with(&Self::new(Path::new("/usr/local/Cellar")))
+            || self.starts_with(&Self::new(Path::new("/usr/local/Homebrew")))
+            || (self.starts_with(&Self::new(Path::new("/usr/local/opt")))
+                && self
+                    .segments
+                    .get(3)
+                    .is_some_and(|s| s.to_ascii_lowercase().starts_with("nyxid")))
+            || self.contains(&[".linuxbrew"])
+            || self
+                .segments
+                .windows(2)
+                .any(|s| self.eq(&s[0], "Cellar") && s[1].to_ascii_lowercase().starts_with("nyxid"))
+            || self.under_env(env, "HOMEBREW_CELLAR")
+        {
+            return Some(PackageManager::Homebrew);
+        }
+        let cargo_bin = env("CARGO_HOME")
+            .filter(|s| !s.trim().is_empty())
+            .map(|root| Self::new(Path::new(&format!("{root}/bin"))));
+        if cargo_bin.is_some_and(|root| self.starts_with(&root))
+            || self.segments.windows(3).last().is_some_and(|s| {
+                self.eq(&s[0], ".cargo")
+                    && self.eq(&s[1], "bin")
+                    && (self.eq(&s[2], "nyxid") || self.eq(&s[2], "nyxid.exe"))
+            })
+        {
+            return Some(PackageManager::Cargo);
+        }
+        None
+    }
+
+    fn package(
+        &self,
+        manager: PackageManager,
+        env: &impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        if manager == PackageManager::Homebrew {
+            let formula = self
+                .segments
+                .windows(2)
+                .find(|s| self.eq(&s[0], "Cellar"))
+                .map(|s| s[1].clone())
+                .or_else(|| {
+                    self.segments
+                        .windows(2)
+                        .enumerate()
+                        .find(|(i, s)| *i > 0 && self.eq(&s[0], "opt"))
+                        .map(|(_, s)| s[1].clone())
+                });
+            return formula.or_else(|| {
+                let root = InstallPath::new(Path::new(&env("HOMEBREW_CELLAR")?));
+                self.starts_with(&root)
+                    .then(|| self.segments.get(root.segments.len()).cloned())
+                    .flatten()
+            });
+        }
+        // Skip pnpm's outer node_modules/.pnpm store wrapper; the first actual
+        // package is the public package, not a nested optional platform package.
+        self.segments
+            .windows(2)
+            .enumerate()
+            .find(|(_, s)| self.eq(&s[0], "node_modules") && !self.eq(&s[1], ".pnpm"))
+            .and_then(|(i, s)| {
+                if s[1].starts_with('@') {
+                    Some(format!("{}/{}", s[1], self.segments.get(i + 2)?))
+                } else {
+                    Some(s[1].clone())
+                }
+            })
+    }
+}
+
+fn safe_package(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('-')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._@/-".contains(&c))
+        && value.split('/').all(|segment| !segment.is_empty())
+}
+
+/// Pure classifier: all environment and symlink resolution is supplied by the
+/// caller. No filesystem probes, network requests, or process-global mutations.
+fn classify_managed_install(
+    current_exe: &Path,
+    resolved_exe: Option<&Path>,
+    versions_root: &Path,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Option<ManagedInstall> {
+    let override_manager = match install_manager_override(env).ok()? {
+        InstallManagerOverride::Unmanaged => return None,
+        InstallManagerOverride::Managed(manager) => Some(manager),
+        InstallManagerOverride::Automatic => None,
+    };
+    let paths = resolved_exe
+        .into_iter()
+        .chain(std::iter::once(current_exe))
+        .map(InstallPath::new)
+        .collect::<Vec<_>>();
+    if override_manager.is_none()
+        && paths.iter().any(|path| {
+            path.segments
+                .last()
+                .is_some_and(|s| path.eq(s, ".update-controller"))
+                || path.starts_with(&InstallPath::new(versions_root))
+        })
+    {
+        return None;
+    }
+    let manager = override_manager.or_else(|| paths.iter().find_map(|p| p.manager(env)))?;
+    let package_name = env("NYXID_INSTALL_PACKAGE")
+        .or_else(|| paths.iter().find_map(|p| p.package(manager, env)))
+        .filter(|package| safe_package(package))
+        .unwrap_or_else(|| manager.default_package().to_owned());
+    let upgrade_command = match manager {
+        PackageManager::Homebrew => format!("brew upgrade {package_name}"),
+        PackageManager::Npm => format!("npm update -g {package_name}"),
+        PackageManager::Pnpm => format!("pnpm update -g {package_name}"),
+        PackageManager::Yarn => format!("yarn global upgrade {package_name}"),
+        PackageManager::Cargo => {
+            format!("cargo install --git {REPO_URL} nyxid-cli --locked --force")
+        }
+    };
+    Some(ManagedInstall {
+        manager,
+        binary_path: current_exe.to_path_buf(),
+        resolved_path: resolved_exe.map(Path::to_path_buf),
+        package_name,
+        upgrade_command,
+    })
+}
+
+/// Infallible for startup notices; mutating paths separately validate overrides.
+pub(crate) fn detect_managed_install() -> Option<ManagedInstall> {
+    let current = std::env::current_exe().ok()?;
+    let resolved = fs::canonicalize(&current).ok();
+    let root = install_versions_root().ok()?;
+    let canonical_root = fs::canonicalize(&root).unwrap_or(root);
+    classify_managed_install(&current, resolved.as_deref(), &canonical_root, &install_env)
+}
+
 pub async fn run(args: UpdateArgs) -> Result<()> {
     if let Some(command) = args.command.clone() {
         anyhow::ensure!(
@@ -36,6 +410,9 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
                 && !args.rollback
                 && !args.list_versions
                 && !args.from_source
+                && !args.force
+                && !args.json
+                && matches!(args.output, crate::cli::OutputFormat::Table)
                 && args.version.is_none(),
             "Automatic update policy cannot be combined with manual update flags"
         );
@@ -43,11 +420,23 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
         return auto::run(command).await;
     }
     if args.list_versions {
-        return list_versions();
+        return list_versions(&args);
     }
 
     if args.check {
         return check_cli_update(&args).await;
+    }
+    if !args.skills_only {
+        install_manager_override(&install_env)?;
+        if !args.force
+            && let Some(managed) = detect_managed_install()
+        {
+            return Err(ManagedInstallRefusal {
+                managed,
+                json: args.wants_json(),
+            }
+            .into());
+        }
     }
     let _lock = auto::lock_update()?;
     if args.rollback {
@@ -120,42 +509,67 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
 async fn check_cli_update(args: &UpdateArgs) -> Result<()> {
     let client = github_client()?;
     let release = resolve_release(&client, args.version.as_deref()).await?;
+    println!(
+        "{}",
+        format_update_check(args, release.as_ref(), detect_managed_install().as_ref())?
+    );
+    Ok(())
+}
+
+fn format_update_check(
+    args: &UpdateArgs,
+    release: Option<&GitHubRelease>,
+    managed: Option<&ManagedInstall>,
+) -> Result<String> {
     let installed = format!("v{}", env!("CARGO_PKG_VERSION"));
-
-    println!("Installed: {installed}");
-
-    let Some(release) = release else {
-        println!("Latest: unavailable");
-        println!("Status: no NyxID GitHub releases were found yet");
-        return Ok(());
-    };
-
     let target = current_target();
     let asset_name = asset_name_for_target(target)?;
-    let asset_available = release_asset(&release, &asset_name).is_some();
-    let label = if args.version.is_some() {
-        "Requested"
-    } else {
-        "Latest"
-    };
+    let asset_available = release.is_some_and(|r| release_asset(r, &asset_name).is_some());
+    let status = release.map_or("no NyxID GitHub releases were found yet", |r| {
+        cli_update_status(&installed, &r.tag_name, asset_available)
+    });
+    if args.wants_json() {
+        let tag = release.map(|r| r.tag_name.as_str());
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "installed": installed,
+            "latest": if args.version.is_none() { tag } else { None },
+            "requested": if args.version.is_some() { tag } else { None },
+            "target": target,
+            "binary_asset": asset_name,
+            "asset_available": asset_available,
+            "status": status,
+            "managed": managed.is_some(),
+            "install_source": managed.map_or("standalone", |m| m.manager.slug()),
+            "package_manager": managed.map(|m| m.manager.slug()),
+            "upgrade_command": managed.map_or("nyxid update", |m| m.upgrade_command.as_str()),
+        }))?);
+    }
 
-    println!("{label}: {}", release.tag_name);
-    println!("Target: {target}");
-    println!(
-        "Binary asset: {}",
-        if asset_available {
-            asset_name
+    let mut lines = vec![format!("Installed: {installed}")];
+    if let Some(release) = release {
+        let label = if args.version.is_some() {
+            "Requested"
         } else {
-            format!("{asset_name} (not found)")
-        }
-    );
-
-    println!(
-        "Status: {}",
-        cli_update_status(&installed, &release.tag_name, asset_available)
-    );
-
-    Ok(())
+            "Latest"
+        };
+        lines.push(format!("{label}: {}", release.tag_name));
+        lines.push(format!("Target: {target}"));
+        lines.push(format!(
+            "Binary asset: {asset_name}{}",
+            if asset_available { "" } else { " (not found)" }
+        ));
+    } else {
+        lines.push("Latest: unavailable".into());
+    }
+    lines.push(format!("Status: {status}"));
+    if let Some(managed) = managed {
+        lines.push(format!(
+            "Managed by: {} (upgrade with `{}`)",
+            managed.manager.display_name(),
+            managed.upgrade_command
+        ));
+    }
+    Ok(lines.join("\n"))
 }
 
 fn cli_update_status(installed: &str, release_tag: &str, asset_available: bool) -> &'static str {
@@ -1242,10 +1656,22 @@ pub(crate) fn format_installed_versions(versions: &[InstalledVersion], root: &Pa
     lines.join("\n")
 }
 
-fn list_versions() -> Result<()> {
+fn list_versions(args: &UpdateArgs) -> Result<()> {
     let root = install_versions_root()?;
     let versions = installed_versions()?;
-    println!("{}", format_installed_versions(&versions, &root));
+    if args.wants_json() {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "install_root": root,
+                "versions": versions.iter().map(|v| serde_json::json!({
+                    "tag": v.tag, "binary": v.binary, "active": v.active,
+                })).collect::<Vec<_>>(),
+            }))?
+        );
+    } else {
+        println!("{}", format_installed_versions(&versions, &root));
+    }
     Ok(())
 }
 
@@ -1610,6 +2036,571 @@ async fn exec_skills_update(new_bin: &Path, base_url: &Option<String>) -> Result
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    fn managed_at(
+        path: &str,
+        resolved: Option<&str>,
+        vars: &[(&str, &str)],
+    ) -> Option<ManagedInstall> {
+        classify_managed_install(
+            Path::new(path),
+            resolved.map(Path::new),
+            Path::new("/home/alice/.local/share/nyxid/versions"),
+            &|key| {
+                vars.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).to_owned())
+            },
+        )
+    }
+
+    #[test]
+    fn managed_install_cross_platform_layouts() {
+        use PackageManager::*;
+        let cases = [
+            (
+                "/opt/homebrew/Cellar/nyxid/0.79.0/bin/nyxid",
+                Homebrew,
+                "nyxid",
+            ),
+            ("/opt/homebrew/bin/nyxid", Homebrew, "nyxid"),
+            (
+                "/opt/homebrew/Cellar/nyxid-cli/0.79.0/bin/nyxid",
+                Homebrew,
+                "nyxid-cli",
+            ),
+            (
+                "/usr/local/Cellar/nyxid/0.79.0/bin/nyxid",
+                Homebrew,
+                "nyxid",
+            ),
+            ("/usr/local/Homebrew/bin/nyxid", Homebrew, "nyxid"),
+            ("/usr/local/opt/nyxid-cli/bin/nyxid", Homebrew, "nyxid-cli"),
+            (
+                "/home/linuxbrew/.linuxbrew/Cellar/nyxid/0.79.0/bin/nyxid",
+                Homebrew,
+                "nyxid",
+            ),
+            ("/home/alice/.linuxbrew/bin/nyxid", Homebrew, "nyxid"),
+            (
+                "/custom/Cellar/nyxid-cli/0.79.0/bin/nyxid",
+                Homebrew,
+                "nyxid-cli",
+            ),
+            (
+                "/usr/local/lib/node_modules/@nyxids/cli/bin/nyxid",
+                Npm,
+                "@nyxids/cli",
+            ),
+            (
+                "/opt/homebrew/lib/node_modules/nyxid-cli/bin/nyxid",
+                Npm,
+                "nyxid-cli",
+            ),
+            (
+                "/home/alice/.nvm/versions/node/v22.1.0/lib/node_modules/nyxid-cli/bin/nyxid",
+                Npm,
+                "nyxid-cli",
+            ),
+            (
+                r"C:\Users\alice\AppData\Roaming\npm\node_modules\@nyxids\cli\bin\nyxid.exe",
+                Npm,
+                "@nyxids/cli",
+            ),
+            (
+                r"\\?\C:\Users\alice\AppData\Roaming\npm\nyxid.exe",
+                Npm,
+                "nyxid-cli",
+            ),
+            (
+                r"c:\users\alice\appdata\roaming\NPM\NODE_MODULES\nyxid-cli\bin\NYXID.EXE",
+                Npm,
+                "nyxid-cli",
+            ),
+            (
+                "/usr/lib/node_modules/@nyxids/cli/node_modules/@nyxids/cli-darwin-arm64/bin/nyxid",
+                Npm,
+                "@nyxids/cli",
+            ),
+            (
+                "/Users/alice/Library/pnpm/global/5/node_modules/nyxid-cli/bin/nyxid",
+                Pnpm,
+                "nyxid-cli",
+            ),
+            ("/Users/alice/Library/pnpm/nyxid", Pnpm, "nyxid-cli"),
+            (
+                "/home/alice/.local/share/pnpm/global/5/node_modules/nyxid-cli/bin/nyxid",
+                Pnpm,
+                "nyxid-cli",
+            ),
+            (
+                "/home/alice/.pnpm/@nyxids+cli@0.79.0/node_modules/@nyxids/cli/bin/nyxid",
+                Pnpm,
+                "@nyxids/cli",
+            ),
+            (
+                "/pnpm/global/5/node_modules/.pnpm/@nyxids+cli@0.79.0/node_modules/@nyxids/cli/bin/nyxid",
+                Pnpm,
+                "@nyxids/cli",
+            ),
+            (
+                r"C:\Users\alice\AppData\Local\pnpm\global\5\node_modules\nyxid-cli\bin\nyxid.exe",
+                Pnpm,
+                "nyxid-cli",
+            ),
+            (
+                "/home/alice/.config/yarn/global/node_modules/nyxid-cli/bin/nyxid",
+                Yarn,
+                "nyxid-cli",
+            ),
+            (
+                "/Users/alice/.config/yarn/global/node_modules/@nyxids/cli/bin/nyxid",
+                Yarn,
+                "@nyxids/cli",
+            ),
+            ("/home/alice/.yarn/berry/cache/nyxid", Yarn, "nyxid-cli"),
+            (
+                r"C:\Users\alice\AppData\Local\Yarn\Data\global\node_modules\@nyxids\cli\bin\nyxid.exe",
+                Yarn,
+                "@nyxids/cli",
+            ),
+            ("/Users/alice/.cargo/bin/nyxid", Cargo, "nyxid-cli"),
+            ("/home/alice/.cargo/bin/nyxid", Cargo, "nyxid-cli"),
+            (r"C:\Users\alice\.cargo\bin\nyxid.exe", Cargo, "nyxid-cli"),
+        ];
+        for (path, manager, package) in cases {
+            let managed =
+                managed_at(path, None, &[]).unwrap_or_else(|| panic!("not detected: {path}"));
+            assert_eq!(managed.manager, manager, "{path}");
+            assert_eq!(managed.package_name, package, "{path}");
+            let expected = match manager {
+                Homebrew => format!("brew upgrade {package}"),
+                Npm => format!("npm update -g {package}"),
+                Pnpm => format!("pnpm update -g {package}"),
+                Yarn => format!("yarn global upgrade {package}"),
+                Cargo => format!("cargo install --git {REPO_URL} nyxid-cli --locked --force"),
+            };
+            assert_eq!(managed.upgrade_command, expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn unmanaged_layouts_and_lexical_version_root_exemption() {
+        for path in [
+            "/usr/local/bin/nyxid",
+            "/usr/local/opt/other/bin/nyxid",
+            "/home/alice/.local/bin/nyxid",
+            "/repo/target/debug/nyxid",
+            "/home/alice/.cargo/bin/other",
+            "/home/alice/.cargo/bin/nested/nyxid",
+            "/opt/homebrew-other/bin/nyxid",
+            "/home/alice/.cargo/bin/.update-controller",
+            "/home/alice/.local/share/nyxid/versions/v0.79.0/nyxid",
+        ] {
+            assert!(managed_at(path, None, &[]).is_none(), "{path}");
+        }
+        assert!(
+            managed_at(
+                "/home/alice/.cargo/bin/nyxid",
+                Some("/home/alice/.local/share/nyxid/versions/./v0.79.0/../v0.79.1/nyxid"),
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            classify_managed_install(
+                Path::new(r"C:\Users\alice\.cargo\bin\nyxid.exe"),
+                Some(Path::new(r"\\?\C:\Users\alice\versions\v0.79.0\nyxid.exe")),
+                Path::new("c:/users/alice/versions"),
+                &|_| None
+            )
+            .is_none()
+        );
+        // Explicit management wins even inside the standalone root.
+        assert_eq!(
+            managed_at(
+                "/home/alice/.local/share/nyxid/versions/v1/nyxid",
+                None,
+                &[("NYXID_INSTALL_MANAGER", "npm")]
+            )
+            .unwrap()
+            .manager,
+            PackageManager::Npm
+        );
+    }
+
+    #[test]
+    fn extended_unc_paths_and_root_parent_segments_normalize_lexically() {
+        assert!(
+            classify_managed_install(
+                Path::new(r"\\server\share\.cargo\bin\nyxid.exe"),
+                Some(Path::new(
+                    r"\\?\UNC\server\share\versions\v0.79.0\nyxid.exe"
+                )),
+                Path::new(r"\\server\share\versions"),
+                &|_| None,
+            )
+            .is_none()
+        );
+        assert!(managed_at("/../opt/homebrew/bin/nyxid", None, &[]).is_some());
+        assert!(
+            classify_managed_install(
+                Path::new(r"C:\..\versions\v0.79.0\nyxid.exe"),
+                None,
+                Path::new(r"C:\versions"),
+                &|_| None,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn resolved_manager_precedes_invoked_manager_and_preserves_paths() {
+        let current = "/home/alice/.cargo/bin/nyxid";
+        let resolved = "/opt/homebrew/lib/node_modules/@nyxids/cli/bin/nyxid";
+        let managed = managed_at(current, Some(resolved), &[]).unwrap();
+        assert_eq!(managed.manager, PackageManager::Npm);
+        assert_eq!(managed.binary_path, Path::new(current));
+        assert_eq!(managed.resolved_path.as_deref(), Some(Path::new(resolved)));
+        assert_eq!(
+            managed_at(
+                "/usr/local/bin/nyxid",
+                Some("/usr/local/Cellar/nyxid-cli/1/bin/nyxid"),
+                &[]
+            )
+            .unwrap()
+            .package_name,
+            "nyxid-cli"
+        );
+    }
+
+    #[test]
+    fn managed_environment_overrides_and_custom_prefixes() {
+        for (value, expected) in [
+            (" HoMeBrEw ", PackageManager::Homebrew),
+            ("brew", PackageManager::Homebrew),
+            ("NPM", PackageManager::Npm),
+            ("pnpm", PackageManager::Pnpm),
+            ("yarn", PackageManager::Yarn),
+            ("Cargo", PackageManager::Cargo),
+        ] {
+            assert_eq!(
+                managed_at(
+                    "/standalone/nyxid",
+                    None,
+                    &[("NYXID_INSTALL_MANAGER", value)]
+                )
+                .unwrap()
+                .manager,
+                expected
+            );
+        }
+        for value in ["none", "UNMANAGED", " Standalone "] {
+            assert!(
+                managed_at(
+                    "/opt/homebrew/bin/nyxid",
+                    None,
+                    &[("NYXID_INSTALL_MANAGER", value)]
+                )
+                .is_none()
+            );
+        }
+        for path in [
+            "/opt/homebrew/bin/nyxid",
+            "/node_modules/nyxid-cli/bin/nyxid",
+        ] {
+            for value in ["1", "true", "/private/staging"] {
+                assert!(
+                    managed_at(
+                        path,
+                        None,
+                        &[
+                            ("NYXID_CLI_UNMANAGED_INSTALL", value),
+                            ("NYXID_INSTALL_MANAGER", "npm")
+                        ]
+                    )
+                    .is_none()
+                );
+            }
+            for value in ["", "0", "FALSE", "No", " off "] {
+                assert!(
+                    managed_at(path, None, &[("NYXID_CLI_UNMANAGED_INSTALL", value)]).is_some()
+                );
+            }
+        }
+        for value in ["", "   "] {
+            assert!(
+                managed_at(
+                    "/opt/homebrew/bin/nyxid",
+                    None,
+                    &[("NYXID_INSTALL_MANAGER", value)]
+                )
+                .is_some()
+            );
+        }
+        assert!(
+            install_manager_override(
+                &|name| (name == "NYXID_INSTALL_MANAGER").then(|| "standalon".into())
+            )
+            .is_err()
+        );
+        assert!(
+            managed_at(
+                "/opt/homebrew/bin/nyxid",
+                None,
+                &[("NYXID_INSTALL_MANAGER", "standalon")]
+            )
+            .is_none()
+        );
+        for (path, key, root, expected, package) in [
+            (
+                "/custom/cargo/bin/nyxid",
+                "CARGO_HOME",
+                "/custom/cargo",
+                PackageManager::Cargo,
+                "nyxid-cli",
+            ),
+            (
+                r"D:\tools\cargo\bin\nyxid.exe",
+                "CARGO_HOME",
+                r"d:\tools\cargo",
+                PackageManager::Cargo,
+                "nyxid-cli",
+            ),
+            (
+                "/custom/pnpm/nyxid",
+                "PNPM_HOME",
+                "/custom/pnpm",
+                PackageManager::Pnpm,
+                "nyxid-cli",
+            ),
+            (
+                "/custom/brew/nyxid-custom/1/bin/nyxid",
+                "HOMEBREW_CELLAR",
+                "/custom/brew",
+                PackageManager::Homebrew,
+                "nyxid-custom",
+            ),
+        ] {
+            let managed = managed_at(path, None, &[(key, root)]).unwrap();
+            assert_eq!(managed.manager, expected);
+            assert_eq!(managed.package_name, package);
+        }
+    }
+
+    #[test]
+    fn managed_custom_prefixes_match_complete_segments() {
+        for (key, root) in [
+            ("CARGO_HOME", "/custom/cargo"),
+            ("PNPM_HOME", "/custom/pnpm"),
+            ("HOMEBREW_CELLAR", "/custom/brew"),
+        ] {
+            let path = format!("{root}-other/bin/nyxid");
+            assert!(managed_at(&path, None, &[(key, root)]).is_none());
+        }
+        assert_eq!(
+            managed_at(
+                "/custom/cargo/bin/nyxid-real",
+                None,
+                &[("CARGO_HOME", "/custom/cargo")]
+            )
+            .unwrap()
+            .manager,
+            PackageManager::Cargo
+        );
+        let managed = managed_at(
+            r"C:\tools\node_modules\.PNPM\store\NODE_MODULES\@nyxids\cli\bin\nyxid.exe",
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(managed.manager, PackageManager::Pnpm);
+        assert_eq!(managed.package_name, "@nyxids/cli");
+        assert_eq!(
+            managed_at(
+                "/home/alice/.cargo/bin/nyxid",
+                Some("/home/alice/.local/share/nyxid/versions-other/v1/nyxid"),
+                &[]
+            )
+            .unwrap()
+            .manager,
+            PackageManager::Cargo
+        );
+        assert_eq!(
+            managed_at(
+                "/opt/homebrew/Cellar/nyxid-cli/1/bin/nyxid",
+                None,
+                &[("NYXID_INSTALL_PACKAGE", "company/tap/nyxid")]
+            )
+            .unwrap()
+            .upgrade_command,
+            "brew upgrade company/tap/nyxid"
+        );
+    }
+
+    #[test]
+    fn managed_packages_are_sanitized_before_commands_are_rendered() {
+        for (manager, default) in [
+            ("brew", "nyxid"),
+            ("npm", "nyxid-cli"),
+            ("pnpm", "nyxid-cli"),
+            ("yarn", "nyxid-cli"),
+        ] {
+            for unsafe_name in [
+                "",
+                "-flag",
+                "a//b",
+                "../nyxid",
+                "x..y",
+                "foo;touch x",
+                "$(whoami)",
+                "name\ncommand",
+                &"a".repeat(129),
+            ] {
+                let managed = managed_at(
+                    "/standalone/nyxid",
+                    None,
+                    &[
+                        ("NYXID_INSTALL_MANAGER", manager),
+                        ("NYXID_INSTALL_PACKAGE", unsafe_name),
+                    ],
+                )
+                .unwrap();
+                assert_eq!(managed.package_name, default, "{unsafe_name}");
+            }
+            assert_eq!(
+                managed_at(
+                    "/standalone/nyxid",
+                    None,
+                    &[
+                        ("NYXID_INSTALL_MANAGER", manager),
+                        ("NYXID_INSTALL_PACKAGE", "org/nyxid-cli@1.2_3")
+                    ]
+                )
+                .unwrap()
+                .package_name,
+                "org/nyxid-cli@1.2_3"
+            );
+        }
+        for (path, expected) in [
+            ("/opt/homebrew/Cellar/nyxid;touch bad/1/bin/nyxid", "nyxid"),
+            ("/node_modules/nyxid;touch bad/bin/nyxid", "nyxid-cli"),
+            ("/node_modules/-nyxid/bin/nyxid", "nyxid-cli"),
+        ] {
+            assert_eq!(managed_at(path, None, &[]).unwrap().package_name, expected);
+        }
+        assert_eq!(
+            managed_at(
+                "/node_modules/@nyxids/cli/bin/nyxid",
+                None,
+                &[("NYXID_INSTALL_PACKAGE", "unsafe name")]
+            )
+            .unwrap()
+            .package_name,
+            "nyxid-cli"
+        );
+    }
+
+    fn update_args(args: &[&str]) -> UpdateArgs {
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from(
+            ["nyxid", "update"].into_iter().chain(args.iter().copied()),
+        )
+        .unwrap();
+        let crate::cli::Commands::Update(args) = cli.command else {
+            panic!("update args")
+        };
+        args
+    }
+
+    #[test]
+    fn managed_refusal_and_check_output_contracts() {
+        let managed = managed_at("/opt/homebrew/Cellar/nyxid/0.79.0/bin/nyxid", None, &[]).unwrap();
+        let refusal = ManagedInstallRefusal {
+            managed: managed.clone(),
+            json: false,
+        };
+        let error: anyhow::Error = refusal.into();
+        assert_eq!(
+            crate::error_format::render_error(&error, false),
+            "Error: Refusing in-place self-update because nyxid is managed by Homebrew (/opt/homebrew/Cellar/nyxid/0.79.0/bin/nyxid).\nUpgrade with your package manager instead:\n  brew upgrade nyxid\nTo refresh installed AI skills only, run:\n  nyxid update --skills-only\nTo force a standalone self-update anyway, re-run with:\n  nyxid update --force"
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&crate::error_format::render_error(&error, true)).unwrap();
+        assert_eq!(value["error"], "managed_install");
+        assert_eq!(value["status"], "refused");
+        assert_eq!(value["package_manager_display"], "Homebrew");
+        assert_eq!(value["upgrade_command"], "brew upgrade nyxid");
+        assert!(value["resolved_path"].is_null());
+
+        let release = GitHubRelease {
+            tag_name: "v99.0.0".into(),
+            assets: vec![GitHubAsset {
+                name: asset_name_for_target(current_target()).unwrap(),
+                browser_download_url: "https://example.invalid/nyxid".into(),
+            }],
+        };
+        let human = format_update_check(&update_args(&["--check"]), Some(&release), Some(&managed))
+            .unwrap();
+        assert_eq!(
+            human,
+            format!(
+                "Installed: v{}\nLatest: v99.0.0\nTarget: {}\nBinary asset: {}\nStatus: update available\nManaged by: Homebrew (upgrade with `brew upgrade nyxid`)",
+                env!("CARGO_PKG_VERSION"),
+                current_target(),
+                release.assets[0].name
+            )
+        );
+        for flag in [
+            &["--check", "--json"][..],
+            &["--check", "--output", "json"][..],
+        ] {
+            for install in [None, Some(&managed)] {
+                let value: serde_json::Value = serde_json::from_str(
+                    &format_update_check(&update_args(flag), Some(&release), install).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(value["latest"], "v99.0.0");
+                assert!(value["requested"].is_null());
+                assert_eq!(value["asset_available"], true);
+                assert_eq!(value["managed"], install.is_some());
+                assert_eq!(
+                    value["install_source"],
+                    if install.is_some() {
+                        "homebrew"
+                    } else {
+                        "standalone"
+                    }
+                );
+                assert_eq!(
+                    value["upgrade_command"],
+                    if install.is_some() {
+                        "brew upgrade nyxid"
+                    } else {
+                        "nyxid update"
+                    }
+                );
+            }
+        }
+        let args = update_args(&["--check", "--version", "99.0.0", "--json"]);
+        let requested: serde_json::Value =
+            serde_json::from_str(&format_update_check(&args, Some(&release), None).unwrap())
+                .unwrap();
+        assert_eq!(requested["requested"], "v99.0.0");
+        assert!(requested["latest"].is_null());
+        let empty: serde_json::Value =
+            serde_json::from_str(&format_update_check(&args, None, None).unwrap()).unwrap();
+        assert_eq!(empty["asset_available"], false);
+        assert!(empty["latest"].is_null());
+        assert_eq!(empty["status"], "no NyxID GitHub releases were found yet");
+        assert_eq!(
+            format_update_check(&update_args(&["--check"]), None, None).unwrap(),
+            format!(
+                "Installed: v{}\nLatest: unavailable\nStatus: no NyxID GitHub releases were found yet",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
 
     #[tokio::test]
     async fn source_ref_resolution_peels_annotated_tags_and_rejects_missing_or_mutable_refs() {
