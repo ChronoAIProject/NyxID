@@ -1896,7 +1896,9 @@ marker scope; a consumed marker stays inactive. Compatible pre-generation
 ordinary markers can retain a historically correlated pending card under exact
 scope and claim checks. Conversation-key HTTP callback authentication alone
 cannot establish a new producing-generation association; the durable pending
-card remains visible and decidable by the owner. See the
+card remains visible and decidable by the owner. An uncorrelated refused callback
+leaves the model turn failed instead of substituting a confirmation-card result.
+The owner can decide the pending card and resume under its exact consent. See the
 exact recovery contract below for claim, crash and idempotent hook semantics. Retained scope survives downgrade and event classification loss only to
 require stricter proof, never to grant model execution. A sorted orphan row that
 loses ownership between scan and offer is skipped without losing earlier or later
