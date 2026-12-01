@@ -1435,7 +1435,7 @@ pub fn reason_copy(code: &str) -> String {
         "continuation_limit_exceeded" => "The run reached its continuation limit.".into(),
         "coordinator_protocol_unsupported" => "The run used an unsupported completion protocol.".into(),
         code if code.starts_with("push_") => automation::message(code).into(),
-        code => TurnError::new(code).message,
+        code => TurnError::new(code).message.to_string(),
     }
 }
 

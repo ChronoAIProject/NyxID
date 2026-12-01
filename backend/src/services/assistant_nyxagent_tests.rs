@@ -520,7 +520,7 @@ fn insufficient_credits_is_a_stable_terminal_code() {
     let error = TurnError::new("insufficient_credits");
     assert_eq!(error.code, "insufficient_credits");
     assert_eq!(
-        error.message,
+        error.message.as_ref(),
         "There aren't enough credits to run this turn."
     );
     for (status, bound) in [
@@ -543,7 +543,7 @@ fn insufficient_credits_is_a_stable_terminal_code() {
     let error = result.error.unwrap();
     assert_eq!(error.code, "insufficient_credits");
     assert_eq!(
-        error.message,
+        error.message.as_ref(),
         "There aren't enough credits to run this turn."
     );
     assert_eq!(result.text, "partial");
@@ -8728,7 +8728,7 @@ fn guest_1995_route_refusal_copy_requires_current_exact_failure_evidence() {
     let mapped = attribute(&error, turn, now);
     assert_eq!(mapped.code, "guest_model_route_required");
     assert_eq!(
-        mapped.message,
+        mapped.message.as_ref(),
         "This assistant can't answer right now. Please try again later."
     );
     assert_eq!(mapped.upstream_code.as_deref(), Some("turn_failed"));

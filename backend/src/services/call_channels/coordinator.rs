@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 fn guest_route_refusal(error: Option<&engine::TurnError>) -> Option<&str> {
     error
         .filter(|error| error.code == "guest_model_route_required")
-        .map(|error| error.message.as_str())
+        .map(|error| error.message.as_ref())
 }
 
 pub fn webhook_url(state: &AppState, b: &Binding) -> String {

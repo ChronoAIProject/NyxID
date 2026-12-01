@@ -654,12 +654,18 @@ mod source_binding_tests {
                 .delete_many(doc! {})
                 .await
                 .unwrap();
-            db.collection(EVENTS).insert_one(&event).await.unwrap();
-            db.collection(crate::models::assistant_message::COLLECTION_NAME)
+            db.collection::<NyxbotEvent>(EVENTS)
+                .insert_one(&event)
+                .await
+                .unwrap();
+            db.collection::<AssistantMessage>(crate::models::assistant_message::COLLECTION_NAME)
                 .insert_one(&message)
                 .await
                 .unwrap();
-            db.collection(RESPONSES).insert_one(&row).await.unwrap();
+            db.collection::<GatewayResponse>(RESPONSES)
+                .insert_one(&row)
+                .await
+                .unwrap();
             match scenario {
                 "deleted" => {
                     db.collection::<Document>(EVENTS)

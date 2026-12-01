@@ -95,7 +95,7 @@ async fn configure(f: &mut Fixture, slug: &str, product: GoogleProduct) {
     }
     f.state
         .db
-        .collection("downstream_services")
+        .collection::<crate::models::downstream_service::DownstreamService>("downstream_services")
         .replace_one(doc! {"_id":&f.catalog}, &catalog)
         .await
         .unwrap();
@@ -207,7 +207,7 @@ async fn retained_stop_never_cleans_a_successor_after_either_target_update_outco
                 .execution_permission_resume = true;
             f.state
                 .db
-                .collection("assistant_conversations")
+                .collection::<AssistantConversation>("assistant_conversations")
                 .replace_one(doc! {"_id":&row.id}, &row)
                 .await
                 .unwrap();

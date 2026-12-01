@@ -158,6 +158,8 @@ pub(crate) async fn grant(
         key,
         connection,
         &service.user_id,
+        method,
+        path,
     )
     .await
     .unwrap();

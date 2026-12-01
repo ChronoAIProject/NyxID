@@ -166,6 +166,8 @@ impl Fixture {
             &self.key,
             &self.connection,
             &self.owner,
+            "GET",
+            "/status",
         )
         .await
         .unwrap();
@@ -1065,6 +1067,8 @@ pub(crate) async fn seed_for_chat(
         &chat.api_key_id,
         connection,
         &chat.user_id,
+        method,
+        path,
     )
     .await
     .unwrap();
