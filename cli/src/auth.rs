@@ -1145,17 +1145,60 @@ pub async fn run_logout(base_url: &str, profile: Option<&str>) -> Result<()> {
     let revoked = if let Some(token) = &token
         && let Ok(client) = build_credential_http_client_for_url(profile, base_url)
     {
-        let request = if restricted {
-            client.delete(format!("{base_url}/api/v1/auth/agent-key/self"))
-        } else {
-            client.post(format!("{base_url}/api/v1/auth/logout"))
-        };
-        request
-            .bearer_auth(token.as_str())
-            .timeout(std::time::Duration::from_secs(5))
-            .send()
-            .await
-            .is_ok_and(|response| response.status().is_success())
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let request = if restricted {
+                client.delete(format!("{base_url}/api/v1/auth/agent-key/self"))
+            } else {
+                client.post(format!("{base_url}/api/v1/auth/logout"))
+            };
+            let response = match request.bearer_auth(token.as_str()).send().await {
+                Ok(response) => response,
+                Err(_) => return false,
+            };
+            if response.status().is_success() {
+                return true;
+            }
+            if restricted || response.status() != reqwest::StatusCode::UNAUTHORIZED {
+                return false;
+            }
+            // Serialize with other CLI refreshes and re-read the captured login.
+            // A new login must never be refreshed or revoked by old logout work.
+            let Ok(_refresh_lock) = acquire_refresh_lock(profile) else {
+                return false;
+            };
+            if login_generation(profile) != generation
+                || read_saved_token_for(profile).as_deref() != Some(token.as_str())
+            {
+                return false;
+            }
+            let Some(refresh) = read_saved_refresh_token_for(profile).map(zeroize::Zeroizing::new)
+            else {
+                return false;
+            };
+            match exchange_refresh_token(&client, base_url, refresh.as_str()).await {
+                RefreshExchange::Renewed {
+                    access_token,
+                    refresh_token,
+                } => {
+                    // Local logout owns the cleanup. Never publish this pair to
+                    // storage where it could overwrite a replacement account.
+                    let access = zeroize::Zeroizing::new(access_token);
+                    let _refresh = zeroize::Zeroizing::new(refresh_token);
+                    client
+                        .post(format!("{base_url}/api/v1/auth/logout"))
+                        .bearer_auth(access.as_str())
+                        .send()
+                        .await
+                        .is_ok_and(|response| response.status().is_success())
+                }
+                RefreshExchange::Rejected(rejection) => {
+                    rejection.reason != RefreshRejectionReason::Other
+                }
+                RefreshExchange::Network(_) => false,
+            }
+        })
+        .await
+        .unwrap_or(false)
     } else {
         false
     };

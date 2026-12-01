@@ -186,3 +186,15 @@ Deep link target:
 - [x] Session refresh-retry wrapper on mobile.
 - [ ] Push receipt endpoint and client mapping (deferred).
 - [ ] Mobile audit timeline endpoint/UI (deferred).
+
+## Explicit sign-out and captured session authority
+
+Sign-out commits the secure local tombstone before network cleanup. Push
+unbinding uses the captured old account credentials before bounded server
+revocation. The server logout request uses that captured access token. On HTTP
+401, it exchanges the captured refresh token and logs out with the resulting
+access token, without writing the rotated pair to device storage. A refresh
+401 confirms that the presented refresh authority is unavailable. Timeouts,
+network failures and other errors leave server revocation unconfirmed while
+local sign-out remains complete. Account replacement cannot change the
+credentials used by this cleanup.

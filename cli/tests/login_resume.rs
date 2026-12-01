@@ -1119,3 +1119,69 @@ async fn mcp_discovery_uses_granted_profile_and_preserves_server_scope_and_schem
             .any(|r| r.url.path().contains("/refresh"))
     );
 }
+
+#[tokio::test]
+async fn logout_renews_expired_access_only_for_the_saved_login() {
+    for refresh_status in [200, 401, 503] {
+        let server = MockServer::start().await;
+        let home = tempfile::tempdir().unwrap();
+        let access = uuid::Uuid::new_v4().to_string();
+        let refresh = uuid::Uuid::new_v4().to_string();
+        let successor = uuid::Uuid::new_v4().to_string();
+        Mock::given(method("POST"))
+            .and(path("/api/v1/auth/login-code/redeem"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "auth_kind":"account_session", "access_token":access, "refresh_token":refresh
+            })))
+            .mount(&server)
+            .await;
+        assert!(
+            run(
+                home.path(),
+                &["login", "--code", "AAAA-BBBB", "--base-url", &server.uri()]
+            )
+            .await
+            .status
+            .success()
+        );
+        Mock::given(method("POST"))
+            .and(path("/api/v1/auth/logout"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                format!("Bearer {access}"),
+            ))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path("/api/v1/auth/refresh"))
+            .and(body_partial_json(json!({"refresh_token":refresh})))
+            .respond_with(ResponseTemplate::new(refresh_status).set_body_json(if refresh_status==200 {
+                json!({"access_token":successor,"refresh_token":uuid::Uuid::new_v4().to_string()})
+            } else {json!({"error":"unauthorized","details":{"reason":"session_revoked"}})}))
+            .expect(1).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/auth/logout"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                format!("Bearer {successor}"),
+            ))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(if refresh_status == 200 { 1 } else { 0 })
+            .mount(&server)
+            .await;
+        let output = run(home.path(), &["logout"]).await;
+        assert!(output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.contains("could not be confirmed"),
+            refresh_status == 503
+        );
+        assert!(!home.path().join(".nyxid/access_token").exists());
+        assert!(!home.path().join(".nyxid/refresh_token").exists());
+        for secret in [&access, &refresh, &successor] {
+            assert!(!stderr.contains(secret));
+        }
+        server.verify().await;
+    }
+}

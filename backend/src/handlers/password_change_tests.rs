@@ -1265,3 +1265,147 @@ async fn password_change_without_session_id_and_reset_end_fallback_mcp_sessions(
         "another user's MCP session is untouched"
     );
 }
+
+#[tokio::test]
+async fn expired_access_refresh_then_logout_revokes_only_its_session() {
+    let state = state("casa_expired_logout").await;
+    let (user, _) = actor(&state, None, false).await;
+    let mut expired = state.config.clone();
+    // Existing expired access must remain refreshable until its parent session ends.
+    expired.jwt_access_ttl_secs = -3600;
+    let first = token_service::create_session_and_issue_tokens(
+        &state.db,
+        &expired,
+        &state.jwt_keys,
+        &user.id,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let second = token_service::create_session_and_issue_tokens(
+        &state.db,
+        &state.config,
+        &state.jwt_keys,
+        &user.id,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        request(
+            &state,
+            "POST",
+            "/auth/logout",
+            Some(&first.access_token),
+            None,
+            None,
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, renewed) = request(
+        &state,
+        "POST",
+        "/auth/refresh",
+        None,
+        None,
+        None,
+        json!({"refresh_token": first.refresh_token}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    let access = renewed["access_token"].as_str().unwrap();
+    assert_eq!(
+        request(
+            &state,
+            "POST",
+            "/auth/logout",
+            Some(access),
+            None,
+            None,
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(
+            &state,
+            "GET",
+            "/users/me",
+            Some(access),
+            None,
+            None,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    for refresh in [
+        first.refresh_token.as_str(),
+        renewed["refresh_token"].as_str().unwrap(),
+    ] {
+        assert_eq!(
+            request(
+                &state,
+                "POST",
+                "/auth/refresh",
+                None,
+                None,
+                None,
+                json!({"refresh_token":refresh})
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        request(
+            &state,
+            "GET",
+            "/users/me",
+            Some(&second.access_token),
+            None,
+            None,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(
+            &state,
+            "POST",
+            "/auth/refresh",
+            None,
+            None,
+            None,
+            json!({"refresh_token":generate_random_token()})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(
+            &state,
+            "GET",
+            "/users/me",
+            Some(&second.access_token),
+            None,
+            None,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}
