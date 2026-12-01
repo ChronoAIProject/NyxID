@@ -54,7 +54,7 @@ Hand the `nyx_...` key value to the agent as an environment variable — never c
 
 ```bash
 export NYXID_API_KEY=nyx_...
-curl https://nyx-api.chrono-ai.fun/api/v1/proxy/s/llm-openai/models \
+curl https://api.nyxid.ai/api/v1/proxy/s/llm-openai/models \
   -H "Authorization: Bearer $NYXID_API_KEY"
 ```
 

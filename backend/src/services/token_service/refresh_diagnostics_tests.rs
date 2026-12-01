@@ -122,9 +122,14 @@ async fn refresh_diagnostics_parent_expired_revoked_or_removed() {
                 sessions.update_one(doc! {"_id": &tokens.session_id}, doc! {"$set":{"expires_at":bson::DateTime::from_chrono(Utc::now()-Duration::seconds(1))}}).await.unwrap();
             }
             "session_revoked" => {
-                revoke_session(&state.db, &tokens.session_id, None)
-                    .await
-                    .unwrap();
+                revoke_session(
+                    &state.db,
+                    &tokens.session_id,
+                    RevocationReason::Security,
+                    None,
+                )
+                .await
+                .unwrap();
             }
             _ => {
                 sessions

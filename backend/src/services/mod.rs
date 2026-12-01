@@ -63,6 +63,8 @@ pub mod auth_agent_key_login_service;
 pub mod auth_device_service;
 pub mod auth_service;
 pub mod billing;
+pub mod browser_sso_provider;
+pub mod browser_sso_rp;
 pub mod cae_webhook_service;
 pub mod call_channels;
 pub mod caller_token_approval;

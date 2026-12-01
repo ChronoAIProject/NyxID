@@ -70,7 +70,7 @@ This returns a table of `METHOD PATH` rows with one-line descriptions from the s
 You can also query the endpoint list via API:
 
 ```bash
-curl https://nyx-api.chrono-ai.fun/api/v1/catalog/my-internal-api/endpoints \
+curl https://api.nyxid.ai/api/v1/catalog/my-internal-api/endpoints \
   -H "Authorization: Bearer $NYXID_API_KEY"
 ```
 

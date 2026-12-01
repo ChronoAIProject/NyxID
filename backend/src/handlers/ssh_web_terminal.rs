@@ -73,6 +73,7 @@ pub async fn ssh_web_terminal(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> AppResult<Response> {
+    crate::mw::csrf::check_websocket_origin(&state.config, &auth_user.auth_method, &headers)?;
     let billing_egress_permit =
         crate::services::billing::route_inventory::enforce_billing_egress_classification(
             Some(billing_route_policy),

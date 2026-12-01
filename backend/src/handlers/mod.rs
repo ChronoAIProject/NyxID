@@ -51,6 +51,7 @@ pub mod billing_transfers;
 pub(crate) mod body_limit;
 pub mod brand_icons;
 pub mod broker_bindings;
+pub mod browser_sso;
 pub mod catalog;
 pub(crate) mod catalog_authority;
 pub mod channel_bots;

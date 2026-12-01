@@ -48,6 +48,22 @@ impl<'a> HistoricalAad<'a> {
         Self(aad.into())
     }
 
+    pub(crate) fn connector_callback(id: &str, owner: &str, provider: &str, pending: &str) -> Self {
+        let mut aad = b"nyxid:connector-callback:v1\0".to_vec();
+        for part in [
+            "oauth_states",
+            id,
+            owner,
+            "pending_callback",
+            provider,
+            pending,
+        ] {
+            aad.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            aad.extend_from_slice(part.as_bytes());
+        }
+        Self(aad.into())
+    }
+
     pub(crate) fn reattach_window(
         owner: &str,
         conversation: &str,

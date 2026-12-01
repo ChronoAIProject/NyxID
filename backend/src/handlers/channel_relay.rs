@@ -4340,6 +4340,7 @@ mod tests {
                 mfa_method: None,
                 mfa_assured: Some(false),
                 mfa_exemption: None,
+                federation: None,
                 id: Uuid::new_v4().to_string(),
                 user_id: fixture.conversation.user_id.clone(),
                 token_hash: crate::crypto::token::hash_token("channel-test-session"),
