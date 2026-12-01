@@ -21,28 +21,28 @@ const ERROR_LABELS: Record<string, string> = {
 };
 
 // Query strings carry identifiers only. Public copy comes from this allowlist.
-const ERROR_MESSAGES: Record<string, () => string> = {
-  invalid_request: () => translateUi("The authorization request is invalid."),
-  invalid_redirect_uri: () => translateUi("Contact the application developer to verify its registered redirect URI."),
-  not_found: () => translateUi("Confirm you are using the correct application and restart authorization."),
-  bad_request: () => translateUi("Restart authorization from the application and try again."),
-  validation_error: () => translateUi("Restart authorization from the application and try again."),
-  unauthorized: () => translateUi("Sign in and retry authorization."),
-  authentication_failed: () => translateUi("Sign in and retry authorization."),
-  login_required: () => translateUi("Sign in and retry authorization."),
-  forbidden: () => translateUi("Use an account with access to the requested application or service."),
-  mfa_required: () => translateUi("Complete multi-factor authentication and restart authorization."),
-  mfa_step_up_required: () => translateUi("Complete multi-factor authentication and restart authorization."),
-  invalid_scope: () => translateUi("The requested scope is invalid. Contact the application developer."),
-  invalid_target: () => translateUi("Use an account with access to the requested application or service."),
-  pkce_verification_failed: () => translateUi("PKCE verification failed. Restart authorization."),
-  consent_required: () => translateUi("Restart authorization and review the requested permissions."),
-  conflict: () => translateUi("Your authorization details changed. Start a new authorization request."),
-  social_auth_deactivated: () => translateUi("Contact your administrator to restore account access before retrying."),
-  required_service_not_connected: () => translateUi("Connect the required service, then retry authorization."),
-  oauth_authority_unavailable: () => translateUi("Authorization is temporarily unavailable. Try again shortly."),
-  rate_limited: () => translateUi("Wait a moment and retry authorization."),
-};
+const ERROR_MESSAGES = new Map<string, () => string>([
+  ["invalid_request", () => translateUi("The authorization request is invalid.")],
+  ["invalid_redirect_uri", () => translateUi("Contact the application developer to verify its registered redirect URI.")],
+  ["not_found", () => translateUi("Confirm you are using the correct application and restart authorization.")],
+  ["bad_request", () => translateUi("Restart authorization from the application and try again.")],
+  ["validation_error", () => translateUi("Restart authorization from the application and try again.")],
+  ["unauthorized", () => translateUi("Sign in and retry authorization.")],
+  ["authentication_failed", () => translateUi("Sign in and retry authorization.")],
+  ["login_required", () => translateUi("Sign in and retry authorization.")],
+  ["forbidden", () => translateUi("Use an account with access to the requested application or service.")],
+  ["mfa_required", () => translateUi("Complete multi-factor authentication and restart authorization.")],
+  ["mfa_step_up_required", () => translateUi("Complete multi-factor authentication and restart authorization.")],
+  ["invalid_scope", () => translateUi("The requested scope is invalid. Contact the application developer.")],
+  ["invalid_target", () => translateUi("Use an account with access to the requested application or service.")],
+  ["pkce_verification_failed", () => translateUi("PKCE verification failed. Restart authorization.")],
+  ["consent_required", () => translateUi("Restart authorization and review the requested permissions.")],
+  ["conflict", () => translateUi("Your authorization details changed. Start a new authorization request.")],
+  ["social_auth_deactivated", () => translateUi("Contact your administrator to restore account access before retrying.")],
+  ["required_service_not_connected", () => translateUi("Connect the required service, then retry authorization.")],
+  ["oauth_authority_unavailable", () => translateUi("Authorization is temporarily unavailable. Try again shortly.")],
+  ["rate_limited", () => translateUi("Wait a moment and retry authorization.")],
+]);
 
 export function OAuthErrorPage() {
   useUiTranslation();
@@ -50,10 +50,10 @@ export function OAuthErrorPage() {
   const navigate = useNavigate();
   const search = new URLSearchParams(window.location.search);
   const requestedCode = search.get("code") ?? "unknown_error";
-  const code = Object.prototype.hasOwnProperty.call(ERROR_MESSAGES, requestedCode)
+  const code = ERROR_MESSAGES.has(requestedCode)
     ? requestedCode
     : "unknown_error";
-  const message = ERROR_MESSAGES[code]?.()
+  const message = ERROR_MESSAGES.get(code)?.()
     ?? translateUi("An unexpected error occurred during authorization.");
   const requestedSlug = search.get("service_slug") ?? "";
   const serviceSlug = /^[a-z0-9_-]+$/.test(requestedSlug) ? requestedSlug : "";

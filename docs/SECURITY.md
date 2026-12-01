@@ -978,6 +978,8 @@ diagnostics. MCP initialized notifications validate session ownership before
 extending idle expiry. External-subject broker binding lookup requires a
 confidential OAuth client. OAuth refresh revocation matches the original client;
 ordinary OAuth clients cannot revoke a service-account credential class.
+A service account authenticates with its own active client credentials to revoke
+its own JTI; revocation issues no replacement token.
 
 User-visible MCP error strings use the HTTP error projection, which hides
 internal and database diagnostics. JWT key/algorithm failures have one public
@@ -998,3 +1000,25 @@ uses one public message; detailed validation diagnostics remain in operator logs
 Expired or invalid TOTP steps return `Invalid MFA code`. Protocol outcomes such
 as an expired challenge, DPoP target/method mismatch and replay retain their
 fixed actionable messages. No failure grants authentication or authorization.
+
+
+GCP service-account credential creation validates each requested existing service
+rebinding against its exact owner, organization membership and credential scope
+before contacting Google's token endpoint or storing a credential. An authorized
+administrator can create an unbound credential; this grants no service access.
+
+
+### Browser SSO credential and logout boundaries
+
+The browser-SSO provider issues a userinfo bearer token and signed ID assertion
+for 120 seconds. Userinfo validates the live grant in MongoDB. The relying-party
+login transaction expires after 300 seconds and is bound to its browser state,
+PKCE verifier and exact enrolled client. The grant record expires at the source
+session lifetime plus 600 seconds; it is a server record, not a bearer credential.
+
+Explicit NyxID logout revokes its session and refresh family, so the provider
+cannot issue a new downstream sign-in from that session. A previously issued
+userinfo token remains usable for at most its 120-second lifetime. Password
+change/reset and refresh replay additionally revoke source grants. Tenant apps'
+independent local sessions and upstream social-provider sessions have their own
+logout/expiry controls and require separate integration evidence.

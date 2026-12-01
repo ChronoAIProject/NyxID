@@ -3954,19 +3954,30 @@ pub async fn revoke(
             _ => return Ok(StatusCode::OK),
         };
 
-    match oauth_service::authenticate_client(
+    let revoking_sa = match oauth_service::authenticate_client(
         &state.db,
         &caller_client_id,
         client_secret.as_ref().map(|s| s.as_str()),
     )
     .await
     {
-        Ok(_) => {}
+        Ok(_) => None,
         Err(AppError::Unauthorized(_)) | Err(AppError::AuthenticationFailed(_)) => {
-            return Ok(StatusCode::OK);
+            let Some(secret) = client_secret.as_deref() else {
+                return Ok(StatusCode::OK);
+            };
+            match service_account_service::authenticate_client(&state.db, &caller_client_id, secret)
+                .await
+            {
+                Ok(sa) => Some(sa),
+                Err(AppError::Unauthorized(_)) | Err(AppError::AuthenticationFailed(_)) => {
+                    return Ok(StatusCode::OK);
+                }
+                Err(error) => return Err(error),
+            }
         }
         Err(error) => return Err(error),
-    }
+    };
 
     // Broker-binding revocation: detect via the explicit token_type_hint or
     // the `bnd_` prefix as a defensive fallback. RFC 7009 §2.1 makes the
@@ -3982,6 +3993,9 @@ pub async fn revoke(
             .starts_with(crate::models::oauth_broker_binding::BINDING_ID_PREFIX);
 
     if is_broker_binding {
+        if revoking_sa.is_some() {
+            return Ok(StatusCode::OK);
+        }
         oauth_broker_service::revoke_binding_by_client_as(
             &state.db,
             &caller_client_id,
@@ -4004,6 +4018,22 @@ pub async fn revoke(
         // Per RFC 7009, return 200 even if the token is invalid
         Err(_) => return Ok(StatusCode::OK),
     };
+
+    if let Some(sa) = revoking_sa {
+        if claims.sa == Some(true) && claims.sub == sa.id {
+            state
+                .db
+                .collection::<crate::models::service_account_token::ServiceAccountToken>(
+                    crate::models::service_account_token::COLLECTION_NAME,
+                )
+                .update_one(
+                    doc! {"jti":&claims.jti,"service_account_id":&sa.id,"revoked":false},
+                    doc! {"$set":{"revoked":true}},
+                )
+                .await?;
+        }
+        return Ok(StatusCode::OK);
+    }
 
     if claims.token_type == "refresh" {
         // Revoke the refresh token in the database
@@ -8200,6 +8230,122 @@ mod tests {
         .await
         .unwrap();
         assert!(response.bindings.is_empty());
+        db.drop().await.unwrap();
+    }
+
+    async fn revocation_sa(state: &AppState, name: &str) -> (ServiceAccount, String, String) {
+        let owner = Uuid::new_v4().to_string();
+        let (sa, secret) = service_account_service::create_service_account(
+            &state.db,
+            name,
+            None,
+            "proxy:*",
+            &[],
+            None,
+            &owner,
+        )
+        .await
+        .unwrap();
+        let token = service_account_service::authenticate_client_credentials(
+            &state.db,
+            &state.config,
+            &state.jwt_keys,
+            &sa.client_id,
+            &secret,
+            None,
+        )
+        .await
+        .unwrap();
+        (sa, secret, token.access_token)
+    }
+    async fn sa_middleware_accepts(state: &AppState, raw: &str) -> bool {
+        use axum::extract::FromRequestParts;
+        let request = axum::http::Request::builder()
+            .uri("/api/v1/proxy/example/test")
+            .header("Authorization", format!("Bearer {raw}"))
+            .body(())
+            .unwrap();
+        let (mut parts, _) = request.into_parts();
+        crate::mw::auth::AuthUser::from_request_parts(&mut parts, state)
+            .await
+            .is_ok()
+    }
+    #[tokio::test]
+    async fn service_account_can_revoke_its_own_token_without_issuing_a_replacement() {
+        let db = crate::test_utils::connect_transaction_test_database("oauth_sa_self_revoke").await;
+        let state = test_app_state(db.clone());
+        let (sa, secret, raw) = revocation_sa(&state, "self").await;
+        assert!(sa_middleware_accepts(&state, &raw).await);
+        let body: RevokeRequest = serde_json::from_value(
+            serde_json::json!({"token":raw,"client_id":sa.client_id,"client_secret":secret}),
+        )
+        .unwrap();
+        assert_eq!(
+            revoke(
+                AuditIp(None),
+                State(state.clone()),
+                HeaderMap::new(),
+                Form(body)
+            )
+            .await
+            .unwrap(),
+            StatusCode::OK
+        );
+        assert!(!sa_middleware_accepts(&state, &raw).await);
+        assert_eq!(
+            db.collection::<mongodb::bson::Document>(
+                crate::models::service_account_token::COLLECTION_NAME
+            )
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+            1
+        );
+        db.drop().await.unwrap();
+    }
+    #[tokio::test]
+    async fn service_account_and_oauth_clients_cannot_revoke_another_accounts_token() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("oauth_sa_foreign_revoke").await;
+        let state = test_app_state(db.clone());
+        let (owner, secret, raw) = revocation_sa(&state, "owner").await;
+        let (other, other_secret, _) = revocation_sa(&state, "other").await;
+        insert_public_client(&db, "ordinary-client", "openid").await;
+        for (client, credential) in [
+            (&other.client_id, other_secret.as_str()),
+            ("ordinary-client", ""),
+            (&owner.client_id, "incorrect-secret"),
+        ] {
+            let body: RevokeRequest = serde_json::from_value(
+                serde_json::json!({"token":raw,"client_id":client,"client_secret":credential}),
+            )
+            .unwrap();
+            assert_eq!(
+                revoke(
+                    AuditIp(None),
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    Form(body)
+                )
+                .await
+                .unwrap(),
+                StatusCode::OK
+            );
+            assert!(sa_middleware_accepts(&state, &raw).await);
+        }
+        let body: RevokeRequest = serde_json::from_value(
+            serde_json::json!({"token":raw,"client_id":owner.client_id,"client_secret":secret}),
+        )
+        .unwrap();
+        revoke(
+            AuditIp(None),
+            State(state.clone()),
+            HeaderMap::new(),
+            Form(body),
+        )
+        .await
+        .unwrap();
+        assert!(!sa_middleware_accepts(&state, &raw).await);
         db.drop().await.unwrap();
     }
 
