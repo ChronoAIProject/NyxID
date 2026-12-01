@@ -1592,7 +1592,7 @@ async fn owner_permission_resume_readiness_failure_preserves_known_success_and_a
         .await
         .unwrap();
         let resumed = event_turn(&f, &row).await;
-        if after_send {
+        let error = if after_send {
             let egress = LoseReadinessAfterEffect {
                 state: f.state.clone(),
                 inner: crate::handlers::assistant_nyxagent::http_egress(
@@ -1600,13 +1600,32 @@ async fn owner_permission_resume_readiness_failure_preserves_known_success_and_a
                     test_utils::test_auth_user(&f.owner),
                 ),
             };
-            let credential = load_credential(&f, &resumed).await;
-            assert!(matches!(
-                proposals::resume_turn(&f.state, &egress, &resumed, &credential)
-                    .await
-                    .unwrap(),
-                Some(proposals::ResumeOutcome::Continue(_))
-            ));
+            // Lose readiness inside the same runner that sent the effect, so
+            // the refusal is witnessed at release rather than on a fresh resume.
+            let mut credential = load_credential(&f, &resumed).await;
+            let (sender, _) = tokio::sync::broadcast::channel(256);
+            let error = Box::pin(runtime::execute_owner_turn(
+                &f.state,
+                &egress,
+                &runtime::owner_context(&resumed).unwrap(),
+                &resumed,
+                "",
+                &mut credential,
+                Some(crate::handlers::assistant_nyxagent::SERVER_TURN_POLICY),
+                &mut runtime::Events {
+                    inflight: None,
+                    checkpoint: None,
+                    sender,
+                    cursor: 0,
+                    reset_notified: false,
+                },
+                "test-block",
+                &mut String::new(),
+                &mut None,
+                None,
+            ))
+            .await
+            .unwrap_err();
             let stored = f
                 .state
                 .db
@@ -1626,6 +1645,7 @@ async fn owner_permission_resume_readiness_failure_preserves_known_success_and_a
                     .released_turn_id
                     .is_none()
             );
+            error
         } else {
             let interrupted = proposals::continuation::FAIL_BEFORE_SEND
                 .scope(true, execute(&f, &resumed))
@@ -1650,8 +1670,8 @@ async fn owner_permission_resume_readiness_failure_preserves_known_success_and_a
                 3
             );
             readiness_dependency(&f, true).await;
-        }
-        let error = execute(&f, &resumed).await.unwrap_err();
+            execute(&f, &resumed).await.unwrap_err()
+        };
         assert_eq!(error.code, "assistant_unavailable");
         assert_eq!(
             error.stage,
@@ -1849,16 +1869,28 @@ async fn owner_permission_resume_reuses_the_runners_verified_credential() {
                 .unwrap(),
             !revoke_relationship
         );
-        let result = execute_with_credential(&f, &resumed, credential)
-            .await
-            .unwrap();
+        let outcome = execute_with_credential(&f, &resumed, credential).await;
         if revoke_relationship {
-            assert!(
-                result
-                    .text
-                    .contains("authority or source is no longer available")
+            let error = outcome.unwrap_err();
+            assert_eq!(
+                error.disposition,
+                engine::TurnFailureDisposition::PermissionRefusal
             );
+            assert_eq!(error.stage, "permission_resume");
+            let saved = f
+                .state
+                .db
+                .collection::<ApprovalRequest>("approval_requests")
+                .find_one(doc! {"_id":&request.id})
+                .await
+                .unwrap()
+                .unwrap();
+            let proposal = proposals::proposal(&saved).unwrap();
+            assert_eq!(proposal.state, "queued");
+            assert!(proposal.result.is_none());
+            assert!(proposal.delivered_turn_id.is_none());
         } else {
+            let result = outcome.unwrap();
             assert_eq!(result.text, "Remaining task continued.");
         }
         assert_eq!(
