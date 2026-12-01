@@ -49,11 +49,23 @@ async fn owner_permission_repair_unmarked_evidence_has_no_dispatch_limit() {
             let mut history = Vec::new();
             for version in proposals::v3::AssistantVersion::ALL {
                 for n in 0..512 {
-                    history.push(version.selector(doc! {
+                    let storage = if version == proposals::v3::AssistantVersion::V5 {
+                        4
+                    } else {
+                        version.number()
+                    };
+                    history.push(doc! {
                         "_id":format!("historic-{}-{n}",version.number()),
-                        "execution_proposal.v1.conversation_id":"historical-conversation",
-                        "execution_proposal.v1.owner_continuation.released_turn_id":format!("release-{}-{n}",version.number()),
-                    }));
+                        "execution_proposal": {
+                            "version": version.number() as i32,
+                            format!("v{storage}"): {
+                                "conversation_id":"historical-conversation",
+                                "owner_continuation": {
+                                    "released_turn_id":format!("release-{}-{n}",version.number()),
+                                },
+                            },
+                        },
+                    });
                 }
             }
             f.state

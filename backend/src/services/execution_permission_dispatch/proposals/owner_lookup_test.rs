@@ -22,6 +22,7 @@ pub(crate) struct Fault {
 /// Fixture-only wire witness; never expose headers, credentials or assignment payloads.
 pub(crate) struct PreparedWitness {
     pub generated_correlation: Option<String>,
+    pub retained_correlation: Option<String>,
     pub method: String,
     pub path: String,
     pub body: serde_json::Value,
@@ -38,6 +39,11 @@ pub(crate) async fn prepared_witness(
         .unwrap();
     let effect: PreparedEffect = serde_json::from_slice(&raw).unwrap();
     PreparedWitness {
+        retained_correlation: effect
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-request-id"))
+            .map(|(_, value)| value.clone()),
         generated_correlation: effect.generated_correlation,
         method: effect.method,
         path: effect.path,

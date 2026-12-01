@@ -2043,6 +2043,9 @@ pub(crate) fn admit_http<'a>(
                 .decide(diagnostics::Decision::new("hard_denial", "policy_denied"));
             return Err(refused());
         }
+        let fresh_supervisor_decision = context.supervisor().is_some()
+            && matches!(&outcome, super::approval_service::ApprovalOutcome::NeedsApproval(p)
+                if p.resolution.fresh_decision && !p.resolution.from_org_policy && owner == actor);
         let mut floors = Vec::new();
         if matches!(outcome, super::approval_service::ApprovalOutcome::NeedsApproval(ref p) if !p.resolution.from_org_policy && !p.resolution.fresh_decision && owner == actor)
         {
@@ -2204,9 +2207,15 @@ pub(crate) fn admit_http<'a>(
             },
         )
         .await?;
-        if context.supervisor().is_some() && permit.is_none() {
+        if context.supervisor().is_some()
+            && permit.is_none()
+            && !(fresh_supervisor_decision && floors.is_empty() && context.drain.get().is_some())
+        {
             return Err(refused());
         }
+        // A key-specific Ask cannot be satisfied by an execution permission.
+        // With no other missing floor, its exact DM review uses the admitted
+        // drain/authority/task fences and the independent supervisor send claim.
         target.execution_permission = permit;
         Ok(())
     }))

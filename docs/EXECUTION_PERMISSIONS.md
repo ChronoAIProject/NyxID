@@ -1046,7 +1046,9 @@ and is capped by the original task and reply-source deadline.
 The separate [personal supervisor ledger-write review](chat/09-nyxbot-orchestrator.md#personal-supervisor-ledger-write-review-2605)
 uses `yes write-<code>` for one eligible delegated personal Bitable write under
 the underlying personal policy: PerRequest for unmarked work, and required Grant
-or PerRequest for marked assigned work, including implicit Writes only. It applies
+or PerRequest for marked assigned work, including implicit Writes only. A
+key-specific Ask uses the specialist key and remains a fresh DM decision in Full
+access, including when no satisfiable execution floor is missing. It applies
 to enrolled work with exact execution coverage and preserves the underlying
 policy's authority snapshot before any approval or legacy-return decision. Coverage can
 satisfy its declared personal-service layer; it never supplies this independent

@@ -927,7 +927,8 @@ async fn trace_lookup_journey(j: &Journey) -> Arc<LookupTrace> {
                 "receipt_id":Uuid::new_v4().to_string()});
             provider.provider.lock().unwrap().push(json!({
                 "method":"PUT","path":request.url.path(),"body":body,"result":result,
-                "request_id":request.headers.get("x-request-id").and_then(|value| value.to_str().ok())
+                "request_id":request.headers.get("x-request-id").and_then(|value| value.to_str().ok()),
+                "traceparent":request.headers.get("traceparent").and_then(|value| value.to_str().ok())
             }));
             ResponseTemplate::new(200).set_body_json(result)
         })
@@ -956,7 +957,8 @@ async fn trace_lookup_journey(j: &Journey) -> Arc<LookupTrace> {
             provider.provider.lock().unwrap().push(json!({
                 "method":"POST","path":request.url.path(),
                 "body":request.body_json::<Value>().unwrap(),"result":result,
-                "request_id":request.headers.get("x-request-id").and_then(|value| value.to_str().ok())
+                "request_id":request.headers.get("x-request-id").and_then(|value| value.to_str().ok()),
+                "traceparent":request.headers.get("traceparent").and_then(|value| value.to_str().ok())
             }));
             ResponseTemplate::new(200).set_body_json(result)
         })
@@ -1077,10 +1079,36 @@ async fn supervisor_write_marked_fresh_readback_skips_owner_lookup_and_revalidat
                 assert!(report.contains(read_id));
                 assert!(!report.contains(write_id));
                 if let Some(expected) = effect.generated_correlation.as_deref() {
-                    assert_eq!(provider[0]["request_id"], expected);
+                    assert_eq!(effect.retained_correlation.as_deref(), Some(expected));
+                    assert!(Uuid::parse_str(expected).is_ok());
+                    assert_ne!(
+                        provider[0]["request_id"], expected,
+                        "turn egress replaces the retained ingress correlation after semantic validation"
+                    );
                 } else {
                     assert!(!proxy, "only MCP omits the original HTTP correlation");
                 }
+                for request in &provider {
+                    let request_id =
+                        Uuid::parse_str(request["request_id"].as_str().unwrap()).unwrap();
+                    assert_eq!(request_id.get_version_num(), 4);
+                    if let Some(parent) = request["traceparent"].as_str() {
+                        let parts: Vec<_> = parent.split('-').collect();
+                        assert_eq!(parts.len(), 4);
+                        assert_eq!(parts[0], "00");
+                        assert_eq!(
+                            parts[1],
+                            Uuid::parse_str(&binding.specialist_turn)
+                                .unwrap()
+                                .simple()
+                                .to_string()
+                        );
+                        assert_eq!(parts[2].len(), 16);
+                        assert_ne!(u64::from_str_radix(parts[2], 16).unwrap(), 0);
+                        assert_eq!(parts[3], "01");
+                    }
+                }
+                assert_ne!(provider[0]["request_id"], provider[1]["request_id"]);
                 assert!(Uuid::parse_str(write_id).is_ok());
                 assert!(Uuid::parse_str(read_id).is_ok());
                 assert_eq!(effect.method, "PUT");
@@ -3499,13 +3527,51 @@ async fn supervisor_write_marked_key_specific_ask_keeps_exact_dm_floor_in_full_a
         ));
         assert_no_write(&j);
         reject_ordinary_web(&j, &review).await;
-        let denied = body_text(owner(&j, &format!("no write-{code}"), "ws14-key-deny").await).await;
-        assert!(denied.contains("Write rejected"));
-        tokio::time::timeout(Duration::from_secs(25), result)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_no_write(&j);
+        let response = body_text(
+            owner(
+                &j,
+                &format!("{} write-{code}", if proxy { "yes" } else { "no" }),
+                "ws14-key-decision",
+            )
+            .await,
+        )
+        .await;
+        assert!(response.contains(if proxy {
+            "Write approval saved"
+        } else {
+            "Write rejected"
+        }));
+        let report = owner_text(
+            &tokio::time::timeout(Duration::from_secs(25), result)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        if proxy {
+            assert_row_report(&report, &j, "Approved", 3);
+            assert_eq!(j.ledger.lock().unwrap().writes.len(), 1);
+            assert_eq!(j.ledger.lock().unwrap().control, "Untouched");
+        } else {
+            assert_no_write(&j);
+        }
+        assert_eq!(
+            j.state
+                .db
+                .collection::<Document>("approval_grants")
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            j.state
+                .db
+                .collection::<Document>("approval_requests")
+                .count_documents(doc! {"execution_proposal":{"$ne":null}})
+                .await
+                .unwrap(),
+            0
+        );
         remove_adapter(&j);
     }
 }
