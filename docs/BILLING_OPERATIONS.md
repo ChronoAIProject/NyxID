@@ -630,7 +630,9 @@ holds refuse admission with `WalletPaymentReview`.
 
 Deliver Checkout completion, asynchronous success/failure, expiry, charge refund
 and dispute events to `/api/v1/webhooks/stripe-billing`. NyxID verifies signatures
-and reads authoritative Checkout and PaymentIntent state. Payment/reversal
+and reads authoritative Checkout and PaymentIntent state. Both billing webhook
+parsers enforce the public server's 1 MiB body budget before signature processing
+and JSON deserialization, returning HTTP 413 for oversized input. Payment/reversal
 delivery waits for the exact-accounting cutover marker; analytics normalization
 does not block it. Credit delivery requires
 USD, automatic tax disabled or absent, zero tax, no discount/shipping, and total

@@ -1,5 +1,6 @@
 use crate::models::credits::Credits;
 use crate::services::billing::amounts::credit_expr;
+use crate::services::billing::webhook::MAX_BILLING_WEBHOOK_BODY_BYTES;
 use axum::{
     Json,
     body::Bytes,
@@ -1519,13 +1520,7 @@ pub async fn lago_webhook(
         AppError::Unauthorized("Lago webhook signature verification failed".to_string())
     })?;
 
-    verify_lago_signature(&headers, &body, expected_secret).map_err(|error| {
-        tracing::warn!(error = %error, "Lago webhook signature verification failed");
-        AppError::Unauthorized("Lago webhook signature verification failed".to_string())
-    })?;
-
-    let payload: serde_json::Value = serde_json::from_slice(&body)
-        .map_err(|_| AppError::BadRequest("Lago webhook payload must be valid JSON".to_string()))?;
+    let payload = parse_signed_lago_webhook(&headers, &body, expected_secret)?;
     let event_type = lago_event_type(&payload).ok_or_else(|| {
         AppError::BadRequest("Lago webhook payload is missing webhook_type".to_string())
     })?;
@@ -1615,6 +1610,31 @@ pub async fn stripe_billing_webhook(
         }
         Err(error) => Err(error),
     }
+}
+
+fn parse_signed_lago_webhook(
+    headers: &HeaderMap,
+    body: &[u8],
+    secret: &str,
+) -> AppResult<serde_json::Value> {
+    if body.len() > MAX_BILLING_WEBHOOK_BODY_BYTES {
+        return Err(AppError::RequestBodyTooLarge {
+            max_bytes: MAX_BILLING_WEBHOOK_BODY_BYTES,
+            context: "Lago billing webhook".into(),
+        });
+    }
+    verify_lago_signature(headers, body, secret).map_err(|error| {
+        tracing::warn!(error = %error, "Lago webhook signature verification failed");
+        AppError::Unauthorized("Lago webhook signature verification failed".to_string())
+    })?;
+    let invalid_payload = |_: serde_json::Error| {
+        AppError::BadRequest("Lago webhook payload must be valid JSON".to_string())
+    };
+    // Parse only JSON values within the byte budget and consume the whole document.
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let payload = serde_json::Value::deserialize(&mut deserializer).map_err(invalid_payload)?;
+    deserializer.end().map_err(invalid_payload)?;
+    Ok(payload)
 }
 
 fn verify_lago_signature(
@@ -2132,6 +2152,38 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn lago_webhook_bounds_signed_json_before_deserialization() {
+        let mut body = br#"{"webhook_type":"wallet.updated"}"#.to_vec();
+        body.resize(MAX_BILLING_WEBHOOK_BODY_BYTES, b' ');
+        let headers = signed_headers("secret", &body);
+        let payload = parse_signed_lago_webhook(&headers, &body, "secret").unwrap();
+        assert_eq!(lago_event_type(&payload), Some("wallet.updated"));
+
+        body.push(b' ');
+        let headers = signed_headers("secret", &body);
+        assert!(matches!(
+            parse_signed_lago_webhook(&headers, &body, "secret"),
+            Err(AppError::RequestBodyTooLarge { max_bytes, .. })
+                if max_bytes == MAX_BILLING_WEBHOOK_BODY_BYTES
+        ));
+    }
+
+    #[test]
+    fn lago_webhook_rejects_signed_trailing_documents_and_excessive_nesting() {
+        let nested = format!("{}0{}", "[".repeat(129), "]".repeat(129));
+        for body in [
+            br#"{"webhook_type":"wallet.updated"} {}"#.as_slice(),
+            nested.as_bytes(),
+        ] {
+            let headers = signed_headers("secret", body);
+            assert!(matches!(
+                parse_signed_lago_webhook(&headers, body, "secret"),
+                Err(AppError::BadRequest(_))
+            ));
+        }
     }
 
     #[test]

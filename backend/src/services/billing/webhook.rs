@@ -6,6 +6,10 @@ use crate::models::usage_meter::COLLECTION_NAME as USAGE_METER;
 use chrono::Utc;
 use mongodb::bson::{self, Bson, doc};
 use serde_json::Value;
+
+// Match the public listener's budget, including calls that bypass its extractor.
+pub(crate) const MAX_BILLING_WEBHOOK_BODY_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LagoWebhookAction {
     WalletRefreshed,

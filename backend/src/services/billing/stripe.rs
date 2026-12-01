@@ -5,6 +5,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use super::webhook::MAX_BILLING_WEBHOOK_BODY_BYTES;
 use crate::errors::{AppError, AppResult};
 use crate::models::billing_topup_session::StripePurchase;
 
@@ -490,6 +491,12 @@ impl Stripe {
     }
 
     pub(super) fn verify_event(&self, signature: &str, body: &[u8]) -> AppResult<Event> {
+        if body.len() > MAX_BILLING_WEBHOOK_BODY_BYTES {
+            return Err(AppError::RequestBodyTooLarge {
+                max_bytes: MAX_BILLING_WEBHOOK_BODY_BYTES,
+                context: "Stripe billing webhook".into(),
+            });
+        }
         let invalid = || AppError::BadRequest("Invalid Stripe webhook signature".into());
         let fields: Vec<_> = signature
             .split(',')
@@ -524,8 +531,12 @@ impl Stripe {
         if !matched {
             return Err(invalid());
         }
-        let event: Event = serde_json::from_slice(body)
-            .map_err(|_| AppError::BadRequest("Invalid Stripe webhook body".into()))?;
+        let invalid_body =
+            |_: serde_json::Error| AppError::BadRequest("Invalid Stripe webhook body".into());
+        // Event contains JSON primitives; the byte cap bounds their allocation.
+        let mut deserializer = serde_json::Deserializer::from_slice(body);
+        let event = Event::deserialize(&mut deserializer).map_err(invalid_body)?;
+        deserializer.end().map_err(invalid_body)?;
         if event.livemode != self.settings.mode.livemode()
             || event
                 .account
@@ -706,5 +717,58 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["re_first", "re_second"]
         );
+    }
+
+    #[test]
+    fn stripe_webhook_bounds_signed_json_before_deserialization() {
+        let stripe = Stripe::with_endpoint(
+            StripeSettings {
+                mode: StripeMode::Test,
+                account_id: "acct_fixture".into(),
+                portal_configuration_id: "bpc_fixture".into(),
+                offer_version: "fixture".into(),
+                unit_amount_minor: 100,
+                maximum_subtotal_minor: 10_000,
+            },
+            "http://localhost:3000",
+            "sk_test_fixture".into(),
+            "whsec_fixture".into(),
+            "connector-fixture".into(),
+            "http://127.0.0.1:1/",
+        )
+        .unwrap();
+        let sign = |body: &[u8]| {
+            let timestamp = Utc::now().timestamp();
+            let mut mac = Hmac::<Sha256>::new_from_slice(b"whsec_fixture").unwrap();
+            mac.update(format!("{timestamp}.").as_bytes());
+            mac.update(body);
+            format!(
+                "t={timestamp},v1={}",
+                hex::encode(mac.finalize().into_bytes())
+            )
+        };
+        let mut body = serde_json::to_vec(&json!({
+            "type":"checkout.session.completed", "livemode":false,
+            "account":"acct_fixture", "data":{"object":{"id":"cs_test_fixture"}}
+        }))
+        .unwrap();
+        let mut trailing = body.clone();
+        trailing.extend_from_slice(b" {}");
+        assert!(matches!(
+            stripe.verify_event(&sign(&trailing), &trailing),
+            Err(AppError::BadRequest(_))
+        ));
+        body.resize(MAX_BILLING_WEBHOOK_BODY_BYTES, b' ');
+        assert_eq!(
+            stripe.verify_event(&sign(&body), &body).unwrap().kind,
+            "checkout.session.completed"
+        );
+
+        body.push(b' ');
+        assert!(matches!(
+            stripe.verify_event(&sign(&body), &body),
+            Err(AppError::RequestBodyTooLarge { max_bytes, .. })
+                if max_bytes == MAX_BILLING_WEBHOOK_BODY_BYTES
+        ));
     }
 }
