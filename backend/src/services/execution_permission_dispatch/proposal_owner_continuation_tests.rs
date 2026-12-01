@@ -301,8 +301,9 @@ async fn controlled_model_tools(
 
             // A saved context recap may quote an earlier retained prompt. Classify
             // this request from its current input, outside NyxID's context block.
-            let current_input = input.split_once("[/NYXID_CONTEXT:")
-                .and_then(|(_, tail)| tail.split_once("]\n\n"))
+            let current_input = input.strip_prefix("[NYXID_CONTEXT:")
+                .and_then(|rest| rest.split_once("]\n"))
+                .and_then(|(marker, _)| input.split_once(format!("[/NYXID_CONTEXT:{marker}]\n\n").as_str()))
                 .map_or(input, |(_, text)| text);
             let retained = current_input.starts_with("Continue the original human task from the completed operations");
             if retained {
@@ -1897,9 +1898,27 @@ async fn owner_permission_resume_reuses_the_runners_verified_credential() {
                 .unwrap()
                 .unwrap();
             let proposal = proposals::proposal(&saved).unwrap();
-            assert_eq!(proposal.state, "queued");
+            // The retained preparation can be claimed before normal egress
+            // discovers relationship revocation. It remains unsent and
+            // recoverable, without retiring the independent permission.
+            assert_eq!(proposal.state, "preparing");
+            assert!(proposal.claim_id.is_some());
             assert!(proposal.result.is_none());
             assert!(proposal.delivered_turn_id.is_none());
+            let grant = f
+                .state
+                .db
+                .collection::<Document>("approval_grants")
+                .find_one(doc! {"_id": proposal.grant_id.as_deref().unwrap()})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!grant.get_bool("revoked").unwrap());
+            assert!(
+                grant
+                    .get("execution_use")
+                    .is_none_or(|value| value == &bson::Bson::Null)
+            );
         } else {
             let result = outcome.unwrap();
             assert_eq!(result.text, "Remaining task continued.");

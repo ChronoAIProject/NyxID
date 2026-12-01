@@ -477,31 +477,14 @@ async fn owner_permission_resume_recovered_and_fresh_decisions_preserve_independ
                     .collect::<Vec<_>>(),
                 expected
             );
-            // Genuine independently admitted owner task, plus a stale source
-            // snapshot. Admission must defer the former and prune the latter.
-            let other_request = engine::TurnRequest {
-                conversation_id: None,
-                text: "Independent task must remain deferred".into(),
-                acknowledgement_id: None,
-                retry_of: None,
-                attachment_ids: vec![],
-                agent_id: None,
-                model: None,
-                access_mode: None,
-            };
-            let mut other_start: engine::TurnStart = (&other_request).into();
-            other_start.execution_enrollment = true;
-            let other =
-                engine::begin_turn(&f.state.db, &f.owner, other_start, &f.state.encryption_keys)
-                    .await
-                    .unwrap();
-            assert_ne!(other.id, row.id);
-            let mut deferred = crate::services::assistant_team_service::event(
+            // This ordinary event receives its own task at admission. A private
+            // root from another conversation cannot be transplanted into this
+            // channel audience merely by copying its TaskAdmission.
+            let deferred = crate::services::assistant_team_service::event(
                 "followup",
-                "Independent task must remain deferred".into(),
+                DEFERRED_TASK.into(),
                 None,
             );
-            deferred.execution_task = other.active_turn.as_ref().unwrap().execution_task.clone();
             let deferred_id = deferred.id.clone();
             let mut stale = crate::services::assistant_team_service::event(
                 "followup",
@@ -603,6 +586,28 @@ async fn owner_permission_resume_recovered_and_fresh_decisions_preserve_independ
                 joined
             };
             let final_id = &final_turn.active_turn.as_ref().unwrap().turn_id;
+            if crash_joined {
+                // The three recovery wakes exhaust the normal event streak.
+                // A real new human request refills it; recovery cannot bypass it.
+                let independent = engine::begin_turn(
+                    &f.state.db,
+                    &f.owner,
+                    &engine::TurnRequest {
+                        conversation_id: Some(row.id.clone()),
+                        text: DEFERRED_TASK.into(),
+                        acknowledgement_id: None,
+                        retry_of: None,
+                        attachment_ids: vec![],
+                        agent_id: None,
+                        model: None,
+                        access_mode: None,
+                    },
+                    &f.state.encryption_keys,
+                )
+                .await
+                .unwrap();
+                run_input(&f, &independent, DEFERRED_TASK).await;
+            }
             tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 loop {
                     let current = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
@@ -1224,7 +1229,7 @@ async fn owner_permission_resume_rotated_key_drops_stale_decision_and_settles_un
         .await
         .unwrap()
         .into_iter()
-        .find(|message| message.role == "user" && message.turn_id == turn.turn_id)
+        .find(|message| message.role == "event" && message.turn_id == turn.turn_id)
         .unwrap()
         .text;
     assert!(input.contains(DEFERRED_TASK));
@@ -2343,9 +2348,17 @@ async fn owner_permission_resume_release_requires_prepared_worker_and_decision_e
             let messages = engine::messages(&f.state.db, &f.owner, &row.id, 30, None)
                 .await
                 .unwrap();
-            assert!(messages.iter().any(|message| message.turn_id
-                == current.active_turn.as_ref().unwrap().turn_id
-                && message.text == DEFERRED_ANSWER));
+            let refused = messages
+                .iter()
+                .find(|message| {
+                    message.role == "assistant"
+                        && message.turn_id == current.active_turn.as_ref().unwrap().turn_id
+                })
+                .unwrap();
+            // Losing named decisions does not remove the retained-resume marker.
+            assert!(refused.text.is_empty());
+            assert_eq!(refused.error_code.as_deref(), Some("outcome_unknown"));
+            assert_eq!(model.calls.lock().unwrap().len(), 1);
             due(&f, &[&request]).await;
             proposals::sweep(&f.state).await.unwrap();
             let recovered = event_turn(&f, &row).await;
