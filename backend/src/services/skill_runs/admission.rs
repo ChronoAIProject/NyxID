@@ -418,7 +418,11 @@ async fn bind(
     } else {
         db.collection::<AssistantSkillRun>(RUNS)
             .update_one(
-                doc! {"_id": &run.id, "revision": run.revision},
+                {
+                    let mut filter = doc! {"_id": &run.id, "user_id": &run.user_id, "revision": run.revision, "turn_id": &run.turn_id, "open": true};
+                    steps::match_version(&mut filter, run.version);
+                    filter
+                },
                 doc! {"$set": {"turn_id": turn_id, "turn_ids": &next.turn_ids}, "$inc": {"version": 1_i64}},
             )
             .session(&mut *session)

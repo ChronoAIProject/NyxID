@@ -103,7 +103,8 @@ pub(crate) async fn retire_cancelled_run_watch(
     };
     let run = db.collection::<bson::Document>(crate::models::assistant_skill_run::COLLECTION_NAME)
         .find_one_and_update(
-            doc! {"_id": run_id, "user_id": &watch.user_id, "conversation_id": &watch.conversation_id},
+            doc! {"_id": run_id, "user_id": &watch.user_id, "conversation_id": &watch.conversation_id,
+                "$or": [{"state": {"$ne": "cancelled"}}, {"open": true}]},
             doc! {"$inc": {"version": 1_i64}},
         ).session(&mut *tx).await?;
     if run.as_ref().is_some_and(|run| {

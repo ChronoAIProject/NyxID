@@ -1597,6 +1597,7 @@ async fn stale_link_publishers_after_stop_of_resume_and_retry_cannot_reopen_the_
             .await;
             wake_path(&h, durable).await;
             let (first, run) = bound_run(&h).await;
+            let first = engine::get(&h.state.db, OWNER, &first.id).await.unwrap();
             if kind == ResumeKind::Resume {
                 settle(&h, &first.id).await;
             } else {

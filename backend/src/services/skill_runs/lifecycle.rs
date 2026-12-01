@@ -150,7 +150,11 @@ async fn settle_run_in_session(
     } else if bound {
         db.collection::<Document>(RUNS)
             .update_one(
-                doc! {"_id": &run.id, "user_id": &run.user_id, "revision": run.revision, "version": run.version, "turn_id": &turn.turn_id, "open": true},
+                {
+                    let mut filter = doc! {"_id": &run.id, "user_id": &run.user_id, "revision": run.revision, "turn_id": &turn.turn_id, "open": true};
+                    steps::match_version(&mut filter, run.version);
+                    filter
+                },
                 doc! {"$set": {"turn_id": bson::Bson::Null}, "$inc": {"version": 1_i64}},
             )
             .session(&mut *session)
