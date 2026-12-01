@@ -1898,7 +1898,11 @@ async fn watch_stop(state: &AppState, row: &AssistantConversation, turn_id: &str
                         .filter(|original| original.execution_attempt.is_some())
                         && current.active_turn.as_ref().is_some_and(|active| {
                             active.turn_id == original.turn_id
-                                && active.execution_attempt != original.execution_attempt
+                                // A legitimate background downgrade records
+                                // foreground delivery on the same attempt.
+                                // Ownership remains its immutable epoch/claim.
+                                && active.execution_attempt.as_ref().map(|attempt| (attempt.epoch, &attempt.claim_id))
+                                    != original.execution_attempt.as_ref().map(|attempt| (attempt.epoch, &attempt.claim_id))
                         })
                     {
                         return watcher_authority_lost(row, "subscriber_relinquished");

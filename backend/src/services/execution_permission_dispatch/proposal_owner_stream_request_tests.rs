@@ -1775,8 +1775,17 @@ async fn retained_operational_settlement_keeps_independent_model_policy_fact() {
         assert_eq!(f.f.server.received_requests().await.unwrap().len(), 1);
         assert_eq!(
             f.control.cancels.load(std::sync::atomic::Ordering::SeqCst),
-            0
+            usize::from(!operational)
         );
+        let cancelled = f.control.cancel_keys.lock().unwrap().clone();
+        if operational {
+            assert!(cancelled.is_empty());
+        } else {
+            // Policy blocks the already-started model attempt. Cleanup addresses
+            // only that actual request, while a pre-send operational refusal
+            // grants no cancellation authority.
+            assert_eq!(cancelled, vec![f.model.keys.lock().unwrap()[1].clone()]);
+        }
         drop(f.model);
         f.f.cleanup().await;
     }
