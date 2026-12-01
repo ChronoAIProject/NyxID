@@ -1575,7 +1575,10 @@ async fn supervisor_write_connected_mcp_application_error_200_is_an_error_with_o
     drop(observations);
     let ledger = j.ledger.lock().unwrap();
     assert_eq!(ledger.writes.len(), 1);
-    assert_eq!(ledger.rejected, [j.script.selected.clone()]);
+    assert_eq!(
+        ledger.rejected.as_slice(),
+        std::slice::from_ref(&j.script.selected)
+    );
     assert_eq!(ledger.target, "Pending");
     assert_eq!(ledger.control, "Untouched");
     drop(ledger);

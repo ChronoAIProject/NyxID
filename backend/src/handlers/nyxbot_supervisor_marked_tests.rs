@@ -1701,7 +1701,10 @@ async fn supervisor_write_marked_rejection_survives_readback_recovery_and_later_
         );
         {
             let ledger = j.ledger.lock().unwrap();
-            assert_eq!(ledger.rejected, [j.script.selected.clone()]);
+            assert_eq!(
+                ledger.rejected.as_slice(),
+                std::slice::from_ref(&j.script.selected)
+            );
             assert_eq!(ledger.target, observed);
             assert_eq!(ledger.control, "Untouched");
             assert_eq!(
@@ -1828,21 +1831,22 @@ async fn supervisor_write_marked_rejection_survives_readback_recovery_and_later_
             !report.contains("provider rejected")
                 && !report.contains("not confirmed as successful")
         );
-        let ledger = j.ledger.lock().unwrap();
-        assert_eq!(ledger.writes.len(), 2);
-        assert_eq!(ledger.rejected.len(), 1);
-        assert_eq!(ledger.reads.len(), 5);
-        assert_eq!(
-            ledger.writes[1].1,
-            if changed_later_inputs {
-                json!({"fields":{"Amount":12,"Status":"Approved"}})
-            } else {
-                json!({"fields":{"Status":"Approved"}})
-            }
-        );
-        assert_eq!(ledger.target, "Approved");
-        assert_eq!(ledger.control, "Untouched");
-        drop(ledger);
+        {
+            let ledger = j.ledger.lock().unwrap();
+            assert_eq!(ledger.writes.len(), 2);
+            assert_eq!(ledger.rejected.len(), 1);
+            assert_eq!(ledger.reads.len(), 5);
+            assert_eq!(
+                ledger.writes[1].1,
+                if changed_later_inputs {
+                    json!({"fields":{"Amount":12,"Status":"Approved"}})
+                } else {
+                    json!({"fields":{"Status":"Approved"}})
+                }
+            );
+            assert_eq!(ledger.target, "Approved");
+            assert_eq!(ledger.control, "Untouched");
+        }
         let actual = j._ledger_server.received_requests().await.unwrap();
         assert_eq!(
             actual
@@ -1989,24 +1993,25 @@ async fn supervisor_write_marked_application_error_200_keeps_failure_and_unconfi
         } else {
             assert!(report.contains("does not establish cause"));
         }
-        let ledger = j.ledger.lock().unwrap();
-        assert_eq!(
-            ledger.writes,
-            [(
-                j.script.selected.clone(),
-                json!({"fields":{"Status":"Approved"}})
-            )]
-        );
-        assert_eq!(
-            ledger.target,
-            if already_matches {
-                "Approved"
-            } else {
-                "Pending"
-            }
-        );
-        assert_eq!(ledger.control, "Untouched");
-        drop(ledger);
+        {
+            let ledger = j.ledger.lock().unwrap();
+            assert_eq!(
+                ledger.writes,
+                [(
+                    j.script.selected.clone(),
+                    json!({"fields":{"Status":"Approved"}})
+                )]
+            );
+            assert_eq!(
+                ledger.target,
+                if already_matches {
+                    "Approved"
+                } else {
+                    "Pending"
+                }
+            );
+            assert_eq!(ledger.control, "Untouched");
+        }
         let wire = j._ledger_server.received_requests().await.unwrap();
         assert_eq!(
             wire.iter().filter(|r| r.method.as_str() == "PUT").count(),
@@ -3300,14 +3305,15 @@ async fn supervisor_write_marked_terminal_recovery_is_unverifiable_and_never_rep
                 .await
                 .is_err()
         );
-        let ledger = j.ledger.lock().unwrap();
-        assert_eq!(ledger.writes.len(), 1);
-        assert_eq!(ledger.control, "Untouched");
-        assert_eq!(
-            ledger.target,
-            if failed_http { "Pending" } else { "Approved" }
-        );
-        drop(ledger);
+        {
+            let ledger = j.ledger.lock().unwrap();
+            assert_eq!(ledger.writes.len(), 1);
+            assert_eq!(ledger.control, "Untouched");
+            assert_eq!(
+                ledger.target,
+                if failed_http { "Pending" } else { "Approved" }
+            );
+        }
         assert_eq!(
             j._ledger_server
                 .received_requests()
