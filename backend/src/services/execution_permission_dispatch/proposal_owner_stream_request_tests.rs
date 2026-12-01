@@ -652,7 +652,8 @@ async fn retained_budget_database_deadline_is_distinct_from_upstream_timeout() {
             assert!(cancellations.is_empty());
         } else if fault == "upstream_timeout" {
             assert_eq!(cancellations, vec![keys[1].clone()]);
-            assert_eq!(reply.status, "stopped");
+            assert_eq!(reply.status, "failed");
+            assert_eq!(reply.error_code.as_deref(), Some("cancelled"));
         } else {
             assert!(cancellations.is_empty());
         }
@@ -1646,7 +1647,9 @@ async fn retained_http_lookup_catalog_failure_never_becomes_dispatched_uncertain
                 f.control.lookups.load(std::sync::atomic::Ordering::SeqCst),
                 1
             );
-            assert_eq!(reply.error_code.as_deref(), Some("outcome_unknown"));
+            // The lookup is uncertain, then the exact original request's
+            // cancellation confirms its own terminal cancelled response.
+            assert_eq!(reply.error_code.as_deref(), Some("cancelled"));
             assert_eq!(
                 f.control.cancels.load(std::sync::atomic::Ordering::SeqCst),
                 1

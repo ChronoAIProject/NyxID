@@ -1071,7 +1071,8 @@ async fn retained_replacement_window_cannot_be_cancelled_or_acknowledged_by_prio
                 if acceptance {
                     assert_eq!(keys.len(), 2);
                     assert_eq!(cancels, vec![keys[1].clone()]);
-                    assert_eq!(reply.status, "stopped");
+                    assert_eq!(reply.status, "failed");
+                    assert_eq!(reply.error_code.as_deref(), Some("cancelled"));
                     assert_eq!(reply.text, "Retained first fragment. ");
                 } else {
                     assert_eq!(keys.len(), 3);
