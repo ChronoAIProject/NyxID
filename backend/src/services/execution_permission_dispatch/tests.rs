@@ -164,10 +164,12 @@ impl Fixture {
             &context,
             None,
             &self.key,
-            &self.connection,
-            &self.owner,
-            "GET",
-            "/status",
+            BindingRequest {
+                connection: &self.connection,
+                owner: &self.owner,
+                method: "GET",
+                path: "/status",
+            },
         )
         .await
         .unwrap();
@@ -1065,10 +1067,12 @@ pub(crate) async fn seed_for_chat(
         context,
         Some(chat),
         &chat.api_key_id,
-        connection,
-        &chat.user_id,
-        method,
-        path,
+        BindingRequest {
+            connection,
+            owner: &chat.user_id,
+            method,
+            path,
+        },
     )
     .await
     .unwrap();

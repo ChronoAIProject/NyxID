@@ -156,10 +156,12 @@ pub(crate) async fn grant(
         context,
         auth.assistant_chat.as_deref(),
         key,
-        connection,
-        &service.user_id,
-        method,
-        path,
+        BindingRequest {
+            connection,
+            owner: &service.user_id,
+            method,
+            path,
+        },
     )
     .await
     .unwrap();
