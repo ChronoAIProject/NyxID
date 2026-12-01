@@ -845,7 +845,7 @@ Approvals for both engines. Setup/pairing stay in `AssistantShell`; the desktop 
 standalone under `/assistant/machines/{id}/desktop`. Studio Nodes shows only a
 read-only machine summary linking to assistant settings; Developer → Triggers
 retains secrets/replay. `/automations` redirects with `setup` and `agent` intact.
-Account data (Settings with all seven tabs, Billing & Usage when available, and
+Account data (Settings with seven categories, Billing & Usage when available, and
 NyxBot settings for the NyxAgent engine) opens as URL-driven modals over the
 current assistant view using `?panel=` and namespaced `panelTab`/filter keys,
 never as in-shell pages. The assistant has no desktop top bar: the sidebar column
@@ -860,6 +860,18 @@ connection/setup flows keep their existing presentation. Studio `/settings` and
 `/billing` remain available. Lago checkout returns to `/billing` (as configured in
 `docs/LAGO_SETUP.md`), even when started in the assistant.
 Server-generated browser URLs use `services::assistant_links::AssistantPage`.
+Account Settings uses a sidebar and content pane at >=42rem available width,
+with Profile, Security, Sessions, Notifications and Privacy above Display and MCP;
+smaller layouts use a summary root and retained drill-in pages. Notifications
+mounts lazily on first visit. NyxBot settings has Permissions, Tasks & specialists
+(including human-only, feature-gated built-in specialist skills), Automations,
+Notifications and Chats & channels. Billing & Usage retains its tabs with focused
+detail pages; organization funding lives on `billing/topup` and root Add credits
+keeps personal-wallet readiness independent of usage-history loading. The settings
+tools read settings, update only safe owner-requested fields, and link sections;
+authority widening is refused atomically. Agent Details keeps its five canonical
+tabs (`overview`, `grants`, `skills`, `memory`, `channels`) and its machine links.
+See `docs/chat/05-frontend-ui.md` and `docs/chat/09-nyxbot-orchestrator.md`.
 Machine web tasks use `nyx__machine_browser`; secure browser DevTools and arbitrary script evaluation are disabled. The separate dev browser is for debugging and has no saved-login access. Explicit NyxAgent budget/time errors continue the same session under `max_auto_continuations`; Stop must fence the turn and cancel node jobs/gateway work. Machine error codes 12413–12418 distinguish browser/driver/display/restart/stop states.
 
 Machine updates: `machine_update_service` owns durable policy/attempt/watch state;
