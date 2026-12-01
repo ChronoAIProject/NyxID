@@ -60,8 +60,15 @@ pockets, components and Ubuntu archive keyring, and `Error-Mode=any`. A failed
 fallback fails the job. The subsequent real install uses `--no-download` and is
 never retried after a dpkg/package-script failure. Minimal Ubuntu images retain
 their existing signed HTTP bootstrap until CA certificates are installed;
-hosted runners use HTTPS. The machine builder's Debian source and the later
-Debian Chromium sources, priorities and package lists are unchanged.
+hosted runners use HTTPS. A build-only winning-source file lets the Chromium
+step use the same Ubuntu indexes alongside its existing signed Debian source.
+That step requires a successful strict update, uses bounded acquisition, then
+removes the temporary sources. The helper uses a BuildKit bind mount, so it is
+absent from image layers. Final `/etc/apt` configuration, Debian priorities,
+package lists and the builder stage remain unchanged. The hosted runner's
+source files are also unchanged. Acquisition helper changes invalidate the
+coverage recipe fingerprint and trigger machine tests through the existing
+`.github/**` path filter.
 
 The Detect Changes job's existing Python helper discovery runs
 `test_install_linux_build_deps.py` and `test_ubuntu_apt_acquire.py`. Their harness

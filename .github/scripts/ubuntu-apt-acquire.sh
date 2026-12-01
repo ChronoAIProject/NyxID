@@ -34,8 +34,12 @@ if [[ "${1:-}" == --acquire ]]; then
 fi
 
 host=false
+container=false
 if [[ "${1:-}" == --host ]]; then
   host=true
+  shift
+elif [[ "${1:-}" == --container ]]; then
+  container=true
   shift
 fi
 if [[ "$#" == 0 ]]; then
@@ -122,3 +126,10 @@ fi
 # the real install from extending acquisition beyond its explicit time budget.
 configure_apt "$source_file" "$lists_dir"
 run_apt install --no-download -y "$@"
+
+# The next container build step combines this winning source with its existing
+# Debian Chromium list, then removes the temporary sources. Never change /etc/apt.
+if [[ "$container" == true ]]; then
+  cp "$source_file" "/tmp/nyxid-ubuntu.sources"
+  echo 'Ubuntu winning source recorded for the Chromium build step.'
+fi

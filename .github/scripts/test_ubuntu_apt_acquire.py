@@ -1,4 +1,7 @@
 import shlex
+import os
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -79,25 +82,94 @@ class AcquisitionFallbackTests(unittest.TestCase):
         self.assertIn("Ubuntu acquisition satisfied by primary.", result.stdout)
         self.assertEqual((self.root / "timeouts").read_text().splitlines(), ["60s"])
 
+    def test_host_fallback_does_not_rewrite_system_sources(self):
+        helper = self.root / "host-acquire.sh"
+        destination = self.root / "system.sources"
+        helper.write_text(HELPER.read_text().replace("/tmp/nyxid-ubuntu.sources", str(destination)))
+        result = self.call("primary-update", script=helper)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(destination.exists())
+
     def test_actual_desktop_package_invocation_bootstraps_without_ca(self):
         # Exercise the Dockerfile's real argv under the no-CA filesystem state
         # of its minimal base image, without Docker/network or host apt changes.
         dockerfile = HELPER.parents[2] / "cli/Dockerfile.machine"
         desktop = dockerfile.read_text().split("FROM ubuntu:24.04 AS desktop", 1)[1]
-        command = desktop.split("RUN bash /tmp/nyxid-ubuntu-apt-acquire.sh ", 1)[1].split(" && rm ", 1)[0]
+        self.assertNotIn("COPY .github/scripts/ubuntu-apt-acquire.sh", desktop)
+        self.assertIn("--mount=type=bind,source=.github/scripts/ubuntu-apt-acquire.sh", desktop)
+        command = desktop.split("bash /tmp/nyxid-ubuntu-apt-acquire.sh ", 1)[1].split(" && rm ", 1)[0]
         packages = tuple(shlex.split(command.replace("\\\n", " ")))
         helper = self.root / "desktop-acquire.sh"
-        helper.write_text(HELPER.read_text().replace("/etc/ssl/certs/ca-certificates.crt", str(self.root / "missing-ca-bundle")))
+        destination = self.root / "container.sources"
+        helper.write_text(HELPER.read_text()
+                          .replace("/etc/ssl/certs/ca-certificates.crt", str(self.root / "missing-ca-bundle"))
+                          .replace("/tmp/nyxid-ubuntu.sources", str(destination)))
         result = self.call("primary-download", script=helper, args=packages)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.attempts(), ["primary update", "primary download", "fallback update", "fallback download", "fallback install"])
         self.assertIn("http://azure.archive.ubuntu.com/ubuntu", self.sources.read_text())
+        self.assertIn("http://azure.archive.ubuntu.com/ubuntu", destination.read_text())
+        self.assertIn("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg", destination.read_text())
+        self.assertIn("Suites: noble-security", destination.read_text())
         for package in ("ca-certificates", "chromium", "debian-archive-keyring"):
             if package == "chromium":
                 self.assertNotIn(package, packages)  # Debian phase stays separate.
             else:
                 self.assertIn(package, packages)
         self.assertIn("--no-install-recommends", packages)
+
+    def test_chromium_step_uses_winning_indexes_and_fails_before_install(self):
+        dockerfile = (HELPER.parents[2] / "cli/Dockerfile.machine").read_text()
+        command = dockerfile.split("RUN printf '%s\\n'", 1)[1].split("\nRUN userdel", 1)[0]
+        command = "printf '%s\\n'" + command
+        for fail_update in (False, True):
+            with self.subTest(fail_update=fail_update), tempfile.TemporaryDirectory(prefix="chromium-apt-") as directory:
+                root = Path(directory)
+                system = root / "etc-apt"
+                (system / "sources.list.d").mkdir(parents=True)
+                (system / "preferences.d").mkdir()
+                original = system / "sources.list.d/ubuntu.sources"
+                original.write_text("original Ubuntu source must remain unchanged\n")
+                build = root / "build"
+                build.mkdir()
+                winning = build / "nyxid-ubuntu.sources"
+                winning.write_text("URIs: https://azure.archive.ubuntu.com/ubuntu\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n")
+                expected = winning.read_text()
+                harness = root / "commands.sh"
+                harness.write_text('''
+timeout() { shift 2; "$@"; }
+apt-get() {
+  local arg parts operation
+  [[ " $* " == *' Dir::Etc::sourcelist=/dev/null '* ]] || return 91
+  [[ " $* " == *' APT::Update::Error-Mode=any '* ]] || return 92
+  for arg in "$@"; do
+    case "$arg" in
+      Dir::Etc::sourceparts=*) parts="${arg#*=}";;
+      update|install) operation="$arg";;
+    esac
+  done
+  cat "$parts/ubuntu.sources" >> "$TEST_OBSERVED"
+  [[ -s "$parts/nyxid-chromium.list" ]] || return 93
+  printf '%s\\n' "$operation" >> "$TEST_OPERATIONS"
+  if [[ "$TEST_FAIL_UPDATE" == 1 && "$operation" == update ]]; then return 17; fi
+}
+''')
+                rendered = (command.replace("/etc/apt", str(system))
+                            .replace("/tmp/", str(build) + "/")
+                            .replace("/var/lib/apt/lists/*", str(root / "unused-lists/*"))
+                            .replace("/usr/lib/chromium/chrome-sandbox", str(root / "unused-sandbox")))
+                result = subprocess.run(["bash", "-c", rendered], capture_output=True, text=True,
+                                        env={**os.environ, "BASH_ENV": str(harness),
+                                             "TEST_OBSERVED": str(root / "observed"),
+                                             "TEST_OPERATIONS": str(root / "operations"),
+                                             "TEST_FAIL_UPDATE": str(int(fail_update))})
+                self.assertEqual(result.returncode, 17 if fail_update else 0, result.stderr)
+                self.assertEqual((root / "operations").read_text().splitlines(), ["update"] if fail_update else ["update", "install"])
+                self.assertEqual((root / "observed").read_text(), expected * (1 if fail_update else 2))
+                self.assertEqual(original.read_text(), "original Ubuntu source must remain unchanged\n")
+                if not fail_update:
+                    self.assertFalse(winning.exists())
+                    self.assertFalse((build / "nyxid-chromium-sources").exists())
 
 
 if __name__ == "__main__":
