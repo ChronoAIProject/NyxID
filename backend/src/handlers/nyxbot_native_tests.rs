@@ -1021,6 +1021,19 @@ pub(super) async fn native_flag(state: &AppState, enabled: bool) {
     }).await.unwrap();
 }
 
+pub(super) async fn discord_application(http: &wiremock::MockServer, flags: u64) {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+    Mock::given(method("GET"))
+        .and(path("/applications/@me"))
+        .and(header("authorization", "Bot test-discord-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100", "flags": flags})))
+        .mount(http)
+        .await;
+}
+
 #[tokio::test]
 async fn activated_native_gateway_select_serves_overlap_and_rejects_unsupported() {
     use crate::services::{
@@ -1042,7 +1055,7 @@ async fn activated_native_gateway_select_serves_overlap_and_rejects_unsupported(
     let _guard = NativeDiscordFixtureGuard(row.channel_bot_id.clone());
     Mock::given(path("/users/@me"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100","bot":true})))
-        .expect(1)
+        .expect(2)
         .mount(&http)
         .await;
     let bot = channel_bot_service::get_bot(&state.db, &row.channel_bot_id)
@@ -1050,6 +1063,16 @@ async fn activated_native_gateway_select_serves_overlap_and_rejects_unsupported(
         .unwrap();
     readiness::ready_test_replica(&state.db).await;
     let sibling = readiness::overlapping_test_replica(&state.db).await;
+    {
+        let _disabled = Mock::given(path("/applications/@me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100","flags":0})))
+            .mount_as_scoped(&http)
+            .await;
+        assert!(
+            matches!(source::select(&state, &row, &bot).await, Err(AppError::ValidationError(ref code)) if code == source::MESSAGE_CONTENT_REQUIRED)
+        );
+    }
+    discord_application(&http, 1 << 18).await;
     assert!(matches!(
         source::select(&state, &row, &bot).await.unwrap(),
         Some(GatewaySource::Discord { .. })
@@ -1059,7 +1082,7 @@ async fn activated_native_gateway_select_serves_overlap_and_rejects_unsupported(
         source::select(&state, &row, &bot).await,
         Err(AppError::SecurityReadinessUnavailable)
     ));
-    assert_eq!(http.received_requests().await.unwrap().len(), 1);
+    assert_eq!(http.received_requests().await.unwrap().len(), 4);
     gateway.abort();
     upstream.abort();
 }
@@ -1085,6 +1108,7 @@ async fn native_enrollment_both_paths_gate_preparation_and_preserve_source_on_re
             .unwrap()
             .insert(row.channel_bot_id.clone(), http.uri());
         let _guard = NativeDiscordFixtureGuard(row.channel_bot_id.clone());
+        discord_application(&http, 1 << 19).await;
         Mock::given(path("/users/@me"))
             .and(header("authorization", "Bot test-discord-token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100","bot":true})))

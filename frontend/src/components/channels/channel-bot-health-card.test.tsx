@@ -177,10 +177,11 @@ describe("ChannelBotHealthCard", () => {
 
 it("shows native hand-over evidence without presenting selection as healthy", async () => {
   mockGet.mockResolvedValue(health({platform:"discord", recommended_action:"contact_admin", recommended_action_text:"No native event confirmed.",
-    discord_intake:{receiving_side:"native_gateway",state:"unconfirmed",code:"discord_native_intake_unconfirmed",block_reason:null,handed_over_at:"2026-11-07T00:00:00Z",last_inbound_at:null}}));
+    discord_intake:{receiving_side:"native_gateway",state:"unconfirmed",code:"discord_native_intake_unconfirmed",last_connection_failure:{code:"disallowed_intents",at:"2026-11-07T00:00:01Z"},block_reason:null,handed_over_at:"2026-11-07T00:00:00Z",last_inbound_at:null}}));
   renderCard();
   expect(await screen.findByText("Agent Event Gateway")).toBeInTheDocument();
   expect(screen.getByText("unconfirmed (discord_native_intake_unconfirmed)")).toBeInTheDocument();
+  expect(screen.getByText(/\(disallowed_intents\)/)).toBeInTheDocument();
   expect(screen.getByText("Last confirmed inbound")).toBeInTheDocument();
   expect(screen.queryByText("Healthy")).not.toBeInTheDocument();
   expect(screen.queryByText("Webhook", {exact:true})).not.toBeInTheDocument();

@@ -167,10 +167,19 @@ pub(super) async fn reconcile(state: &AppState) -> AppResult<()> {
             .update_one(doc! {"_id": &row.id, "transport": "direct"}, {
                 let mut set = doc! {"gateway_fallback_at":bson::DateTime::now()};
                 if row.gateway_source.is_some()
-                    || (row.platform == "discord" && code == "gateway_native_draining")
+                    || (row.platform == "discord"
+                        && matches!(
+                            code,
+                            "gateway_native_draining"
+                                | crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED
+                        ))
                 {
                     set.insert("gateway_native_activation", code);
-                    if code == "gateway_native_draining" {
+                    if matches!(
+                        code,
+                        "gateway_native_draining"
+                            | crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED
+                    ) {
                         set.insert("gateway_native_activation_detail", bson::Bson::Null);
                         set.insert("gateway_native_activation_operation", bson::Bson::Null);
                     }

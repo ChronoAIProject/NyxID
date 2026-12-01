@@ -2491,6 +2491,14 @@ and `channel_connect.expired`. Example:
 }
 ```
 
+For a Discord chat setup requested by NyxBot, enable **Message Content Intent**
+under **Bot → Privileged Gateway Intents** in the Discord Developer Portal.
+Verified applications need Discord approval. The bot-token field shows this
+step before submission. NyxID checks the current application with that token
+before saving a bot for the pending chat setup watch. The same link accepts
+a new submission after the owner enables the intent. Interactions-only setup
+uses the ordinary bot credential check.
+
 Completion means the bot was saved successfully. Some platforms still need
 manual webhook configuration, so receivers must inspect `bot_status` and
 `webhook_registered` before assuming inbound messages are ready. Agent routing
@@ -2950,6 +2958,16 @@ a new authenticated event arrives. This does not assert a misconfiguration.
 Legacy hand-over timestamps remain unknown; a new inbound is never presented as
 the time of the historical hand-over. NyxBot's `get_channel_bot` health uses the
 same live lease and release-fence checks.
+
+CMA can release its lease after Discord rejects IDENTIFY. Health includes
+`discord_intake.last_connection_failure` with the fixed reason and failure time
+reported by one serving instance for the current binding, remote channel and bot.
+For example, `disallowed_intents` corresponds to Discord close 4014.
+A reported attempt can explain an unconfirmed handover even after lease release.
+Only the current-holder observations described below establish a connection
+outage. Later authenticated inbound or ready evidence suppresses earlier failure
+advice. A Discord Portal change alone does not change the source revision that
+CMA parked after 4014.
 
 Unloaded health facts retain their legacy recommendation: intake advice requires
 `discord::load`. The loader applies the same owner flag precedence as ingress;
