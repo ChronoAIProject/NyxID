@@ -325,6 +325,7 @@ pub(crate) struct SheetsApproval {
     pub(crate) catalog: String,
     pub(crate) descriptor: crate::services::operation_descriptor::OperationDescriptor,
     pub(crate) auto_connected: bool,
+    pub(crate) api_key_id: Option<String>,
 }
 
 /// The operation can only be minted from a concrete hosted destination and
@@ -367,6 +368,7 @@ impl AuthorizedSheets {
             &approval.catalog,
             &approval.descriptor,
             approval.auto_connected,
+            approval.api_key_id.as_deref(),
         )
         .await?;
         if decision.required

@@ -7080,6 +7080,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authorization_code_grant_reports_invalid_codes_as_invalid_grant() {
+        let db = connect_test_database("oauth_code_grant_errors")
+            .await
+            .expect("MongoDB required for OAuth token handler tests");
+        let state = test_app_state(db.clone());
+        let client_id = Uuid::new_v4().to_string();
+        insert_public_client(&db, &client_id, "openid").await;
+        let now = Utc::now();
+        for (code, used, expires_at, issuing_client) in [
+            (
+                "expired-code",
+                false,
+                now - Duration::minutes(1),
+                client_id.as_str(),
+            ),
+            (
+                "replayed-code",
+                true,
+                now + Duration::minutes(5),
+                client_id.as_str(),
+            ),
+            (
+                "other-client-code",
+                false,
+                now + Duration::minutes(5),
+                "other-client",
+            ),
+        ] {
+            db.collection::<AuthorizationCode>(AUTH_CODES)
+                .insert_one(AuthorizationCode {
+                    protected_consent: None,
+                    incremental_consent: None,
+                    id: Uuid::new_v4().to_string(),
+                    code_hash: crate::crypto::token::hash_token(code),
+                    client_id: issuing_client.to_string(),
+                    user_id: Uuid::new_v4().to_string(),
+                    redirect_uri: "https://app.example/callback".to_string(),
+                    scope: "openid".to_string(),
+                    code_challenge: None,
+                    code_challenge_method: None,
+                    nonce: None,
+                    external_subject: None,
+                    binding_grant_id: None,
+                    resource_uris: Vec::new(),
+                    allowed_service_ids: Vec::new(),
+                    allow_all_services: false,
+                    expires_at,
+                    used,
+                    created_at: now - Duration::minutes(10),
+                })
+                .await
+                .expect("insert invalid authorization code fixture");
+        }
+
+        for (code, expected_error) in [
+            (Some("unknown-code"), "invalid_grant"),
+            (Some("expired-code"), "invalid_grant"),
+            (Some("replayed-code"), "invalid_grant"),
+            (Some("other-client-code"), "invalid_grant"),
+            (None, "invalid_request"),
+        ] {
+            let request = serde_json::from_value::<TokenRequest>(serde_json::json!({
+                "grant_type": "authorization_code",
+                "client_id": client_id,
+                "redirect_uri": "https://app.example/callback",
+                "code": code,
+            }))
+            .expect("parse token request");
+            let response = token(
+                AuditIp(None),
+                State(state.clone()),
+                TelemetryContext::default(),
+                HeaderMap::new(),
+                Form(request),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .expect("read token error response");
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("token error response is JSON");
+            assert_eq!(body["error"], expected_error);
+        }
+    }
+
+    #[tokio::test]
     async fn token_inner_rejects_missing_code_for_authorization_code() {
         let Some(db) = connect_test_database("oauth_ext_missing_code").await else {
             return;

@@ -206,10 +206,10 @@ With the absent/default Writes-only preference in Nyxmode, Allow on that card
 can be followed by separate ordinary approvals for Lark `upload_prepare` and
 `upload_all`. Each request evaluates its own policy once through the normal
 proxy pipeline. Explicit deny effects, grants and live user/turn gates still
-apply; both selected legs recheck current Deny rules at egress, including a
-Deny installed while a POST waits for its owner. The archive card does not
-bypass them. First-party session execution
-keeps its ordinary personal approval semantics.
+apply; both selected legs recheck current Deny rules for the calling API key at
+egress, including a Deny installed while a POST waits for its owner. The archive
+card does not bypass them. First-party session execution keeps its ordinary
+personal approval semantics.
 
 Archive action cards carry `confirmation.mandatory: "zoho_lark_archive"` and
 remain visible and decidable in Full access. Full-access retirement preserves
