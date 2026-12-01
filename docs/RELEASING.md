@@ -70,7 +70,19 @@ https://github.com/ChronoAIProject/NyxID/.github/workflows/release.yml@refs/tags
 
 ## Self-Update Verification
 
-`nyxid update` does not compile by default. It:
+`nyxid update` validates installation-manager overrides and refuses binary
+updates on managed installations before acquiring the update lock or making
+release requests. Homebrew/Linuxbrew, global npm/pnpm/yarn, and unmigrated Cargo
+installs receive the exact package-manager upgrade command. `--skills-only`,
+`--check`, and `--list-versions` remain available. Checks, version listings and
+managed-install refusals support `--json` / `--output json`; refusal JSON is
+printed to stdout with exit code 1 and clean stderr. See
+[Update](site/cli/getting-started/install.md#update) for override precedence,
+`NYXID_INSTALL_MANAGER`, `NYXID_INSTALL_PACKAGE`, and
+`NYXID_CLI_UNMANAGED_INSTALL`.
+
+For standalone installs, or a deliberate `--force` override, the updater does
+not compile by default. It:
 
 1. Resolves `--version X.Y.Z` to `vX.Y.Z`, or fetches the latest GitHub release.
 2. Selects the asset matching the compiled host target.
@@ -218,7 +230,7 @@ The install root is resolved as:
 2. `$XDG_DATA_HOME/nyxid/versions`, when `XDG_DATA_HOME` is set.
 3. `$HOME/.local/share/nyxid/versions`.
 
-The active symlink defaults to `$HOME/.local/bin/nyxid`. `NYXID_ACTIVE_SYMLINK` can override it. When the currently-running binary is already in a directory on `PATH` and is not inside the versioned install root, the updater prefers that path. This preserves source-built installs at locations such as `~/.cargo/bin/nyxid` until the first prebuilt update migrates them.
+The active symlink defaults to `$HOME/.local/bin/nyxid`. `NYXID_ACTIVE_SYMLINK` can override it. When the currently-running binary is already in a directory on `PATH` and is not inside the versioned install root, the updater prefers that path. A regular Cargo binary at `~/.cargo/bin/nyxid` requires a one-time `nyxid update --force` to migrate into the versioned symlink layout. Once that symlink resolves into the versions root, normal updates and rollback work without `--force`. Detection compares resolved paths, including canonicalized roots when available, and normalized lexical path segments. A `.update-controller` executable is also exempt unless an explicit manager override selects a managed install.
 
 The skill's `skills/nyxid/scripts/install.sh` wrapper uses this same layout for
 both prebuilt and source installs. It downloads the real cargo-dist 0.30.0
@@ -278,7 +290,7 @@ fails (or explicitly by doctor); scheduled updates use the same full trust union
 See [automatic upgrade operations](site/cli/getting-started/install.md#automatic-upgrades)
 for scheduling, holds, controller recovery, skills, and deferred node adoption.
 
-Legacy single-file installs migrate automatically. If the active path is a regular file, the first successful prebuilt update writes the versioned binary and replaces that regular file with the symlink. The updater does not try to reconstruct old versions that it did not install itself.
+Standalone legacy single-file installs migrate automatically. Managed single-file installs require an explicit `--force` or unmanaged environment override as documented under [Update](site/cli/getting-started/install.md#update). If the active path is a regular file, the first successful prebuilt update writes the versioned binary and replaces that regular file with the symlink. The updater does not try to reconstruct old versions that it did not install itself.
 
 Useful maintenance commands:
 
@@ -288,6 +300,35 @@ nyxid update --rollback
 ```
 
 `--list-versions` prints the installed version directories and marks the active version. `--rollback` retargets the active Unix symlink to the previous retained version; it errors if there is no previous version. Windows users continue to get the in-place `self-replace` updater and do not have rollback support.
+
+## Package-Manager Distribution Readiness (Homebrew & npm)
+
+`[workspace.metadata.dist]` in `Cargo.toml` selects `installers = ["shell"]` only,
+and `.github/workflows/release.yml` builds and publishes that shell-only installer
+configuration. Tagged releases therefore do not depend on unprovisioned external
+Homebrew tap or npm credentials. Managed-install detection supports these package
+managers independently of distribution publication.
+
+Enabling package-manager distribution requires all five steps:
+
+1. Finalize and reserve external identifiers: the GitHub Homebrew tap
+   `<org>/homebrew-tap` and formula name, and the npm scope/package `@<scope>/nyxid`.
+2. Provision scoped release credentials: `HOMEBREW_TAP_TOKEN` with `contents: write`
+   on the tap repository, and npm Trusted Publishing OIDC provenance for
+   `.github/workflows/release.yml` or a granular `NPM_TOKEN`.
+3. Opt into cargo-dist package-manager installers in `Cargo.toml` using
+   `installers`, `tap`, `formula`, `npm-scope`, and `publish-jobs`.
+4. Regenerate `.github/workflows/release.yml` with matching cargo-dist **0.30.0**,
+   then reapply every hand-maintained `allow-dirty = ["ci"]` customization:
+   checkout SHA pins, `gh release download` dist bootstrap, the `dist manifest`
+   untagged single-version PR gate, Linux 16G swap, `Swatinem/rust-cache` restore,
+   non-interactive apt configuration, `CC=clang` on `aarch64-unknown-linux-gnu`,
+   `scripts/dist-build.sh`, `release-integrity-manifest`,
+   `actions/attest-build-provenance`, and custom `gh release create` notes.
+5. Validate `dist plan` and `dist manifest` on PRs without secrets, verify
+   prerelease tag publishing and Sigstore attestation integrity, and verify that
+   `nyxid update` inside each installed Homebrew/npm prefix prints the exact
+   package-manager upgrade command.
 
 ## Installer URLs
 
