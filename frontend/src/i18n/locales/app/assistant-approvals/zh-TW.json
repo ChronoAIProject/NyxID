@@ -311,7 +311,6 @@
   "Permission saved · operation running": "權限已儲存 · 操作執行中",
   "Permission saved · preparing operation": "權限已儲存 · 正在準備操作",
   "Permission saved · separate review required": "權限已儲存 · 仍需單獨審閱",
-  "Personal connection": "個人連接",
   "Pick a service and the actions that should wait for you. It takes about a minute.": "選擇服務以及需要等待你批准的操作。大約需要一分鐘。",
   "Picked keys are asked every time. A remembered approval would also cover your other keys.": "所選金鑰每次都會請求批准。記住的批准會同時適用於你的其他金鑰。",
   "Policy Status Unavailable": "原則狀態無法使用",

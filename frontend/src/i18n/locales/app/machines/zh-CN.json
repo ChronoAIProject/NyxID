@@ -439,7 +439,6 @@
   "Permanent workspace deletion. Review pending work and accounting before continuing.": "永久删除工作区。继续之前，请检查待处理的工作和计费。",
   "Persistent workspace": "持久工作区",
   "Personal account{{value1}}": "个人账号{{value1}}",
-  "Personal connection": "个人连接",
   "Personal free slot": "个人免费名额",
   "Personal hosted machines with a fixed workspace and selected capabilities. Resource state, runtime billing and execution authorization are independent.": "具有固定工作区和所选功能的个人托管机器。资源状态、运行计费和执行授权彼此独立。",
   "Platform configuration:": "平台配置：",

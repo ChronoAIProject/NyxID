@@ -13,12 +13,15 @@ export function DictationWaveform({
   barWidth = 2,
   barGap = 3,
   minimumHeight = 2,
+  color,
 }: {
   subscribe: LevelSubscription;
   height?: number;
   barWidth?: number;
   barGap?: number;
   minimumHeight?: number;
+  /** Defaults to secondary text; a filled control passes its content colour. */
+  color?: string;
 }) {
   const { colors } = useTheme();
   const reducedMotion = useReducedMotion();
@@ -60,7 +63,7 @@ export function DictationWaveform({
               width: barWidth,
               borderRadius: barWidth / 2,
               height: minimumHeight + level * (height - minimumHeight),
-              backgroundColor: colors.textSecondary,
+              backgroundColor: color ?? colors.textSecondary,
             },
           ]}
         />
