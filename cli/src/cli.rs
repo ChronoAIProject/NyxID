@@ -914,9 +914,24 @@ pub struct UpdateArgs {
     /// Build the requested release from its resolved immutable commit (--locked)
     #[arg(long)]
     pub from_source: bool,
+    /// Override package-manager self-update protection and replace the active binary anyway
+    #[arg(long, conflicts_with_all = ["check", "list_versions", "skills_only"])]
+    pub force: bool,
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    pub json: bool,
+    /// Output format: table or json
+    #[arg(long, value_enum, default_value = "table")]
+    pub output: OutputFormat,
     /// NyxID base URL for skill content (uses saved URL by default)
     #[arg(long, env = "NYXID_URL")]
     pub base_url: Option<String>,
+}
+
+impl UpdateArgs {
+    pub fn wants_json(&self) -> bool {
+        self.json || matches!(self.output, OutputFormat::Json)
+    }
 }
 
 #[derive(Subcommand, Clone)]
