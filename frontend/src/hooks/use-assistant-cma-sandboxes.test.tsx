@@ -159,7 +159,7 @@ it("retains lifecycle identity and invalidates the inventory even on an uncertai
   ).toBe(true);
 });
 
-it("requests explicit creation recovery without sending a replacement key or body", async () => {
+it.each(["recover_creation", "cancel_creation"] as const)("requests explicit %s without sending a replacement key or body", async (command) => {
   const client = new QueryClient();
   client.setQueryData(cmaQueryKeys.sandboxes("owner"), { sandboxes: [] });
   transport.mockRejectedValue(new Error("Connection lost"));
@@ -172,7 +172,7 @@ it("requests explicit creation recovery without sending a replacement key or bod
       result.current.mutateAsync({
         id: "local-creation",
         generation: 3,
-        command: "recover_creation",
+        command,
       }),
     ).rejects.toThrow();
   });
@@ -182,7 +182,7 @@ it("requests explicit creation recovery without sending a replacement key or bod
     "/api/v1/assistant/nyxagent/sandboxes/local-creation/commands",
   );
   expect(JSON.parse(String(request?.body))).toEqual({
-    command: "recover_creation",
+    command,
     generation: 3,
   });
   expect(new Headers(request?.headers).has("Idempotency-Key")).toBe(false);

@@ -38,6 +38,10 @@ Keep the CLI and your installed AI skills current. With no flags, `nyxid update`
 ```bash
 nyxid update                     # update the CLI binary, then skills
 nyxid update --check             # print installed vs. latest, install nothing
+nyxid update --check --json      # include install source and recommended upgrade command
+nyxid update --list-versions --output json  # machine-readable installed versions
+nyxid update --force             # deliberately replace/migrate a managed installation
+nyxid update --rollback --force  # explicitly override managed-install rollback protection
 nyxid update --version 0.4.0     # pin a specific release
 nyxid update --skills-only       # refresh AI skills only, skip the binary
 nyxid update --rollback          # point nyxid back at the previously retained version
@@ -45,6 +49,8 @@ nyxid update --list-versions     # list installed prebuilt versions
 nyxid update --from-source --version X.Y.Z  # build that release at its resolved commit
 ```
 
+- `--force` overrides package-manager self-update protection for binary updates and rollback. It conflicts with `--check`, `--list-versions`, and `--skills-only`. See [managed-install behavior](/docs/cli/getting-started/install#update) for package-manager commands and environment overrides.
+- `--json` and `--output json` select structured release checks, version listings, and managed-install refusals. These flags belong to `update`; `update auto status --json` uses its own flag.
 - The updater retains the **3** most recent prebuilt versions so `--rollback` can revert a bad upgrade instantly.
 - `--from-source` explicitly resolves the selected release to an immutable commit, builds with `cargo install --rev <commit> --locked`, checks the compiled version, and activates a marked local source build. It holds automatic upgrades until an attested prebuilt release is installed and the hold is resumed. Missing releases/assets never select default-branch source automatically.
 - On Linux arm64 source builds, the updater uses `CC=clang` when `clang` is available and otherwise reports the `CC=clang` workaround if it detects the `aws-lc-sys` `gcc#95189` compiler guard.
