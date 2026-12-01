@@ -229,7 +229,9 @@ test("renders untrusted data as text inside the table and escapes distribution a
     summary.split("\n").find((line) => line.startsWith("<tr><th>Version</th>")),
     "<tr><th>Version</th><td>&lt;/td&gt;&lt;/tr&gt;&lt;Qa-Label title=&quot;A&amp;B&quot;&gt;preview&lt;/Qa-Label&gt; (build 100)</td></tr>",
   );
-  assert.match(summary, /href="https:\/\/example.com\/download\?a=x&amp;b=y"/);
+  assert.ok(
+    summary.includes('href="https://example.com/download?a=x&amp;b=y"'),
+  );
 });
 
 test("combined summary shows the two delivered packages together and preserves partial outcomes", async (t) => {
@@ -301,7 +303,8 @@ test("combined summary shows the two delivered packages together and preserves p
     failed.markdown,
     /iOS<\/th>.*failure · No verified delivery record/,
   );
-  assert.doesNotMatch(failed.markdown, /testflight.apple.com|2017 bytes/);
+  assert.ok(!failed.markdown.includes("testflight.apple.com"));
+  assert.ok(!failed.markdown.includes("2017 bytes"));
 
   const one = await render({
     QA_PLATFORM: "ios",
