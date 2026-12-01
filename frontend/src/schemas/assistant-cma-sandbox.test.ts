@@ -27,12 +27,26 @@ describe("CMA environment responses", () => {
     const result = cmaSandboxSchema.parse({
       ...pending,
       request_ciphertext: "secret",
+      covered_key: "private-covered-key",
       agents: ["private"],
     });
     expect(result.cpu_millis).toBeNull();
     expect(result.occupies_account_slot).toBe(true);
     expect(result).not.toHaveProperty("request_ciphertext");
+    expect(result).not.toHaveProperty("covered_key");
+    expect(result.cancel_creation_available).toBe(false);
     expect(result).not.toHaveProperty("agents");
+  });
+  it("preserves explicit cancellation eligibility and rejects non-boolean values", () => {
+    expect(
+      cmaSandboxSchema.parse({ ...pending, cancel_creation_available: true }),
+    ).toHaveProperty("cancel_creation_available", true);
+    expect(
+      cmaSandboxSchema.safeParse({
+        ...pending,
+        cancel_creation_available: "true",
+      }).success,
+    ).toBe(false);
   });
   it("preserves the capacity source supplied with its values", () => {
     const capacity = {

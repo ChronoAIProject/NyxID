@@ -1061,7 +1061,6 @@ async fn update(tool: Option<AiToolTarget>, base_url: &Option<String>) -> Result
         None => all_tools.to_vec(),
     };
 
-    let base = resolve_base_url(base_url)?;
     let mut installed_tools = Vec::new();
 
     // Check which tools are installed before fetching
@@ -1085,6 +1084,7 @@ async fn update(tool: Option<AiToolTarget>, base_url: &Option<String>) -> Result
     }
 
     // Fetch once, install to all
+    let base = resolve_base_url(base_url)?;
     let content = fetch_skill_content(&base).await?;
 
     for t in installed_tools {

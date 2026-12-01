@@ -15,11 +15,17 @@ pub(crate) struct RetryContext {
 ///   { "error": "http_error", "status": <int>, "path": "<string>", "body": <json|string> }
 ///   { "error": "cli_error", "message": "<string>" }
 /// Errors with retry context also include their request ID and retry guidance.
+/// Managed-install refusals use pretty JSON, which main prints to stdout.
 ///
 /// When `json` is false, fall back to the legacy `Error: {e:#}` shape so
 /// network errors add safe stage/hint details while other errors are unchanged. The caller prints the returned
 /// string with `eprintln!`, which supplies the trailing newline on stderr.
 pub fn render_error(err: &anyhow::Error, json: bool) -> String {
+    if json
+        && let Some(refusal) = err.downcast_ref::<crate::commands::update::ManagedInstallRefusal>()
+    {
+        return serde_json::to_string_pretty(&refusal.json_value()).expect("refusal serializes");
+    }
     let retry_context = err.downcast_ref::<RetryContext>();
     let guidance = err
         .downcast_ref::<crate::api::ApiError>()
