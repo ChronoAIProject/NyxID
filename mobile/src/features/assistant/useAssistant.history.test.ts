@@ -8,7 +8,11 @@ import {
   ASSISTANT_HISTORY_TIMEOUT_MS,
   withAssistantHistoryDeadline,
 } from "./assistantHistoryRequest";
-import { historySchema, type AssistantHistory } from "./assistantTypes";
+import {
+  acknowledgementSchema,
+  historySchema,
+  type AssistantHistory,
+} from "./assistantTypes";
 import type { useAssistant } from "./useAssistant";
 import type { streamAssistantTurn } from "../../lib/api/assistantApi";
 
@@ -50,7 +54,9 @@ function savedHistory(id = CHAT): AssistantHistory {
   });
 }
 
-function setup() {
+function setup(options: {
+  decide?: typeof import("../../lib/api/assistantApi").assistantApi.decide;
+} = {}) {
   let focused = true;
   let route: string | undefined = CHAT;
   let accountEpoch = 1;
@@ -125,7 +131,7 @@ function setup() {
             return pending.promise;
           },
           list: async () => ({ conversations: [], next_cursor: null }),
-          decide: async () => ({ status: "denied" }),
+          decide: options.decide ?? (async () => ({ status: "denied" })),
           decideApproval: async () => {
             mutations.push("approval");
           },
@@ -370,6 +376,79 @@ test("paging history keeps existing rows and releases its own loading on timeout
   await x.h.settle();
   assert.equal(x.h.value().history?.messages.length, 10);
   assert.equal(x.h.value().history?.before_seq, null);
+});
+
+for (const choice of ["allow", "deny"] as const) {
+  test(`a committed ${choice} remains decided when history refresh fails and releases other cards`, async (context) => {
+    const card = acknowledgementSchema.parse({
+      id: "d9428888-122b-41e1-85c5-61cd3cbb3210",
+      kind: "action", status: "pending", summary: "Create the issue",
+      service_slug: "github", service_name: "GitHub", tool_name: "create_issue",
+      created_at: DATE, expires_at: "2099-01-01T00:00:00Z",
+    });
+    let writes = 0;
+    const decided = { ...card, status: choice === "allow" ? "allowed" as const : "denied" as const, continuation_owner: "server" as const };
+    const x = setup({ decide: async () => { writes++; return decided; } });
+    context.after(() => x.h.unmount());
+    const page = savedHistory();
+    page.acknowledgements = [card];
+    x.request(0).pending.resolve(page);
+    await x.h.settle();
+
+    const decision = x.h.value().decide(card.id, choice);
+    // Observe rejection without leaving an unhandled promise while asserting UI.
+    const outcome = decision.then(() => "committed", () => "failed");
+    await x.h.settle();
+    assert.equal(x.h.value().history?.acknowledgements[0]?.status, decided.status);
+    assert.equal(x.h.value().deciding, undefined, "a history read cannot lock other decisions");
+    x.request(1).pending.reject(new Error("History refresh unavailable"));
+    assert.equal(await outcome, "committed", "a read failure cannot undo a successful decision");
+    await x.h.settle();
+    assert.equal(x.h.value().history?.acknowledgements[0]?.status, decided.status);
+    assert.equal(writes, 1, "reconciliation never resends the decision");
+  });
+}
+
+test("a refused confirmation stays pending and retryable without refreshing or claiming success", async (context) => {
+  const request = deferred<ReturnType<typeof acknowledgementSchema.parse>>();
+  const x = setup({ decide: async () => request.promise });
+  context.after(() => x.h.unmount());
+  const page = savedHistory();
+  page.acknowledgements = [acknowledgementSchema.parse({
+    id: "d9428888-122b-41e1-85c5-61cd3cbb3210",
+    kind: "action", status: "pending", summary: "Create the issue",
+    service_slug: "github", service_name: "GitHub", tool_name: "create_issue",
+    created_at: DATE, expires_at: "2099-01-01T00:00:00Z",
+  })];
+  x.request(0).pending.resolve(page);
+  await x.h.settle();
+  const decision = x.h.value().decide(page.acknowledgements[0]!.id, "allow");
+  await assert.rejects(x.h.value().decide(page.acknowledgements[0]!.id, "deny"), /Please wait/);
+  const rejected = assert.rejects(decision, /Decision refused/);
+  request.reject(new Error("Decision refused"));
+  await rejected;
+  await x.h.settle();
+  assert.equal(x.h.value().history?.acknowledgements[0]?.status, "pending");
+  assert.equal(x.h.value().deciding, undefined);
+  assert.equal(x.requests.length, 1);
+});
+
+test("a committed proxy approval leaves the pending cards even when history refresh fails", async (context) => {
+  const x = setup();
+  context.after(() => x.h.unmount());
+  const page = savedHistory();
+  page.approvals = [{ id: "approval", service_name: "GitHub", summary: "Create the issue", expires_at: "2099-01-01T00:00:00Z" }];
+  x.request(0).pending.resolve(page);
+  await x.h.settle();
+  const decision = x.h.value().decideApproval("approval", true);
+  const outcome = decision.then(() => "committed", () => "failed");
+  await x.h.settle();
+  assert.equal(x.h.value().history?.approvals.length, 0);
+  assert.equal(x.h.value().deciding, undefined);
+  x.request(1).pending.reject(new Error("History refresh unavailable"));
+  assert.equal(await outcome, "committed");
+  await x.h.settle();
+  assert.deepEqual(x.mutations, ["approval"]);
 });
 
 test("a decision invalidates a pending snapshot instead of sharing the pre-decision read", async (context) => {
