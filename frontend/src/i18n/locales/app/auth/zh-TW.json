@@ -170,6 +170,7 @@
   "Extra access included": "包含額外存取權限",
   "Failed to load authorizations. Please try again.": "載入授權失敗。請再試一次。",
   "Failed to load consents. Please try again.": "無法載入授權同意記錄。請重試。",
+  "Failed to send token to CLI. Please try again.": "無法將權杖傳送至 CLI，請重試。",
   "Failed to set up MFA": "設定 MFA 失敗",
   "Fair": "普通",
   "Find a service, account, or permission…": "尋找服務、帳號或權限...",

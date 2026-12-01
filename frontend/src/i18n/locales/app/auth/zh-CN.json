@@ -170,6 +170,7 @@
   "Extra access included": "包含额外访问权限",
   "Failed to load authorizations. Please try again.": "加载授权失败。请再试一次。",
   "Failed to load consents. Please try again.": "无法加载授权同意记录。请重试。",
+  "Failed to send token to CLI. Please try again.": "无法将令牌发送到 CLI，请重试。",
   "Failed to set up MFA": "设置 MFA 失败",
   "Fair": "一般",
   "Find a service, account, or permission…": "查找服务、账号或权限...",

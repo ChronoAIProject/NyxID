@@ -1531,6 +1531,21 @@ pub async fn redeem_mobile_code(
     Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(delivery)))
 }
 
+pub async fn redeem_cli_code(
+    State(state): State<AppState>,
+    axum::Json(body): axum::Json<RedeemMobileCode>,
+) -> AppResult<impl axum::response::IntoResponse> {
+    let delivery = mobile::redeem_for(
+        &state.db,
+        &state.encryption_keys,
+        &body.code,
+        &body.code_verifier,
+        mobile::DeliveryPurpose::Cli,
+    )
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(delivery)))
+}
+
 fn profile_error_key(error: &AppError) -> &'static str {
     match error {
         AppError::SocialAuthNoEmail => "social_auth_no_email",

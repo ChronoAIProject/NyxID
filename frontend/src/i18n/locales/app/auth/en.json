@@ -170,6 +170,7 @@
   "Extra access included": "Extra access included",
   "Failed to load authorizations. Please try again.": "Failed to load authorizations. Please try again.",
   "Failed to load consents. Please try again.": "Failed to load consents. Please try again.",
+  "Failed to send token to CLI. Please try again.": "Failed to send token to CLI. Please try again.",
   "Failed to set up MFA": "Failed to set up MFA",
   "Fair": "Fair",
   "Find a service, account, or permission…": "Find a service, account, or permission…",

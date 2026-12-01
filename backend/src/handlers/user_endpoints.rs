@@ -636,6 +636,7 @@ mod tests {
         test_user_service,
     };
     use axum::extract::State;
+    use uuid::Uuid;
 
     fn tele() -> TelemetryContext {
         TelemetryContext::default()

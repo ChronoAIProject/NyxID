@@ -1943,12 +1943,11 @@ pub async fn mcp_post(
         }
 
         "notifications/initialized" => {
-            if let Ok(sid) = require_session(&headers) {
-                if let Err(response) =
+            if let Ok(sid) = require_session(&headers)
+                && let Err(response) =
                     validate_session(&state, &sid, &user_id, request.id.clone()).await
-                {
-                    return response;
-                }
+            {
+                return response;
             }
             StatusCode::ACCEPTED.into_response()
         }
@@ -8240,6 +8239,7 @@ async fn execute_ssh_command_internal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::AppError;
 
     #[tokio::test]
     async fn initialized_notification_cannot_touch_another_users_session() {

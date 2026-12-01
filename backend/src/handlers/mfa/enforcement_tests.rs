@@ -50,6 +50,14 @@ async fn serve(state: AppState) -> (String, tokio::task::JoinHandle<()>) {
     let router = Router::new()
         .route("/login", post(crate::handlers::auth::login))
         .route("/cli-token", post(crate::handlers::auth::cli_token))
+        .route(
+            "/cli-code/redeem",
+            post(crate::handlers::social_auth::redeem_cli_code),
+        )
+        .route(
+            "/mobile-code/redeem",
+            post(crate::handlers::social_auth::redeem_mobile_code),
+        )
         .route("/login-code", post(crate::handlers::login_code::mint))
         .route("/authorize", get(crate::handlers::oauth::authorize))
         .route(
@@ -1656,3 +1664,188 @@ async fn inactive_user_cannot_reach_derived_mfa_guard_or_mint_tokens() {
 }
 
 mod approved_sign_in_policy;
+
+#[tokio::test]
+async fn cli_callback_code_requires_pkce_and_installs_session_once_on_redemption() {
+    use crate::models::{mobile_social::MobileSocialDelivery, refresh_token::RefreshToken};
+    let (state, id) = fixture("cli_callback_code").await;
+    let tokens = token_service::create_session_and_issue_tokens(
+        &state.db,
+        &state.config,
+        &state.jwt_keys,
+        &id,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let verifier = "a".repeat(64);
+    let challenge = crate::services::oauth_flow::generate_code_challenge(&verifier);
+    let (base, server) = serve(state.clone()).await;
+    let client = reqwest::Client::new();
+    for invalid in [
+        json!({"code_challenge": challenge, "code_challenge_method": "plain"}),
+        json!({"code_challenge": "invalid", "code_challenge_method": "S256"}),
+        json!({"code_challenge_method": "S256"}),
+    ] {
+        let response = client
+            .post(format!("{base}/cli-token"))
+            .bearer_auth(&tokens.access_token)
+            .json(&invalid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let issue = || {
+        client.post(format!("{base}/cli-token"))
+        .bearer_auth(&tokens.access_token)
+        .json(&json!({"client_ua":"nyxid-cli/test", "code_challenge":challenge,"code_challenge_method":"S256"}))
+    };
+    let response = issue().send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body: Value = response.json().await.unwrap();
+    assert!(body.get("access_token").is_none());
+    assert!(body.get("refresh_token").is_none());
+    let code = body["code"].as_str().unwrap();
+    assert_eq!(
+        state
+            .db
+            .collection::<Session>(SESSIONS)
+            .count_documents(doc! {"user_id": &id})
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        state
+            .db
+            .collection::<RefreshToken>("refresh_tokens")
+            .count_documents(doc! {"user_id": &id})
+            .await
+            .unwrap(),
+        1
+    );
+    let foreign_endpoint = client
+        .post(format!("{base}/mobile-code/redeem"))
+        .json(&json!({"code":code,"code_verifier":verifier}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_endpoint.status(), StatusCode::BAD_REQUEST);
+    let mobile_prepared = token_service::prepare_session_tokens(
+        &state.db,
+        &state.config,
+        &state.jwt_keys,
+        &id,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let mobile_code = crate::services::mobile_social_service::issue_code(
+        &state.db,
+        &state.encryption_keys,
+        mobile_prepared,
+        &id,
+        &challenge,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        client
+            .post(format!("{base}/cli-code/redeem"))
+            .json(&json!({"code":mobile_code,"code_verifier":verifier}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let redeem = |code: &str, verifier: &str| {
+        client
+            .post(format!("{base}/cli-code/redeem"))
+            .json(&json!({"code":code, "code_verifier":verifier}))
+    };
+    assert_eq!(
+        redeem(code, &"b".repeat(64)).send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        state
+            .db
+            .collection::<Session>(SESSIONS)
+            .count_documents(doc! {"user_id": &id})
+            .await
+            .unwrap(),
+        1
+    );
+    let response = redeem(code, &verifier).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let delivery: Value = response.json().await.unwrap();
+    assert!(
+        delivery["access_token"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+    );
+    assert!(
+        delivery["refresh_token"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+    );
+    assert_eq!(
+        redeem(code, &verifier).send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        state
+            .db
+            .collection::<Session>(SESSIONS)
+            .count_documents(doc! {"user_id": &id})
+            .await
+            .unwrap(),
+        2
+    );
+    let expired: Value = issue().send().await.unwrap().json().await.unwrap();
+    state
+        .db
+        .collection::<MobileSocialDelivery>(MobileSocialDelivery::COLLECTION_NAME)
+        .update_many(
+            doc! {"user_id": &id},
+            doc! {"$set":{"expires_at":bson::DateTime::from_millis(0)}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        redeem(expired["code"].as_str().unwrap(), &verifier)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        state
+            .db
+            .collection::<Session>(SESSIONS)
+            .count_documents(doc! {"user_id": &id})
+            .await
+            .unwrap(),
+        2
+    );
+    // The code variant must preserve the same derived-MFA boundary as direct issuance.
+    state
+        .db
+        .collection::<User>(USERS)
+        .update_one(doc! {"_id": &id}, doc! {"$set":{"mfa_enabled":true}})
+        .await
+        .unwrap();
+    let response = issue().send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["error"], "mfa_step_up_required");
+    server.abort();
+    state.db.drop().await.unwrap();
+}

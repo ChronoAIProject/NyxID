@@ -1426,9 +1426,21 @@ async fn browser_logout_uses_valid_session_when_access_cookie_is_expired() {
     )
     .await
     .unwrap();
+    // IssuedTokens exposes no browser secret. Give this exact session a known
+    // browser-cookie hash, retaining its expired access and live refresh pair.
+    let browser_secret = generate_random_token();
+    state
+        .db
+        .collection::<crate::models::session::Session>(crate::models::session::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &login.session_id},
+            doc! {"$set":{"token_hash":crate::crypto::token::hash_token(&browser_secret)}},
+        )
+        .await
+        .unwrap();
     let cookies = format!(
         "nyx_session={}; nyx_access_token={}",
-        login.session_token, login.access_token
+        browser_secret, login.access_token
     );
     let (status, body) = request(
         &state,

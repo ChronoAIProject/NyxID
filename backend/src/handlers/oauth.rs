@@ -8221,7 +8221,7 @@ mod tests {
             HeaderMap::new(),
             Query(ListBindingsByExternalSubjectQuery {
                 client_id: Some("public-list".into()),
-                client_secret: Some("ignored-public-secret".into()),
+                client_secret: Some(Zeroizing::new("ignored-public-secret".to_owned())),
                 external_subject_platform: Some("lark".into()),
                 external_subject_tenant: None,
                 external_subject_external_user_id: Some("secret-subject".into()),
@@ -8312,9 +8312,9 @@ mod tests {
         let (other, other_secret, _) = revocation_sa(&state, "other").await;
         insert_public_client(&db, "ordinary-client", "openid").await;
         for (client, credential) in [
-            (&other.client_id, other_secret.as_str()),
+            (other.client_id.as_str(), other_secret.as_str()),
             ("ordinary-client", ""),
-            (&owner.client_id, "incorrect-secret"),
+            (owner.client_id.as_str(), "incorrect-secret"),
         ] {
             let body: RevokeRequest = serde_json::from_value(
                 serde_json::json!({"token":raw,"client_id":client,"client_secret":credential}),
