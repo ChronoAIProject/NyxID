@@ -303,7 +303,10 @@ test("combined summary shows the two delivered packages together and preserves p
     failed.markdown,
     /iOS<\/th>.*failure · No verified delivery record/,
   );
-  assert.ok(!failed.markdown.includes("testflight.apple.com"));
+  assert.deepEqual(
+    failed.markdown.match(/href="[^"]*"/g),
+    apk.row.match(/href="[^"]*"/g),
+  );
   assert.ok(!failed.markdown.includes("2017 bytes"));
 
   const one = await render({
