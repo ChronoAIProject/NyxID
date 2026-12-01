@@ -2156,7 +2156,7 @@ mod tests {
             assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
             let body = to_bytes(response.into_body(), 4096).await.unwrap();
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["message"], "Invalid token");
+            assert_eq!(body["message"], "Unauthorized: Invalid token");
             if let Some(expected) = &expected_body {
                 assert_eq!(&body, expected);
             } else {
