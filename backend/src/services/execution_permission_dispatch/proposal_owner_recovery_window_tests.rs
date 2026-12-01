@@ -600,10 +600,22 @@ async fn offer_at_boundary(f: &WindowFixture, boundary: &'static str) -> Assista
             .unwrap()
     );
     driver.abort();
-    assert!(driver.await.unwrap_err().is_cancelled());
-    engine::get(&f.f.state.db, &f.f.owner, &f.row.id)
+    if let Err(error) = driver.await {
+        assert!(error.is_cancelled());
+    }
+    // The old runner can observe its released ownership and exit before the
+    // abort reaches it. Both orders must leave the same live restart offer.
+    let offered = engine::get(&f.f.state.db, &f.f.owner, &f.row.id)
         .await
-        .unwrap()
+        .unwrap();
+    let active = offered.active_turn.as_ref().unwrap();
+    assert_eq!(
+        active.turn_id,
+        current.active_turn.as_ref().unwrap().turn_id
+    );
+    assert!(active.restart_offer.is_some());
+    assert_eq!(f.f.server.received_requests().await.unwrap().len(), 1);
+    offered
 }
 
 async fn await_settled(f: &WindowFixture) {
