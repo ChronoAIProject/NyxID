@@ -24,7 +24,12 @@ test("renders the signed device IPA and the preceding comparable signed IPA", ()
   assert.ok(markdown.includes("+1.00 MiB (+1048576 bytes, +4.76%)"));
   assert.ok(markdown.includes("1.1.1 (build 1, 22020096 bytes)"));
   assert.ok(markdown.includes("| Size budget | 25 MiB · Within budget |"));
-  assert.ok(markdown.includes("https://github.com/test/repo/actions/runs/100"));
+  const sourceRows = markdown
+    .split("\n")
+    .filter((row) => row.startsWith("| Source |"));
+  assert.deepEqual(sourceRows, [
+    `| Source | [GitHub archive run 100](https://github.com/test/repo/actions/runs/100) · \`${receipt.commit}\` |`,
+  ]);
   assert.ok(
     report({ ...receipt, bytes: 26 * 1048576 }).includes(
       "25 MiB · Over budget",
