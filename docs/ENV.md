@@ -175,7 +175,7 @@ matching approved-runtime ConfigMap values.
 Scrapes read only process-local worker observations and never affect business
 readiness. See [worker monitoring](SERVICE_MONITORING.md#background-worker-health)
 for the six metric families, restart/drain semantics, Pod discovery and rollout
-acceptance, including the required external collector/deployment changes.
+acceptance and the deployment and monitoring owners’ verification responsibilities.
 
 ## Cluster coordination
 

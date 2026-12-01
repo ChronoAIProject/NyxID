@@ -1110,11 +1110,13 @@ open the replica-dispatch listener for scraping. Verify all matching
 NetworkPolicies because their allow rules are additive.
 
 The stored chrono-cd app spec and effective collector config are external to
-this repository. Deployment and monitoring owners must complete the two-replica
-staging/network/rollout validation before claiming platform acceptance. See
+this repository. The deployment owner applies the backend spec; the monitoring
+owner verifies namespace discovery, network enforcement and the effective scrape
+settings. Per-Pod collection verification covers two staging replicas and target
+replacement during rollout. Alertmanager routing, receivers and the timed
+failure-to-human drill are separate monitoring responsibilities. See
 [worker monitoring](SERVICE_MONITORING.md#background-worker-health) for the
-metric contract, deployment snippet, queries, actual-configuration evidence and
-remaining #2279 notification drill.
+metric contract, deployment snippet, queries and required verification evidence.
 
 ## TLS and Certificates
 

@@ -380,14 +380,20 @@ Scrapes are not admitted work and cannot delay worker drain.
 
 | Gauge | Labels | Meaning |
 | --- | --- | --- |
-| `nyxid_job_enabled` | `job` | 1 when configured enabled, otherwise 0. Disabled series are present, not absent. |
-| `nyxid_job_state` | `job,state` | One-hot state: `starting`, `live`, `failed`, `stale`, `disabled`. All five states are always exported; old states become 0. |
-| `nyxid_job_heartbeat_timestamp_seconds` | `job` | Last real worker observation, Unix seconds. |
-| `nyxid_job_last_success_timestamp_seconds` | `job` | Last completed successful pass, including an empty scan. |
-| `nyxid_job_last_failure_timestamp_seconds` | `job` | Last failure, retained after recovery. |
+| `nyxid_job_enabled` | `worker` | 1 when configured enabled, otherwise 0. Disabled series are present, not absent. |
+| `nyxid_job_state` | `worker,state` | One-hot state: `starting`, `live`, `failed`, `stale`, `disabled`. All five states are always exported; old states become 0. |
+| `nyxid_job_heartbeat_timestamp_seconds` | `worker` | Last real worker observation, Unix seconds. |
+| `nyxid_job_last_success_timestamp_seconds` | `worker` | Last completed successful pass, including an empty scan. |
+| `nyxid_job_last_failure_timestamp_seconds` | `worker` | Last failure, retained after recovery. |
 | `nyxid_draining` | none | 1 only while this process intentionally drains. |
 
-The fixed job names are `turn_sweep`, `schedules`, `channel_polls`,
+The application label is `worker`: vmagent owns the target label `job`, so
+its default `honor_labels: false` would rename an application `job` label to
+`exported_job`. Setting `honor_labels: true` on shared chrono-cd discovery permits
+label spoofing and gives `job` different meanings on `up` and application series.
+The `worker` label also matches CMA's `cma_worker_*{worker=…}` convention.
+
+The fixed worker names are `turn_sweep`, `schedules`, `channel_polls`,
 `billing_reconcile`, `chain_verify`. These are 46 samples per process. No owner,
 user/run ID, URL, token, error text or request ID is a label. The collector adds
 Pod/environment identity. Unobserved timestamps are **0**, never scrape time.
@@ -441,14 +447,12 @@ and `deploy/k8s/configmap.yaml` (`CHRONO_CD_MONITORING_NAMESPACE`, default
 these Pods to ensure no broader ingress rule opens 9091.
 
 The effective NyxID production/staging app spec and platform vmagent scrape
-configuration are **external deployment state**, not manifests in this repository.
-The NyxID deployment owner must update the stored backend spec; the platform
-monitoring owner must verify namespace selection, NetworkPolicy/CNI enforcement
-and scrape settings under the rollout tracked by #2279 (and chrono-probe#23).
-The checked-in chrono-cd protocol currently describes **20-second** scrapes;
-that is not evidence of the effective cluster configuration. Configure 10–15
-seconds and timeout at most 3 seconds, saving the actual vmagent config and
-active-target response as evidence. Annotation presence alone is insufficient.
+configuration are external deployment state. The deployment owner applies the
+stored backend spec. The monitoring owner verifies that Pod discovery selects
+the actual namespace, NetworkPolicy/CNI enforcement restricts access, and the
+effective scrape interval is 10–15 seconds with a timeout of at most 3 seconds.
+Save the effective vmagent config and active-target response as evidence;
+annotation presence alone does not establish collection.
 
 Use Kubernetes Pod discovery with one target per `PodIP:9091`, preserving
 `cluster`, `namespace`, `pod`, `instance`, environment and service identity.
@@ -459,82 +463,138 @@ can be scraped repeatedly after address rewriting.
 
 ### Queries and missing-data rules
 
-Examples below assume the collector assigns `service="nyxid"`. Adapt the
-selector to the actual verified labels and retain `cluster, namespace, pod,
-instance` through recording rules. These example thresholds are not installed
-alert routes. With a 15-second scrape and evaluation, `for: 15s` on failed/stale
-leaves notification time within #2279's two-minute budget (stale already waits
-60 seconds); verify the real end-to-end delay in a drill.
+Replace `<nyxid_selector>` in every application and `up` selector below with
+the collector's verified NyxID target labels after onboarding. Preserve
+`cluster`, `namespace`, `pod` and `instance` through recording rules. Inventory
+uses kube-state-metrics' actual `namespace` and `pod` labels; replace
+`<nyxid_namespace>` with the deployed namespace. Alertmanager routing, receivers
+and a timed failure-to-human notification drill are separate from per-Pod
+collection verification. With 15-second scrape and evaluation intervals, use
+`for: 15s` for failed/stale and verify notification latency in that drill.
 
 Current failed/stale, suppressed only for the same draining replica:
 
 ```promql
-(nyxid_job_state{service="nyxid",state=~"failed|stale"} == 1)
-  and on(cluster, namespace, pod, instance, job) (nyxid_job_enabled == 1)
-  and on(cluster, namespace, pod, instance) (nyxid_draining == 0)
+(nyxid_job_state{<nyxid_selector>,state=~"failed|stale"} == 1)
+  and on(cluster, namespace, pod, instance, worker)
+    (nyxid_job_enabled{<nyxid_selector>} == 1)
+  and on(cluster, namespace, pod, instance)
+    (nyxid_draining{<nyxid_selector>} == 0)
 ```
 
-A failure recovered between scrapes remains visible for two minutes. Do not
-alert permanently just because a historical failure timestamp is nonzero:
+A failure recovered between scrapes remains visible for two minutes. Use
+`for: 0s` or `15s` for this rule, assuming normal NTP clock synchronization.
+A historical nonzero failure timestamp alone does not keep an alert firing:
 
 ```promql
-(nyxid_job_last_failure_timestamp_seconds{service="nyxid"} > 0)
-  and (time() - nyxid_job_last_failure_timestamp_seconds{service="nyxid"} < 120)
-  and on(cluster, namespace, pod, instance, job) (nyxid_job_enabled == 1)
-  and on(cluster, namespace, pod, instance) (nyxid_draining == 0)
+(nyxid_job_last_failure_timestamp_seconds{<nyxid_selector>} > 0)
+  and (time() - nyxid_job_last_failure_timestamp_seconds{<nyxid_selector>} < 120)
+  and on(cluster, namespace, pod, instance, worker)
+    (nyxid_job_enabled{<nyxid_selector>} == 1)
+  and on(cluster, namespace, pod, instance)
+    (nyxid_draining{<nyxid_selector>} == 0)
 ```
 
-Scrape failure is `up{service="nyxid"} == 0`. Missing job series on an otherwise
-scraped target can be checked for **each fixed job**, using `turn_sweep` here:
+These timestamps are gauges, so `increase()` (for counters) does not apply.
+`changes()` misses a failure before a new Pod's first scrape and can false-fire
+when an in-place restart resets a retained timestamp from T to 0.
+
+Scrape failure has a present target reporting failure:
 
 ```promql
-(up{service="nyxid"} == 1)
+up{<nyxid_selector>} == 0
+```
+
+A vanished target has no `up` series. Join trusted running-Pod inventory, exclude
+terminating Pods, and retain `up == 0` as a distinct scrape failure by matching
+`up` presence without a value comparison:
+
+```promql
+(kube_pod_status_phase{namespace="<nyxid_namespace>",pod=~"nyxid-backend-.*",phase="Running"} == 1)
+  unless on(cluster, namespace, pod)
+    kube_pod_deletion_timestamp{namespace="<nyxid_namespace>",pod=~"nyxid-backend-.*"}
+  unless on(cluster, namespace, pod) up{<nyxid_selector>}
+```
+
+A successful scrape must contain the complete contract: five workers each with
+an enabled gauge and three timestamps, 25 state series and `nyxid_draining`,
+46 samples in total. Anchor missing-series detection on the successful target:
+
+```promql
+(up{<nyxid_selector>} == 1)
   unless on(cluster, namespace, pod, instance)
-    nyxid_job_enabled{service="nyxid",job="turn_sweep"}
+    (count by (cluster, namespace, pod, instance) ({__name__=~"nyxid_job_.*|nyxid_draining", <nyxid_selector>}) == 46)
 ```
 
-`job` is the application worker name on these metrics. Prometheus also uses
-`job` for its scrape config: configure `honor_labels: true` for this dedicated
-scrape job (or explicitly normalize `exported_job` in collection/recording rules).
-Do not accidentally select a scrape-job label instead of the five worker names.
-Use `service` for selecting NyxID targets.
+| Target | Missing-contract result |
+| --- | --- |
+| `up == 1`, 46 series | Healthy, dropped. |
+| `up == 1`, 0, 1–45 or more than 46 series | Fires. |
+| `up == 0` | Absent; classified as a scrape failure. |
 
-A completely vanished target is not represented by `up == 0` indefinitely.
-Join an independent, trusted Deployment/Pod inventory with active-target and
-metric presence, comparing **expected Pod identities** and replica counts.
-For example, after adding the same cluster/namespace/service labels to a
-kube-state-metrics Pod inventory:
+`count` returns an empty vector when every series is absent, so testing
+`count != 46` alone misses the zero-series case. For a per-worker diagnostic,
+run this anchored query for each fixed worker (shown for `turn_sweep`):
 
 ```promql
-(kube_pod_status_phase{service="nyxid",phase="Running"} == 1)
-  unless on(cluster, namespace, pod) up{service="nyxid"}
+(up{<nyxid_selector>} == 1)
+  unless on(cluster, namespace, pod, instance)
+    nyxid_job_enabled{<nyxid_selector>,worker="turn_sweep"}
 ```
 
-Also compare Deployment desired/available counts to that inventory: the query
-alone cannot detect a missing Pod which was never created. Check the complete
-five-job and five-state contract per expected target, not just any one series.
-Use the authoritative terminating/deletion inventory to retire a draining old
-Pod only after its replacement is observed; missing `nyxid_draining` is not 0.
-Old-version 404s/missing series during rollout are incomplete coverage, never
-healthy. Disabled is an explicit present series; absent is missing data.
+Deployment coverage compares desired replicas with distinct non-draining,
+non-terminating successful targets. The label-preserving zero fallback detects
+loss of every target as well as a Pod that is never created:
 
-### Rollout evidence still required
+```promql
+kube_deployment_spec_replicas{namespace="<nyxid_namespace>",deployment="nyxid-backend"}
+  > on(cluster, namespace)
+    (
+      count by (cluster, namespace) (
+        max by (cluster, namespace, pod) (
+          (up{<nyxid_selector>} == 1)
+            and on(cluster, namespace, pod, instance)
+              (nyxid_draining{<nyxid_selector>} == 0)
+            unless on(cluster, namespace, pod)
+              kube_pod_deletion_timestamp{namespace="<nyxid_namespace>",pod=~"nyxid-backend-.*"}
+        )
+      )
+      or on(cluster, namespace)
+        (0 * kube_deployment_spec_replicas{namespace="<nyxid_namespace>",deployment="nyxid-backend"})
+    )
+```
 
-This source change does not claim staging or production collection acceptance.
-Before closing platform integration under #2279, the deployment and monitoring
-owners must save all of the following in that tracking issue:
+Run Deployment-level queries in vmalert or VictoriaMetrics directly. chrono-cd's
+`/telemetry/metrics` pins queries to `pod=~"^(nyxid-backend)-…"`, which excludes
+Deployment-level series. Cross-check desired and available replicas with
+`kube_deployment_status_replicas_available` and the deployment status.
 
-1. Effective NyxID app spec, rendered Pod metadata/container ports, Deployment
+A draining or terminating Pod is suppressed only for itself through
+`nyxid_draining == 1` or `kube_pod_deletion_timestamp`. Missing
+`nyxid_draining` is not 0. Old-version 404s and missing series during rollout are
+incomplete coverage. A disabled worker has a present `nyxid_job_enabled == 0`
+series; absence means missing data. A healthy peer never replaces the missing
+observations of another Pod.
+
+### Rollout evidence
+
+The deployment and monitoring owners retain the following per-Pod collection
+evidence for the actual deployed revision:
+
+1. Effective app spec, rendered Pod metadata/container ports, Deployment
    selector, public Service/route port lists, all matching NetworkPolicies,
-   actual production/staging namespaces and effective collector configuration.
+   actual namespaces and effective collector configuration.
 2. At least two staging replicas with distinct Pod/instance targets and 46
-   samples each; prove one scrape per Pod and retention of identity labels.
+   samples each; one scrape per Pod and preserved identity labels.
 3. Requests from the monitoring namespace succeed on 9091; an unrelated
    namespace is denied; public `/metrics` is 404 and no public route forwards
-   9091. Use an actual CNI-enforced test, not YAML inspection alone.
-4. During rollout, new targets appear and removed/old-version targets are
-   accounted for against Deployment/Pod inventory. Save queries for a stopped
-   worker beside a healthy peer, recent recovered failure, disabled job, drain,
-   scrape failure, disappeared target and a missing critical job series.
-5. The failure-to-human drill and Alertmanager route/receiver evidence remain
-   #2279's responsibility. This PR does not establish two-minute notification.
+   9091. Network isolation is checked with an actual CNI-enforced test.
+4. During onboarding and subsequent rollouts, new targets appear and removed or
+   old-version targets are accounted for against Deployment/Pod inventory.
+   Retain evaluated queries for failed/stale workers, recent recovered failure,
+   disabled workers, drain, scrape failure, vanished targets, a missing critical
+   series and Deployment coverage. Verify that a healthy peer does not mask a
+   stopped worker and that absent coverage is not healthy.
+
+The monitoring owner separately verifies Alertmanager routes and receivers and
+records a timed failure-to-human notification drill.
