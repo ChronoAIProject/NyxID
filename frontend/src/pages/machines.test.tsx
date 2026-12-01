@@ -12,10 +12,11 @@ const state = vi.hoisted(() => ({
   navigate: vi.fn(),
   tab: undefined as string | undefined,
   machine: undefined as string | undefined,
+  section: undefined as string | undefined,
 }));
 vi.mock("@tanstack/react-router", () => ({
   useRouter: () => undefined,
-  useSearch: () => ({ tab: state.tab, machine: state.machine }),
+  useSearch: () => ({ tab: state.tab, machine: state.machine, section: state.section }),
   useNavigate: () => state.navigate,
   Link: ({
     to,
@@ -99,6 +100,7 @@ vi.mock("@/hooks/use-orgs", () => ({
   }),
 }));
 vi.mock("@/components/shared/machine-settings", () => ({
+  MachineNodeOverview: ({ node }: { node: NodeInfo }) => <p>Overview for {node.name}</p>,
   MachineSettings: ({ node }: { node: NodeInfo }) => (
     <p>Settings form for {node.name}</p>
   ),
@@ -165,6 +167,7 @@ afterEach(() => {
   useAuthStore.setState(auth);
   state.tab = undefined;
   state.machine = undefined;
+  state.section = undefined;
   vi.clearAllMocks();
 });
 function show(enabled = true) {
@@ -202,8 +205,15 @@ it("lists usable machines with connection and isolation state and opens their se
     screen.getAllByRole("link", { name: "Watch / Take over desktop" })[0],
   ).toHaveAttribute("href", "/assistant/machines/machine/desktop");
   await userEvent.click(
-    screen.getByRole("button", { name: "Settings for My VM" }),
+    screen.getByRole("button", { name: "Details for My VM" }),
   );
+  const detail = screen.getByRole("dialog", { name: "Machine details" });
+  expect(detail).toHaveAccessibleDescription("Overview, access, activity and settings for this machine.");
+  expect(within(detail).getByText("Overview for My VM")).toBeVisible();
+  expect(within(detail).getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+    "Overview", "Access", "Activity", "Settings and rules",
+  ]);
+  await userEvent.click(within(detail).getByRole("tab", { name: "Settings and rules" }));
   expect(
     within(screen.getByRole("dialog")).getByText("Settings form for My VM"),
   ).toBeInTheDocument();
@@ -242,6 +252,7 @@ it("Studio machine details are read-only and link to the assistant", () => {
 it("opens a guided-update machine link even when the machines page is already mounted", () => {
   const view = show();
   state.machine = "machine";
+  state.section = "settings";
   view.rerender(
     <TooltipProvider>
       <MachinesPage />
@@ -269,7 +280,7 @@ it("keeps hosted resource, billing and authorization state separate and opens th
     screen.getAllByText(/Billing: Pending · Authorization: Revoked/).length,
   ).toBeGreaterThan(0);
   await userEvent.click(
-    screen.getByRole("button", { name: "View Remote work" }),
+    screen.getByRole("button", { name: "Details for Remote work" }),
   );
   expect(
     screen.getByText("Hosted details for hosted-machine"),
@@ -300,18 +311,19 @@ it("returns from hosted detail to the machine list and clears the deep-link sele
   });
 });
 
-it("navigates the hosted shortcut to the shared setup form", async () => {
+it("lists both hosting types as machine cards with a shared setup entry", async () => {
   show();
-  await userEvent.click(
-    screen.getByRole("button", { name: "Create remote machine" }),
-  );
-  expect(state.navigate).toHaveBeenCalledWith({
-    to: "/assistant/machines/new",
-    search: { where: "hosted" },
-  });
-  expect(
-    screen.queryByText("Review remote machine preflight"),
-  ).not.toBeInTheDocument();
+  const hosted = screen.getByRole("article", { name: "Remote work" });
+  const personal = screen.getByRole("article", { name: "My VM" });
+  expect(hosted.parentElement).toBe(personal.parentElement);
+  expect(within(hosted).getByText("Managed by NyxID")).toBeVisible();
+  expect(within(personal).getByText("Personal connection")).toBeVisible();
+  expect(within(screen.getByRole("article", { name: "Team VM" })).getByText("Organization connection")).toBeVisible();
+  expect(within(hosted).getByRole("button", { name: "Details for Remote work" })).toBeVisible();
+  expect(within(personal).getByRole("button", { name: "Details for My VM" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Create remote machine" })).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Add a machine" }));
+  expect(state.navigate).toHaveBeenCalledWith({ to: "/assistant/machines/new" });
 });
 
 it("hides hosted creation when OFF while existing hosted and self-hosted management remains", async () => {
@@ -323,7 +335,7 @@ it("hides hosted creation when OFF while existing hosted and self-hosted managem
   expect(screen.getAllByText("Remote work").length).toBeGreaterThan(0);
   expect(screen.getByText("My VM")).toBeInTheDocument();
   await userEvent.click(
-    screen.getByRole("button", { name: "View Remote work" }),
+    screen.getByRole("button", { name: "Details for Remote work" }),
   );
   expect(
     screen.getByText("Hosted details for hosted-machine"),

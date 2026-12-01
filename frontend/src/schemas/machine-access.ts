@@ -33,6 +33,8 @@ export const machineSelectionSchema = z.object({
 export const machineContextSelectionSchema = machineSelectionSchema.extend({
   mode: z.enum(["separated", "automatic", "require_separated", "shared_legacy"]),
 });
+export type MachineContextReceipt = Pick<MachineContextRequestResponse, "conversation_id" | "acknowledgement_id">;
+
 export const machineContextSchema = z.object({
   context_id: z.string().min(1),
   agent_id: z.string().min(1),
@@ -49,7 +51,7 @@ export const machineContextRequestResponseSchema = z.object({
   status: z.literal("pending"),
   acknowledgement_id: z.string().uuid(),
   conversation_id: z.string().min(1),
-  message: z.string(),
+  message: z.string().optional(),
 });
 export type MachineContextRequestResponse = z.infer<typeof machineContextRequestResponseSchema>;
 
