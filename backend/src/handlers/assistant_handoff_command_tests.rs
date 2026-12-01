@@ -6,14 +6,20 @@ use crate::services::{
 use mongodb::event::{EventHandler, command::CommandEvent};
 
 async fn check_cost(enabled: bool, fleet_ready: bool) {
-    let (original, calls, server) = setup(None, Duration::from_millis(5)).await;
+    let (original, calls, server) = setup(None, Duration::ZERO).await;
     let commands = Arc::new(AtomicUsize::new(0));
+    let stop_polls = Arc::new(AtomicUsize::new(0));
     let observed = commands.clone();
+    let observed_polls = stop_polls.clone();
     let monitor = crate::test_utils::connect_transaction_test_database_with_command_handler(
         "handoff_commands",
         EventHandler::callback(move |event| {
-            if matches!(event, CommandEvent::Started(_)) {
-                observed.fetch_add(1, Ordering::SeqCst);
+            if let CommandEvent::Started(event) = event {
+                if event.command.get_str("comment") == Ok("stop_poll") {
+                    observed_polls.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                }
             }
         }),
     )
@@ -52,16 +58,23 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
         readiness::observe_test_handoff_readiness(&state.db, false).await;
     }
     commands.store(0, Ordering::SeqCst);
-    let response = turns(
-        State(state.clone()),
-        test_auth_user(OWNER),
-        turn_request(None),
-    )
-    .await
-    .unwrap();
-    assert!(drain(response).await.contains("turn.completed"));
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let stream_commands = commands.load(Ordering::SeqCst);
+    // Hold periodic timers while measuring real socket I/O. The initial Stop
+    // read may race the response; later 250 ms polls and lease renewals must not
+    // make this foreground-command budget depend on the MongoDB server's load.
+    let stream_commands = crate::test_utils::with_manual_clock(async {
+        let response = turns(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            turn_request(None),
+        )
+        .await
+        .unwrap();
+        assert!(drain(response).await.contains("turn.completed"));
+        state.shutdown.idle().await;
+        assert!(stop_polls.load(Ordering::SeqCst) <= 1);
+        commands.load(Ordering::SeqCst)
+    })
+    .await;
     let captured = calls.lock().await;
     assert_eq!(captured.len(), 1);
     assert_eq!(
@@ -100,7 +113,9 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
     // Provisioning the conversation's Agent Key inserts it through the personal
     // erasure fence (find + upsert on personal_owner_write_fences, then a
     // service_accounts lookup), added with #2859.
-    assert_eq!((stream_commands, stop_commands), (130, 17));
+    // The former total of 130 included the initial Stop watcher read. Count it
+    // separately above, retaining the exact 129-command foreground budget.
+    assert_eq!((stream_commands, stop_commands), (129, 17));
 }
 
 #[tokio::test]
