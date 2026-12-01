@@ -5097,6 +5097,7 @@ pub async fn append_events_in_session(
                         && e.wake.is_none()
                         && !super::async_service_operation::cma_wake_event(e)
                         && !super::skill_runs::events::is_owner_action(e)
+                        && e.kind != super::assistant_skill_templates::EVENT
                 })
                 .ok_or_else(|| AppError::Conflict("Assistant event queue is full".into()))?;
             row.pending_events.remove(index);
