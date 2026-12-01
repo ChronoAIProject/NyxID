@@ -645,17 +645,27 @@ fn effect_path(path: &str, endpoint: Option<&str>) -> AppResult<CanonicalPath> {
     }
 }
 
+struct BindingRequest<'a> {
+    connection: &'a str,
+    owner: &'a str,
+    method: &'a str,
+    path: &'a str,
+}
+
 async fn binding(
     db: &Database,
     keys: &EncryptionKeys,
     context: &RequestContext,
     chat: Option<&acks::ChatAuthority>,
     key: &str,
-    connection: &str,
-    owner: &str,
-    method: &str,
-    path: &str,
+    request: BindingRequest<'_>,
 ) -> AppResult<ConnectionBinding> {
+    let BindingRequest {
+        connection,
+        owner,
+        method,
+        path,
+    } = request;
     let live_key = db
         .collection::<crate::models::api_key::ApiKey>("api_keys")
         .find_one(doc! {"_id":key,"user_id":&context.actor,"is_active":true})
@@ -766,10 +776,12 @@ pub(crate) fn prepare<'a>(
             context,
             chat,
             key,
-            effect.connection,
-            effect.owner,
-            effect.method,
-            effect.path,
+            BindingRequest {
+                connection: effect.connection,
+                owner: effect.owner,
+                method: effect.method,
+                path: effect.path,
+            },
         )
         .await?;
         if !authority.same(
@@ -1234,10 +1246,12 @@ impl Permit {
                 &context,
                 self.chat.as_ref(),
                 &self.key,
-                &self.binding.connection_id,
-                &self.binding.owner_user_id,
-                &self.method,
-                &self.path,
+                BindingRequest {
+                    connection: &self.binding.connection_id,
+                    owner: &self.binding.owner_user_id,
+                    method: &self.method,
+                    path: &self.path,
+                },
             )
             .await?;
             if current != self.binding {

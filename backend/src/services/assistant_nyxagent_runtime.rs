@@ -2136,7 +2136,7 @@ pub(crate) async fn execute_owner_turn(
         instruction_context,
         &mut tool_images,
         request_key_base,
-        continuation.as_ref(),
+        continuation.as_deref(),
     ))
     .await;
     if outcome_failure(&outcome)

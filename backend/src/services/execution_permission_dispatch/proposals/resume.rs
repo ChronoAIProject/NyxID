@@ -621,7 +621,7 @@ async fn resume_batch(
     notes.extend(reviews.render());
     let text = notes.join("\n\n");
     if let Some(continuation) = super::batch::reconcile(state, row, batch, typed_wake).await? {
-        return Ok(Some(ResumeOutcome::Continue(continuation)));
+        return Ok(Some(ResumeOutcome::Continue(Box::new(continuation))));
     }
     Ok(Some(ResumeOutcome::Receipt(text)))
 }

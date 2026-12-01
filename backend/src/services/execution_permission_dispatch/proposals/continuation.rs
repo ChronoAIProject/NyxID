@@ -80,7 +80,7 @@ tokio::task_local! {
 
 pub(crate) enum ResumeOutcome {
     Receipt(String),
-    Continue(OwnerContinuation),
+    Continue(Box<OwnerContinuation>),
 }
 
 impl ResumeOutcome {
