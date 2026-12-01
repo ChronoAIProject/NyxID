@@ -213,11 +213,23 @@ async fn capped_scheduled_grant_transfer_preserves_ceilings_and_root_reclaim() {
             .unwrap(),
         1
     );
-    super::super::grants::request_revoke_grant(&db, &grant, Some("issuer"))
+    let reclaimed = super::super::grants::request_revoke_grant(&db, &grant, Some("issuer"))
         .await
         .unwrap();
+    let root_before_replay = grants.find_one(doc! {"_id":&grant}).await.unwrap().unwrap();
+    assert_eq!(root_before_replay.get_i64("reclaim_revision").unwrap(), 1);
+    assert_eq!(
+        super::super::grants::request_revoke_grant(&db, &grant, Some("other"))
+            .await
+            .unwrap(),
+        reclaimed
+    );
+    assert_eq!(
+        grants.find_one(doc! {"_id":&grant}).await.unwrap().unwrap(),
+        root_before_replay
+    );
     assert!(
-        super::super::grants::request_revoke_grant(&db, &grant, Some("issuer"))
+        super::super::grants::revoke_grant_immediate(&db, &grant)
             .await
             .is_err()
     );
@@ -239,6 +251,109 @@ async fn capped_scheduled_grant_transfer_preserves_ceilings_and_root_reclaim() {
         CreditGrantStatus::Revoked
     );
     db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn immediate_reclaim_of_consumed_parent_revokes_active_transferred_child() {
+    let (db, actor, org, grant) = fixture().await;
+    let (transfer, _) = submit_grant(
+        &db,
+        &actor,
+        input(&org, &grant, "10", "immediate-cascade"),
+        true,
+    )
+    .await
+    .unwrap();
+    let root = super::super::grants::revoke_grant_immediate(&db, &grant)
+        .await
+        .unwrap();
+    assert_eq!(root.status, CreditGrantStatus::Consumed);
+    assert!(root.revoke_requested_at.is_none());
+    let root_before_replay = db
+        .collection::<Document>(GRANTS)
+        .find_one(doc! {"_id":&grant})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(root_before_replay.get_i64("reclaim_revision").unwrap(), 1);
+    let child = db
+        .collection::<CreditGrant>(GRANTS)
+        .find_one(doc! {"_id":transfer.destination_grant_id.unwrap()})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(child.status, CreditGrantStatus::Revoked);
+    assert_eq!(child.remaining, Credits::ZERO);
+    assert!(child.terminal_ledgered_at.is_some());
+    assert!(
+        super::super::grants::revoke_grant_immediate(&db, &grant)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        super::super::grants::request_revoke_grant(&db, &grant, Some("other"))
+            .await
+            .unwrap(),
+        root
+    );
+    assert_eq!(
+        db.collection::<Document>(GRANTS)
+            .find_one(doc! {"_id":&grant})
+            .await
+            .unwrap()
+            .unwrap(),
+        root_before_replay
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn deferred_reclaim_of_terminal_grants_is_unchanged_and_missing_grants_are_not_found() {
+    for status in [
+        CreditGrantStatus::Revoked,
+        CreditGrantStatus::Consumed,
+        CreditGrantStatus::Expired,
+    ] {
+        let (db, _, _, grant) = fixture().await;
+        let grants = db.collection::<Document>(GRANTS);
+        grants
+            .update_one(
+                doc! {"_id":&grant},
+                doc! {"$set":{
+                    "status":bson::to_bson(&status).unwrap(),"remaining":Credits::ZERO,
+                    "reclaim_revision":7_i64,
+                }},
+            )
+            .await
+            .unwrap();
+        let before = grants.find_one(doc! {"_id":&grant}).await.unwrap().unwrap();
+        let expected = db
+            .collection::<CreditGrant>(GRANTS)
+            .find_one(doc! {"_id":&grant})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            super::super::grants::request_revoke_grant(&db, &grant, Some("other"))
+                .await
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            grants.find_one(doc! {"_id":&grant}).await.unwrap().unwrap(),
+            before
+        );
+        assert!(
+            super::super::grants::revoke_grant_immediate(&db, &grant)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            super::super::grants::request_revoke_grant(&db, "missing-grant", Some("other")).await,
+            Err(AppError::NotFound(_))
+        ));
+        db.drop().await.unwrap();
+    }
 }
 
 #[tokio::test]

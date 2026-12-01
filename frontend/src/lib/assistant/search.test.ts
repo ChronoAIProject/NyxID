@@ -199,3 +199,16 @@ it("round-trips one connection only inside the agent Channels tab", async () => 
   expect(parseAssistantSearch({ details: "overview", connection }).connection).toBeUndefined();
   expect(parseAssistantSearch({ details: "channels", connection: "invalid" }).connection).toBeUndefined();
 });
+
+it("keeps machine and server group targets ahead of gallery launches", () => {
+  const setup = { skill: "research-paper-writing-rigor", skillSetup: "a".repeat(32) };
+  const group = `nyxg-${"a".repeat(32)}`;
+  expect(parseAssistantSearch(setup)).toEqual(setup);
+  expect(parseAssistantSearch({ ...setup, c: group })).toEqual({ g: group });
+  expect(parseAssistantSearch({ ...setup, g: group })).toEqual({ g: group });
+  expect(parseAssistantSearch({ ...setup, c: group, g: "explicit" })).toEqual({ g: "explicit" });
+  expect(parseAssistantSearch({ ...setup, c: group, draft: "true" })).toEqual({ c: group, draft: true });
+  expect(parseAssistantSearch({ ...setup, machine: "node-1" })).toEqual({});
+  expect(parseAssistantSearch({ ...setup, details: "grants", machine: "node-1" }))
+    .toEqual({ details: "grants", machine: "node-1" });
+});

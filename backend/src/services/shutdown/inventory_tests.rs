@@ -794,6 +794,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Work (a): bounded result/transfer body; middleware retains work through EOF/Drop.",
     ),
     (
+        "services/assistant_tool_files.rs",
+        "retain_cma_mp4",
+        "tokio::task::spawn_blocking",
+        1,
+        "Awaited CPU/parsing/hash work under its request or worker; no independent durable ownership or external effect. Hard deadline bounds runtime teardown.",
+    ),
+    (
         "services/assistant_upload_service/pdf_renderer.rs",
         "render_with",
         "method::spawn",
@@ -848,6 +855,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "tokio::task::spawn_blocking",
         1,
         "Awaited CPU/parsing/hash work under its request or worker; no independent durable ownership or external effect. Hard deadline bounds runtime teardown.",
+    ),
+    (
+        "services/billing/mod.rs",
+        "spawn_refresh_worker",
+        "funding_links::spawn",
+        1,
+        "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
     ),
     (
         "services/chatgpt_translator.rs",
