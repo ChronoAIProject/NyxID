@@ -257,10 +257,10 @@ effective current revision, before continuing to source cleanup. This binary
 stamps the effective revision when its local-inventory checkpoint completes;
 its newly completed jobs need no repair scan.
 
-The base local inventory revision is 7 and includes personal group tasks,
-skill cards, skill runs and Browser SSO stores. The effective revision is 8.
+The base local inventory revision is 8 and includes personal group tasks,
+skill cards, skill runs and Browser SSO stores. The effective revision is 9.
 It adds one to the base revision for personal `zoho_lark_transfers` receipts.
-Completed jobs below revision 8, including jobs completed at revisions 6 and 7,
+Completed jobs below revision 9, including jobs completed at revisions 6, 7 and 8,
 receive combined local inventory repair under their surviving admission
 barrier; removal of a receipt leaves the external Drive file with its owner.
 
@@ -464,8 +464,8 @@ contain the sentinel name/email; both immutable-chain fixtures remain identical.
 The personal-data registry covers production collection constants and literal collection calls. Tests resolve aliases and associated constants, reject unregistered literals and constants, reject stale entries, compare every local inventory owner predicate with its registry entry, check export mappings and retained policy phrases, and keep the orphan sweep registry-driven. The worker tests cover bounded passes, lease fencing and completed-job reconciliation. The integration table covers seeded local, joined-child and redacted rows, bystanders, organization ownership, retained rows and interruption/resume when the MongoDB test replica set is available. The worker reconciliation pass
 also revisits completed jobs created before the current local-inventory revision
 under the surviving admission barrier, so mixed-fleet completion does not leave
-newly covered personal rows behind. Effective local-inventory revision 8
-revisits completed jobs stamped below 8. The reconciliation removes any remaining crash reports,
+newly covered personal rows behind. Effective local-inventory revision 9
+revisits completed jobs stamped below 9. The reconciliation removes any remaining crash reports,
 skill cards, and skill runs by exact personal owner.
 
 ## Model-reference discovery appendix
@@ -963,7 +963,7 @@ write-admission fence in the same transaction as their writes. Erasure acceptanc
 closes that fence permanently; a held writer cannot recreate rows after cleanup
 or source deletion. Enrollment removal conflicts with local session admission on
 the exact enrollment revision. Unrelated people and adjacent upstream subjects
-are retained. Base local inventory revision 7 covers these stores. The
+are retained. Base local inventory revision 8 covers these stores. The
 [effective revision and repair contract](#upgrade-compatibility-and-repair-cadence)
-reconciles completed revision-6 and revision-7 jobs under the surviving admission
+reconciles completed jobs stamped below effective revision 9 under the surviving admission
 barrier. The production source scan includes all six collections.

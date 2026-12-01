@@ -56,19 +56,24 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 }
 
 #[tokio::test]
-async fn revisions_six_and_seven_completed_jobs_reconcile_combined_inventory_once() {
-    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 7);
-    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 8);
+async fn revisions_six_through_eight_completed_jobs_reconcile_combined_inventory_once() {
+    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 8);
+    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 9);
     let (db, first_owner) = tests::fixture().await;
     let second_owner = uuid::Uuid::new_v4().to_string();
     db.collection::<User>(USERS)
         .insert_one(test_user(&second_owner, UserType::Person))
         .await
         .unwrap();
-    let owners = [first_owner, second_owner];
+    let third_owner = uuid::Uuid::new_v4().to_string();
+    db.collection::<User>(USERS)
+        .insert_one(test_user(&third_owner, UserType::Person))
+        .await
+        .unwrap();
+    let owners = [first_owner, second_owner, third_owner];
     let state = test_app_state(db.clone());
     let mut job_ids = Vec::new();
-    for (owner, prior_revision) in owners.iter().zip([6_i32, 7_i32]) {
+    for (owner, prior_revision) in owners.iter().zip([6_i32, 7_i32, 8_i32]) {
         let accepted = accept(&db, owner, owner, None).await.unwrap();
         let mut domains = accepted.domains;
         for domain in &mut domains {
@@ -104,6 +109,8 @@ async fn revisions_six_and_seven_completed_jobs_reconcile_combined_inventory_onc
         "browser_sso_codes",
         "browser_sso_grants",
         "assistant_group_tasks",
+        "assistant_skill_cards",
+        "assistant_skill_runs",
         "zoho_lark_transfers",
     ];
     let mut bystanders = Vec::new();
@@ -154,7 +161,7 @@ async fn revisions_six_and_seven_completed_jobs_reconcile_combined_inventory_onc
     let mut snapshots = Vec::new();
     for (job_id, owner) in job_ids.iter().zip(&owners) {
         let repaired = jobs.find_one(doc! {"_id": job_id}).await.unwrap().unwrap();
-        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(8));
+        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(9));
         assert_eq!(repaired.get_str("status"), Ok("complete"));
         let fence = admission
             .find_one(doc! {"_id": owner})
