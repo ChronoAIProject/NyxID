@@ -173,8 +173,8 @@ pub(in crate::services::execution_permission_dispatch) fn release_lookup(
     })
 }
 
-/// Production startup installs the same versioned indexes exercised by the
-/// executionStats regression, including retained historical assistant envelopes.
+/// Bound release lookups by version, conversation and turn, including retained
+/// historical assistant envelopes.
 pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
     use mongodb::{IndexModel, options::IndexOptions};
     for version in AssistantVersion::ALL {

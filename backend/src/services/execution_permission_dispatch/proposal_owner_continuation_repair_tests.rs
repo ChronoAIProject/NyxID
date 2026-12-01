@@ -43,6 +43,86 @@ async fn owner_permission_repair_unmarked_evidence_has_no_dispatch_limit() {
         Some(bson::Bson::Int32(99)),
     ] {
         let (f, row) = assistant("repair_unmarked_evidence").await;
+        if marker.is_none() {
+            // A missing release must stay bounded as retained history grows,
+            // including the v5 envelope stored in the v4 arm.
+            let mut history = Vec::new();
+            for version in proposals::v3::AssistantVersion::ALL {
+                for n in 0..512 {
+                    history.push(version.selector(doc! {
+                        "_id":format!("historic-{}-{n}",version.number()),
+                        "execution_proposal.v1.conversation_id":"historical-conversation",
+                        "execution_proposal.v1.owner_continuation.released_turn_id":format!("release-{}-{n}",version.number()),
+                    }));
+                }
+            }
+            f.state
+                .db
+                .collection::<Document>("approval_requests")
+                .insert_many(history)
+                .await
+                .unwrap();
+            let explain = |filter| doc! {"explain":{"find":"approval_requests","filter":filter},"verbosity":"executionStats"};
+            let lookup = proposals::effects::release_lookup(&row.id, "missing-release");
+            let before = f
+                .state
+                .db
+                .run_command(explain(lookup.clone()))
+                .await
+                .unwrap();
+            fn examined(plan: &Document) -> i64 {
+                match plan
+                    .get_document("executionStats")
+                    .unwrap()
+                    .get("totalDocsExamined")
+                    .unwrap()
+                {
+                    bson::Bson::Int32(n) => i64::from(*n),
+                    bson::Bson::Int64(n) => *n,
+                    _ => panic!("numeric executionStats document count"),
+                }
+            }
+            assert!(
+                examined(&before) >= 2048,
+                "unindexed control must scan retained history"
+            );
+            proposals::effects::ensure_indexes(&f.state.db)
+                .await
+                .unwrap();
+            let after = f.state.db.run_command(explain(lookup)).await.unwrap();
+            assert!(
+                examined(&after) <= 4,
+                "indexed misses must not scan retained history"
+            );
+            for version in proposals::v3::AssistantVersion::ALL {
+                let lookup = proposals::effects::release_lookup(
+                    "historical-conversation",
+                    &format!("release-{}-0", version.number()),
+                );
+                let plan = f
+                    .state
+                    .db
+                    .run_command(explain(lookup.clone()))
+                    .await
+                    .unwrap();
+                assert!(
+                    examined(&plan) <= 4,
+                    "indexed hits must remain bounded for every retained version"
+                );
+                let saved = f
+                    .state
+                    .db
+                    .collection::<Document>("approval_requests")
+                    .find_one(lookup)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    saved.get_str("_id").unwrap(),
+                    format!("historic-{}-0", version.number())
+                );
+            }
+        }
         let auth = f.auth().await;
         let chat = auth.assistant_chat.as_deref().unwrap();
         let root = &row
@@ -263,6 +343,7 @@ async fn owner_permission_repair_lost_worker_cannot_mutate_presend_recovery_or_w
                         doc! {"_id":&p.grant_id},
                         doc! {"$set":{"execution_use":{
                             "version":VERSION as i32,"state":"claimed","operation_id":&p.effect_id,
+                            "claim_id":"older-claim","claimed_at":bson::DateTime::from_chrono(Utc::now()-chrono::Duration::minutes(3)),
                             "prepared_digest":&p.prepared_digest,"dispatched_at":bson::Bson::Null,
                         }}},
                     )
@@ -546,7 +627,7 @@ async fn owner_permission_repair_owner_reconciliation_failure_survives_eligibili
             f.state
                 .db
                 .collection::<Document>("assistant_messages")
-                .update_one(doc! {"_id":root}, doc! {"$set":{"author":"assistant"}})
+                .update_one(doc! {"_id":root}, doc! {"$set":{"author":"guest"}})
                 .await
                 .unwrap();
         }
