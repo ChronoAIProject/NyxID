@@ -2467,17 +2467,17 @@ properties and shares REST validation and server limits:
   `group_mention` booleans (omitted kinds retain their values);
 - `access_mode` only toward stricter approvals:
   `autopilot` → `nyxmode` → `ask_every_time`; and
-- `specialist_access_requests` may change only to `"denied"`; an equal stored
-  value, including `"routed_to_nyxbot"`, is a no-op for that field.
+- `specialist_access_requests` accepts only `"denied"`; explicitly requesting
+  `"routed_to_nyxbot"` is refused even when it is already stored.
 
 NyxBot changes settings only when the owner asks. It never relaxes its own
-approvals: a wider access mode or a change to `routed_to_nyxbot` returns MCP `isError` with
+approvals: a wider access mode or an explicit `routed_to_nyxbot` value returns MCP `isError` with
 `error: "settings_authority_widening"`, `url` and `sections` pointing to
 the consolidated `permissions` page. The whole mixed patch is refused
 before any settings write, even if other fields are valid. Refusals retain the
-metadata-only failed tool audit. An unchanged access mode is a no-op; an already
-stored `routed_to_nyxbot` value is also a no-op for that field. An atomic snapshot fence
-rechecks concurrent owner edits. Per-agent `access_mode_override`, voice and
+metadata-only failed tool audit. An unchanged access mode is a no-op. Omitting
+`specialist_access_requests` preserves the owner's choice. An atomic snapshot
+fence rechecks concurrent owner edits. Per-agent `access_mode_override`, voice and
 other settings stay outside this tool; give the owner the exact page link.
 
 The existing Change classification is retained: Ask every time requires a card

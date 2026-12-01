@@ -5832,11 +5832,29 @@ async fn nyxbot_panel_refuses_widening_atomically_and_denies_specialists_and_gue
     )
     .await
     .unwrap();
-    let (same, error) = execute_tool(
+    let rows = state.db.collection::<bson::Document>(SETTINGS);
+    let before = rows.find_one(doc! {"_id":OWNER}).await.unwrap();
+    let (refused, error) = execute_tool(
         &state,
         &chat,
         "nyxid__update_settings",
         &json!({"specialist_access_requests":"routed_to_nyxbot", "timezone":"UTC"}),
+    )
+    .await;
+    assert!(error, "{refused}");
+    assert_eq!(refused["error"], "settings_authority_widening");
+    assert!(
+        refused["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("panelTab=permissions")
+    );
+    assert_eq!(rows.find_one(doc! {"_id":OWNER}).await.unwrap(), before);
+    let (same, error) = execute_tool(
+        &state,
+        &chat,
+        "nyxid__update_settings",
+        &json!({"timezone":"UTC"}),
     )
     .await;
     assert!(!error, "{same}");

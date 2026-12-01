@@ -439,9 +439,7 @@ impl PanelUpdate {
         {
             sections.push("permissions");
         }
-        if self.specialist_access_requests == Some(SpecialistAccessRequests::RoutedToNyxbot)
-            && before.specialist_access_requests != SpecialistAccessRequests::RoutedToNyxbot
-        {
+        if self.specialist_access_requests == Some(SpecialistAccessRequests::RoutedToNyxbot) {
             sections.push("permissions");
         }
         sections.dedup();
