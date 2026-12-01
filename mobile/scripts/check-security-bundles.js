@@ -28,8 +28,13 @@ for (const platform of ['ios', 'android']) {
   visit(output);
   if (!sources.size) throw new Error(`${platform} has no bundle source map`);
   const modules = [...sources].sort();
-  const unexpected = modules.filter(source => /node_modules\/(?:@expo\/cli|image-size|zod\/v3)\//.test(source));
-  report.platforms[platform] = {sourceCount: modules.length, sources: modules, unexpected};
+  // Expo installs this native module loader as the Metro runtime prelude.
+  // It contains no CLI commands, Node APIs, schema parser or image parser.
+  const runtimePrelude = '/node_modules/@expo/cli/build/metro-require/require.js';
+  const allowedRuntimeModules = modules.filter(source => source === runtimePrelude);
+  const unexpected = modules.filter(source => source !== runtimePrelude &&
+    /node_modules\/(?:@expo\/cli|image-size|zod\/v3)\//.test(source));
+  report.platforms[platform] = {sourceCount: modules.length, sources: modules, allowedRuntimeModules, unexpected};
 }
 fs.writeFileSync('dist/casa-bundle-modules.json', JSON.stringify(report, null, 2)+'\n');
 for (const [platform, result] of Object.entries(report.platforms)) {

@@ -29,3 +29,26 @@ assert.equal(z.toJSONSchema(schema).additionalProperties, false);
 const version = cliRequire('zod/package.json').version;
 assert.ok(/^4\./.test(version), `Expo CLI resolved unexpected Zod ${version}`);
 console.log(`Expo CLI plugin and MCP schemas verified with Zod ${version}`);
+
+// Exercise the parent packages' actual patched build dependencies. These named
+// APIs are used by Expo CLI/config, Xcode project generation and release tooling.
+const fs = require('node:fs');
+const os = require('node:os');
+const glob = cliRequire('glob');
+const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'casa-glob-'));
+try {
+  fs.writeFileSync(path.join(temporary, 'match.txt'), 'fixture');
+  assert.deepEqual(glob.globSync('*.txt', {cwd: temporary}), ['match.txt']);
+  assert.deepEqual(glob.globSync('*.txt', {cwd: temporary, ignore: ['*.txt']}), []);
+} finally { fs.rmSync(temporary, {recursive: true}); }
+const configRequire = createRequire(expoRequire.resolve('@expo/config-plugins/package.json'));
+const xcodeRequire = createRequire(configRequire.resolve('xcode/package.json'));
+assert.match(xcodeRequire('uuid').v4(), /^[0-9a-f-]{36}$/);
+const fingerprintRequire = createRequire(expoRequire.resolve('@expo/fingerprint/package.json'));
+assert.equal(fingerprintRequire('minimatch').minimatch('src/file.ts', '**/*.ts'), true);
+assert.equal(fingerprintRequire('minimatch').minimatch('src/file.ts', '**/*.js'), false);
+const googleRequire = createRequire(require.resolve('googleapis/package.json'));
+const commonRequire = createRequire(googleRequire.resolve('googleapis-common/package.json'));
+assert.match(commonRequire('uuid').v4(), /^[0-9a-f-]{36}$/);
+assert.deepEqual(commonRequire('qs').parse('scope=openid&scope=email'), {scope:['openid','email']});
+console.log('Patched glob/minimatch/uuid/qs build consumers verified');

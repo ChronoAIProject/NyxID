@@ -943,16 +943,6 @@ jobs:
         working-directory: .
         run: node shared/agent-avatars/generate-face-kit.mjs --check
       - run: npm ci
-      - name: Rebuild CASA wizard artifact
-        if: github.ref == 'refs/heads/rollup-casa-po24270-20261130'
-        run: npm run build:wizard
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.ref == 'refs/heads/rollup-casa-po24270-20261130'
-        with:
-          name: casa-wizard-artifact
-          path: |
-            cli/src/wizard/assets/
-            cli/src/wizard/bundle-meta/
       - run: npm run lint
       - run: npm run test
       - name: Frontend health and readiness contracts (nginx 1.27)
@@ -1016,36 +1006,6 @@ jobs:
         run: |
           swift --version
           swift test
-
-  casa-native-lock:
-    name: CASA iOS dependency resolution
-    needs: changes
-    if: github.ref == 'refs/heads/rollup-casa-po24270-20261130'
-    runs-on: macos-15
-    env:
-      APP_ENV: dev
-      DEV_API_BASE_URL: https://staging-api.nyxid.ai/api/v1
-      DEV_FRONTEND_URL: https://staging.nyxid.ai
-      DEV_IOS_BUNDLE_ID: dev.nyxid.nativecheck
-      DEV_ANDROID_PACKAGE: dev.nyxid.nativecheck
-      DEV_IOS_BUILD_NUMBER: '1'
-      DEV_ANDROID_VERSION_CODE: '1'
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-        with:
-          version: 10.17.1
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version-file: .node-version
-      - run: pnpm --dir mobile install --frozen-lockfile
-      - run: pod install
-        working-directory: mobile/ios
-      - run: git diff -- mobile/ios > casa-native-resolution.patch
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: casa-native-resolution
-          path: casa-native-resolution.patch
 
   # ---------------------------------------------------------------------------
   # CLI wizard bundle: source-closure freshness check.
