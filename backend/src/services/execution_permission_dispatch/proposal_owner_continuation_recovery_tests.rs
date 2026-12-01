@@ -2413,10 +2413,8 @@ async fn owner_permission_resume_release_requires_prepared_worker_and_decision_e
                 .is_empty()
         );
         assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
-        assert_eq!(
-            model.calls.lock().unwrap().len(),
-            if change == "events" { 3 } else { 2 }
-        );
+        // Replaced decision events never authorize an extra ordinary model call.
+        assert_eq!(model.calls.lock().unwrap().len(), 2);
         drop(model);
         f.cleanup().await;
     }
