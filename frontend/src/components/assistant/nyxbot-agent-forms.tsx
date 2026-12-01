@@ -276,7 +276,7 @@ function ChangeLimitAction({organization,onOpen}: {readonly organization:boolean
   const panel = useAccountPanel();
   return <Button type="button" variant="link" className="h-auto px-0 py-1" onClick={(event) => {
     onOpen();
-    void panel.open("nyxbot", organization ? {panelTab:"tasks/organizations"} : {}, event.currentTarget);
+    void panel.open("nyxbot", {panelTab:organization ? "tasks/organizations" : "tasks"}, event.currentTarget);
   }}>{translateUi("Change limit")}</Button>;
 }
 

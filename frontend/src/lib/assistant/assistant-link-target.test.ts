@@ -89,7 +89,11 @@ it("classifies only same-origin account links with panel-owned query keys", () =
   }
 });
 
-it("carries only the allowed organization-limits panel section into chat navigation", () => {
-  expect(assistantModalLinkTarget("/assistant?panel=nyxbot&panelTab=tasks/organizations",ORIGIN)).toMatchObject({kind:"account-panel",panel:"nyxbot",params:{panelTab:"tasks/organizations"}});
-  expect(assistantModalLinkTarget("/assistant?panel=nyxbot&panelTab=invalid",ORIGIN)).toMatchObject({kind:"account-panel",panel:"nyxbot",params:{}});
+it("opens exact nested NyxBot settings links in the account panel", () => {
+  expect(assistantModalLinkTarget("/assistant?panel=nyxbot&panelTab=permissions", ORIGIN)).toMatchObject({ kind: "account-panel", panel: "nyxbot", params: { panelTab: "permissions" } });
+});
+
+it("carries the organization-limits section into chat navigation", () => {
+  expect(assistantModalLinkTarget("/assistant?panel=nyxbot&panelTab=tasks/organizations", ORIGIN)).toMatchObject({ kind: "account-panel", panel: "nyxbot", params: { panelTab: "tasks/organizations" } });
+  expect(assistantModalLinkTarget("/assistant?panel=nyxbot&panelTab=invalid", ORIGIN)).toMatchObject({ kind: "account-panel", panel: "nyxbot", params: {} });
 });

@@ -95,8 +95,10 @@ it("keeps credits content and its backdrop above a raised panel and its nested p
   const user=userEvent.setup();
   const creation=await screen.findByRole("dialog",{name:"New agent"});
   await user.click(await within(creation).findByRole("button",{name:"Change limit"}));
-  const panel=await screen.findByRole("dialog",{name:"NyxBot settings"});
+  const panel=await screen.findByRole("dialog",{name:"Tasks & specialists"});
   expect(panel).toHaveStyle({zIndex:"100"});
+  await user.click(await within(panel).findByRole("button",{name:"NyxBot settings"}));
+  await user.click(within(panel).getByRole("button",{name:"Automations"}));
   await user.click(await within(panel).findByRole("button",{name:"Panel options"}));
   const options=await screen.findByRole("dialog",{name:"Panel options"});
   await user.click(within(options).getByRole("button",{name:"Nested options"}));
@@ -145,15 +147,15 @@ it.each([
   const change=await within(creation).findByRole("button",{name:"Change limit"});
   expect(within(creation).getByRole("button",{name:"Create agent"})).toBeDisabled();
   await user.click(change);
-  let panel=await screen.findByRole("dialog",{name:"NyxBot settings"});
+  let panel=await screen.findByRole("dialog",{name:owner === "org" ? "Organization agents" : "Tasks & specialists"});
   expect(screen.queryByRole("dialog",{name:"Discard unsaved changes?"})).not.toBeInTheDocument();
   expect(Number(panel.style.zIndex)).toBeGreaterThan(Number(creation.style.zIndex));
-  expect(panel).toHaveTextContent("NyxBot runs with full access to your connected services and account; specialists use only what you or NyxBot grant them. These settings apply to all of your agents.");
+  expect(panel).toHaveAccessibleDescription("Manage permissions, tasks, automations, notifications, and chats for your agents.");
   if (!orgFeature || !hasOrgs) expect(within(panel).queryByRole("heading",{name:"Organization agents"})).not.toBeInTheDocument();
   await waitFor(() => expect(panel.contains(document.activeElement)).toBe(true));
   await user.tab();
   expect(panel.contains(document.activeElement)).toBe(true);
-  expect(router.state.location.search).toMatchObject(owner === "org" ? {panel:"nyxbot",panelTab:"tasks/organizations"} : {panel:"nyxbot"});
+  expect(router.state.location.search).toMatchObject(owner === "org" ? {panel:"nyxbot",panelTab:"tasks/organizations"} : {panel:"nyxbot",panelTab:"tasks"});
   await user.keyboard("{Escape}");
   await waitFor(() => expect(panel).not.toBeInTheDocument());
   await waitFor(() => expect(change).toHaveFocus());
@@ -162,7 +164,7 @@ it.each([
   expect(close).not.toHaveBeenCalled();
 
   await user.click(change);
-  panel=await screen.findByRole("dialog",{name:"NyxBot settings"});
+  panel=await screen.findByRole("dialog",{name:owner === "org" ? "Organization agents" : "Tasks & specialists"});
   const limit=await within(panel).findByRole("spinbutton",{name:owner === "org" ? "Team" : "Live specialists"});
   fireEvent.change(limit,{target:{value:"1"}});
   await user.click(within(panel).getByRole("button",{name:"Save changes"}));

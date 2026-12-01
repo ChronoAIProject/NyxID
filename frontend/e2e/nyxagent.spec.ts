@@ -50,7 +50,7 @@ test("organization limit deep links focus the group and retain an at-cap creatio
     client.setQueryData(["orgs", "list"], [{ id: "org-0001", slug: "chronoai", display_name: "ChronoAI", your_role: "admin" }]);
     await router.navigate({ to: "/assistant", search: { mock: 1, panel: "nyxbot", panelTab: "tasks/organizations" } });
   });
-  const panel = page.getByRole("dialog", { name: "NyxBot settings", exact: true });
+  const panel = page.getByRole("dialog", { name: "Organization agents", exact: true });
   const heading = panel.getByRole("heading", { name: "Organization agents", exact: true });
   await expect(heading).toBeFocused();
   const limit = panel.getByRole("spinbutton", { name: "ChronoAI", exact: true });
@@ -81,7 +81,7 @@ test("organization limit deep links focus the group and retain an at-cap creatio
     name: element.getAttribute("aria-labelledby")?.split(" ").map(id => document.getElementById(id)?.textContent).join(" "),
     layer: Number(getComputedStyle(element).zIndex),
   })));
-  expect(layers.find(layer => layer.name === "NyxBot settings")!.layer).toBeGreaterThan(layers.find(layer => layer.name === "New agent")!.layer);
+  expect(layers.find(layer => layer.name === "Organization agents")!.layer).toBeGreaterThan(layers.find(layer => layer.name === "New agent")!.layer);
   await page.keyboard.press("Escape");
   await expect(panel).toHaveCount(0);
   await expect(change).toBeFocused();

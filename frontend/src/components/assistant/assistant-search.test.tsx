@@ -23,7 +23,7 @@ it("finds organization limits by specialist keywords and opens the organization 
   render(<QueryClientProvider client={client}><AssistantSearchDialog open onOpenChange={done}/></QueryClientProvider>);
   const user = userEvent.setup();
   await user.type(screen.getByRole("combobox"),"live specialists");
-  await user.click(screen.getByRole("option",{name:"Organization agent limits"}));
+  await user.click(screen.getByRole("option",{name:/Organization agent limits/}));
   expect(prepare).toHaveBeenCalledWith("nyxbot",{panelTab:"tasks/organizations"},null,expect.any(Function));
   expect(open).toHaveBeenCalledOnce();
   expect(done).toHaveBeenCalledWith(false);
@@ -33,7 +33,7 @@ it("hides organization limits while the flag is off",() => {
   orgEnabled=false;
   const client=new QueryClient();
   render(<QueryClientProvider client={client}><AssistantSearchDialog open onOpenChange={vi.fn()}/></QueryClientProvider>);
-  expect(screen.queryByRole("option",{name:"Organization agent limits"})).not.toBeInTheDocument();
+  expect(screen.queryByRole("option",{name:/Organization agent limits/})).not.toBeInTheDocument();
   client.clear();
 });
 
@@ -44,8 +44,8 @@ it.each([["zh-CN","组织智能体上限"],["zh-TW","組織代理程式上限"]]
   try {
     render(<QueryClientProvider client={client}><AssistantSearchDialog open onOpenChange={vi.fn()}/></QueryClientProvider>);
     await userEvent.setup().type(screen.getByRole("combobox"),"specialists");
-    expect(screen.getByRole("option",{name:label})).toBeVisible();
-    expect(screen.queryByRole("option",{name:"Organization agent limits"})).not.toBeInTheDocument();
+    expect(screen.getByRole("option",{name:new RegExp(label)})).toBeVisible();
+    expect(screen.queryByRole("option",{name:/Organization agent limits/})).not.toBeInTheDocument();
   } finally {
     cleanup();
     client.clear();

@@ -119,7 +119,7 @@ export function GroupedDraftNavigation({ active, retainedSearchKeys }: {
         // Account tabs and canonical chat adoption retain their mounted drafts.
         const sameSettings = action === "REPLACE" && currentLocation.pathname === nextLocation.pathname && (
           (currentLocation.pathname === "/settings" && current.get("tab") !== next.get("tab")) ||
-          (current.get("panel") === "settings" && next.get("panel") === "settings")
+          (["settings", "nyxbot"].includes(current.get("panel") ?? "") && current.get("panel") === next.get("panel"))
         );
         // An explicitly retained overlay changes only its own search keys;
         // the editing surface and its dirty draft stay mounted underneath.

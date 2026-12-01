@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { useFeature } from "@/hooks/use-feature-flag";
@@ -15,34 +15,13 @@ import { describeChanges } from "@/lib/grouped-form-changes";
 import { ErrorBanner } from "@/components/shared/error-banner";
 import { FieldHelp, Label } from "@/components/ui/label";
 
-export function OrganizationAgentsSection({ section }: { readonly section?: string }) {
+export function OrganizationAgentsSection({ detail = false }: { readonly detail?: boolean }) {
   useUiTranslation();
   const enabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
   const query = useNyxBotOrgLimits(enabled);
-  const container = useRef<HTMLDivElement>(null);
-  const focused = useRef(false);
-  const visible = enabled && Boolean(query.data?.organizations.length);
-  useEffect(() => {
-    if (section !== "tasks/organizations") {
-      focused.current = false;
-      return;
-    }
-    if (!visible || focused.current) return;
-    const heading = container.current?.querySelector("h3");
-    if (!heading) return;
-    // Cached data can render before the dialog's initial autofocus finishes.
-    const frame = requestAnimationFrame(() => {
-      focused.current = true;
-      heading.tabIndex = -1;
-      heading.classList.add("outline-none");
-      heading.scrollIntoView?.({ block: "start" });
-      heading.focus({ preventScroll: true });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [section, visible]);
   if (!enabled) return null;
   if (query.isPending) return (
-    <GroupedList title={translateUi("Organization agents")}>
+    <GroupedList title={detail ? undefined : translateUi("Organization agents")}>
       <GroupedRow role="status" title={translateUi("Loading organization limits...")} />
     </GroupedList>
   );
@@ -52,11 +31,13 @@ export function OrganizationAgentsSection({ section }: { readonly section?: stri
       onRetry={() => void query.refetch()}
     />
   );
-  if (!query.data?.organizations.length) return null;
+  if (!query.data?.organizations.length) return detail ? (
+    <GroupedList><GroupedRow role="status" title={translateUi("No organizations available")} /></GroupedList>
+  ) : null;
   return (
-    <div ref={container}>
+    <div>
       <GroupedList
-        title={translateUi("Organization agents")}
+        title={detail ? undefined : translateUi("Organization agents")}
         footer={translateUi("Organization specialists follow their organization's limit. Turns and group hand-offs use the usual billing rules, so higher limits can spend credits faster.")}
       >
         {query.data.organizations.map((org) => org.can_edit ? (
