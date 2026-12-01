@@ -913,6 +913,11 @@ mod tests {
         "x".repeat(MAX_PASSWORD_LENGTH + 1)
     }
 
+    /// Runtime test credential; never a fixed password.
+    fn test_password() -> String {
+        crate::crypto::token::generate_random_token()
+    }
+
     #[tokio::test]
     async fn authenticate_user_enforces_shared_account_failure_budget() {
         let db = crate::test_utils::connect_test_database("auth_pw_budget")
@@ -921,13 +926,22 @@ mod tests {
         crate::services::role_service::seed_system_roles(&db)
             .await
             .unwrap();
-        register_user(&db, "target@example.com", "correct-pw-1", None, None, true)
-            .await
-            .expect("register target");
+        let target_password = test_password();
+        let bystander_password = test_password();
+        register_user(
+            &db,
+            "target@example.com",
+            &target_password,
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("register target");
         register_user(
             &db,
             "bystander@example.com",
-            "correct-pw-2",
+            &bystander_password,
             None,
             None,
             true,
@@ -951,7 +965,7 @@ mod tests {
             );
         }
         // Once exhausted, even the correct password is throttled with retry guidance.
-        let err = authenticate_user(&db, "target@example.com", "correct-pw-1")
+        let err = authenticate_user(&db, "target@example.com", &target_password)
             .await
             .expect_err("budget exhausted");
         let AppError::RateLimitedWithRetry { retry_after } = err else {
@@ -959,20 +973,21 @@ mod tests {
         };
         assert!((1..=3600).contains(&retry_after), "{retry_after}");
         // Other accounts are unaffected.
-        authenticate_user(&db, "bystander@example.com", "correct-pw-2")
+        authenticate_user(&db, "bystander@example.com", &bystander_password)
             .await
             .expect("bystander login");
 
         // Unknown emails get the same budget and response, so throttling does
         // not reveal whether an account exists.
+        let unknown_password = test_password();
         for _ in 0..PASSWORD_FAILURE_BUDGET {
-            let err = authenticate_user(&db, "nobody@example.com", "whatever-pw")
+            let err = authenticate_user(&db, "nobody@example.com", &unknown_password)
                 .await
                 .expect_err("unknown account");
             assert!(matches!(err, AppError::AuthenticationFailed(_)));
         }
         assert!(matches!(
-            authenticate_user(&db, "nobody@example.com", "whatever-pw").await,
+            authenticate_user(&db, "nobody@example.com", &unknown_password).await,
             Err(AppError::RateLimitedWithRetry { .. })
         ));
     }
@@ -985,7 +1000,8 @@ mod tests {
         crate::services::role_service::seed_system_roles(&db)
             .await
             .unwrap();
-        register_user(&db, "refund@example.com", "correct-pw-1", None, None, true)
+        let password = test_password();
+        register_user(&db, "refund@example.com", &password, None, None, true)
             .await
             .expect("register");
         for _ in 0..PASSWORD_FAILURE_BUDGET - 1 {
@@ -995,7 +1011,7 @@ mod tests {
                     .is_err()
             );
         }
-        authenticate_user(&db, "refund@example.com", "correct-pw-1")
+        authenticate_user(&db, "refund@example.com", &password)
             .await
             .expect("success within budget");
         // The success refunded its slot, so exactly one failure remains.
