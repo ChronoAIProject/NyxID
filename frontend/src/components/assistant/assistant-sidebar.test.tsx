@@ -622,6 +622,13 @@ describe("NyxBot agents in the sidebar", () => {
     return { ...handlers, onSelect, queryClient };
   }
 
+  it.each([false, true])("keeps Machines in the workspace navigation when CMA is enabled (rail=%s)", (rail) => {
+    accountMocks.nyxagent = true;
+    renderAgents({}, { rail });
+    expect(screen.getByRole("link", { name: "Machines" })).toHaveAttribute("data-to", "/assistant/machines");
+    expect(screen.queryByRole("link", { name: "Sandboxes" })).not.toBeInTheDocument();
+  });
+
   it.each([false, true])(
     "shows translated activity in the sidebar and rail (rail=%s)",
     async (rail) => {

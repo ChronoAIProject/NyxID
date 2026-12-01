@@ -190,7 +190,7 @@ async fn assert_effective_approval(db: &mongodb::Database, owner: &str, catalogs
         ] {
             let operation = operation_descriptor::build_http_descriptor(method, path, None);
             let decision = approval_service::resolve_org_aware_approval(
-                db, owner, owner, catalog, &operation, false,
+                db, owner, owner, catalog, &operation, false, None,
             )
             .await
             .unwrap();

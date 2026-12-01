@@ -305,8 +305,8 @@ for (const width of [390, 1280]) {
         capabilities: off, ceiling: { shell: true, files: true, browser: true, computer: true, developer_browser: true } }));
       const fixture = { rows, writes: [] as { kind: string; body: Record<string, unknown> }[], delay: false, conflict: false };
       (window as unknown as { __combinedMachine: typeof fixture }).__combinedMachine = fixture;
-      const previous = globalThis.__nyxidAssistantHttpMock;
-      globalThis.__nyxidAssistantHttpMock = async request => {
+      let previous = globalThis.__nyxidAssistantHttpMock;
+      const handler: NonNullable<typeof previous> = async request => {
         if (/\/agents\/[^/]+\/grants$/.test(request.endpoint) && request.init.method === "PUT") {
           fixture.writes.push({ kind: "grants", body: JSON.parse(String(request.init.body)) });
           fixture.rows = fixture.rows.map(row => ({ ...row, revision: row.revision + 1 }));
@@ -322,6 +322,11 @@ for (const width of [390, 1280]) {
         }
         return previous?.(request);
       };
+      Object.defineProperty(globalThis, "__nyxidAssistantHttpMock", {
+        configurable: true,
+        get: () => handler,
+        set: (next: typeof previous) => { previous = next; },
+      });
       client.setQueryDefaults(["nodes"], { staleTime: Infinity });
       client.setQueryData(["nodes"], [{ id: "node-beta", name: "Beta workstation", owner: { id: user.id, kind: "user", display_name: "Owner" }, machine: { shell: true }, is_connected: true }]);
       await client.invalidateQueries({ predicate: query => query.queryKey.includes("machine-access") });

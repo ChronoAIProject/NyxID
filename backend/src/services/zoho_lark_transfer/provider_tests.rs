@@ -702,7 +702,7 @@ pub(crate) fn vendor_router(vendor: Arc<Vendor>) -> Router {
             |State(vendor): State<Arc<Vendor>>, Query(query): Query<HashMap<String, String>>, headers: HeaderMap| async move {
                 check_lark_credential(&vendor, &headers, &query["folder_token"]);
                 vendor.folder_reads.lock().unwrap().push(query["folder_token"].clone());
-                assert!(matches!(query["folder_token"].as_str(), "folder_ok" | "folder_lost" | "folder_denied" | "folder_upload_denied" | "folder_revoked" | "folder_source_denied" | "folder_node" | "folder_source_node" | "folder_late_revocation" | "folder_final_source_denied" | "folder_final_destination_denied" | "folder_node_final_source_denied" | "folder_final_turn_denied" | "folder_conflicting_status" | "folder_conflicting_token" | "folder_disconnected" | "folder_node_disconnected"));
+                assert!(matches!(query["folder_token"].as_str(), "folder_ok" | "folder_keyed_ask" | "folder_lost" | "folder_denied" | "folder_upload_denied" | "folder_revoked" | "folder_source_denied" | "folder_node" | "folder_source_node" | "folder_late_revocation" | "folder_final_source_denied" | "folder_final_destination_denied" | "folder_node_final_source_denied" | "folder_final_turn_denied" | "folder_conflicting_status" | "folder_conflicting_token" | "folder_disconnected" | "folder_node_disconnected"));
                 assert_eq!(query["page_size"], "1");
                 Json(json!({"code":0,"data":{"files":[]}}))
             },
