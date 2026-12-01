@@ -1,6 +1,8 @@
-import { expect, test, type Page, type Locator } from "@playwright/test";
 import { mockDashboard } from "./managed-onboarding-fixtures";
+import { billingSection } from "./settings-clarity-fixtures";
+import { expect, test, type Page, type Locator } from "@playwright/test";
 import {
+  billingAgentUsage,
   billingAllowance,
   billingBenefitPreview,
   billingCatalog,
@@ -8,7 +10,6 @@ import {
   billingRow,
   billingUsage,
   billingWallet,
-  billingAgentUsage,
   billingExpandedAllowances,
   billingExpandedRows,
 } from "../src/test/billing-fixture";
@@ -154,9 +155,7 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(
       page.getByRole("tab", { name: "Billing", exact: true }),
     ).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-    await page
-      .getByRole("button", { name: "View breakdown", exact: true })
-      .click();
+    await billingSection(page, "billing/benefits");
     const allowance = page.locator(".benefit-disclosure").filter({
       has: page.locator(".compact-benefit-label > strong", {
         hasText: "Example LLM",
@@ -215,13 +214,13 @@ for (const width of [1440, 768, 390, 320]) {
     await page.setViewportSize({ width, height: 2200 });
     await page.mouse.move(0, 0);
     await allowance.screenshot({
-      path: `test-results/billing-allowances-expanded-${width}.png`,
+      path: `/tmp/settings-clarity-billing-billing-allowances-expanded-${width}.png`,
       animations: "disabled",
     });
     if (width === 1440) {
       await page.getByRole("button", { name: "Switch to dark mode" }).click();
       await allowance.screenshot({
-        path: "test-results/billing-allowances-expanded-dark.png",
+        path: "/tmp/settings-clarity-billing-billing-allowances-expanded-dark.png",
         animations: "disabled",
       });
       await page.getByRole("button", { name: "Switch to light mode" }).click();
@@ -233,16 +232,12 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(
       page.getByRole("tab", { name: "Usage", exact: true }),
     ).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-    await expect(page.locator(".usage-group-disclosure")).not.toHaveAttribute(
-      "open",
-    );
+    await billingSection(page, "usage/charts");
     await expect(
       page.locator(".usage-explorer .usage-quantity-chart").first(),
     ).toBeVisible();
     await expect(page.locator(".usage-explorer table")).toHaveCount(0);
-    await page
-      .getByText("Explore by service, model or agent", { exact: true })
-      .click();
+    await billingSection(page, "usage/explorer");
     const service = page.locator(".expandable-service").filter({
       has: page.locator(".expandable-name > strong", {
         hasText: "Example LLM",
@@ -268,7 +263,7 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(graph.locator(".recharts-line-curve")).toHaveCount(2);
     if (width === 1440) {
       await picker.screenshot({
-        path: "test-results/billing-metric-picker-light.png",
+        path: "/tmp/settings-clarity-billing-billing-metric-picker-light.png",
         animations: "disabled",
       });
     }
@@ -311,7 +306,7 @@ for (const width of [1440, 768, 390, 320]) {
     ).toBe(true);
     await page.mouse.move(0, 0);
     await service.screenshot({
-      path: `test-results/billing-quantities-expanded-${width}.png`,
+      path: `/tmp/settings-clarity-billing-billing-quantities-expanded-${width}.png`,
       animations: "disabled",
     });
     await tokens.getByRole("button", { name: "Next categories" }).click();
@@ -371,13 +366,13 @@ for (const width of [1440, 768, 390, 320]) {
     ).toBe(true);
     await page.mouse.move(0, 0);
     await graph.screenshot({
-      path: `test-results/billing-quantity-empty-${width}.png`,
+      path: `/tmp/settings-clarity-billing-billing-quantity-empty-${width}.png`,
       animations: "disabled",
     });
     if (width === 1440) {
       await page.getByRole("button", { name: "Switch to dark mode" }).click();
       await graph.screenshot({
-        path: "test-results/billing-quantity-empty-dark.png",
+        path: "/tmp/settings-clarity-billing-billing-quantity-empty-dark.png",
         animations: "disabled",
       });
       await page.getByRole("button", { name: "Switch to light mode" }).click();
@@ -425,12 +420,12 @@ for (const width of [1440, 768, 390, 320]) {
       await page.getByRole("button", { name: "Switch to dark mode" }).click();
       await page.mouse.move(0, 0);
       await service.screenshot({
-        path: "test-results/billing-quantities-expanded-dark.png",
+        path: "/tmp/settings-clarity-billing-billing-quantities-expanded-dark.png",
         animations: "disabled",
       });
       await graph.getByRole("button", { name: "Filter metrics" }).click();
       await page.getByRole("dialog").screenshot({
-        path: "test-results/billing-metric-picker-dark.png",
+        path: "/tmp/settings-clarity-billing-billing-metric-picker-dark.png",
         animations: "disabled",
       });
       await page
@@ -455,7 +450,7 @@ for (const width of [1440, 768, 390, 320]) {
       /Funding: Credit grants:/,
     );
     await service.screenshot({
-      path: `test-results/billing-visual-expanded-${width}.png`,
+      path: `/tmp/settings-clarity-billing-billing-visual-expanded-${width}.png`,
       animations: "disabled",
     });
     expect(
@@ -485,9 +480,7 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(
       page.getByRole("tab", { name: "Billing", exact: true }),
     ).toHaveAttribute("data-state", "active");
-    const benefits = page.getByLabel("Current available benefits", {
-      exact: true,
-    });
+    const benefits = page.getByLabel("Current available benefits", { exact: true }).filter({ visible: true });
     await expect(benefits.locator('p[title="96.5"]')).toBeVisible();
     expect((await benefits.boundingBox())!.height).toBeLessThan(170);
     await expect(benefits.getByText("Individual grants")).not.toBeVisible();
@@ -497,13 +490,12 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(
       benefits.getByRole("button", { name: "Add credits", exact: true }),
     ).toBeVisible();
-    await benefits
-      .getByRole("button", { name: "View breakdown", exact: true })
-      .click();
+    await billingSection(page, "billing/benefits");
     await expect(benefits.getByText("Individual grants")).toBeVisible();
     await expect(
       benefits.getByText(/Available: 1.5 credits · Held:/),
     ).toBeVisible();
+    await billingSection(page, "billing/benefits");
     // #1673 replaced the image with a focusable stacked meter. Keyboard
     // focus exposes the full allowance breakdown for every viewport.
     await page
@@ -536,7 +528,8 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(page.getByRole("tooltip")).toHaveCount(0);
     await page.getByRole("tab", { name: "Usage", exact: true }).click();
     await expect(benefits).toContainText("96.5 credits");
-    await expect(benefits.getByText("Individual grants")).toBeVisible();
+    await expect(benefits.getByText("Individual grants")).toHaveCount(0);
+    await billingSection(page, "billing/activity");
     await expect(
       page.locator(".billing-activity .recharts-line-curve"),
     ).toHaveCount(2);
@@ -548,15 +541,14 @@ for (const width of [1440, 768, 390, 320]) {
     ).toBeVisible();
     await page
       .locator(".billing-activity")
-      .screenshot({ path: `test-results/billing-activity-${width}.png` });
+      .screenshot({ path: `/tmp/settings-clarity-billing-billing-activity-${width}.png` });
+    await billingSection(page, "usage/explorer");
     if (width < 480) await page.setViewportSize({ width, height: 1800 });
     await page
       .locator(".usage-explorer")
-      .screenshot({ path: `test-results/billing-usage-${width}.png` });
+      .screenshot({ path: `/tmp/settings-clarity-billing-billing-usage-${width}.png` });
     if (width < 480) await page.setViewportSize({ width, height: 1100 });
-    await page
-      .getByText("Explore by service, model or agent", { exact: true })
-      .click();
+    await billingSection(page, "usage/explorer");
     if (width === 1440) {
       await page.getByRole("button", { name: "Switch to dark mode" }).click();
       const foreground = await page
@@ -566,12 +558,12 @@ for (const width of [1440, 768, 390, 320]) {
         "color",
         foreground,
       );
-      await page
-        .locator(".billing-activity")
-        .screenshot({ path: "test-results/billing-activity-dark.png" });
+      await billingSection(page, "billing/activity");
+      await page.locator(".billing-activity").screenshot({ path: "/tmp/settings-clarity-billing-billing-activity-dark.png" });
+      await billingSection(page, "usage/explorer");
       await page
         .locator(".usage-explorer")
-        .screenshot({ path: "test-results/billing-usage-dark.png" });
+        .screenshot({ path: "/tmp/settings-clarity-billing-billing-usage-dark.png" });
       await page.getByRole("button", { name: "Switch to light mode" }).click();
     }
     const serviceSummary = page
@@ -634,7 +626,7 @@ for (const width of [1440, 768, 390, 320]) {
     ).toBeVisible();
     if (width === 1440) {
       await page.getByRole("dialog").screenshot({
-        path: "test-results/billing-services-picker-light.png",
+        path: "/tmp/settings-clarity-billing-billing-services-picker-light.png",
         animations: "disabled",
       });
     }
@@ -706,6 +698,7 @@ test("top-up and receipt buttons use the billing API", async ({
     }),
   );
   await page.goto("/billing");
+  await billingSection(page, "billing/topup");
   const popupPromise = page.waitForEvent("popup");
   await page.getByRole("button", { name: "Download receipt" }).click();
   const receipt = await popupPromise;
@@ -785,7 +778,7 @@ test("top-up history pages on the server and resumes a pending payment", async (
   await page.route("https://billing.example.test/resume", (route) =>
     route.fulfill({ body: "Payment provider response" }),
   );
-  await page.goto("/billing?period=90d");
+  await page.goto("/billing?period=90d&section=billing%2Ftopup");
   await page.getByRole("button", { name: "Next", exact: true }).click();
   await expect(page.getByText("Page 2 of 2")).toBeVisible();
   await expect(
@@ -825,26 +818,24 @@ for (const width of [1440, 390]) {
       return route.fulfill({ json: data });
     });
     await page.goto("/billing");
-    const benefits = page.getByLabel("Current available benefits", {
-      exact: true,
-    });
+    const benefits = page.getByLabel("Current available benefits", { exact: true }).filter({ visible: true });
     await expect(benefits).toContainText("96.5 credits");
-    await benefits
-      .getByRole("button", { name: "View breakdown", exact: true })
-      .click();
+    await billingSection(page, "billing/benefits");
     await benefits.getByRole("button", { name: "Next grants" }).click();
     await expect(benefits).toContainText("51 grants · page 2");
     await expect(benefits.getByText("Individual grants")).toBeVisible();
     await page.getByRole("tab", { name: "Usage", exact: true }).click();
     await expect(benefits).toContainText("96.5 credits");
+    await billingSection(page, "billing/benefits");
     await expect(benefits.getByText("Individual grants")).toBeVisible();
+    await expect(benefits).toContainText("51 grants · page 2");
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
       ),
     ).toBe(true);
     await benefits.screenshot({
-      path: `test-results/available-benefits-${width}.png`,
+      path: `/tmp/settings-clarity-billing-available-benefits-${width}.png`,
       animations: "disabled",
     });
   });
@@ -865,13 +856,9 @@ test("singular benefit amounts and grant history read correctly on mobile", asyn
     route.fulfill({ json: data }),
   );
   await page.goto("/billing");
-  const benefits = page.getByLabel("Current available benefits", {
-    exact: true,
-  });
+  const benefits = page.getByLabel("Current available benefits", { exact: true }).filter({ visible: true });
   await expect(benefits.locator('p[title="1"]')).toHaveText("1 credit");
-  await benefits
-    .getByRole("button", { name: "View breakdown", exact: true })
-    .click();
+  await billingSection(page, "billing/benefits");
   await expect(benefits).toContainText("1 grant · page 1.");
   await expect(benefits).toContainText("Granted 1 credit ·");
   await page.getByRole("tab", { name: "Usage", exact: true }).click();
@@ -886,9 +873,7 @@ test("suspended grants remain visible but cannot appear spendable on either tab"
     route.fulfill({ json: { ...billingWallet(), suspended: true } }),
   );
   await page.goto("/billing");
-  const benefits = page.getByLabel("Current available benefits", {
-    exact: true,
-  });
+  const benefits = page.getByLabel("Current available benefits", { exact: true }).filter({ visible: true });
   await expect(benefits.getByRole("alert")).toContainText("Usage is suspended");
   await expect(benefits.locator('p[title="0"]')).toHaveText("0 credits");
   await page.getByRole("tab", { name: "Usage", exact: true }).click();
@@ -921,24 +906,13 @@ for (const theme of ["light", "dark"] as const) {
       route.fulfill({ json: billingBenefitPreview(billingExpandedAllowances()) }),
     );
     await page.goto("/billing");
-    const benefits = page.getByLabel("Current available benefits", {
-      exact: true,
-    });
+    const benefits = page.getByLabel("Current available benefits", { exact: true }).filter({ visible: true });
     await expect(
       benefits.locator('p[title="123456790.623456789123"]'),
     ).toBeVisible();
-    const disclosure = benefits.getByRole("button", {
-      name: "View breakdown",
-      exact: true,
-    });
-    await disclosure.focus();
-    await page.keyboard.press("Enter");
-    await expect(
-      benefits.getByRole("button", { name: "Hide breakdown", exact: true }),
-    ).toHaveAttribute("aria-expanded", "true");
-    await expect(
-      benefits.getByText("123,456,789.123457 credits", { exact: true }),
-    ).toBeVisible();
+    await billingSection(page, "billing/benefits");
+    await expect(benefits.getByText("123,456,789.123457 credits", { exact: true })).toBeVisible();
+    await billingSection(page, "billing/benefits");
     const allowance = benefits
       .locator(".benefit-disclosure")
       .filter({
