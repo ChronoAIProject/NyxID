@@ -87,6 +87,13 @@ Clippy/KMS; its small lanes exposed the disk-budget defect corrected here.
 See the [lane budgets](#restore-disk-budget-and-graph-pruning) and
 [complete graph measurements](#branch-graph-validation-after-round-nine).
 
+Backend archive jobs have separate wall-clock budgets: 90 minutes for ordinary
+builds and 120 minutes for instrumented builds. The budget includes runner setup,
+compilation, inventory generation and artifact uploads. Coverage instrumentation
+can use nearly 90 minutes on a standard runner with swap and I/O pressure, so
+its job retains upload headroom. Test execution timeouts, shard completeness and
+coverage thresholds are independent gates.
+
 The shipped configuration uses non-incremental backend archives and the
 existing disk swap reserve, with no compressed-swap setup. Cold run
 **43344390346** at `c40a5d95c` measured:
