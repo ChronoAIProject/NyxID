@@ -604,6 +604,8 @@ BASE_URL_ALIASES=                   # Optional comma-separated HTTPS API origins
 FRONTEND_URL_ALIASES=               # Optional comma-separated HTTPS browser origins
 COOKIE_DOMAIN_ALIASES=              # Optional configured cookie domains selected by trusted request host
                                     # No aliases means existing behavior; see docs/DOMAIN_MIGRATION.md
+# Stateless JWT TTLs below accept 1..86400 seconds; refresh must be positive.
+# Empty values use defaults; invalid values fail startup. See docs/ENV.md#jwt.
 JWT_ACCESS_TTL_SECS=900             # 15 min
 JWT_REFRESH_TTL_SECS=604800         # 7 days, ROLLING: every refresh rotates the token and restarts the TTL,
                                     # so an active CLI never needs a browser re-login. Reuse of a rotated

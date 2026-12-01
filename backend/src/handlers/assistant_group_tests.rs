@@ -3015,6 +3015,10 @@ async fn participant_delete_refuses_before_loading_or_cancelling_member_threads(
             if let CommandEvent::Started(event) = event {
                 if event.command.get_str("find").ok()
                     == Some(crate::models::assistant_conversation::COLLECTION_NAME)
+                    && event
+                        .command
+                        .get_document("filter")
+                        .is_ok_and(|filter| filter.contains_key("group_id"))
                 {
                     observed.fetch_add(1, Ordering::SeqCst);
                 }
@@ -3075,6 +3079,29 @@ async fn participant_delete_refuses_before_loading_or_cancelling_member_threads(
         thread_reads.load(Ordering::SeqCst),
         0,
         "no thread/async/machine cleanup may begin before manage authorization"
+    );
+    // Exercise the actual NyxBot dispatcher with the participant's personal key.
+    let participant_bot = team::ensure_nyxbot(&db, &participant).await.unwrap();
+    let thread = team::home_thread(&db, &state.encryption_keys, &participant_bot)
+        .await
+        .unwrap();
+    let chat = acks::for_key(&db, &participant, Some(&thread.credential_api_key_id))
+        .await
+        .unwrap()
+        .unwrap();
+    thread_reads.store(0, Ordering::SeqCst);
+    let (result, error) = super::super::assistant_team::execute_tool(
+        &state,
+        &chat,
+        "nyxid__delete_group",
+        &json!({"group":&group.id,"org":&org}),
+    )
+    .await;
+    assert!(error, "{result}");
+    assert_eq!(
+        thread_reads.load(Ordering::SeqCst),
+        0,
+        "tool cannot begin cleanup without manage authority"
     );
     assert!(
         crate::services::org_group_service::get(&db, OWNER, &group.id, None)

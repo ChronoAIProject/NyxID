@@ -326,10 +326,10 @@ impl JwksCache {
             .map_err(|_| AppError::ExternalTokenInvalid("External ID token is invalid".into()))?;
 
         if header.alg != APPLE_ID_TOKEN_ALGORITHM {
-            return Err(AppError::ExternalTokenInvalid(format!(
-                "Unsupported algorithm: {:?} (expected {:?})",
-                header.alg, APPLE_ID_TOKEN_ALGORITHM
-            )));
+            tracing::debug!(algorithm = ?header.alg, "Apple ID token algorithm rejected");
+            return Err(AppError::ExternalTokenInvalid(
+                "External ID token is invalid".into(),
+            ));
         }
 
         let kid = header.kid.as_deref();
@@ -715,6 +715,30 @@ mod tests {
         assert_eq!(claims.is_email_verified(), Some(false));
     }
 
+    #[tokio::test]
+    async fn apple_and_google_reject_malformed_and_wrong_algorithm_with_fixed_public_text() {
+        let cache = JwksCache::new(reqwest::Client::new());
+        let wrong_algorithm = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::HS256),
+            &serde_json::json!({"sub":"attacker"}),
+            &jsonwebtoken::EncodingKey::from_secret(b"test-only"),
+        )
+        .unwrap();
+        for token in ["not-a-token", wrong_algorithm.as_str()] {
+            for error in [
+                cache.verify_apple_id_token(token, "aud").await.unwrap_err(),
+                cache
+                    .verify_google_id_token(token, "aud")
+                    .await
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, AppError::ExternalTokenInvalid(ref text) if text == "External ID token is invalid")
+                );
+            }
+        }
+    }
+
     #[test]
     fn validate_apple_claims_rejects_old_iat() {
         let old_iat = chrono::Utc::now().timestamp() - 700;
@@ -856,14 +880,19 @@ mod tests {
 
     #[test]
     fn verify_error_into_app_error_messages() {
-        let e = VerifyError::NoMatchingKey.into_app_error();
-        assert!(matches!(e, AppError::ExternalTokenInvalid(_)));
-        let e = VerifyError::Expired.into_app_error();
-        assert!(matches!(e, AppError::ExternalTokenInvalid(m) if m.contains("expired")));
-        let e = VerifyError::InvalidAudience.into_app_error();
-        assert!(matches!(e, AppError::ExternalTokenInvalid(m) if m.contains("audience")));
-        let e = VerifyError::InvalidIssuer.into_app_error();
-        assert!(matches!(e, AppError::ExternalTokenInvalid(m) if m.contains("issuer")));
+        for error in [
+            VerifyError::NoMatchingKey,
+            VerifyError::InvalidSignature,
+            VerifyError::InvalidAudience,
+            VerifyError::InvalidIssuer,
+            VerifyError::Expired,
+            VerifyError::Other("SECRET_LIBRARY_DETAIL".into()),
+        ] {
+            assert!(
+                matches!(error.into_app_error(), AppError::ExternalTokenInvalid(ref message)
+                if message == "External ID token is invalid")
+            );
+        }
     }
 
     #[test]

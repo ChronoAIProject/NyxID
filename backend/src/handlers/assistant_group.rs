@@ -1420,6 +1420,7 @@ pub(crate) async fn stop_group_threads(
     state: &AppState,
     access: &crate::services::org_group_service::Access,
 ) -> AppResult<groups::RetirementWindows> {
+    access.require_manage()?;
     let rows = if access.org.is_some() {
         crate::services::org_group_service::threads(&state.db, &access.group).await?
     } else {

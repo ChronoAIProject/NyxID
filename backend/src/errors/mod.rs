@@ -1944,7 +1944,10 @@ impl AppError {
                 {
                     format!("Skill draft failed validation ({}); details unavailable.", diagnostic.rule)
                 }
-                other => other.to_string(),
+                Self::ExternalTokenInvalid(_) => "External ID token is invalid".into(),
+            Self::DevicePollSignatureInvalid(_) => "Invalid device poll signature".into(),
+            Self::ChannelWebhookVerificationFailed(_) => "Webhook verification failed".into(),
+            other => other.to_string(),
             },
             session_token: mfa_session_token,
             consent_url,
@@ -2011,6 +2014,38 @@ impl From<crate::models::credits::CreditsError> for AppError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crypto_operation_public_errors_hide_failure_classes_and_diagnostics() {
+        for detail in [
+            "bad encoding",
+            "bad signature",
+            "unknown key",
+            "SECRET_KMS_DETAIL",
+        ] {
+            for (error, expected) in [
+                (
+                    AppError::ExternalTokenInvalid(detail.into()),
+                    "External ID token is invalid",
+                ),
+                (
+                    AppError::DevicePollSignatureInvalid(detail.into()),
+                    "Invalid device poll signature",
+                ),
+                (
+                    AppError::ChannelWebhookVerificationFailed(detail.into()),
+                    "Webhook verification failed",
+                ),
+            ] {
+                assert_eq!(error.response_body().message, expected);
+                assert_eq!(error.public_message(), expected);
+                assert!(
+                    error.to_string().contains(detail),
+                    "protected diagnostic is retained"
+                );
+            }
+        }
+    }
+
     #[test]
     fn invocation_diagnostic_error_preserves_source_and_redacts_handle() {
         let error = AppError::InvocationDiagnostic {

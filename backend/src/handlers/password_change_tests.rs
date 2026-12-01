@@ -1409,3 +1409,64 @@ async fn expired_access_refresh_then_logout_revokes_only_its_session() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn browser_logout_uses_valid_session_when_access_cookie_is_expired() {
+    let state = state("casa_web_logout_cookie").await;
+    let (user, _) = actor(&state, None, false).await;
+    let mut expired = state.config.clone();
+    expired.jwt_access_ttl_secs = -3600;
+    let login = token_service::create_session_and_issue_tokens(
+        &state.db,
+        &expired,
+        &state.jwt_keys,
+        &user.id,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let cookies = format!(
+        "nyx_session={}; nyx_access_token={}",
+        login.session_token, login.access_token
+    );
+    let (status, body) = request(
+        &state,
+        "POST",
+        "/auth/logout",
+        None,
+        Some(&cookies),
+        None,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        request(
+            &state,
+            "GET",
+            "/users/me",
+            None,
+            Some(&cookies),
+            None,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(
+            &state,
+            "POST",
+            "/auth/refresh",
+            None,
+            None,
+            None,
+            json!({"refresh_token":login.refresh_token})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+}

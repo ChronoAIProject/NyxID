@@ -56,7 +56,7 @@ export function OAuthErrorPage() {
   const message = ERROR_MESSAGES[code]?.()
     ?? translateUi("An unexpected error occurred during authorization.");
   const requestedSlug = search.get("service_slug") ?? "";
-  const serviceSlug = /^[a-z0-9][a-z0-9_-]{0,127}$/.test(requestedSlug) ? requestedSlug : "";
+  const serviceSlug = /^[a-z0-9_-]+$/.test(requestedSlug) ? requestedSlug : "";
   const isMissingRequiredService =
     code === "required_service_not_connected" && serviceSlug.length > 0;
 

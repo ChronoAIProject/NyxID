@@ -683,12 +683,12 @@ fn is_user_code_byte(byte: u8) -> bool {
 }
 
 fn decode_poll_signature(value: &str) -> AppResult<[u8; 64]> {
-    let decoded = BASE64_STANDARD
-        .decode(value)
-        .map_err(|_| AppError::BadRequest("signature must be valid base64".to_string()))?;
-    decoded
-        .try_into()
-        .map_err(|_| AppError::BadRequest("signature must decode to 64 bytes".to_string()))
+    let decoded = BASE64_STANDARD.decode(value).map_err(|_| {
+        AppError::DevicePollSignatureInvalid("signature must be valid base64".to_string())
+    })?;
+    decoded.try_into().map_err(|_| {
+        AppError::DevicePollSignatureInvalid("signature must decode to 64 bytes".to_string())
+    })
 }
 
 fn decode_device_pubkey(value: &str) -> AppResult<[u8; 32]> {

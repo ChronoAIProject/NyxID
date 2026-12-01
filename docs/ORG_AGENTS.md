@@ -188,6 +188,8 @@ active `can_proxy()` organization access. Resolve owner access once per request
 and share only that request's snapshot. Non-participants and ineligible members
 receive not-found-shaped errors. The creator and participating organization
 Admins may manage the name, agents, lead and participant list or delete the group.
+REST and NyxBot deletion require this management authority before loading or
+cancelling member execution threads, async work or machine work.
 Every added person MUST have active Admin/Member access. Leaving or removing a
 participant MUST transactionally delete that person's hidden threads, keys,
 credentials, cards and pending requests with the participant-list update. Refuse

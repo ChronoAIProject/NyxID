@@ -928,11 +928,16 @@ Summary of security controls by identifier (from the architecture plan):
 
 ### Credential lifetime configuration and explicit client logout
 
-Startup rejects non-integer, nonpositive or greater-than-86,400-second access,
+Absent, empty and whitespace-only lifetime variables use their defaults; numeric
+values are trimmed. Startup rejects non-integer, nonpositive or greater-than-86,400-second access,
 relay reply/callback/access, legacy assistant-forward and service-account JWT
 lifetimes. Stateful refresh has a positive, representable lifetime and retains
 its seven-day default. ID, delegated, broker and NyxBot issuers retain their
-fixed short lifetimes. Effective deployed values still require capture from the
+fixed short lifetimes. Node registration and pending-enrollment credentials are
+stateful, hashed or encrypted in MongoDB, expire through database predicates and
+are revocable through enrollment/node lifecycle operations. Their configuration
+accepts positive, representable integer seconds with the same blank/default policy.
+Effective deployed values still require capture from the
 serving environment.
 
 Mobile explicit sign-out first commits its local credential tombstone, then
@@ -942,7 +947,8 @@ refresh family. The rotated pair is never published to local storage. CLI
 logout uses the same refresh-then-logout protocol under its profile refresh
 lock, verifies the captured login generation and preserves a replacement login.
 Both clients clear local credentials when remote revocation is unavailable.
-CLI reports that uncertainty. Mobile retains local sign-out and uses a fixed
+CLI distinguishes confirmed revocation, already-invalid server authority and
+unconfirmed revocation. Mobile retains local sign-out and uses a fixed
 diagnostic in development builds.
 
 NyxID session revocation covers NyxID's own online session and refresh authority.
@@ -979,3 +985,16 @@ invalid-token result. DPoP crypto/header failures share one proof error, while
 method, target and replay checks keep their protocol outcomes. External ID-token
 verification failures use fixed copy. Detailed server diagnostics require
 access-controlled log custody and a separate deployed evidence capture.
+
+
+### Generic cryptographic rejection messages
+
+HTTP and MCP responses project internal failures through `AppError::public_message`.
+External identity-token failures use one message for Google and Apple, including
+malformed JWTs, algorithm/key/signature/claim rejection and provider key failures.
+Device-poll signatures use one error class and message for malformed encoding,
+wrong length, invalid key and invalid signature. Channel webhook verification
+uses one public message; detailed validation diagnostics remain in operator logs.
+Expired or invalid TOTP steps return `Invalid MFA code`. Protocol outcomes such
+as an expired challenge, DPoP target/method mismatch and replay retain their
+fixed actionable messages. No failure grants authentication or authorization.

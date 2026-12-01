@@ -24,7 +24,6 @@ use crate::mw::rate_limit::AuditIp;
 // service-account principals in the OAuth endpoints.
 use crate::models::consent::{Consent, IncrementalConsent, ServiceAccessMode};
 use crate::models::service_account::{COLLECTION_NAME as SERVICE_ACCOUNTS, ServiceAccount};
-use crate::models::service_account_token::{COLLECTION_NAME as SA_TOKENS, ServiceAccountToken};
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 use crate::models::user_service::UserService;
 // USER_SERVICES collection const is only referenced from the #[cfg(test)] module
@@ -8178,6 +8177,72 @@ mod tests {
         let consented = vec!["svc-1".to_string(), "svc-2".to_string()];
 
         assert!(intersect_service_ids(&requested, &consented).is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_subject_binding_listing_requires_confidential_authority() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("public_binding_list_refused")
+                .await;
+        let state = test_app_state(db.clone());
+        insert_public_client(&db, "public-list", "openid").await;
+        let Json(response) = list_bindings_by_external_subject(
+            State(state),
+            HeaderMap::new(),
+            Query(ListBindingsByExternalSubjectQuery {
+                client_id: Some("public-list".into()),
+                client_secret: Some("ignored-public-secret".into()),
+                external_subject_platform: Some("lark".into()),
+                external_subject_tenant: None,
+                external_subject_external_user_id: Some("secret-subject".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(response.bindings.is_empty());
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoke_refresh_is_bound_to_authenticated_client() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("revoke_refresh_client_binding")
+                .await;
+        let state = test_app_state(db.clone());
+        for client in ["client-a", "client-b"] {
+            insert_public_client(&db, client, "openid").await;
+        }
+        let user = Uuid::new_v4();
+        let (raw, jti) =
+            jwt::generate_refresh_token(&state.jwt_keys, &state.config, &user).unwrap();
+        db.collection::<RefreshToken>(REFRESH_TOKENS)
+            .insert_one(stored_refresh_token(&jti, "client-a", &user.to_string()))
+            .await
+            .unwrap();
+        for (client, revoked) in [("client-b", false), ("client-a", true)] {
+            let body: RevokeRequest =
+                serde_json::from_value(serde_json::json!({"token":raw,"client_id":client}))
+                    .unwrap();
+            assert_eq!(
+                revoke(
+                    AuditIp(None),
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    Form(body)
+                )
+                .await
+                .unwrap(),
+                StatusCode::OK
+            );
+            let row = db
+                .collection::<RefreshToken>(REFRESH_TOKENS)
+                .find_one(doc! {"jti":&jti})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.revoked, revoked);
+        }
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]

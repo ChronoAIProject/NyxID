@@ -315,7 +315,7 @@ async fn resolve_oauth_target_org(
         return Ok(None);
     };
     let access = org_service::resolve_owner_access(&state.db, actor, target).await?;
-    if !access.can_write() || (provider_wide && !access.allows_any_resource(&[])) {
+    if !access.can_write() || (provider_wide && access.service_scope().is_some()) {
         return Err(AppError::OrgRoleInsufficient(
             "you must be an unscoped admin for provider-wide changes in the target org to manage provider tokens on its behalf"
                 .to_string(),
@@ -354,7 +354,7 @@ async fn resolve_api_key_for_auth_flow(
     let access = org_service::resolve_owner_access(&state.db, actor, owner_id).await?;
     let Some(key_id) = key_id else {
         // The legacy provider-wide write cannot be confined to a concrete service.
-        if !access.can_write() || !access.allows_any_resource(&[]) {
+        if !access.can_write() || access.service_scope().is_some() {
             return Err(AppError::NotFound("Provider connection not found".into()));
         }
         return Ok(None);

@@ -5687,6 +5687,64 @@ mod tests {
     use tokio::{net::TcpListener, sync::mpsc};
 
     #[tokio::test]
+    async fn foreign_explicit_selector_cannot_reveal_slug_or_catalog_mismatch() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("selector_foreign_diagnostic")
+                .await;
+        let owner = uuid::Uuid::new_v4().to_string();
+        let stranger = uuid::Uuid::new_v4().to_string();
+        db.collection::<User>(USERS)
+            .insert_many([
+                test_user(&owner, UserType::Person),
+                test_user(&stranger, UserType::Person),
+            ])
+            .await
+            .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        db.collection::<crate::models::user_service::UserService>(USER_SERVICES)
+            .insert_one(test_user_service(
+                &id,
+                &owner,
+                "PRIVATE_SLUG",
+                "endpoint",
+                Some("PRIVATE_CATALOG"),
+                None,
+            ))
+            .await
+            .unwrap();
+        for selected in [&id, &uuid::Uuid::new_v4().to_string()] {
+            assert!(
+                resolve_proxy_target_by_user_service_id(
+                    &db,
+                    &test_encryption_keys(),
+                    &stranger,
+                    selected,
+                    Some("wrong-slug"),
+                    None,
+                    test_execution_context()
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            assert!(
+                find_approval_resolution_hint_by_user_service_id(
+                    &db,
+                    &stranger,
+                    selected,
+                    Some("wrong-slug"),
+                    Some("WRONG_CATALOG"),
+                    None
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn linked_catalog_frame_rules_fail_closed_before_transport_on_missing_or_unreadable_config()
      {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};

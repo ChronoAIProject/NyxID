@@ -116,6 +116,14 @@ describe("OAuthErrorPage", () => {
     backSpy.mockRestore();
   });
 
+  it.each(["_internal", "-legacy", "a".repeat(160)])("preserves valid catalog recovery slug %s", (slug) => {
+    setSearch(`?code=required_service_not_connected&service_slug=${slug}`);
+    render(<OAuthErrorPage />);
+    expect(screen.getByRole("link", { name: /Connect service/ })).toHaveAttribute(
+      "href", `/keys?tab=services&slug=${slug}`,
+    );
+  });
+
   it("rejects unsafe service identifiers and ignores a spoofed display name", () => {
     setSearch("?code=required_service_not_connected&service_slug=javascript%3Aalert(1)&service_name=ATTACKER&message=INTERNAL_DETAIL");
     render(<OAuthErrorPage />);

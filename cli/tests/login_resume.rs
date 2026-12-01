@@ -1177,6 +1177,11 @@ async fn logout_renews_expired_access_only_for_the_saved_login() {
             stderr.contains("could not be confirmed"),
             refresh_status == 503
         );
+        assert_eq!(stderr.contains("already invalid"), refresh_status == 401);
+        assert_eq!(
+            stderr.contains("revoked on the server"),
+            refresh_status == 200
+        );
         assert!(!home.path().join(".nyxid/access_token").exists());
         assert!(!home.path().join(".nyxid/refresh_token").exists());
         for secret in [&access, &refresh, &successor] {

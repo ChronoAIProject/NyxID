@@ -1338,10 +1338,13 @@ fn parse_mobile_app_return_schemes(raw: Option<&str>) -> Result<Vec<String>, &'s
 /// Credential lifetimes are validated before issuing any tokens. Stateful
 /// refresh retains its configured window; stateless issuers have a 24-hour cap.
 fn token_lifetime(name: &str, value: Option<&str>, default: i64, stateless: bool) -> i64 {
-    let ttl = value.map_or(default, |raw| {
-        raw.parse::<i64>()
-            .unwrap_or_else(|_| panic!("{name} must be an integer number of seconds"))
-    });
+    let ttl = value
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map_or(default, |raw| {
+            raw.parse::<i64>()
+                .unwrap_or_else(|_| panic!("{name} must be an integer number of seconds"))
+        });
     assert!(ttl > 0, "{name} must be positive");
     assert!(
         !stateless || ttl <= 86_400,
@@ -1704,14 +1707,8 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
-            node_registration_token_ttl_secs: env::var("NODE_REGISTRATION_TOKEN_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(3600),
-            node_pending_credential_ttl_secs: env::var("NODE_PENDING_CREDENTIAL_TTL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(86_400),
+            node_registration_token_ttl_secs: token_lifetime("NODE_REGISTRATION_TOKEN_TTL_SECS", env::var("NODE_REGISTRATION_TOKEN_TTL_SECS").ok().as_deref(),3600,false),
+            node_pending_credential_ttl_secs: token_lifetime("NODE_PENDING_CREDENTIAL_TTL_SECS",env::var("NODE_PENDING_CREDENTIAL_TTL_SECS").ok().as_deref(),86_400,false),
             node_max_per_user: env::var("NODE_MAX_PER_USER")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -3080,6 +3077,10 @@ mod mobile_app_return_scheme_tests {
                 );
             }
             assert_eq!(super::token_lifetime(name, None, 900, true), 900);
+            for blank in ["", "  "] {
+                assert_eq!(super::token_lifetime(name, Some(blank), 900, true), 900);
+            }
+            assert_eq!(super::token_lifetime(name, Some(" 900 "), 1, true), 900);
         }
         assert_eq!(
             super::token_lifetime("JWT_REFRESH_TTL_SECS", Some("604800"), 604800, false),
