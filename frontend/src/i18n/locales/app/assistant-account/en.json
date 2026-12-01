@@ -1,5 +1,10 @@
 {
   " (opens in Studio)": " (opens in Studio)",
+  "0–32 · 0 turns this off. Resumes with the same context after a tool or time budget; Stop always ends the task.": "0–32 · 0 turns this off. Resumes with the same context after a tool or time budget; Stop always ends the task.",
+  "0–{{limit}} · 0 stops new specialists": "0–{{limit}} · 0 stops new specialists",
+  "0–{{limit}} · 0 turns off hand-offs after a message": "0–{{limit}} · 0 turns off hand-offs after a message",
+  "0–{{limit}} · Across all your groups": "0–{{limit}} · Across all your groups",
+  "1–{{limit}} · Maximum specialists working simultaneously": "1–{{limit}} · Maximum specialists working simultaneously",
   "A specialist you talk to directly tells you what it is missing and continues; you grant it in the specialist's details. Only work NyxBot assigned, or work in a group NyxBot is in, reports to NyxBot instead.": "A specialist you talk to directly tells you what it is missing and continues; you grant it in the specialist's details. Only work NyxBot assigned, or work in a group NyxBot is in, reports to NyxBot instead.",
   "Account deletion accepted": "Account deletion accepted",
   "Account email": "Account email",
@@ -46,8 +51,11 @@
   "I understand this app will need fresh consent.": "I understand this app will need fresh consent.",
   "I understand this change revokes access.": "I understand this change revokes access.",
   "Live specialists": "Live specialists",
+  "Loading automations...": "Loading automations...",
   "Loading guest settings…": "Loading guest settings…",
   "Loading settings...": "Loading settings...",
+  "Manage automations": "Manage automations",
+  "Manage permissions, tasks, automations, notifications, and chats for your agents.": "Manage permissions, tasks, automations, notifications, and chats for your agents.",
   "Member verification code": "Member verification code",
   "Names and descriptions cannot contain secret-shaped values.": "Names and descriptions cannot contain secret-shaped values.",
   "No setup request is sent until you click Start setup.": "No setup request is sent until you click Start setup.",
@@ -72,6 +80,7 @@
   "Send this code in a private message (DM) to the bot, then return here. Never send it to a group. This code expires in 10 minutes.": "Send this code in a private message (DM) to the bot, then return here. Never send it to a group. This code expires in 10 minutes.",
   "Set up organization billing to serve guests.": "Set up organization billing to serve guests.",
   "Specialist access requests": "Specialist access requests",
+  "Specialists & group hand-offs": "Specialists & group hand-offs",
   "Specialists use your NyxBot’s choices. Their saved choices are retained and apply again when you switch back to defaults.": "Specialists use your NyxBot’s choices. Their saved choices are retained and apply again when you switch back to defaults.",
   "Specialists working at once": "Specialists working at once",
   "Start setup": "Start setup",
@@ -101,6 +110,7 @@
   "Who can talk to {{value1}} in private chats": "Who can talk to {{value1}} in private chats",
   "Your chat account is verified.": "Your chat account is verified.",
   "Your chat accounts are unlinked.": "Your chat accounts are unlinked.",
+  "{{count}} on": "{{count}} on",
   "{{value1}} credits ({{value2}} reserved)": "{{value1}} credits ({{value2}} reserved)",
   "” is your account. Its messages use your member permissions and billing.": "” is your account. Its messages use your member permissions and billing."
 }
