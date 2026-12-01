@@ -4,6 +4,68 @@ This document describes the machine-node contract, setup and operation.
 [Validation and measurements](#validation-and-measurements) maps acceptance
 criteria to automated coverage and gives repeatable performance commands.
 
+## Owner guide for the Machines workspace
+
+Open **Machines** in the web workspace sidebar. A machine can be online while an agent still needs permission to use it. Setup establishes the machine and its capabilities. Access settings select which agent may use those capabilities and how it shares the workspace.
+
+The Machines tab lists hosted and self-hosted machines together. Each card shows the machine name, who manages it, its status and a **Details** button. **Personal connection** identifies a node connected under your personal account. **Organization connection** identifies a node owned by your organization. **Managed by NyxID** identifies a machine NyxID provisions and runs. Hosted cards show runtime and billing information. Self-hosted cards show node information and available desktop or activity actions.
+
+### Choose where the machine runs
+
+| In Machines | Where it runs | What the owner does |
+| --- | --- | --- |
+| **Add a machine → Managed by NyxID** | A personal machine provisioned by NyxID | Choose a name and capabilities, review the workspace and billing terms, then create. The hosted choice appears for accounts with hosted creation enabled. |
+| **Add a machine → This computer** | The computer on which you install the node | Select the owner, enabled tools and separation preference. Run the generated setup command on that computer. |
+| **Add a machine → Remote VM** | A VM you administer | Run the generated command inside that VM. The node connects back to NyxID. |
+| **Add a machine → Docker** | A container on your own host | Run the generated Docker setup on the intended host. Review the mounted workspace and the tools you enable. |
+
+For hosted machines the current profile has 2 vCPU, 2 GiB RAM and a 20 GiB persistent workspace. One free slot is available per personal account. Additional machines require a paid quote with a synchronized runtime price. The creation screen shows the machine size, runtime terms and what happens to workspace files. Open **Technical details and policies** for platform checks, quota observations, job limits and retention. Wait for **Ready** and a connected node before testing. Pause retains the workspace. Delete requires an explicit data-loss acknowledgement and retains the slot until cleanup completes. Recreating the same name gives the replacement a new machine ID and an empty workspace.
+
+For a new setup from **Add a machine**, **This computer** opens with all tools off. Personal and organization connections require you to select at least one tool before generating the setup command. **Managed by NyxID** starts with **Browser** only. Enable **Commands**, **Files** or **Computer** when the task requires those permissions. Neither flow assigns a specialist by default. A saved setup or creation retry uses the choices in its original request.
+
+For a self-hosted machine, select **Browser** if the agent will visit websites. Choose **Automatic** or **Require separated workspaces and browsers** to require confirmed host support. **Explicit shared legacy access** requires acknowledging the shared OS user and workspace. Select **Create my setup command** and run the single-use command on the intended host within 15 minutes. When the node connects, use **Open machine settings** or **Review machine separation** in setup progress to open that machine.
+
+### What you can change after setup
+
+| Where | Owner controls |
+| --- | --- |
+| **Details → Access**, all machine types | Assign or remove specialists, review each agent’s workspace, and edit its allowed tools when the machine and account support it. Each agent can use only tools enabled on the machine. |
+| **Details → Settings and rules**, personal and organization connections | Set when operations need owner confirmation. On supported nodes, configure automatic updates and saved-login typing. The node’s local configuration controls its enabled tools. |
+| **Details**, machines managed by NyxID | Pause, resume or delete the machine. **Settings and rules** shows the current confirmation policy and fixed resource limits. The machine’s name and enabled tools are chosen at creation. Its resource profile is fixed at 2 vCPU, 2 GiB RAM and a 20 GiB workspace. |
+
+For example, on a managed machine created with Browser only, you can grant a specialist Secure browser access later. Enabling shell commands for that specialist requires a machine created with Commands enabled.
+
+### Give an agent access
+
+1. Open **Machines → Details → Access** on the machine you want. The same agent picker is available for a **Personal connection**, an **Organization connection**, and a machine **Managed by NyxID**.
+2. Select NyxBot or a specialist. NyxBot has owner membership. For a specialist, switch on **Assign this machine** and save the assignment. When capability editing is enabled, a newly assigned specialist starts with its tools off. An organization specialist can be assigned only to its own organization’s machines. A personal agent can use an organization machine its owner administers.
+3. Review **Workspace** for that agent. **Needs owner selection** blocks execution. Where supported, request **Separate workspace and browser for this agent**. On a host that cannot provide separation, review the shared legacy warning before explicitly requesting shared access. In shared mode, agents can share files and authenticated tabs, and shell commands run with the OS user's permissions. On Linux, separated mode requires Landlock ABI 6 or later and the other prerequisites shown in the capability report.
+4. Review the owner approval card inside Machines and select **Allow** or **Deny**. **Allow** applies the reviewed workspace choice. If the inline card cannot be loaded, **Open owner approval card** opens the same card in NyxBot. If the card expires, return to the same machine and request a new one.
+5. Review the resulting **Allowed capabilities**. For a website visit, look for **Secure browser**. When capability editing is available, enable the tools the task needs and save the changes. The node's enabled tools set the upper bound. Workspace choice and owner approval are available even when capability editing is off.
+
+### Use the machine from chat
+
+Open the selected agent’s chat and name the machine and the action. The agent can use `nyx__machine_list` to discover machines and inspect its effective access. The chat needs no separate connection or pairing code. The node must be online and advertise the tool, and the agent must have a usable workspace and permission for the operation. The machine’s confirmation policy and the agent’s access mode can require approval during a turn.
+
+These rules also apply to agent threads in group chats. Guest turns and shared-agent recipients cannot run machine tools. For organization specialists, NyxID checks the acting member’s live organization access and the specialist’s grants.
+
+Every machine detail starts with its name, management label, refresh and close controls, status, enabled tools and workspace sharing. The tabs follow immediately. **Overview**, **Access**, **Activity**, and **Settings and rules** appear first on every machine. A connected machine shows node operations in Activity and offers owner confirmation, saved-login typing and supported updater controls in Settings and rules. On a NyxID-managed machine, Overview shows pause or resume controls and any pending or failed operation. Activity holds successful operations and lifecycle events. Settings and rules shows the runtime policy. Managed machines also have tabs for Jobs, Confirmations and Billing. The sheet has one close control, which checks unsaved drafts. Its tabs scroll horizontally, show a trailing fade when more tabs are available, and reveal the selected tab after linked or programmatic navigation.
+
+For a cloud task, ask NyxBot for the result in chat. NyxBot can reuse or create a CMA environment when the task needs one. Follow progress in the chat’s task card. To inspect or manage that specific environment, open **View execution → Environment**. If setup stopped before the task had an agent, owners with CMA Sandboxes enabled can search for **Sandboxes** to review their allocation and recovery options. Use **Machines** when you want an agent to work on a particular computer.
+
+### Verify a browser task
+
+In the selected agent's owner chat, give the machine name and a page-specific request. For example, “Use the secure browser on my machine `my-remote-machine-test` to open https://pickcupcraze.com/joke-of-the-day/ and report the first five jokes displayed. If the page shows fewer, tell me how many you found.” Verify the machine identity and browser result in the turn.
+
+| What you see | What to check |
+| --- | --- |
+| A hosted machine is **Reconciling** | Open its current operation in Details to see which provisioning step is pending and how many of the 10 provisioning checks have run. Use **Retry provisioning check** to request another check or **Cancel provisioning** to stop creation. Provider quota, capacity, retry-limit and timeout reasons remain visible while the safety pause is confirmed; resume is available after the pause. |
+| A self-hosted machine is **Disconnected** | Check the node daemon on the host where you ran setup. Use `nyxid node machine status` to inspect its local state. |
+| The node is online and the agent reports **Needs owner selection** | Open that agent's workspace choice in Machines. Review host support, request the intended mode and decide the approval card. |
+| The workspace is approved and the browser tool is unavailable | Check that the machine has Browser enabled and the selected agent has Secure browser access. |
+
+The **Saved logins** tab in Machines manages website credentials. Agent Details may also expose a particular agent's machine membership, capabilities and login grants. Provisioning, owner settings and lifecycle operations belong in Machines.
+
 ## What the user asked for
 
 > extend the credential node that we have, such that user can install it easily
@@ -25,6 +87,79 @@ the desktop through the cua driver, on that machine.
 Nothing here may break existing nodes, proxying, SSH, NyxBot or specialists.
 
 ## Shared machines, action cards and activity
+
+Agent details → Access separates machine assignment from the per-machine workspace
+and capability editor. The assignment picker shows loading, refresh failure with
+Retry, and a confirmed empty inventory as distinct states. Saved selections remain
+visible when their machine or login cannot be loaded. **Review machine access**
+opens the editor without discarding other form drafts. Save the assignment before
+reviewing its effective permissions; selecting a machine alone does not enable all
+tools. The options list contains machines eligible for access review, including
+machines that still need an owner selection.
+
+Capability drafts survive polling, refresh failures and permission-revision
+changes in both Agent details and Machines → Details → Access for connected and hosted machines. When the saved machine
+permissions, workspace mode or editing authority change, the draft stays visible
+and saving is blocked until **Discard edits and reload** or Discard accepts the
+current server state. A revision change that leaves those values unchanged adopts
+the new revision and retains dirty values, so saving machine assignments does not
+block a capability draft in the same reviewed operation. Pending saves do not
+announce their own accepted cache update as a conflict. A pristine editor follows
+the current revision.
+Refresh failures keep known controls visible and block writes until recovery. Capability-save failures retain the server-provided diagnostic inside the capability form; readiness, authentication and rate-limit responses retain shared recovery guidance, and unrelated Assistant requests retain the shared transport’s generic server-failure copy.
+Workspace approval requests use saved permissions and require capability edits
+to be saved or discarded first. They remain separate owner-card actions. Computer
+and developer-browser controls explain that Secure browser is required. Local
+capability ceilings, maintenance rights, feature gates and approval rules remain
+authoritative.
+
+
+Machine rows distinguish assigned and unassigned machines, the stored workspace
+mode, enabled tools and pending permission delivery or cleanup. Saving capabilities
+on an unassigned specialist row also assigns that machine; approving its workspace
+request does as well. Approval grants the machine’s currently available
+capabilities when protocol v2 is unavailable, or when owner selection is still
+required and capability editing is off. The editor explains these consequences
+before the request.
+Machine settings links open the exact editor through
+`/assistant?agent=<agent>&details=grants&machine=<node>`. The initial link opens
+its target once; leaving it with Back and switching tabs does not reopen it.
+Closing the unified Machines → Details sheet clears its `/assistant/machines?machine=<node>` selection and preserves the Saved logins tab when it was selected. Details → Access preselects the assigned specialist for a hosted machine. A known self-hosted machine
+visible to an organization member opens a maintenance-status notice when the
+member cannot manage it; it never opens the remote-machine tombstone view.
+Setup assignment pickers exclude shared, destroyed and non-maintainable specialists and enforce the selected owner. Details → Access also offers same-organization read-only specialists with membership editing disabled. Their detailed workspace and capability settings are visible only to maintainers; the view does not request those settings for non-maintainers.
+
+**Saved logins on this machine** shows inherited, explicit-empty and selected
+scopes. Personal NyxBot can choose available account logins; personal specialists
+choose from their saved agent grants. Organization agents cannot use personal
+saved logins. Separate workspaces require an explicit selection; legacy workspaces
+can inherit. Changing a separated assignment's logins resets its browser profile
+and signs out existing sessions. Login filling requires Secure browser, but its
+allowlist remains editable while the browser is off so revoked logins can be
+removed. Selected logins no longer granted to a specialist retain their known
+labels and explain that they must be removed before saving. Capability saves stay
+blocked until those entries are removed. Organization agents with stale personal
+login selections have an explicit removal action. Unknown selected IDs remain
+removable. The developer browser receives no saved logins. Change review resolves known login IDs to labels.
+
+Workspace requests parse the server's owner-card identifiers and provide **Open
+owner approval card**. The notice is scoped to the requested revision. The UI
+preserves the server's existing snapshot contract: a context request starts with
+an explicit empty machine-login selection when the prior selection was inherited;
+the UI states this before the request and points to the machine login editor after
+approval. Healthy separated access places the fully warned legacy switch behind
+an advanced disclosure; missing selection and unavailable support keep recovery
+visible. Mode changes still require the owner card.
+
+Capability saves parse and cache the server's returned machine options and reset
+the form to the accepted revision and values. A blocked draft names its machine
+in the pinned save bar and explains the required recovery. Inline refresh remains
+available inside a nested editor. Browser-dependent controls explain their
+prerequisite, and disabling Secure browser clears Computer and Developer browser.
+Both self-hosted and hosted setup apply the same Browser/Computer dependency.
+Machine and login inventory queries run only for the requested picker; read-only
+Retry remains usable. Read-only organization members resolve names only from an
+already-authorized node cache and never invoke the maintainer-only machine read.
 
 Existing `shared_legacy` assignments share the node's legacy workspace and browser
 session. A `separated` assignment uses its agent/person/group context's private
@@ -1057,9 +1192,7 @@ Uploads use the shared HTTP cancellation path through response completion.
 
 ## Assistant workspace
 
-The assistant sidebar's Workspace group is Home, Automations, Machines,
-Plugins, Artifacts (coming soon), Approvals and Activity (coming soon), with
-the same active state in the mobile drawer. Both NyxAgent and legacy assistant
+The assistant sidebar and mobile drawer include Machines. Both NyxAgent and legacy assistant
 engines use these workspace views inside `AssistantShell`.
 
 - `/assistant/automations` manages schedules and assistant webhooks; `setup`
@@ -1791,7 +1924,13 @@ model declaration is not human target selection. See
 [NyxBot execution](NYXBOT_SERVICE_EXECUTION.md).
 
 Externally authorized Remote Machine jobs use their existing source and machine
-grants instead of NyxBot chat consent. Signed gateway requests retain exact
+grants instead of NyxBot chat consent. Authorized Apps shows the saved OAuth
+and Machine permission status, including which source or grant check blocks
+Machine access. The owner starts initial approval or reauthorization from the
+application and selects the Machines in NyxID’s signed consent flow. See the
+[owner grant response](API.md#get-apiv1usersmeconsentsclient_idmachine-grant).
+
+Signed gateway requests retain exact
 service declarations, streaming and billing attribution, with live source,
 grant, runtime and lease checks before dispatch.
 

@@ -49,6 +49,8 @@ async fn append(
         doc! {"$inc":{"message_count":1},"$set":{"updated_at":bson::DateTime::from_chrono(now),"last_message_at":bson::DateTime::from_chrono(now)}})
         .return_document(mongodb::options::ReturnDocument::After).session(&mut *session).await?.ok_or_else(stale)?;
     let message = GroupMessage {
+        owner_task_source: false,
+        task_proposal: None,
         collaboration: Some(model::MessageBinding {
             version: model::VERSION,
             original_requester_id: Some(actor.into()),
@@ -224,6 +226,7 @@ pub(super) async fn enqueue_with_uploads_ready(
                 }
                 let participating = access.execution_enrolled && svc::execution_permission_enrollment::live_enabled(db, actor, Some(session)).await?;
                 let request = GroupRequest {
+        eligibility_revision: 0,
         org_use_revisions: Default::default(),
                     execution_task: participating.then(|| crate::models::execution_permission::TaskAdmission {
                         channel_source: None,

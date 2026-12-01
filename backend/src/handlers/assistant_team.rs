@@ -226,7 +226,7 @@ fn event_turn(conversation_id: &str) -> TurnStart {
 /// Start an event turn draining a thread's queue when it is idle. Loop
 /// guards: a NyxBot thread stops after `MAX_EVENT_STREAK` consecutive event
 /// turns without a user message or bound desktop decision, and an owner runs at most
-/// `EVENT_TURNS_PER_HOUR` event turns per hour. Events stay queued otherwise
+/// `EVENT_TURNS_PER_HOUR` autonomous event turns per hour. Events stay queued otherwise
 /// and reach the agent with its next turn.
 pub(crate) async fn wake(state: &AppState, owner: &str, id: &str) {
     let Some(_claim) = state.shutdown.background() else {
@@ -243,10 +243,12 @@ pub(crate) async fn wake(state: &AppState, owner: &str, id: &str) {
             }
             Err(error) => return Err(error),
         };
+        let gallery = crate::services::assistant_skill_templates::queued_opening(&row);
         let automation =
             crate::services::trigger_schedule::continuation::event_can_resume(&state.db, &row)
                 .await?;
         if !automation
+            && !gallery
             && crate::services::coordination_service::RateWindowStore::is_exhausted(
                 &state.db,
                 "assistant_event_turns",
@@ -268,6 +270,9 @@ pub(crate) async fn wake(state: &AppState, owner: &str, id: &str) {
         }
         if row.pending_events.is_empty() || live_turn(&row, Utc::now()).is_some() {
             return Ok(());
+        }
+        if gallery {
+            engine::require_enabled(&state.db, owner).await?;
         }
         if row.pending_events.iter().all(|e| {
             e.kind != crate::services::async_service_operation::EVENT_KIND
@@ -1403,6 +1408,20 @@ pub(crate) async fn execute_tool(
         let reason = crate::errors::memory_write::MemoryWriteReason::MemoryUnauthorized;
         value["details"] = json!({"reason": reason, "category": reason.category()});
     }
+    if matches!(
+        tool_name,
+        "nyxid__set_agent_operations" | "nyxid__request_agent_operations"
+    ) && error
+        && value["error"] == "conflict"
+        && value["details"]["current_revision"].is_i64()
+    {
+        let mut read = json!({"subagent":args["subagent"],"service_id":args["service_id"]});
+        if let Some(org) = args.get("org") {
+            read["org"] = org.clone();
+        }
+        value["retry_tool"] = json!("nyxid__get_agent_operations");
+        value["retry_arguments"] = read;
+    }
     (value, error)
 }
 
@@ -1603,6 +1622,8 @@ async fn execute_authorized_tool_impl(
                 | "machine_capabilities"
                 | "request_agent_operations"
                 | "request_agent_skills"
+                | "record_group_task_receipt"
+                | "propose_group_task"
         ) {
             let class = acks::classify_owner_action(tool_name, args);
             let facts = if group_delegation || sharing_preview
@@ -1753,7 +1774,7 @@ async fn execute_authorized_tool_impl(
             "agent_id": chat.agent_id,
             "tool_name": tool_name,
             "outcome": if outcome.1 {"refused"} else {"success"},
-            "reason": if name == "remember" { outcome.0["details"]["reason"].clone() } else { Value::Null },
+            "reason": if matches!(name, "remember" | "set_agent_operations" | "request_agent_operations") { outcome.0["details"]["reason"].clone() } else { Value::Null },
             "note_chars": if name == "remember" { args["text"].as_str().map(|s| s.chars().count()) } else { None },
             "replace_requested": if name == "remember" { Some(args["replace_id"].is_string()) } else { None },
         })),
@@ -1773,11 +1794,36 @@ fn dispatch<'a>(
     delegation_approved: bool,
 ) -> futures::future::BoxFuture<'a, AppResult<(Value, bool)>> {
     match name {
+        "propose_group_task" => Box::pin(async move {
+            let input = serde_json::from_value(args.clone())
+                .map_err(|_| AppError::ValidationError("Invalid group task proposal".into()))?;
+            let proposal =
+                crate::services::assistant_group_task::proposal::propose(&state.db, chat, input)
+                    .await?;
+            Ok((
+                json!({"proposal_id":proposal.id,"status":proposal.status,"task_id":proposal.task_id,
+                "instructions":"The complete proposal is visible in this group. Wait for the owner to click Approve and start or Dismiss. Proposed work has not started; no task or deadline is scheduled while pending."}),
+                false,
+            ))
+        }),
         "list_notifications" => Box::pin(async move {
             Ok((
                 super::assistant_notifications::list_for_tool(state, &chat.user_id, args).await?,
                 false,
             ))
+        }),
+        "record_group_task_receipt" => Box::pin(async move {
+            let mut fields = args.as_object().cloned().unwrap_or_default();
+            let task_id = fields
+                .remove("task_id")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .ok_or_else(|| AppError::ValidationError("Use the exact task ID".into()))?;
+            let receipt = serde_json::from_value(Value::Object(fields))
+                .map_err(|_| AppError::ValidationError("Invalid group task receipt".into()))?;
+            let id =
+                crate::services::assistant_group_task::receipt(&state.db, chat, &task_id, receipt)
+                    .await?;
+            Ok((json!({"task_id": task_id, "receipt_message_id": id}), false))
         }),
         "task_status" => Box::pin(async move {
             Ok((
@@ -2264,9 +2310,8 @@ async fn dispatch_operation_scopes(
                     .iter()
                     .any(|field| payload.get(*field).is_some())
             {
-                return Err(AppError::ValidationError(
-                    "Use read_only with expected_revision and no explicit selection.".into(),
-                ));
+                return Err(crate::errors::operation_scope::ScopeReason::SelectionMixed
+                    .invalid("Use read_only with expected_revision and no explicit selection."));
             }
             let selection: crate::models::agent_operation_scope::OperationSelection =
                 serde_json::from_value(payload)
@@ -2285,7 +2330,10 @@ async fn dispatch_operation_scopes(
                     ));
                 }
                 if !acks::consume_action(db, chat, id, "nyxid__set_agent_operations", args).await? {
-                    return Ok((json!({"error":"acknowledgement_invalid"}), true));
+                    return Ok((
+                        json!({"error":"acknowledgement_invalid","instructions":"Use the approved card’s exact retry_arguments plus its unused acknowledgement_id."}),
+                        true,
+                    ));
                 }
                 true
             } else {
@@ -2376,11 +2424,10 @@ async fn dispatch_operation_scopes(
                         false,
                     )
                 }
-                Err(error)
-                    if error.is_forbidden()
-                        && !confirmed
-                        && webhook_gate.auto_allowed().is_none() =>
-                {
+                Err(AppError::OperationScope {
+                    reason: crate::errors::operation_scope::ScopeReason::Widening,
+                    ..
+                }) if !confirmed && webhook_gate.auto_allowed().is_none() => {
                     let digest = Box::pin(
                         crate::services::agent_operation_scope_service::preview_digest(
                             db, owner, &agent.id, service, edit,
@@ -3083,7 +3130,7 @@ async fn dispatch_settings(
             .await?;
             settings::audit(&state.db, &chat.user_id, &before, &after).await;
             (
-                serde_json::to_value(SettingsResponse::from(after))
+                serde_json::to_value(SettingsResponse::for_person(&state.db, owner, after).await?)
                     .map_err(|_| AppError::Internal("Settings response failed".into()))?,
                 false,
             )
@@ -3584,7 +3631,7 @@ pub async fn list_agents(
     Ok(Json(json!({
         "agents": agents,
         "destroyed_truncated": destroyed_truncated,
-        "limits": SettingsResponse::from(settings::get(&state.db, &owner).await?),
+        "limits": SettingsResponse::for_person(&state.db, &owner, settings::get(&state.db, &owner).await?).await?,
     })))
 }
 
@@ -4239,6 +4286,9 @@ pub async fn delete_memory(
 
 #[derive(Serialize)]
 pub struct SettingsResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_skills_for_specialists:
+        Option<crate::models::assistant_settings::SystemSkillsForSpecialists>,
     voice: Option<super::assistant_voice::Preferences>,
     max_auto_continuations: i32,
     max_auto_continuations_limit: i32,
@@ -4259,8 +4309,18 @@ pub struct SettingsResponse {
     specialist_access_requests: crate::models::assistant_settings::SpecialistAccessRequests,
     notifications: crate::models::assistant_settings::NotificationPreferences,
 }
-impl From<crate::models::assistant_settings::AssistantSettings> for SettingsResponse {
-    fn from(row: crate::models::assistant_settings::AssistantSettings) -> Self {
+impl SettingsResponse {
+    async fn for_person(
+        db: &mongodb::Database,
+        person: &str,
+        row: crate::models::assistant_settings::AssistantSettings,
+    ) -> AppResult<Self> {
+        let eligible =
+            crate::services::assistant_system_skills_service::enabled(db, person).await?;
+        Ok(Self::new(row, eligible))
+    }
+
+    fn new(row: crate::models::assistant_settings::AssistantSettings, eligible: bool) -> Self {
         Self {
             voice: row.voice.map(Into::into),
             max_auto_continuations: row.max_auto_continuations,
@@ -4283,6 +4343,7 @@ impl From<crate::models::assistant_settings::AssistantSettings> for SettingsResp
                 crate::models::assistant_settings::MAX_GROUP_HANDOFFS_PER_HOUR_LIMIT,
             specialist_access_requests: row.specialist_access_requests,
             notifications: row.notifications,
+            system_skills_for_specialists: eligible.then_some(row.system_skills_for_specialists),
         }
     }
 }
@@ -4294,12 +4355,17 @@ pub async fn get_settings(
     super::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
-    Ok(Json(settings::get(&state.db, &owner).await?.into()))
+    Ok(Json(
+        SettingsResponse::for_person(&state.db, &owner, settings::get(&state.db, &owner).await?)
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsRequest {
+    system_skills_for_specialists:
+        Option<crate::models::assistant_settings::SystemSkillsForSpecialists>,
     #[serde(default, deserialize_with = "super::assistant_voice::preference_patch")]
     voice: Option<Option<super::assistant_voice::Preferences>>,
     max_auto_continuations: Option<i32>,
@@ -4329,6 +4395,13 @@ pub async fn update_settings(
     super::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
+    let system_skills_enabled =
+        crate::services::assistant_system_skills_service::enabled(&state.db, &owner).await?;
+    if body.system_skills_for_specialists.is_some() && !system_skills_enabled {
+        return Err(AppError::Forbidden(
+            "System skills are not enabled for this rollout".into(),
+        ));
+    }
     if body.voice.is_some() {
         crate::services::assistant_voice::require_enabled(&state.db, &owner).await?;
     }
@@ -4351,6 +4424,7 @@ pub async fn update_settings(
             max_group_handoffs_per_hour: body.max_group_handoffs_per_hour,
             specialist_access_requests: body.specialist_access_requests,
             notifications: body.notifications,
+            system_skills_for_specialists: body.system_skills_for_specialists,
         },
     )
     .await?;
@@ -4363,7 +4437,7 @@ pub async fn update_settings(
         Some(after.access_mode),
     )
     .await;
-    Ok(Json(after.into()))
+    Ok(Json(SettingsResponse::new(after, system_skills_enabled)))
 }
 
 // ---------------------------------------------------------------------------

@@ -74,7 +74,11 @@ pub(crate) async fn maybe_print_update_notice(pending: Option<PendingUpdateNotic
             "A newer release of nyxid ({}) is available. Your version: {}.",
             notice.latest, notice.installed
         );
-        eprintln!("Run `nyxid update` to install. (Set {DISABLE_ENV}=1 to disable this check.)");
+        let managed = update::detect_managed_install();
+        let command = managed
+            .as_ref()
+            .map_or("nyxid update", |m| m.upgrade_command.as_str());
+        eprintln!("Run `{command}` to install. (Set {DISABLE_ENV}=1 to disable this check.)");
     }
 }
 

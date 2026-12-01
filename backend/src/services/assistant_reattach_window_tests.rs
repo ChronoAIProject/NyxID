@@ -41,6 +41,7 @@ async fn admitted(state: &AppState) -> AssistantConversation {
 async fn install(state: &AppState, row: &AssistantConversation, key: &str) -> Document {
     let binding = InstructionBinding {
         session_id: "session".into(),
+        session_input_chars: None,
         fingerprint: "fingerprint".into(),
         marker: Some("test-marker".into()),
         guest: false,

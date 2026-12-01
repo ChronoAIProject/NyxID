@@ -60,7 +60,7 @@ nyxid service add llm-openai --credential-env OPENAI_KEY
 
 From the web console: **AI Services** → **+ Add Key** → pick a catalog entry, enter the credential.
 
-After this, `POST https://nyx-api.chrono-ai.fun/api/v1/proxy/s/llm-openai/v1/chat/completions` (with an NyxID key in the `Authorization` header) proxies through to OpenAI with the stored key injected automatically.
+After this, `POST https://api.nyxid.ai/api/v1/proxy/s/llm-openai/v1/chat/completions` (with an NyxID key in the `Authorization` header) proxies through to OpenAI with the stored key injected automatically.
 
 ## Next steps
 

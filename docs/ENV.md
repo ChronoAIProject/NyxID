@@ -11,7 +11,14 @@ For deployment-specific guidance on these variables, see [DEPLOYMENT.md](DEPLOYM
 | Variable | Description | Example |
 |----------|-------------|---------|
 | `DATABASE_URL` | MongoDB connection string | `mongodb://localhost:27017/nyxid?replicaSet=nyxid-rs&directConnection=true` |
+| `NYXID_BOOTSTRAP_DATABASE_URL` | Read-only MongoDB connection used for key-lifecycle admission before application initialization. Configure a principal limited to lifecycle singleton, proof, collection-identity and replica-set identity reads. Set this variable for enrolled databases. Before enrollment, admission uses one indexed read on the existing application connection. | `mongodb://bootstrap@localhost:27017/nyxid?authSource=admin&readPreference=primary` |
+| `NYXID_ROTATION_PROPOSAL_FILE` | Optional restricted JSON file containing the proposed secondary key. A full-admin preparation reads it by proposal UUID. See [Rolling and closing an enrolled rotation](security/KEY_LIFECYCLE.md#rolling-and-closing-an-enrolled-rotation). | `/run/secrets/nyxid-rotation.json` |
+| `NYXID_DEPLOYMENT_REVISION` | Exact release revision admitted by the enrolled key lifecycle. Enrolled startup and one-shot commands refuse when it is absent or differs from the recorded scope. | `release-2026-11-26` |
 | `ENCRYPTION_KEY` | 32-byte hex AES-256 key (64 hex chars); required for `local`, optional legacy/local fallback with KMS | Output of `openssl rand -hex 32` |
+
+## Initial admin setup
+
+`NYXID_ADMIN_SETUP_SECRET` enables one-time HTTP setup on an empty database. Generate a random value with `openssl rand -hex 32` and send it as the bearer token to `POST /api/v1/auth/setup`. An unset or blank value disables this endpoint in every environment. Remove the value from configuration after setup.
 
 ## Encryption
 
@@ -55,7 +62,7 @@ See [KMS_MIGRATION_GUIDE.md](KMS_MIGRATION_GUIDE.md) and [KMS_OPERATIONS_GUIDE.m
 | `INVOCATION_DIAGNOSTICS_ENABLED` | `false` | Startup-only opt-in for automatic failure diagnostic handles; requires `CHRONO_PROBE_URL`. Only ordinary unconstrained access-token callers and downstream 5xx/eligible transport failures qualify. Off performs no diagnostic database write or response decoration. Redemption still checks the live `services:monitoring` flag. |
 | `BASE_URL_ALIASES` | *(empty)* | Comma-separated HTTPS API origins accepted during migration; no paths, credentials, query or fragment. Adds JWT issuer/audience verification overlap and equivalent resource, DPoP, webhook and hosted-asset origins. Minted URLs use `BASE_URL`. |
 | `FRONTEND_URL` | `http://localhost:3000` | Frontend origin for CORS |
-| `FRONTEND_URL_ALIASES` | *(empty)* | Comma-separated HTTPS frontend origins additionally trusted by CORS, CSRF, social `return_to`, login approvals and voice. Does not add JWT issuers/audiences. |
+| `FRONTEND_URL_ALIASES` | *(empty)* | Comma-separated HTTPS frontend origins additionally trusted by CORS and non-isolated browser flows. Isolated browser sessions, CSRF, approvals and voice trust only `FRONTEND_URL`; isolated social `return_to` accepts that origin and accepted API origins. Does not add JWT issuers/audiences. |
 | `COOKIE_DOMAIN` | *(unset)* | Domain for first-party auth cookies; unset means host-only cookies. |
 | `COOKIE_DOMAIN_ALIASES` | *(empty)* | Comma-separated DNS cookie domains (optional leading dot). On first-party auth responses, the longest matching configured alias replaces `COOKIE_DOMAIN`. Uses Host, or a single `X-Forwarded-Host` only from a peer in `TRUSTED_PROXY_IPS`. Never derives a cookie domain from an arbitrary host. |
 | `ENVIRONMENT` | `development` | `development`, `staging`, `production` |
@@ -65,6 +72,22 @@ entries. HTTPS origins may have one trailing slash, which is removed. Cookie
 domains must be DNS names, without ports, paths, wildcards or attributes. An empty
 list preserves existing behavior. Configure only domains you control; see
 [Domain migration](DOMAIN_MIGRATION.md) for rollout and retirement ordering.
+
+### Browser SSO and cookie cutover
+
+| Variable | Default | Description |
+|---|---|---|
+| `BROWSER_COOKIE_ISOLATION` | `false` | Opt in to host-only browser cookies on a fresh database. Serving startup persists the cutover; its durable marker keeps isolation active after this flag is removed. Requires HTTPS. |
+| `BROWSER_LEGACY_COOKIE_DOMAINS` | *(unset)* | Historical cookie domains on the browser host for expiration headers only. |
+| `SSO_RESTRICTED_CLIENT_ID` | *(unset)* | Activate an operator-provisioned restricted browser client on the issuer. |
+| `SSO_UPSTREAM_ISSUER` | *(unset)* | Exact HTTPS issuer for a relying-party deployment. |
+| `SSO_UPSTREAM_BROWSER_ORIGIN` | *(unset)* | Upstream HTTPS browser origin for top-level authorization. |
+| `SSO_CLIENT_ID` | *(unset)* | Relying-party client ID from the issuer operator. |
+| `SSO_CLIENT_SECRET` | *(unset)* | Server-only relying-party secret. |
+| `SSO_STATUS_MAX_AGE_SECS` | `300` | Maximum positive grant-status age, from 1 to 300 seconds. |
+| `SSO_UPSTREAM_CA_FILE` | *(unset)* | Additional trusted CA PEM bundle for the relying party. |
+
+See [Browser SSO operations](BROWSER_SSO_OPERATIONS.md) for client setup, enrollment, browser-host routing, cutover, and rollback.
 
 ### Frontend nginx policy
 
@@ -453,10 +476,10 @@ CAE notification intents commit with revocation; receiver outages never block or
 | `PLATFORM_SERVICE_RATE_LIMIT_PER_SECOND` | `0` | Sustained requests/second per user for each platform-credentialed service. Defaults to `0` (disabled): enabling a cap on a shared credential is a deliberate operator decision taken after observing real traffic, so it never arrives with a deploy. |
 | `PLATFORM_SERVICE_RATE_LIMIT_BURST` | `10` | Burst capacity per user for each platform-credentialed service. |
 | `PLATFORM_REQUIRE_OPERATION_POLICY` | `false` | Initially false. The first true process observation persists a sticky platform-policy cutover marker before serving. Actor-addressed master credentials then require durable activation and live observed support; roster/drain declarations are advisory, with this env true locally and on every live generation, plus explicit policies on the conservative inventory of active master-capable catalog rows. Missing policy blocks readiness; an explicit empty policy is distinct and denies all operations. Expired siblings or changing this env to false do not undo cutover. See [activation and maintenance recovery](SECURITY_ROLLOUT_READINESS.md). Server-chosen surfaces retain their separate policy contract. |
-| `TRUSTED_PROXY_IPS` | *(empty)* | Comma-separated reverse-proxy IPv4/IPv6 addresses or CIDR ranges. Bare addresses mean `/32` (IPv4) or `/128` (IPv6); IPv4-mapped IPv6 addresses are normalized to IPv4. **Only list proxies configured to overwrite client-supplied forwarded headers.** From an allowlisted peer, resolution prefers `CF-Connecting-IP`, then scans `X-Forwarded-For` right-to-left while skipping trusted proxy hops, then uses `X-Real-IP`, then the TCP peer. `CF-Connecting-IP` is the primary Cloudflare path because it does not depend on a complete proxy-hop list. The XFF fallback requires every hop to be listed, including Cloudflare's published IPv4 and IPv6 ranges when Cloudflare is in front; otherwise the rightmost unlisted Cloudflare edge becomes the apparent client and rate-limit key. From an untrusted peer, strict public/device-login paths ignore all forwarded headers. The global limiter and node WebSocket attribution retain their legacy XFF-first behavior only while this setting is empty, then switch to the trusted resolver when configured. Invalid entries are dropped with a warning. Until this is set behind an internal ingress, requester IP and country are unavailable and strict public per-IP buckets can collapse to the ingress peer. |
+| `TRUSTED_PROXY_IPS` | *(empty)* | Comma-separated reverse-proxy IPv4/IPv6 addresses or CIDR ranges. Bare addresses mean `/32` (IPv4) or `/128` (IPv6); IPv4-mapped IPv6 addresses are normalized to IPv4. **Only list proxies configured to overwrite client-supplied forwarded headers.** From an allowlisted peer, resolution prefers `CF-Connecting-IP`, then scans `X-Forwarded-For` right-to-left while skipping trusted proxy hops, then uses `X-Real-IP`, then the TCP peer. `CF-Connecting-IP` is the primary Cloudflare path because it does not depend on a complete proxy-hop list. The XFF fallback requires every hop to be listed, including Cloudflare's published IPv4 and IPv6 ranges when Cloudflare is in front; otherwise the rightmost unlisted Cloudflare edge becomes the apparent client and rate-limit key. Audit IPs (including login, MCP and node WebSocket requests) and strict public/device-login paths use the TCP peer when it is untrusted or the allowlist is empty. Only the global limiter retains its legacy XFF-first behavior while this setting is empty. Invalid entries are dropped with a warning. Until this is set behind an internal ingress, requester IP and country are unavailable and strict public per-IP buckets can collapse to the ingress peer. |
 | `RATE_LIMIT_EXEMPT_IPS` | *(empty)* | Comma-separated client IPv4/IPv6 addresses or CIDRs exempt from the general per-IP and cluster-wide global request budgets. Matching requests consume neither budget and are admitted even when the global budget is exhausted. Invalid entries are dropped with a warning. This does not exempt authentication, account, API-key/agent, platform-service, public-proxy, device/login, or other dedicated protocol limits, nor connection capacity limits. |
 
-Deploy the resolver code before changing `TRUSTED_PROXY_IPS`. The code-only deploy is backward compatible for the global limiter and node WebSocket path. Setting the variable is the activation step: Cloudflare client attribution becomes verified, auth-device request/poll/preview limits key by the actual client, and the global/WS paths stop accepting forwarded headers from peers outside the allowlist.
+Deploy the resolver code before changing `TRUSTED_PROXY_IPS`. With an empty allowlist, audit entries behind ingress record the ingress peer. Setting the variable is the activation step: Cloudflare client attribution becomes verified, auth-device request/poll/preview limits key by the actual client, and the global limiter stops accepting forwarded headers from peers outside the allowlist.
 
 `TRUSTED_PROXY_IPS` authenticates forwarding hops; it never grants a rate-limit
 exemption by itself. To exempt an operator-controlled client, set
@@ -772,6 +795,12 @@ and worker payloads at 16 MiB. Ordinary API JSON extractors retain the app-wide 
 All manual forwarding limits return the structured `request_body_too_large` error (HTTP
 413, code 11700) and state the effective byte limit.
 
+## Archive draft compatibility
+
+| Variable | Default | Description |
+|---|---|---|
+| `ZOHO_LARK_TRANSFER_PRERELEASE_DRAINED` | `false` | Acknowledge that older unreleased archive draft writers have stopped before proving matching historical transfer rows. Empty ledgers and resources with no matching legacy rows need no acknowledgement. This does not resolve ambiguous history or authorize another upload. See [Archive one Zoho Mail attachment in Lark Drive](API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive). |
+
 ## SSH Tunneling (Optional)
 
 | Variable | Default | Description |
@@ -899,7 +928,7 @@ credential is inherited or copied to the command environment. See
 
 `ALLOW_LEGACY_RECORD_READS`
 controls legacy decoding in converted contextual-encryption field adapters.
-Converted Node, MFA, saved-login and provider credential adapters consume it. Set `false` only after
+Converted Node, MFA, saved-login, provider credential and connector continuation adapters consume it. Set `false` only after
 an authenticated migration/readiness pass and coordinated old-reader/writer
 drain. A mutable database version marker cannot re-enable legacy decoding when
 this trusted setting is false. This switch does not retire unconverted fields,
@@ -938,6 +967,12 @@ turn legacy reads off. Old backups and historical KMS key versions retain their
 own decryption requirements; the currently configured KMS resource can still
 serve historical versions. See [the explicit migration API procedure](SECURITY.md#encrypted-record-migration). Verify the retained rows after every serving replica upgrades.
 
+
+### CMA covered creation evidence
+
+`CMA_CREATION_OUTCOME_EPOCH` is unset by default. When set to the current 32-digit lowercase hexadecimal CMA coverage epoch, NyxID commits the slot and its separate covered upstream idempotency key in the same transaction before first dispatch of a new slot-allocating CMA request. The key and exact wire fingerprint remain immutable across retries and across later flag changes. Existing legacy creation identities retain their original recovery behavior.
+
+Activate this writer only after every eligible NyxID and CMA reader/writer supports the covered identity, CMA's creation-outcome lookup and terminal settlement are enabled, and its coverage epoch and deployment fingerprint match the catalog execution target. Wait until the configured first covered UTC day. Disable the environment setting to stop new covered writes while retaining recovery of existing covered requests. The reservation recovery worker and owner cancellation use the original saved identity and never release unknown outcomes from operation status or inventory absence.
 
 ### CMA Sandbox prepaid admission
 
@@ -1038,3 +1073,18 @@ private maps are retained only when upload is configured or
 `sourceMappingURL`. The frontend image publication workflow passes optional
 GitHub secret `CRASH_ARTIFACTS_SENTRY` as BuildKit `crash_artifacts_sentry`.
 Missing/empty secrets perform no upload or uploader dependency installation.
+### Organization credit funding
+
+`experimental:org-credit-funding` defaults off. Enable it only after the
+`billing:org-credit-funding-v1` capability is serving across the full fleet.
+Grant and schedule authoring requires the same readiness before persisting
+`allow_org_transfer=true`. Existing grants and schedules remain opt-out.
+
+`LAGO_WALLET_TRANSFER_CAPABILITY=disabled|v1` defaults to disabled. The v1
+setting requires the pinned provider extension, including atomic purchased
+transfer and explicit purchase-lot expiry support. Wallet transfer submission
+returns code 13600 (`credit_transfer_unsupported`) on the default provider.
+Keep the upgraded readers, workers and provider available until outstanding
+operations settle and retained transfer purchase lots can continue to expire.
+
+Linked funding allows multiple pending member offers but only one active or paused sponsor per organization and one live offer per donor/organization pair. Each party may pause independently.

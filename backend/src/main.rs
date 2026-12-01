@@ -494,6 +494,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Create or disable the environment-managed browser SSO registration.
+    BrowserSsoClient {
+        #[arg(long)]
+        disable: bool,
+    },
+    /// Bind an upstream subject to an existing local person.
+    BrowserSsoEnroll {
+        #[arg(long)]
+        subject: uuid::Uuid,
+        #[arg(long)]
+        user: uuid::Uuid,
+        #[arg(long)]
+        remove: bool,
+    },
     /// Authenticate with a NyxID server and print an access token.
     Login(login_cli::LoginArgs),
     /// SSH client helper commands for certificate issuance and ProxyCommand integration.
@@ -657,6 +671,9 @@ async fn server_run(cli: Cli) {
     let db = db::create_connection(&config)
         .await
         .expect("Failed to connect to database");
+    let browser_cutover = mw::browser_cookies::resolve_configuration(&db, &mut config)
+        .await
+        .expect("Failed to resolve browser cookie configuration");
     #[cfg(all(test, unix))]
     startup_signal_tests::at_step("database_ready").await;
     if let Some(signals) = &startup_signals
@@ -664,6 +681,18 @@ async fn server_run(cli: Cli) {
     {
         return;
     }
+    let admission = services::key_lifecycle::admit_startup(&db, &config)
+        .await
+        .expect("Key lifecycle startup admission failed");
+    if let Some(signals) = &startup_signals
+        && signals.stop_requested("ring_admitted").await
+    {
+        return;
+    }
+    let initialization =
+        services::key_lifecycle::retirement::Initialization::begin(&db, admission.as_ref())
+            .await
+            .expect("Key lifecycle initialization fence unavailable");
     db::initialize(&db)
         .await
         .expect("Failed to initialize database");
@@ -675,7 +704,40 @@ async fn server_run(cli: Cli) {
         keys.export_new(path)
             .expect("Failed to export existing HMAC keyset");
         tracing::info!("Existing HMAC domain keys exported to a restricted file");
+        initialization
+            .finish(&db)
+            .await
+            .expect("Key lifecycle initialization fence changed");
         return;
+    }
+    match post_db_command.as_ref() {
+        Some(Commands::BrowserSsoClient { disable }) => {
+            let result = services::browser_sso_provider::provision(&db, &config, *disable).await;
+            initialization
+                .finish(&db)
+                .await
+                .expect("Key lifecycle initialization fence changed");
+            result.expect("Could not provision browser SSO client");
+            return;
+        }
+        Some(Commands::BrowserSsoEnroll {
+            subject,
+            user,
+            remove,
+        }) => {
+            let result = async {
+                services::browser_sso_rp::initialize(&db, &config).await?;
+                services::browser_sso_rp::enroll(&db, &config, *subject, *user, *remove).await
+            }
+            .await;
+            initialization
+                .finish(&db)
+                .await
+                .expect("Key lifecycle initialization fence changed");
+            result.expect("Could not change browser SSO enrollment");
+            return;
+        }
+        _ => {}
     }
     services::platform_help_service::ensure(&db)
         .await
@@ -721,6 +783,10 @@ async fn server_run(cli: Cli) {
             .await
             .expect("Failed to backfill platform role memberships");
         run_promote_admin(&db, &email).await;
+        initialization
+            .finish(&db)
+            .await
+            .expect("Key lifecycle initialization fence changed");
         return;
     }
     if let Some(Commands::TelemetryErasure(args)) = post_db_command {
@@ -728,6 +794,10 @@ async fn server_run(cli: Cli) {
             eprintln!("Erasure reconciliation failed: {error}");
             std::process::exit(1);
         }
+        initialization
+            .finish(&db)
+            .await
+            .expect("Key lifecycle initialization fence changed");
         return;
     }
     if let Some(Commands::CleanupOrphans(args)) = post_db_command {
@@ -735,8 +805,24 @@ async fn server_run(cli: Cli) {
             eprintln!("Cleanup failed: {error}");
             std::process::exit(1);
         }
+        initialization
+            .finish(&db)
+            .await
+            .expect("Key lifecycle initialization fence changed");
         return;
     }
+
+    // Only serving startup activates browser cutover and SSO runtime indexes.
+    // Maintenance commands above retain read-only configuration validation.
+    mw::browser_cookies::initialize_resolved(&db, &mut config, browser_cutover)
+        .await
+        .expect("Failed to initialize browser cookie cutover");
+    services::browser_sso_provider::initialize(&db, &config)
+        .await
+        .expect("Failed to initialize browser SSO provider");
+    services::browser_sso_rp::initialize(&db, &config)
+        .await
+        .expect("Failed to initialize browser SSO relying party");
 
     let jobs = Arc::new(services::job_health::Jobs::new(&config));
     services::billing::exact_migration::spawn(db.clone(), config.billing_exact_cutover_drained);
@@ -1044,11 +1130,12 @@ async fn server_run(cli: Cli) {
     services::personal_erasure_service::ensure_startup_indexes(&db)
         .await
         .expect("late startup indexes failed");
-    let readiness_runtime = services::security_readiness_service::Runtime::new(
+    let mut readiness_runtime = services::security_readiness_service::Runtime::new(
         (*replica_identity).clone(),
         config.security_rollout.clone(),
         services::proxy_service::actor_addressed_policy_required(),
     );
+    readiness_runtime.retirement_cohort = admission.and_then(|a| a.cohort);
     services::security_readiness_service::initialize(readiness_runtime.clone());
     services::security_readiness_service::observe_with_automation(
         &db,
@@ -1057,6 +1144,10 @@ async fn server_run(cli: Cli) {
     )
     .await
     .expect("security replica observation failed");
+    initialization
+        .finish(&db)
+        .await
+        .expect("Key lifecycle initialization fence changed");
     let readiness_db = db.clone();
     let automation_enabled = config.automation_continuation_v2_enabled;
     services::shutdown::process().spawn_worker(async move {
@@ -1681,12 +1772,36 @@ async fn server_run(cli: Cli) {
                 break;
             }
             if let Err(error) =
+                services::platform_entry_receipts::cleanup_expired(&platform_cleanup_state.db, 128)
+                    .await
+            {
+                tracing::warn!(%error, "Native entry receipt cleanup failed");
+            }
+            if services::shutdown::process().is_draining() {
+                break;
+            }
+            if let Err(error) =
                 services::platform_setup_service::expire(&platform_cleanup_state.db).await
             {
                 tracing::warn!(
                     error_code = error.error_code(),
                     "Platform setup expiry sweep failed"
                 );
+            }
+        }
+    });
+
+    let migration_db = services::transaction_service::durable_database(&state.db);
+    services::shutdown::process().spawn_worker(async move {
+        let mut after = None;
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while let Some(_work) = services::shutdown::process().tick(&mut interval).await {
+            if services::mcp_session_storage::migrate_batch(&migration_db, &mut after)
+                .await
+                .is_err()
+            {
+                tracing::warn!("MCP session storage migration will retry");
             }
         }
     });

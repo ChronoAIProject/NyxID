@@ -49,7 +49,7 @@ control. Nothing in this release changes those gates.
 | Floor | May v1 permission satisfy it? |
 | --- | --- |
 | Access-mode risk prompts (Auto/Ask) | Yes, within the permission's complete scope. |
-| Personal service approval layer (Grant/PerRequest) | Yes, only for the acting person's own connection. |
+| Personal service approval layer (Grant/PerRequest) | Yes, only for the acting person's own connection; an explicit key-matched per-request Ask requires a fresh decision and cannot be covered. |
 | Shared-agent connection consent | Yes, only that exact actor in the shared lane, their connection and bound agent behavior. |
 | Webhook/automation confirmation (untrusted input) | **No.** |
 | `machine_confirm` | **No.** |
@@ -60,6 +60,10 @@ control. Nothing in this release changes those gates.
 | Separately authored org per-operation mandatory review | **No.** |
 | Exact approval / durable operation one-use claims | **No.** |
 | Any guest execution | **No; prohibited**, even with a matching permission. |
+
+A key-matched fresh Ask stays in its ordinary approval flow and does not add a
+personal-service floor to an execution-permission proposal. Other eligible
+floors retain their own review requirements.
 
 Full/Auto/Ask remain defaults for uncovered actions; the dispatcher
 uses coverage only for the three eligible floors. Existing org NeedsApproval
@@ -436,6 +440,26 @@ private permission card; other participants cannot. A private source also receiv
 the bounded response, with conventional secret fields redacted. Errors before the dispatch barrier report nothing sent; after it,
 an unavailable response reports unknown. Neither a receipt nor a TaskRef is
 bearer authority. The original caller's normal billing lane remains unchanged.
+
+Mobile assistant history retains proposal metadata and the server's `review_path`.
+Its normal thread card offers web Review instead of native approval/denial, and
+the native decision handler refuses proposals independently of the controls.
+Private reviews retain the exact `/assistant?c=<conversation>&card=<request>`
+destination, group reviews retain `/assistant?c=<group>` with a `nyxg-` prefix and
+32 hexadecimal characters, and supported v2 sources
+retain `/assistant/approvals`. Links use the configured first-party frontend;
+external paths, duplicate selectors, mismatched card IDs or conflicting top-level
+and proposal paths are unusable. Bare UUIDs are not group destinations. Versions
+1–5 retain the proposal states `pending`, `queued`, `preparing`, `dispatched`,
+`waiting`, `completed`, `denied`, `expired`, `cancelled`, `not_sent` and `unknown`.
+Waiting and cancelled proposals display their state and retain read-only web
+Review; cancellation is distinct from request expiry. An activity's `failed`
+outcome is not a proposal state. Unknown versions or states, malformed metadata and
+unsupported proposals remain non-decidable and expose no Review link. Supported
+terminal proposals keep their state and may link to their web record without
+granting a native decision action. Ordinary approvals keep their native controls.
+A failed browser launch shows retryable feedback and retains the exact Review
+destination; it never falls back to a native decision.
 
 ### Authoring rollout
 

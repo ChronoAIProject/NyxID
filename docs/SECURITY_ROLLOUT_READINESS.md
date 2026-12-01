@@ -466,6 +466,35 @@ binaries before downgrade. Cap-free spend and all legacy settings remain retaine
 old code may refuse above-cap admissions or changed digests. Never reset spend or
 silently regenerate legacy authority to make rollback permissive.
 
+## Personal approval rules
+
+`approvals:personal-rules-v1` advertises key-aware personal readers, exact policy
+editing, revision checks, disabling and atomic/clearable policy durations.
+The capability participates in the normal fleet observation and durable activation
+protocol described above.
+
+Before authoring new personal fields, upgrade every serving replica and worker and
+retire older generations. `GET /api/v1/approvals/capabilities` exposes
+`personal_rules`, which reflects the serving assessment.
+Until readiness is reported, NyxBot keeps basic protections, ordinary edits and
+removal available but disables key limits, disabling and per-policy days. An old
+server returns 404 for this endpoint and the UI treats those newer controls as
+unavailable; it must never send key-limited Allow, disable or per-policy-day
+payloads based on a version string or a cached assumption. Updated backend writers independently require the
+same fleet capability. Invalid data fails validation without policy/grant changes.
+
+This is a reader/writer rollout, not a data migration. Existing policies, grants,
+pending requests, history and connections remain stored and keep working.
+Legacy clients keep their semantics: `default_effect: null` without
+`expected_revision` leaves the fallback unchanged, a default-only create remains
+valid, and DELETE without `expected_revision` still revokes every grant for the
+service and expires pending grant-mode requests.
+Do not restart an older binary after authoring new policy fields: it cannot enforce
+those fields or carry personal rule membership through Agent Key rotation, even
+though updated replicas detect its missing capability. Disable
+new authoring and drain all readers before any coordinated rollback that removes
+or converts the new policy data. No rollout tool mutates policy or connections.
+
 ## Billing usage receipt continuity
 
 `billing:usage-receipts-v1` gates observational comparison only. The lease holder
@@ -551,3 +580,42 @@ Compare flag-off behavior and the full integrated backend suite against the
 current dev baseline. Record fixture results and authorized live Telegram,
 Lark/Feishu and Discord acceptance separately.
 [Channel guest access specification](CHANNEL_BOT_GUEST_ACCESS_SPEC.md)
+
+## Device user code storage
+
+The release advertises `devices:user-code-hmac-v1` for headless device-code
+enrollment (`/api/v1/devices/code/*`). Every upgraded reader accepts both
+stored formats. Until every observed live generation supports the capability
+and readiness records durable activation, new enrollments keep the existing
+user code format.
+
+After activation, new enrollments and their rotations store a domain-separated
+HMAC of the user code in the existing indexed field, with a random display
+nonce. The signed poll rebuilds the current display code from the device code
+and nonce, and approval hashes the normalized code and accepts only the current
+generation. Enrollments created before activation stay redeemable for their
+15-minute approval window. After activation, wait for pending hash-format
+enrollments to expire before reintroducing older binaries, or have those
+devices start enrollment again. See [device-code binding](device-code-binding.md).
+
+## MCP session identifier storage
+
+The release advertises `mcp:session-id-hash-v1`. Every upgraded reader accepts
+the client's existing wire ID and resolves its domain-separated hash first,
+with a literal fallback for legacy UUID rows. Until every observed live
+generation supports the capability and readiness records durable activation,
+issuance retains the raw key. Rollback before activation preserves compatibility.
+
+Activation and pre-activation issuance serialize on a shared fence in
+`security_rollouts`. Subsequent sessions use only hashed storage keys.
+A bounded sweep migrates each existing session, its slot and its notification
+keys in one transaction. Activity and migration can retry against the committed
+identity. The parent NyxID login keeps its own identifier. The client continues
+to use the original wire ID.
+
+New MCP session audit events use the hash. Historical chained events retain
+their original values. Every session issued before activation ends by seven
+days after the first activation timestamp, including sessions awaiting migration.
+A client then reinitializes with its live credential. Old binaries must not
+rejoin after activation. If the fleet rolls back below this release, older
+readers cannot resolve hash-only sessions and their clients must reinitialize.

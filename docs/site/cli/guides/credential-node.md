@@ -24,7 +24,7 @@ On the machine that will run the node, redeem the token against your instance's 
 ```bash
 nyxid node register \
   --token nyx_nreg_... \
-  --url wss://nyx-api.chrono-ai.fun/api/v1/nodes/ws
+  --url wss://api.nyxid.ai/api/v1/nodes/ws
 ```
 
 For a self-hosted backend use `ws://localhost:3001/api/v1/nodes/ws`. Registration generates the node's auth token and HMAC signing secret and stores them encrypted under `~/.nyxid-node/`. Add `--keychain` to store secrets in the OS keychain instead of an encrypted file.
@@ -114,7 +114,7 @@ nyxid node rotate-token <id>       # rotate auth token + signing secret (server 
 nyxid node delete <id>             # deregister
 ```
 
-After a server-side rotation, update the running agent with the new values: `nyxid node rekey --auth-token nyx_nauth_... --signing-secret <hex>`.
+After a server-side rotation, update the running agent with the new values: `nyxid node rekey`.
 
 ## Next
 

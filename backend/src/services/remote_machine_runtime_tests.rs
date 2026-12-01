@@ -184,6 +184,7 @@ async fn fixture(label: &str) -> Fixture {
         billing_enabled: true,
         billing_allocations_enabled: false,
         lago_api_url: None,
+        lago_wallet_transfer_v1: false,
         lago_api_key: None,
         ..crate::test_utils::test_app_config()
     });
@@ -2126,5 +2127,50 @@ async fn persisted_control_plane_delete_stop_settles_charged_quarantine_once_and
         current(&f, &ready.node_id).await.native_uncertainty,
         deleting.native_uncertainty
     );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn create_recovery_deadline_fences_submitted_paid_create_with_missing_legacy_deadline() {
+    let f = fixture("create_recovery_legacy_deadline").await;
+    let created = lifecycle::create_machine_with_billing(&f.db, input(&f).await, f.billing.clone())
+        .await
+        .unwrap();
+    let initialized = lifecycle::advance_runtime_generation(
+        &f.db,
+        &created.machine.node_id,
+        created.machine.revision,
+        0,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let submitted = mark_submission(&f.db, &initialized).await.unwrap();
+    let held = wallet(&f).await.reserved_credits;
+    assert!(held > Credits::ZERO);
+    f.db.collection::<Document>(OPERATIONS).update_one(doc!{"_id":&created.operation.id},
+        doc!{"$unset":{"deadline_at":""},"$set":{"created_at":bson::DateTime::from_chrono(Utc::now()-Duration::minutes(15))}}).await.unwrap();
+    maintain_local_safety(&f.db, f.billing.clone())
+        .await
+        .unwrap();
+    let op = super::super::remote_machine_operation_service::get_operation(
+        &f.db,
+        &f.owner,
+        &created.operation.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(op.state.as_str(), "failed");
+    assert!(op.terminal_at.is_some());
+    assert_eq!(
+        op.error_code.as_deref(),
+        Some("expansion_deadline_exceeded")
+    );
+    let stopped = current(&f, &submitted.node_id).await;
+    assert_eq!(stopped.resource_state, ResourceState::Stopping);
+    assert_eq!(stopped.runtime_run_id, submitted.runtime_run_id);
+    assert_eq!(wallet(&f).await.reserved_credits, held);
     f.db.drop().await.unwrap();
 }

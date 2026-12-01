@@ -68,7 +68,7 @@ pub(super) fn origin(
     if auth.auth_method != crate::mw::auth::AuthMethod::ApiKey
         || headers.contains_key(axum::http::header::ORIGIN)
     {
-        super::require_origin(state, headers)?;
+        super::require_origin(state, &auth.auth_method, headers)?;
     }
     Ok(())
 }

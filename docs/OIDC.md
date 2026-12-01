@@ -39,7 +39,7 @@ how to configure NyxID as an OIDC provider and integrate it with relying parties
 
 ## Issuer URL
 
-The OIDC issuer is your NyxID `BASE_URL`:
+The OIDC issuer is the configured `JWT_ISSUER`. Example issuer URLs include
 
 ```
 # Development
@@ -58,11 +58,16 @@ The issuer appears in:
 By default, `JWT_ISSUER` is set to `BASE_URL`. You can override it via the
 `JWT_ISSUER` environment variable, but this is usually unnecessary.
 
-When configuring a relying party, set the **issuer** or **provider URL** to
-your NyxID `BASE_URL`. The relying party will auto-discover all endpoints via
+When configuring a relying party, set the **issuer** to the deployment's
+`JWT_ISSUER`. The relying party will auto-discover all endpoints via
 the standard discovery document.
 
 ---
+
+Discovery publishes the browser authorization endpoint on `FRONTEND_URL`.
+Exchanges and key retrieval use the advertised
+API endpoints. See [Browser SSO operations](BROWSER_SSO_OPERATIONS.md#tenant-integration)
+for tenant popup and redirect integration.
 
 ## Discovery Endpoints
 
@@ -262,6 +267,13 @@ copy without blocking approval. Revoking app access in Authorized Applications
 requires the app to obtain consent again. The screen lists the configured
 standard and broker token lifetimes. The app's token flow determines which
 applies. Refresh rotation can keep the app connected.
+
+Authorized Apps identifies the saved base consent dates and shows Machine
+permission separately. When reconnecting for Machine access, the application
+starts a new authorization request with `machine` and a REST-proxy-compatible
+scope. It can use `prompt=consent` to request review. NyxID settings displays
+reconnect instructions because registrations contain callbacks and the app
+owns the state and PKCE verifier.
 
 See [the disclosure API](API.md#post-apiv1user-servicesconsent-disclosure)
 for field and availability details.

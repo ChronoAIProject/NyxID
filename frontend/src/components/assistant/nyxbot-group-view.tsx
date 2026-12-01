@@ -22,7 +22,7 @@ import {
   type UIEvent,
 } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { Settings2 } from "lucide-react";
+import { ListChecks, Settings2 } from "lucide-react";
 import { toast } from "sonner";
 import { AssistantShell } from "@/components/assistant/assistant-shell";
 import { AssistantLinkModalHost } from "@/components/assistant/assistant-link-modals";
@@ -38,6 +38,8 @@ import { ChatHeaderCompactContext } from "./chat-header-context";
 import { MessageCopyAction } from "./message-copy-action";
 import { MessageTime } from "@/components/assistant/message-time";
 import { AgentDetailsSheet } from "@/components/assistant/nyxbot-agent-details";
+import { GroupDeadlineTasks } from "./group-deadline-tasks";
+import { GroupTaskProposalCard } from "./group-task-proposal";
 import { GroupSettingsDialog } from "@/components/assistant/nyxbot-group-forms";
 import { AccessModeSwitcher } from "@/components/assistant/nyxbot-access-controls";
 import { Button } from "@/components/ui/button";
@@ -205,6 +207,7 @@ export function GroupMessageRow({
             />
           ))}
         </UserMessageBubble>
+        {message.task_proposal && <GroupTaskProposalCard groupId={groupId} sourceMessageId={message.id} proposal={message.task_proposal} />}
         <div className="flex max-w-full flex-wrap items-center gap-1"><MessageCopyAction text={projection.copyText} /><MessageTime value={message.created_at} reveal /></div>
       </div>
     );
@@ -478,10 +481,12 @@ function GroupHeader({
   group,
   onOpenAgent,
   onOpenSettings,
+  onOpenTasks,
 }: {
   readonly group?: AssistantGroup;
   readonly onOpenAgent: (agentId: string) => void;
   readonly onOpenSettings: () => void;
+  readonly onOpenTasks?: () => void;
 }) {
   useUiTranslation();
   const lead = group?.members.find(
@@ -522,7 +527,11 @@ function GroupHeader({
               />
               {working}{translateUi(" working")}</HeaderItem>
           ) : null}
-          {group ? <HeaderItem className="ml-auto">
+          {group ? <HeaderItem className="ml-auto flex">
+            {onOpenTasks && <Button size={compact ? "icon" : "sm"} variant="ghost" aria-label={translateUi("Group tasks")} title={translateUi("Group tasks")} onClick={onOpenTasks}>
+              <ListChecks aria-hidden="true" />
+              <span className={compact ? "sr-only" : undefined}>{translateUi("Group tasks")}</span>
+            </Button>}
             <Button
               size={compact ? "icon" : "sm"}
               variant="ghost"
@@ -754,6 +763,7 @@ export function NyxAgentGroupPage({
   const composerRef = useRef<HTMLDivElement>(null);
   const [composerHeight, setComposerHeight] = useState(0);
   const [detailsAgentId, setDetailsAgentId] = useState<string>();
+  const [tasksOpen, setTasksOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [draftText, setDraftText] = useState("");
   const [recipientSelection, setRecipientSelection] =
@@ -847,6 +857,7 @@ export function NyxAgentGroupPage({
             group={group}
             onOpenAgent={setDetailsAgentId}
             onOpenSettings={() => setSettingsOpen(true)}
+            onOpenTasks={group && !mock && !group.collaboration && group.owner?.type !== "org" ? () => setTasksOpen(true) : undefined}
           />
         ) : null}
         {group ? (
@@ -862,6 +873,13 @@ export function NyxAgentGroupPage({
                 bottomInset={composerHeight}
               />
             </AssistantLinkModalHost>
+            {tasksOpen && !mock && !group.collaboration && group.owner?.type !== "org" && (
+              <GroupDeadlineTasks key={group.id} group={group}
+                eligibleMembers={group.members.filter((member) => !member.shared && !member.destroyed && !member.unavailable && agents.data?.agents.some(
+                  (agent) => agent.id === member.id && agent.owner_kind !== "org" && !agent.share_role && (!agent.owner_id || agent.owner_id === user?.id),
+                ))}
+                onClose={() => setTasksOpen(false)} />
+            )}
             {settingsOpen && group.collaboration ? <CollaborationSettings group={group} agents={agents.data?.agents ?? []} onClose={() => setSettingsOpen(false)} onLeft={() => {setSettingsOpen(false); goTo();}} /> : settingsOpen ? (
               <GroupSettingsDialog
                 group={group}

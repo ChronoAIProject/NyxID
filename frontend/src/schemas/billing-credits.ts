@@ -54,6 +54,10 @@ export const serviceLimitSchema = z.object({
 });
 
 export const creditGrantSchema = z.object({
+  allow_org_transfer: z.boolean().optional(),
+  transferred_out: creditsSchema.optional(),
+  transfer_source_grant_id: z.string().nullable().optional(),
+  active_transferred_children_count: z.number().int().nonnegative().optional(),
   service_limits: z.array(serviceLimitSchema).optional(),
   id: z.string(),
   batch_id: z.string(),
@@ -107,6 +111,7 @@ export const adminCreditGrantListSchema = creditGrantListSchema.extend({
 });
 
 export const creditSchedulePeriodSchema = z.object({
+  allow_org_transfer: z.boolean().optional(),
   service_limits: z.array(serviceLimitSchema).optional(),
   target_user_ids: z.array(z.string()).optional(),
   target_kind: billingTargetKindSchema.optional(),
@@ -130,6 +135,7 @@ export const creditScheduleRecipientSchema = z.object({
 });
 
 export const creditScheduleSchema = z.object({
+  allow_org_transfer: z.boolean().optional(),
   service_limits: z.array(serviceLimitSchema).optional(),
   id: z.string(),
   amount_credits: z.number().int().nonnegative(),
@@ -181,6 +187,7 @@ export const serviceLimitInputSchema = z.object({
 });
 export const scheduleFormSchema = z
   .object({
+    allow_org_transfer: z.boolean().optional(),
     amount: creditsSchema.optional(),
     service_limits: z.array(serviceLimitInputSchema).optional(),
     amount_credits: z.number().int().min(0).max(1_000_000),
@@ -248,6 +255,7 @@ export const scheduleFormSchema = z
 
 export const issueGrantFormSchema = z
   .object({
+    allow_org_transfer: z.boolean().optional(),
     amount_credits: z.number().int().min(1).max(1_000_000),
     target_kind: billingTargetKindSchema,
     target_org_ids: z.array(z.string()).optional(),
@@ -371,12 +379,21 @@ export type BillingTargetKind = z.infer<typeof billingTargetKindSchema>;
 function refineBillingTargets(
   value: {
     target_kind: BillingTargetKind;
+    allow_org_transfer?: boolean;
     target_user_ids: string[];
     target_org_ids?: string[];
     target_group_ids?: string[];
   },
   ctx: z.RefinementCtx,
 ) {
+  if (value.allow_org_transfer && value.target_kind !== "selected_users") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["allow_org_transfer"],
+      message:
+        "Only individually selected people may receive transferable credits",
+    });
+  }
   for (const [kind, field, label] of [
     ["selected_users", "target_user_ids", "owner"],
     ["org_members", "target_org_ids", "organization"],
@@ -443,6 +460,7 @@ export type AllowanceBundleForm = z.infer<typeof allowanceBundleFormSchema>;
 
 export const allocationFormSchema = z
   .object({
+    allow_org_transfer: z.boolean().optional(),
     amount: creditsSchema.refine(
       (v) =>
         creditsSchema.safeParse(v).success &&

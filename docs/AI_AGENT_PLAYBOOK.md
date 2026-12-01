@@ -335,7 +335,7 @@ The old **Connection** and **Provider** concepts are now unified into the AI Ser
 
 ### What the user needs before starting
 
-- A NyxID account. Registration requires an **invite code** from an admin. Register via http://localhost:3000/register (web) or `nyxid register ... --invite-code NYX-XXXXXXXX` (CLI). Social login (Google/GitHub/Apple) only works for users who already have a NyxID account -- first-time social sign-ups are rejected because the OAuth redirect cannot carry an invite code.
+- A NyxID account. Registration requires an **invite code** from an admin. Register via http://localhost:3000/register (web) or `nyxid register ... --invite-code NYX-XXXXXXXX` (CLI). For social registration, enter the invite on the web registration page before choosing Google, GitHub, or Apple.
 - For admin operations: an admin account. Admins can mint new invite codes with `nyxid admin invite-code create` (defaults to 10 uses per code; `--max-uses` accepts 1..1000).
 - An API key for AI agent access (see below)
 
@@ -1620,7 +1620,7 @@ nyxid node migrate --to file       # OS keychain -> file
 nyxid node register       --token <TOKEN> [--url <WS_URL>] [--config <PATH>] [--keychain]
 nyxid node start          [--config <PATH>] [--log-level <LEVEL>]   # foreground mode
 nyxid node agent-status   [--config <PATH>]                         # read-only local config check
-nyxid node rekey          --auth-token <TOKEN> --signing-secret <HEX> [--config <PATH>]
+nyxid node rekey [--config <PATH>]
 
 # Background service lifecycle (launchd on macOS, systemd on Linux)
 nyxid node daemon install    [--config <PATH>] [--log-level <LEVEL>] [--force]

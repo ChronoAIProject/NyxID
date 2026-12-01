@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{FromRequestParts, Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult};
-use crate::handlers::admin_helpers::{extract_ip, extract_user_agent};
+use crate::handlers::admin_helpers::extract_user_agent;
 use crate::models::authorization_code::{ExternalSubjectRef, validate_external_subject_params};
+use crate::mw::rate_limit::AuditIp;
 // Keep both import surfaces: this handler resolves consent-scoped resources and
 // service-account principals in the OAuth endpoints.
 use crate::models::consent::{Consent, IncrementalConsent, ServiceAccessMode};
@@ -32,10 +33,10 @@ use crate::models::user_service::UserService;
 use crate::models::user_service::COLLECTION_NAME as USER_SERVICES;
 use crate::mw::auth::{AuthMethod, AuthUser, OptionalAuthUser};
 use crate::services::{
-    audit_service, consent_service, incremental_consent_service, oauth_broker_service,
-    oauth_client_service, oauth_consent_request_service, oauth_resource_service, oauth_service,
-    par_service, service_account_service, social_token_exchange_service, token_exchange_service,
-    user_service_service,
+    audit_service, browser_sso_provider, consent_service, incremental_consent_service,
+    oauth_broker_service, oauth_client_service, oauth_consent_request_service,
+    oauth_resource_service, oauth_service, par_service, service_account_service,
+    social_token_exchange_service, token_exchange_service, user_service_service,
 };
 use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event, hash_short_id};
 
@@ -803,7 +804,7 @@ pub async fn authorize(
             if is_browser_mode {
                 let error_url = format!(
                     "{}/error?code=invalid_request&message={}",
-                    state.config.frontend_url,
+                    state.config.frontend_url.trim_end_matches('/'),
                     urlencoding::encode(&rejection.body_text()),
                 );
                 return Ok(redirect_302(&error_url));
@@ -812,12 +813,26 @@ pub async fn authorize(
         }
     };
 
-    if params.request_uri.is_some() && opt_auth.0.is_none() {
+    if browser_sso_provider::is_configured(&state.config, &params.client_id) {
+        return authorize_browser_sso(&state, opt_auth, &params, is_browser_mode).await;
+    }
+
+    if let Some(request_uri) = params.request_uri.as_deref()
+        && opt_auth.0.is_none()
+    {
         if is_browser_mode {
+            if state.config.browser_sso.isolated_cookies
+                && let Some(record) =
+                    par_service::inspect_request(&state.db, request_uri, &params.client_id).await?
+                && parse_prompt(record.prompt.as_deref()).contains("none")
+            {
+                let params = resolve_pushed_authorize_params(&state, params).await?;
+                return authorize_inner(&state, opt_auth, &params, true, None).await;
+            }
             let return_to = build_authorize_url(&state.config.frontend_url, &params);
             let login_url = format!(
                 "{}/login?return_to={}",
-                state.config.frontend_url,
+                state.config.frontend_url.trim_end_matches('/'),
                 urlencoding::encode(&return_to),
             );
             return Ok(redirect_302(&login_url));
@@ -889,6 +904,137 @@ pub async fn authorize(
         }
         Err(err) => Err(err),
     }
+}
+
+fn restricted_authorize_shape(params: &AuthorizeQuery) -> bool {
+    params.response_type == "code"
+        && params.scope.as_deref() == Some("openid")
+        && params.code_challenge_method.as_deref() == Some("S256")
+        && params.code_challenge.as_deref().is_some_and(|challenge| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(challenge)
+                .is_ok_and(|bytes| bytes.len() == 32)
+        })
+        && [params.nonce.as_deref(), params.state.as_deref()]
+            .into_iter()
+            .all(|value| {
+                value.is_some_and(|value| {
+                    (16..=256).contains(&value.len())
+                        && value
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+                })
+            })
+        && params.request_uri.is_none()
+        && params.resource.is_empty()
+        && params.binding_grant_id.is_none()
+        && params.external_subject_platform.is_none()
+        && params.external_subject_tenant.is_none()
+        && params.external_subject_external_user_id.is_none()
+        && params.service_access_mode.is_none()
+        && !params.include_granted_scopes
+        && params.requested_service_ids.is_empty()
+}
+
+async fn authorize_browser_sso(
+    state: &AppState,
+    auth: OptionalAuthUser,
+    params: &AuthorizeQuery,
+    browser: bool,
+) -> AppResult<Response> {
+    let client =
+        browser_sso_provider::registration(&state.db, &state.config, &params.client_id).await?;
+    if client.redirect_uri != params.redirect_uri {
+        return Err(AppError::InvalidRedirectUri);
+    }
+    let prompts = parse_prompt(params.prompt.as_deref());
+    let silent = prompts.contains("none");
+    if !browser
+        || !restricted_authorize_shape(params)
+        || prompts
+            .iter()
+            .any(|prompt| !matches!(*prompt, "none" | "consent"))
+        || (silent && prompts.len() > 1)
+    {
+        return Ok(redirect_302(&build_callback_error_url(
+            params,
+            "invalid_request",
+            "The browser SSO request or prompt is unsupported",
+        )));
+    }
+    let signed_in = auth
+        .0
+        .filter(|auth| auth.auth_method == AuthMethod::Session);
+    let Some(auth) = signed_in else {
+        if silent {
+            return Ok(redirect_302(&build_callback_error_url(
+                params,
+                "login_required",
+                "Sign in required",
+            )));
+        }
+        let mut return_params = params.clone();
+        return_params.prompt = prompts.contains("consent").then(|| "consent".into());
+        let return_to = build_authorize_url(&state.config.frontend_url, &return_params);
+        return Ok(redirect_302(&format!(
+            "{}/login?return_to={}",
+            state.config.frontend_url.trim_end_matches('/'),
+            urlencoding::encode(&return_to)
+        )));
+    };
+    let user_id = auth.user_id.to_string();
+    let consent =
+        consent_service::check_consent(&state.db, &user_id, &params.client_id, "openid").await?;
+    if consent.is_none() || prompts.contains("consent") {
+        if silent {
+            return Ok(redirect_302(&build_callback_error_url(
+                params,
+                "consent_required",
+                "Consent required",
+            )));
+        }
+        let url = build_review_consent_url(
+            state,
+            &user_id,
+            params,
+            browser_sso_provider::DISPLAY_NAME,
+            "openid",
+            &AppDefaultServiceHints::default(),
+        )
+        .await?;
+        return Ok(redirect_302(&url));
+    }
+    let reference = consent_service::ensure_issuance_reference(
+        &state.db,
+        consent.as_ref().ok_or_else(browser_sso_provider::denied)?,
+    )
+    .await?;
+    browser_sso_code_response(state, &auth, params, &client, &reference).await
+}
+
+async fn browser_sso_code_response(
+    state: &AppState,
+    auth: &AuthUser,
+    params: &AuthorizeQuery,
+    client: &browser_sso_provider::Registration,
+    consent: &crate::models::consent::ProtectedConsentRef,
+) -> AppResult<Response> {
+    let code = browser_sso_provider::issue_code(
+        state,
+        client,
+        auth,
+        params
+            .code_challenge
+            .as_deref()
+            .ok_or_else(browser_sso_provider::denied)?,
+        params
+            .nonce
+            .as_deref()
+            .ok_or_else(browser_sso_provider::denied)?,
+        consent,
+    )
+    .await?;
+    Ok(redirect_302(&build_callback_url(params, &code)))
 }
 
 /// POST /oauth/authorize/decision
@@ -1026,7 +1172,7 @@ async fn authorize_decision_inner(
             let return_to = build_authorize_url(&state.config.frontend_url, &params);
             let login_url = format!(
                 "{}/login?return_to={}",
-                state.config.frontend_url,
+                state.config.frontend_url.trim_end_matches('/'),
                 urlencoding::encode(&return_to),
             );
             return Ok(redirect_302(&login_url));
@@ -1049,6 +1195,42 @@ async fn authorize_decision_inner(
     } else {
         verify_consent_request(&state, consent_request, &user_id_str)?
     };
+    if browser_sso_provider::is_configured(&state.config, &params.client_id) {
+        let client =
+            browser_sso_provider::registration(&state.db, &state.config, &params.client_id).await?;
+        if client.redirect_uri != params.redirect_uri
+            || !restricted_authorize_shape(&params)
+            || auth_user.auth_method != AuthMethod::Session
+        {
+            return Err(browser_sso_provider::denied());
+        }
+        if form.decision == "deny" {
+            return Ok(redirect_302(&build_callback_error_url(
+                &params,
+                "access_denied",
+                "Consent declined",
+            )));
+        }
+        if form.decision != "allow" || !form.resource.is_empty() {
+            return Err(AppError::BadRequest(
+                "Invalid browser SSO consent decision".into(),
+            ));
+        }
+        let consent = consent_service::grant_consent_union_with_machine(
+            &state.db,
+            &user_id_str,
+            &params.client_id,
+            "openid",
+            false,
+            Some(Vec::new()),
+            None,
+            params.consent_request_iat,
+            params.consent_request_fence.clone(),
+        )
+        .await?;
+        let reference = consent_service::protected_reference(&consent)?;
+        return browser_sso_code_response(&state, &auth_user, &params, &client, &reference).await;
+    }
     let external_subject = validate_external_subject_params(
         params.external_subject_platform.as_deref(),
         params.external_subject_tenant.as_deref(),
@@ -1315,7 +1497,7 @@ async fn authorize_inner(
                 let return_to = build_authorize_url(&state.config.frontend_url, params);
                 let login_url = format!(
                     "{}/login?return_to={}",
-                    state.config.frontend_url,
+                    state.config.frontend_url.trim_end_matches('/'),
                     urlencoding::encode(&return_to),
                 );
                 tracing::info!(
@@ -1665,7 +1847,7 @@ fn oauth_success_page(redirect_url: &str) -> Response {
 }
 
 /// Returns true when the request explicitly asks for JSON (API / XHR clients).
-fn accepts_json(headers: &HeaderMap) -> bool {
+pub(crate) fn accepts_json(headers: &HeaderMap) -> bool {
     headers
         .get("accept")
         .and_then(|v| v.to_str().ok())
@@ -1750,6 +1932,7 @@ async fn resolve_pushed_authorize_params(
 /// Reconstruct the full authorize URL so it can be used as a `return_to` target
 /// after the user logs in on the frontend.
 fn build_authorize_url(base_url: &str, params: &AuthorizeQuery) -> String {
+    let base_url = base_url.trim_end_matches('/');
     if let Some(request_uri) = params.request_uri.as_deref() {
         return format!(
             "{}/oauth/authorize?client_id={}&request_uri={}",
@@ -2094,6 +2277,7 @@ fn build_consent_url(
     consent_request: Option<&str>,
     default_service_hints: &AppDefaultServiceHints,
 ) -> String {
+    let frontend_url = frontend_url.trim_end_matches('/');
     let mut url = format!(
         "{}/oauth-consent?response_type={}&client_id={}&client_name={}&redirect_uri={}",
         frontend_url,
@@ -2471,15 +2655,69 @@ pub async fn pushed_authorization_request(
 /// instead of the application's internal `ErrorResponse` format, because
 /// standard OAuth/OIDC client libraries depend on the standard error shape.
 pub async fn token(
+    AuditIp(ip): AuditIp,
     State(state): State<AppState>,
     tele: TelemetryContext,
     headers: HeaderMap,
     Form(body): Form<TokenRequest>,
 ) -> Response {
-    match token_inner(&state, &tele, &headers, body).await {
+    if let Some(id) = body.client_id.as_deref()
+        && browser_sso_provider::is_configured(&state.config, id)
+    {
+        let result = redeem_browser_sso(&state, &headers, &body, id).await;
+        let response = match result {
+            Ok(tokens) => Json(tokens).into_response(),
+            Err(error) => oauth_error_response(error),
+        };
+        return crate::mw::browser_cookies::private_response(response);
+    }
+    match token_inner(ip, &state, &tele, &headers, body).await {
         Ok(json) => json.into_response(),
         Err(err) => oauth_error_response(err),
     }
+}
+
+async fn redeem_browser_sso(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &TokenRequest,
+    client_id: &str,
+) -> AppResult<browser_sso_provider::RestrictedTokens> {
+    if body.grant_type != "authorization_code"
+        || !body.resource.is_empty()
+        || body.scope.is_some()
+        || body.subject_token.is_some()
+        || body.subject_token_type.is_some()
+        || body.refresh_token.is_some()
+        || body.provider.is_some()
+        || body.allow_all_services.is_some()
+        || !body.allowed_service_ids.is_empty()
+        || body.allow_all_nodes.is_some()
+        || !body.allowed_node_ids.is_empty()
+        || headers.contains_key(header::AUTHORIZATION)
+        || headers.contains_key("DPoP")
+    {
+        return Err(AppError::BadRequest(
+            "Unsupported browser SSO token request".into(),
+        ));
+    }
+    browser_sso_provider::redeem(
+        state,
+        client_id,
+        body.client_secret
+            .as_deref()
+            .ok_or_else(browser_sso_provider::denied)?,
+        body.code
+            .as_deref()
+            .ok_or_else(browser_sso_provider::invalid_grant)?,
+        body.redirect_uri
+            .as_deref()
+            .ok_or_else(browser_sso_provider::invalid_grant)?,
+        body.code_verifier
+            .as_deref()
+            .ok_or_else(browser_sso_provider::invalid_grant)?,
+    )
+    .await
 }
 
 fn authorization_code_grant_error(error: AppError) -> AppError {
@@ -2517,6 +2755,7 @@ fn refresh_token_grant_error(error: AppError) -> AppError {
 // `urn:ietf:params:oauth:grant-type:token-exchange`) do not emit
 // `OauthTokenIssued` in Part 2. Lift this once §6.5 is resolved.
 async fn token_inner(
+    ip: Option<String>,
     state: &AppState,
     tele: &TelemetryContext,
     headers: &HeaderMap,
@@ -2707,7 +2946,7 @@ async fn token_inner(
                             .as_ref()
                             .map(|external_subject| external_subject.platform.clone()),
                     })),
-                    crate::handlers::admin_helpers::extract_ip(headers),
+                    ip,
                     crate::handlers::admin_helpers::extract_user_agent(headers),
                     None,
                     None,
@@ -2913,7 +3152,7 @@ async fn token_inner(
                         "client_id": client_id,
                         "scope": &result.scope,
                     })),
-                    crate::handlers::admin_helpers::extract_ip(headers),
+                    ip,
                     crate::handlers::admin_helpers::extract_user_agent(headers),
                     None,
                     None,
@@ -3000,7 +3239,7 @@ async fn token_inner(
                             sender_constraint.as_ref(),
                         ),
                     })),
-                    crate::handlers::admin_helpers::extract_ip(headers),
+                    ip,
                     crate::handlers::admin_helpers::extract_user_agent(headers),
                     None,
                     None,
@@ -3057,7 +3296,7 @@ async fn token_inner(
                             "client_id": client_id,
                             "scope": &response.scope,
                         })),
-                        extract_ip(headers),
+                        ip,
                         extract_user_agent(headers),
                         None,
                         None,
@@ -3082,7 +3321,7 @@ async fn token_inner(
                         None,
                         "sa.auth_failed".to_string(),
                         Some(serde_json::json!({ "client_id": client_id })),
-                        extract_ip(headers),
+                        ip,
                         extract_user_agent(headers),
                         None,
                         None,
@@ -3100,8 +3339,27 @@ async fn token_inner(
 ///
 /// OpenID Connect UserInfo Endpoint. Returns claims about the authenticated user.
 /// Includes roles/groups/permissions if the token's scope includes those scopes.
-pub async fn userinfo(
-    State(state): State<AppState>,
+pub async fn userinfo(State(state): State<AppState>, request: Request) -> AppResult<Response> {
+    let (mut parts, _) = request.into_parts();
+    if let Some(value) = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+        && let Some((scheme, token)) = value.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
+        && browser_sso_provider::is_userinfo_token(token)
+    {
+        let subject = browser_sso_provider::subject(&state, token).await?;
+        return Ok(crate::mw::browser_cookies::private_response(
+            Json(serde_json::json!({"sub": subject})).into_response(),
+        ));
+    }
+    let auth_user = AuthUser::from_request_parts(&mut parts, &state).await?;
+    Ok(ordinary_userinfo(state, auth_user).await?.into_response())
+}
+
+async fn ordinary_userinfo(
+    state: AppState,
     auth_user: AuthUser,
 ) -> AppResult<Json<UserinfoResponse>> {
     let user_id_str = auth_user.user_id.to_string();
@@ -3586,6 +3844,7 @@ pub async fn get_binding(
 /// `/oauth/revoke` (RFC 7009) remains the standards-track alternative.
 /// Mutation storage failures propagate. This endpoint is the REST-style alias.
 pub async fn delete_binding(
+    AuditIp(ip): AuditIp,
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(raw_binding_id): axum::extract::Path<String>,
@@ -3617,7 +3876,7 @@ pub async fn delete_binding(
         &client_id,
         &raw_binding_id,
         "client_revoked",
-        crate::handlers::admin_helpers::extract_ip(&headers).as_deref(),
+        ip.as_deref(),
         crate::handlers::admin_helpers::extract_user_agent(&headers).as_deref(),
     )
     .await?;
@@ -3630,6 +3889,7 @@ pub async fn delete_binding(
 /// RFC 7009 Token Revocation. Authenticates the calling client before
 /// revoking the token. Unknown/revoked tokens return 200; broker-binding mutation failures propagate.
 pub async fn revoke(
+    AuditIp(ip): AuditIp,
     State(state): State<AppState>,
     headers: HeaderMap,
     Form(body): Form<RevokeRequest>,
@@ -3673,7 +3933,7 @@ pub async fn revoke(
             &caller_client_id,
             &body.token,
             "client_revoked",
-            crate::handlers::admin_helpers::extract_ip(&headers).as_deref(),
+            ip.as_deref(),
             crate::handlers::admin_helpers::extract_user_agent(&headers).as_deref(),
         )
         .await?;
@@ -4328,7 +4588,7 @@ mod tests {
                     "client_id": client_id, "subject_token": subject,
                     "subject_token_type": "urn:ietf:params:oauth:token-type:id_token", "provider": "google"
                 })).unwrap();
-                let response = token_inner(&state, &tele, &HeaderMap::new(), request()).await.unwrap().0;
+                let response = token_inner(None,&state, &tele, &HeaderMap::new(), request()).await.unwrap().0;
                 assert!(!response.access_token.is_empty());
                 let event = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv()).await.unwrap().unwrap();
                 assert_eq!(event["event"], "auth.token_exchanged");
@@ -4353,7 +4613,7 @@ mod tests {
                 assert_eq!(data.get_str("mfa").unwrap(), if mfa {"skipped_mobile_rollout"} else {"not_required"});
                 assert!(data.get_str("session_id").is_ok());
                 // The same successful exchange cannot bypass pre-auth narrowing.
-                let pre_auth = token_inner(&state, &TelemetryContext::pre_auth(&HeaderMap::new()), &HeaderMap::new(), request()).await.unwrap().0;
+                let pre_auth = token_inner(None,&state, &TelemetryContext::pre_auth(&HeaderMap::new()), &HeaderMap::new(), request()).await.unwrap().0;
                 assert!(!pre_auth.access_token.is_empty());
                 assert!(tokio::time::timeout(std::time::Duration::from_millis(50), received.recv()).await.is_err());
             }
@@ -5924,6 +6184,7 @@ mod tests {
             }))
             .unwrap();
             token(
+                AuditIp(None),
                 State(self.state.clone()),
                 TelemetryContext::default(),
                 headers,
@@ -6073,6 +6334,7 @@ mod tests {
         insert_authorization_code(&db, code, client_id, &user_id, &scope).await;
 
         let Json(response) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6125,6 +6387,7 @@ mod tests {
         assert_eq!(refresh_count, 2);
 
         let Json(refreshed) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6155,6 +6418,7 @@ mod tests {
             .expect("rotated refresh_token returned");
 
         let Json(refreshed_again) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6183,6 +6447,7 @@ mod tests {
         assert!(refreshed_again.refresh_token.is_some());
 
         let Json(binding_exchange) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6343,6 +6608,7 @@ mod tests {
             .expect("authorization code");
 
         let Json(code_exchange) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6374,6 +6640,7 @@ mod tests {
         let binding_id = code_exchange.binding_id.expect("new binding id");
 
         let Json(binding_exchange) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6433,6 +6700,7 @@ mod tests {
         insert_authorization_code(&db, code, client_id, &user_id, &scope).await;
 
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6502,6 +6770,7 @@ mod tests {
         headers.insert("dpop", proof.parse().expect("dpop header value"));
 
         let Json(response) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &headers,
@@ -6612,6 +6881,7 @@ mod tests {
         .await;
 
         let Json(response) = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6685,6 +6955,7 @@ mod tests {
         .await;
 
         let status = delete_binding(
+            AuditIp(None),
             State(state.clone()),
             HeaderMap::new(),
             Path(raw_binding_id.clone()),
@@ -6698,6 +6969,7 @@ mod tests {
         assert!(load_binding(&db, &raw_binding_id).await.revoked);
 
         let wrong_client_status = delete_binding(
+            AuditIp(None),
             State(state),
             HeaderMap::new(),
             Path(other_raw_binding_id.clone()),
@@ -6808,12 +7080,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authorization_code_grant_reports_invalid_codes_as_invalid_grant() {
+        let db = connect_test_database("oauth_code_grant_errors")
+            .await
+            .expect("MongoDB required for OAuth token handler tests");
+        let state = test_app_state(db.clone());
+        let client_id = Uuid::new_v4().to_string();
+        insert_public_client(&db, &client_id, "openid").await;
+        let now = Utc::now();
+        for (code, used, expires_at, issuing_client) in [
+            (
+                "expired-code",
+                false,
+                now - Duration::minutes(1),
+                client_id.as_str(),
+            ),
+            (
+                "replayed-code",
+                true,
+                now + Duration::minutes(5),
+                client_id.as_str(),
+            ),
+            (
+                "other-client-code",
+                false,
+                now + Duration::minutes(5),
+                "other-client",
+            ),
+        ] {
+            db.collection::<AuthorizationCode>(AUTH_CODES)
+                .insert_one(AuthorizationCode {
+                    protected_consent: None,
+                    incremental_consent: None,
+                    id: Uuid::new_v4().to_string(),
+                    code_hash: crate::crypto::token::hash_token(code),
+                    client_id: issuing_client.to_string(),
+                    user_id: Uuid::new_v4().to_string(),
+                    redirect_uri: "https://app.example/callback".to_string(),
+                    scope: "openid".to_string(),
+                    code_challenge: None,
+                    code_challenge_method: None,
+                    nonce: None,
+                    external_subject: None,
+                    binding_grant_id: None,
+                    resource_uris: Vec::new(),
+                    allowed_service_ids: Vec::new(),
+                    allow_all_services: false,
+                    expires_at,
+                    used,
+                    created_at: now - Duration::minutes(10),
+                })
+                .await
+                .expect("insert invalid authorization code fixture");
+        }
+
+        for (code, expected_error) in [
+            (Some("unknown-code"), "invalid_grant"),
+            (Some("expired-code"), "invalid_grant"),
+            (Some("replayed-code"), "invalid_grant"),
+            (Some("other-client-code"), "invalid_grant"),
+            (None, "invalid_request"),
+        ] {
+            let request = serde_json::from_value::<TokenRequest>(serde_json::json!({
+                "grant_type": "authorization_code",
+                "client_id": client_id,
+                "redirect_uri": "https://app.example/callback",
+                "code": code,
+            }))
+            .expect("parse token request");
+            let response = token(
+                AuditIp(None),
+                State(state.clone()),
+                TelemetryContext::default(),
+                HeaderMap::new(),
+                Form(request),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .expect("read token error response");
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("token error response is JSON");
+            assert_eq!(body["error"], expected_error);
+        }
+    }
+
+    #[tokio::test]
     async fn token_inner_rejects_missing_code_for_authorization_code() {
         let Some(db) = connect_test_database("oauth_ext_missing_code").await else {
             return;
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6848,6 +7208,7 @@ mod tests {
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -6904,6 +7265,7 @@ mod tests {
         let mut request = refresh_grant_request(refresh_token);
         request.client_id = Some(client_id.into());
         let response = token(
+            AuditIp(None),
             State(state.clone()),
             TelemetryContext::default(),
             HeaderMap::new(),
@@ -7073,7 +7435,7 @@ mod tests {
             request.client_id = Some(client.into());
             request.client_secret = secret.map(|s| Zeroizing::new(s.to_owned()));
             assert!(matches!(
-                Box::pin(token_inner(&state, &tele, &headers, request)).await,
+                Box::pin(token_inner(None, &state, &tele, &headers, request)).await,
                 Err(AppError::AuthenticationFailed(_))
             ));
         }
@@ -7092,7 +7454,7 @@ mod tests {
                 request.client_secret = Some("test-secret".to_owned().into());
             }
             assert!(matches!(
-                Box::pin(token_inner(&state, &tele, &headers, request)).await,
+                Box::pin(token_inner(None, &state, &tele, &headers, request)).await,
                 Err(AppError::ExternalTokenInvalid(_))
             ));
         }
@@ -7172,7 +7534,7 @@ mod tests {
                             }
                             _ => {}
                         }
-                        let tokens = Box::pin(token_inner(&state, &tele, &headers, request))
+                        let tokens = Box::pin(token_inner(None, &state, &tele, &headers, request))
                             .await
                             .unwrap();
                         refresh = tokens.0.refresh_token.unwrap();
@@ -7204,6 +7566,7 @@ mod tests {
             .unwrap();
             let headers = HeaderMap::new();
             let missing = Box::pin(token_inner(
+                None,
                 &state,
                 &tele,
                 &headers,
@@ -7214,7 +7577,7 @@ mod tests {
             let mut wrong = refresh_grant_request(&refresh);
             wrong.client_id = Some("untrusted-input".into());
             assert!(matches!(
-                Box::pin(token_inner(&state, &tele, &headers, wrong)).await,
+                Box::pin(token_inner(None, &state, &tele, &headers, wrong)).await,
                 Err(AppError::ExternalTokenInvalid(_))
             ));
             let mut valid = refresh_grant_request(&refresh);
@@ -7222,7 +7585,7 @@ mod tests {
             if kind == "confidential" {
                 valid.client_secret = Some("configured-secret".to_owned().into());
             }
-            let renewed = Box::pin(token_inner(&state, &tele, &headers, valid))
+            let renewed = Box::pin(token_inner(None, &state, &tele, &headers, valid))
                 .await
                 .unwrap();
             assert!(renewed.0.refresh_token.is_some());
@@ -7274,7 +7637,7 @@ mod tests {
         let renew = || {
             let mut request = refresh_grant_request(&issued.refresh_token);
             request.client_id = Some(client.into());
-            token_inner(&state, &tele, &headers, request)
+            token_inner(None, &state, &tele, &headers, request)
         };
         let (first, second) = tokio::join!(Box::pin(renew()), Box::pin(renew()));
         let successor = first.unwrap().0.refresh_token.unwrap();
@@ -7323,7 +7686,7 @@ mod tests {
         ] {
             let mut request = refresh_grant_request(&refresh);
             request.client_id = supplied_id.map(str::to_owned);
-            let outcome = Box::pin(token_inner(&state, &tele, &headers, request)).await;
+            let outcome = Box::pin(token_inner(None, &state, &tele, &headers, request)).await;
             assert!(
                 matches!(outcome, Err(ref error) if error.oauth_error_code() == expected_error)
             );
@@ -7348,7 +7711,7 @@ mod tests {
         let mut request = refresh_grant_request(&refresh);
         request.client_id = Some(client.into());
         assert!(matches!(
-            Box::pin(token_inner(&state, &tele, &headers, request)).await,
+            Box::pin(token_inner(None, &state, &tele, &headers, request)).await,
             Err(AppError::ExternalTokenInvalid(_))
         ));
         assert!(
@@ -7397,6 +7760,7 @@ mod tests {
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -7540,6 +7904,7 @@ mod tests {
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -7574,6 +7939,7 @@ mod tests {
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -7608,6 +7974,7 @@ mod tests {
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),
@@ -7644,6 +8011,7 @@ mod tests {
         };
         let state = test_app_state(db);
         let err = token_inner(
+            None,
             &state,
             &TelemetryContext::default(),
             &HeaderMap::new(),

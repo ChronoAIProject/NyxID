@@ -384,7 +384,7 @@ fn for_code(code: &str, facts: &HealthFacts<'_>, outbound: bool) -> Option<Recom
 
 fn telegram_group_advice(outcome: &ChannelInboundOutcome) -> Option<Recommendation> {
     let (action, text) = match outcome.code.as_str() {
-        "telegram_group_route_outside_source" => (
+        super::channel_routing_service::TELEGRAM_OUTSIDE_SOURCE => (
             "verify",
             "The selected route uses the gateway key, but the connected NyxBot only receives its registered route. Check the destination of this group’s route in Conversation Routes.",
         ),

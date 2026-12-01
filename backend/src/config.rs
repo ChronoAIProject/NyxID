@@ -1,3 +1,4 @@
+pub mod browser_sso;
 pub mod domain_aliases;
 pub mod mobile_app_links;
 
@@ -343,6 +344,8 @@ pub struct AppConfig {
     pub domain_aliases: domain_aliases::DomainAliases,
     /// Frontend URL for CORS and redirects (e.g. https://nyxid.dev)
     pub frontend_url: String,
+    /// Digest of the operator credential for initial administrator setup.
+    pub admin_setup_secret_hash: Option<String>,
     /// Eight-character public codes; false retains the old v2 marker for rollout rollback.
     pub auth_device_eight_char_codes: bool,
     /// Opt-in request-bound read identity proofs for registered resource servers.
@@ -442,6 +445,8 @@ pub struct AppConfig {
     pub rate_limit_per_second: u64,
     /// Max burst size for rate limiter
     pub rate_limit_burst: u32,
+    /// CMA coverage epoch for newly issued Sandbox creation keys.
+    pub cma_creation_outcome_epoch: Option<String>,
     /// Sustained per-user request rate for platform-credentialed services.
     /// Zero disables this limiter.
     pub platform_service_rate_limit_per_second: u32,
@@ -519,6 +524,7 @@ pub struct AppConfig {
     /// When set, cookies include `Domain=<value>` so they are shared across
     /// subdomains. Leave unset for single-domain / localhost development.
     pub cookie_domain: Option<String>,
+    pub browser_sso: browser_sso::BrowserSso,
 
     /// Telegram Bot API token for sending approval notifications.
     pub telegram_bot_token: Option<String>,
@@ -661,6 +667,9 @@ pub struct AppConfig {
     // Proxy streaming
     /// Maximum request body size for proxy routes in bytes (default: 100 MB)
     pub proxy_max_body_size: usize,
+    /// Only acknowledges drain of older, unreleased archive draft writers.
+    /// An empty/new ledger requires no acknowledgement.
+    pub zoho_lark_transfer_prerelease_drained: bool,
     /// Maximum request body size for LLM gateway routes in bytes (default: 10 MiB)
     pub llm_max_body_size: usize,
     /// Idle timeout for proxy streaming responses in seconds (default: 60).
@@ -747,6 +756,7 @@ pub struct AppConfig {
     pub billing_allocations_enabled: bool,
     /// Lago API URL for later phases. Empty means no Lago sink configured.
     pub lago_api_url: Option<String>,
+    pub lago_wallet_transfer_v1: bool,
     /// Lago API key for later phases. Redacted from Debug.
     pub lago_api_key: Option<String>,
     /// Default Lago plan code used when provisioning an owner subscription.
@@ -1358,6 +1368,10 @@ impl AppConfig {
             crash_reporting: CrashReportingConfig::load(|key| env::var(key))
                 .unwrap_or_else(|message| panic!("{message}")),
             resource_request_proof_enabled: parse_bool_env("NYXID_RESOURCE_REQUEST_PROOF_ENABLED", false),
+            admin_setup_secret_hash: env::var("NYXID_ADMIN_SETUP_SECRET").ok()
+                .map(zeroize::Zeroizing::new)
+                .filter(|secret| !secret.trim().is_empty())
+                .map(|secret| crate::crypto::token::hash_token(&secret)),
             auth_device_eight_char_codes: env::var("AUTH_DEVICE_EIGHT_CHAR_CODES")
                 .map(|v| v.parse::<bool>().expect("AUTH_DEVICE_EIGHT_CHAR_CODES must be true or false"))
                 .unwrap_or(true),
@@ -1369,7 +1383,9 @@ impl AppConfig {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(3001),
             frontend_url: env::var("FRONTEND_URL")
-                .unwrap_or_else(|_| "http://localhost:3000".to_string()),
+                .unwrap_or_else(|_| "http://localhost:3000".to_string())
+                .trim_end_matches('/')
+                .to_owned(),
             cors_allowed_origins: env::var("CORS_ALLOWED_ORIGINS")
                 .unwrap_or_default()
                 .split(',')
@@ -1469,6 +1485,7 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
+            cma_creation_outcome_epoch: env::var("CMA_CREATION_OUTCOME_EPOCH").ok().filter(|value| !value.is_empty()),
             // Default 0 = disabled. Enabling a per-user cap on a shared platform
             // credential is a deliberate operator decision made after observing real
             // traffic; defaulting it on would throttle existing callers at deploy.
@@ -1528,6 +1545,7 @@ impl AppConfig {
                 .filter(|s| !s.is_empty()),
             share_analytics: parse_bool_env("NYXID_SHARE_ANALYTICS", false),
 
+            browser_sso: browser_sso::BrowserSso::from_env(),
             cookie_domain: env::var("COOKIE_DOMAIN").ok().filter(|s| !s.is_empty()),
 
             telegram_bot_token: env::var("TELEGRAM_BOT_TOKEN")
@@ -1710,6 +1728,10 @@ impl AppConfig {
                 .ok()
                 .map(|v| v != "false" && v != "0")
                 .unwrap_or(true),
+            zoho_lark_transfer_prerelease_drained: parse_bool_env(
+                "ZOHO_LARK_TRANSFER_PRERELEASE_DRAINED",
+                false,
+            ),
             proxy_max_body_size: env::var("PROXY_MAX_BODY_SIZE")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1839,6 +1861,7 @@ impl AppConfig {
                 .unwrap_or(crate::services::cloud_response_cache::DEFAULT_MAX_ENTRIES),
             billing_enabled: parse_bool_env("BILLING_ENABLED", false),
             billing_allocations_enabled: parse_bool_env("BILLING_ALLOCATIONS_ENABLED", false),
+            lago_wallet_transfer_v1: env::var("LAGO_WALLET_TRANSFER_CAPABILITY").is_ok_and(|value| value == "v1"),
             lago_api_url: env::var("LAGO_API_URL")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -2321,6 +2344,7 @@ mod tests {
             crash_reporting: CrashReportingConfig::default(),
             port: 3001,
             shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+            admin_setup_secret_hash: None,
             auth_device_eight_char_codes: true,
             resource_request_proof_enabled: false,
             base_url: base_url.to_string(),
@@ -2364,6 +2388,7 @@ mod tests {
             contextual_record_writes: true,
             rate_limit_per_second: 10,
             rate_limit_burst: 30,
+            cma_creation_outcome_epoch: None,
             platform_service_rate_limit_per_second: 2,
             platform_service_rate_limit_burst: 10,
             trusted_proxy_ips: vec![],
@@ -2382,6 +2407,7 @@ mod tests {
             telemetry_host: None,
             share_analytics: false,
             cookie_domain: None,
+            browser_sso: Default::default(),
             telegram_bot_token: None,
             telegram_webhook_secret: None,
             telegram_webhook_url: None,
@@ -2437,6 +2463,7 @@ mod tests {
             node_max_ws_connections: 100,
             node_max_stream_duration_secs: 300,
             node_hmac_signing_enabled: true,
+            zoho_lark_transfer_prerelease_drained: false,
             proxy_max_body_size: 100 * 1024 * 1024,
             llm_max_body_size: 10 * 1024 * 1024,
             proxy_stream_idle_timeout_secs: 60,
@@ -2475,6 +2502,7 @@ mod tests {
             billing_enabled: false,
             billing_allocations_enabled: false,
             lago_api_url: None,
+            lago_wallet_transfer_v1: false,
             lago_api_key: None,
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,

@@ -6,11 +6,14 @@ import { useConsentStore } from "@/stores/consent-store";
 import { initTelemetry, capture, identify } from "@/lib/telemetry";
 import { installCrashReporting, crashRootOptions } from "@/lib/crash-reporting/install";
 import { subscribeCrashPermission } from "@/lib/crash-reporting/permission-refresh";
+import { discardUnrelatedSkillSetup, pendingSkillSetupLanding } from "@/lib/assistant/skill-template-handoff";
 import { parsePublicPath, publishedRoute } from "./publication";
 import type { publicRouter } from "./router";
 export async function startPublicSession(
   router: ReturnType<typeof publicRouter>,
 ) {
+  const initialHref = window.location.href;
+  let checkedInitialReturn = false;
   installCrashReporting();
   const queryClient = new QueryClient();
   subscribeCrashPermission(queryClient);
@@ -33,11 +36,19 @@ export async function startPublicSession(
   updateDocs();
   useAuthStore.subscribe(updateDocs);
   const redirectHome = () => {
-    if (
-      useAuthStore.getState().isAuthenticated &&
-      ["/", "/zh"].includes(window.location.pathname)
-    )
-      window.location.replace("/assistant");
+    if (!useAuthStore.getState().isAuthenticated) return;
+    const initialReturn = !checkedInitialReturn && window.location.href === initialHref;
+    checkedInitialReturn = true;
+    const path = window.location.pathname;
+    if (["/", "/zh"].includes(path)) {
+      // Recover before crossing entries: /assistant's referrer will be this page.
+      const setup = initialReturn && !window.location.search && !window.location.hash
+        ? pendingSkillSetupLanding() : undefined;
+      if (!setup) discardUnrelatedSkillSetup(path, window.location.search);
+      window.location.replace(setup ? `/assistant?${new URLSearchParams({ ...setup })}` : "/assistant");
+    } else {
+      discardUnrelatedSkillSetup(path, window.location.search);
+    }
   };
   void useAuthStore
     .getState()

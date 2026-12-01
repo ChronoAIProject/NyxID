@@ -6,7 +6,7 @@ description: Install the nyxid CLI, authenticate, and wire an MCP-capable AI cli
 This page gets an AI agent connected to NyxID. By the end you will have the `nyxid` CLI installed, your account authenticated, and at least one MCP-capable client (Claude Code, Cursor, or Codex) pointed at your NyxID MCP endpoint.
 
 :::note
-If this is your first time ever adding a service, consider completing the Web UI flow first so you have at least one working connection before wiring up MCP. See the web console at `https://nyx.chrono-ai.fun`.
+If this is your first time ever adding a service, consider completing the Web UI flow first so you have at least one working connection before wiring up MCP. See the web console at `https://nyxid.ai`.
 :::
 
 :::warning Two identities, never confuse them
@@ -45,7 +45,7 @@ Log in once. The `--base-url` is saved to `~/.nyxid/base_url`; all subsequent co
 
 ```bash
 # Hosted deployment
-nyxid login --base-url https://nyx-api.chrono-ai.fun
+nyxid login --base-url https://api.nyxid.ai
 
 # Self-hosted
 nyxid login --base-url http://localhost:3001
@@ -54,7 +54,7 @@ nyxid login --base-url http://localhost:3001
 For headless environments (SSH, container, WSL with no `$DISPLAY`), `nyxid login` auto-falls back to the **device-code flow**. You can also force it explicitly:
 
 ```bash
-nyxid login --device --base-url https://nyx-api.chrono-ai.fun
+nyxid login --device --base-url https://api.nyxid.ai
 ```
 
 The CLI prints a one-time code and a URL; open the URL on any signed-in browser (phone, another machine), paste the code, review the requester IP and time, then approve or reject. Approval completes the CLI login; rejection stops it immediately.
@@ -96,7 +96,7 @@ NyxID's MCP endpoint lives at `<BASE_URL>/mcp`. Pick your client:
 ### Claude Code
 
 ```bash
-claude mcp add --transport http --scope user nyxid https://nyx-api.chrono-ai.fun/mcp
+claude mcp add --transport http --scope user nyxid https://api.nyxid.ai/mcp
 ```
 
 `--scope user` stores the config at user scope so authentication is not directory-dependent. On the next `claude` launch, a browser tab opens for OAuth login. Authentication ties the MCP session to your NyxID account.
@@ -108,7 +108,7 @@ Alternatively, edit `~/.claude/settings.json` directly:
   "mcpServers": {
     "nyxid": {
       "type": "http",
-      "url": "https://nyx-api.chrono-ai.fun/mcp"
+      "url": "https://api.nyxid.ai/mcp"
     }
   }
 }
@@ -116,7 +116,7 @@ Alternatively, edit `~/.claude/settings.json` directly:
 
 ### Cursor
 
-In the web console at `https://nyx.chrono-ai.fun`, go to **Settings → MCP** and click **Install to Cursor**.
+In the web console at `https://nyxid.ai`, go to **Settings → MCP** and click **Install to Cursor**.
 
 Or create `.cursor/mcp.json` in your project root:
 
@@ -124,7 +124,7 @@ Or create `.cursor/mcp.json` in your project root:
 {
   "mcpServers": {
     "nyxid": {
-      "url": "https://nyx-api.chrono-ai.fun/mcp"
+      "url": "https://api.nyxid.ai/mcp"
     }
   }
 }
@@ -135,14 +135,14 @@ Restart Cursor. Authenticate via browser when prompted.
 ### Codex
 
 ```bash
-codex mcp add nyxid --url https://nyx-api.chrono-ai.fun/mcp
+codex mcp add nyxid --url https://api.nyxid.ai/mcp
 ```
 
 Or edit `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.nyxid]
-url = "https://nyx-api.chrono-ai.fun/mcp"
+url = "https://api.nyxid.ai/mcp"
 ```
 
 ### Generate the config automatically

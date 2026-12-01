@@ -60,6 +60,7 @@ async fn exercise_member_pages(kind: BillingTargetKind) {
     let mut schedule = create_schedule(
         &db,
         CreateScheduleInput {
+            allow_org_transfer: false,
             amount: None,
             service_limits: Vec::new(),
             request_id: None,
@@ -128,6 +129,7 @@ async fn exercise_member_pages(kind: BillingTargetKind) {
         &db,
         &schedule.id,
         UpdateScheduleInput {
+            allow_org_transfer: None,
             target_kind: Some(BillingTargetKind::SelectedUsers),
             target_user_ids: Some(vec!["org-a".into()]),
             ..Default::default()
@@ -172,6 +174,7 @@ async fn exercise_member_pages(kind: BillingTargetKind) {
             &db,
             &schedule.id,
             UpdateScheduleInput {
+                allow_org_transfer: None,
                 target_kind: Some(kind),
                 ..Default::default()
             }
@@ -183,6 +186,7 @@ async fn exercise_member_pages(kind: BillingTargetKind) {
         &db,
         &schedule.id,
         UpdateScheduleInput {
+            allow_org_transfer: None,
             target_kind: Some(kind),
             target_org_ids: Some(period.target_org_ids.clone()),
             target_group_ids: Some(period.target_group_ids.clone()),
@@ -263,6 +267,7 @@ async fn selected_schedule_creation_validates_users_in_one_query() {
     let schedule = create_schedule(
         &db,
         CreateScheduleInput {
+            allow_org_transfer: false,
             amount: None,
             service_limits: Vec::new(),
             request_id: None,

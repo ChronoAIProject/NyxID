@@ -221,6 +221,7 @@ pub enum WebTerminalChunk {
 }
 
 pub(crate) enum NodeProxyOutcome {
+    DestinationMismatch,
     Response(ProxyResponseType),
     RetryableFailure {
         message: String,
@@ -377,6 +378,24 @@ pub struct NodeRequestSignature {
     pub timestamp: String,
     pub nonce: String,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination_signature: Option<String>,
+}
+
+fn select_destination_signature(
+    mut prepared: Option<NodeRequestSignature>,
+    required: bool,
+) -> Result<Option<NodeRequestSignature>, NodeProxyFailure> {
+    if required {
+        let error = || {
+            NodeProxyFailure::before_dispatch(AppError::Forbidden(
+                "Destination signature required by node".into(),
+            ))
+        };
+        let signed = prepared.as_mut().ok_or_else(error)?;
+        signed.signature = signed.destination_signature.take().ok_or_else(error)?;
+    }
+    Ok(prepared)
 }
 
 impl fmt::Debug for NodeRequestSignature {
@@ -399,6 +418,7 @@ pub(crate) enum NodeOutboundMessage {
 
 /// Handle for sending messages to a connected node.
 struct NodeConnection {
+    destination_binding_v1: bool,
     desktop_streams: DashMap<String, tokio::sync::broadcast::Sender<Arc<Vec<u8>>>>,
     /// UUID for this exact WebSocket. It fences a reconnect handled by the
     /// same process from teardown performed by the older reader task.
@@ -676,6 +696,8 @@ struct WsSshExecCancel {
 
 #[derive(Debug, Serialize)]
 struct WsSshNodeExecOpen {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature_version: Option<u8>,
     #[serde(rename = "type")]
     msg_type: &'static str,
     request_id: String,
@@ -1256,6 +1278,7 @@ pub(crate) fn map_retryable_node_failure(message: String, reason: Option<&str>) 
 
 fn map_ssh_exec_result_error(message: String, code: Option<u32>, node_key: bool) -> AppError {
     match code {
+        Some(8014) => AppError::NodeCredentialDestinationMismatch,
         Some(1011) => AppError::SshNodeKeyMissing(message),
         Some(1012) => AppError::SshHostKeyMismatch(message),
         Some(1013) => AppError::SshNodeExecChannelClosed(message),
@@ -1320,6 +1343,16 @@ pub fn compute_http_v2_signature(
     nonce: &str,
     request: &NodeProxyRequest,
 ) -> String {
+    compute_http_destination_signature(secret, timestamp, nonce, request, "nyxid-node-http.v2")
+}
+
+fn compute_http_destination_signature(
+    secret: &[u8],
+    timestamp: &str,
+    nonce: &str,
+    request: &NodeProxyRequest,
+    domain: &str,
+) -> String {
     use base64::Engine;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
@@ -1331,7 +1364,7 @@ pub fn compute_http_v2_signature(
             .unwrap_or_default(),
     );
     let message = crate::crypto::secret_json::to_secret_string(&[
-        "nyxid-node-http.v2",
+        domain,
         timestamp,
         nonce,
         &request.service_id,
@@ -1366,6 +1399,15 @@ pub fn sign_proxy_request(secret: &[u8], request: &NodeProxyRequest) -> NodeRequ
         )
     };
     NodeRequestSignature {
+        destination_signature: request.target_id.is_none().then(|| {
+            compute_http_destination_signature(
+                secret,
+                &timestamp,
+                &nonce,
+                request,
+                "nyxid-node-http.v3",
+            )
+        }),
         timestamp,
         nonce,
         signature,
@@ -1411,6 +1453,7 @@ pub fn sign_ssh_tunnel_request(
         request.port,
     );
     NodeRequestSignature {
+        destination_signature: None,
         timestamp,
         nonce,
         signature,
@@ -1474,6 +1517,7 @@ pub fn sign_ssh_exec_request(secret: &[u8], request: &NodeSshExecRequest) -> Nod
         },
     );
     NodeRequestSignature {
+        destination_signature: None,
         timestamp,
         nonce,
         signature,
@@ -1521,6 +1565,7 @@ pub fn sign_ssh_node_exec_request(
     secret: &[u8],
     request: &NodeSshNodeKeyExecRequest,
 ) -> NodeRequestSignature {
+    use hmac::Mac;
     let timestamp = chrono::Utc::now().to_rfc3339();
     let nonce = uuid::Uuid::new_v4().to_string();
     let signature = compute_ssh_node_exec_hmac_signature(
@@ -1536,6 +1581,16 @@ pub fn sign_ssh_node_exec_request(
         },
     );
     NodeRequestSignature {
+        destination_signature: Some(hex::encode(
+            nyxid_machine::signing::ssh_destination_mac(
+                secret,
+                &signature,
+                request.target_host.as_deref(),
+                request.target_port,
+            )
+            .finalize()
+            .into_bytes(),
+        )),
         timestamp,
         nonce,
         signature,
@@ -1614,6 +1669,7 @@ pub fn sign_web_terminal_request(
         },
     );
     NodeRequestSignature {
+        destination_signature: None,
         timestamp,
         nonce,
         signature,
@@ -1732,11 +1788,22 @@ impl NodeWsManager {
             .0
     }
 
+    #[cfg(test)]
     pub(crate) fn register_connection_with_id(
         &self,
         node_id: &str,
         connection_id: String,
         tx: mpsc::Sender<NodeOutboundMessage>,
+    ) -> NodeConnectionRegistration {
+        self.register_negotiated_connection(node_id, connection_id, tx, false)
+    }
+
+    pub(crate) fn register_negotiated_connection(
+        &self,
+        node_id: &str,
+        connection_id: String,
+        tx: mpsc::Sender<NodeOutboundMessage>,
+        destination_binding_v1: bool,
     ) -> NodeConnectionRegistration {
         let (close_tx, close_rx) = tokio::sync::watch::channel(None);
         let pending = Arc::new(DashMap::new());
@@ -1750,6 +1817,7 @@ impl NodeWsManager {
         let previous = self.connections.insert(
             node_id.to_string(),
             NodeConnection {
+                destination_binding_v1,
                 desktop_streams: DashMap::new(),
                 connection_id,
                 tx,
@@ -2030,6 +2098,26 @@ impl NodeWsManager {
         expected_connection_id: Option<&str>,
         _billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
     ) -> Result<ProxyResponseType, NodeProxyFailure> {
+        self.send_proxy_request_classified_prepared_guarded(
+            node_id,
+            request,
+            prepared_signature,
+            expected_connection_id,
+            _billing_egress_permit,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_proxy_request_classified_prepared_guarded(
+        &self,
+        node_id: &str,
+        request: NodeProxyRequest,
+        prepared_signature: Option<NodeRequestSignature>,
+        expected_connection_id: Option<&str>,
+        _billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
+        guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
+    ) -> Result<ProxyResponseType, NodeProxyFailure> {
         let mut operation = crate::turn_trace::Operation::start(
             crate::turn_trace::TurnContext::current(),
             crate::turn_trace::Stage::NodeHeaders,
@@ -2066,6 +2154,13 @@ impl NodeWsManager {
                     ));
                 }
             }
+            let bound = conn.destination_binding_v1 && request.target_id.is_none();
+            let signature_version = if bound {
+                Some(3)
+            } else {
+                request.target_id.as_ref().map(|_| 2)
+            };
+            let prepared_signature = select_destination_signature(prepared_signature, bound)?;
             let node_body_limit = conn
                 .capabilities
                 .lock()
@@ -2082,23 +2177,6 @@ impl NodeWsManager {
             }
             let request_id = request.request_id.clone();
             let dispatch_gate = conn.proxy_dispatch_gate.clone();
-            let _dispatch_guard = dispatch_gate.lock().map_err(|_| {
-                NodeProxyFailure::before_dispatch(AppError::Internal(
-                    "Node proxy dispatch gate is unavailable".to_string(),
-                ))
-            })?;
-            if self.take_proxy_cancellation(node_id, &request_id) {
-                return Err(NodeProxyFailure::before_dispatch(
-                    AppError::ClientDisconnected,
-                ));
-            }
-
-            // Create oneshot channel for response correlation. The response may be a
-            // complete payload or a live streaming receiver.
-            let (resp_tx, resp_rx) = oneshot::channel();
-            conn.pending
-                .insert(request_id.clone(), PendingRequest::Awaiting(resp_tx));
-
             // Build headers as JSON object
             let headers_map: serde_json::Map<String, serde_json::Value> = request
                 .headers
@@ -2123,7 +2201,7 @@ impl NodeWsManager {
 
             // Build WS message
             let ws_msg = WsProxyRequest {
-                signature_version: request.target_id.as_ref().map(|_| 2),
+                signature_version,
                 target_id: request.target_id,
                 msg_type: "proxy_request",
                 request_id: request_id.clone(),
@@ -2141,11 +2219,45 @@ impl NodeWsManager {
             };
 
             let msg_json = crate::crypto::secret_json::to_secret_string(&ws_msg).map_err(|e| {
-                conn.pending.remove(&request_id);
                 NodeProxyFailure::before_dispatch(AppError::Internal(format!(
                     "Failed to serialize proxy request: {e}"
                 )))
             })?;
+
+            // All request encoding/capability checks precede the fixed transfer's
+            // durable wire CAS. Never hold the synchronous cancellation lock
+            // across its database/authority awaits.
+            let connection_id = conn.connection_id.clone();
+            drop(conn);
+            #[cfg(test)]
+            tests::before_proxy_wire()
+                .await
+                .map_err(NodeProxyFailure::before_dispatch)?;
+            if let Some(guard) = guard {
+                guard
+                    .begin_zoho_lark_dispatch()
+                    .await
+                    .map_err(NodeProxyFailure::before_dispatch)?;
+            }
+            let conn = self
+                .connection_for(node_id, Some(&connection_id))
+                .map_err(NodeProxyFailure::before_dispatch)?;
+            let _dispatch_guard = dispatch_gate.lock().map_err(|_| {
+                NodeProxyFailure::before_dispatch(AppError::Internal(
+                    "Node dispatch gate unavailable".into(),
+                ))
+            })?;
+            if self.take_proxy_cancellation(node_id, &request_id) {
+                return Err(NodeProxyFailure::before_dispatch(
+                    AppError::ClientDisconnected,
+                ));
+            }
+
+            // Correlation and enqueue share the cancellation gate. No pending
+            // entry or transport cancellation guard exists across the await.
+            let (resp_tx, resp_rx) = oneshot::channel();
+            conn.pending
+                .insert(request_id.clone(), PendingRequest::Awaiting(resp_tx));
 
             // H4: Use try_send on bounded channel. If the channel is full, the node
             // is not keeping up (slow or malicious) — treat as offline.
@@ -2178,6 +2290,9 @@ impl NodeWsManager {
                     cancellation_guard.armed = false;
                     Ok(response)
                 }
+                Ok(Ok(NodeProxyOutcome::DestinationMismatch)) => Err(
+                    NodeProxyFailure::before_dispatch(AppError::NodeCredentialDestinationMismatch),
+                ),
                 Ok(Ok(NodeProxyOutcome::RetryableFailure { message, reason })) => {
                     let error = map_retryable_node_failure(message, reason.as_deref());
                     if matches!(error, AppError::NodeCredentialMissing(_)) {
@@ -2356,6 +2471,7 @@ impl NodeWsManager {
                 Ok(ProxyResponseType::Streaming(receiver.into()))
             }
             Ok(Ok(NodeProxyOutcome::Response(response))) => Ok(response),
+            Ok(Ok(NodeProxyOutcome::DestinationMismatch)) => Err(NodeProxyFailure::before_dispatch(AppError::NodeCredentialDestinationMismatch)),
             Ok(Ok(NodeProxyOutcome::RetryableFailure { message, reason })) => {
                 Err(NodeProxyFailure::after_dispatch(
                     map_retryable_node_failure(message, reason.as_deref()),
@@ -3318,7 +3434,9 @@ impl NodeWsManager {
         {
             match pending {
                 PendingRequest::Awaiting(sender) => {
-                    let outcome = if retryable {
+                    let outcome = if reason == Some("node_credential_destination_mismatch") {
+                        NodeProxyOutcome::DestinationMismatch
+                    } else if retryable {
                         NodeProxyOutcome::RetryableFailure {
                             message: error.to_string(),
                             reason: reason.map(str::to_string),
@@ -3705,6 +3823,8 @@ impl NodeWsManager {
         let conn = self
             .connection_for(node_id, expected_connection_id)
             .map_err(NodeProxyFailure::before_dispatch)?;
+        let bound = conn.destination_binding_v1;
+        let prepared_signature = select_destination_signature(prepared_signature, bound)?;
         let request_id = request.request_id.clone();
 
         let (resp_tx, resp_rx) = oneshot::channel();
@@ -3731,6 +3851,7 @@ impl NodeWsManager {
             .unwrap_or((None, None, None));
 
         let msg = crate::crypto::secret_json::to_secret_string(&WsSshNodeExecOpen {
+            signature_version: bound.then_some(2),
             msg_type: "ssh_node_exec_open",
             request_id: request.request_id,
             service_slug: request.service_slug,
@@ -4671,7 +4792,12 @@ impl NodeWsManager {
         {
             match pending {
                 PendingWsProxy::Awaiting(sender) => {
-                    let _ = sender.send(Err(AppError::WsProxyDownstream(error.to_string())));
+                    let refusal = if error == "node_credential_destination_mismatch" {
+                        AppError::NodeCredentialDestinationMismatch
+                    } else {
+                        AppError::WsProxyDownstream(error.to_string())
+                    };
+                    let _ = sender.send(Err(refusal));
                 }
                 PendingWsProxy::Active(tx) => {
                     let _ = tx.try_send(WsProxyFrame::Error(error.to_string()));
@@ -4727,6 +4853,7 @@ pub fn sign_ws_proxy_request(secret: &[u8], request: &NodeWsProxyRequest) -> Nod
         request.query.as_deref(),
     );
     NodeRequestSignature {
+        destination_signature: None,
         timestamp,
         nonce,
         signature,
@@ -4776,6 +4903,138 @@ mod tests {
         .expect("test billing route classification must be valid")
     }
 
+    tokio::task_local! {
+        static BEFORE_PROXY_WIRE: std::cell::RefCell<Option<futures::future::BoxFuture<'static, AppResult<()>>>>;
+    }
+    pub(super) async fn before_proxy_wire() -> AppResult<()> {
+        if let Some(hook) = BEFORE_PROXY_WIRE
+            .try_with(|slot| slot.borrow_mut().take())
+            .ok()
+            .flatten()
+        {
+            hook.await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pre_wire_refusal_drop_and_cancellation_do_not_cancel_or_close_shared_node() {
+        for outcome in ["refuse", "drop", "cancel"] {
+            let manager = NodeWsManager::new(5, 100);
+            let (tx, mut rx) = mpsc::channel(1);
+            manager.register_connection_with_id("node", "socket".into(), tx);
+            manager.record_capabilities(
+                "node",
+                &NodeCapabilitiesMsg {
+                    http_cancellation: true,
+                    ..Default::default()
+                },
+            );
+            let close = manager
+                .connections
+                .get("node")
+                .unwrap()
+                .close_tx
+                .subscribe();
+            manager
+                .connections
+                .get("node")
+                .unwrap()
+                .tx
+                .try_send(NodeOutboundMessage::Text("occupied".to_owned().into()))
+                .unwrap();
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (arrived, proceed) = (reached.clone(), release.clone());
+            let hook: futures::future::BoxFuture<'static, AppResult<()>> = Box::pin(async move {
+                arrived.notify_one();
+                if outcome == "refuse" {
+                    return Err(AppError::Forbidden("synthetic pre-wire refusal".into()));
+                }
+                proceed.notified().await;
+                Ok(())
+            });
+            let mut pending = Box::pin(BEFORE_PROXY_WIRE.scope(
+                std::cell::RefCell::new(Some(hook)),
+                manager.send_proxy_request_classified_prepared(
+                    "node",
+                    cancellation_request("never-sent"),
+                    None,
+                    Some("socket"),
+                    billing_egress_permit(crate::services::billing::BillingIngress::Proxy),
+                ),
+            ));
+            if outcome == "refuse" {
+                let failure = pending.await.err().expect("pre-wire refusal");
+                assert!(!failure.dispatched);
+            } else {
+                tokio::time::timeout(Duration::from_secs(1),async {
+                    tokio::select! { _ = reached.notified()=>{}, _ = &mut pending=>panic!("guard must wait") }
+                }).await.unwrap();
+                assert!(!manager.has_pending_proxy_request("node", "never-sent"));
+                if outcome == "cancel" {
+                    manager
+                        .cancel_proxy_request_if("node", "socket", "never-sent")
+                        .unwrap();
+                    release.notify_one();
+                    let failure = pending.await.err().expect("cancelled before enqueue");
+                    assert!(!failure.dispatched);
+                    assert!(matches!(failure.error, AppError::ClientDisconnected));
+                } else {
+                    drop(pending);
+                }
+            }
+            assert!(!manager.has_pending_proxy_request("node", "never-sent"));
+            assert!(
+                close.borrow().is_none(),
+                "a no-send refusal cannot close the shared connection"
+            );
+            let NodeOutboundMessage::Text(occupied) = rx.try_recv().unwrap() else {
+                panic!("sentinel")
+            };
+            assert_eq!(occupied.as_str(), "occupied");
+            assert!(
+                rx.try_recv().is_err(),
+                "neither request nor cancellation was queued"
+            );
+            assert!(manager.has_connection("node", "socket"));
+            // Ordinary traffic on the same socket still completes, without a
+            // cancellation frame or a connection lifecycle signal.
+            let ordinary = manager.send_proxy_request_classified_prepared(
+                "node",
+                cancellation_request("ordinary"),
+                None,
+                Some("socket"),
+                billing_egress_permit(crate::services::billing::BillingIngress::Proxy),
+            );
+            let respond = async {
+                let NodeOutboundMessage::Text(frame) = rx.recv().await.unwrap() else {
+                    panic!("ordinary request")
+                };
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(frame["type"], "proxy_request");
+                assert_eq!(frame["request_id"], "ordinary");
+                manager.deliver_proxy_response(
+                    "node",
+                    NodeProxyResponse {
+                        request_id: "ordinary".into(),
+                        status: 200,
+                        headers: vec![],
+                        body: b"synthetic".to_vec(),
+                    },
+                );
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(ordinary, respond)
+            })
+            .await
+            .unwrap();
+            assert!(result.is_ok());
+            assert!(rx.try_recv().is_err());
+            assert!(close.borrow().is_none());
+        }
+    }
+
     #[tokio::test]
     async fn pool_node_cancel_queue_failure_closes_only_capable_session() {
         for capable in [false, true] {
@@ -4821,6 +5080,61 @@ mod tests {
             query: None,
             headers: Vec::new().into(),
             body: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn destination_binding_negotiates_per_socket_and_surfaces_refusal() {
+        let key = uuid::Uuid::new_v4();
+        for bound in [false, true] {
+            let manager = NodeWsManager::new(5, 100);
+            let (tx, mut rx) = mpsc::channel(4);
+            manager.register_negotiated_connection("node", "socket".into(), tx, bound);
+            let request = cancellation_request("binding");
+            let send = manager.send_proxy_request_classified(
+                "node",
+                request.clone(),
+                Some(key.as_bytes()),
+                billing_egress_permit(crate::services::billing::BillingIngress::Proxy),
+            );
+            let receive = async {
+                let Some(NodeOutboundMessage::Text(frame)) = rx.recv().await else {
+                    panic!("expected proxy request")
+                };
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                let signature = frame["signature"].as_str().unwrap();
+                let verify = |message: &Value| {
+                    nyxid_node_proxy_test::verify_request_signature(
+                        message,
+                        &hex::encode(key.as_bytes()),
+                        signature,
+                    )
+                };
+                assert!(verify(&frame));
+                if bound {
+                    assert_eq!(frame["signature_version"], 3);
+                    for field in ["service_id", "service_slug", "base_url", "path", "query"] {
+                        let mut other = frame.clone();
+                        other[field] =
+                            format!("{}-changed", frame[field].as_str().unwrap_or_default()).into();
+                        assert!(!verify(&other), "{field}");
+                    }
+                } else {
+                    assert!(frame.get("signature_version").is_none());
+                }
+                manager.deliver_proxy_error(
+                    "node",
+                    "binding",
+                    "refused",
+                    403,
+                    false,
+                    Some("node_credential_destination_mismatch"),
+                );
+            };
+            let (result, ()) = tokio::join!(send, receive);
+            let error = result.err().unwrap();
+            assert!(!error.dispatched);
+            assert_eq!(error.error.error_code(), 8014);
         }
     }
 

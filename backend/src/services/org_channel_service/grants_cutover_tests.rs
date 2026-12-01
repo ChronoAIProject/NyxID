@@ -1222,6 +1222,7 @@ async fn applied_guest_grants_execute_workspace_sheets_read_and_append() {
         let append_resource = "/v4/spreadsheets/event/values/Questions%21A%3AH:append";
         let rules = [
             ApprovalRule {
+                api_key_ids: vec![],
                 mandatory_review: false,
                 methods: vec!["GET".into()],
                 resource_pattern: "*".into(),
@@ -1230,6 +1231,7 @@ async fn applied_guest_grants_execute_workspace_sheets_read_and_append() {
                 mode: ApprovalMode::PerRequest,
             },
             ApprovalRule {
+                api_key_ids: vec![],
                 mandatory_review: false,
                 methods: vec!["POST".into()],
                 resource_pattern: append_resource.into(),
@@ -1502,6 +1504,7 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
     use crate::models::service_approval_config::{
         ApprovalEffect, ApprovalMode, ApprovalRule, ApprovalVerb,
     };
+    use crate::services::credential_record_service as key_record;
     use crate::services::{
         approval_policy::GlobalApprovalMode, approval_service,
         assistant_agent_credential_service as credentials, destination_routing::tests as google,
@@ -1525,20 +1528,26 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
     assert_ne!(workspace_id, sheets_id);
     assert_ne!(workspace.api_key_id, sheets.api_key_id);
     let guest_token = "test-guest-sheets-token";
-    let encrypted = f
-        .org
-        .state
-        .encryption_keys
-        .encrypt(guest_token.as_bytes())
-        .await
-        .unwrap();
+    let keys = &f.org.state.encryption_keys;
+    let key_id = sheets.api_key_id.as_deref().unwrap();
+    let field = "access_token_encrypted";
+    let encrypted = key_record::encrypt(
+        keys,
+        crate::models::user_api_key::COLLECTION_NAME,
+        key_id,
+        &sheets.user_id,
+        field,
+        guest_token.as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut set = doc! {field: bson::Binary {
+        subtype: bson::spec::BinarySubtype::Generic, bytes: encrypted,
+    }};
+    let mut unset = Document::new();
+    key_record::mark_classic_update(&mut set, &mut unset, keys, field);
     db.collection::<Document>(crate::models::user_api_key::COLLECTION_NAME)
-        .update_one(
-            doc! {"_id": sheets.api_key_id.as_deref().unwrap()},
-            doc! {"$set": {"access_token_encrypted": bson::Binary {
-                subtype: bson::spec::BinarySubtype::Generic, bytes: encrypted,
-            }}},
-        )
+        .update_one(doc! {"_id": key_id}, doc! {"$set": set, "$unset": unset})
         .await
         .unwrap();
     team::set_grants(
@@ -1620,6 +1629,7 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
         Some(&ApprovalMode::PerRequest),
         Some(&[
             ApprovalRule {
+                api_key_ids: vec![],
                 mandatory_review: false,
                 methods: vec!["GET".into()],
                 resource_pattern: "*".into(),
@@ -1628,6 +1638,7 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
                 mode: ApprovalMode::PerRequest,
             },
             ApprovalRule {
+                api_key_ids: vec![],
                 mandatory_review: false,
                 methods: vec!["PUT".into()],
                 resource_pattern: owner_resource.into(),
@@ -1745,6 +1756,7 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
             Some(&ApprovalMode::PerRequest),
             Some(&[
                 ApprovalRule {
+                    api_key_ids: vec![],
                     mandatory_review: false,
                     methods: vec!["GET".into()],
                     resource_pattern: "*".into(),
@@ -1753,6 +1765,7 @@ async fn separate_sheets_catalog_allows_one_guest_append_and_preserves_workspace
                     mode: ApprovalMode::PerRequest,
                 },
                 ApprovalRule {
+                    api_key_ids: vec![],
                     mandatory_review: false,
                     methods: vec!["POST".into()],
                     resource_pattern: append.into(),
@@ -2011,6 +2024,7 @@ async fn workspace_booking_append_checks_the_connection_owners_policy_for_both_g
             Some(true),
             Some(&ApprovalMode::PerRequest),
             Some(&[ApprovalRule {
+                api_key_ids: vec![],
                 mandatory_review: false,
                 methods: vec!["POST".into()],
                 resource_pattern: resource.into(),

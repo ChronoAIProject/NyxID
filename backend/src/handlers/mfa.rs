@@ -13,11 +13,12 @@ use crate::AppState;
 use crate::errors::{AppError, AppResult};
 use crate::handlers::auth::{
     AuthClientMode, LoginResponse, apply_browser_session_cookies, build_cookie_with_same_site,
-    clear_cookie_with_same_site, extract_ip, extract_user_agent, resolve_auth_client_mode,
+    clear_cookie_with_same_site, extract_user_agent, resolve_auth_client_mode,
 };
 use crate::models::mfa_factor::{COLLECTION_NAME as MFA_FACTORS, MfaFactor};
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 use crate::mw::auth::AuthUser;
+use crate::mw::rate_limit::AuditIp;
 use crate::services::{audit_service, mfa_service, token_service};
 use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
 
@@ -51,8 +52,31 @@ pub(crate) fn clear_mfa_challenge_cookie(secure: bool, domain: Option<&str>) -> 
     )
 }
 
-fn challenge_cookie(headers: &HeaderMap) -> Option<String> {
-    super::social_auth::extract_cookie_value(headers, MFA_CHALLENGE_COOKIE)
+fn challenge_cookie<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a str> {
+    crate::mw::browser_cookies::read_cookie(
+        headers,
+        MFA_CHALLENGE_COOKIE,
+        state.config.browser_sso.isolated_cookies,
+    )
+}
+
+fn login_challenge_hash(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &MfaLoginVerifyRequest,
+    browser_mode: bool,
+) -> Option<String> {
+    let cookie = challenge_cookie(state, headers);
+    let explicit = body.mfa_token.as_deref().map(String::as_str);
+    let isolated_browser = state.config.browser_sso.isolated_cookies && browser_mode;
+    let token = if isolated_browser {
+        cookie
+    } else if state.config.browser_sso.isolated_cookies {
+        explicit
+    } else {
+        explicit.or(cookie)
+    };
+    token.map(|token| token_service::mfa_challenge_hash(token, isolated_browser))
 }
 
 #[derive(Serialize)]
@@ -233,15 +257,11 @@ pub async fn verify(
     headers: HeaderMap,
     Json(body): Json<MfaLoginVerifyRequest>,
 ) -> AppResult<(HeaderMap, Json<LoginResponse>)> {
-    let cookie_token = challenge_cookie(&headers);
-    let mfa_token = body
-        .mfa_token
-        .as_deref()
-        .map(String::as_str)
-        .or(cookie_token.as_deref())
-        .ok_or_else(|| AppError::AuthenticationFailed("MFA challenge is missing".into()))?;
+    let client_mode = resolve_auth_client_mode(&headers, body.client.as_deref());
+    let browser_mode = client_mode == AuthClientMode::BrowserSession;
     // Validate the MFA pending session via its token hash
-    let token_hash = crate::crypto::token::hash_token(mfa_token);
+    let token_hash = login_challenge_hash(&state, &headers, &body, browser_mode)
+        .ok_or_else(|| AppError::AuthenticationFailed("MFA challenge is missing".into()))?;
 
     let challenge = mfa_service::reserve_pending_challenge(&state.db, &token_hash).await?;
     let user_id = &challenge.session.user_id;
@@ -250,6 +270,17 @@ pub async fn verify(
         .mfa_method
         .clone()
         .unwrap_or_else(|| "password".to_string());
+
+    let mut federation = challenge.session.federation.clone();
+    if let Some(binding) = &mut federation {
+        if !browser_mode {
+            return Err(crate::services::browser_sso_provider::denied());
+        }
+        binding.checked_at =
+            crate::services::browser_sso_rp::assure_grant(&state, user_id, binding, true).await?;
+    } else if challenge_method == crate::services::browser_sso_rp::METHOD {
+        return Err(crate::services::browser_sso_provider::denied());
+    }
 
     // Challenge-phase product analytics is always denied, including failures.
     let tele_mfa = TelemetryContext::pre_auth(&headers);
@@ -301,24 +332,38 @@ pub async fn verify(
     let mut completion = factor.expect("verified factor");
 
     // Issue real session tokens
-    let ip = extract_ip(&headers, Some(peer));
+    let ip = AuditIp::resolve(&headers, Some(peer), &state.config.trusted_proxy_ips).0;
     let ua = extract_user_agent(&headers);
-    let client_mode = resolve_auth_client_mode(&headers, body.client.as_deref());
     let secure = state.config.use_secure_cookies();
     let domain = state.config.cookie_domain();
     let mut response_headers = HeaderMap::new();
 
     match client_mode {
         AuthClientMode::BrowserSession => {
-            let session_result = token_service::create_session_with_transaction_and_assurance(
-                &state.db,
-                user_id,
-                ip.as_deref(),
-                ua.as_deref(),
-                Some(&mut completion.transaction),
-                true,
-            )
-            .await;
+            let session_result = if let Some(binding) = &federation {
+                crate::services::browser_sso_rp::create_session(
+                    &state,
+                    user_id,
+                    ip.as_deref(),
+                    ua.as_deref(),
+                    &mut completion.transaction,
+                    true,
+                    binding,
+                )
+                .await
+            } else {
+                token_service::create_browser_session(
+                    &state.db,
+                    user_id,
+                    ip.as_deref(),
+                    ua.as_deref(),
+                    Some(&mut completion.transaction),
+                    true,
+                    None,
+                    state.config.browser_sso.isolated_cookies,
+                )
+                .await
+            };
             let session = match session_result {
                 Ok(session) => session,
                 Err(error) => {
@@ -475,15 +520,20 @@ pub async fn verify_http(
     Json(body): Json<MfaLoginVerifyRequest>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let cookie_mode = body.mfa_token.is_none();
-    let challenge_hash = body
-        .mfa_token
-        .as_deref()
-        .map(String::as_str)
-        .map(crate::crypto::token::hash_token)
-        .or_else(|| {
-            challenge_cookie(&headers).map(|token| crate::crypto::token::hash_token(&token))
-        });
+    let browser_mode = resolve_auth_client_mode(&headers, body.client.as_deref())
+        == AuthClientMode::BrowserSession;
+    if browser_mode
+        && let Err(error) =
+            crate::mw::browser_cookies::require_frontend(&state.config, &headers, peer.0)
+    {
+        return error.into_response();
+    }
+    let cookie_mode = if state.config.browser_sso.isolated_cookies {
+        browser_mode
+    } else {
+        body.mfa_token.is_none()
+    };
+    let challenge_hash = login_challenge_hash(&state, &headers, &body, browser_mode);
     let result = verify(State(state.clone()), peer, headers, Json(body)).await;
     let clear = if result.is_err() {
         if let Some(hash) = challenge_hash {
@@ -555,8 +605,9 @@ pub async fn cancel(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<(HeaderMap, Json<serde_json::Value>)> {
-    if let Some(token) = challenge_cookie(&headers) {
-        let token_hash = crate::crypto::token::hash_token(&token);
+    if let Some(token) = challenge_cookie(&state, &headers) {
+        let token_hash =
+            token_service::mfa_challenge_hash(token, state.config.browser_sso.isolated_cookies);
         mfa_service::cancel_pending_challenge(&state.db, &token_hash).await?;
     }
     let mut response = HeaderMap::new();
@@ -575,6 +626,7 @@ pub async fn cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::credential_record_fixtures::insert_recovery_factor;
     use crate::models::user::{COLLECTION_NAME as USERS, User, UserType};
     use crate::test_utils::{connect_test_database, test_app_state, test_auth_user, test_user};
     use axum::extract::State;
@@ -606,36 +658,13 @@ mod tests {
         let b = test_app_state(independent);
         // Same shape as issued recovery codes; never a fixed credential.
         let recovery = crate::crypto::token::generate_random_token()[..32].to_string();
-        let factor_id = uuid::Uuid::new_v4().to_string();
-        let secret_encrypted = crate::crypto::record_field::encrypt(
+        insert_recovery_factor(
+            &db,
             &a.encryption_keys,
-            MFA_FACTORS,
-            &factor_id,
             &id,
-            "secret_encrypted",
-            b"JBSWY3DPEHPK3PXP",
+            &crate::crypto::password::hash_password(&recovery).unwrap(),
         )
-        .await
-        .unwrap();
-        db.collection::<MfaFactor>(MFA_FACTORS)
-            .insert_one(MfaFactor {
-                id: factor_id,
-                user_id: id.clone(),
-                factor_type: "totp".into(),
-                secret_encrypted: Some(secret_encrypted),
-                secret_context_version: a.encryption_keys.contextual_record_writes().then_some(3),
-                recovery_codes: Some(serde_json::json!([crate::crypto::password::hash_password(
-                    &recovery
-                )
-                .unwrap()])),
-                last_totp_counter: None,
-                is_verified: true,
-                is_active: true,
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            })
-            .await
-            .unwrap();
+        .await;
         // Independent, valid first-factor challenges must still contend on the
         // one exact recovery hash. Neither challenge grants account authority.
         let tokens = ["first-challenge", "second-challenge"];
@@ -896,28 +925,7 @@ mod tests {
         let state = test_app_state(db.clone());
         let recovery = "00112233445566778899001122334455";
         let hash = password::hash_password(recovery).unwrap();
-        db.collection::<MfaFactor>(MFA_FACTORS)
-            .insert_one(MfaFactor {
-                id: uuid::Uuid::new_v4().to_string(),
-                user_id: id.clone(),
-                factor_type: "totp".into(),
-                secret_encrypted: Some(
-                    state
-                        .encryption_keys
-                        .encrypt(b"JBSWY3DPEHPK3PXP")
-                        .await
-                        .unwrap(),
-                ),
-                secret_context_version: None,
-                recovery_codes: Some(serde_json::json!([hash])),
-                last_totp_counter: None,
-                is_verified: true,
-                is_active: true,
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            })
-            .await
-            .unwrap();
+        insert_recovery_factor(&db, &state.encryption_keys, &id, &hash).await;
         let mut bases = Vec::new();
         let mut servers = Vec::new();
         for database in [db.clone(), independent] {
@@ -1066,31 +1074,13 @@ mod tests {
             "push_enabled":false,"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
         }).await.unwrap();
         let recovery = uuid::Uuid::new_v4().simple().to_string();
-        let row = MfaFactor {
-            id: uuid::Uuid::new_v4().to_string(),
-            user_id: id.clone(),
-            factor_type: "totp".into(),
-            secret_encrypted: Some(
-                state
-                    .encryption_keys
-                    .encrypt(b"JBSWY3DPEHPK3PXP")
-                    .await
-                    .unwrap(),
-            ),
-            secret_context_version: None,
-            recovery_codes: Some(serde_json::json!([
-                password::hash_password(&recovery).unwrap()
-            ])),
-            last_totp_counter: None,
-            is_verified: true,
-            is_active: true,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-        };
-        db.collection::<MfaFactor>(MFA_FACTORS)
-            .insert_one(row)
-            .await
-            .unwrap();
+        insert_recovery_factor(
+            &db,
+            &state.encryption_keys,
+            &id,
+            &password::hash_password(&recovery).unwrap(),
+        )
+        .await;
         let held = std::sync::Arc::new(tokio::sync::Notify::new());
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
         let held_handler = held.clone();
@@ -1535,30 +1525,13 @@ mod tests {
             let state = test_app_state(db.clone());
             let mut invalid = state.clone();
             invalid.config.cookie_domain = Some("example.test\ninvalid".into());
-            db.collection::<MfaFactor>(MFA_FACTORS)
-                .insert_one(MfaFactor {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    user_id: id.clone(),
-                    factor_type: "totp".into(),
-                    secret_encrypted: Some(
-                        state
-                            .encryption_keys
-                            .encrypt(b"JBSWY3DPEHPK3PXP")
-                            .await
-                            .unwrap(),
-                    ),
-                    secret_context_version: None,
-                    recovery_codes: Some(serde_json::json!([
-                        password::hash_password(recovery).unwrap()
-                    ])),
-                    last_totp_counter: None,
-                    is_verified: true,
-                    is_active: true,
-                    created_at: chrono::Utc::now(),
-                    updated_at: chrono::Utc::now(),
-                })
-                .await
-                .unwrap();
+            insert_recovery_factor(
+                &db,
+                &state.encryption_keys,
+                &id,
+                &password::hash_password(recovery).unwrap(),
+            )
+            .await;
             let pending = token::generate_random_token();
             token_service::create_mfa_pending_session_for_password(
                 &db,
@@ -1727,30 +1700,13 @@ mod tests {
                 .await
                 .unwrap();
             let state = test_app_state(db.clone());
-            db.collection::<MfaFactor>(MFA_FACTORS)
-                .insert_one(MfaFactor {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    user_id: id.clone(),
-                    factor_type: "totp".into(),
-                    secret_encrypted: Some(
-                        state
-                            .encryption_keys
-                            .encrypt(b"JBSWY3DPEHPK3PXP")
-                            .await
-                            .unwrap(),
-                    ),
-                    secret_context_version: None,
-                    recovery_codes: Some(serde_json::json!([
-                        password::hash_password(code).unwrap()
-                    ])),
-                    last_totp_counter: None,
-                    is_verified: true,
-                    is_active: true,
-                    created_at: chrono::Utc::now(),
-                    updated_at: chrono::Utc::now(),
-                })
-                .await
-                .unwrap();
+            insert_recovery_factor(
+                &db,
+                &state.encryption_keys,
+                &id,
+                &password::hash_password(code).unwrap(),
+            )
+            .await;
             let request = device::initiate_v2(
                 &db,
                 state.auth_device_hmac_key.as_slice(),

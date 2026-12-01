@@ -11,6 +11,7 @@ import { PersonalLinkPage } from "@/pages/platform-personal-link";
 import { onboardingSearch } from "@/schemas/platform-onboarding";
 import { ToolsPage } from "@/pages/tools";
 import { AdminToolsPage } from "@/pages/admin-tools";
+import { AdminAssistantSystemSkillsPage } from "@/pages/admin-assistant-system-skills";
 import { parseAutomationSearch } from "@/lib/automation-search";
 import {
   parseMachinesSearch,
@@ -61,6 +62,8 @@ import { normalizeAdminAuditLogSearch } from "@/lib/admin-audit-log";
 import { normalizeAdminOAuthClientSearch } from "@/lib/admin-oauth-clients";
 import { validateSettingsSearch, withAccountPanelSearch } from "@/lib/assistant/account-panel-search";
 import { parseAssistantSearch } from "@/lib/assistant/search";
+import { parseSkillGallerySearch } from "@/lib/assistant/skill-templates";
+import { discardUnrelatedSkillSetup } from "@/lib/assistant/skill-template-handoff";
 import { resolveTrustedAuthReturnTo } from "@/lib/return-url";
 import { parseAuthDeviceSearch } from "@/schemas/auth-device";
 import { nyxbotSearchSchema } from "@/schemas/nyxbot-onboarding";
@@ -78,6 +81,8 @@ import {
   PlatformSetupDetailPage,
   AdminPlatformBotsPage,
   LandingPage,
+  TestingPage,
+  SkillTemplateWelcomePage,
   ActivityPage,
   NyxbotOnboardingPage,
   AiSetupPage,
@@ -186,9 +191,11 @@ const authLayout = createRoute({
   id: "auth",
   getParentRoute: () => rootRoute,
   beforeLoad: ({ location }) => {
+    discardUnrelatedSkillSetup(location.pathname, location.searchStr);
+    const params = new URLSearchParams(location.searchStr);
+    if (location.pathname === "/login" && params.get("direct") === "true") return;
     const { isAuthenticated, isLoading, user } = useAuthStore.getState();
     if (isAuthenticated && !isLoading) {
-      const params = new URLSearchParams(location.searchStr);
       const confirmation = params.get("confirm_name");
       if (
         location.pathname === "/register" && user?.social_provider &&
@@ -239,6 +246,20 @@ const nyxbotOnboardingRoute = createRoute({
   validateSearch: (search: Record<string, unknown>) =>
     nyxbotSearchSchema.parse(search),
   component: NyxbotOnboardingPage,
+});
+
+const testingRoute = createRoute({
+  path: "/testing",
+  getParentRoute: () => rootRoute,
+  validateSearch: parseSkillGallerySearch,
+  component: TestingPage,
+});
+
+const skillTemplateWelcomeRoute = createRoute({
+  path: "welcome",
+  getParentRoute: () => testingRoute,
+  validateSearch: parseSkillGallerySearch,
+  component: SkillTemplateWelcomePage,
 });
 
 const registerRoute = createRoute({
@@ -1378,6 +1399,18 @@ const adminPlatformCredentialsRoute = createRoute({
   component: AdminPlatformCredentialsPage,
 });
 
+const adminAssistantSystemSkillsRoute = createRoute({
+  path: "assistant/system-skills",
+  getParentRoute: () => adminLayout,
+  beforeLoad: () => {
+    const { user, isLoading } = useAuthStore.getState();
+    if (!isLoading && !canAdminWrite(user)) {
+      throw redirect({ to: "/dashboard" });
+    }
+  },
+  component: AdminAssistantSystemSkillsPage,
+});
+
 const adminUploadRetentionRoute = createRoute({
   path: "upload-retention",
   getParentRoute: () => adminLayout,
@@ -1400,6 +1433,7 @@ const routeTree = rootRoute.addChildren([
   platformBindingReviewRoute,
   platformPersonalLinkRoute,
   landingRoute,
+  testingRoute.addChildren([skillTemplateWelcomeRoute]),
   legacyStartRoute,
   website0Route,
   website1Route,
@@ -1529,6 +1563,7 @@ const routeTree = rootRoute.addChildren([
       adminInviteCodesRoute,
       adminFeatureFlagsRoute,
       adminUploadRetentionRoute,
+      adminAssistantSystemSkillsRoute,
       adminPlatformBotsRoute,
       adminPlatformCredentialsRoute,
     ]),
