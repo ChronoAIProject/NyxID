@@ -4852,6 +4852,11 @@ Token endpoint. Exchanges an authorization code for access, refresh, and ID toke
 
 **Auth:** None (client authenticates via `client_id` and optionally `client_secret`)
 
+Unknown, expired, and already-used authorization codes return HTTP 400
+`invalid_grant`. Replaying an already-used code also revokes the associated
+user/client refresh tokens. Missing required request parameters return
+`invalid_request`.
+
 **Request Body (authorization_code grant):**
 
 | Field           | Type   | Required | Description                              |
