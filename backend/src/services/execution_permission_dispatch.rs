@@ -550,6 +550,7 @@ pub(crate) struct Permit {
     target_digest: String,
     method: String,
     path: String,
+    canonical_path: CanonicalPath,
     query: Option<String>,
     body: Vec<u8>,
     content_type: Option<String>,
@@ -637,8 +638,21 @@ fn target_digest(target: &proxy_service::ProxyTarget) -> String {
     }))
 }
 
-fn effect_path(path: &str, endpoint: Option<&str>) -> AppResult<CanonicalPath> {
-    if endpoint.is_some() || path.contains('%') {
+/// One path provenance decision for REST ingress, MCP and retained replay.
+/// A remaining percent on fresh REST input is never another encoding layer.
+pub(crate) fn effect_path(
+    path: &str,
+    endpoint: Option<&str>,
+    context: Option<&RequestContext>,
+) -> AppResult<CanonicalPath> {
+    let retained = context
+        .and_then(|context| context.resume())
+        .filter(|resume| resume.effect.path == path);
+    let endpoint =
+        endpoint.or_else(|| retained.and_then(|resume| resume.effect.endpoint.as_deref()));
+    if endpoint.is_some_and(|id| id != super::mcp_service::GENERIC_PROXY_ENDPOINT_ID) {
+        CanonicalPath::from_typed_endpoint(path)
+    } else if retained.is_some() {
         CanonicalPath::from_mcp_built(path)
     } else {
         CanonicalPath::from_rest_decoded(path)
@@ -649,7 +663,7 @@ struct BindingRequest<'a> {
     connection: &'a str,
     owner: &'a str,
     method: &'a str,
-    path: &'a str,
+    path: &'a CanonicalPath,
 }
 
 async fn binding(
@@ -688,8 +702,7 @@ async fn binding(
     if resolved.target.service.proxy_operation_policy.is_some()
         || !resolved.target.service.destination_targets.is_empty()
     {
-        let canonical = effect_path(path, None)?;
-        super::destination_routing::resolve_target(&mut resolved.target, method, &canonical, None)?;
+        super::destination_routing::resolve_target(&mut resolved.target, method, path, None)?;
     }
     let nodes = super::node_routing_service::list_configured_binding_node_ids(
         db,
@@ -759,6 +772,20 @@ pub(crate) fn prepare<'a>(
                 _ => Err(refused()),
             };
         }
+        // Axum already decoded REST captures. Retaining or covering a second
+        // layer would give the evaluator a different identity from forwarding.
+        if effect.endpoint.is_none()
+            && !context.retains_path(effect.path)
+            && effect.path.contains('%')
+        {
+            tracing::info!(
+                reason = "path_not_retainable",
+                "Execution permission uses legacy prompts"
+            );
+            let _ = context.decision.set(Resolution::Gap);
+            return Ok(None);
+        }
+        let path = effect_path(effect.path, effect.endpoint, Some(context))?;
         context.observation.stage(diagnostics::Stage::Authority);
         let rows = context.candidates(db, effect.connection).await?;
         if let Some(task) = chat.and_then(|c| c.execution_task.as_ref()) {
@@ -780,7 +807,7 @@ pub(crate) fn prepare<'a>(
                 connection: effect.connection,
                 owner: effect.owner,
                 method: effect.method,
-                path: effect.path,
+                path: &path,
             },
         )
         .await?;
@@ -820,7 +847,6 @@ pub(crate) fn prepare<'a>(
         let conversation = chat.map_or("", |c| c.conversation_id.as_str());
         // MCP generic paths have already passed their literal-path check;
         // declared endpoints may contain one builder-owned encoding layer.
-        let path = effect_path(effect.path, effect.endpoint)?;
         if let Some(destination) = context
             .resume()
             .and_then(|resume| resume.effect.destination.as_ref())
@@ -1004,6 +1030,7 @@ pub(crate) fn prepare<'a>(
                         target_digest: target_digest(effect.target),
                         method: effect.method.into(),
                         path: effect.path.into(),
+                        canonical_path: path.clone(),
                         query: effect.query.map(str::to_owned),
                         body: effect.body.to_vec(),
                         content_type: effect.content_type.map(str::to_owned),
@@ -1250,7 +1277,7 @@ impl Permit {
                     connection: &self.binding.connection_id,
                     owner: &self.binding.owner_user_id,
                     method: &self.method,
-                    path: &self.path,
+                    path: &self.canonical_path,
                 },
             )
             .await?;
@@ -1313,7 +1340,7 @@ impl Permit {
         {
             return Err(refused());
         }
-        let path = effect_path(&self.path, self.endpoint.as_deref())?;
+        let path = &self.canonical_path;
         let claim = match grant.execution_use.as_ref() {
             None => contract::ClaimState::Available,
             Some(use_)
@@ -1345,7 +1372,7 @@ impl Permit {
                 catalog_service_id: self.catalog.as_deref(),
                 endpoint_id: self.endpoint.as_deref(),
                 method: &self.method,
-                path: &path,
+                path,
                 query: self.query.as_deref(),
                 body: &self.body,
                 content_type: self.content_type.as_deref(),

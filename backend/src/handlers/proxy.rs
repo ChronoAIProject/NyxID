@@ -55,15 +55,11 @@ fn execution_proxy_path(
     auth: &AuthUser,
     path: &str,
 ) -> AppResult<crate::services::proxy_authorization::CanonicalPath> {
-    if auth
-        .execution_permission
-        .as_ref()
-        .is_some_and(|context| context.retains_path(path))
-    {
-        crate::services::proxy_authorization::CanonicalPath::from_mcp_built(path)
-    } else {
-        crate::services::proxy_authorization::CanonicalPath::from_rest_decoded(path)
-    }
+    crate::services::execution_permission_dispatch::effect_path(
+        path,
+        None,
+        auth.execution_permission.as_deref(),
+    )
 }
 
 #[path = "proxy_shared_connect.rs"]
@@ -5037,10 +5033,12 @@ async fn execute_resolved_proxy_inner<'a>(
             "Operation scopes, guest and webhook calls forbid method overrides".into(),
         ));
     }
+    // Match the admitted capture, before policy forwarding re-encodes it.
+    // Retained MCP captures keep their original typed-argument provenance.
     let operation_path = if operation_scoped {
-        Some(crate::services::proxy_authorization::CanonicalPath::from_mcp_built(path)?)
+        Some(execution_proxy_path(auth_user, requested_path)?)
     } else {
-        crate::services::proxy_authorization::CanonicalPath::from_mcp_built(path).ok()
+        execution_proxy_path(auth_user, requested_path).ok()
     };
     use crate::services::channel_guest_access::{guest_tools, policy as guest_data_policy};
     let channel_guest_chat = auth_user

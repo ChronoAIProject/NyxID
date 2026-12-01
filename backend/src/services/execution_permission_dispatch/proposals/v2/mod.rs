@@ -72,6 +72,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         );
         return Ok(None);
     }
+    let mut endpoint_row = None;
     let endpoint_digest = if let Some(id) = effect
         .endpoint
         .filter(|id| *id != crate::services::mcp_service::GENERIC_PROXY_ENDPOINT_ID)
@@ -94,7 +95,9 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
             );
             return Ok(None);
         }
-        Some(endpoint_digest(&row)?)
+        let digest = endpoint_digest(&row)?;
+        endpoint_row = Some(row);
+        Some(digest)
     } else {
         None
     };
@@ -228,10 +231,10 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
             ),
         )
         && !sensitive_inputs(effect);
-    let compiled = scope(effect, reusable).or_else(|error| {
+    let compiled = scope(effect, context, endpoint_row.as_ref(), reusable).or_else(|error| {
         if reusable {
             reusable = false;
-            scope(effect, false)
+            scope(effect, context, endpoint_row.as_ref(), false)
         } else {
             Err(error)
         }
@@ -267,6 +270,13 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         satisfies: effect.floors.to_vec(),
         revision: 1,
     };
+    if !scope_covers(context, effect, &contract)? {
+        tracing::info!(
+            reason = "scope_not_representable",
+            "Execution proposal uses legacy prompts"
+        );
+        return Ok(None);
+    }
     let authority_digest = snapshot.digest();
     let locator = locator(context, chat)?;
     let source_digest = fingerprint(

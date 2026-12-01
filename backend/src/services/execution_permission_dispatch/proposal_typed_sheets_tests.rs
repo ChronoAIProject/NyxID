@@ -446,3 +446,6 @@ async fn retained_worker_fence_rejects_malformed_parents_and_keeps_absent_null_c
     }
     f.cleanup().await;
 }
+
+#[path = "proposal_path_review_tests.rs"]
+mod path_review;

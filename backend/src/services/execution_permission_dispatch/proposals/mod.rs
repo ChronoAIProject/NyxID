@@ -143,6 +143,10 @@ fn retain(effect: &Effect<'_>, context: &RequestContext) -> Result<PreparedEffec
     if effect.target.service.slug == "llm-openai-codex" {
         return Err("destination_not_retainable");
     }
+    if effect.endpoint.is_none() && !context.retains_path(effect.path) && effect.path.contains('%')
+    {
+        return Err("path_not_retainable");
+    }
     retainable_path(effect.path)?;
     if effect.body.len() > MAX_PAYLOAD {
         return Err("payload_too_large");
@@ -206,13 +210,66 @@ fn retainable_path(path: &str) -> Result<(), &'static str> {
 }
 fn scope(
     effect: &Effect<'_>,
+    context: &RequestContext,
+    endpoint: Option<&Document>,
     reusable: bool,
 ) -> AppResult<crate::models::agent_operation_scope::AgentOperationScope> {
     use crate::models::agent_operation_scope::{AgentOperationScope, ScopedOperation};
-    if effect.path.contains(['{', '}', '*']) {
-        return Err(conflict());
-    }
-    let path = super::effect_path(effect.path, effect.endpoint)?;
+    use crate::models::downstream_service::{ProxyOperationRule, ProxyPathConstraint};
+    use crate::services::proxy_authorization;
+    let path = super::effect_path(effect.path, effect.endpoint, Some(context))?;
+    let rule = if let Some(endpoint) = endpoint {
+        let endpoint: crate::models::service_endpoint::ServiceEndpoint =
+            bson::from_document(endpoint.clone()).map_err(encoding)?;
+        if !endpoint.method.eq_ignore_ascii_case(effect.method) {
+            return Err(conflict());
+        }
+        proxy_authorization::rule_from_endpoint(
+            &endpoint.method,
+            &endpoint.path,
+            endpoint.parameters.as_ref(),
+        )?
+    } else {
+        // Concrete data never enters the admin template grammar. Existing exact
+        // path-value rules pin each generated capture, including ':' and '('.
+        // MultiSegment permits literal colons without inventing a custom verb;
+        // exact single-segment values prevent it from widening the request.
+        let concrete = path.as_policy_path();
+        let mut rule = ProxyOperationRule {
+            method: effect.method.into(),
+            path_template: "/".into(),
+            ..Default::default()
+        };
+        if concrete != "/" {
+            rule.path_template = format!(
+                "/{}",
+                concrete[1..]
+                    .split('/')
+                    .enumerate()
+                    .map(|(index, _)| {
+                        let name = format!("segment{index}");
+                        rule.path_parameter_constraints
+                            .insert(name.clone(), ProxyPathConstraint::MultiSegment);
+                        format!("{{{name}}}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+            );
+        }
+        rule
+    };
+    let arguments = proxy_authorization::match_path_arguments(&rule, &path).ok_or_else(conflict)?;
+    let path_inputs = arguments
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.clone(),
+                nyxid_permissions::ValueRule::Exact {
+                    value: json!(value),
+                },
+            )
+        })
+        .collect();
     let mut query = std::collections::BTreeMap::new();
     for (k, v) in url::form_urlencoded::parse(effect.query.unwrap_or("").as_bytes()) {
         if query
@@ -235,38 +292,67 @@ fn scope(
             value: serde_json::from_slice(effect.body).map_err(encoding)?,
         })
     };
-    let inputs = reusable.then_some(nyxid_permissions::values::InputRules {
-        path: Default::default(),
-        query: Some(query),
-        body,
-    });
-    if let Some(inputs) = &inputs {
-        inputs
-            .validate(effect.method, &Default::default())
-            .map_err(|_| conflict())?;
-        inputs
-            .check(
-                &Default::default(),
-                effect.query,
-                effect.body,
-                effect.content_type,
-            )
-            .map_err(|_| conflict())?;
-    }
+    let inputs = nyxid_permissions::values::InputRules {
+        path: path_inputs,
+        query: reusable.then_some(query),
+        body: if reusable { body } else { None },
+    };
+    inputs
+        .validate(
+            effect.method,
+            &arguments.keys().map(String::as_str).collect(),
+        )
+        .map_err(|_| conflict())?;
+    inputs
+        .check(&arguments, effect.query, effect.body, effect.content_type)
+        .map_err(|_| conflict())?;
+
     Ok(AgentOperationScope {
         revision: 1,
         catalog_service_id: Some(effect.target.service.id.clone()),
         operations: vec![ScopedOperation {
             endpoint_id: effect.endpoint.map(str::to_owned),
-            rule: crate::models::downstream_service::ProxyOperationRule {
-                method: effect.method.into(),
-                path_template: path.as_policy_path(),
-                ..Default::default()
-            },
-            inputs,
+            rule,
+            inputs: Some(inputs),
             ..Default::default()
         }],
     })
+}
+
+fn scope_covers(
+    context: &RequestContext,
+    effect: &Effect<'_>,
+    compiled: &ExecutionContract,
+) -> AppResult<bool> {
+    let path = super::effect_path(effect.path, effect.endpoint, Some(context))?;
+    Ok(contract::operation_covered(
+        &compiled.operations,
+        &contract::Request {
+            now: Utc::now(),
+            subject: &compiled.subject,
+            binding: &compiled.binding,
+            audience: &compiled.context.audience,
+            conversation_id: "",
+            operation: contract::PreparedOperation {
+                id: &context.operation_id,
+                digest: "",
+                catalog_service_id: Some(&effect.target.service.id),
+                endpoint_id: effect.endpoint,
+                method: effect.method,
+                path: &path,
+                query: effect.query,
+                body: effect.body,
+                content_type: effect.content_type,
+            },
+            task: None,
+            resource: None,
+            floors: effect.floors,
+            authority: contract::LiveAuthority::Allowed,
+            eligible_decider: true,
+            claim: contract::ClaimState::Available,
+            delegation_ceilings: &[],
+        },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,6 +375,7 @@ pub(super) async fn create(
     if effect.floors.iter().any(|f| !contract::satisfiable(*f)) {
         return Err(refused());
     }
+    let mut endpoint_row = None;
     let endpoint_digest = if let Some(id) = effect
         .endpoint
         .filter(|id| *id != super::super::mcp_service::GENERIC_PROXY_ENDPOINT_ID)
@@ -304,7 +391,9 @@ pub(super) async fn create(
             );
             return Ok(None);
         };
-        Some(endpoint_digest(&row)?)
+        let digest = endpoint_digest(&row)?;
+        endpoint_row = Some(row);
+        Some(digest)
     } else {
         None
     };
@@ -341,10 +430,10 @@ pub(super) async fn create(
             context.generated_correlation.get().map(String::as_str),
         ),
     ) && !sensitive_inputs(effect);
-    let compiled = scope(effect, reusable).or_else(|error| {
+    let compiled = scope(effect, context, endpoint_row.as_ref(), reusable).or_else(|error| {
         if reusable {
             reusable = false;
-            scope(effect, false)
+            scope(effect, context, endpoint_row.as_ref(), false)
         } else {
             Err(error)
         }
@@ -378,6 +467,13 @@ pub(super) async fn create(
         satisfies: effect.floors.to_vec(),
         revision: 1,
     };
+    if !scope_covers(context, effect, &contract)? {
+        tracing::info!(
+            reason = "scope_not_representable",
+            "Execution proposal uses legacy prompts"
+        );
+        return Ok(None);
+    }
     let authority_digest = snapshot.digest();
     let gap_key = fingerprint(
         &json!({"subject":contract.subject,"binding":contract.binding,"context":contract.context,"task":task.task,"epoch":task.epoch,"deadline":task.hard_deadline,"key":chat.api_key_id,"occurrence_turn":chat.turn_id,"digest":digest,"authority":authority_digest,"floors":effect.floors,"compiler":1,"report_to":chat.report_to}),

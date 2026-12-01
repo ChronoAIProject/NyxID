@@ -336,13 +336,23 @@ exact, reviewed and Operation-only.
 The encrypted retained prepared HTTP effect, including encryption overhead, is
 capped at **256 KiB**. Raw/multipart, oversized, credential-bearing headers,
 non-ASCII or ambiguous paths, or unreconstructable destinations use the legacy chain with a metadata-only reason
-code, before any proposal is written. Already encoded ASCII paths accept one
-well-formed `%HH` layer. Whitespace, controls, malformed/nested encodings,
+code, before any proposal is written. Fresh REST wildcard captures have already
+been decoded by the router: a remaining `%` uses legacy approval and cannot
+match an execution permission or enter a retained proposal. Only typed MCP
+paths and an exact retained replay accept one well-formed `%HH` layer. Whitespace, controls, malformed/nested encodings,
 encoded slash/backslash and literal or decoded dot segments are refused with
 `path_not_retainable`. The exact dispatched path bytes enter the effect digest
 and encrypted payload and are replayed verbatim. Policy and permission matching
 use the same validated canonical path for the original call, replay and covered
-repeat. Selected catalog destinations (including Google Workspace's `sheets`)
+repeat. Typed endpoint scopes use the endpoint's validated template and exact
+path-parameter input rules, preserving parameter colons separately from the
+declared custom method. Concrete paths without an endpoint use generated
+captures constrained to their exact literal segment values by the existing
+input-rule matcher; request data never enters the admin template grammar.
+Creation validates the compiled scope and proves that the normal operation
+coverage evaluator covers the exact retained effect before storing a review.
+Unrepresentable scope/input values use legacy approval with a stable reason;
+admin-authored policy validation is unchanged. Selected catalog destinations (including Google Workspace's `sheets`)
 retain service, `target_id` and resolved origin; review displays that destination.
 Replay resolves the same live catalog routing and refuses changed, missing or
 unavailable bindings before sending. `llm-openai-codex` remains excluded.

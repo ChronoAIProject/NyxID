@@ -170,7 +170,7 @@ impl Fixture {
                 connection: &self.connection,
                 owner: &self.owner,
                 method: "GET",
-                path: "/status",
+                path: &CanonicalPath::from_rest_decoded("/status").unwrap(),
             },
         )
         .await
@@ -1073,7 +1073,7 @@ pub(crate) async fn seed_for_chat(
             connection,
             owner: &chat.user_id,
             method,
-            path,
+            path: &CanonicalPath::from_mcp_built(path).unwrap(),
         },
     )
     .await
