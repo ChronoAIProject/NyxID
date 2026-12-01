@@ -1967,12 +1967,11 @@ async fn skill_runs_execution_proposals_wait_across_turns_and_decide_without_ext
         assert!(waiting.turn_id.is_none());
         if outcome >= 2 {
             let stopped = if outcome == 4 {
-                Some(
-                    skill_runs::runs::stop(&f.state.db, &f.owner, &row.id, &run.id)
-                        .await
-                        .unwrap()
-                        .unwrap(),
-                )
+                skill_runs::runs::stop(&f.state.db, &f.owner, &row.id, &run.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                Some(runs.find_one(doc! {"_id": &run.id}).await.unwrap().unwrap())
             } else {
                 None
             };

@@ -2200,21 +2200,28 @@ async fn wait_denial_and_expiry_fold_pending_details_before_ending_the_run() {
 
 #[tokio::test]
 async fn approval_waits_keep_retained_proposals_but_expire_synchronous_waiters() {
-    for (version, background, retained) in [
+    for (version, background, retained, wide) in [
         (0, false, false),
         (1, false, true),
         (2, false, false),
         (2, true, true),
         (3, false, true),
         (4, false, true),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|(version, background, retained)| {
+        [
+            (version, background, retained, false),
+            (version, background, retained, true),
+        ]
+    }) {
         let (f, ornn) = ready("skill_run_approval_lifetime", &[RESEARCH]).await;
         let run = started(&f, &ornn).await;
         let id = uuid::Uuid::new_v4().to_string();
         let mut approval = doc! {"_id": &id, "user_id": &f.owner, "status": "pending",
         "expires_at": bson::DateTime::from_chrono(chrono::Utc::now()+chrono::Duration::hours(1))};
         if version != 0 {
-            let mut envelope = doc! {"version": version};
+            let mut envelope = doc! {"version": if wide { bson::Bson::Int64(i64::from(version)) } else { bson::Bson::Int32(version) }};
             envelope.insert(
                 format!("v{version}"),
                 doc! {"background_allowed": background, "failure_code": "task_unavailable"},

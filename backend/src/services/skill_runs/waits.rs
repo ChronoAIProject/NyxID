@@ -86,7 +86,11 @@ async fn seen(
         return Ok(Seen::Expired(None));
     };
     let proposal = row.get_document("execution_proposal").ok();
-    let version = proposal.and_then(|p| p.get_i32("version").ok());
+    let version = proposal.and_then(|p| {
+        p.get_i64("version")
+            .ok()
+            .or_else(|| p.get_i32("version").ok().map(i64::from))
+    });
     let turn_bound = kind == WaitKind::Approval
         && (proposal.is_none()
             || (version == Some(2)
@@ -99,7 +103,7 @@ async fn seen(
             .ok()
             .or_else(|| {
                 proposal
-                    .and_then(|p| p.get_document(&format!("v{}", version?)).ok())
+                    .and_then(|p| p.get_document(format!("v{}", version?)).ok())
                     .and_then(|p| p.get_str("failure_code").ok())
             })
             .map(str::to_owned)
