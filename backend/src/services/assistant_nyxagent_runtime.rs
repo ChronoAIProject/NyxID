@@ -2264,8 +2264,24 @@ async fn execute_turn_inner(
         && let Some(agent) = agent.as_ref()
         && crate::services::agent_skill_preload::enabled(agent, row.guest_turn && !guest_skill_turn)
     {
-        let preloaded =
-            tokio::time::timeout(Duration::from_secs(30), egress.preload_skills(row, agent)).await;
+        let mut preload_trace = crate::turn_trace::Operation::start(
+            crate::turn_trace::TurnContext::current(),
+            crate::turn_trace::Stage::SkillPreload,
+        );
+        let preloaded = crate::turn_trace::scope(
+            preload_trace.context(),
+            tokio::time::timeout(Duration::from_secs(30), egress.preload_skills(row, agent)),
+        )
+        .await;
+        preload_trace.finish(
+            if matches!(&preloaded, Ok(Ok(_))) {
+                crate::turn_trace::Outcome::Completed
+            } else {
+                crate::turn_trace::Outcome::Failed
+            },
+            None,
+            None,
+        );
         guidance.push_str(&match preloaded {
             Ok(Ok(content)) => content,
             _ => "\nPreloaded skills are unavailable for this turn. Continue with available information or another authorized source; do not assume their contents.\n".into(),
