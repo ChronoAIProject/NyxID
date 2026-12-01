@@ -6,6 +6,8 @@ import {
   tolerantArray,
 } from "./assistantSkillTypes";
 import { z } from "zod";
+import { agentAvatarFieldSchema } from "../../lib/avatars/avatarSchema";
+import { assistantExecutionProposalSchema } from "./assistantApprovalReview";
 
 export const conversationIdSchema = z.string().regex(/^nyxa-[a-f0-9]{32}$/);
 export const activitySchema = z.object({
@@ -67,6 +69,7 @@ export type AssistantAttachment = z.infer<typeof attachmentSchema>;
 export const conversationSchema = z.object({
   id: conversationIdSchema,
   title: z.string(),
+  title_source: z.string().nullish().catch(undefined),
   model: z.string(),
   created_at: z.string(),
   last_message_at: z.string(),
@@ -95,6 +98,7 @@ export const conversationSchema = z.object({
       capacity_wait_started_at: z.string().nullish(),
       capacity_wait_deadline: z.string().nullish(),
       activity_total: z.number().int().nonnegative().nullish(),
+      continued_after_restart: z.boolean().optional(),
       activities: z.array(activitySchema).default([]),
       attachments: z.array(attachmentSchema).default([]),
     })
@@ -108,6 +112,7 @@ export const conversationSchema = z.object({
       name: z.string(),
       display_name: z.string().nullish(),
       kind: historyEnum(["nyxbot", "specialist"]),
+      avatar: agentAvatarFieldSchema,
       destroyed: z.boolean().default(false),
     })
     .nullish(),
@@ -200,6 +205,7 @@ export const messageSchema = z.object({
   recovery: recoverySchema.nullish(),
   upstream_error_code: z.string().nullish(),
   activity_total: z.number().int().nonnegative().nullish(),
+  continued_after_restart: z.boolean().optional(),
   turn_metadata: turnMetadataSchema.nullish(),
   error_detail: z
     .object({
@@ -243,6 +249,7 @@ export const acknowledgementSchema = z.object({
   expires_at: z.string(),
   confirmation: z
     .object({
+      mandatory: z.literal("zoho_lark_archive").nullish().catch(undefined),
       risk: z.enum(["read", "change", "sensitive", "destructive"]),
       reason: z.string(),
       access_mode: z.enum(["autopilot", "nyxmode", "ask_every_time"]).nullish(),
@@ -284,6 +291,8 @@ const historyApprovalSchema = z.object({
   approval_mode: z.enum(["per_request", "grant"]).optional(),
   agent_key_prefix: z.string().optional(),
   created_at: z.string().optional(),
+  execution_proposal: assistantExecutionProposalSchema.optional(),
+  review_path: z.string().nullish(),
 });
 const historyBodySchema = z.object({
   unsupported_history_items: z.number().int().positive().optional(),

@@ -1,6 +1,6 @@
 [package]
 name = "nyxid"
-version = "0.78.0"
+version = "0.79.0"
 edition = "2024"
 rust-version.workspace = true
 license.workspace = true
@@ -23,6 +23,7 @@ zip = { version = "9.7.3", default-features = false, features = ["deflate-flate2
 quick-xml = "0.41"
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 csv = "1"
+flate2 = "1"
 libc = "0.2"
 mime = "0.3.17"
 axum = { workspace = true }
@@ -108,15 +109,15 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 
 # Optional KMS provider dependencies (behind feature flags)
 aws-config = { version = "1", optional = true }
-aws-sdk-kms = { version = "1", optional = true }
+aws-sdk-kms = { version = "1", optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
 google-cloud-kms = { version = "0.6", optional = true }
 tempfile = "3.27.0"
 axum-extra = { version = "0.12.6", features = ["form", "query"] }
 
 [dev-dependencies]
+futures-timer = "3"
 serde_urlencoded = "0.7.1"
 nyxid-machine-updater = { path = "../machine-updater", features = ["test-support"] }
-flate2 = "1"
 # TLS echo proxy for multi-origin routing and redirect acceptance tests.
 rcgen = "0.14"
 tokio-rustls = "0.26"

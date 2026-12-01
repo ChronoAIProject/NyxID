@@ -27,6 +27,8 @@ use mongodb::{
 use uuid::Uuid;
 
 pub const OWNER_LIMITS: &str = "trigger_owner_limits";
+pub(crate) const GROUP_TASK_AT: &str = "group_task_at";
+pub(crate) const GROUP_TASK_ADMISSION_GRACE_MINUTES: i64 = 15;
 pub const WORK: &str = "trigger_work";
 pub const BUDGETS: &str = "trigger_run_budgets";
 pub const LEASE_SECONDS: i64 = 30;
@@ -87,6 +89,12 @@ pub async fn indexes(db: &Database) -> mongodb::error::Result<()> {
         ),
         (
             TRIGGERS,
+            doc! { "user_id": 1, "created_at": -1, "_id": 1 },
+            "trigger_owner_created",
+            false,
+        ),
+        (
+            TRIGGERS,
             doc! { "user_id": 1, "source": 1 },
             "trigger_owner_source",
             false,
@@ -135,22 +143,61 @@ pub async fn indexes(db: &Database) -> mongodb::error::Result<()> {
             .await?;
     }
     continuation::indexes(db).await?;
+    super::assistant_group_task::indexes(db).await?;
+    db.collection::<Document>(WORK)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { GROUP_TASK_AT: 1, "_id": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .name("trigger_group_task_due".to_owned())
+                        .partial_filter_expression(doc! { GROUP_TASK_AT: {"$type": "date"} })
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
     Ok(())
 }
 
-/// The only discovery query in a tick. Both the predicate and projection are
-/// covered by trigger_work_due; fetching/mutating a claimed document follows.
+const SCHEDULE_BATCH: u32 = 100;
+const GROUP_TASK_BATCH: u32 = 32;
+
+pub(crate) fn due_pipeline(now: DateTime<Utc>) -> Vec<Document> {
+    let cutoff = date(now);
+    vec![
+        doc! { "$match": { "at": { "$lte": cutoff } } },
+        doc! { "$sort": { "at": 1, "_id": 1 } },
+        doc! { "$limit": SCHEDULE_BATCH },
+        doc! { "$project": { "_id": 1, "at": 1 } },
+        // A separate due key keeps group tasks invisible to older workers.
+        doc! { "$unionWith": { "coll": WORK, "pipeline": [
+            { "$match": { GROUP_TASK_AT: { "$type": "date", "$lte": cutoff } } },
+            { "$sort": { GROUP_TASK_AT: 1, "_id": 1 } },
+            { "$limit": GROUP_TASK_BATCH },
+            { "$project": { "_id": 1, GROUP_TASK_AT: 1 } },
+        ] } },
+    ]
+}
+
 pub async fn due(db: &Database, now: DateTime<Utc>) -> AppResult<Vec<Document>> {
     Ok(db
         .collection::<Document>(WORK)
-        .find(doc! { "at": {"$lte":date(now)} })
-        .projection(doc! { "_id": 1, "at": 1 })
-        .sort(doc! { "at": 1, "_id": 1 })
-        .limit(100)
+        .aggregate(due_pipeline(now))
         .hint(mongodb::options::Hint::Name("trigger_work_due".into()))
+        // Leave room to exhaust the cursor even when both queues fill their batch.
+        .batch_size(SCHEDULE_BATCH + GROUP_TASK_BATCH + 1)
         .await?
         .try_collect()
         .await?)
+}
+
+fn due_key(id: &str) -> &'static str {
+    if id.starts_with("group-task:") {
+        GROUP_TASK_AT
+    } else {
+        "at"
+    }
 }
 
 #[cfg(test)]
@@ -164,19 +211,31 @@ pub async fn claim_for_replica(
     now: DateTime<Utc>,
     generation: &str,
 ) -> AppResult<Option<Document>> {
+    let at = due_key(id);
+    let mut claim = doc! {
+        at: {"$cond": [{"$eq": ["$automation_v2", true]},
+            date(now + Duration::seconds(continuation::ADMISSION_LEASE_SECONDS)),
+            date(now + Duration::seconds(LEASE_SECONDS))]},
+        "fence": Uuid::new_v4().to_string(),
+        "claim_generation": generation,
+        "claimed_wake_generation": {"$cond": [{"$eq": ["$automation_v2", true]}, {"$ifNull": ["$wake_generation", 0]}, "$$REMOVE"]},
+        "admission_lease_until": {"$cond": [{"$eq": ["$automation_v2", true]}, date(now + Duration::seconds(continuation::ADMISSION_LEASE_SECONDS)), "$$REMOVE"]},
+    };
+    if at == GROUP_TASK_AT {
+        // The first observed due attempt opens a bounded admission window.
+        // Expired leases and full-pool retries keep that original window.
+        claim.insert(
+            "expires_at",
+            doc! {"$ifNull": [
+                "$expires_at", date(now + Duration::minutes(GROUP_TASK_ADMISSION_GRACE_MINUTES))
+            ]},
+        );
+    }
     Ok(db
         .collection::<Document>(WORK)
         .find_one_and_update(
-            doc! { "_id": id, "at": {"$lte":date(now)} },
-            vec![doc! {"$set": {
-                "at": {"$cond": [{"$eq": ["$automation_v2", true]},
-                    date(now+Duration::seconds(continuation::ADMISSION_LEASE_SECONDS)),
-                    date(now+Duration::seconds(LEASE_SECONDS))]},
-                "fence": Uuid::new_v4().to_string(),
-                "claim_generation": generation,
-                "claimed_wake_generation": {"$cond": [{"$eq": ["$automation_v2", true]}, {"$ifNull": ["$wake_generation", 0]}, "$$REMOVE"]},
-                "admission_lease_until": {"$cond": [{"$eq": ["$automation_v2", true]}, date(now+Duration::seconds(continuation::ADMISSION_LEASE_SECONDS)), "$$REMOVE"]},
-            }}],
+            doc! { "_id": id, at: {"$lte": date(now)} },
+            vec![doc! {"$set": claim}],
         )
         .return_document(ReturnDocument::After)
         .await?)
@@ -188,25 +247,27 @@ pub fn retain_shutdown_release(
     generation: &str,
     runtime: &super::shutdown::Runtime,
 ) -> super::shutdown::ReleaseTicket {
+    let id = job.get_str("_id").unwrap_or_default();
     runtime.register_release(super::shutdown::Release {
         safe_after_stop: job.get_str("kind").ok() != Some("pause_notice"),
         db: db.clone(),
         collection: WORK,
         filter: doc! {
-            "_id": job.get_str("_id").unwrap_or_default(),
+            "_id": id,
             "fence": job.get_str("fence").unwrap_or_default(),
             "claim_generation": generation,
         },
         update: doc! {
-            "$set": {"at": bson::DateTime::from_millis(0), "fence": ""},
+            "$set": {due_key(id): bson::DateTime::from_millis(0), "fence": ""},
             "$unset": {"claim_generation": "", "admission_lease_until": ""},
         },
     })
 }
 
 pub async fn reschedule(db: &Database, job: &Document, at: Option<DateTime<Utc>>) -> AppResult<()> {
+    let id = job.get_str("_id").unwrap_or_default();
     let filter = doc! {
-        "_id": job.get_str("_id").unwrap_or_default(),
+        "_id": id,
         "fence": job.get_str("fence").unwrap_or_default(),
     };
     if job.get_bool("automation_v2").unwrap_or(false)
@@ -221,7 +282,7 @@ pub async fn reschedule(db: &Database, job: &Document, at: Option<DateTime<Utc>>
         db.collection::<Document>(WORK)
             .update_one(
                 filter,
-                doc! { "$set": {"at":date(at)}, "$unset": {"claim_generation": ""} },
+                doc! { "$set": {due_key(id):date(at)}, "$unset": {"claim_generation": ""} },
             )
             .await?;
     } else {
@@ -267,6 +328,15 @@ pub async fn set_schedule_job(
 
 pub fn new_run(trigger: &Trigger, at: DateTime<Utc>, deadline: DateTime<Utc>) -> TriggerRun {
     TriggerRun {
+        source: Some(trigger.source),
+        configured_agent_id: match &trigger.delivery {
+            crate::models::trigger::TriggerDelivery::Assistant { agent_id, .. } => {
+                Some(agent_id.clone())
+            }
+            _ => None,
+        },
+        org_specialist_owner_id: None,
+        member_use: Default::default(),
         coordinator: None,
         work: None,
         trigger_generation: None,
@@ -282,6 +352,7 @@ pub fn new_run(trigger: &Trigger, at: DateTime<Utc>, deadline: DateTime<Utc>) ->
         outcome: RunOutcome::Pending,
         confirmation_policy: None,
         reason: None,
+        blocking_run_id: None,
         failure_reason: None,
         started_at: None,
         finished_at: None,
@@ -309,12 +380,12 @@ pub(crate) async fn insert_run(
     db: &Database,
     run: &TriggerRun,
     session: &mut ClientSession,
-) -> AppResult<()> {
+) -> AppResult<TriggerRun> {
     super::erasure_admission::fence_in_session(db, &run.user_id, session).await?;
     let stored = db
         .collection::<Document>(TRIGGERS)
         .find_one_and_update(
-            doc! { "_id": &run.trigger_id, "status": "active" },
+            doc! { "_id": &run.trigger_id, "user_id": &run.user_id, "status": "active" },
             doc! { "$inc": {"run_version":1,"history_count":1} },
         )
         .session(&mut *session)
@@ -336,26 +407,115 @@ pub(crate) async fn insert_run(
     }
     let trigger: Trigger = bson::from_document(stored)
         .map_err(|error| AppError::Internal(format!("Read trigger during admission: {error}")))?;
-    let outstanding = db
-        .collection::<TriggerRun>(RUNS)
-        .count_documents(doc! {
-            "trigger_id": &run.trigger_id,
-            "outcome": {
-                "$in": [
-                    RunOutcome::Pending.as_str(),
-                    RunOutcome::Started.as_str(),
-                    RunOutcome::Waiting.as_str(),
-                ],
-            },
-            "reason": { "$nin": ["overlap_skip", "queue_full"] },
-        })
-        .session(&mut *session)
-        .await?;
+    let outstanding = doc! {
+        "trigger_id": &run.trigger_id,
+        "user_id": &run.user_id,
+        "outcome": {
+            "$in": [
+                RunOutcome::Pending.as_str(),
+                RunOutcome::Started.as_str(),
+                RunOutcome::Waiting.as_str(),
+            ],
+        },
+        "reason": { "$nin": ["overlap_skip", "queue_full"] },
+    };
     let mut run = run.clone();
-    if outstanding > 0 && trigger.overlap == crate::models::trigger_schedule::OverlapPolicy::Skip {
-        run.reason = Some("overlap_skip".into());
-    } else if outstanding >= 2 {
+    if trigger.overlap == crate::models::trigger_schedule::OverlapPolicy::Skip {
+        if let Some(blocking_run_id) = find_blocking_run(db, outstanding, Some(session)).await? {
+            run.reason = Some("overlap_skip".into());
+            run.blocking_run_id = Some(blocking_run_id);
+        }
+    } else if db
+        .collection::<Document>(RUNS)
+        .count_documents(outstanding)
+        .limit(2)
+        .session(&mut *session)
+        .await?
+        >= 2
+    {
         run.reason = Some("queue_full".into());
+    }
+    if let TriggerDelivery::Assistant { agent_id, .. } = &trigger.delivery {
+        // Persist the target even for a denied occurrence. Re-adding a person must
+        // never turn a previously refused occurrence into eligible queued work.
+        let org = match trigger
+            .assistant_target_owner
+            .as_ref()
+            .filter(|target| &target.agent_id == agent_id)
+            .map(|target| target.owner_id.as_str())
+        {
+            Some(owner) if owner == run.user_id => None,
+            Some(owner) => Some(owner.to_owned()),
+            None => {
+                let agent = db
+                    .collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+                    .find_one(doc! {"_id":agent_id})
+                    .projection(doc! {"user_id":1})
+                    .session(&mut *session)
+                    .await?;
+                let owner = agent.as_ref().and_then(|a| a.get_str("user_id").ok());
+                let mut org = None;
+                if let Some(owner) = owner {
+                    let resolved = if owner == run.user_id {
+                        Some(owner)
+                    } else {
+                        let identity = db
+                            .collection::<Document>("users")
+                            .find_one(doc! {"_id":owner})
+                            .projection(doc! {"user_type":1})
+                            .session(&mut *session)
+                            .await?;
+                        identity.as_ref().map(|row| {
+                            if row.get_str("user_type") == Ok("org") {
+                                org = Some(owner.to_owned());
+                                owner
+                            } else {
+                                run.user_id.as_str()
+                            }
+                        })
+                    };
+                    if let Some(resolved) = resolved {
+                        db.collection::<Document>(TRIGGERS)
+                            .update_one(
+                                doc! {"_id":&trigger.id},
+                                doc! {"$set":{"assistant_target_owner":{"agent_id":agent_id,"owner_id":resolved}}},
+                            )
+                            .session(&mut *session)
+                            .await?;
+                    }
+                }
+                org
+            }
+        };
+        if let Some(org) = org {
+            run.agent_id = Some(agent_id.clone());
+            match super::org_agent_service::fence_member_use(
+                db,
+                session,
+                &run.user_id,
+                &org,
+                agent_id,
+                false,
+            )
+            .await
+            {
+                Ok(revision)
+                    if revision.eligibility_revision
+                        == trigger
+                            .assistant_target_owner
+                            .as_ref()
+                            .map_or(0, |t| t.eligibility_revision) =>
+                {
+                    run.member_use = revision
+                }
+                Ok(_) => run.reason = Some("target_unavailable".into()),
+                Err(AppError::Forbidden(_) | AppError::NotFound(_)) => {
+                    run.reason = Some("target_unavailable".into())
+                }
+                Err(error) => return Err(error),
+            }
+            run.org_specialist_owner_id = Some(org);
+        }
     }
     db.collection::<TriggerRun>(RUNS)
         .insert_one(&run)
@@ -372,7 +532,48 @@ pub(crate) async fn insert_run(
         })
         .session(session)
         .await?;
-    Ok(())
+    Ok(run)
+}
+
+async fn find_blocking_run(
+    db: &Database,
+    filter: Document,
+    session: Option<&mut ClientSession>,
+) -> AppResult<Option<String>> {
+    let runs = db.collection::<Document>(RUNS);
+    let lookup = runs
+        .find_one(filter)
+        .sort(doc! { "scheduled_at": 1, "_id": 1 })
+        .projection(doc! { "_id": 1 });
+    let blocker = match session {
+        Some(session) => lookup.session(session).await?,
+        None => lookup.await?,
+    };
+    blocker
+        .map(|row| {
+            row.get_str("_id")
+                .map(str::to_owned)
+                .map_err(|error| AppError::Internal(format!("Read blocking schedule run: {error}")))
+        })
+        .transpose()
+}
+
+pub(crate) async fn find_running_blocker(
+    db: &Database,
+    run: &TriggerRun,
+    session: Option<&mut ClientSession>,
+) -> AppResult<Option<String>> {
+    find_blocking_run(
+        db,
+        doc! {
+            "trigger_id": &run.trigger_id,
+            "user_id": &run.user_id,
+            "_id": { "$ne": &run.id },
+            "outcome": { "$in": [RunOutcome::Started.as_str(), RunOutcome::Waiting.as_str()] },
+        },
+        session,
+    )
+    .await
 }
 
 /// Advance the schedule and create its occurrence in one transaction. The job's
@@ -435,7 +636,7 @@ pub async fn claim_occurrence(
                 let at = compute::latest(spec, now)?.unwrap_or(due).max(due);
                 let mut run = new_run(&trigger, at, at + compute::grace(spec, at)?);
                 run.dispatch_at = Some(at + dispatch_offset(&trigger.id, spec, at)?);
-                insert_run(&db, &run, session).await?;
+                let run = insert_run(&db, &run, session).await?;
                 // Catch-up executes only the newest occurrence. All missed work is
                 // one metadata-only summary with one deterministic identity/audit.
                 let missed = if due < at {
@@ -528,16 +729,14 @@ pub async fn enqueue_now(db: &Database, trigger: &Trigger) -> AppResult<TriggerR
         .unwrap_or(Duration::hours(1));
     let run = new_run(trigger, now, now + grace);
     let db = db.clone();
-    let saved = run.clone();
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
         .and_run2(async move |session| {
-            transactions::transaction_result(insert_run(&db, &saved, session).await)
+            transactions::transaction_result(insert_run(&db, &run, session).await)
         })
         .await
-        .map_err(transactions::map_transaction_error)?;
-    Ok(run)
+        .map_err(transactions::map_transaction_error)
 }
 
 pub async fn history(
@@ -570,6 +769,28 @@ pub async fn history(
         .await?)
 }
 
+/// Preserve who chose the terminal code, including when recovering an old reply.
+#[derive(Clone, Copy)]
+pub enum FinishReason<'a> {
+    Scheduler(Option<&'a str>),
+    SettledTurn(&'a str),
+    Overlap { blocking_run_id: &'a str },
+}
+
+impl<'a> FinishReason<'a> {
+    pub fn from_result(turn: Option<&'a str>, delivery: Option<&'a str>) -> Self {
+        turn.map_or(Self::Scheduler(delivery), Self::SettledTurn)
+    }
+
+    fn code(self) -> Option<&'a str> {
+        match self {
+            Self::Scheduler(code) => code,
+            Self::SettledTurn(code) => Some(code),
+            Self::Overlap { .. } => Some("overlap"),
+        }
+    }
+}
+
 pub async fn finish(
     db: &Database,
     run_id: &str,
@@ -581,7 +802,7 @@ pub async fn finish(
         db,
         doc! {"_id": run_id, "outcome": {"$in": ["pending", "started", "waiting"]}},
         outcome,
-        reason,
+        FinishReason::Scheduler(reason),
         frontend,
     )
     .await
@@ -607,7 +828,7 @@ pub async fn finish_thread_result(
         } else {
             RunOutcome::Completed
         },
-        error,
+        FinishReason::from_result(error, None),
         frontend,
     )
     .await
@@ -617,27 +838,29 @@ async fn finish_matching(
     db: &Database,
     filter: Document,
     outcome: RunOutcome,
-    reason: Option<&str>,
+    reason: FinishReason<'_>,
     frontend: &str,
 ) -> AppResult<()> {
     let mut session = db.client().start_session().await?;
-    let work_db = db.clone();
-    let reason = reason.map(str::to_owned);
-    let frontend = frontend.to_owned();
     let run = session
         .start_transaction()
-        .and_run2(async move |session| {
-            let result = Box::pin(finish_update(
-                &work_db,
-                filter.clone(),
-                outcome,
-                reason.as_deref(),
-                &frontend,
-                session,
-            ))
-            .await;
-            transactions::transaction_result(result)
-        })
+        .and_run(
+            (db, filter, outcome, reason, frontend),
+            |session, (db, filter, outcome, reason, frontend)| {
+                Box::pin(async move {
+                    let result = Box::pin(finish_update(
+                        db,
+                        filter.clone(),
+                        *outcome,
+                        *reason,
+                        frontend,
+                        session,
+                    ))
+                    .await;
+                    transactions::transaction_result(result)
+                })
+            },
+        )
         .await
         .map_err(transactions::map_transaction_error)?;
     if let Some(run) = run {
@@ -658,7 +881,25 @@ pub fn finish_claimed<'a>(
     // The scheduler settles many exit paths. Keep each transaction's state
     // out of its polling frame while it starts a complete assistant turn.
     Box::pin(finish_claimed_inner(
-        db, job, run_id, outcome, reason, frontend,
+        db, job, run_id, outcome, reason, None, frontend,
+    ))
+}
+
+pub fn finish_overlap_skip<'a>(
+    db: &'a Database,
+    job: &'a Document,
+    run_id: &'a str,
+    blocking_run_id: &'a str,
+    frontend: &'a str,
+) -> futures::future::BoxFuture<'a, AppResult<()>> {
+    Box::pin(finish_claimed_inner(
+        db,
+        job,
+        run_id,
+        RunOutcome::Skipped,
+        Some("overlap"),
+        Some(blocking_run_id),
+        frontend,
     ))
 }
 
@@ -668,6 +909,7 @@ async fn finish_claimed_inner(
     run_id: &str,
     outcome: RunOutcome,
     reason: Option<&str>,
+    blocking_run_id: Option<&str>,
     frontend: &str,
 ) -> AppResult<()> {
     let mut session = db.client().start_session().await?;
@@ -676,6 +918,7 @@ async fn finish_claimed_inner(
     let id = run_id.to_owned();
 
     let reason = reason.map(str::to_owned);
+    let blocking_run_id = blocking_run_id.map(str::to_owned);
     let frontend = frontend.to_owned();
     let run = session
         .start_transaction()
@@ -705,7 +948,10 @@ async fn finish_claimed_inner(
                         "outcome": { "$in": [RunOutcome::Pending.as_str(),RunOutcome::Waiting.as_str()] },
                     },
                     outcome,
-                    reason.as_deref(),
+                    blocking_run_id.as_deref().map_or(
+                        FinishReason::Scheduler(reason.as_deref()),
+                        |blocking_run_id| FinishReason::Overlap { blocking_run_id },
+                    ),
                     &frontend,
                     session,
                 ))
@@ -722,34 +968,60 @@ async fn finish_claimed_inner(
     Ok(())
 }
 
+fn scheduler_failure(
+    reason: Option<&str>,
+) -> Box<crate::models::assistant_message::TurnFailureReason> {
+    let code = reason
+        .and_then(super::assistant_nyxagent::diagnostic_code)
+        .unwrap_or("run_failed");
+    Box::new(crate::models::assistant_message::TurnFailureReason::new(
+        "nyxid",
+        "scheduler",
+        code,
+        None,
+    ))
+}
+
 async fn finish_update(
     db: &Database,
     filter: Document,
     outcome: RunOutcome,
-    reason: Option<&str>,
+    finish_reason: FinishReason<'_>,
     frontend: &str,
     session: &mut ClientSession,
 ) -> AppResult<Option<TriggerRun>> {
+    let reason = finish_reason.code();
     let now = Utc::now();
     let collection = db.collection::<TriggerRun>(RUNS);
+    let mut fields = doc! {
+        "outcome": outcome.as_str(),
+        "reason": {"$cond": [{"$and": [{"$eq": ["$coordinator.protocol", 2]}, outcome == RunOutcome::Completed && reason.is_none()]}, "coordinator_completed", {"$literal": reason}]},
+        "finished_at": date(now),
+        "duration_ms": {
+            "$cond": [
+                { "$ne": ["$started_at", null] },
+                { "$subtract": [date(now), "$started_at"] },
+                null,
+            ],
+        },
+    };
+    if let FinishReason::Overlap { blocking_run_id } = finish_reason {
+        fields.insert("blocking_run_id", doc! { "$literal": blocking_run_id });
+    }
+    if reason == Some("cancelled") {
+        fields.insert("failure_reason", bson::Bson::Null);
+    } else if outcome == RunOutcome::Failed
+        && let FinishReason::Scheduler(reason) = finish_reason
+    {
+        let fallback = bson::to_bson(&scheduler_failure(reason))
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        fields.insert(
+            "failure_reason",
+            doc! {"$ifNull": ["$failure_reason", {"$literal": fallback}]},
+        );
+    }
     let action = collection
-        .find_one_and_update(
-            filter,
-            vec![doc! {
-                "$set": {
-                    "outcome": outcome.as_str(),
-                    "reason": {"$cond": [{"$and": [{"$eq": ["$coordinator.protocol", 2]}, outcome == RunOutcome::Completed && reason.is_none()]}, "coordinator_completed", {"$literal": reason}]},
-                    "finished_at": date(now),
-                    "duration_ms": {
-                        "$cond": [
-                            { "$ne": ["$started_at", null] },
-                            { "$subtract": [date(now), "$started_at"] },
-                            null,
-                        ],
-                    },
-                },
-            }],
-        )
+        .find_one_and_update(filter, vec![doc! {"$set": fields}])
         .return_document(ReturnDocument::After);
     let mut run = action.session(&mut *session).await?;
     if let Some(run) = &mut run {
@@ -931,6 +1203,68 @@ pub async fn audit(db: &Database, owner: &str, event: &str, metadata: Document) 
     .await;
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_BUDGET_NOW: DateTime<Utc>;
+}
+
+/// Debit one automation admission while committing its owned turn.
+pub(crate) async fn charge_owner_budget_in_session(
+    db: &Database,
+    owner: &str,
+    now: DateTime<Utc>,
+    session: &mut ClientSession,
+) -> AppResult<()> {
+    #[cfg(test)]
+    let now = TEST_BUDGET_NOW.try_with(|at| *at).unwrap_or(now);
+    let settings = db
+        .collection::<crate::models::assistant_settings::AssistantSettings>(
+            crate::models::assistant_settings::COLLECTION_NAME,
+        )
+        .find_one(doc! { "_id": owner })
+        .session(&mut *session)
+        .await?
+        .unwrap_or_else(|| crate::models::assistant_settings::AssistantSettings::defaults(owner));
+    let hour = now.timestamp().div_euclid(3600);
+    let day = now.timestamp().div_euclid(86400);
+    let current = db
+        .collection::<Document>(BUDGETS)
+        .find_one(doc! { "_id": owner })
+        .session(&mut *session)
+        .await?
+        .unwrap_or_default();
+    let hourly = if current.get_i64("hour").ok() == Some(hour) {
+        current.get_i32("hourly").unwrap_or_default()
+    } else {
+        0
+    };
+    let daily = if current.get_i64("day").ok() == Some(day) {
+        current.get_i32("daily").unwrap_or_default()
+    } else {
+        0
+    };
+    if hourly >= settings.trigger_runs_per_hour || daily >= settings.trigger_runs_per_day {
+        return Err(AppError::TriggerRateLimited);
+    }
+    db.collection::<Document>(BUDGETS)
+        .update_one(
+            doc! { "_id": owner },
+            doc! {
+                "$set": {
+                    "hour": hour,
+                    "day": day,
+                    "hourly": hourly+1,
+                    "daily": daily+1,
+                    "expires_at": date(now+Duration::days(2)),
+                },
+            },
+        )
+        .upsert(true)
+        .session(&mut *session)
+        .await?;
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct TurnClaim {
     /// Server readiness decision; only first admission may enroll.
@@ -949,11 +1283,14 @@ pub fn admit_turn<'a>(
     claim: &'a TurnClaim,
     thread: &'a str,
     turn: &'a str,
+    member_use: crate::models::org_membership::MemberUse,
     session: &'a mut ClientSession,
 ) -> futures::future::BoxFuture<'a, AppResult<Option<crate::models::trigger_run::AutomationWork>>> {
     // Keep the schedule's transaction state out of the enclosing owner-turn
     // admission future, which also carries the assistant's authority fences.
-    Box::pin(admit_turn_inner(db, owner, claim, thread, turn, session))
+    Box::pin(admit_turn_inner(
+        db, owner, claim, thread, turn, member_use, session,
+    ))
 }
 
 async fn admit_turn_inner(
@@ -962,6 +1299,7 @@ async fn admit_turn_inner(
     claim: &TurnClaim,
     thread: &str,
     turn: &str,
+    member_use: crate::models::org_membership::MemberUse,
     session: &mut ClientSession,
 ) -> AppResult<Option<crate::models::trigger_run::AutomationWork>> {
     let now = Utc::now();
@@ -1014,29 +1352,23 @@ async fn admit_turn_inner(
         .session(&mut *session)
         .await?
         .ok_or_else(|| AppError::Conflict("trigger_paused".into()))?;
-    let running = db
-        .collection::<TriggerRun>(RUNS)
-        .count_documents(doc! {
-            "trigger_id": &run.trigger_id,
-            "_id": { "$ne": &run.id },
-            "outcome": { "$in": [RunOutcome::Started.as_str(), RunOutcome::Waiting.as_str()] },
-        })
-        .session(&mut *session)
-        .await?;
-    if running > 0 {
-        return Err(AppError::Conflict(
-            match trigger.overlap {
-                crate::models::trigger_schedule::OverlapPolicy::Skip => "trigger_overlap_skip",
-                _ => "trigger_overlap_queue",
+    if run.member_use != member_use || run.reason.as_deref() == Some("target_unavailable") {
+        return Err(AppError::Forbidden("Specialist use access changed".into()));
+    }
+    if let Some(blocking_run_id) = find_running_blocker(db, &run, Some(session)).await? {
+        return Err(match trigger.overlap {
+            crate::models::trigger_schedule::OverlapPolicy::Skip => {
+                AppError::TriggerOverlapSkip { blocking_run_id }
             }
-            .into(),
-        ));
+            _ => AppError::Conflict("trigger_overlap_queue".into()),
+        });
     }
     if !claim.continuation {
         let oldest = db
             .collection::<TriggerRun>(RUNS)
             .find_one(doc! {
                 "trigger_id": &run.trigger_id,
+                "user_id": owner,
                 "outcome": RunOutcome::Pending.as_str(),
                 "reason": { "$nin": ["overlap_skip", "queue_full"] },
             })
@@ -1057,53 +1389,7 @@ async fn admit_turn_inner(
         return Err(AppError::Forbidden("Automations belong to a person".into()));
     }
     if !claim.continuation {
-        let settings = db
-            .collection::<crate::models::assistant_settings::AssistantSettings>(
-                crate::models::assistant_settings::COLLECTION_NAME,
-            )
-            .find_one(doc! { "_id": owner })
-            .session(&mut *session)
-            .await?
-            .unwrap_or_else(|| {
-                crate::models::assistant_settings::AssistantSettings::defaults(owner)
-            });
-        let hour = now.timestamp().div_euclid(3600);
-        let day = now.timestamp().div_euclid(86400);
-        let current = db
-            .collection::<Document>(BUDGETS)
-            .find_one(doc! { "_id": owner })
-            .session(&mut *session)
-            .await?
-            .unwrap_or_default();
-        let hourly = if current.get_i64("hour").ok() == Some(hour) {
-            current.get_i32("hourly").unwrap_or_default()
-        } else {
-            0
-        };
-        let daily = if current.get_i64("day").ok() == Some(day) {
-            current.get_i32("daily").unwrap_or_default()
-        } else {
-            0
-        };
-        if hourly >= settings.trigger_runs_per_hour || daily >= settings.trigger_runs_per_day {
-            return Err(AppError::TriggerRateLimited);
-        }
-        db.collection::<Document>(BUDGETS)
-            .update_one(
-                doc! { "_id": owner },
-                doc! {
-                    "$set": {
-                        "hour": hour,
-                        "day": day,
-                        "hourly": hourly+1,
-                        "daily": daily+1,
-                        "expires_at": date(now+Duration::days(2)),
-                    },
-                },
-            )
-            .upsert(true)
-            .session(&mut *session)
-            .await?;
+        charge_owner_budget_in_session(db, owner, now, session).await?;
     }
     let mut coordinator = run.coordinator.clone();
     if !claim.continuation && claim.enroll_v2 {
@@ -1234,7 +1520,7 @@ async fn run_thread_inner(
     };
     let agent = super::assistant_team_service::agent(db, &trigger.user_id, agent_id).await?;
     let policy = thread_policy.unwrap_or_else(|| default_thread_policy(trigger.source, &agent));
-    let home = if policy == ThreadPolicy::Home {
+    let home = if policy == ThreadPolicy::Home && run.org_specialist_owner_id.is_none() {
         Some(
             super::assistant_team_service::home_thread_for(db, keys, &trigger.user_id, &agent)
                 .await?,
@@ -1282,6 +1568,25 @@ pub(crate) async fn run_thread_in_session(
         .session(&mut *session)
         .await?
         .ok_or(AppError::TriggerDeliveryRecordNotFound)?;
+    if current.member_use.org_use_revision != agent.org_use_revision
+        || current.reason.as_deref() == Some("target_unavailable")
+    {
+        return Err(AppError::Forbidden("Specialist use access changed".into()));
+    }
+    if let Some(org) = &current.org_specialist_owner_id
+        && super::org_agent_service::fence_member_use(
+            db,
+            session,
+            &current.user_id,
+            org,
+            &agent.id,
+            false,
+        )
+        .await?
+            != current.member_use
+    {
+        return Err(AppError::Forbidden("Specialist use access changed".into()));
+    }
     // This write serializes simultaneous first runs and fences edited targets.
     let current_trigger = db
         .collection::<Trigger>(TRIGGERS)
@@ -1313,6 +1618,15 @@ pub(crate) async fn run_thread_in_session(
     };
     let row = if let Some(row) = existing.or_else(|| home.cloned()) {
         row
+    } else if policy == ThreadPolicy::Home && current.org_specialist_owner_id.is_some() {
+        super::assistant_team_service::member_home_in_session(
+            db,
+            keys,
+            &run.user_id,
+            agent,
+            session,
+        )
+        .await?
     } else {
         super::assistant_team_service::create_automation_thread(
             db,

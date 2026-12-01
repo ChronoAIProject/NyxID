@@ -72,7 +72,7 @@ export function SkillProposalView({
       name={card.skill.name}
       version={card.skill.version}
       // NyxBot pins skills only: a combined skill shows Uses badges on its steps.
-      kind="skill"
+
       outline={{
         overview: card.outline.overview,
         steps: card.outline.steps.map((step) => ({
@@ -210,7 +210,6 @@ export function SkillRunView({
     <SkillRunChecklist
       name={run.skill.name}
       version={run.skill.version}
-      kind="skill"
       state={run.state}
       steps={steps}
       elapsed={elapsed}

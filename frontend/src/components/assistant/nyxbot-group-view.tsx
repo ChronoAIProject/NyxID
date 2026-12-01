@@ -1,4 +1,5 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
+import { groupMemberMood } from "@/lib/assistant/use-agent-mood";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { GroupAgentAccessRequest } from "./group-agent-access";
@@ -21,7 +22,7 @@ import {
   type UIEvent,
 } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { Settings2 } from "lucide-react";
+import { ListChecks, Settings2 } from "lucide-react";
 import { toast } from "sonner";
 import { AssistantShell } from "@/components/assistant/assistant-shell";
 import { AssistantLinkModalHost } from "@/components/assistant/assistant-link-modals";
@@ -37,6 +38,8 @@ import { ChatHeaderCompactContext } from "./chat-header-context";
 import { MessageCopyAction } from "./message-copy-action";
 import { MessageTime } from "@/components/assistant/message-time";
 import { AgentDetailsSheet } from "@/components/assistant/nyxbot-agent-details";
+import { GroupDeadlineTasks } from "./group-deadline-tasks";
+import { GroupTaskProposalCard } from "./group-task-proposal";
 import { GroupSettingsDialog } from "@/components/assistant/nyxbot-group-forms";
 import { AccessModeSwitcher } from "@/components/assistant/nyxbot-access-controls";
 import { Button } from "@/components/ui/button";
@@ -195,6 +198,7 @@ export function GroupMessageRow({
                 label: item.label,
                 contentType: item.content_type,
                 origin: item.origin || undefined,
+                pdf: item.pdf,
                 imageInput: item.image_input ?? undefined,
                 imageInputReason: item.image_input_reason ?? undefined,
                 expired: item.expired,
@@ -203,6 +207,7 @@ export function GroupMessageRow({
             />
           ))}
         </UserMessageBubble>
+        {message.task_proposal && <GroupTaskProposalCard groupId={groupId} sourceMessageId={message.id} proposal={message.task_proposal} />}
         <div className="flex max-w-full flex-wrap items-center gap-1"><MessageCopyAction text={projection.copyText} /><MessageTime value={message.created_at} reveal /></div>
       </div>
     );
@@ -254,6 +259,7 @@ export function GroupMessageRow({
                 label: item.label,
                 contentType: item.content_type,
                 origin: item.origin || undefined,
+                pdf: item.pdf,
                 imageInput: item.image_input ?? undefined,
                 imageInputReason: item.image_input_reason ?? undefined,
                 expired: item.expired,
@@ -277,6 +283,7 @@ export function GroupMessageRow({
 function GroupTranscript({
   group,
   messages,
+  pendingActions,
   hasOlder,
   onLoadOlder,
   onOpenAgent,
@@ -284,6 +291,8 @@ function GroupTranscript({
 }: {
   readonly group: AssistantGroup;
   readonly messages: readonly AssistantGroupMessage[];
+  /** Members' cards waiting for a decision (already loaded with the transcript). */
+  readonly pendingActions: readonly AssistantGroupPendingAction[];
   readonly hasOlder: boolean;
   readonly onLoadOlder: () => Promise<void>;
   readonly onOpenAgent: (agentId: string) => void;
@@ -411,7 +420,8 @@ function GroupTranscript({
               className="grid grid-cols-[30px_minmax(0,1fr)] items-center"
             >
               <span className="flex w-6 justify-center">
-                <AgentAvatar agent={working[0]!} size="md" />
+                {/* The agent producing the reply: decorative; the label below carries the state. */}
+                <AgentAvatar agent={working[0]!} size="md" mood={groupMemberMood(working[0]!.id, pendingActions)} animated />
               </span>
               <span className="flex items-center gap-2 text-13 text-muted-foreground">
                 <WorkingDots />
@@ -471,10 +481,12 @@ function GroupHeader({
   group,
   onOpenAgent,
   onOpenSettings,
+  onOpenTasks,
 }: {
   readonly group?: AssistantGroup;
   readonly onOpenAgent: (agentId: string) => void;
   readonly onOpenSettings: () => void;
+  readonly onOpenTasks?: () => void;
 }) {
   useUiTranslation();
   const lead = group?.members.find(
@@ -515,7 +527,11 @@ function GroupHeader({
               />
               {working}{translateUi(" working")}</HeaderItem>
           ) : null}
-          {group ? <HeaderItem className="ml-auto">
+          {group ? <HeaderItem className="ml-auto flex">
+            {onOpenTasks && <Button size={compact ? "icon" : "sm"} variant="ghost" aria-label={translateUi("Group tasks")} title={translateUi("Group tasks")} onClick={onOpenTasks}>
+              <ListChecks aria-hidden="true" />
+              <span className={compact ? "sr-only" : undefined}>{translateUi("Group tasks")}</span>
+            </Button>}
             <Button
               size={compact ? "icon" : "sm"}
               variant="ghost"
@@ -747,15 +763,19 @@ export function NyxAgentGroupPage({
   const composerRef = useRef<HTMLDivElement>(null);
   const [composerHeight, setComposerHeight] = useState(0);
   const [detailsAgentId, setDetailsAgentId] = useState<string>();
+  const [tasksOpen, setTasksOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [draftText, setDraftText] = useState("");
   const [recipientSelection, setRecipientSelection] =
     useState<RecipientSelection>(NO_RECIPIENT_EDITS);
   // Server names are authoritative; the inventory only fills older payloads.
-  const group =
+  const namedGroup =
     transcript.data && !transcript.error
     ? groupWithDisplayNames(transcript.data.group, agents.data?.agents)
     : undefined;
+  const restricted = new Set(agents.data?.agents.filter((agent) => agent.can_use === false).map((agent) => agent.id));
+  const group = namedGroup && { ...namedGroup, members: namedGroup.members.map((member) =>
+    restricted.has(member.id) ? { ...member, unavailable: true } : member) };
   const messages = (
     transcript.error ? [] : (transcript.data?.messages ?? [])
   ).map((message) =>
@@ -809,6 +829,7 @@ export function NyxAgentGroupPage({
       name: member.mention_handle ?? (people.some((p) => personAlias(p) === member.name.toLowerCase() || p.handle === member.name.toLowerCase()) ? member.id : memberMention(member, group?.members ?? [])),
       kind: member.kind,
       display_name: withDisplayName(member, agents.data?.agents).display_name || member.name,
+      avatar: member.avatar,
       shared: member.shared,
       owner_name: member.owner_name,
     })), ...people.map((person) => ({ id: person.id, name: person.handle!, display_name: person.display_name, kind: "person" as const }))];
@@ -836,6 +857,7 @@ export function NyxAgentGroupPage({
             group={group}
             onOpenAgent={setDetailsAgentId}
             onOpenSettings={() => setSettingsOpen(true)}
+            onOpenTasks={group && !mock && !group.collaboration && group.owner?.type !== "org" ? () => setTasksOpen(true) : undefined}
           />
         ) : null}
         {group ? (
@@ -844,12 +866,20 @@ export function NyxAgentGroupPage({
               <GroupTranscript
                 group={group}
                 messages={messages}
+                pendingActions={transcript.error ? [] : (transcript.data?.pending_actions ?? [])}
                 hasOlder={Boolean(transcript.data?.before_seq)}
                 onLoadOlder={transcript.loadOlder}
                 onOpenAgent={setDetailsAgentId}
                 bottomInset={composerHeight}
               />
             </AssistantLinkModalHost>
+            {tasksOpen && !mock && !group.collaboration && group.owner?.type !== "org" && (
+              <GroupDeadlineTasks key={group.id} group={group}
+                eligibleMembers={group.members.filter((member) => !member.shared && !member.destroyed && !member.unavailable && agents.data?.agents.some(
+                  (agent) => agent.id === member.id && agent.owner_kind !== "org" && !agent.share_role && (!agent.owner_id || agent.owner_id === user?.id),
+                ))}
+                onClose={() => setTasksOpen(false)} />
+            )}
             {settingsOpen && group.collaboration ? <CollaborationSettings group={group} agents={agents.data?.agents ?? []} onClose={() => setSettingsOpen(false)} onLeft={() => {setSettingsOpen(false); goTo();}} /> : settingsOpen ? (
               <GroupSettingsDialog
                 group={group}

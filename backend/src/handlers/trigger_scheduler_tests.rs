@@ -1,4 +1,6 @@
 use super::*;
+#[path = "trigger_group_task_route_tests.rs"]
+mod group_task_routes;
 #[path = "trigger_model_scope_tests.rs"]
 mod model_scope_tests;
 #[path = "trigger_notification_tests.rs"]
@@ -42,22 +44,39 @@ async fn setup(name: &str) -> (AppState, Calls, tokio::task::JoinHandle<()>) {
 }
 
 async fn setup_reply(name: &str, reply: &str) -> (AppState, Calls, tokio::task::JoinHandle<()>) {
+    setup_with_discovery(name, reply, Router::new()).await
+}
+
+async fn setup_with_discovery(
+    name: &str,
+    reply: &str,
+    discovery: Router,
+) -> (AppState, Calls, tokio::task::JoinHandle<()>) {
     let reply = reply.to_owned();
     let calls: Calls = Arc::new(Mutex::new(Vec::new()));
     let sink = calls.clone();
-    let upstream = Router::new().route(
+    let upstream = discovery.route(
         "/v1/responses",
         post(move |headers: HeaderMap, Json(body): Json<Value>| {
             let sink = sink.clone();
             let reply = reply.clone();
             async move {
+                let background = body["background"] == true;
+                let session = body["conversation"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("conv_{}", Uuid::new_v4().simple()));
                 sink.lock().await.push(Call {
                     authorization: headers["authorization"].to_str().unwrap().into(),
                     body,
                 });
-                let session = format!("conv_{}", Uuid::new_v4().simple());
                 let response = format!("resp_{}_{}", &session[5..], Uuid::new_v4().simple());
                 let stream = async_stream::stream! {
+                    if background {
+                        let created = json!({"type":"response.created", "sequence_number":0,
+                            "response":{"id":response,"conversation":{"id":session}}});
+                        yield Ok::<_, Infallible>(Event::default().data(created.to_string()));
+                    }
                     let completed = json!({
                         "type": "response.completed",
                         "sequence_number": 1,
@@ -83,6 +102,9 @@ async fn setup_reply(name: &str, reply: &str) -> (AppState, Calls, tokio::task::
     let (state, _, server) = setup_with_response_router(name, upstream).await;
     (state, calls, server)
 }
+
+#[path = "trigger_handoff_discovery_tests.rs"]
+mod handoff_discovery;
 
 async fn setup_with_response_router(
     name: &str,
@@ -233,6 +255,136 @@ async fn completed(state: &AppState, trigger: &Trigger) -> TriggerRun {
     .unwrap()
 }
 
+async fn completed_context_run(
+    state: &AppState,
+    trigger: &Trigger,
+    calls: &Calls,
+) -> (AssistantConversation, Value, u32) {
+    let run = schedules::enqueue_now(&state.db, trigger).await.unwrap();
+    let job = schedules::claim(&state.db, &run.id, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    Box::pin(run_job_once(state, &job)).await.unwrap();
+    let projected = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Some(trigger) = state
+                .db
+                .collection::<Trigger>(TRIGGERS)
+                .find_one(doc! {"_id": &trigger.id, "schedule_state.last_run._id": &run.id})
+                .await
+                .unwrap()
+            {
+                break trigger.schedule_state.last_run.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        projected.outcome,
+        RunOutcome::Completed,
+        "{:?}",
+        projected.reason
+    );
+    let thread = projected.thread_id.unwrap();
+    let summary = engine::checkpoint_summary(&state.db, OWNER, &thread)
+        .await
+        .unwrap();
+    let row = summary.conversation.clone();
+    let context = crate::handlers::assistant_nyxagent::ContextResponse::from(summary);
+    let mut calls = calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    (
+        row,
+        calls.pop().unwrap().body,
+        context.session_input_chars.unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn schedule_context_new_starts_each_run_without_prior_session_or_recap() {
+    let (state, calls, server) = setup_reply("schedule_ctx_new", "Earlier report result").await;
+    let agent = specialist(&state).await;
+    team::remember(&state.db, OWNER, &agent.id, "Include local dates", None)
+        .await
+        .unwrap();
+    let trigger = automation(&state, &agent.id, Some(ThreadPolicy::New)).await;
+    let (first, _, _) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    let (second, body, chars) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    assert_ne!(first.id, second.id);
+    assert_ne!(first.nyxagent_session_id, second.nyxagent_session_id);
+    assert!(body.get("conversation").is_none());
+    let instructions = body["instructions"].as_str().unwrap();
+    let input = body["input"].as_str().unwrap();
+    assert!(!instructions.contains("Previous context (after reset)"));
+    assert!(
+        !instructions.contains("Earlier report result") && !input.contains("Earlier report result")
+    );
+    assert!(input.contains("Include local dates"));
+    assert_eq!(
+        chars as usize,
+        instructions.chars().count() + input.chars().count()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn schedule_context_dedicated_resumes_then_starts_fresh_after_owner_reset() {
+    let (state, calls, server) =
+        setup_reply("schedule_ctx_dedicated", "Earlier report result").await;
+    let agent = specialist(&state).await;
+    let trigger = automation(&state, &agent.id, None).await;
+    let (first, _, initial_chars) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    team::remember(&state.db, OWNER, &agent.id, "Use local dates", None)
+        .await
+        .unwrap();
+    let (second, resumed, chars) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    assert_eq!(first.id, second.id);
+    assert_eq!(
+        resumed["conversation"].as_str().unwrap(),
+        first.nyxagent_session_id.as_deref().unwrap()
+    );
+    assert!(
+        !resumed["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Previous context (after reset)")
+    );
+    let input = resumed["input"].as_str().unwrap();
+    assert!(input.contains("Use local dates"));
+    assert_eq!(
+        chars as usize,
+        initial_chars as usize + input.chars().count()
+    );
+
+    engine::reset_context(&state.db, OWNER, &first.id)
+        .await
+        .unwrap();
+    let summary = engine::checkpoint_summary(&state.db, OWNER, &first.id)
+        .await
+        .unwrap();
+    assert!(summary.checkpoint.is_none());
+    assert_eq!(
+        crate::handlers::assistant_nyxagent::ContextResponse::from(summary).session_input_chars,
+        Some(0)
+    );
+    let (third, fresh, chars) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    assert_eq!(first.id, third.id);
+    assert!(fresh.get("conversation").is_none());
+    let prompt = fresh["instructions"].as_str().unwrap();
+    let input = fresh["input"].as_str().unwrap();
+    assert!(!prompt.contains("Previous context (after reset)"));
+    assert!(!prompt.contains("Earlier report result") && !input.contains("Earlier report result"));
+    assert!(input.contains("Use local dates"));
+    assert_eq!(
+        chars as usize,
+        prompt.chars().count() + input.chars().count()
+    );
+    server.abort();
+}
+
 #[tokio::test]
 async fn schedule_on_stopped_home_replaces_unconfirmed_execution_credential() {
     use crate::services::{assistant_agent_credential_service as credentials, key_service};
@@ -248,9 +400,11 @@ async fn schedule_on_stopped_home_replaces_unconfirmed_execution_credential() {
             .unwrap()
             .unwrap();
     let stopped = crate::models::assistant_conversation::StoppedWindow {
+        manager_origin: None,
         turn_id: Uuid::new_v4().to_string(),
         window_key: Uuid::new_v4().to_string(),
         credential_id: old.api_key_id.clone(),
+        destination_hash: None,
     };
     let updated = state
         .db
@@ -443,6 +597,7 @@ async fn schedule_missed_grace_overlap_and_budgets() {
     let first = schedules::enqueue_now(&state.db, &trigger).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     let skipped = schedules::enqueue_now(&state.db, &trigger).await.unwrap();
+    assert_eq!(skipped.blocking_run_id.as_deref(), Some(first.id.as_str()));
     let job = schedules::claim(&state.db, &skipped.id, Utc::now())
         .await
         .unwrap()
@@ -460,6 +615,16 @@ async fn schedule_missed_grace_overlap_and_budgets() {
             .as_deref(),
         Some("overlap_skip")
     );
+    let history = schedules::history(&state.db, &trigger, None, None)
+        .await
+        .unwrap();
+    let response = crate::handlers::triggers::run_response(
+        history
+            .into_iter()
+            .find(|run| run.id == skipped.id)
+            .unwrap(),
+    );
+    assert_eq!(response.blocking_run_id.as_deref(), Some(first.id.as_str()));
     state
         .db
         .collection::<Document>(schedules::BUDGETS)
@@ -497,6 +662,85 @@ async fn schedule_missed_grace_overlap_and_budgets() {
             .status,
         TriggerStatus::Active
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn schedule_records_the_owned_overlap_found_at_dispatch() {
+    let (state, calls, server) = setup("schedule_dispatch_overlap").await;
+    let agent = team::ensure_nyxbot(&state.db, OWNER).await.unwrap();
+    let trigger = automation(&state, &agent.id, Some(ThreadPolicy::New)).await;
+    let now = Utc::now();
+    let runs = state.db.collection::<TriggerRun>(RUNS);
+
+    // Even an older row with this trigger ID cannot identify another owner.
+    let mut foreign = schedules::new_run(&trigger, now - Duration::minutes(2), now);
+    foreign.user_id = Uuid::new_v4().to_string();
+    foreign.outcome = RunOutcome::Started;
+    runs.insert_one(&foreign).await.unwrap();
+    let pending = schedules::enqueue_now(&state.db, &trigger).await.unwrap();
+    assert!(pending.reason.is_none());
+    assert!(pending.blocking_run_id.is_none());
+
+    // Simulate a different worker starting or recovering an older occurrence
+    // between insertion and assistant turn admission.
+    let mut live = schedules::new_run(&trigger, now - Duration::minutes(1), now);
+    live.outcome = RunOutcome::Waiting;
+    runs.insert_one(&live).await.unwrap();
+    let job = schedules::claim(&state.db, &pending.id, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // A new blocker can also appear after the worker's preliminary check.
+    // Verify what the admission transaction returns in that case.
+    let claim = schedules::TurnClaim {
+        enroll_v2: false,
+        run_id: pending.id.clone(),
+        fence: job.get_str("fence").unwrap().to_owned(),
+        trigger_updated_at: trigger.updated_at,
+        continuation: false,
+    };
+    let db = state.db.clone();
+    let mut session = db.client().start_session().await.unwrap();
+    let conflict = session
+        .start_transaction()
+        .and_run2(async move |session| {
+            crate::services::api_key_mutation_service::transaction_result(
+                schedules::admit_turn(
+                    &db,
+                    OWNER,
+                    &claim,
+                    "thread",
+                    "turn",
+                    Default::default(),
+                    session,
+                )
+                .await,
+            )
+        })
+        .await
+        .map_err(crate::services::api_key_mutation_service::map_transaction_error)
+        .unwrap_err();
+    assert!(matches!(
+        conflict,
+        AppError::TriggerOverlapSkip { blocking_run_id } if blocking_run_id == live.id
+    ));
+
+    run_job_once(&state, &job).await.unwrap();
+
+    let history = schedules::history(&state.db, &trigger, None, None)
+        .await
+        .unwrap();
+    assert!(!history.iter().any(|run| run.id == foreign.id));
+    let blocked = history.iter().find(|run| run.id == pending.id).unwrap();
+    assert_eq!(blocked.outcome, RunOutcome::Skipped);
+    assert_eq!(blocked.reason.as_deref(), Some("overlap"));
+    assert_eq!(blocked.blocking_run_id.as_deref(), Some(live.id.as_str()));
+    assert!(blocked.started_at.is_none());
+    let live = history.into_iter().find(|run| run.id == live.id).unwrap();
+    assert_eq!(live.outcome, RunOutcome::Waiting);
+    assert!(calls.lock().await.is_empty());
     server.abort();
 }
 
@@ -564,33 +808,47 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
             .unwrap(),
         10000
     );
+    state
+        .db
+        .collection::<Document>(schedules::WORK)
+        .insert_one(
+            doc! { "_id": "group-task:due", schedules::GROUP_TASK_AT: schedules::date(now) },
+        )
+        .await
+        .unwrap();
     let explain = state
         .db
         .run_command(doc! {
             "explain": {
-                "find": schedules::WORK,
-                "filter": { "at": {"$lte":schedules::date(now)} },
-                "projection": { "_id": 1, "at": 1 },
-                "sort": { "at": 1, "_id": 1 },
+                "aggregate": schedules::WORK,
+                "pipeline": schedules::due_pipeline(now),
+                "cursor": {},
                 "hint": "trigger_work_due",
             },
             "verbosity": "executionStats",
         })
         .await
         .unwrap();
-    let stats = explain.get_document("executionStats").unwrap();
-    assert_eq!(stats.get_i32("totalDocsExamined").unwrap(), 0);
-    assert!(stats.get_i32("totalKeysExamined").unwrap() <= 2);
-    eprintln!(
-        "S7 covering explain: {}",
-        serde_json::to_string(stats).unwrap()
-    );
+    let explain = serde_json::to_value(explain).unwrap();
+    for cursor in [
+        "/stages/0/$cursor",
+        "/stages/1/$unionWith/pipeline/0/$cursor",
+    ] {
+        let cursor = explain.pointer(cursor).expect("discovery cursor");
+        let plan = &cursor["queryPlanner"]["winningPlan"];
+        assert!(plan.to_string().contains("PROJECTION_COVERED"));
+        let stats = &cursor["executionStats"];
+        assert_eq!(stats["nReturned"], 1);
+        assert_eq!(stats["totalDocsExamined"], 0);
+        assert_eq!(stats["totalKeysExamined"], 1);
+        eprintln!("S7 covering explain: {stats}");
+    }
     let start = std::time::Instant::now();
     for _ in 0..100 {
-        assert_eq!(schedules::due(&state.db, now).await.unwrap().len(), 1);
+        assert_eq!(schedules::due(&state.db, now).await.unwrap().len(), 2);
     }
     eprintln!(
-        "S7 discovery at 10000 active schedules / 1 due: {:.3} ms/query",
+        "S7 discovery at 10000 active schedules / 1 due schedule and 1 due group task: {:.3} ms/query",
         start.elapsed().as_secs_f64() * 10.0
     );
     let start = std::time::Instant::now();
@@ -632,6 +890,12 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
     schedules::reschedule(&state.db, &claim, Some(now + Duration::days(1)))
         .await
         .unwrap();
+    state
+        .db
+        .collection::<Document>(schedules::WORK)
+        .delete_one(doc! { "_id": "group-task:due" })
+        .await
+        .unwrap();
     let start = std::time::Instant::now();
     for _ in 0..100 {
         assert_eq!(tick(&state).await.unwrap(), 0);
@@ -639,16 +903,6 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
     eprintln!(
         "S7 idle tick at 10000 schedules: {:.3} ms/tick (one covered query)",
         start.elapsed().as_secs_f64() * 10.0
-    );
-    let plan = explain
-        .get_document("queryPlanner")
-        .unwrap()
-        .get_document("winningPlan")
-        .unwrap();
-    assert!(
-        serde_json::to_string(plan)
-            .unwrap()
-            .contains("PROJECTION_COVERED")
     );
     server.abort();
 }
@@ -684,7 +938,28 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
     let (state, _, server) = setup("schedule_authority").await;
     let agent = specialist(&state).await;
     let trigger = automation(&state, &agent.id, None).await;
+    let triggers = state
+        .db
+        .collection::<bson::Document>(crate::models::trigger::COLLECTION_NAME);
+    triggers
+        .update_one(
+            doc! {"_id":&trigger.id},
+            doc! {"$unset":{"assistant_target_owner":""}},
+        )
+        .await
+        .unwrap();
     let first = schedules::enqueue_now(&state.db, &trigger).await.unwrap();
+    assert_eq!(
+        triggers
+            .find_one(doc! {"_id":&trigger.id})
+            .await
+            .unwrap()
+            .unwrap()
+            .get_document("assistant_target_owner")
+            .unwrap()
+            .get_str("owner_id"),
+        Ok(OWNER)
+    );
     let thread = Box::pin(schedules::run_thread(
         &state.db,
         &state.encryption_keys,
@@ -730,7 +1005,9 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
     assert!(key.allowed_platform_service_ids.is_empty());
     let chat = ChatAuthority {
         key_version: 0,
+        turn_usage: None,
         voice_parent_conversation_id: None,
+        channel_guest: None,
         platform_model_context: None,
         automation_work: None,
         execution_group_id: None,
@@ -773,7 +1050,9 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
     assert!(refused);
     let guest = ChatAuthority {
         key_version: 0,
+        turn_usage: None,
         voice_parent_conversation_id: None,
+        channel_guest: None,
         platform_model_context: None,
         automation_work: None,
         execution_group_id: None,
@@ -1226,7 +1505,16 @@ async fn confirmation_waits_and_resumes(kind: &str) {
         .start_transaction()
         .and_run2(async move |session| {
             crate::services::api_key_mutation_service::transaction_result(
-                schedules::admit_turn(&db, OWNER, &claim, &thread_id, &user_run.id, session).await,
+                schedules::admit_turn(
+                    &db,
+                    OWNER,
+                    &claim,
+                    &thread_id,
+                    &user_run.id,
+                    Default::default(),
+                    session,
+                )
+                .await,
             )
         })
         .await
@@ -1237,6 +1525,11 @@ async fn confirmation_waits_and_resumes(kind: &str) {
         .collection::<AssistantAcknowledgement>(ACKS)
         .insert_one(AssistantAcknowledgement {
             skill_run_id: None,
+            meta_contexts: Vec::new(),
+            eligibility_revision: 0,
+            target_eligibility_revisions: Default::default(),
+            org_maintenance_targets: Default::default(),
+            org_maintain_revision: 0,
             activity_execution: None,
             automation_work: None,
             execution_task: None,
@@ -1648,6 +1941,130 @@ async fn result_transport_responses(
 }
 
 #[tokio::test]
+async fn scheduled_notification_dispatch_honors_overlap_policy() {
+    use crate::models::notification_channel::{COLLECTION_NAME as CHANNELS, NotificationChannel};
+
+    let db = connect_transaction_test_database("schedule_notification_overlap").await;
+    schedules::indexes(&db).await.unwrap();
+    db.collection(USERS)
+        .insert_one(test_user(OWNER, UserType::Person))
+        .await
+        .unwrap();
+    let mut state = test_app_state(db);
+    let (client, requests, server) = result_transport().await;
+    state.http_client = client;
+    state.config.telegram_bot_token = Some("fixture-bot".into());
+    let mut channel =
+        crate::services::notification_service::get_or_create_channel(&state.db, OWNER)
+            .await
+            .unwrap();
+    channel.telegram_enabled = true;
+    channel.telegram_chat_id = Some(42);
+    state
+        .db
+        .collection::<NotificationChannel>(CHANNELS)
+        .replace_one(doc! { "_id": &channel.id }, &channel)
+        .await
+        .unwrap();
+    let runs = state.db.collection::<TriggerRun>(RUNS);
+
+    for overlap in [OverlapPolicy::Skip, OverlapPolicy::Queue] {
+        let now = Utc::now();
+        let trigger = trigger_service::create(
+            &state.db,
+            &state.encryption_keys,
+            trigger_service::CreateInput {
+                source: TriggerSource::Schedule,
+                setup_watch_id: None,
+                user_id: OWNER.into(),
+                label: "Scheduled notification".into(),
+                user_service_id: None,
+                overlap,
+                schedule: Some(ScheduleSpec {
+                    timing: ScheduleKind::Every {
+                        amount: 5,
+                        unit: IntervalUnit::Minutes,
+                        anchor: now,
+                    },
+                    start: None,
+                    end: None,
+                    max_runs: None,
+                    grace_seconds: Some(60),
+                }),
+                verification: TriggerVerification::Schedule,
+                delivery: TriggerDelivery::Notification,
+            },
+        )
+        .await
+        .unwrap()
+        .trigger;
+        let pending = schedules::enqueue_now(&state.db, &trigger).await.unwrap();
+        assert_eq!(pending.outcome, RunOutcome::Pending);
+        assert!(pending.reason.is_none());
+
+        // An older occurrence becomes active after insertion.
+        let mut blocker = schedules::new_run(&trigger, now - Duration::minutes(1), now);
+        blocker.outcome = RunOutcome::Started;
+        runs.insert_one(&blocker).await.unwrap();
+        let job = schedules::claim(&state.db, &pending.id, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        Box::pin(run_job_once(&state, &job)).await.unwrap();
+
+        let saved = runs
+            .find_one(doc! { "_id": &pending.id })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.reason.as_deref(), Some("overlap"));
+        assert!(saved.started_at.is_none());
+        assert!(requests.lock().await.is_empty());
+
+        schedules::finish(
+            &state.db,
+            &blocker.id,
+            RunOutcome::Completed,
+            None,
+            &state.config.frontend_url,
+        )
+        .await
+        .unwrap();
+        let retry = schedules::claim(&state.db, &pending.id, Utc::now() + Duration::seconds(2))
+            .await
+            .unwrap();
+
+        match overlap {
+            OverlapPolicy::Skip => {
+                assert_eq!(saved.outcome, RunOutcome::Skipped);
+                assert_eq!(saved.blocking_run_id.as_deref(), Some(blocker.id.as_str()));
+                assert!(saved.finished_at.is_some());
+                assert!(retry.is_none());
+                assert!(requests.lock().await.is_empty());
+            }
+            OverlapPolicy::Queue => {
+                assert_eq!(saved.outcome, RunOutcome::Pending);
+                assert!(saved.blocking_run_id.is_none());
+                Box::pin(run_job_once(&state, &retry.expect("queued retry")))
+                    .await
+                    .unwrap();
+                let delivered = runs
+                    .find_one(doc! { "_id": &pending.id })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(delivered.outcome, RunOutcome::Completed);
+                let requests = requests.lock().await;
+                assert_eq!(requests.len(), 1);
+                assert!(requests[0].0.ends_with("/sendMessage"));
+                assert_eq!(requests[0].1["chat_id"], 42);
+            }
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn schedule_result_delivers_to_telegram_and_push_with_live_acl() {
     let (mut state, _, agent_server) = setup("schedule_result_transport").await;
     let (client, requests, transport_server) = result_transport().await;
@@ -1680,27 +2097,27 @@ async fn schedule_result_delivers_to_telegram_and_push_with_live_acl() {
     let channel_id = Uuid::new_v4().to_string();
     let chat_id = Uuid::new_v4().to_string();
     let now = mongodb::bson::DateTime::now();
-    let encrypted = state.encryption_keys.encrypt(b"test-token").await.unwrap();
-    state
-        .db
-        .collection::<Document>(crate::models::channel_bot::COLLECTION_NAME)
-        .insert_one(doc! {
-            "_id": &bot_id,
-            "user_id": OWNER,
-            "platform": "telegram",
-            "label": "My Telegram bot",
-            "bot_token_encrypted": mongodb::bson::Binary{subtype:mongodb::bson::spec::BinarySubtype::Generic,bytes:encrypted},
-            "platform_bot_id": "123",
-            "platform_bot_username": "test_bot",
-            "webhook_registered": true,
-            "webhook_secret_hash": "fixture",
-            "status": "active",
-            "is_active": true,
-            "created_at": now,
-            "updated_at": now,
-        })
-        .await
-        .unwrap();
+    crate::handlers::credential_record_fixtures::BotSecret::Token
+        .insert(
+            &state.db,
+            &state.encryption_keys,
+            doc! {
+                "_id": &bot_id,
+                "user_id": OWNER,
+                "platform": "telegram",
+                "label": "My Telegram bot",
+                "platform_bot_id": "123",
+                "platform_bot_username": "test_bot",
+                "webhook_registered": true,
+                "webhook_secret_hash": "fixture",
+                "status": "active",
+                "is_active": true,
+                "created_at": now,
+                "updated_at": now,
+            },
+            b"test-token",
+        )
+        .await;
     state
         .db
         .collection::<Document>(crate::models::nyxbot_channel::COLLECTION_NAME)
@@ -2034,7 +2451,16 @@ async fn schedule_queue_one_busy_grace_and_edit_fence() {
         .start_transaction()
         .and_run2(async move |session| {
             crate::services::api_key_mutation_service::transaction_result(
-                schedules::admit_turn(&db, OWNER, &claim, "thread", "turn", session).await,
+                schedules::admit_turn(
+                    &db,
+                    OWNER,
+                    &claim,
+                    "thread",
+                    "turn",
+                    Default::default(),
+                    session,
+                )
+                .await,
             )
         })
         .await;
@@ -2048,7 +2474,9 @@ async fn schedule_long_downtime_records_skips_without_a_catchup_burst() {
     let (state, calls, server) = setup("schedule_downtime").await;
     let agent = team::ensure_nyxbot(&state.db, OWNER).await.unwrap();
     let mut trigger = automation(&state, &agent.id, None).await;
-    let anchor = Utc::now() - Duration::days(3) - Duration::seconds(1);
+    // Recover inside the latest occurrence's two-minute grace period, after
+    // its dispatch offset (at most one quarter of the grace period).
+    let anchor = Utc::now() - Duration::days(3) - Duration::minutes(1);
     let spec = ScheduleSpec {
         timing: ScheduleKind::Every {
             amount: 5,
@@ -2084,31 +2512,57 @@ async fn schedule_long_downtime_records_skips_without_a_catchup_burst() {
         )
         .await
         .unwrap();
+    let now = Utc::now();
+    let due = schedules::due(&state.db, now).await.unwrap();
+    let [work] = due.as_slice() else {
+        panic!("expected one due schedule, found {}", due.len());
+    };
+    let id = work.get_str("_id").unwrap();
+    assert_eq!(id, format!("schedule:{}", trigger.id));
+    let job = schedules::claim(&state.db, id, now).await.unwrap().unwrap();
+
     let started = std::time::Instant::now();
-    tick(&state).await.unwrap();
+    let latest = schedules::claim_occurrence(&state.db, &job, now)
+        .await
+        .unwrap()
+        .expect("coalesce the backlog and enqueue its latest occurrence");
     let claim_elapsed = started.elapsed();
-    eprintln!("S7 3-day 5-minute catch-up: {claim_elapsed:?}");
-    assert!(claim_elapsed < std::time::Duration::from_secs(5));
+    assert!(
+        claim_elapsed < std::time::Duration::from_secs(5),
+        "coalescing 864 missed occurrences took {claim_elapsed:?}"
+    );
+    assert_eq!(latest.trigger_id, trigger.id);
+    assert!(latest.dispatch_at.expect("recurring dispatch time") <= now);
+    assert!(now < latest.deadline);
+    assert_eq!(
+        state
+            .db
+            .collection::<TriggerRun>(RUNS)
+            .count_documents(doc! {"trigger_id": &trigger.id})
+            .await
+            .unwrap(),
+        2,
+        "the claim must write only the latest run and its missed-window summary"
+    );
     tokio::time::timeout(std::time::Duration::from_secs(40), async {
+        assert_eq!(tick(&state).await.unwrap(), 1, "expected one due run");
         loop {
-            tick(&state).await.unwrap();
-            if state
+            let run = state
                 .db
                 .collection::<TriggerRun>(RUNS)
-                .count_documents(
-                    doc! { "trigger_id": &trigger.id, "outcome": RunOutcome::Completed.as_str() },
-                )
+                .find_one(doc! { "_id": &latest.id })
                 .await
                 .unwrap()
-                == 1
-            {
+                .expect("latest occurrence must remain in history");
+            if !matches!(run.outcome, RunOutcome::Pending | RunOutcome::Started) {
+                assert_eq!(run.outcome, RunOutcome::Completed, "{:?}", run.reason);
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("latest run did not complete within 40 seconds of the catch-up claim");
     assert_eq!(calls.lock().await.len(), 1);
     assert_eq!(
         state
@@ -2678,6 +3132,16 @@ async fn nyxagent_route_group_rejects_developer_apps_and_accepts_first_party_cli
             "POST",
             "/api/v1/assistant/nyxagent/agents",
             json!({ "name": "untrusted", "description": "No authority" }),
+        ),
+        (
+            "GET",
+            "/api/v1/assistant/nyxagent/groups/nyxg-fixture/tasks",
+            Value::Null,
+        ),
+        (
+            "PATCH",
+            "/api/v1/assistant/nyxagent/groups/nyxg-fixture/tasks/example",
+            json!({ "action": "complete" }),
         ),
     ] {
         for scheme in ["Bearer", "DPoP"] {
@@ -3551,6 +4015,26 @@ async fn scheduler_terminal_paths_reset_admitted_failure_streaks() {
             .unwrap();
         assert_eq!(saved_run.outcome, RunOutcome::Failed, "{reason}");
         assert_eq!(saved_run.reason.as_deref(), Some(reason));
+        if reason == "credential_invalid" {
+            assert!(
+                saved_run.failure_reason.is_none(),
+                "legacy reply had no attribution"
+            );
+            assert!(
+                crate::handlers::triggers::run_response(saved_run.clone())
+                    .failure_reason
+                    .is_none()
+            );
+        } else {
+            let failure = saved_run
+                .failure_reason
+                .as_ref()
+                .expect("scheduler failure reason");
+            assert_eq!(
+                (&*failure.source, &*failure.stage, &*failure.code),
+                ("nyxid", "scheduler", reason)
+            );
+        }
         assert!(saved_run.terminal_result_recorded);
         let saved = state
             .db

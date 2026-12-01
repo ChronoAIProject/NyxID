@@ -23,6 +23,8 @@ pub const MAX_ARCHIVE: usize = 4 * 1024 * 1024;
 const MAX_EXPANDED: usize = 8 * 1024 * 1024;
 const MAX_FILES: usize = 256;
 
+#[cfg(test)]
+pub(crate) mod source_fixture;
 /// Server-only binding carried by the existing bound Ornn reader.
 #[derive(Clone)]
 pub(crate) struct OrnnSkillRead {
@@ -369,6 +371,72 @@ impl OrnnOutcome {
     }
 }
 
+/// Build only the literal version lookup supported by Ornn's id-or-name route.
+pub(crate) fn publication_version_path(name: &str, version: &str) -> Option<String> {
+    let (major, minor) = version.split_once('.')?;
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || [major, minor]
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(format!("/api/v1/skills/{name}?version={version}"))
+}
+
+type DispatchTransition = futures::future::BoxFuture<'static, AppResult<()>>;
+
+#[derive(Clone)]
+pub struct PublicationDispatch(std::sync::Arc<PublicationAttempt>);
+
+struct PublicationAttempt {
+    transition: std::sync::Mutex<Option<DispatchTransition>>,
+    may_have_sent: std::sync::atomic::AtomicBool,
+}
+
+impl PublicationDispatch {
+    pub(super) fn new(transition: DispatchTransition) -> Self {
+        Self(std::sync::Arc::new(PublicationAttempt {
+            transition: std::sync::Mutex::new(Some(transition)),
+            may_have_sent: false.into(),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test() -> Self {
+        Self::new(Box::pin(async { Ok(()) }))
+    }
+
+    pub(crate) async fn begin(&self) -> AppResult<()> {
+        let transition = self
+            .0
+            .transition
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| AppError::Conflict("Publication attempt ended".into()))?;
+        transition.await
+    }
+
+    pub(crate) fn transport_attempt(&self, may_have_sent: bool) {
+        self.0
+            .may_have_sent
+            .store(may_have_sent, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Read only once the proxy task has stopped. A process crash instead
+    /// leaves the durable started marker in force for read-only reconciliation.
+    pub(crate) fn may_have_sent(&self) -> bool {
+        self.0
+            .may_have_sent
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 #[async_trait::async_trait]
 pub trait OrnnReader: Sync {
     /// Must use the acting person's live identity, never a shared master credential.
@@ -399,6 +467,36 @@ pub trait OrnnReader: Sync {
         }
     }
 
+    async fn version_by_name(&self, name: &str, version: &str, as_owner: bool) -> OrnnOutcome {
+        let Some(path) = publication_version_path(name, version) else {
+            return OrnnOutcome::LocalRefusal(OrnnLocalRefusal::InvalidPath);
+        };
+        if as_owner {
+            self.classified_as_owner(http::Method::GET, &path, Vec::new())
+                .await
+        } else {
+            self.classified(http::Method::GET, &path, Vec::new()).await
+        }
+    }
+
+    async fn publish(
+        &self,
+        method: http::Method,
+        path: &str,
+        body: Vec<u8>,
+        dispatch: PublicationDispatch,
+        as_owner: bool,
+    ) -> OrnnOutcome {
+        if let Err(error) = dispatch.begin().await {
+            return OrnnOutcome::LocalError(error);
+        }
+        if as_owner {
+            self.classified_as_owner(method, path, body).await
+        } else {
+            self.classified(method, path, body).await
+        }
+    }
+
     /// Owner-authorized publication uses the injected transport with the
     /// acting person's identity, without the conversation's restricted key.
     async fn classified_as_owner(
@@ -419,6 +517,21 @@ impl<R: OrnnReader> OrnnReader for OwnerPublicationReader<'_, R> {
         self.classified(http::Method::GET, path, Vec::new())
             .await
             .into_app_result()
+    }
+
+    async fn version_by_name(&self, name: &str, version: &str, _as_owner: bool) -> OrnnOutcome {
+        self.0.version_by_name(name, version, true).await
+    }
+
+    async fn publish(
+        &self,
+        method: http::Method,
+        path: &str,
+        body: Vec<u8>,
+        dispatch: PublicationDispatch,
+        _as_owner: bool,
+    ) -> OrnnOutcome {
+        self.0.publish(method, path, body, dispatch, true).await
     }
 
     async fn classified(&self, method: http::Method, path: &str, body: Vec<u8>) -> OrnnOutcome {
@@ -929,18 +1042,15 @@ fn attached_pin<'a>(
     skill: &str,
     dependency: Option<&str>,
 ) -> AppResult<(&'a SkillReference, &'a str, &'a str, &'a str)> {
-    let root = agent
-        .skills
-        .iter()
-        .find(|r| !r.disabled && (r.skill_id == skill || r.name == skill))
-        .ok_or(AppError::SkillRead(
-            crate::errors::skill_read::SkillReadReason::SkillNotBound,
-        ))?;
+    let root = super::assistant_system_skills_service::resolve(agent, None, skill).ok_or(
+        AppError::SkillRead(crate::errors::skill_read::SkillReadReason::SkillNotBound),
+    )?;
     let (id, version, hash) = if let Some(dep) = dependency {
         let d = root
             .dependencies
             .iter()
-            .find(|d| d.skill_id == dep || d.name == dep)
+            .find(|d| d.skill_id == dep)
+            .or_else(|| root.dependencies.iter().find(|d| d.name == dep))
             .ok_or(AppError::SkillRead(
                 crate::errors::skill_read::SkillReadReason::SkillNotBound,
             ))?;
@@ -952,6 +1062,9 @@ fn attached_pin<'a>(
     Ok((root, id, version, hash))
 }
 
+/// A source locator is not authority. Authenticate the current selected archive
+/// before comparing it, including on a stale or missing continuation locator.
+/// One locator binds the root and its entire closure, across paths/dependencies.
 pub async fn read(
     reader: &impl OrnnReader,
     agent: &AssistantAgent,
@@ -959,12 +1072,25 @@ pub async fn read(
     dependency: Option<&str>,
     path: &str,
     offset: usize,
+    fingerprint: Option<&str>,
 ) -> AppResult<Value> {
-    let (_, id, version, hash) = attached_pin(agent, skill, dependency)?;
+    use crate::errors::skill_read::SkillReadReason;
+
+    let (root, id, version, hash) = attached_pin(agent, skill, dependency)?;
     if path != "/" && !safe_path(path) {
         return Err(invalid("Use a package-relative file path"));
     }
     let files = package(&download(reader, id, version, hash).await?)?;
+    let source = hex::encode(Sha256::digest(
+        serde_json::to_vec(&json!(["nyxid:skill-source:v1", agent.id, root]))
+            .expect("skill pins serialize"),
+    ));
+    if fingerprint.is_some_and(|expected| expected != source) {
+        return Err(AppError::SkillRead(SkillReadReason::SourceChanged));
+    }
+    if offset > 0 && fingerprint.is_none() {
+        return Err(AppError::SkillRead(SkillReadReason::SourceRequired));
+    }
     let content = if path == "/" {
         files.keys().cloned().collect::<Vec<_>>().join("\n")
     } else {
@@ -976,7 +1102,18 @@ pub async fn read(
         )
         .map_err(|_| invalid("This file is binary; only UTF-8 text is readable"))?
     };
-    page(&content, id, version, path, offset)
+    page_with_metadata(
+        &content,
+        (id, version, path),
+        offset,
+        PAGE_BUDGET,
+        CONTINUE_READ,
+        &json!({
+            "source_fingerprint": source,
+            "archive_sha256": hash,
+            "sha256": hex::encode(Sha256::digest(content.as_bytes())),
+        }),
+    )
 }
 
 /// The structured NYX template outline of exactly `pin` (#2331 skill cards):
@@ -1188,10 +1325,10 @@ pub(crate) async fn pinned_files(
 
 /// Serialized MCP tool-result budget for one page, leaving room for the
 /// JSON-RPC envelope and NyxAgent's own result decoration.
-const PAGE_BUDGET: usize = 9200;
+pub(crate) const PAGE_BUDGET: usize = 9200;
 /// Smallest outline page budget; always leaves room for some content.
 const MIN_OUTLINE_BUDGET: usize = 2500;
-const CONTINUE_READ: &str = "Read again with next_offset to continue.";
+const CONTINUE_READ: &str = "Continue the same skill/dependency/path with offset=next_offset and source_fingerprint. Carry the fingerprint to other files and dependencies, including offset 0. Join content without separators; verify total_bytes and sha256.";
 
 /// Size of `value` as an MCP text result, including its second JSON escape layer.
 pub fn wire_len(value: &Value) -> usize {
@@ -1200,6 +1337,7 @@ pub fn wire_len(value: &Value) -> usize {
         .len()
 }
 
+#[cfg(test)]
 fn page(content: &str, id: &str, version: &str, path: &str, offset: usize) -> AppResult<Value> {
     page_with(
         content,
@@ -1221,6 +1359,25 @@ fn page_with(
     budget: usize,
     hint: &str,
 ) -> AppResult<Value> {
+    page_with_metadata(
+        content,
+        (id, version, path),
+        offset,
+        budget,
+        hint,
+        &json!({}),
+    )
+}
+
+fn page_with_metadata(
+    content: &str,
+    identity: (&str, &str, &str),
+    offset: usize,
+    budget: usize,
+    hint: &str,
+    metadata: &Value,
+) -> AppResult<Value> {
+    let (id, version, path) = identity;
     if offset > content.len() || !content.is_char_boundary(offset) {
         return Err(invalid("Offset must be a UTF-8 byte boundary in the file"));
     }
@@ -1230,7 +1387,11 @@ fn page_with(
             end -= 1;
         }
         let complete = end >= content.len();
-        let result = json!({"skill_id":id,"version":version,"path":path,"offset":offset,"next_offset":(!complete).then_some(end),"total_bytes":content.len(),"untrusted_guidance":true,"content":&content[offset..end],"complete":complete,"continuation_hint":(!complete).then_some(hint)});
+        let mut result = json!({"skill_id":id,"version":version,"path":path,"offset":offset,"next_offset":(!complete).then_some(end),"total_bytes":content.len(),"untrusted_guidance":true,"content":&content[offset..end],"complete":complete,"continuation_hint":(!complete).then_some(hint)});
+        result
+            .as_object_mut()
+            .expect("page")
+            .extend(metadata.as_object().expect("page metadata").clone());
         if wire_len(&result) <= budget {
             return Ok(result);
         }
@@ -1401,9 +1562,7 @@ pub async fn set(
     } else {
         vec![doc! {"skills_revision": selection.expected_revision}]
     };
-    let result = db
-        .collection::<AssistantAgent>(COLLECTION_NAME)
-        .update_one(
+    let result = super::org_agent_service::update_maintained(db,owner,&agent,
             doc! {"_id": id, "user_id": &agent.user_id, "destroyed_at": bson::Bson::Null, "$or": revisions},
             doc! {"$set": {
                 "skills": bson::to_bson(&selection.skills).map_err(|_| invalid("Invalid skills"))?,
@@ -1413,7 +1572,7 @@ pub async fn set(
             }},
         )
         .await?;
-    if result.matched_count != 1 {
+    if result.is_none() {
         return Err(AppError::Conflict(
             "Skills changed; reload the current revision".into(),
         ));

@@ -2172,6 +2172,7 @@ async fn turn_commands(name: &str, flag: bool, eligible: bool) -> Vec<(String, S
             "reply",
             &mut String::new(),
             &mut None,
+            None,
         ),
     )
     .await;
@@ -3333,6 +3334,65 @@ async fn an_ineligible_turn_keeps_the_stable_guidance_and_lists_no_skill_tools()
             .unwrap(),
         "",
         "no card or run state reaches an ineligible turn"
+    );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stale_attach_continuation_after_stop_cannot_start_another_run() {
+    let (f, ornn) = ready("skill_attach_after_stop", &[]).await;
+    set_mode(&f, crate::models::assistant_settings::AccessMode::Autopilot).await;
+    let card_id = add_and_start(&f, &ornn).await;
+    let selection = exact(&f, &ornn).await;
+    let chat = chat(&f).await;
+    let chain = attach::candidate(&f.state.db, &chat, &agent(&f).await, &selection)
+        .await
+        .unwrap()
+        .unwrap();
+    attach_call(&f, &ornn, &selection, None).await.unwrap();
+    let run = runs_of(&f).await.pop().unwrap();
+    runs::stop(&f.state.db, &f.owner, &f.row.id, &run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let cancelled = runs_of(&f).await.pop().unwrap();
+    assert!(matches!(
+        attach::attached(&f.state.db, &chat, &chain, &selection.skills).await,
+        Ok(None) | Err(AppError::AssistantTurnRequired)
+    ));
+    let current = runs_of(&f).await;
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].revision, cancelled.revision);
+    assert_eq!(current[0].state, RunState::Cancelled);
+    assert!(row(&f).await.open_skill_run_id.is_none());
+    assert_eq!(card(&f, &card_id).await.status, CardStatus::Started);
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn skillset_and_multi_pin_selectors_cannot_be_proposed_as_one_skill() {
+    let (f, ornn) = ready("skillset_not_a_skill", &[RESEARCH]).await;
+    for selector in [
+        "skillset:phone-front-desk-sg".to_owned(),
+        format!("{RESEARCH},{FIRECRAWL}"),
+        uuid::Uuid::new_v4().to_string(),
+    ] {
+        assert!(
+            propose(
+                &f,
+                &ornn,
+                json!({"skill":selector,"version":"1.0","reason":"Fits"})
+            )
+            .await
+            .is_err()
+        );
+    }
+    assert!(runs_of(&f).await.is_empty());
+    assert!(
+        cards::by_status(&f.state.db, &f.owner, &f.row.id, &[CardStatus::Open])
+            .await
+            .unwrap()
+            .is_empty()
     );
     f.state.db.drop().await.unwrap();
 }

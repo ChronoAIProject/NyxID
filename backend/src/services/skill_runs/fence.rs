@@ -51,6 +51,7 @@ pub const NEVER_FENCED: &[&str] = &[
 pub struct Fence {
     /// Identities of calls that completed under the unfinished work.
     pub digests: Vec<String>,
+    pub business_identities: Vec<String>,
     /// Labels of calls whose outcome is unknown (listed, never fenced).
     pub unknown: Vec<String>,
 }
@@ -78,7 +79,14 @@ enum Outcome {
 fn outcome(activity: &TurnActivity) -> Outcome {
     match activity.status.as_str() {
         "completed" => Outcome::Completed,
-        "error" if activity.failure.as_ref().is_some_and(definite) => Outcome::Failed,
+        "error"
+            if activity
+                .failure
+                .as_ref()
+                .is_some_and(|failure| definite(&failure.classification)) =>
+        {
+            Outcome::Failed
+        }
         _ => Outcome::Unknown,
     }
 }
@@ -127,6 +135,16 @@ pub async fn compute(
         }
         match outcome(activity) {
             Outcome::Completed => {
+                if let Some(identity) = activity.business_identity.as_ref().or_else(|| {
+                    activity
+                        .retry_identity
+                        .as_ref()
+                        .filter(|value| value.starts_with("v2:"))
+                }) {
+                    if !fence.business_identities.contains(identity) {
+                        fence.business_identities.push(identity.clone());
+                    }
+                }
                 for identity in [
                     activity.digest.as_deref(),
                     activity.retry_identity.as_deref(),

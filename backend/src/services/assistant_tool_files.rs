@@ -1,7 +1,9 @@
-//! Binary tool results stay encrypted server-side. Model results contain handles only.
+//! Tool files stay encrypted server-side. UTF-8 files preserve short legacy text alongside handles.
 use super::{
-    assistant_acknowledgement_service::ChatAuthority, assistant_upload_service as uploads,
-    attachment_extraction::MAX_BYTES, content_type,
+    assistant_acknowledgement_service::ChatAuthority,
+    assistant_upload_service as uploads,
+    attachment_extraction::{self, MAX_BYTES},
+    content_type,
 };
 use crate::{
     crypto::aes::EncryptionKeys,
@@ -17,6 +19,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 const COLLECTION: &str = crate::models::assistant_attachment::COLLECTION_NAME;
+pub(crate) const CMA_DOWNLOAD_SOURCE: &str = "cma";
 // Leave one MiB for BSON metadata and envelope overhead below MongoDB's limit.
 pub(crate) const INLINE_LIMIT: usize = 15 * 1024 * 1024;
 pub(crate) const CHUNK: usize = 4 * 1024 * 1024;
@@ -32,6 +35,85 @@ pub(crate) fn candidate(status: u16, mime: &str) -> bool {
         && content_type::is_binary_content_type(mime)
         && !content_type::is_text_content_type(mime)
         && super::mcp_service::tool_image_type(Some(mime)).is_none()
+}
+
+// This exact route returns file bytes for an Agent already authenticated by CMA.
+// The caller supplies the resolved catalog slug and effective request, not the
+// model-visible service or operation name.
+pub(crate) fn cma_mp4_name(
+    slug: Option<&str>,
+    method: &reqwest::Method,
+    path: &str,
+    query: Option<&str>,
+) -> Option<String> {
+    if slug != Some("cma") || method != reqwest::Method::GET {
+        return None;
+    }
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let agent = path
+        .strip_prefix("api/v1/agents/")?
+        .strip_suffix("/files/download")?;
+    super::assistant_cma_gateway::validate_remote_id(agent).ok()?;
+    let mut query = url::form_urlencoded::parse(query?.as_bytes());
+    let (key, path) = query.next()?;
+    if key != "path" || query.next().is_some() {
+        return None;
+    }
+    let basename = path.rsplit('/').next()?;
+    let (_, extension) = basename.rsplit_once('.')?;
+    extension
+        .eq_ignore_ascii_case("mp4")
+        .then(|| uploads::safe_name(basename))
+}
+
+pub(crate) async fn retain_cma_mp4(
+    db: &Database,
+    keys: &EncryptionKeys,
+    chat: &ChatAuthority,
+    name: &str,
+    bytes: zeroize::Zeroizing<Vec<u8>>,
+    reservation: uploads::byte_budget::ByteReservation,
+) -> (u16, String) {
+    use super::generated_artifacts::{acquisition::CPU, mp4, sandbox::FILE_BYTES};
+
+    let (bytes, _reservation, readiness) = if bytes.len() > FILE_BYTES {
+        (bytes, reservation, "preview_size_limit")
+    } else if let Ok(cpu) = CPU.clone().try_acquire_owned() {
+        let validation = tokio::task::spawn_blocking(move || {
+            let _cpu = cpu;
+            let readiness = match mp4::validate(&bytes) {
+                Ok(true) => "video",
+                Ok(false) => "preview_codec_unsupported",
+                Err(_) => "mp4_unverified",
+            };
+            (bytes, reservation, readiness)
+        })
+        .await;
+        let Ok(validation) = validation else {
+            return (503, omitted("cma_mp4_validation_failed"));
+        };
+        validation
+    } else {
+        (bytes, reservation, "preview_busy")
+    };
+
+    match super::assistant_cma_tools::chat_eligible(db, chat).await {
+        Ok(true) => {}
+        Ok(false) => return (403, omitted("cma_delivery_authority_unavailable")),
+        Err(_) => return (503, omitted("cma_delivery_authority_unavailable")),
+    }
+    let mime = if readiness == "video" {
+        "video/mp4"
+    } else {
+        "application/octet-stream"
+    };
+    match retain_file(db, keys, chat, name, mime, &bytes, Some(readiness)).await {
+        Ok((attached, text)) => (if attached { 200 } else { 409 }, text),
+        Err(error) => {
+            tracing::warn!(code = error.error_code(), "CMA file retention unavailable");
+            (503, omitted("attachment_storage_or_authority_unavailable"))
+        }
+    }
 }
 
 pub(crate) fn omitted(reason: &str) -> String {
@@ -50,11 +132,12 @@ pub(crate) async fn reserve() -> Option<uploads::byte_budget::ByteReservation> {
 }
 
 /// A binary MIME alone is not enough: many providers label textual results as
-/// application/*. Preserve their original reader unless the bytes are non-UTF-8
-/// or Content-Disposition explicitly identifies a file.
+/// application/*. Preserve their original reader unless a PDF signature,
+/// non-UTF-8 bytes or Content-Disposition identifies a file.
 pub(crate) fn is_file(status: u16, mime: &str, disposition: Option<&str>, bytes: &[u8]) -> bool {
     candidate(status, mime)
-        && (std::str::from_utf8(bytes).is_err()
+        && (attachment_extraction::is_pdf(bytes)
+            || std::str::from_utf8(bytes).is_err()
             || disposition.is_some_and(|value| {
                 let mut parts = disposition_parts(value).into_iter();
                 parts
@@ -69,7 +152,7 @@ pub(crate) fn is_file(status: u16, mime: &str, disposition: Option<&str>, bytes:
             }))
 }
 
-/// No bytes or lossy strings enter the model-facing result for a retained file.
+/// Retained UTF-8 files preserve short legacy text; binary files expose handles only.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn response_text(
     db: &Database,
@@ -79,6 +162,7 @@ pub(crate) async fn response_text(
     mime: &str,
     disposition: Option<&str>,
     fallback: &str,
+    legacy_text: Option<&str>,
     bytes: &[u8],
 ) -> Option<String> {
     if !is_file(status, mime, disposition, bytes) {
@@ -88,13 +172,27 @@ pub(crate) async fn response_text(
         return None;
     }
     let name = filename(disposition, fallback);
-    Some(match retain(db, keys, chat, &name, mime, bytes).await {
+    let result = match retain(db, keys, chat, &name, mime, bytes).await {
         Ok(text) => text,
         Err(error) => {
             tracing::warn!(code = error.error_code(), "Tool file retention unavailable");
             omitted("attachment_storage_or_authority_unavailable")
         }
-    })
+    };
+    // PDF source is not extracted document text, even when it decodes as UTF-8.
+    Some(file_response_text(
+        legacy_text.filter(|_| !attachment_extraction::is_pdf(bytes)),
+        result,
+    ))
+}
+
+fn file_response_text(legacy_text: Option<&str>, handle: String) -> String {
+    match legacy_text.filter(|text| text.chars().take(8_001).count() <= 8_000) {
+        // Preserve every character, including leading/trailing whitespace and
+        // the transport's own BOM/charset decoding, then append one handle line.
+        Some(text) => format!("{text}\n{}", handle.replace('\n', " ")),
+        None => handle,
+    }
 }
 
 /// RFC 5987 UTF-8 extended names take precedence. Reject malformed encodings;
@@ -186,24 +284,32 @@ pub(crate) async fn retain(
     mime: &str,
     bytes: &[u8],
 ) -> AppResult<String> {
+    retain_file(db, keys, chat, name, mime, bytes, None)
+        .await
+        .map(|(_, text)| text)
+}
+
+async fn retain_file(
+    db: &Database,
+    keys: &EncryptionKeys,
+    chat: &ChatAuthority,
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+    cma_readiness: Option<&str>,
+) -> AppResult<(bool, String)> {
     if eligible(Some(chat)).is_none() {
-        return Ok(omitted("live_owner_turn_required"));
+        return Ok((false, omitted("live_owner_turn_required")));
     }
     if bytes.len() > MAX_BYTES {
-        return Ok(omitted("file_exceeds_20_mib"));
+        return Ok((false, omitted("file_exceeds_20_mib")));
     }
     if bytes.is_empty() {
-        return Ok(omitted("empty_file"));
+        return Ok((false, omitted("empty_file")));
     }
     super::assistant_resource_service::require_live(db, chat).await?;
     let mut filter = super::assistant_resource_service::live_filter(chat)?;
-    filter.insert(
-        format!(
-            "active_turn.attachments.{}",
-            super::assistant_nyxagent::MAX_TURN_ATTACHMENTS - 1
-        ),
-        doc! {"$exists":false},
-    );
+    super::assistant_nyxagent::file_attachment_capacity_filter(&mut filter);
     let conversations =
         db.collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME);
     if conversations
@@ -212,13 +318,20 @@ pub(crate) async fn retain(
         .await?
         .is_none()
     {
-        return Ok(omitted("turn_attachment_limit_or_turn_ended"));
+        return Ok((false, omitted("turn_attachment_limit_or_turn_ended")));
     }
+    let name = uploads::safe_name(name);
+    let preview_kind = cma_readiness.filter(|readiness| *readiness == "video");
     let meta = TurnAttachment {
-        artifact: Default::default(),
+        artifact: crate::models::generated_artifact::Metadata {
+            filename: preview_kind.map(|_| name.clone()),
+            preview_kind: preview_kind.map(str::to_owned),
+            source: cma_readiness.map(|_| CMA_DOWNLOAD_SOURCE.to_owned()),
+            ..Default::default()
+        },
         id: Uuid::new_v4().to_string(),
         origin: "tool".into(),
-        label: uploads::safe_name(name),
+        label: name,
         // Old image readers select image/* without validating file metadata.
         // Non-text image types outside the legacy raster path are opaque files.
         content_type: if mime.is_empty()
@@ -231,12 +344,13 @@ pub(crate) async fn retain(
         size: bytes.len() as i64,
         pages: None,
         chat_delivery: Some(false),
+        pdf: None,
         image_input: None,
         image_input_reason: None,
         image_inspection: Some(false),
     };
     let mut row = AssistantAttachment {
-        artifact: Default::default(),
+        artifact: meta.artifact.clone(),
         id: meta.id.clone(),
         origin: "tool".into(),
         user_id: chat.user_id.clone(),
@@ -288,6 +402,8 @@ pub(crate) async fn retain(
             });
         }
     }
+    // Encryption and chunk preparation can outlast the preflight lease.
+    let filter = retention_claim_filter(filter);
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
@@ -305,16 +421,25 @@ pub(crate) async fn retain(
         Ok(true) => super::transaction_service::commit(&mut session).await?,
         Ok(false) => {
             session.abort_transaction().await?;
-            return Ok(omitted("turn_attachment_limit_or_turn_ended"));
+            return Ok((false, omitted("turn_attachment_limit_or_turn_ended")));
         }
         Err(error) => {
             let _ = session.abort_transaction().await;
             return Err(error);
         }
     }
-    Ok(format!(
-        "{}\nUse attachment_id with a file upload operation or nyx__attachment_read; never send file bytes or base64.",
-        json!({"attachment_id":meta.id,"name":meta.label,"type":meta.content_type,"size":meta.size})
+    let handle = json!({"attachment_id":meta.id,"name":meta.label,"type":meta.content_type,"size":meta.size});
+    if let Some(readiness) = cma_readiness {
+        let mut handle = handle;
+        handle["status"] = json!("attached");
+        handle["preview"] = json!(readiness);
+        return Ok((true, handle.to_string()));
+    }
+    Ok((
+        true,
+        format!(
+            "{handle}\nUse attachment_id with a file upload operation or nyx__attachment_read; never send file bytes or base64."
+        ),
     ))
 }
 
@@ -373,6 +498,23 @@ pub(crate) async fn payload(
     Ok(bytes)
 }
 
+fn retention_claim_filter(live_and_capacity: bson::Document) -> bson::Document {
+    let ttl_ms = super::assistant_nyxagent::ACTIVE_TURN_TTL_SECS * 1000;
+    // Keep the existing authority and capacity filter, including its own $expr.
+    // Null or absent leases use the same started_at fallback as live_filter.
+    doc! {"$and": [live_and_capacity, {"$expr": {"$cond": [
+        {"$in": [{"$type": "$active_turn.lease_expires_at"}, ["null", "missing"]]},
+        {"$and": [
+            {"$eq": [{"$type": "$active_turn.started_at"}, "date"]},
+            {"$gt": ["$active_turn.started_at", {"$subtract": ["$$NOW", ttl_ms]}]},
+        ]},
+        {"$and": [
+            {"$eq": [{"$type": "$active_turn.lease_expires_at"}, "date"]},
+            {"$gt": ["$active_turn.lease_expires_at", "$$NOW"]},
+        ]},
+    ]}}]}
+}
+
 fn unavailable() -> AppError {
     AppError::NotFound("Attachment not found or expired".into())
 }
@@ -380,6 +522,110 @@ fn unavailable() -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cma_mp4_selection_requires_the_resolved_catalog_and_exact_download_route() {
+        let method = reqwest::Method::GET;
+        let path = "api/v1/agents/agt_one/files/download";
+        let query = Some("path=reviews%2Ffile.MP4");
+        for path in [path, "/api/v1/agents/agt_one/files/download"] {
+            assert_eq!(
+                cma_mp4_name(Some("cma"), &method, path, query).as_deref(),
+                Some("file.MP4")
+            );
+        }
+        assert_eq!(
+            cma_mp4_name(
+                Some("cma"),
+                &method,
+                "//api/v1/agents/agt_one/files/download",
+                query
+            ),
+            None
+        );
+        assert_eq!(cma_mp4_name(Some("custom"), &method, path, query), None);
+        assert_eq!(
+            cma_mp4_name(Some("cma"), &reqwest::Method::POST, path, query),
+            None
+        );
+        assert_eq!(
+            cma_mp4_name(
+                Some("cma"),
+                &method,
+                "/api/v1/agents/agt_one/files/content",
+                query
+            ),
+            None
+        );
+        assert_eq!(
+            cma_mp4_name(Some("cma"), &method, path, Some("path=a.mp4&path=b.mp4")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn retention_claim_checks_server_time_after_preflight() {
+        use crate::test_utils::connect_transaction_test_database;
+        use chrono::Duration;
+        let db = connect_transaction_test_database("tool_file_claim_clock").await;
+        let rows = db.collection::<bson::Document>("threads");
+        let now = Utc::now();
+        let ttl = Duration::seconds(super::super::assistant_nyxagent::ACTIVE_TURN_TTL_SECS);
+        let at = bson::DateTime::from_chrono;
+        // Preflight saw these leases as valid two minutes before the claim.
+        let cutoff = now - Duration::minutes(2);
+        let mut preflight = doc! {"_id": "thread", "$or": [
+            {"active_turn.lease_expires_at": {"$gt": at(cutoff)}},
+            {"active_turn.lease_expires_at": bson::Bson::Null,
+             "active_turn.started_at": {"$gt": at(cutoff - ttl)}},
+        ]};
+        super::super::assistant_nyxagent::file_attachment_capacity_filter(&mut preflight);
+        let claim = retention_claim_filter(preflight.clone());
+        for legacy in [false, true] {
+            for expired in [false, true] {
+                let expiry = if expired {
+                    now - Duration::minutes(1)
+                } else {
+                    now + Duration::minutes(1)
+                };
+                let mut turn = doc! {"started_at": at(expiry - ttl)};
+                if !legacy {
+                    turn.insert("lease_expires_at", at(expiry));
+                }
+                rows.replace_one(
+                    doc! {"_id": "thread"},
+                    doc! {"_id": "thread", "active_turn": turn},
+                )
+                .upsert(true)
+                .await
+                .unwrap();
+                assert!(rows.find_one(preflight.clone()).await.unwrap().is_some());
+                let result = rows.update_one(claim.clone(), doc! {"$push": {
+                    "active_turn.attachments": {"origin":"tool", "content_type":"application/pdf"}
+                }}).await.unwrap();
+                assert_eq!(result.matched_count, u64::from(!expired));
+            }
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[test]
+    fn tool_file_inline_text_preserves_whitespace_and_counts_characters() {
+        let handle = "{\"attachment_id\":\"id\"}\nUse attachment_id or nyx__attachment_read";
+        for text in ["  hello\n", "\u{feff}hello", ""] {
+            assert_eq!(
+                file_response_text(Some(text), handle.into()),
+                format!("{text}\n{}", handle.replace('\n', " "))
+            );
+        }
+        let multibyte = "😀".repeat(8000);
+        assert!(file_response_text(Some(&multibyte), handle.into()).starts_with(&multibyte));
+        assert_eq!(
+            file_response_text(Some(&"x".repeat(8001)), handle.into()),
+            handle
+        );
+        assert_eq!(file_response_text(None, handle.into()), handle);
+    }
     #[test]
     fn tool_file_names_decode_extended_and_sanitize_paths_controls_and_bounds() {
         assert_eq!(
@@ -469,6 +715,7 @@ mod tests {
             "image/webp",
         ] {
             assert!(!candidate(200, mime), "{mime}");
+            assert!(!is_file(200, mime, None, b"%PDF-1.4"), "{mime}");
         }
         assert!(candidate(200, "application/pdf"));
         assert!(!candidate(200, "application/json"));

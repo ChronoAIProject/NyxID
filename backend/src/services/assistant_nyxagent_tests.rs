@@ -3,6 +3,7 @@ use crate::models::assistant_attachment::COLLECTION_NAME as ATTACHMENTS;
 use crate::models::user::{COLLECTION_NAME as USERS, UserType};
 use crate::services::assistant_agent_credential_service as credentials;
 use crate::services::assistant_engine_policy as engine_policy;
+use crate::services::catalog_credential_record_service as catalog_record;
 use crate::test_utils::{connect_transaction_test_database, test_app_state, test_user};
 
 fn request(id: Option<&str>, text: &str) -> TurnRequest {
@@ -71,6 +72,48 @@ fn closed_request_grammar_and_unicode_limit() {
 }
 
 #[test]
+fn channel_bot_notice_preserves_unicode_display_and_prefers_username() {
+    assert_eq!(
+        bot_display_label("  中文机器人\u{202e}\u{200b}  "),
+        Some("中文机器人".into())
+    );
+    let with_username = channel_bot_notice(
+        "channel_bot_linked",
+        "telegram",
+        "中文机器人",
+        Some("@StagingCakeWh1Bot"),
+        Some("cake-shop-assistant"),
+    );
+    assert_eq!(with_username.bot_label.as_deref(), Some("中文机器人"));
+    assert_eq!(
+        with_username.bot_username.as_deref(),
+        Some("StagingCakeWh1Bot")
+    );
+    assert_eq!(with_username.agent.as_deref(), Some("cake-shop-assistant"));
+    assert_eq!(bot_reference("中文机器人", None, "bot-id"), "bot-id");
+    assert_eq!(
+        bot_reference("中文机器人", Some("StagingCakeWh1Bot"), "bot-id"),
+        "@StagingCakeWh1Bot"
+    );
+    assert_eq!(
+        bot_display_label("A\nB\u{2028}C\u{2066}D").as_deref(),
+        Some("ABCD")
+    );
+    assert_eq!(
+        bot_display_label(&"界".repeat(61)).unwrap().chars().count(),
+        60
+    );
+    assert_eq!(
+        bot_key_name("NyxBot channel route", "甜点 店"),
+        "NyxBot channel route 甜点 店"
+    );
+    assert!(bot_key_name("NyxBot channel route", &"🤖".repeat(60)).len() <= 200);
+    let unnamed = channel_bot_notice("channel_owner_verified", "telegram", "\u{200b}", None, None);
+    assert!(unnamed.bot_label.is_none());
+    assert!(unnamed.bot_username.is_none());
+}
+
+#[test]
 fn upstream_body_is_exact_closed_contract_and_never_injects_history_as_input() {
     let body = upstream_body(DEFAULT_MODEL, "new question", Some("conv_id"), "recap");
     assert_eq!(
@@ -117,6 +160,201 @@ fn fragmented_sse_unicode_keepalive_unknown_events_and_terminal_replay() {
 }
 
 #[test]
+fn completed_response_preserves_multipart_answers_with_and_without_phases() {
+    let answer = json!([
+        {"type":"output_text","text":"第一段"},
+        {"type":"output_text","text":"第二段\n\n含有空行"}
+    ]);
+    for (phased, with_commentary) in [(true, true), (false, false), (false, true)] {
+        let mut items = json!([
+            {"type":"message","role":"assistant","content":answer},
+            {"type":"mcp_call","name":"read_booking"},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"结论"}]}
+        ]);
+        if phased {
+            items[0]["phase"] = json!("final_answer");
+            items[2]["phase"] = json!("final_answer");
+        }
+        if with_commentary {
+            items.as_array_mut().unwrap().insert(
+                1,
+                json!({"type":"message","role":"assistant","phase":"commentary",
+                "content":[{"type":"output_text","text":"Checking."}]}),
+            );
+        }
+        let mut event = terminal("response.completed", 0, "");
+        event["response"]["output"] = items;
+        let mut stream = ResponseStream::default();
+        stream.push(&frame(event)).unwrap();
+        assert_eq!(
+            stream.terminal.unwrap().text,
+            "第一段\n\n第二段\n\n含有空行\n\n结论"
+        );
+    }
+}
+
+#[test]
+fn completed_response_keeps_lone_commentary_and_failed_response_keeps_partial_text() {
+    for kind in ["response.completed", "response.failed"] {
+        let mut event = terminal(kind, 0, "First part");
+        let item = &mut event["response"]["output"][0];
+        item["phase"] = json!("commentary");
+        item["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"output_text","text":"Second part"}));
+        let mut stream = ResponseStream::default();
+        stream.push(&frame(event)).unwrap();
+        assert_eq!(stream.terminal.unwrap().text, "First part\n\nSecond part");
+    }
+}
+
+#[test]
+fn discarded_attempt_group_is_atomic_and_done_replaces_one_part() {
+    let mut stream = ResponseStream::default();
+    for (seq, (item, part, text)) in [(2, 0, "old"), (1, 1, "B"), (0, 0, "bad"), (1, 0, "A")]
+        .into_iter()
+        .enumerate()
+    {
+        stream
+            .event(
+                json!({"type":"response.output_text.delta","sequence_number":seq,
+            "output_index":item,"content_index":part,"delta":text}),
+            )
+            .unwrap();
+    }
+    assert_eq!(stream.text(), "badABold");
+    stream.event(json!({"type":"response.output_text.done","sequence_number":4,
+        "output_index":0,"content_index":0,"text":"","status":"incomplete","discarded_output_indices":[0,2]})).unwrap();
+    assert_eq!(stream.text(), "AB");
+    stream
+        .event(
+            json!({"type":"response.output_text.done","sequence_number":5,
+        "output_index":1,"content_index":0,"text":"甲"}),
+        )
+        .unwrap();
+    assert_eq!(stream.text(), "甲B");
+    stream
+        .event(
+            json!({"type":"response.output_item.done","sequence_number":6,"output_index":1,
+        "item":{"type":"message","role":"assistant","status":"incomplete","content":[]}}),
+        )
+        .unwrap();
+    assert_eq!(stream.text(), "");
+}
+
+#[test]
+fn discarded_attempt_releases_the_output_budget_before_a_full_size_retry() {
+    let mut stream = ResponseStream::default();
+    stream
+        .push(&frame(
+            json!({"type":"response.output_text.delta","sequence_number":0,
+        "output_index":0,"delta":"x".repeat(MAX_OUTPUT_BYTES)}),
+        ))
+        .unwrap();
+    stream
+        .push(&frame(
+            json!({"type":"response.output_text.done","sequence_number":1,
+        "output_index":0,"text":"","discarded_output_indices":[0]}),
+        ))
+        .unwrap();
+    let answer = "界".repeat(MAX_OUTPUT_BYTES / 3) + "ab";
+    assert_eq!(answer.len(), MAX_OUTPUT_BYTES);
+    stream
+        .push(&frame(
+            json!({"type":"response.output_text.delta","sequence_number":2,
+        "output_index":1,"delta":answer}),
+        ))
+        .unwrap();
+    let mut done = terminal("response.completed", 3, &answer);
+    done["response"]["output"].as_array_mut().unwrap().insert(
+        0,
+        json!({
+            "type":"message","role":"assistant","status":"incomplete","phase":"final_answer",
+            "content":[{"type":"output_text","text":""}]
+        }),
+    );
+    stream.push(&frame(done)).unwrap();
+    assert_eq!(stream.terminal.unwrap().text, answer);
+}
+
+#[test]
+fn discarded_attempt_unsuccessful_retry_keeps_partial_and_original_joining() {
+    for kind in ["response.failed", "response.completed"] {
+        let mut stream = ResponseStream::default();
+        for (seq, text) in ["甲\n", "乙"].into_iter().enumerate() {
+            stream
+                .event(
+                    json!({"type":"response.output_text.delta","sequence_number":seq*2,
+                "output_index":seq,"delta":text}),
+                )
+                .unwrap();
+            stream
+                .event(
+                    json!({"type":"response.output_text.done","sequence_number":seq*2+1,
+                "output_index":seq,"text":text}),
+                )
+                .unwrap();
+        }
+        assert_eq!(stream.text(), "甲\n乙");
+        let mut done = terminal(kind, 4, "甲\n");
+        done["response"]["output"].as_array_mut().unwrap().push(json!({
+            "type":"message","role":"assistant","status":if kind == "response.failed" {"incomplete"} else {"completed"},
+            "content":[{"type":"output_text","text":"乙"}]
+        }));
+        stream.event(done).unwrap();
+        let result = stream.terminal.unwrap();
+        assert_eq!(result.text, "甲\n\n\n乙");
+        assert_eq!(result.error.is_some(), kind == "response.failed");
+    }
+}
+
+#[test]
+fn discarded_attempt_trimmed_snapshot_round_trips_item_indices_and_separators() {
+    let item = |text: &str| json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]});
+    let response = json!({"output":[item("丢"),{"type":"mcp_call"},item("kept"),item("tail")]});
+    let output = OutputText::from_snapshot(&response).unwrap();
+    assert_eq!(output.text(), "丢\n\nkept\n\ntail");
+    let cursor = crate::models::assistant_conversation::SubscriberCheckpoint {
+        window_key: "window".into(),
+        response_id: "response".into(),
+        sequence: 8,
+        window_text: output.text(),
+        part_lengths: Some(output.layout()),
+    };
+    let saved = bson::from_bson(bson::to_bson(&cursor).unwrap()).unwrap();
+    let mut stream = ResponseStream {
+        replay: true,
+        sequence: Some(cursor.sequence),
+        output: OutputText::restore(&saved).unwrap(),
+        ..ResponseStream::default()
+    };
+    stream
+        .event(
+            json!({"type":"response.output_text.done","sequence_number":9,"output_index":0,
+        "text":"","status":"incomplete","discarded_output_indices":[0,3]}),
+        )
+        .unwrap();
+    assert_eq!(stream.text(), "kept");
+    stream
+        .event(
+            json!({"type":"response.output_text.delta","sequence_number":10,
+        "output_index":4,"delta":"!"}),
+        )
+        .unwrap();
+    assert_eq!(stream.text(), "kept!");
+    assert!(
+        OutputText::restore(
+            &crate::models::assistant_conversation::SubscriberCheckpoint {
+                part_lengths: None,
+                ..cursor
+            }
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn mixed_sse_line_endings_in_one_chunk_preserve_frame_order() {
     let mut bytes =
         frame(json!({"type":"response.output_text.delta","sequence_number":0,"delta":"hello"}));
@@ -133,7 +371,7 @@ fn stream_rejects_invalid_sequences_json_identifiers_and_bounds() {
         frame(json!({"type":"response.output_text.delta","sequence_number":4,"delta":"partial"}));
     stream.push(&delta).unwrap();
     assert_eq!(stream.push(&delta).unwrap_err().code, "invalid_stream");
-    assert_eq!(stream.text, "partial");
+    assert_eq!(stream.text(), "partial");
     assert!(ResponseStream::default().push(b"data: broken\n\n").is_err());
     let mut wrong = terminal("response.completed", 1, "hi");
     wrong["response"]["conversation"]["id"] = json!("../../arbitrary");
@@ -148,7 +386,26 @@ fn stream_rejects_invalid_sequences_json_identifiers_and_bounds() {
         oversized.push(&too_large).unwrap_err().code,
         "output_too_large"
     );
-    assert!(oversized.text.is_empty());
+    assert!(oversized.text().is_empty());
+}
+
+#[test]
+fn completed_response_validates_and_bounds_commentary_before_selecting_the_answer() {
+    let mut event = terminal("response.completed", 0, "Answer");
+    let items = event["response"]["output"].as_array_mut().unwrap();
+    items[0]["phase"] = json!("final_answer");
+    items.push(
+        json!({"type":"message","role":"assistant","phase":"commentary",
+        "content":[{"type":"output_text","text":false}]}),
+    );
+    for (text, code) in [
+        (json!(false), "invalid_stream"),
+        (json!("x".repeat(MAX_OUTPUT_BYTES)), "output_too_large"),
+    ] {
+        event["response"]["output"][1]["content"][0]["text"] = text;
+        let mut stream = ResponseStream::default();
+        assert_eq!(stream.push(&frame(event.clone())).unwrap_err().code, code);
+    }
 }
 
 #[test]
@@ -200,6 +457,13 @@ fn credential_watch_terminal_preserves_partial_and_redacts_upstream_details() {
 
 #[test]
 fn recovery_is_bounded_and_never_retries_uncertain_effects() {
+    assert!(!admission_refusal(429, "capacity_exceeded"));
+    for status in [400, 401, 403, 404, 503] {
+        assert_eq!(
+            Recovery::default().decide(status, "model_unavailable", true),
+            RecoveryAction::Fail
+        );
+    }
     let mut recovery = Recovery::default();
     assert_eq!(
         recovery.decide(404, "not_found", true),
@@ -424,7 +688,13 @@ fn guest_1995_failure_reason_requires_recent_unambiguous_evidence() {
     turn.model_refusal = Some(bson::from_document(old).unwrap());
     fallback(turn, now);
     assert!(failure_reason(&TurnError::internal("cancelled", "stop"), turn, now).is_none());
-    assert!(failure_reason(&TurnError::new("SECRET unsafe arbitrary prose"), turn, now).is_none());
+    let error = TurnError::new("SECRET unsafe arbitrary prose").at_stage("upstream_response");
+    let reason = failure_reason(&error, turn, now).unwrap();
+    assert_eq!(
+        (&*reason.source, &*reason.stage, &*reason.code),
+        ("nyxagent", "upstream_response", "unrecognized_failure")
+    );
+    assert!(!serde_json::to_string(&reason).unwrap().contains("SECRET"));
 }
 
 #[test]
@@ -543,6 +813,8 @@ fn recap_is_labeled_recent_and_bounded_without_splitting_unicode() {
     assert!(prompt.contains(SCHEDULE_PROMPT));
     assert!(prompt.len() <= base.len() + 16384);
     context.set_checkpoint(Some(AssistantCheckpoint {
+        source_turn_ids: None,
+        goal_turn_id: None,
         conversation_id: row.id.clone(),
         user_id: row.user_id.clone(),
         turn_id: "checkpoint-turn".into(),
@@ -580,6 +852,81 @@ fn failure_diagnostics_normalize_unknown_upstream_codes() {
     let known = TurnError::new("first_byte_timeout");
     assert_eq!(known.code, "first_byte_timeout");
     assert_eq!(known.upstream_code.as_deref(), Some("first_byte_timeout"));
+}
+
+#[test]
+fn handoff_cards_are_offered_only_in_direct_specialist_user_turns() {
+    let mut row = stale_test_row(Utc::now());
+    row.role = AgentRole::Subagent;
+    row.channel = None;
+    row.group_id = None;
+    row.guest_turn = false;
+    row.active_turn.as_mut().unwrap().origin = TurnOrigin::User;
+    row.active_turn.as_mut().unwrap().report_to = None;
+    assert!(specialist_handoff_capability(&row).is_empty());
+    let without_capability = base_prompt(&row, None);
+    row.active_turn.as_mut().unwrap().note = Some(HANDOFF_UI_NOTE.into());
+    let stable = base_prompt(&row, None);
+    assert_eq!(without_capability, stable);
+    assert_eq!(specialist_handoff_capability(&row), HANDOFF_UI_NOTE);
+    assert!(stable.contains("language nyxbot-handoff"));
+
+    for origin in [
+        TurnOrigin::Orchestrator,
+        TurnOrigin::Event,
+        TurnOrigin::Channel,
+        TurnOrigin::Group,
+        TurnOrigin::Trigger,
+    ] {
+        row.active_turn.as_mut().unwrap().origin = origin;
+        assert_eq!(base_prompt(&row, None), stable);
+        assert!(specialist_handoff_capability(&row).is_empty());
+    }
+    row.active_turn.as_mut().unwrap().origin = TurnOrigin::User;
+    row.active_turn.as_mut().unwrap().report_to = Some("nyxa-parent".into());
+    assert!(specialist_handoff_capability(&row).is_empty());
+    row.active_turn.as_mut().unwrap().report_to = None;
+    row.guest_turn = true;
+    assert!(specialist_handoff_capability(&row).is_empty());
+    row.guest_turn = false;
+    row.group_id = Some("group".into());
+    assert!(specialist_handoff_capability(&row).is_empty());
+    row.group_id = None;
+    row.role = AgentRole::Orchestrator;
+    assert!(specialist_handoff_capability(&row).is_empty());
+    row.role = AgentRole::Subagent;
+    row.active_turn.as_mut().unwrap().voice_request_id = Some("voice".into());
+    assert!(specialist_handoff_capability(&row).is_empty());
+    assert_eq!(base_prompt(&row, None), stable);
+    row.active_turn.as_mut().unwrap().voice_request_id = None;
+    row.shared_agent_thread = true;
+    assert!(!handoff_thread_eligible(&row));
+    row.shared_agent_thread = false;
+    row.agent_owner_id = Some("organization".into());
+    assert!(!handoff_thread_eligible(&row));
+}
+
+#[test]
+fn capability_refusal_guidance_searches_authorized_procedures_without_starting_work() {
+    let mut row = stale_test_row(Utc::now());
+    for role in [AgentRole::Orchestrator, AgentRole::Subagent] {
+        row.role = role;
+        for guest in [false, true] {
+            row.guest_turn = guest;
+            let prompt = base_prompt(&row, None);
+            for required in [
+                "Before refusing because no direct operation exists, search authorized skills",
+                "discover a suitable execution tool or worker",
+                "unless current evidence already settles availability",
+                "Keep capability questions discovery-only; report the missing stage",
+                "These rules never extend guest access, grants or approval authority",
+            ] {
+                assert!(prompt.contains(required), "{required}");
+            }
+            assert!(!TASK_COMPLETION_PROMPT.contains("CMA"));
+            assert!(!TASK_COMPLETION_PROMPT.contains("cma_guide"));
+        }
+    }
 }
 
 #[test]
@@ -782,8 +1129,10 @@ fn recap_caps_each_activity_list_and_reserves_bounded_total_budget() {
         created_at: Utc::now(),
         activities: (0..40)
             .map(|i| crate::models::assistant_conversation::TurnActivity {
+                memory_recovery: None,
                 decision: None,
                 retry_identity: None,
+                business_identity: None,
                 failure: None,
                 machine: None,
                 id: i.to_string(),
@@ -866,8 +1215,10 @@ fn recap_v2_keeps_action_status_and_attachment_checkpoint() {
         error_detail: None,
         created_at: Utc::now(),
         activities: vec![crate::models::assistant_conversation::TurnActivity {
+            memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             failure: None,
             machine: None,
             id: "a".into(),
@@ -882,6 +1233,7 @@ fn recap_v2_keeps_action_status_and_attachment_checkpoint() {
             chat_delivery: None,
             image_input: None,
             image_input_reason: None,
+            pdf: None,
             image_inspection: None,
             origin: "tool".into(),
             pages: None,
@@ -940,8 +1292,10 @@ fn guest_recap_omits_owner_tool_metadata() {
         error_detail: None,
         created_at: Utc::now(),
         activities: vec![crate::models::assistant_conversation::TurnActivity {
+            memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             failure: None,
             machine: None,
             id: "owner-action".into(),
@@ -956,6 +1310,7 @@ fn guest_recap_omits_owner_tool_metadata() {
             chat_delivery: None,
             image_input: None,
             image_input_reason: None,
+            pdf: None,
             image_inspection: None,
             origin: "tool".into(),
             pages: None,
@@ -1014,8 +1369,10 @@ fn retry_recap_lists_completed_activity_ids_for_no_duplicate_replay() {
         error_detail: None,
         created_at: Utc::now(),
         activities: vec![crate::models::assistant_conversation::TurnActivity {
+            memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             failure: None,
             machine: None,
             id: "activity-42".into(),
@@ -1301,6 +1658,8 @@ fn live_turn_expires_at_the_exact_ttl_boundary() {
 
 fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
     AssistantConversation {
+        gallery_skill: None,
+        meta_grant: None,
         title_language: None,
         automation_v2: false,
         artifact_head: None,
@@ -1318,6 +1677,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         automation_thread: false,
         voice_parent_conversation_id: None,
         guest_model_setup: false,
+        member_use: Default::default(),
         shared_agent_thread: false,
         agent_owner_id: None,
         id: format!("nyxa-{}", Uuid::new_v4().simple()),
@@ -1331,11 +1691,13 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         credential_api_key_id: "key".into(),
         message_count: 0,
         active_turn: Some(ActiveTurn {
+            group_task_source: None,
             restart_offer: None,
             restart_eligibility: None,
             restart_admission: None,
             execution_attempt: None,
             group_reply_in_settlement: false,
+            channel_guest: None,
             platform_model_context: None,
             automation_work: None,
             artifact_watch_id: None,
@@ -1374,6 +1736,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
             external_check_started: false,
             checking_notice_claimed: false,
             retry_digests: Vec::new(),
+            retry_match: None,
             retry_of: None,
             activity_count: None,
             running_response: None,
@@ -1422,6 +1785,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         group_seen_seq: 0,
         guest_turn: false,
         reply_channel: None,
+        reply_channel_meta_grant: None,
         deliver_also: Vec::new(),
         skill_activity: false,
         open_skill_run_id: None,
@@ -1681,6 +2045,7 @@ async fn shared_owner_admission_commits_proof_input_and_key_together_without_hom
         Some(99),
         Some(&proof),
         None,
+        None,
     )
     .await
     .unwrap()
@@ -1713,6 +2078,7 @@ async fn shared_owner_admission_commits_proof_input_and_key_together_without_hom
         &agent,
         Some(99),
         Some(&proof),
+        None,
         None,
     )
     .await
@@ -1838,6 +2204,200 @@ async fn expire_turn(db: &Database, row: &AssistantConversation) {
 }
 
 #[tokio::test]
+async fn internal_failure_reason_reaches_reply_audit_and_trigger_run() {
+    let db = connect_transaction_test_database("turn_local_failure").await;
+    let state = test_app_state(db.clone());
+    for (code, stage) in [
+        ("assistant_unavailable", "permit"),
+        ("turn_lost", "shutdown"),
+    ] {
+        let row = begin_turn(&db, "owner", &request(None, "work"), &state.encryption_keys)
+            .await
+            .unwrap();
+        let turn = row.active_turn.as_ref().unwrap();
+        let runs = db.collection::<bson::Document>(crate::models::trigger_run::COLLECTION_NAME);
+        runs.insert_one(doc! {"_id": stage, "user_id": "owner", "turn_id": &turn.turn_id})
+            .await
+            .unwrap();
+        db.collection::<bson::Document>(CONVERSATIONS)
+            .update_one(doc! {"_id": &row.id}, doc! {"$set": {"active_turn.trigger_run_id": stage, "active_turn.origin":"trigger"}})
+            .await.unwrap();
+        let error = finish_turn(
+            &db,
+            &row,
+            &row.credential_api_key_id,
+            &Uuid::new_v4().to_string(),
+            &TurnResult {
+                text: "partial".into(),
+                session_id: None,
+                response_id: None,
+                error: Some(TurnError::internal(code, stage)),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let reply = messages(&db, "owner", &row.id, 10, None)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(reply.status, "failed");
+        assert_eq!(reply.error_code.as_deref(), Some(code));
+        assert!(reply.upstream_error_code.is_none());
+        let reason = reply
+            .turn_metadata
+            .unwrap()
+            .failure_reason
+            .expect("saved failure reason");
+        assert_eq!(
+            (&*reason.source, &*reason.stage, &*reason.code),
+            ("nyxid", stage, code)
+        );
+        let expected = bson::to_document(&reason).unwrap();
+        assert_eq!(
+            bson::to_document(&error.metadata.unwrap().failure_reason.unwrap()).unwrap(),
+            expected
+        );
+        let run = runs.find_one(doc! {"_id": stage}).await.unwrap().unwrap();
+        assert_eq!(run.get_document("failure_reason").unwrap(), &expected);
+        let audit = db
+            .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME)
+            .find_one(
+                doc! {"event_type":"assistant_turn_failed", "event_data.turn_id": &turn.turn_id},
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            audit
+                .get_document("event_data")
+                .unwrap()
+                .get_document("failure_reason")
+                .unwrap(),
+            &expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn scheduler_finalization_before_matching_turn_preserves_both_diagnoses_and_stop() {
+    use crate::models::trigger_run::{RunOutcome, TriggerRun};
+    use crate::services::trigger_schedule as schedules;
+
+    let db = connect_transaction_test_database("turn_run_precedence").await;
+    let state = test_app_state(db.clone());
+    let runs = db.collection::<TriggerRun>(crate::models::trigger_run::COLLECTION_NAME);
+    for reason in ["coordinator_protocol_unsupported", "cancelled"] {
+        let mut row = begin_turn(&db, "owner", &request(None, "work"), &state.encryption_keys)
+            .await
+            .unwrap();
+        let turn = row.active_turn.as_mut().unwrap();
+        turn.origin = TurnOrigin::Trigger;
+        turn.trigger_run_id = Some(reason.into());
+        let turn_id = turn.turn_id.clone();
+        let stopped = reason == "cancelled";
+        if stopped {
+            row.automation_v2 = true;
+            turn.automation_work = Some(crate::models::trigger_run::AutomationWork {
+                run_id: reason.into(),
+                work_id: turn_id.clone(),
+                coordinator_thread_id: row.id.clone(),
+                role: "coordinator".into(),
+                confirmation_policy: None,
+            });
+        }
+        db.collection::<AssistantConversation>(CONVERSATIONS)
+            .replace_one(doc! {"_id": &row.id}, &row)
+            .await
+            .unwrap();
+        let now = bson::DateTime::now();
+        let run: TriggerRun = bson::from_document(doc! {
+            "_id": reason, "trigger_id": "trigger", "user_id": "owner",
+            "scheduled_at": now, "deadline": now, "outcome": "started",
+            "turn_id": &turn_id, "thread_id": &row.id, "fence": "fence", "lease_until": now, "expires_at": now,
+            "coordinator": {"protocol": if stopped { 2 } else { 3 }, "deadline": now,
+                "continuations": 0, "dispatches": 0, "closed": false, "version": 0},
+        }).unwrap();
+        runs.insert_one(run).await.unwrap();
+        if stopped {
+            request_stop(&db, "owner", &row.id).await.unwrap();
+        } else {
+            schedules::finish(&db, reason, RunOutcome::Failed, Some(reason), "")
+                .await
+                .unwrap();
+        }
+        let first = runs.find_one(doc! {"_id": reason}).await.unwrap().unwrap();
+        assert_eq!(first.outcome, RunOutcome::Failed);
+        assert_eq!(first.reason.as_deref(), Some(reason));
+        assert_eq!(
+            first.failure_reason.as_ref().map(|r| (
+                r.source.as_str(),
+                r.stage.as_str(),
+                r.code.as_str()
+            )),
+            (!stopped).then_some(("nyxid", "scheduler", reason))
+        );
+        let message_id = Uuid::new_v4().to_string();
+        let error = finish_turn(
+            &db,
+            &row,
+            &row.credential_api_key_id,
+            &message_id,
+            &TurnResult {
+                text: String::new(),
+                session_id: None,
+                response_id: None,
+                error: Some(TurnError::new("turn_interrupted")),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let reply = db
+            .collection::<AssistantMessage>(MESSAGES)
+            .find_one(doc! {"_id": &message_id})
+            .await
+            .unwrap()
+            .unwrap();
+        let diagnosis = reply.turn_metadata.unwrap().failure_reason;
+        assert_eq!(
+            diagnosis
+                .as_ref()
+                .map(|r| (r.source.as_str(), r.stage.as_str(), r.code.as_str())),
+            (!stopped).then_some(("nyxagent", "stream", "turn_interrupted"))
+        );
+        if stopped {
+            assert_eq!(reply.error_code.as_deref(), Some("cancelled"));
+        }
+        assert_eq!(
+            bson::to_bson(&error.metadata.unwrap().failure_reason).unwrap(),
+            bson::to_bson(&diagnosis).unwrap()
+        );
+        let audit = db
+            .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME)
+            .find_one(doc! {"event_type": "assistant_turn_failed", "event_data.turn_id": &turn_id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            audit
+                .get_document("event_data")
+                .unwrap()
+                .get("failure_reason"),
+            Some(&bson::to_bson(&diagnosis).unwrap())
+        );
+        let last = runs.find_one(doc! {"_id": reason}).await.unwrap().unwrap();
+        assert_eq!(last.reason, first.reason);
+        assert_eq!(
+            bson::to_bson(&last.failure_reason).unwrap(),
+            bson::to_bson(&first.failure_reason).unwrap()
+        );
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn stale_fence_is_reclaimed_with_lost_reply_and_late_settlement_is_a_noop() {
     let db = connect_transaction_test_database("nyxa_reclaim").await;
     ensure_indexes(&db).await.unwrap();
@@ -1922,6 +2482,13 @@ async fn stale_fence_is_reclaimed_with_lost_reply_and_late_settlement_is_a_noop(
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(
+        run.get_document("failure_reason")
+            .unwrap()
+            .get_str("stage")
+            .unwrap(),
+        "lease_expiry"
+    );
     assert_eq!(run.get_i64("attempts").unwrap(), 2);
     assert!(run.get_i64("capacity_wait_ms").unwrap() >= 20_000);
     assert_eq!(
@@ -2317,6 +2884,7 @@ async fn restart_offer_keeps_one_logical_turn_and_fences_competing_survivors_and
         &window_key,
         window_deadline,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -2439,9 +3007,11 @@ async fn restart_offer_keeps_one_logical_turn_and_fences_competing_survivors_and
         .flatten()
         .collect();
     assert_eq!(winners.len(), 1);
+    let mut expected_admission = turn.restart_admission.clone().unwrap();
+    expected_admission.continued_after_restart = true;
     assert_eq!(
         winners[0].active_turn.as_ref().unwrap().restart_admission,
-        turn.restart_admission
+        Some(expected_admission)
     );
     let winner = &winners[0];
     let admitted_key = crate::services::assistant_agent_credential_service::load_for_conversation(
@@ -2519,6 +3089,7 @@ async fn late_worker_cannot_renew_checkpoint_replace_or_finish_successor_attempt
         &request(None, "question"),
         &state.encryption_keys,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -2591,7 +3162,7 @@ async fn late_worker_cannot_renew_checkpoint_replace_or_finish_successor_attempt
     let now = Utc::now();
     let deadline = now + chrono::Duration::seconds(60);
     assert!(
-        observation::attempt(&db, &first, "old-window", deadline, None)
+        observation::attempt(&db, &first, "old-window", deadline, None, None)
             .await
             .is_err()
     );
@@ -2885,7 +3456,9 @@ async fn catalog_contract_reports_decrypted_credential_presence() {
     row.forward_access_token = true;
     row.inject_delegation_token = false;
     // Legacy create paths encrypted an absent credential; that is "not configured".
-    row.credential_encrypted = state.encryption_keys.encrypt(b"").await.unwrap();
+    // Unmarked v2 bytes captured from this test on 437f0ec66.
+    const EMPTY_VECTOR: &str = "0202003c1387a89e36f712976ddaec0b7a17d2a729fb05817461841bd18ae14b1a3aba8c5c7cc6731a798769152409ecc268ad591093799dcb8a753c718a2cd4e276b277c707eca852569671b2dd3124bd7096efaf0b1baae07bb3a3";
+    row.credential_encrypted = hex::decode(EMPTY_VECTOR).unwrap();
     let services = db.collection::<crate::models::downstream_service::DownstreamService>(
         crate::models::downstream_service::COLLECTION_NAME,
     );
@@ -2893,12 +3466,20 @@ async fn catalog_contract_reports_decrypted_credential_presence() {
     let contract = catalog_contract(&db, &state.encryption_keys).await.unwrap();
     assert_eq!(contract.master_credential_configured, Some(false));
     assert!(contract.valid());
+    let encrypted = catalog_record::encrypt(
+        &state.encryption_keys,
+        &row.id,
+        catalog_record::owner(&row).unwrap(),
+        b"real-secret",
+    )
+    .await
+    .unwrap();
     services
         .update_one(
             doc! {"_id": &row.id},
-            doc! {"$set": {"credential_encrypted": bson::Binary {
+            doc! {"$set": {"secret_context_versions":catalog_record::version_update(&state.encryption_keys, true).unwrap(),"credential_encrypted": bson::Binary {
                 subtype: bson::spec::BinarySubtype::Generic,
-                bytes: state.encryption_keys.encrypt(b"real-secret").await.unwrap(),
+                bytes: encrypted,
             }}},
         )
         .await
@@ -3147,6 +3728,8 @@ async fn turn_activities_are_metadata_only_bounded_and_retained_on_the_reply() {
         &old_turn_id,
         "stale__call",
         "stale-digest",
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -3155,9 +3738,18 @@ async fn turn_activities_are_metadata_only_bounded_and_retained_on_the_reply() {
     assert_eq!(turn.activity_total, 1);
     assert_eq!(turn.activity_count, Some(1));
     assert_eq!(turn.activities.len(), 1);
-    record_retry_duplicate(&db, &owner, &row.id, &turn.turn_id, "$$ROOT", "$digest")
-        .await
-        .unwrap();
+    record_retry_duplicate(
+        &db,
+        &owner,
+        &row.id,
+        &turn.turn_id,
+        "$$ROOT",
+        "$digest",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let after_duplicate = get(&db, &owner, &row.id)
         .await
         .unwrap()
@@ -5150,6 +5742,17 @@ fn production_recap_reports_tail_truncation_without_sniffing_message_text() {
         "0 earlier owner messages / 1 truncated; read them with nyx__conversation_history"
     ));
 
+    let mut channel = recap_owner_message(2, "文🦉".repeat(3000));
+    channel.origin = Some(TurnOrigin::Channel);
+    let expected = format!("[truncated=true, original_bytes={}]", channel.text.len());
+    assert!(
+        recap_line(&channel, true, 1000)
+            .unwrap()
+            .text
+            .contains(&expected)
+    );
+    assert!(owner_recap_line(&channel, 1000).text.contains(&expected));
+
     let short = recap_owner_message(
         1,
         "A literal [truncated] marker is part of the instruction".into(),
@@ -5379,6 +5982,7 @@ async fn reset_recap_queries_owner_rules_and_expired_manifest_outside_tail() {
                     origin: "user_upload".into(),
                     image_input: None,
                     image_input_reason: None,
+                    pdf: None,
                     image_inspection: None,
                 });
             db.collection::<bson::Document>(crate::models::assistant_upload_retention::TOMBSTONES)
@@ -6451,6 +7055,7 @@ fn async_delivery_keeps_original_platform_proof_and_fresh_execution_origin_separ
         report_provenance: crate::models::assistant_conversation::REPORT_PROVENANCE_V1,
     };
     let watch = AsyncServiceOperation {
+        meta_contexts: Vec::new(),
         artifact_catalog_service_id: None,
         artifact_mode: None,
         artifact_result: None,
@@ -7611,7 +8216,7 @@ async fn capacity_wait_metadata_survives_reload_notice_claims_and_audits_are_ded
                 .capacity_wait_note_origin
                 .is_none()
         );
-        let first_attempt = observed::attempt(&db, &row, "first-window", Utc::now(), None)
+        let first_attempt = observed::attempt(&db, &row, "first-window", Utc::now(), None, None)
             .await
             .unwrap();
         assert_eq!(first_attempt, 1);
@@ -7689,7 +8294,7 @@ async fn capacity_wait_metadata_survives_reload_notice_claims_and_audits_are_ded
             );
             assert_eq!(usize::from(a.unwrap()) + usize::from(b.unwrap()), 1);
             assert_eq!(
-                observed::attempt(&db, &row, "first-window", Utc::now(), None)
+                observed::attempt(&db, &row, "first-window", Utc::now(), None, None)
                     .await
                     .unwrap(),
                 2
@@ -8229,9 +8834,17 @@ async fn channel_turn_timings_count_model_tools_and_preserve_legacy_defaults() {
         assistant_model_observer::ModelRequest, assistant_turn_observability as observe,
     };
     let db = connect_transaction_test_database("channel_turn_timings").await;
-    let mut row = stale_test_row(Utc::now());
+    // Dequeue uses MongoDB's $$NOW; seed the duration from the same clock.
+    let server_now = db
+        .run_command(doc! {"hello": 1})
+        .await
+        .unwrap()
+        .get_datetime("localTime")
+        .unwrap()
+        .to_chrono();
+    let mut row = stale_test_row(server_now);
     let active = row.active_turn.as_mut().unwrap();
-    active.started_at = Utc::now() - chrono::Duration::seconds(1);
+    active.started_at = server_now - chrono::Duration::seconds(1);
     active.queued_at = Some(active.started_at);
     let turn = active.turn_id.clone();
     db.collection::<AssistantConversation>(CONVERSATIONS)
@@ -8362,7 +8975,7 @@ fn response_notices_accept_only_the_bounded_known_image_code() {
         let mut decoder = ResponseStream::default();
         decoder.push(&frame(event)).unwrap();
         assert_eq!(decoder.image_input_unsupported, expected);
-        assert_eq!(decoder.text, "Answer");
+        assert_eq!(decoder.text(), "Answer");
     }
 }
 
@@ -8923,6 +9536,8 @@ async fn token_context_redaction_is_scoped_to_voice_rows_and_threads() {
 
 fn token_checkpoint(row: &AssistantConversation) -> AssistantCheckpoint {
     AssistantCheckpoint {
+        source_turn_ids: None,
+        goal_turn_id: None,
         conversation_id: row.id.clone(),
         user_id: row.user_id.clone(),
         turn_id: "turn".into(),

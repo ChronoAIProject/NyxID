@@ -78,8 +78,10 @@ mod fixtures {
 
     pub fn activity(label: &str, status: &str) -> TurnActivity {
         TurnActivity {
+            memory_recovery: None,
             decision: None,
             retry_identity: None,
+            business_identity: None,
             failure: None,
             machine: None,
             id: uuid::Uuid::new_v4().to_string(),
@@ -93,6 +95,8 @@ mod fixtures {
 
     pub fn group_message(id: &str, group_id: &str, user_id: &str) -> GroupMessage {
         GroupMessage {
+            owner_task_source: false,
+            task_proposal: None,
             collaboration: None,
             recipient_agent_ids: Vec::new(),
             mentioned_participant_ids: vec![],
@@ -116,6 +120,8 @@ mod fixtures {
 
     pub fn group(id: &str, owner: &str) -> AssistantGroup {
         AssistantGroup {
+            pending_eligibility_revisions: Default::default(),
+            pending_org_use_revisions: Default::default(),
             collaboration: None,
             last_recipient_ids: Vec::new(),
             last_recipient_ids_by_actor: Default::default(),
@@ -841,6 +847,8 @@ async fn feedback_group_acl_rejects_non_participant_as_not_found() {
         .db
         .collection::<AssistantGroup>(GROUPS)
         .insert_one(AssistantGroup {
+            pending_eligibility_revisions: Default::default(),
+            pending_org_use_revisions: Default::default(),
             collaboration: None,
             last_recipient_ids: Vec::new(),
             last_recipient_ids_by_actor: std::collections::HashMap::new(),
@@ -867,6 +875,8 @@ async fn feedback_group_acl_rejects_non_participant_as_not_found() {
         .db
         .collection::<GroupMessage>(GROUP_MESSAGES)
         .insert_one(GroupMessage {
+            owner_task_source: false,
+            task_proposal: None,
             collaboration: None,
             recipient_agent_ids: Vec::new(),
             mentioned_participant_ids: vec![],
@@ -943,6 +953,8 @@ async fn feedback_group_acl_rejects_non_participant_as_not_found() {
         .db
         .collection::<AssistantGroup>(GROUPS)
         .insert_one(AssistantGroup {
+            pending_eligibility_revisions: Default::default(),
+            pending_org_use_revisions: Default::default(),
             collaboration: None,
             last_recipient_ids: Vec::new(),
             last_recipient_ids_by_actor: std::collections::HashMap::new(),
@@ -969,6 +981,8 @@ async fn feedback_group_acl_rejects_non_participant_as_not_found() {
         .db
         .collection::<GroupMessage>(GROUP_MESSAGES)
         .insert_one(GroupMessage {
+            owner_task_source: false,
+            task_proposal: None,
             collaboration: None,
             recipient_agent_ids: Vec::new(),
             mentioned_participant_ids: vec![],
@@ -1741,6 +1755,8 @@ async fn feedback_group_vote_persists_group_context() {
         .db
         .collection::<GroupMessage>(GROUP_MESSAGES)
         .insert_one(GroupMessage {
+            owner_task_source: false,
+            task_proposal: None,
             collaboration: None,
             seq: 4,
             text: "group reply".into(),

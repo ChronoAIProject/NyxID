@@ -1,4 +1,5 @@
-import "@/i18n";
+import { appI18n } from "@/i18n";
+import { translateUi } from "@/i18n/use-ui-translation";
 import { confirmChanges } from "@/test-helpers/confirm-changes";
 import type { ComponentProps } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -34,6 +35,11 @@ vi.mock("@/hooks/use-channel-bots", () => ({
   useChannelBots: () => ({ isPending: false, error: null, refetch: vi.fn(), data: availableBots }),
 }));
 
+import type { OrgAccess } from "@/schemas/org-agent-access";
+
+let people: { user_id: string; display_name: string; role: string; revoked_at: string | null }[];
+let policy: OrgAccess;
+const person = "00000000-0000-4000-8000-000000000001";
 let availableBots: Record<string, unknown>[];
 const at = "2026-09-28T00:00:00Z";
 let agent: Record<string, unknown>;
@@ -83,16 +89,23 @@ beforeEach(() => {
   });
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-    const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+    const path = new URL(input instanceof Request ? input.url : String(input), window.location.origin).pathname;
     const fixtures: Record<string, unknown> = {
       "/api/v1/nodes": { nodes: [] },
       "/api/v1/saved-logins": [],
       "/api/v1/triggers": { triggers: [] },
+      "/api/v1/orgs/team/members": { members: [...people,
+        { user_id: person, membership_id: "membership", display_name: "Blair", role: "member", revoked_at: null },
+        { user_id: "viewer", display_name: "Viewer", role: "viewer", revoked_at: null },
+        { user_id: "former", display_name: "Former", role: "admin", revoked_at: at },
+      ] },
       "/api/v1/orgs": { orgs: [] },
     };
     if (!(path in fixtures)) throw new Error(`Unexpected account read: ${path}`);
     return new Response(JSON.stringify(fixtures[path]));
   }));
+  people = [];
+  policy = { maintainers: null, users: null, revision: 1, authoring_available: true };
   writes = [];
   availableBots = [];
   readinessReads = 0;
@@ -107,6 +120,14 @@ beforeEach(() => {
     const body = init.body ? (JSON.parse(String(init.body)) as unknown) : null;
     if (method !== "GET") writes.push({ method, endpoint, body });
     const id = String(agent.id);
+    if (endpoint === `/assistant/nyxagent/agents/${id}/org-access`) {
+      if (method === "PUT") {
+        const next = body as Pick<OrgAccess, "maintainers" | "users"> & { expected_revision: number };
+        if (next.expected_revision !== policy.revision) return new Response(JSON.stringify({ error: "conflict", message: "Policy changed" }), { status: 409 });
+        policy = { ...policy, maintainers: next.maintainers, users: next.users, revision: policy.revision + 1 };
+      }
+      return new Response(JSON.stringify(policy));
+    }
     if (endpoint === `/assistant/nyxagent/agents/${id}/org-guest-grants`) {
       return new Response(JSON.stringify({ ready: true, pending: false, review: "none", bots: [], services: [] }));
     }
@@ -169,8 +190,9 @@ beforeEach(() => {
   };
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  await appI18n.changeLanguage("en");
   client.clear();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -194,6 +216,20 @@ function renderSheet(props: Partial<ComponentProps<typeof AgentDetailsSheet>> = 
   );
   return { onDeleted, user: userEvent.setup({ delay: null, pointerEventsCheck: 0 }) };
 }
+
+it("shows the activity badge in the details header for a newer live snapshot", async () => {
+  const previous = globalThis.__nyxidAssistantHttpMock!;
+  const owner = useAuthStore.getState().user!;
+  useAuthStore.getState().setUser({
+    ...owner, capabilities: { billing_available: false, enabled_features: ["assistant:avatars"] },
+  });
+  agent = { ...agent, status: "idle", activity: [] };
+  globalThis.__nyxidAssistantHttpMock = (request) => request.endpoint === "/assistant/nyxagent/agents/activity"
+    ? new Response(JSON.stringify({ agents: [{ agent_id: agent.id, threads: [{ conversation_id: "a", state: "waiting" }] }] }))
+    : previous(request);
+  renderSheet();
+  await waitFor(() => expect(document.querySelector('[data-agent-header] [data-avatar-activity="waiting"]')).toBeInTheDocument());
+});
 
 // Set up draft values in one render; keyboard/focus behavior uses user-event below.
 function appendText(field: HTMLElement, text: string) {
@@ -226,7 +262,7 @@ it("forgets a memory note", async () => {
 it("replaces a specialist's grants with a dirty-gated save even when a granted node is offline", async () => {
   const { user } = renderSheet({ tab: "grants" });
   const sheet = await screen.findByRole("dialog", { name: "Agent details" });
-  const grants = await within(sheet).findByLabelText("Grants", { selector: "form" });
+  const grants = await within(sheet).findByLabelText("Access grants", { selector: "form" });
   expect(
     screen.queryByRole("region", { name: "Unsaved changes" }),
   ).not.toBeInTheDocument();
@@ -259,7 +295,7 @@ it("replaces a specialist's grants with a dirty-gated save even when a granted n
 it("lets the owner choose what others in the agent's chats may do with each service", async () => {
   const { user } = renderSheet({ tab: "grants" });
   const sheet = await screen.findByRole("dialog", { name: "Agent details" });
-  const grants = await within(sheet).findByLabelText("Grants", { selector: "form" });
+  const grants = await within(sheet).findByLabelText("Access grants", { selector: "form" });
   expect(
     screen.queryByRole("region", { name: "Unsaved changes" }),
   ).not.toBeInTheDocument();
@@ -282,7 +318,7 @@ it("edits the role and destroys only after confirmation", async () => {
   const { user } = renderSheet();
   const sheet = await screen.findByRole("dialog", { name: "Agent details" });
   const profile = await within(sheet).findByLabelText("Profile", { selector: "form" });
-  const description = within(profile).getByLabelText("Role", { selector: "input,textarea" });
+  const description = within(profile).getByLabelText("Instructions", { selector: "input,textarea" });
   await user.clear(description);
   appendText(description, "Tracks p0 issues");
   await user.click(screen.getByText("Save changes", { selector: "button" }));
@@ -338,7 +374,7 @@ it("sets a display name and persona, and clears them by emptying the fields", as
   // The display name heads the sheet with the @handle beside it.
   expect(sheet).toHaveTextContent("Scout@researcher");
   const displayName = within(profile).getByLabelText("Display name", { selector: "input,textarea" });
-  const persona = within(profile).getByLabelText("Persona", { selector: "input,textarea" });
+  const persona = within(profile).getByLabelText("Tone and style", { selector: "input,textarea" });
   expect(displayName).toHaveValue("Scout");
   expect(persona).toHaveValue("Brisk and factual.");
   await user.clear(displayName);
@@ -360,7 +396,7 @@ it("saves and clears voice instructions without changing other Bot settings", as
   const { user } = renderSheet();
   const sheet = await screen.findByRole("dialog", { name: "Agent details" });
   const profile = await within(sheet).findByLabelText("Profile", { selector: "form" });
-  const guidance = within(profile).getByLabelText("Voice instructions", { selector: "textarea" });
+  const guidance = within(profile).getByLabelText("Call instructions", { selector: "textarea" });
   expect(guidance).toHaveValue("Read live device state.");
   await user.clear(guidance);
   await user.click(screen.getByText("Save changes", { selector: "button" }));
@@ -394,7 +430,7 @@ it("lets NyxBot get a display name and persona, with full access and no grants o
   const profile = await within(sheet).findByLabelText("Profile", { selector: "form" });
   expect(within(sheet).queryByLabelText("Name", { selector: "input,textarea" })).not.toBeInTheDocument();
   appendText(within(profile).getByLabelText("Display name", { selector: "input,textarea" }), "Nyx");
-  appendText(within(profile).getByLabelText("Persona", { selector: "input,textarea" }), "Warm and concise.");
+  appendText(within(profile).getByLabelText("Tone and style", { selector: "input,textarea" }), "Warm and concise.");
   await user.click(screen.getByText("Save changes", { selector: "button" }));
   await confirmChanges();
   await waitFor(() =>
@@ -405,8 +441,8 @@ it("lets NyxBot get a display name and persona, with full access and no grants o
     }),
   );
   await user.click(within(sheet).getByText("Access", { selector: '[role="tab"]' }));
-  expect(within(sheet).getByRole("region", { name: "Access" })).toHaveTextContent("full access");
-  expect(within(sheet).queryByLabelText("Grants", { selector: "form" })).not.toBeInTheDocument();
+  expect(within(sheet).getByRole("region", { name: "Access" })).toHaveTextContent("Full access");
+  expect(within(sheet).queryByLabelText("Access grants", { selector: "form" })).not.toBeInTheDocument();
   expect(
     within(sheet).queryByRole("region", { name: "Danger zone" }),
   ).not.toBeInTheDocument();
@@ -424,9 +460,9 @@ it("shows an organization viewer a read-only profile without shared memory or li
   renderSheet();
   const sheet = await screen.findByRole("dialog", { name: "Agent details" });
   expect(
-    await within(sheet).findByText(/Maintained by Admins and Members/),
+    await within(sheet).findByText("You can view this specialist's profile."),
   ).toBeVisible();
-  expect(within(sheet).getByLabelText("Role", { selector: "input,textarea" })).toBeDisabled();
+  expect(within(sheet).getByLabelText("Instructions", { selector: "input,textarea" })).toBeDisabled();
   expect(
     within(sheet).queryByRole("button", { name: "Save grants" }),
   ).not.toBeInTheDocument();
@@ -497,7 +533,7 @@ it.each(["admin", "member"])(
       can_use: true,
     });
     renderSheet({ tab: "grants" });
-    await screen.findByRole("form", { name: "Grants" });
+    await screen.findByRole("form", { name: "Access grants" });
     if (role === "admin")
       expect(screen.getByRole("list", { name: "Guest access" })).toBeVisible();
     else
@@ -523,7 +559,7 @@ it("explains the specialist sandbox and who approves in each request policy", as
   // Direct chats never hand the work to NyxBot: no copy in the sheet says so.
   expect(sheet).not.toHaveTextContent(NYXBOT_TAKEOVER);
   expect(
-    within(sheet).getByRole("region", { name: "Grants" }),
+    within(sheet).getByRole("region", { name: "Access grants" }),
   ).toHaveTextContent(
     "only work NyxBot assigned, or work in a group NyxBot is in, reports the missing access to NyxBot instead",
   );
@@ -569,7 +605,7 @@ it("shows an explicit no-access state for an agent the viewer cannot read, witho
   expect(note).toHaveTextContent("Its grants and skills cannot be shown or changed here.");
   expect(sheet).toHaveTextContent("This agent is not available to you.");
   expect(within(sheet).queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
-  expect(within(sheet).queryByLabelText("Grants", { selector: "form" })).not.toBeInTheDocument();
+  expect(within(sheet).queryByLabelText("Access grants", { selector: "form" })).not.toBeInTheDocument();
   expect(within(sheet).queryByRole("region", { name: "Skills" })).not.toBeInTheDocument();
 });
 
@@ -589,11 +625,11 @@ it("explains that a destroyed specialist is read-only when a link lands on its g
   const note = await within(sheet).findByRole("note", { name: "Agent destroyed" });
   expect(note).toHaveTextContent("researcher was destroyed on");
   expect(note).toHaveTextContent("Its grants, skills and settings are read-only and it no longer runs. You can delete it permanently below.");
-  const grants = within(sheet).getByLabelText("Grants", { selector: "form" });
+  const grants = within(sheet).getByLabelText("Access grants", { selector: "form" });
   expect(within(grants).getByRole("checkbox", { name: /GitHub/ })).toBeDisabled();
   expect(within(grants).queryByRole("button", { name: "Save grants" })).not.toBeInTheDocument();
   await user.click(within(sheet).getByText("Overview", { selector: '[role="tab"]' }));
-  expect(within(sheet).getByLabelText("Role", { selector: "input,textarea" })).toBeDisabled();
+  expect(within(sheet).getByLabelText("Instructions", { selector: "input,textarea" })).toBeDisabled();
 });
 
 it("explains that an organization viewer can see but not change grants and skills", async () => {
@@ -611,7 +647,7 @@ it("explains that an organization viewer can see but not change grants and skill
   expect(note).toHaveTextContent("Only a maintainer of Team (an Admin or Member) can change its grants, skills and settings. You can view them.");
   expect(within(sheet).getByRole("region", { name: "Skills" })).toBeVisible();
   await user.click(within(sheet).getByText("Access", { selector: '[role="tab"]' }));
-  expect(within(sheet).getByRole("region", { name: "Grants" })).toBeVisible();
+  expect(within(sheet).getByRole("region", { name: "Access grants" })).toBeVisible();
   expect(within(sheet).queryByRole("button", { name: "Save grants" })).not.toBeInTheDocument();
   expect(within(sheet).queryByRole("note", { name: "Agent destroyed" })).not.toBeInTheDocument();
   expect(writes).toEqual([]);
@@ -620,7 +656,7 @@ it("explains that an organization viewer can see but not change grants and skill
 it("shows no read-only note for a maintainable live specialist", async () => {
   renderSheet({ tab: "grants" });
   const sheet = await screen.findByRole("dialog", { name: "Agent details" });
-  await within(sheet).findByLabelText("Grants", { selector: "form" });
+  await within(sheet).findByLabelText("Access grants", { selector: "form" });
   expect(within(sheet).queryByRole("note")).not.toBeInTheDocument();
 });
 
@@ -652,7 +688,8 @@ it("selects the agent's model from the live list and its own access mode", async
     "true",
   );
   await user.click(screen.getByRole("option", { name: "Research" }));
-  const mode = within(profile).getByLabelText("Agent access mode", { selector: '[role="combobox"]' });
+  await user.click(screen.getByRole("tab", { name: "Access" }));
+  const mode = screen.getByLabelText("Agent approval behavior", { selector: '[role="combobox"]' });
   expect(mode).toHaveTextContent("Workspace setting (Auto)");
   await user.click(mode);
   await user.click(await screen.findByRole("option", { name: "Ask every time" }));
@@ -662,7 +699,7 @@ it("selects the agent's model from the live list and its own access mode", async
     expect(writes).toContainEqual({
       method: "PATCH",
       endpoint: "/assistant/nyxagent/agents/agent-researcher",
-      body: { model: "nyxagent/research", access_mode_override: "ask_every_time" },
+      body: { access_mode_override: "ask_every_time" },
     }),
   );
 });
@@ -670,8 +707,9 @@ it("selects the agent's model from the live list and its own access mode", async
 it("clears an agent's own access mode back to the workspace setting", async () => {
   agent = agentRow({ model: "nyxagent/chat", access_mode_override: "autopilot" });
   const { user } = renderSheet();
-  const profile = await screen.findByLabelText("Profile", { selector: "form" });
-  const mode = within(profile).getByLabelText("Agent access mode", { selector: '[role="combobox"]' });
+  await screen.findByLabelText("Profile", { selector: "form" });
+  await user.click(screen.getByRole("tab", { name: "Access" }));
+  const mode = screen.getByLabelText("Agent approval behavior", { selector: '[role="combobox"]' });
   expect(mode).toHaveTextContent("Full access");
   await user.click(mode);
   await user.click(await screen.findByRole("option", { name: "Workspace setting (Auto)" }));
@@ -702,8 +740,9 @@ it("hides the agent model selector without the internal model-controls flag", as
 it("saves the optional channel progress reply without changing grants or prompt", async () => {
   const { user } = renderSheet();
   const sheet = await screen.findByRole("dialog", { name: "Agent details" });
-  const profile = await within(sheet).findByLabelText("Profile", { selector: "form" });
-  const progress = within(profile).getByLabelText("Channel progress reply", { selector: '[role="switch"]' });
+  await within(sheet).findByLabelText("Profile", { selector: "form" });
+  await user.click(screen.getByRole("tab", { name: "Channels" }));
+  const progress = screen.getByLabelText("Channel progress reply", { selector: '[role="switch"]' });
   expect(progress).not.toBeChecked();
   await user.click(progress);
   await user.click(screen.getByText("Save changes", { selector: "button" }));
@@ -732,11 +771,11 @@ it("fetches visitor readiness only in the open owner Grants settings", async () 
 it("preserves drafts across tabs and saves all dirty sections from any tab", async () => {
   const { user } = renderSheet();
   const profile = await screen.findByLabelText("Profile", { selector: "form" });
-  const role = within(profile).getByLabelText("Role", { selector: "input,textarea" });
+  const role = within(profile).getByLabelText("Instructions", { selector: "input,textarea" });
   await user.clear(role);
   appendText(role, "Unsaved profile");
   await user.click(screen.getByText("Access", { selector: '[role="tab"]' }));
-  const grants = screen.getByLabelText("Grants", { selector: "form" });
+  const grants = screen.getByLabelText("Access grants", { selector: "form" });
   await user.click(within(grants).getByRole("checkbox", { name: /Slack/ }));
   await user.click(screen.getByText("Overview", { selector: '[role="tab"]' }));
   expect(role).toHaveValue("Unsaved profile");
@@ -757,7 +796,7 @@ it("preserves drafts across tabs and saves all dirty sections from any tab", asy
 it("refreshes pristine fields without replacing a dirty profile draft", async () => {
   const { user } = renderSheet();
   const profile = await screen.findByLabelText("Profile", { selector: "form" });
-  const role = within(profile).getByLabelText("Role", { selector: "input,textarea" });
+  const role = within(profile).getByLabelText("Instructions", { selector: "input,textarea" });
   await user.clear(role);
   appendText(role, "My draft");
   agent = { ...agent, description: "Remote role", display_name: "Remote name" };
@@ -816,9 +855,9 @@ it.each(["user", "manager"] as const)("maps a shared %s's profile, consent and n
   await screen.findByText("Overview", { selector: '[role="tab"]' });
   expect(screen.queryByRole("note", { name: "Read-only" })).not.toBeInTheDocument();
   expect(screen.queryByText("Channels", { selector: '[role="tab"]' })).not.toBeInTheDocument();
-  expect(screen.queryByLabelText("Persona", { selector: "input,textarea" }) !== null).toBe(share_role === "manager");
+  expect(screen.queryByLabelText("Tone and style", { selector: "input,textarea" }) !== null).toBe(share_role === "manager");
   await user.click(screen.getByText("Access", { selector: '[role="tab"]' }));
-  expect(screen.queryByLabelText("Grants", { selector: "form" })).not.toBeInTheDocument();
+  expect(screen.queryByLabelText("Access grants", { selector: "form" })).not.toBeInTheDocument();
   await user.click(screen.getByText("Memory", { selector: '[role="tab"]' }));
   expect(await screen.findByRole("heading", { name: "Your private notes" })).toBeVisible();
   expect(screen.getByRole("heading", { name: "Published team memory" })).toBeVisible();
@@ -862,7 +901,7 @@ function machineAccessFixture() {
     separated: { available: true, landlock_abi: 6, reason: null },
   };
   const original = globalThis.__nyxidAssistantHttpMock!;
-  const control = { fail: "" };
+  const control = { fail: "", advanceMachineRevision: false };
   globalThis.__nyxidAssistantHttpMock = (request) => {
     const { endpoint, init } = request;
     if (endpoint.endsWith("/machines"))
@@ -884,8 +923,9 @@ function machineAccessFixture() {
         revision: machine.revision + 1,
         capabilities: body.capabilities,
       };
-      return new Response(JSON.stringify(machine));
+      return new Response(JSON.stringify([machine]));
     }
+    if (grantsWrite && control.advanceMachineRevision) machine = { ...machine, revision: machine.revision + 1 };
     return original(request);
   };
   return control;
@@ -893,7 +933,7 @@ function machineAccessFixture() {
 
 async function editGrantsAndMachine() {
   const { user } = renderSheet({ tab: "grants" });
-  const grants = await screen.findByLabelText("Grants", { selector: "form" });
+  const grants = await screen.findByLabelText("Access grants", { selector: "form" });
   fireEvent.click(within(grants).getByRole("checkbox", { name: /Slack/ }));
   fireEvent.click(await screen.findByRole("button", { name: /Work Mac/ }));
   fireEvent.click(screen.getByLabelText("Shell commands"));
@@ -901,7 +941,7 @@ async function editGrantsAndMachine() {
   expect(
     screen.getAllByRole("region", { name: "Unsaved changes" }),
   ).toHaveLength(1);
-  expect(bar).toHaveTextContent("Unsaved: grants, machine access");
+  expect(bar).toHaveTextContent("Unsaved: grants, Work Mac capabilities");
   return user;
 }
 
@@ -951,19 +991,19 @@ it.each(["grants", "machine access"])(
     await waitFor(() =>
       expect(
         screen.getByRole("region", { name: "Unsaved changes" }),
-      ).toHaveTextContent(`Unsaved: ${failed}`),
+      ).toHaveTextContent(`Unsaved: ${failed === "machine access" ? "Work Mac capabilities" : failed}`),
     );
     if (failed === "grants")
       await user.click(screen.getByRole("button", { name: "Back to Access" }));
     const failedForm = screen.getByRole("form", {
-      name: failed === "grants" ? "Grants" : "Work Mac capabilities",
+      name: failed === "grants" ? "Access grants" : "Work Mac capabilities",
     });
     expect(
       within(failedForm)
         .getByText(
           failed === "grants"
             ? "Access changed; review and retry."
-            : "Could not save capabilities. Reload if access changed.",
+            : "Access changed; review and retry.",
         )
         .closest("[data-grouped-footer]"),
     ).toBeInTheDocument();
@@ -1003,7 +1043,7 @@ it("discards every dirty Access form including retained machine drafts", async (
 it.each(["X", "Escape"])("guards dirty sheet dismissal via %s and preserves edits on Keep editing", async (method) => {
   const onOpenChange = vi.fn();
   const { user } = renderSheet({ onOpenChange });
-  const description = await screen.findByLabelText("Role");
+  const description = await screen.findByLabelText("Instructions");
   appendText(description, " unsaved");
   if (method === "X") await user.click(screen.getByRole("button", { name: "Close agent details" }));
   else await user.keyboard("{Escape}");
@@ -1021,7 +1061,7 @@ it.each(["X", "Escape"])("guards dirty sheet dismissal via %s and preserves edit
 it("closes a pristine sheet immediately", async () => {
   const onOpenChange = vi.fn();
   const { user } = renderSheet({ onOpenChange });
-  await screen.findByLabelText("Role");
+  await screen.findByLabelText("Instructions");
   await user.click(screen.getByRole("button", { name: "Close agent details" }));
   expect(onOpenChange).toHaveBeenCalledWith(false);
   expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).toBeNull();
@@ -1057,7 +1097,7 @@ it("searches across mounted tabs, reveals a memory row and moves focus to it", a
 
 it("preserves profile and grants drafts and a single coordinated save bar while searching", async () => {
   const { user } = renderSheet();
-  const role = await screen.findByLabelText("Role");
+  const role = await screen.findByLabelText("Instructions");
   await user.clear(role);
   appendText(role, "Fresh unsaved role");
   await user.click(screen.getByText("Access", { selector: '[role="tab"]' }));
@@ -1067,7 +1107,7 @@ it("preserves profile and grants drafts and a single coordinated save bar while 
   const bars = screen.getAllByRole("region", { name: "Unsaved changes" });
   expect(bars).toHaveLength(1);
   expect(bars[0]).toHaveTextContent("Unsaved: profile, grants");
-  await user.click(screen.getByLabelText("Role Overview › Profile", { selector: "button" }));
+  await user.click(screen.getByLabelText("Instructions Overview › Profile", { selector: "button" }));
   expect(role).toHaveValue("Fresh unsaved role");
   await user.click(screen.getByText("Access", { selector: '[role="tab"]' }));
   expect(screen.getByRole("checkbox", { name: /Slack/ })).toBeChecked();
@@ -1083,7 +1123,7 @@ it("preserves profile and grants drafts and a single coordinated save bar while 
 it("clears the query, collapses empty search, then follows the dirty dismissal guard", async () => {
   const close = vi.fn();
   const { user } = renderSheet({ onOpenChange: close });
-  const role = await screen.findByLabelText("Role");
+  const role = await screen.findByLabelText("Instructions");
   appendText(role, " draft");
   const search = await openSearch(user);
   fireEvent.change(search, { target: { value: "role" } });
@@ -1123,7 +1163,7 @@ it("supports drawer shortcuts, result arrows and Enter without stealing editable
   await user.keyboard("{Control>}f{/Control}");
   expect(search).toHaveFocus();
   await user.click(screen.getByText("Overview", { selector: '[role="tab"]' }));
-  const role = screen.getByLabelText("Role");
+  const role = screen.getByLabelText("Instructions");
   await user.click(role);
   await user.keyboard("/");
   expect(role).toHaveFocus();
@@ -1149,7 +1189,7 @@ it("reveals a machine drill-in and guards leaving its dirty draft through search
   fireEvent.change(search, { target: { value: "persona" } });
   expect(search).toHaveValue("persona");
   expect(screen.getAllByRole("region", { name: "Unsaved changes" })).toHaveLength(1);
-  fireEvent.click(screen.getByLabelText("Persona Overview › Profile", { selector: "button" }));
+  fireEvent.click(screen.getByLabelText("Tone and style Overview", { selector: "button" }));
   const prompt = screen.getByRole("dialog", { name: "Discard unsaved changes?" });
   fireEvent.click(within(prompt).getByRole("button", { name: "Keep editing" }));
   await act(() => vi.advanceTimersByTimeAsync(32));
@@ -1169,9 +1209,9 @@ it("searches only entries available to an organization viewer and preserves read
   const { user } = renderSheet();
   const search = await openSearch(user);
   appendText(search, "persona");
-  await user.click(screen.getByLabelText("Persona Overview › Profile", { selector: "button" }));
-  expect(screen.getByLabelText("Persona")).toBeDisabled();
-  for (const query of ["connect another bot", "weekly digests", "destroy", "share agent", "find skills", "read my account"]) {
+  await user.click(screen.getByLabelText("Tone and style Overview", { selector: "button" }));
+  expect(screen.getByLabelText("Tone and style", { selector: "textarea" })).toBeDisabled();
+  for (const query of ["connect another bot", "weekly digests", "destroy", "share agent", "read my account"]) {
     await openSearch(user);
     fireEvent.change(search, { target: { value: query } });
     expect(screen.getByText(`No results for “${query}”.`)).toBeInTheDocument();
@@ -1307,7 +1347,7 @@ it.each(["user", "manager"] as const)("keeps shared %s search scoped to its rend
   const { user } = renderSheet();
   const search = await openSearch(user);
   fireEvent.change(search, { target: { value: "friendly" } });
-  expect(screen.getByRole("button", { name: "Persona Overview" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Tone and style Overview" })).toBeInTheDocument();
   await openSearch(user);
   fireEvent.change(search, { target: { value: "cafe convention" } });
   expect((await screen.findAllByRole("button", { name: /Memory/ })).length).toBeGreaterThan(0);
@@ -1324,7 +1364,7 @@ it("indexes NyxBot's full-access row without specialist-only profile or lifecycl
   fireEvent.change(search, { target: { value: "connected services account" } });
   await user.click(screen.getByRole("button", { name: "Connected services and account Access" }));
   await waitFor(() => expect(document.querySelector('[data-drawer-search-target="nyxbot-full-access"]')).toHaveFocus());
-  expect(screen.queryByLabelText("Grants", { selector: "form" })).not.toBeInTheDocument();
+  expect(screen.queryByLabelText("Access grants", { selector: "form" })).not.toBeInTheDocument();
   await openSearch(user);
   fireEvent.change(search, { target: { value: "destroy" } });
   expect(screen.getByText("No results for “destroy”.")).toBeInTheDocument();
@@ -1334,7 +1374,7 @@ it("honors an incoming tab deep link while searching and preserves the mounted p
   const props = { agentId: String(agent.id), agents: [], open: true, onOpenChange: vi.fn(), onDeleted: vi.fn() };
   const { rerender } = render(<QueryClientProvider client={client}><AgentDetailsSheet {...props} /></QueryClientProvider>);
   const user = userEvent.setup({ delay: null, pointerEventsCheck: 0 });
-  const role = await screen.findByLabelText("Role");
+  const role = await screen.findByLabelText("Instructions");
   appendText(role, " draft");
   const search = await openSearch(user);
   fireEvent.change(search, { target: { value: "missing" } });
@@ -1348,7 +1388,7 @@ it("honors an incoming tab deep link while searching and preserves the mounted p
 it("pins the same save bar outside scrolling content through tabs, drill-ins and search", async () => {
   machineAccessFixture();
   const { user } = renderSheet();
-  appendText(await screen.findByLabelText("Role"), " draft");
+  appendText(await screen.findByLabelText("Instructions"), " draft");
   const bar = screen.getByRole("region", { name: "Unsaved changes" });
   expect(bar).toHaveAttribute("data-viewport-save-bar");
   expect(bar.closest("[data-form-viewport], [data-compact-scroll], [data-panel]")).toBeNull();
@@ -1386,14 +1426,14 @@ it("adds named help to every rendered drawer section and keeps help text searcha
 
 it("reviews profile values before saving and keeps Enter on the same review path", async () => {
   const { user } = renderSheet();
-  const role = await screen.findByLabelText("Role");
+  const role = await screen.findByLabelText("Instructions");
   await user.clear(role);
   appendText(role, "Review this role");
   await user.click(screen.getByLabelText("Name"));
   await user.keyboard("{Enter}");
   const review = await screen.findByRole("dialog", { name: "Review changes" });
   expect(writes).toEqual([]);
-  expect(review).toHaveTextContent("Role / description");
+  expect(review).toHaveTextContent("Instructions");
   expect(review).toHaveTextContent("Finds urgent issues → Review this role");
   await user.click(within(review).getByRole("button", { name: "Keep editing" }));
   expect(role).toHaveValue("Review this role");
@@ -1419,7 +1459,7 @@ it("toggles the circular search control, collapses empty blur, and preserves non
 
 it("uses a leading search glyph and clears then closes search without losing its draft", async () => {
   const { user } = renderSheet();
-  const role = await screen.findByLabelText("Role");
+  const role = await screen.findByLabelText("Instructions");
   await user.clear(role);
   appendText(role, "Retain this role");
   await openSearch(user);
@@ -1445,12 +1485,469 @@ it("a rejected grant save exits Saving and preserves the selected draft and serv
     return original(request);
   };
   const {user} = renderSheet({tab:"grants"});
-  const grants = await screen.findByLabelText("Grants", {selector:"form"});
+  const grants = await screen.findByLabelText("Access grants", {selector:"form"});
   fireEvent.click(within(grants).getByRole("checkbox", {name:/Slack/}));
   await user.click(screen.getByText("Save changes", {selector:"button"}));
   await confirmChanges();
   await screen.findByText("Unknown service or no access: slack");
   expect(screen.queryByText("Saving…")).not.toBeInTheDocument();
   expect(screen.getByRole("region", {name:"Unsaved changes"})).toBeInTheDocument();
-  expect(within(screen.getByRole("form", {name:"Grants"})).getByRole("checkbox", {name:/Slack/})).toBeChecked();
+  expect(within(screen.getByRole("form", {name:"Access grants"})).getByRole("checkbox", {name:/Slack/})).toBeChecked();
+});
+
+it("keeps profile, approval and channel drafts through search and reviews each save scope", async () => {
+  const { user } = renderSheet();
+  const instructions = await screen.findByLabelText("Instructions");
+  appendText(instructions, " safely");
+  await user.click(screen.getByRole("button", { name: /Approval behavior:/ }));
+  const mode = screen.getByRole("combobox", { name: "Agent approval behavior" });
+  await user.click(mode);
+  await user.click(screen.getByRole("option", { name: "Ask every time" }));
+  await user.click(screen.getByRole("tab", { name: "Channels" }));
+  await user.click(screen.getByRole("switch", { name: "Channel progress reply" }));
+  const search = await openSearch(user);
+  fireEvent.change(search, { target: { value: "approvals" } });
+  const result = screen.getByRole("button", { name: "Approval behavior Access" });
+  await user.click(result);
+  await waitFor(() => expect(mode).toHaveTextContent("Ask every time"));
+  const bar = screen.getByRole("region", { name: "Unsaved changes" });
+  expect(bar).toHaveTextContent("profile");
+  expect(bar).toHaveTextContent("Approval behavior");
+  expect(bar).toHaveTextContent("Channel progress reply");
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  const review = screen.getByRole("dialog", { name: "Review changes" });
+  expect(review).toHaveTextContent("Instructions");
+  expect(review).toHaveTextContent("Ask every time");
+  expect(writes).toHaveLength(0);
+  await confirmChanges();
+  await waitFor(() => expect(writes.filter((write) => write.method === "PATCH")).toHaveLength(3));
+  expect(writes.map((write) => write.body)).toEqual(expect.arrayContaining([
+    { description: "Finds urgent issues safely" }, { access_mode_override: "ask_every_time" }, { channel_checking_notice: true },
+  ]));
+});
+
+it("retains the org maintainer's progress draft when a delayed binding reveals Channels", async () => {
+  agent = agentRow({ owner_kind: "org", owner_id: "org-team", org_role: "member", can_maintain: true });
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  let release!: (value: Response) => void;
+  const delayed = new Promise<Response>((resolve) => { release = resolve; });
+  globalThis.__nyxidAssistantHttpMock = (request) => request.endpoint === "/assistant/nyxagent/channels" ? delayed : original(request);
+  const { user } = renderSheet();
+  const progress = await screen.findByRole("switch", { name: "Channel progress reply" });
+  expect(screen.queryByRole("tab", { name: "Channels" })).toBeNull();
+  await user.click(progress);
+  const search = await openSearch(user);
+  fireEvent.change(search, { target: { value: "channel progress" } });
+  await user.click(screen.getByRole("button", { name: "Channel progress reply Overview" }));
+  expect(screen.getByRole("switch", { name: "Channel progress reply" })).toBeChecked();
+  await act(async () => release(new Response(JSON.stringify({ channel_agents: [{ id: "org-binding", channel_bot_id: "bot", agent_id: agent.id, platform: "lark", bot_label: "Team", transport: "gateway", owner_linked: false, status: "active", org_specialist: { org_id: "org-team", guest_enabled: false, delegated_service_ids: [] }, created_at: at }] }))));
+  await user.click(await screen.findByRole("tab", { name: "Channels" }));
+  expect(screen.getByRole("switch", { name: "Channel progress reply" })).toBeChecked();
+  expect(document.querySelectorAll('form[aria-label="Channel progress reply"]')).toHaveLength(1);
+  expect(screen.getByRole("region", { name: "Unsaved changes" })).toHaveTextContent("Channel progress reply");
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  await waitFor(() => expect(writes).toContainEqual({ method: "PATCH", endpoint: `/assistant/nyxagent/agents/${agent.id}`, body: { channel_checking_notice: true } }));
+});
+
+it("shows unknown inherited approval during loading and exposes the actual mode after readback", async () => {
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  let release!: (value: Response) => void;
+  const delayed = new Promise<Response>((resolve) => { release = resolve; });
+  globalThis.__nyxidAssistantHttpMock = (request) => request.endpoint === "/assistant/nyxagent/settings" ? delayed : original(request);
+  const { user } = renderSheet();
+  expect(await screen.findByRole("button", { name: /Approval behavior: Loading/ })).toBeVisible();
+  await user.click(screen.getByRole("tab", { name: "Access" }));
+  expect(screen.getByText("Loading workspace approval behavior…")).toBeVisible();
+  expect(screen.queryByText("Acts on its own; asks before sensitive or destructive actions.")).toBeNull();
+  const response = await original({ endpoint: "/assistant/nyxagent/settings", init: {} });
+  const settings = await response!.json();
+  await act(async () => release(new Response(JSON.stringify({ ...settings, access_mode: "autopilot" }))));
+  expect(await screen.findByText(/Automatically approves actions within/)).toBeVisible();
+  await user.click(screen.getByRole("tab", { name: "Overview" }));
+  expect(screen.getByRole("button", { name: /Approval behavior: Full access/ })).toBeVisible();
+});
+
+it("keeps inherited approval unavailable on settings failure and retries without discarding drafts", async () => {
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  let failed = true;
+  globalThis.__nyxidAssistantHttpMock = (request) => request.endpoint === "/assistant/nyxagent/settings" && failed ? new Response(JSON.stringify({ message: "Settings unavailable" }), { status: 503 }) : original(request);
+  const { user } = renderSheet();
+  expect(await screen.findByRole("button", { name: /Approval behavior: Unavailable/ })).toBeVisible();
+  appendText(screen.getByLabelText("Instructions"), " draft");
+  await user.click(screen.getByRole("tab", { name: "Access" }));
+  expect(screen.getByText("Workspace approval behavior is unavailable. Retry to see the effective setting.")).toBeVisible();
+  failed = false;
+  await user.click(screen.getByRole("button", { name: "Retry workspace setting" }));
+  expect(await screen.findByText("Acts on its own; asks before sensitive or destructive actions.")).toBeVisible();
+  await user.click(screen.getByRole("tab", { name: "Overview" }));
+  expect(screen.getByLabelText("Instructions")).toHaveValue("Finds urgent issues draft");
+});
+
+it("navigates between call guidance and optional device setup while retaining the call draft", async () => {
+  const current = useAuthStore.getState().user!;
+  useAuthStore.getState().setUser({ ...current, capabilities: { ...current.capabilities, billing_available: false, enabled_features: ["assistant:voice-agent-key"] } });
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (request) => request.endpoint.endsWith("/voice-service") ? new Response(JSON.stringify({ service: null })) : original(request);
+  const { user } = renderSheet();
+  const call = await screen.findByLabelText("Call instructions", { selector: "textarea" });
+  appendText(call, "Speak briefly.");
+  await user.click(screen.getByRole("button", { name: "Set up optional Device voice" }));
+  await waitFor(() => expect(screen.getByRole("tab", { name: "Access" })).toHaveAttribute("aria-selected", "true"));
+  expect(screen.getByRole("button", { name: "Create voice connection" })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Edit call instructions" }));
+  await waitFor(() => expect(screen.getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true"));
+  expect(call).toHaveValue("Speak briefly.");
+  expect(screen.getByRole("region", { name: "Unsaved changes" })).toHaveTextContent("profile");
+  expect(writes).toHaveLength(0);
+});
+
+it("keeps a failed approval draft while a channel progress save succeeds and Discard preserves that save", async () => {
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (request) => {
+    const body = request.init.body ? JSON.parse(String(request.init.body)) : {};
+    if (request.init.method === "PATCH" && Object.hasOwn(body, "access_mode_override")) return new Response(JSON.stringify({ error: "conflict", message: "Approval settings changed elsewhere" }), { status: 409 });
+    return original(request);
+  };
+  const { user } = renderSheet({ tab: "grants" });
+  const mode = await screen.findByRole("combobox", { name: "Agent approval behavior" });
+  await user.click(mode);
+  await user.click(screen.getByRole("option", { name: "Ask every time" }));
+  await user.click(screen.getByRole("tab", { name: "Channels" }));
+  await user.click(screen.getByRole("switch", { name: "Channel progress reply" }));
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  const bar = screen.getByRole("region", { name: "Unsaved changes" });
+  expect(bar).toHaveTextContent("Unsaved: Approval behavior");
+  expect(bar).not.toHaveTextContent("Channel progress reply");
+  await user.click(screen.getByRole("tab", { name: "Access" }));
+  expect(mode).toHaveTextContent("Ask every time");
+  expect(within(screen.getByRole("form", { name: "Approval behavior" })).getByRole("alert")).toHaveTextContent("Approval settings changed elsewhere");
+  await user.click(screen.getByRole("button", { name: "Discard" }));
+  expect(mode).toHaveTextContent("Workspace setting (Auto)");
+  await user.click(screen.getByRole("tab", { name: "Channels" }));
+  expect(screen.getByRole("switch", { name: "Channel progress reply" })).toBeChecked();
+  expect(agent.channel_checking_notice).toBe(true);
+});
+
+it.each([
+  [true, false, "You can chat with this specialist. Its settings are read-only."],
+  [false, true, "You can maintain this specialist. Chat access is restricted."],
+  [false, false, "You can view this specialist's profile."],
+] as const)("renders independent org use %s and maintenance %s", async (can_use, can_maintain, copy) => {
+  agent = agentRow({ owner_kind: "org", owner_id: "team", can_use, can_maintain });
+  renderSheet();
+  expect(await screen.findByText(copy)).toBeVisible();
+  expect(screen.getByLabelText("Instructions", { selector: "textarea,input" })).toHaveProperty("disabled", !can_maintain);
+  expect(Boolean(screen.queryByRole("tab", { name: "Memory" }))).toBe(can_maintain);
+  expect(screen.queryByRole("region", { name: "Member access" })).not.toBeInTheDocument();
+});
+
+it("keeps legacy organization controls when projections are absent", async () => {
+  agent = agentRow({ owner_kind: "org", owner_id: "team" });
+  renderSheet();
+  expect(await screen.findByText(/Maintained by Admins and Members/)).toBeVisible();
+  expect(screen.getByLabelText("Instructions", { selector: "textarea,input" })).toBeEnabled();
+  expect(screen.queryByRole("region", { name: "Member access" })).not.toBeInTheDocument();
+});
+
+function govern() {
+  agent = agentRow({ owner_kind: "org", owner_id: "team", org_role: "admin", can_govern: true, can_maintain: false, can_use: false });
+  return renderSheet();
+}
+
+it("preserves both draft lists after a conflict until the admin reapplies and saves", async () => {
+  const { user } = govern();
+  const edit = async (field: string) => {
+    await user.click(await screen.findByRole("button", { name: new RegExp(field) }));
+    const selected = await screen.findByRole("radio", { name: "Selected people" });
+    await waitFor(() => expect(selected).toBeEnabled());
+    await user.click(selected);
+    expect(screen.queryByRole("checkbox", { name: /Viewer|Former/ })).not.toBeInTheDocument();
+  };
+  await edit("Who can chat");
+  await user.click(screen.getByRole("checkbox", { name: /Blair/ }));
+  await user.click(screen.getByRole("button", { name: "Member access" }));
+  await edit("Who can maintain");
+  await user.click(screen.getByRole("button", { name: "Member access" }));
+  expect(screen.getByRole("button", { name: /Who can maintain/ })).toHaveTextContent("Nobody");
+  policy = { ...policy, revision: 2, maintainers: [person] };
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  const reapply = await screen.findByRole("button", { name: "Reapply my draft" });
+  expect(writes).toHaveLength(1);
+  expect(screen.getByRole("region", { name: "Latest saved member access" })).toHaveTextContent("Blair");
+  await user.click(reapply);
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  await waitFor(() => expect(policy).toMatchObject({ revision: 3, maintainers: [], users: [person] }));
+  expect(writes.map((w) => w.body)).toEqual([1, 2].map((expected_revision) => ({ expected_revision, maintainers: [], users: [person] })));
+});
+
+it("shows the saved policy read-only and removes the open editor when governance is revoked", async () => {
+  policy = { ...policy, maintainers: [person], users: [], authoring_available: false };
+  const { user } = govern();
+  expect(await screen.findByText("Editing is unavailable", { exact: false })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: /Who can maintain/ }));
+  expect(await screen.findByRole("checkbox", { name: /Blair/ })).toBeChecked();
+  expect(screen.getByRole("radio", { name: "All eligible organization members" })).toBeDisabled();
+  agent = { ...agent, can_govern: false };
+  await act(() => client.invalidateQueries());
+  await waitFor(() => expect(screen.queryByRole("radio", { name: "Selected people" })).not.toBeInTheDocument());
+  expect(writes).toEqual([]);
+});
+
+it("allows 128 selected people and disables a 129th until someone is removed", async () => {
+  people = Array.from({ length: 128 }, (_, i) => ({
+    user_id: `af000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+    display_name: `Person ${i}`, role: "member", revoked_at: null,
+  }));
+  policy = { ...policy, users: people.map((p) => p.user_id) };
+  const { user } = govern();
+  await user.click(await screen.findByRole("button", { name: /Who can chat/ }));
+  expect(await screen.findByRole("checkbox", { name: /Blair/ })).toBeDisabled();
+  await user.click(screen.getByRole("checkbox", { name: /^Person 0 / }));
+  expect(screen.getByRole("checkbox", { name: /Blair/ })).toBeEnabled();
+  await user.click(screen.getByRole("checkbox", { name: /Blair/ }));
+  expect(screen.getByRole("checkbox", { name: /^Person 0 / })).toBeDisabled();
+});
+function enableAvatars() {
+  const user = useAuthStore.getState().user!;
+  useAuthStore.getState().setUser({
+    ...user,
+    capabilities: { ...user.capabilities, enabled_features: [...(user.capabilities?.enabled_features ?? []), "assistant:avatars"] },
+  } as never);
+}
+
+it("hides the avatar editor while assistant:avatars is off", async () => {
+  renderSheet();
+  const sheet = await screen.findByRole("dialog", { name: "Agent details" });
+  await within(sheet).findByLabelText("Profile", { selector: "form" });
+  expect(within(sheet).queryByLabelText("Avatar", { selector: "form" })).not.toBeInTheDocument();
+});
+
+it("edits the avatar with keyboard pickers and saves it through the reviewed bar", async () => {
+  enableAvatars();
+  const { user } = renderSheet();
+  const sheet = await screen.findByRole("dialog", { name: "Agent details" });
+  await user.click(await within(sheet).findByRole("button", { name: "Edit avatar" }));
+  const editor = await within(sheet).findByLabelText("Avatar", { selector: "form" });
+  // A live preview and the default look for this agent.
+  expect(within(sheet).getByRole("img", { name: "Avatar preview" })).toBeInTheDocument();
+  const bodies = within(editor).getByRole("radiogroup", { name: "Head" });
+  const checked = within(bodies).getByRole("radio", { checked: true });
+  checked.focus();
+  await user.keyboard("{Home}");
+  expect(within(bodies).getByRole("radio", { name: "Block" })).toHaveAttribute("aria-checked", "true");
+  await user.keyboard("{ArrowRight}");
+  expect(within(bodies).getByRole("radio", { name: "Tall" })).toHaveAttribute("aria-checked", "true");
+  expect(within(bodies).getByRole("radio", { name: "Tall" })).toHaveFocus();
+  await user.click(within(editor).getByRole("button", {name: "Next: Style"}));
+  const colours = within(editor).getByRole("radiogroup", { name: "Colour" });
+  await user.click(within(colours).getByRole("radio", { name: "Mint" }));
+  // Preview expressions are never saved.
+  await user.click(within(editor).getByRole("button", { name: "Next: Motion" }));
+  await user.selectOptions(within(editor).getByRole("combobox", { name: "Preview expression" }), "success");
+  await user.click(within(editor).getByRole("button", { name: "Save avatar" }));
+  const review = await screen.findByRole("dialog", { name: "Review changes" });
+  expect(within(review).getByText(/Head/)).toBeInTheDocument();
+  await confirmChanges();
+  await waitFor(() => {
+    const patch = writes.find((write) => write.method === "PATCH" && write.endpoint === "/assistant/nyxagent/agents/agent-researcher");
+    expect(patch?.body).toMatchObject({ avatar: { template: "face-v1", choices: { head: "tall", palette: "core-mint" } } });
+    expect(Object.keys(patch!.body as object)).toEqual(["avatar"]);
+  });
+});
+
+it("resets a stored avatar to the default by clearing it", async () => {
+  enableAvatars();
+  agent = agentRow({
+    avatar: { template: "face-v1", choices: { head: "wide", eyes: "visor", palette: "core-ocean" } },
+  });
+  const { user } = renderSheet();
+  const sheet = await screen.findByRole("dialog", { name: "Agent details" });
+  await user.click(await within(sheet).findByRole("button", { name: "Edit avatar" }));
+  const editor = await within(sheet).findByLabelText("Avatar", { selector: "form" });
+  expect(within(editor).getByRole("radio", { name: "Wide" })).toHaveAttribute("aria-checked", "true");
+  await user.click(within(editor).getByRole("button", { name: "Reset to default" }));
+  expect(within(editor).getByRole("button", { name: "Reset to default" })).toBeDisabled();
+  await user.click(within(editor).getByRole("button", { name: "Save avatar" }));
+  await confirmChanges();
+  await waitFor(() =>
+    expect(writes).toContainEqual({
+      method: "PATCH",
+      endpoint: "/assistant/nyxagent/agents/agent-researcher",
+      body: { avatar: null },
+    }),
+  );
+});
+
+it("keeps the avatar read-only for people who cannot maintain the agent", async () => {
+  enableAvatars();
+  agent = agentRow({ owner_kind: "org", org_role: "viewer", can_maintain: false });
+  renderSheet();
+  const sheet = await screen.findByRole("dialog", { name: "Agent details" });
+  await within(sheet).findByText("Ownership");
+  expect(within(sheet).queryByLabelText("Avatar", { selector: "form" })).not.toBeInTheDocument();
+});
+
+
+it("the explicit avatar save reviews only appearance and retains an unrelated profile draft", async () => {
+  enableAvatars();
+  const {user}=renderSheet();
+  const sheet=await screen.findByRole("dialog", {name:"Agent details"});
+  const profile=await within(sheet).findByRole("form", {name:"Profile"});
+  await user.type(within(profile).getByRole("textbox", {name:"Display name"}),"Research friend");
+  await user.click(within(sheet).getByRole("button", {name:"Edit avatar"}));
+  const editor=await within(sheet).findByRole("form", {name:"Avatar"});
+  await user.click(within(editor).getByRole("radio", {name:"Wink"}));
+  expect(within(sheet).getAllByRole("button", {name:"Save avatar"})).toHaveLength(1);
+  expect(within(sheet).getAllByRole("button", {name:"Discard avatar"})).toHaveLength(1);
+  expect(within(sheet).queryByRole("region", {name:"Unsaved changes"})).not.toBeInTheDocument();
+  expect(within(sheet).queryByRole("button", {name:"Save changes"})).not.toBeInTheDocument();
+  await user.click(within(editor).getByRole("button", {name:"Save avatar"}));
+  const review=await screen.findByRole("dialog", {name:"Review changes"});
+  expect(within(review).getByRole("heading", {name:"Avatar"})).toBeInTheDocument();
+  expect(within(review).queryByRole("heading", {name:"Profile"})).not.toBeInTheDocument();
+  await confirmChanges();
+  await waitFor(()=>expect(within(editor).getByRole("status")).toHaveTextContent("Avatar saved."));
+  expect(writes).toContainEqual({method:"PATCH",endpoint:"/assistant/nyxagent/agents/agent-researcher",body:expect.objectContaining({avatar:expect.any(Object)})});
+  expect(writes.some(write=>write.method==="PATCH" && write.body && "display_name" in (write.body as object))).toBe(false);
+  await user.click(within(sheet).getByRole("button", {name:"Back to Overview"}));
+  expect(within(profile).getByRole("textbox", {name:"Display name"})).toHaveValue("Research friend");
+  expect(screen.getByRole("region", {name:"Unsaved changes"})).toHaveTextContent(/profile/i);
+});
+
+it("discards only the avatar draft and reviews a native form submit before writing", async () => {
+  enableAvatars();
+  const {user}=renderSheet();
+  const sheet=await screen.findByRole("dialog", {name:"Agent details"});
+  const profile=await within(sheet).findByRole("form", {name:"Profile"});
+  await user.type(within(profile).getByRole("textbox", {name:"Display name"}),"Keep profile");
+  await user.click(within(sheet).getByRole("button", {name:"Edit avatar"}));
+  const editor=within(sheet).getByRole("form", {name:"Avatar"});
+  await user.click(within(editor).getByRole("radio", {name:"Wink"}));
+  await user.click(within(editor).getByRole("button", {name:"Discard avatar"}));
+  expect(within(editor).getByRole("button", {name:"Save avatar"})).toBeDisabled();
+  expect(within(editor).queryByRole("button", {name:"Discard avatar"})).not.toBeInTheDocument();
+  await user.click(within(editor).getByRole("radio", {name:"Wink"}));
+  fireEvent.submit(editor);
+  const review=await screen.findByRole("dialog", {name:"Review changes"});
+  expect(within(review).getByRole("heading", {name:"Avatar"})).toBeInTheDocument();
+  expect(writes).toEqual([]);
+  await user.click(within(review).getByRole("button", {name:"Keep editing"}));
+  await user.click(within(editor).getByRole("button", {name:"Discard avatar"}));
+  await user.click(within(sheet).getByRole("button", {name:"Back to Overview"}));
+  expect(within(profile).getByRole("textbox", {name:"Display name"})).toHaveValue("Keep profile");
+  expect(screen.getByRole("region", {name:"Unsaved changes"})).toHaveTextContent(/profile/i);
+});
+
+it("guards unsaved avatar changes when returning to Overview and leaves profile drafts intact", async () => {
+  enableAvatars();
+  const {user}=renderSheet();
+  const sheet=await screen.findByRole("dialog", {name:"Agent details"});
+  const profile=await within(sheet).findByRole("form", {name:"Profile"});
+  await user.type(within(profile).getByRole("textbox", {name:"Display name"}),"Keep profile");
+  await user.click(within(sheet).getByRole("button", {name:"Edit avatar"}));
+  const editor=within(sheet).getByRole("form", {name:"Avatar"});
+  await user.click(within(editor).getByRole("radio", {name:"Wink"}));
+  await user.click(within(sheet).getByRole("button", {name:"Back to Overview"}));
+  const warning=await screen.findByRole("dialog", {name:"Discard unsaved changes?"});
+  await user.click(within(warning).getByRole("button", {name:"Keep editing"}));
+  expect(within(editor).getByRole("radio", {name:"Wink"})).toHaveAttribute("aria-checked","true");
+  await user.click(within(sheet).getByRole("button", {name:"Back to Overview"}));
+  await user.click(within(await screen.findByRole("dialog", {name:"Discard unsaved changes?"})).getByRole("button", {name:"Discard"}));
+  await waitFor(()=>expect(within(sheet).queryByRole("form", {name:"Avatar"})).not.toBeInTheDocument());
+  expect(within(profile).getByRole("textbox", {name:"Display name"})).toHaveValue("Keep profile");
+  await waitFor(()=>expect(within(sheet).getByRole("button", {name:"Edit avatar"})).toHaveFocus());
+  await user.click(within(sheet).getByRole("button", {name:"Edit avatar"}));
+  expect(within(within(sheet).getByRole("form", {name:"Avatar"})).getByRole("button", {name:"Save avatar"})).toBeDisabled();
+  expect(writes).toEqual([]);
+});
+
+it("registers readable service access as a navigation target for organization non-maintainers", async () => {
+  agent = agentRow({ owner_kind: "org", owner_id: "team", can_use: true, can_maintain: false });
+  renderSheet();
+  const search = await openSearch(userEvent.setup());
+  fireEvent.change(search, { target: { value: "Service and guest access" } });
+  fireEvent.click(await screen.findByRole("button", { name: "Service and guest access Access" }));
+  await waitFor(() => expect(screen.getByRole("tab", { name: "Access" })).toHaveAttribute("aria-selected", "true"));
+  expect(screen.getByRole("region", { name: "Access grants" })).toBeVisible();
+});
+
+it.each(["zh-CN", "zh-TW"])("localizes moved-field review labels and values in %s while preserving user text", async (language) => {
+  await appI18n.changeLanguage(language);
+  renderSheet();
+  const userText = "Instructions written by the user";
+  fireEvent.change(await screen.findByRole("textbox", { name: translateUi("Instructions") }), { target: { value: userText } });
+  await userEvent.click(await screen.findByRole("tab", { name: translateUi("Access") }));
+  await userEvent.click(await screen.findByRole("combobox", { name: translateUi("Agent approval behavior") }));
+  await userEvent.click(await screen.findByRole("option", { name: translateUi("Ask every time") }));
+  await userEvent.click(await screen.findByRole("tab", { name: translateUi("Channels") }));
+  await userEvent.click(await screen.findByRole("switch", { name: translateUi("Channel progress reply") }));
+  await userEvent.click(await screen.findByRole("button", { name: translateUi("Save changes") }));
+  const review = await screen.findByRole("dialog", { name: translateUi("Review changes") });
+  for (const key of ["Instructions", "Approval behavior", "Workspace setting", "Channel progress reply", "Off", "On"]) expect(review).toHaveTextContent(translateUi(key));
+  expect(review).toHaveTextContent(userText);
+  expect(review.textContent).not.toContain("Workspace setting");
+});
+
+it("links machine assignments to the access review while keeping an unrelated draft", async () => {
+  machineAccessFixture();
+  const user = userEvent.setup();
+  renderSheet();
+  const instructions = await screen.findByRole("textbox", { name: "Instructions" });
+  await user.type(instructions, " safely");
+  await user.click(screen.getByRole("tab", { name: "Access" }));
+  await user.click(await screen.findByRole("button", { name: "Review machine access" }));
+  await waitFor(() => expect(screen.getByRole("region", { name: "Machine capabilities" })).toHaveFocus());
+  await user.click(screen.getByRole("tab", { name: "Overview" }));
+  expect(instructions).toHaveValue("Finds urgent issues safely");
+});
+
+it("names cached machines for read-only organization members without the maintained-agent read", async () => {
+  agent = agentRow({ owner_kind: "org", owner_id: "team", can_use: true, can_maintain: false, machines: ["node", "unknown-node"] });
+  client.setQueryData(["nodes"], [{ id: "node", name: "Known workstation" }]);
+  const reads: string[] = [];
+  const previous = globalThis.__nyxidAssistantHttpMock;
+  globalThis.__nyxidAssistantHttpMock = request => { reads.push(request.endpoint); return previous?.(request); };
+  renderSheet({ tab: "grants" });
+  expect(await screen.findByText("Known workstation")).toBeVisible();
+  expect(screen.getByText("unknown-node")).toBeVisible();
+  act(() => client.setQueryData(["nodes"], [{ id: "node", name: "Renamed workstation" }]));
+  expect(await screen.findByText("Renamed workstation")).toBeVisible();
+  expect(screen.getByText("Detailed workspace separation and per-machine capability settings are visible only to maintainers.")).toBeVisible();
+  expect(reads.some(endpoint => /\/agents\/[^/]+\/machines$/.test(endpoint))).toBe(false);
+  expect(document.querySelector("[data-agent-header] [role=note]")).toBeNull();
+  expect(screen.getByRole("note", { name: "Read-only" })).toBeVisible();
+});
+
+it("saves machine assignments and a capability draft in one reviewed operation despite the agent-wide revision change", async () => {
+  const control = machineAccessFixture();
+  control.advanceMachineRevision = true;
+  client.setQueryDefaults(["nodes"], { staleTime: Infinity });
+  client.setQueryData(["nodes"], [{ id: "other-node", name: "Other workstation", machine: { shell: true }, is_connected: true }]);
+  const { user } = renderSheet({ tab: "grants" });
+  const grants = await screen.findByRole("form", { name: "Access grants" });
+  await user.click(within(grants).getByRole("checkbox", { name: /Other workstation/ }));
+  await user.click(screen.getByRole("button", { name: /Work Mac/ }));
+  await user.click(screen.getByRole("checkbox", { name: "File tools" }));
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull());
+  expect(writes).toEqual([
+    expect.objectContaining({ endpoint: expect.stringMatching(/grants$/), body: expect.objectContaining({ machines: ["other-node"] }) }),
+    expect.objectContaining({ endpoint: expect.stringMatching(/machines\/node$/), body: expect.objectContaining({ expected_revision: 4, capabilities: expect.objectContaining({ files: true }) }) }),
+  ]);
+  expect(screen.queryByText(/Machine access changed while you were editing/)).toBeNull();
+});
+it("does not reopen an explicitly left machine page when returning to Access", async () => {
+  machineAccessFixture();
+  const { user } = renderSheet({ tab: "grants", machineId: "node" });
+  expect(await screen.findByRole("form", { name: "Work Mac capabilities" })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Back to Access" }));
+  await user.click(screen.getByRole("tab", { name: "Overview" }));
+  await user.click(screen.getByRole("tab", { name: "Access" }));
+  expect(screen.queryByRole("form", { name: "Work Mac capabilities" })).toBeNull();
+  expect(screen.getByRole("button", { name: /Work Mac/ })).toBeVisible();
 });

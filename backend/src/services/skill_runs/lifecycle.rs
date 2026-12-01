@@ -106,6 +106,8 @@ async fn settle_run_in_session(
         row.open_skill_run_id = None;
         return Ok(());
     };
+    #[cfg(test)]
+    crate::services::durable_wake_tests::after("skill_run_settle_read").await;
     let now = Utc::now();
     let stopped = error == Some("cancelled");
     let bound = run.turn_id.as_deref() == Some(turn.turn_id.as_str());
@@ -148,7 +150,7 @@ async fn settle_run_in_session(
     } else if bound {
         db.collection::<Document>(RUNS)
             .update_one(
-                doc! {"_id": &run.id, "revision": run.revision},
+                doc! {"_id": &run.id, "user_id": &run.user_id, "revision": run.revision, "version": run.version, "turn_id": &turn.turn_id, "open": true},
                 doc! {"$set": {"turn_id": bson::Bson::Null}, "$inc": {"version": 1_i64}},
             )
             .session(&mut *session)
@@ -443,7 +445,12 @@ pub(crate) async fn run_waits_at(db: &Database, limit: i64, now: DateTime<Utc>) 
 
 /// A run left bound to a turn that no longer exists (an old binary settled
 /// it without the hook) ends that turn as lost, so nothing stays running.
-async fn settle_lost(db: &Database, owner: &str, run_id: &str, turn: &str) -> AppResult<()> {
+pub(crate) async fn settle_lost(
+    db: &Database,
+    owner: &str,
+    run_id: &str,
+    turn: &str,
+) -> AppResult<()> {
     let Some(run) = db
         .collection::<AssistantSkillRun>(RUNS)
         .find_one(doc! {"_id": run_id, "user_id": owner, "turn_id": turn, "open": true})
@@ -451,6 +458,8 @@ async fn settle_lost(db: &Database, owner: &str, run_id: &str, turn: &str) -> Ap
     else {
         return Ok(());
     };
+    #[cfg(test)]
+    crate::services::durable_wake_tests::after("skill_run_lost_read").await;
     let now = Utc::now();
     let mut next = run.clone();
     steps::fold_pending(&mut next);
@@ -458,7 +467,7 @@ async fn settle_lost(db: &Database, owner: &str, run_id: &str, turn: &str) -> Ap
     steps::turn_ended(&mut next, Some("turn_lost"), now);
     next.turn_id = None;
     steps::bump(&mut next, now);
-    if steps::store_ending(db, &run, &mut next, doc! {"turn_id": turn}).await? {
+    if steps::store_ending(db, &run, &mut next, doc! {"turn_id": turn, "open": true}).await? {
         steps::emit(db, owner, None, &steps::audits(&run, &next)).await;
     }
     Ok(())

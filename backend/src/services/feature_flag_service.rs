@@ -56,6 +56,11 @@ const AI_ASSISTANT_FLAG: FeatureFlagDef = FeatureFlagDef {
 /// the billing surface, even when `BILLING_ENABLED` and Lago are configured.
 /// Off by default so charging can be piloted on a staff-selected org cohort.
 pub const BILLING_FLAG_KEY: &str = "experimental:billing";
+const ORG_CREDIT_FUNDING_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: super::billing::transfers::FLAG,
+    description: "Enable personal-to-organization credit contributions and linked funding.",
+    default_enabled: false,
+};
 
 #[cfg(not(test))]
 const BILLING_FLAG: FeatureFlagDef = FeatureFlagDef {
@@ -222,6 +227,13 @@ const SKILL_RUNS_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const ASSISTANT_AVATARS_FLAG_KEY: &str = "assistant:avatars";
+const ASSISTANT_AVATARS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: ASSISTANT_AVATARS_FLAG_KEY,
+    description: "Personalised agent avatars and the avatar editor. Stored configurations are retained while disabled.",
+    default_enabled: false,
+};
+
 pub const ASSISTANT_MODEL_CONTROLS_FLAG_KEY: &str = "assistant:model-controls";
 const ASSISTANT_MODEL_CONTROLS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: ASSISTANT_MODEL_CONTROLS_FLAG_KEY,
@@ -264,12 +276,24 @@ const ORG_SPECIALIST_CHANNELS_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const ORG_AGENT_ACCESS_FLAG_KEY: &str = "assistant:org-agent-access-lists-v1";
+const ORG_AGENT_ACCESS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: ORG_AGENT_ACCESS_FLAG_KEY,
+    description: "Allow organization Admins to edit specialist access lists after fleet readiness.",
+    default_enabled: false,
+};
+
 const ORG_AGENTS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: "assistant:org-agents",
     description: "Allows organization specialist creation after all replicas enforce live member authority.",
     default_enabled: false,
 };
 
+const NAMED_APPROVERS: FeatureFlagDef = FeatureFlagDef {
+    key: super::org_service_approvers::FLAG,
+    description: "Allow named approver configuration on organization services after fleet activation.",
+    default_enabled: false,
+};
 pub const GUEST_OPERATION_SCOPES_FLAG_KEY: &str = "assistant:guest-operation-scopes";
 const GUEST_OPERATION_SCOPES_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: GUEST_OPERATION_SCOPES_FLAG_KEY,
@@ -294,6 +318,13 @@ const TURN_HANDOFF_FLAG: FeatureFlagDef = FeatureFlagDef {
 const ASSISTANT_GENERATED_ARTIFACTS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: ASSISTANT_GENERATED_ARTIFACTS_FLAG_KEY,
     description: "Admit generated Sandbox files for Web user turns once capability support is recorded and every live API and async worker supports it.",
+    default_enabled: false,
+};
+
+pub const ASSISTANT_PDF_VISION_FLAG_KEY: &str = "assistant:pdf-vision";
+const ASSISTANT_PDF_VISION_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: ASSISTANT_PDF_VISION_FLAG_KEY,
+    description: "Render PDF pages without text for vision models after upgrading all attachment readers and encryption workers.",
     default_enabled: false,
 };
 
@@ -376,6 +407,12 @@ const ASSISTANT_NOTIFICATIONS_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const STAGING_QR_LOGIN: FeatureFlagDef = FeatureFlagDef {
+    key: "auth:staging-qr-login",
+    description: "Allow a production account to approve staging device sign-ins for its verified email.",
+    default_enabled: false,
+};
+
 pub const MOBILE_MFA_FLAG_KEY: &str = "auth:mobile-mfa";
 const MOBILE_MFA_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: MOBILE_MFA_FLAG_KEY,
@@ -391,11 +428,30 @@ pub async fn mobile_mfa_required(db: &mongodb::Database, person: &str) -> AppRes
         .any(|key| key == MOBILE_MFA_FLAG_KEY))
 }
 
+const OAUTH_REFRESH_CLIENT_AUTH_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: OAUTH_REFRESH_CLIENT_AUTH_FLAG_KEY,
+    description: "Authenticate confidential OAuth refreshes and require the issuing client ID (global only).",
+    default_enabled: false,
+};
+
 pub const INVITATION_CODE_FLAG_KEY: &str = "auth:invitation-code";
 const INVITATION_CODE_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: INVITATION_CODE_FLAG_KEY,
     description: "Require an invitation code for new account registration (global only).",
     default_enabled: true,
+};
+
+const OAUTH_EXACT_REDIRECTS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: OAUTH_EXACT_REDIRECTS_FLAG_KEY,
+    description: "Require registered public OAuth callbacks and an exact reviewed callback for silent consent (global only).",
+    default_enabled: false,
+};
+
+pub const APP_TOKEN_MANAGEMENT_FLAG_KEY: &str = "auth:app-token-management-v1";
+const APP_TOKEN_MANAGEMENT_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: APP_TOKEN_MANAGEMENT_FLAG_KEY,
+    description: "Require administrator designation for OAuth clients using account management routes (global only).",
+    default_enabled: false,
 };
 
 /// Mobile builds that embed both production domain sets read this global flag
@@ -409,12 +465,35 @@ const MOBILE_NEW_DOMAINS_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+const CHANNEL_GUEST_ACCESS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: super::channel_guest_access::FLAG,
+    description: "Enable the channel guest audience add-on for selected bots. Global only and requires serving-fleet readiness.",
+    default_enabled: false,
+};
+
 /// Flags resolved without a user or organization; only a global override applies.
 const GLOBAL_ONLY_FLAG_KEYS: &[&str] = &[
+    OAUTH_REFRESH_CLIENT_AUTH_FLAG_KEY,
     INVITATION_CODE_FLAG_KEY,
+    OAUTH_EXACT_REDIRECTS_FLAG_KEY,
+    APP_TOKEN_MANAGEMENT_FLAG_KEY,
+    super::channel_guest_access::FLAG,
     MOBILE_NEW_DOMAINS_FLAG_KEY,
     CMA_SANDBOX_RATE_SYNC_FLAG_KEY,
 ];
+
+pub const OAUTH_EXACT_REDIRECTS_FLAG_KEY: &str = "auth:oauth-exact-redirects-v1";
+pub const OAUTH_REFRESH_CLIENT_AUTH_FLAG_KEY: &str = "auth:oauth-refresh-client-auth-v1";
+
+pub(crate) fn requires_oauth_policy_admin(key: &str) -> bool {
+    is_global_only(key)
+        && matches!(
+            key,
+            APP_TOKEN_MANAGEMENT_FLAG_KEY
+                | OAUTH_EXACT_REDIRECTS_FLAG_KEY
+                | OAUTH_REFRESH_CLIENT_AUTH_FLAG_KEY
+        )
+}
 
 pub(crate) fn is_global_only(flag_key: &str) -> bool {
     GLOBAL_ONLY_FLAG_KEYS.contains(&flag_key)
@@ -486,10 +565,26 @@ const NYXBOT_GATEWAY_FLAG_DEFS: [FeatureFlagDef; 8] = [
 
 #[cfg(not(test))]
 pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
+    OAUTH_REFRESH_CLIENT_AUTH_FLAG,
+    FeatureFlagDef {
+        key: "channels:messenger",
+        description: "Allow the acting person to connect Messenger inboxes; existing management remains available when disabled.",
+        default_enabled: false,
+    },
+    FeatureFlagDef {
+        key: "channels:instagram",
+        description: "Allow the acting person to connect Instagram professional inboxes; existing management remains available when disabled.",
+        default_enabled: false,
+    },
     INVITATION_CODE_FLAG,
+    OAUTH_EXACT_REDIRECTS_FLAG,
+    APP_TOKEN_MANAGEMENT_FLAG,
     MOBILE_NEW_DOMAINS_FLAG,
+    CHANNEL_GUEST_ACCESS_FLAG,
     MOBILE_MFA_FLAG,
+    STAGING_QR_LOGIN,
     NYXAGENT_ENGINE_FLAG,
+    ASSISTANT_AVATARS_FLAG,
     ASSISTANT_MODEL_CONTROLS_FLAG,
     ASSISTANT_WORKSPACE_PREVIEW_FLAG,
     ASSISTANT_CMA_SANDBOXES_FLAG,
@@ -504,7 +599,9 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     TURN_HANDOFF_FLAG,
     ASSISTANT_GENERATED_ARTIFACTS_FLAG,
     GUEST_OPERATION_SCOPES_FLAG,
+    NAMED_APPROVERS,
     ASSISTANT_CHANNEL_MEDIA_FLAG,
+    ASSISTANT_PDF_VISION_FLAG,
     ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG,
     ASSISTANT_ATTACHMENT_WRITES_FLAG,
     ASSISTANT_LIVE_TURN_GATE_FLAG,
@@ -517,6 +614,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     AGENT_LEARNING_FLAG,
     ASSISTANT_NOTIFICATIONS_FLAG,
     ORG_AGENTS_FLAG,
+    ORG_AGENT_ACCESS_FLAG,
     ORG_SPECIALIST_CHANNELS_FLAG,
     SHARED_AGENTS_FLAG,
     ASSISTANT_VOICE_FLAG,
@@ -526,6 +624,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     VOICE_GROK_PLATFORM_FLAG,
     AI_ASSISTANT_FLAG,
     BILLING_FLAG,
+    ORG_CREDIT_FUNDING_FLAG,
     CMA_SANDBOX_BILLING_FLAG,
     CMA_SANDBOX_RATE_SYNC_FLAG,
     REMOTE_MACHINES_FLAG,
@@ -552,10 +651,26 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
 /// can exercise multiple definitions alongside the production registry entry.
 #[cfg(test)]
 pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
+    OAUTH_REFRESH_CLIENT_AUTH_FLAG,
+    FeatureFlagDef {
+        key: "channels:messenger",
+        description: "Allow the acting person to connect Messenger inboxes; existing management remains available when disabled.",
+        default_enabled: false,
+    },
+    FeatureFlagDef {
+        key: "channels:instagram",
+        description: "Allow the acting person to connect Instagram professional inboxes; existing management remains available when disabled.",
+        default_enabled: false,
+    },
     INVITATION_CODE_FLAG,
+    OAUTH_EXACT_REDIRECTS_FLAG,
+    APP_TOKEN_MANAGEMENT_FLAG,
     MOBILE_NEW_DOMAINS_FLAG,
+    CHANNEL_GUEST_ACCESS_FLAG,
     MOBILE_MFA_FLAG,
+    STAGING_QR_LOGIN,
     NYXAGENT_ENGINE_FLAG,
+    ASSISTANT_AVATARS_FLAG,
     ASSISTANT_MODEL_CONTROLS_FLAG,
     ASSISTANT_WORKSPACE_PREVIEW_FLAG,
     ASSISTANT_CMA_SANDBOXES_FLAG,
@@ -570,7 +685,9 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     TURN_HANDOFF_FLAG,
     ASSISTANT_GENERATED_ARTIFACTS_FLAG,
     GUEST_OPERATION_SCOPES_FLAG,
+    NAMED_APPROVERS,
     ASSISTANT_CHANNEL_MEDIA_FLAG,
+    ASSISTANT_PDF_VISION_FLAG,
     ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG,
     ASSISTANT_ATTACHMENT_WRITES_FLAG,
     ASSISTANT_LIVE_TURN_GATE_FLAG,
@@ -583,6 +700,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     AGENT_LEARNING_FLAG,
     ASSISTANT_NOTIFICATIONS_FLAG,
     ORG_AGENTS_FLAG,
+    ORG_AGENT_ACCESS_FLAG,
     ORG_SPECIALIST_CHANNELS_FLAG,
     SHARED_AGENTS_FLAG,
     ASSISTANT_VOICE_FLAG,
@@ -592,6 +710,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     VOICE_GROK_PLATFORM_FLAG,
     AI_ASSISTANT_FLAG,
     BILLING_FLAG_TEST,
+    ORG_CREDIT_FUNDING_FLAG,
     CMA_SANDBOX_BILLING_FLAG,
     CMA_SANDBOX_RATE_SYNC_FLAG,
     REMOTE_MACHINES_FLAG,
@@ -687,6 +806,30 @@ pub async fn get_definition(db: &mongodb::Database, key: &str) -> AppResult<Flag
         .await?
         .map(Into::into)
         .ok_or_else(|| AppError::BadRequest(format!("unknown feature flag '{key}'")))
+}
+
+/// Serialize Meta enrollment changes with OAuth installation commits.  The
+/// channel flags are built-ins and therefore have no definition row to lock;
+/// this one shared platform fence is the mutation row used by both the admin
+/// flag writer and the installer.  It is intentionally platform-wide rather
+/// than per-person, so a disable cannot race one actor's final commit.
+pub(crate) async fn fence_meta_enrollment_in_session(
+    db: &mongodb::Database,
+    platform: &str,
+    session: &mut mongodb::ClientSession,
+) -> AppResult<()> {
+    if !matches!(platform, "messenger" | "instagram") {
+        return Ok(());
+    }
+    db.collection::<bson::Document>("feature_flag_enrollment_fences")
+        .update_one(
+            doc! {"_id": format!("channels:{platform}")},
+            doc! {"$inc": {"revision": 1_i64}},
+        )
+        .upsert(true)
+        .session(&mut *session)
+        .await?;
+    Ok(())
 }
 
 pub fn validate_flag_key(key: &str) -> AppResult<()> {
@@ -1040,6 +1183,33 @@ pub(crate) fn resolve_personal_definitions<'a>(
     enabled_keys
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AuthoringUnavailableReason {
+    FlagOff,
+    ReadinessMissing,
+}
+
+/// The caller has already established the org Admin's management permission.
+pub(crate) async fn org_admin_authoring_unavailable_reason(
+    db: &mongodb::Database,
+    actor: &str,
+    org: &str,
+    key: &str,
+) -> AppResult<Option<AuthoringUnavailableReason>> {
+    let enabled = resolve_enabled_features(db, org, actor, OrgRole::Admin).await?;
+    if !enabled.iter().any(|candidate| candidate == key) {
+        return Ok(Some(AuthoringUnavailableReason::FlagOff));
+    }
+    match super::security_readiness_service::require_serving(db, key).await {
+        Ok(()) => Ok(None),
+        Err(AppError::SecurityReadinessUnavailable) => {
+            Ok(Some(AuthoringUnavailableReason::ReadinessMissing))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Resolve enabled-flag keys for a member of an org (org context). Applies the
 /// platform-global baseline, the org's own overrides, and platform user overrides.
 pub async fn resolve_enabled_features(
@@ -1060,6 +1230,55 @@ pub async fn resolve_enabled_features(
         member_user_id,
         role,
     ))
+}
+
+/// A cleared deny must pass readiness if it restores an enabled parent.
+pub(super) async fn clear_enables_inherited_override(
+    db: &mongodb::Database,
+    session: &mut mongodb::ClientSession,
+    key: &str,
+    kind: FlagTargetKind,
+    target: Option<&str>,
+) -> AppResult<bool> {
+    use crate::models::org_membership::{COLLECTION_NAME as MEMBERS, OrgMembership};
+    let rows = db.collection::<FeatureFlagOverride>(COLLECTION_NAME);
+    let global = rows
+        .find_one(
+            doc! {"flag_key":key,"definition_id":null,"org_user_id":null,
+            "target_kind":"global","enabled":true},
+        )
+        .session(&mut *session)
+        .await?
+        .is_some();
+    if kind != FlagTargetKind::User {
+        return Ok(kind == FlagTargetKind::Org && global);
+    }
+    let actor = target.ok_or_else(|| AppError::BadRequest("Missing user target".into()))?;
+    let mut cursor = db
+        .collection::<OrgMembership>(MEMBERS)
+        .find(doc! {"member_user_id":actor,"revoked_at":null})
+        .session(&mut *session)
+        .await?;
+    let memberships: Vec<OrgMembership> = cursor.stream(&mut *session).try_collect().await?;
+    if memberships.is_empty() {
+        return Ok(global);
+    }
+    let orgs: Vec<_> = memberships.iter().map(|m| &m.org_user_id).collect();
+    let mut cursor = rows
+        .find(doc! {"flag_key":key,"definition_id":null,"org_user_id":{"$in":orgs}})
+        .session(&mut *session)
+        .await?;
+    let mut by_org: HashMap<String, Vec<FeatureFlagOverride>> = HashMap::new();
+    while let Some(row) = cursor.next(&mut *session).await.transpose()? {
+        if let Some(org) = &row.org_user_id {
+            by_org.entry(org.clone()).or_default().push(row);
+        }
+    }
+    Ok(memberships.iter().any(|m| {
+        let overrides = by_org.get(&m.org_user_id).map_or(&[][..], Vec::as_slice);
+        !resolve_definitions_from_overrides([(key, global, None)], &[], overrides, actor, m.role)
+            .is_empty()
+    }))
 }
 
 /// Resolve enabled-flag keys for a user in the personal (non-org) context.
@@ -1150,6 +1369,10 @@ pub(crate) async fn resolve_crash_reporting(
     Ok((enabled, killed))
 }
 
+pub async fn oauth_refresh_client_auth_enforced(db: &mongodb::Database) -> AppResult<bool> {
+    global_flag_enabled(db, &OAUTH_REFRESH_CLIENT_AUTH_FLAG).await
+}
+
 /// Signup has no user or organization yet, so only the global override applies.
 pub async fn invitation_code_required(db: &mongodb::Database) -> AppResult<bool> {
     global_flag_enabled(db, &INVITATION_CODE_FLAG).await
@@ -1163,6 +1386,18 @@ pub async fn mobile_new_domains_enabled(db: &mongodb::Database) -> AppResult<boo
 /// Resolve live for each retry pass; turning off shared Lago writes needs no redeploy.
 pub async fn cma_sandbox_rate_sync_enabled(db: &mongodb::Database) -> AppResult<bool> {
     global_flag_enabled(db, &CMA_SANDBOX_RATE_SYNC_FLAG).await
+}
+
+pub async fn app_token_management_enforced(db: &mongodb::Database) -> AppResult<bool> {
+    global_flag_enabled(db, &APP_TOKEN_MANAGEMENT_FLAG).await
+}
+
+pub async fn oauth_exact_redirects_enforced(db: &mongodb::Database) -> AppResult<bool> {
+    global_flag_enabled(db, &OAUTH_EXACT_REDIRECTS_FLAG).await
+}
+
+pub(crate) async fn channel_guest_access_enabled(db: &mongodb::Database) -> AppResult<bool> {
+    global_flag_enabled(db, &CHANNEL_GUEST_ACCESS_FLAG).await
 }
 
 async fn global_flag_enabled(db: &mongodb::Database, flag: &FeatureFlagDef) -> AppResult<bool> {
@@ -2138,32 +2373,6 @@ mod tests {
                 .await
                 .unwrap();
         }
-        for flag in FEATURE_FLAGS.iter().filter(|flag| {
-            super::super::security_readiness_service::CAPABILITIES.contains(&flag.key)
-        }) {
-            for target in [FlagTarget::Global, FlagTarget::User(user.clone())] {
-                assert!(matches!(
-                    set_platform_override(&db, flag.key, &target, true, &user).await,
-                    Err(AppError::SecurityReadinessUnavailable)
-                ));
-                assert!(
-                    !set_platform_override(&db, flag.key, &target, false, &user)
-                        .await
-                        .unwrap()
-                        .enabled
-                );
-            }
-            assert!(matches!(
-                set_platform_org_override(&db, &org, flag.key, true, &user).await,
-                Err(AppError::SecurityReadinessUnavailable)
-            ));
-            assert!(
-                !set_platform_org_override(&db, &org, flag.key, false, &user)
-                    .await
-                    .unwrap()
-                    .enabled
-            );
-        }
         // Ordinary flags retain enable/disable behavior without readiness.
         for enabled in [true, false] {
             for target in [FlagTarget::Global, FlagTarget::User(user.clone())] {
@@ -2183,24 +2392,44 @@ mod tests {
                 enabled
             );
         }
-        super::super::security_readiness_service::ready_test_replica(&db).await;
-        for flag in FEATURE_FLAGS.iter().filter(|flag| {
-            super::super::security_readiness_service::CAPABILITIES.contains(&flag.key)
-        }) {
-            for target in [FlagTarget::Global, FlagTarget::User(user.clone())] {
-                assert!(
-                    set_platform_override(&db, flag.key, &target, true, &user)
-                        .await
-                        .unwrap()
-                        .enabled
-                );
+        for ready in [false, true] {
+            if ready {
+                super::super::security_readiness_service::ready_test_replica(&db).await;
             }
-            assert!(
-                set_platform_org_override(&db, &org, flag.key, true, &user)
-                    .await
-                    .unwrap()
-                    .enabled
-            );
+            for flag in FEATURE_FLAGS.iter().filter(|flag| {
+                super::super::security_readiness_service::CAPABILITIES.contains(&flag.key)
+            }) {
+                for enabled in [true, false] {
+                    let global =
+                        set_platform_override(&db, flag.key, &FlagTarget::Global, enabled, &user)
+                            .await;
+                    let personal = set_platform_override(
+                        &db,
+                        flag.key,
+                        &FlagTarget::User(user.clone()),
+                        enabled,
+                        &user,
+                    )
+                    .await;
+                    let organization =
+                        set_platform_org_override(&db, &org, flag.key, enabled, &user).await;
+                    for (scoped, result) in
+                        [(false, global), (true, personal), (true, organization)]
+                    {
+                        if scoped && is_global_only(flag.key) {
+                            assert!(matches!(result, Err(AppError::BadRequest(message))
+                                if message == format!("{} supports only a global override", flag.key)));
+                        } else if enabled && !ready {
+                            assert!(matches!(
+                                result,
+                                Err(AppError::SecurityReadinessUnavailable)
+                            ));
+                        } else {
+                            assert_eq!(result.unwrap().enabled, enabled);
+                        }
+                    }
+                }
+            }
         }
         db.drop().await.unwrap();
     }
@@ -3481,10 +3710,18 @@ mod tests {
         assert_eq!(
             shipped,
             vec![
+                "auth:oauth-refresh-client-auth-v1",
+                "channels:messenger",
+                "channels:instagram",
                 "auth:invitation-code",
+                "auth:oauth-exact-redirects-v1",
+                "auth:app-token-management-v1",
                 "mobile:new-domains",
+                "nyxbot:guest-audience-v1",
                 "auth:mobile-mfa",
+                "auth:staging-qr-login",
                 "assistant:nyxagent-engine",
+                "assistant:avatars",
                 "assistant:model-controls",
                 "assistant:workspace-preview",
                 "assistant:cma-sandboxes",
@@ -3499,7 +3736,9 @@ mod tests {
                 "assistant:turn-handoff",
                 "assistant:generated-artifacts",
                 "assistant:guest-operation-scopes",
+                "approval:org-service-named-approvers-v1",
                 "assistant:channel-media",
+                "assistant:pdf-vision",
                 "assistant:channel-guest-media",
                 "assistant:attachment-writes",
                 "assistant:live-turn-gate",
@@ -3512,6 +3751,7 @@ mod tests {
                 "assistant:agent-learning",
                 "assistant:notifications",
                 "assistant:org-agents",
+                "assistant:org-agent-access-lists-v1",
                 "nyxbot:org-specialist-channels",
                 "assistant:shared-agents",
                 "assistant:voice",
@@ -3521,6 +3761,7 @@ mod tests {
                 "assistant:voice-grok-platform",
                 "experimental:ai-assistant",
                 "experimental:billing",
+                "experimental:org-credit-funding",
                 "experimental:cma-sandbox-billing",
                 "experimental:cma-sandbox-rate-sync",
                 "experimental:remote-machines",
@@ -3842,6 +4083,7 @@ mod tests {
             .expect("insert org user");
         db.collection::<OrgMembership>(MEMBERSHIPS)
             .insert_one(OrgMembership {
+                eligibility_revision: 0,
                 id: Uuid::new_v4().to_string(),
                 org_user_id: org_id.clone(),
                 member_user_id: member_id.clone(),
@@ -4149,6 +4391,7 @@ mod tests {
             .expect("insert org user");
         db.collection::<OrgMembership>(MEMBERSHIPS)
             .insert_one(OrgMembership {
+                eligibility_revision: 0,
                 id: Uuid::new_v4().to_string(),
                 org_user_id: org_id.clone(),
                 member_user_id: member_id.clone(),
@@ -4316,6 +4559,7 @@ mod tests {
             .unwrap();
         db.collection::<OrgMembership>(MEMBERSHIPS)
             .insert_one(OrgMembership {
+                eligibility_revision: 0,
                 id: Uuid::new_v4().to_string(),
                 org_user_id: org.clone(),
                 member_user_id: person.clone(),
@@ -4331,6 +4575,7 @@ mod tests {
         // for role-targeted overrides in an otherwise matching organization.
         db.collection::<OrgMembership>(MEMBERSHIPS)
             .insert_one(OrgMembership {
+                eligibility_revision: 0,
                 id: Uuid::new_v4().to_string(),
                 org_user_id: org.clone(),
                 member_user_id: outsider.clone(),

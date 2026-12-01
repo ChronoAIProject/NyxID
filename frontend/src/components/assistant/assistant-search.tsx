@@ -115,6 +115,9 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
   const cmaEnabled = useFeature(FEATURE_FLAG.ASSISTANT_CMA_SANDBOXES);
   const [query, setQuery] = useState("");
   const typing = query.trim().length > 0;
+  const sandboxLabel = translateUi("Sandboxes");
+  // Owners can still find recovery controls when setup stopped before a task opened.
+  const searchingForSandboxes = ["sandbox", "sandboxes", sandboxLabel.toLowerCase()].includes(query.trim().toLowerCase());
   const navigate = useNavigate();
   const mock = useRouterState({
     select: (state) => parseAssistantSearch(state.location.search as Record<string, unknown>).mock,
@@ -153,7 +156,9 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
 
   const agentList = (agents.data?.agents ?? []).filter((agent) => agent.status !== "destroyed");
   const agentNames = new Map(agentList.map((agent) => [agent.id, agentTitle(agent)]));
+  const restricted = new Set(agentList.filter((agent) => agent.can_use === false).map((agent) => agent.id));
   const chats: Entry[] = (recent.data ?? [])
+    .filter((chat) => !chat.agent || !restricted.has(chat.agent.id))
     .slice(0, typing ? RECENT_LIMIT : RECENT_PREVIEW)
     .map((chat) => ({
       id: `chat:${chat.id}`,
@@ -171,7 +176,7 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
           icon: Bot,
           hint: agent.kind === "nyxbot" ? "NyxBot" : "Specialist",
           keywords: [agent.name, "agent"],
-          run: () => go("/assistant", { agent: agent.id }),
+          run: () => go("/assistant", agent.can_use === false ? { agent: agent.id, details: "overview" } : { agent: agent.id }),
         })),
         ...(groups.data ?? []).map((group) => ({
           id: `group:${group.id}`,
@@ -189,7 +194,9 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
     { id: "page:approvals", label: "Approvals", icon: ShieldCheck, run: () => go("/assistant/approvals") },
     { id: "page:automations", label: "Automations", icon: CalendarClock, keywords: ["schedule", "webhook", "trigger"], run: () => go("/assistant/automations") },
     { id: "page:machines", label: "Machines", icon: Monitor, keywords: ["node", "computer"], run: () => go("/assistant/machines") },
-    ...(cmaEnabled ? [{ id: "page:sandboxes", label: "Sandboxes", icon: Box, keywords: ["cma", "cloud", "environment"], run: () => go("/assistant/sandboxes") }] : []),
+    ...(cmaEnabled && searchingForSandboxes
+      ? [{ id: "page:sandboxes", label: sandboxLabel, icon: Box, keywords: ["sandboxes"], run: () => go("/assistant/sandboxes") }]
+      : []),
     { id: "page:logins", label: "Saved logins", icon: KeyRound, keywords: ["password", "machine"], run: () => go("/assistant/machines", { tab: "logins" }) },
   ];
   const settings: Entry[] = [
@@ -216,7 +223,7 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
           { id: "usage", label: "Usage", icon: ChartNoAxesCombined, keywords: ["cost", "tokens"], run: () => panel("billing", { panelTab: "usage" }) },
         ]
       : []),
-    { id: "notifications", label: "Notification settings", icon: Bell, hint: "Studio", run: () => go("/approvals/settings") },
+    { id: "notifications", label: "Notification settings", icon: Bell, keywords: ["approvals", "push", "telegram"], run: () => panel("settings", { panelTab: "notifications" }) },
     { id: "studio", label: "Open Studio", icon: SlidersHorizontal, keywords: ["dashboard"], run: () => go("/dashboard") },
   ];
   const appearance: Entry[] = [

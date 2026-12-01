@@ -521,6 +521,11 @@ async fn an_expired_card_fails_its_step_with_the_server_reason() {
 
 fn approval(owner: &str, status: &str) -> ApprovalRequest {
     ApprovalRequest {
+        fresh_decision: false,
+        caller_api_key_id: None,
+        approval_protocol: None,
+        grant_expiry_days_snapshot: None,
+        org_policy: None,
         activity_outcome: None,
         activity_execution: None,
         execution_proposal: None,
@@ -969,6 +974,7 @@ async fn call(f: &Fixture, label: &str, digest: &str, outcome: Option<Option<Too
         label,
         Some(digest),
         Some(&format!("identity-{digest}")),
+        None,
     )
     .await
     .unwrap()
@@ -981,7 +987,12 @@ async fn call(f: &Fixture, label: &str, digest: &str, outcome: Option<Option<Too
             &turn,
             &activity,
             failure.is_none(),
-            failure,
+            failure.map(
+                |classification| crate::models::assistant_conversation::ActivityFailure {
+                    classification,
+                    provider_detail: None,
+                },
+            ),
         )
         .await
         .unwrap();
@@ -1031,9 +1042,14 @@ async fn retry_fences_completed_calls_but_never_bookkeeping_or_unknown_outcomes(
             turn.turn_id.clone(),
         );
         async move {
-            engine::retry_duplicate_any(&db, &owner, &row, &turn, &[digest])
-                .await
-                .unwrap()
+            engine::retry_duplicate_any(&db, &owner, &row, &turn, digest, None, || {
+                engine::RetryDigestCandidates {
+                    conclusive: vec![digest.into()],
+                    lossy: vec![],
+                }
+            })
+            .await
+            .unwrap()
         }
     };
     assert!(fenced("d-create").await, "the identical create is refused");
@@ -1894,6 +1910,7 @@ async fn a_retried_run_respects_file_handle_turns_and_the_duplicate_fence() {
         &turn,
         "api-drive__upload_file",
         Some(&exact),
+        None,
         Some(&identity),
     )
     .await
@@ -1936,11 +1953,157 @@ async fn a_retried_run_respects_file_handle_turns_and_the_duplicate_fence() {
             &f.owner,
             &f.row.id,
             &retried.active_turn.as_ref().unwrap().turn_id,
-            &[identity.as_str(), exact.as_str()],
+            &identity,
+            None,
+            || engine::RetryDigestCandidates {
+                conclusive: vec![identity.clone(), exact.clone()],
+                lossy: vec![]
+            },
         )
         .await
         .unwrap(),
         "the same upload by the same handle is a duplicate"
     );
     f.state.db.drop().await.unwrap();
+}
+
+/// Every runner holds state from before Stop. Exercise the production writers
+/// after the cancelling transaction commits, including Resume and Retry turns.
+#[tokio::test]
+async fn stop_fences_every_runner_writer_during_initial_resume_and_retry_turns() {
+    use crate::services::durable_wake_tests::resume_after;
+    for recovery in [None, Some(ResumeKind::Resume), Some(ResumeKind::Retry)] {
+        for writer in ["step", "settlement", "lost", "wait", "marker"] {
+            let (f, ornn) = ready(
+                &format!("skill_stop_fences_{recovery:?}_{writer}"),
+                &[RESEARCH],
+            )
+            .await;
+            let mut run = started(&f, &ornn).await;
+            if let Some(kind) = recovery {
+                settle(&f, (kind == ResumeKind::Retry).then_some("upstream_error")).await;
+                run = fetch(&f, &run.id).await;
+                runs::queue_resume(&f.state.db, &run, kind, &uuid::Uuid::new_v4().to_string())
+                    .await
+                    .unwrap();
+                event_turn(&f).await.unwrap();
+                run = fetch(&f, &run.id).await;
+                assert_eq!(run.attempts, 2);
+            }
+            let before_chat = chat(&f).await;
+            let turn = run.turn_id.clone().unwrap();
+            let db = &f.state.db;
+            let stop_revision = std::sync::atomic::AtomicI64::new(-1);
+            let stop = || async {
+                runs::stop(db, &f.owner, &f.row.id, &run.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                stop_revision.store(
+                    fetch(&f, &run.id).await.revision,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            };
+            match writer {
+                "step" => {
+                    resume_after(
+                        "skill_run_step_read",
+                        async {
+                            let request = steps::parse_request(
+                                &json!({"run_id":run.id,"step_id":"step-1","status":"done"}),
+                            )
+                            .unwrap();
+                            assert!(
+                                steps::agent_update(db, &before_chat, &request)
+                                    .await
+                                    .unwrap()
+                                    .is_err()
+                            );
+                        },
+                        stop(),
+                    )
+                    .await
+                }
+                "settlement" => {
+                    resume_after(
+                        "skill_run_settle_read",
+                        settle(&f, Some("upstream_error")),
+                        stop(),
+                    )
+                    .await
+                }
+                "lost" => {
+                    resume_after(
+                        "skill_run_lost_read",
+                        lifecycle::settle_lost(db, &f.owner, &run.id, &turn),
+                        stop(),
+                    )
+                    .await
+                }
+                "wait" => {
+                    let link = connect_link(&f).await;
+                    waits::connect_link(db, &before_chat, &link).await.unwrap();
+                    db.collection::<bson::Document>(crate::models::connect_link::COLLECTION_NAME)
+                        .update_one(doc! {"_id":link}, doc! {"$set":{"status":"expired"}})
+                        .await
+                        .unwrap();
+                    let now = chrono::Utc::now() + chrono::Duration::minutes(2);
+                    resume_after(
+                        "skill_run_wait_read",
+                        lifecycle::run_waits_at(db, 100, now),
+                        stop(),
+                    )
+                    .await;
+                }
+                "marker" => {
+                    db.collection::<bson::Document>(
+                        crate::models::assistant_conversation::COLLECTION_NAME,
+                    )
+                    .update_one(
+                        doc! {"_id":&f.row.id},
+                        doc! {"$unset":{"open_skill_run_id":""}},
+                    )
+                    .await
+                    .unwrap();
+                    resume_after(
+                        "skill_run_marker_read",
+                        lifecycle::restore_run_marker(db, &f.owner, &f.row.id, &run.id),
+                        stop(),
+                    )
+                    .await;
+                }
+                _ => unreachable!(),
+            }
+            let stopped = fetch(&f, &run.id).await;
+            assert_eq!(stopped.state, RunState::Cancelled, "{writer} {recovery:?}");
+            assert!(!stopped.open);
+            assert_eq!(
+                stopped.revision,
+                stop_revision.load(std::sync::atomic::Ordering::SeqCst),
+                "{writer} {recovery:?}"
+            );
+            assert!(row(&f).await.open_skill_run_id.is_none());
+            let revision = stopped.revision;
+            // A second late writer and a repair sweep cannot resurrect the marker.
+            assert!(
+                steps::agent_update(
+                    db,
+                    &before_chat,
+                    &steps::parse_request(
+                        &json!({"run_id":run.id,"step_id":"step-1","status":"running"})
+                    )
+                    .unwrap()
+                )
+                .await
+                .unwrap()
+                .is_err()
+            );
+            lifecycle::restore_run_marker(db, &f.owner, &f.row.id, &run.id)
+                .await
+                .unwrap();
+            assert_eq!(fetch(&f, &run.id).await.revision, revision);
+            assert!(row(&f).await.open_skill_run_id.is_none());
+            db.drop().await.unwrap();
+        }
+    }
 }

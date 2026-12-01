@@ -194,7 +194,15 @@ impl Fixture {
         Box::pin(Self::with_org(name, false)).await
     }
     async fn with_org(name: &str, org: bool) -> Self {
-        let (state, calls, model) = setup(name).await;
+        Box::pin(Self::with_output(
+            name,
+            org,
+            message_output("Here is your answer"),
+        ))
+        .await
+    }
+    async fn with_output(name: &str, org: bool, output: Value) -> Self {
+        let (state, calls, model) = Box::pin(setup_with_output(name, output)).await;
         let (mut row, key) = if org {
             let (row, key, _, _) = org_channel_tests::org_channel(&state, false).await;
             (row, key)
@@ -223,13 +231,9 @@ impl Fixture {
         bot.insert("_id", &row.channel_bot_id);
         bot.insert("user_id", row.bot_owner_id.as_deref().unwrap_or(OWNER));
         bot.insert("platform_bot_id", "ou_bot");
-        bot.insert(
-            "bot_token_encrypted",
-            bson::Binary {
-                subtype: bson::spec::BinarySubtype::Generic,
-                bytes: state.encryption_keys.encrypt(b"app:secret").await.unwrap(),
-            },
-        );
+        BotSecret::Token
+            .set_document(&state.encryption_keys, &mut bot, b"app:secret")
+            .await;
         state
             .db
             .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
@@ -841,7 +845,7 @@ async fn nyxbot_followed_thread_images_use_native_components_before_direct_or_ga
         }
         let mut attachments = Vec::new();
         for _ in 0..2 {
-            let attachment = AssistantAttachment {
+            let mut attachment = AssistantAttachment {
                 artifact: Default::default(),
                 secret_context_versions: Default::default(),
                 id: Uuid::new_v4().to_string(),
@@ -852,9 +856,10 @@ async fn nyxbot_followed_thread_images_use_native_components_before_direct_or_ga
                 content_type: "image/png".into(),
                 size: 6,
                 chunks: 0,
-                data_encrypted: f.state.encryption_keys.encrypt(b"pixels").await.unwrap(),
+                data_encrypted: Vec::new(),
                 created_at: Utc::now(),
             };
+            set_image_data(&f.state.encryption_keys, &mut attachment, b"pixels").await;
             f.state
                 .db
                 .collection::<AssistantAttachment>(
@@ -874,6 +879,7 @@ async fn nyxbot_followed_thread_images_use_native_components_before_direct_or_ga
                 chat_delivery: None,
                 image_input: None,
                 image_input_reason: None,
+                pdf: None,
                 image_inspection: None,
             });
         }
@@ -917,6 +923,19 @@ async fn nyxbot_followed_thread_images_use_native_components_before_direct_or_ga
             }),
         )
         .await;
+        deliver_to(&f.state, &row, &origin, "event result", None).await;
+        let duplicate = f
+            .state
+            .db
+            .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME)
+            .count_documents(doc! {
+                "event_type":"nyxbot_channel_supplemental_delivery",
+                "event_data.turn_id":&turn_id,
+                "event_data.reason":"already_claimed",
+            })
+            .await
+            .unwrap();
+        assert_eq!(duplicate, 1);
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
         let requests = f.platform.received_requests().await.unwrap();
         let replies: Vec<_> = requests
@@ -1115,6 +1134,94 @@ async fn external_bot_mention_in_followed_thread_is_a_guest_and_spends_the_paren
 }
 
 #[tokio::test]
+async fn hosted_guest_follow_keeps_the_ordinary_child_and_binds_the_original_source() {
+    use crate::services::channel_guest_access as guest;
+
+    let f = Box::pin(Fixture::new("hosted_guest_follow")).await;
+    let (owner, owner_id) = f
+        .input("Open this thread", ThreadAddress::Mention, false, true)
+        .await;
+    assert!(
+        f.send(&owner, &owner_id)
+            .await
+            .contains("Here is your answer")
+    );
+    let child = f.children().await.remove(0);
+    let ordinary = child.conversation_id.as_deref().unwrap();
+    settle(&f.state, ordinary).await;
+
+    crate::services::security_readiness_service::ready_test_replica(&f.state.db).await;
+    guest_runtime_tests::enable_guest_test_bot(&f.state, &f.row.channel_bot_id).await;
+    let (mut body, event_id) = f
+        .input("Guest question", ThreadAddress::Mention, false, true)
+        .await;
+    body["event_context"]["activity"]["actor"]["id"] = json!("ou_visitor");
+    f.state
+        .db
+        .collection::<ChannelMessage>(MESSAGES)
+        .update_one(
+            doc! {"_id": &event_id},
+            doc! {"$set": {"sender_platform_id": "ou_visitor"}},
+        )
+        .await
+        .unwrap();
+    let answer = f.send(&body, &event_id).await;
+    assert!(answer.contains("Here is your answer"), "{answer}");
+    assert!(answer.contains("\"thread_reply\":true"), "{answer}");
+
+    let rows = f.children().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, child.id);
+    assert_eq!(rows[0].conversation_id.as_deref(), Some(ordinary));
+    let guest = channel_conversations(&f.state, &f.row.id)
+        .await
+        .into_iter()
+        .find(|row| guest::is_hosted_conversation(&row.id))
+        .expect("hosted followed conversation");
+    assert!(guest.guest_turn);
+    let turn = crate::services::channel_guest_access::admitted_turn(
+        &f.state.db,
+        &f.row.channel_bot_id,
+        &f.row.id,
+        &f.row.platform,
+        &f.state
+            .db
+            .collection::<NyxbotEvent>(EVENTS)
+            .find_one(doc! {"channel_id":&f.row.id,"event_id":&event_id})
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // This personal follow fixture has no provider identity evidence. Its
+    // event-scoped actor still retains the authorized original-source read path.
+    assert_eq!(turn.actor.assurance, guest::GuestAssurance::Unverified);
+    assert!(turn.matches_sender("ou_visitor"));
+    let mut wrong_event = turn.clone();
+    wrong_event.source_event_id = "different-event".into();
+    assert!(!wrong_event.matches_sender("ou_visitor"));
+    let mut wrong_actor = turn.clone();
+    wrong_actor.actor.id = "different-actor".into();
+    assert!(!wrong_actor.matches_sender("ou_visitor"));
+    let origin = guest.channel.as_ref().unwrap();
+    let authorized = follow::validate_delivery(&f.state.db, OWNER, origin, &guest.id)
+        .await
+        .unwrap();
+    assert_eq!(authorized.id, child.id);
+    assert_eq!(authorized.agent_id, guest.agent_id);
+    let mut wrong_source = origin.clone();
+    wrong_source.thread.as_mut().unwrap().source_message_id = owner_id;
+    assert!(
+        follow::validate_delivery(&f.state.db, OWNER, &wrong_source, &guest.id)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn channel_media_relay_and_gateway_follow_share_one_native_barrier_and_authority() {
     use crate::{
         models::channel_message::StoredAttachment,
@@ -1220,7 +1327,7 @@ async fn channel_media_relay_and_gateway_follow_share_one_native_barrier_and_aut
         } else {
             let signed = |id: &str| {
                 let payload = json!({"message_id":id,"correlation_id":format!("jti-{id}"),"platform":"lark",
-                    "conversation":{"platform_id":"oc_chat","type":"group"},"thread_id":"omt_thread",
+                    "conversation":{"id":f.row.route_id,"platform_id":"oc_chat","type":"group"},"thread_id":"omt_thread",
                     "sender":{"platform_id":"human"},"content":{"type":"image","text":"receipt with caption"},
                     "raw_platform_data":{"event":{"sender":{"sender_type":"user","sender_id":{"open_id":"human"}}}}});
                 let bytes = serde_json::to_vec(&payload).unwrap();
@@ -1472,17 +1579,6 @@ async fn supplemental_followed_reply_preserves_thread_callback_variants_and_part
                 let response=axum::Router::new().route(endpoint,route).with_state(f.state.clone()).oneshot(Request::builder().method("POST").uri(endpoint).header("authorization",format!("Bearer {token}")).header("content-type","application/json").body(Body::from(json!({"message_id":id,"reply":{"text":"中文 English မြန်မာစာ\n".repeat(8000)}}).to_string())).unwrap()).await.unwrap();
                 let status=response.status();
                 let bytes=axum::body::to_bytes(response.into_body(),8192).await.unwrap();
-                if commonmark {
-                    // Current gateway thread negotiation supports Lark/Feishu;
-                    // CommonMark callback routes support Telegram only.
-                    assert_eq!(status,StatusCode::BAD_REQUEST);
-                    assert!(String::from_utf8_lossy(&bytes).contains("CommonMark relay formatting is supported for Telegram"));
-                    assert_eq!(f.state.db.collection::<bson::Document>("reply_token_uses").count_documents(doc!{}).await.unwrap(),0);
-                    assert_eq!(f.platform.received_requests().await.unwrap().iter().filter(|r|r.url.path().ends_with("/om_root/reply")).count(),usize::from(notice));
-                    assert!(f.gateway.received_requests().await.unwrap().iter().all(|r|!r.url.path().ends_with("/replies")));
-                    f.state.db.drop().await.unwrap();
-                    continue;
-                }
                 assert_eq!(status,StatusCode::OK,"{}",String::from_utf8_lossy(&bytes));
                 let reply:Value=serde_json::from_slice(&bytes).unwrap();
                 let requests:Vec<Value>=f.platform.received_requests().await.unwrap().iter().filter(|r|r.url.path().ends_with("/om_root/reply")).map(|r|serde_json::from_slice(&r.body).unwrap()).collect();
@@ -1599,6 +1695,7 @@ async fn org_member_group_dm_group(linking_admin: bool) {
         OWNER,
         &f.row,
         serde_json::from_value(json!({"enabled":false})).unwrap(),
+        None,
     )
     .await
     .unwrap();
@@ -1827,7 +1924,7 @@ async fn org_member_group_dm_group(linking_admin: bool) {
             let health = crate::services::channel_bot_health::recommend(
                 &crate::services::channel_bot_health::HealthFacts::for_bot(&bot, Utc::now(), true),
             );
-            assert_eq!(health.action, "none");
+            assert_eq!(health.action, "reconnect");
             assert_eq!(f.state.db.collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME)
                 .count_documents(doc! {"event_type":"nyxbot_thread_reply_failed","event_data.source_message_id":&id,"event_data.reason":"thread_target_rejected"}).await.unwrap(),1);
             f.state
@@ -2360,7 +2457,8 @@ async fn delayed_source_identity(newer_message: bool) {
                 OWNER,
                 &conversation,
                 work,
-                None
+                None,
+                false
             )
             .await
             .unwrap()
@@ -2537,7 +2635,7 @@ async fn thread_health_records_closed_failures_once_excludes_transients_and_clea
                 &crate::services::channel_bot_health::HealthFacts::for_bot(&bot, Utc::now(), true)
             )
             .action,
-            "none"
+            "reconnect"
         );
         channel_bot_service::record_outbound_outcome(&f.state.db, &f.row.channel_bot_id, None)
             .await;

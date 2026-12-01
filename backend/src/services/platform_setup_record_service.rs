@@ -2,7 +2,10 @@
 //! additionally use their server-keyed sender scope; adoption must re-encrypt
 //! under the new person in the same exact-source ownership transaction.
 use crate::{
-    crypto::aes::{EncryptionKeys, RecordContext},
+    crypto::{
+        aes::EncryptionKeys,
+        record_field::{self, RecordContext},
+    },
     errors::{AppError, AppResult},
     models::platform_setup::{COLLECTION_NAME, PlatformSetup, SetupFacts, SetupState},
 };
@@ -13,7 +16,11 @@ const FIELD: &str = "facts_ciphertext";
 fn invalid() -> AppError {
     AppError::Internal("Setup facts require authenticated repair".into())
 }
-fn identity<'a>(id: &str, owner: Option<&'a str>, scope: &str) -> AppResult<&'a str> {
+pub(in crate::services) fn identity<'a>(
+    id: &str,
+    owner: Option<&'a str>,
+    scope: &str,
+) -> AppResult<&'a str> {
     if uuid::Uuid::parse_str(id).is_err() || scope.is_empty() {
         return Err(invalid());
     }
@@ -46,7 +53,7 @@ pub(crate) async fn encrypt(
     }
     let facts: SetupFacts = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     drop(facts);
-    super::record_field_service::encrypt_context(
+    record_field::encrypt_context(
         keys,
         &RecordContext::new(COLLECTION_NAME, id, owner, &[FIELD, scope])?,
         bytes,
@@ -65,7 +72,7 @@ pub(super) async fn bytes(
     if row.facts_ciphertext.is_empty() {
         return Err(invalid());
     }
-    let bytes = super::record_field_service::decrypt_context(
+    let bytes = record_field::decrypt_context(
         keys,
         &RecordContext::new(
             COLLECTION_NAME,
@@ -77,18 +84,22 @@ pub(super) async fn bytes(
         &row.facts_ciphertext,
     )
     .await?;
+    validate_plain(row, &bytes)?;
+    Ok(bytes)
+}
+
+pub(super) fn validate_plain(row: &PlatformSetup, bytes: &[u8]) -> AppResult<()> {
     if bytes.len() > super::platform_setup_service::MAX_FACT_BYTES {
         return Err(invalid());
     }
-    let facts = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let facts = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     super::platform_setup_service::validate_facts(row.template, &facts, false)
-        .map_err(|_| invalid())?;
-    Ok(bytes)
+        .map_err(|_| invalid())
 }
 pub(crate) async fn decrypt(keys: &EncryptionKeys, row: &PlatformSetup) -> AppResult<SetupFacts> {
     serde_json::from_slice(&bytes(keys, row).await?).map_err(|_| invalid())
 }
-fn row(source: &Document) -> AppResult<PlatformSetup> {
+pub(in crate::services) fn row(source: &Document) -> AppResult<PlatformSetup> {
     let row: PlatformSetup = bson::from_document(source.clone()).map_err(|_| invalid())?;
     identity(
         &row.id,

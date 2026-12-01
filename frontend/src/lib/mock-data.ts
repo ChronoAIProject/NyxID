@@ -1,25 +1,33 @@
-import { mockSetupResponse } from "@/lib/assistant/mock-setup-journeys";
+import { mockCreatedBots, mockSetupResponse } from "@/lib/assistant/mock-setup-journeys";
 import { ApiError } from "@/lib/api-client";
 import { mockSystemSkillsConfig, updateMockSystemSkills, mockSkillCatalog } from "@/lib/assistant/mock-system-skills";
 
 // Keep the manually selected demo engine across chat navigation and reloads.
 const MOCK_MODEL_CONTROLS_STORAGE = "nyxid.mock-model-controls";
 const MOCK_NYXBOT_STORAGE = "nyxid.mock-nyxbot";
+const MOCK_AVATARS_STORAGE = "nyxid.mock-avatars";
 if (import.meta.env.DEV && typeof window !== "undefined") {
   const modelControls = new URLSearchParams(window.location.search).get("modelControls");
   if (modelControls === "1" || modelControls === "0") {
     sessionStorage.setItem(MOCK_MODEL_CONTROLS_STORAGE, modelControls);
+  }
+  const avatars = new URLSearchParams(window.location.search).get("avatars");
+  if (avatars === "1" || avatars === "0") {
+    sessionStorage.setItem(MOCK_AVATARS_STORAGE, avatars);
   }
   const selection = new URLSearchParams(window.location.search).get("nyxbot");
   if (selection === "1" || selection === "0") {
     sessionStorage.setItem(MOCK_NYXBOT_STORAGE, selection);
   }
 }
-const mockNyxbotEnabled =
-  globalThis.__nyxidAssistantHttpFaults?.nyxagentEnabled ??
-  (import.meta.env.DEV &&
-    typeof window !== "undefined" &&
-    sessionStorage.getItem(MOCK_NYXBOT_STORAGE) === "1");
+const nyxbotPreview = import.meta.env.DEV && typeof window !== "undefined" &&
+  sessionStorage.getItem(MOCK_NYXBOT_STORAGE) === "1";
+const mockNyxbotEnabled = globalThis.__nyxidAssistantHttpFaults?.nyxagentEnabled ?? nyxbotPreview;
+const mockNotificationsEnabled = globalThis.__nyxidAssistantHttpFaults?.notificationsEnabled ?? nyxbotPreview;
+
+const mockAvatarsEnabled =
+  import.meta.env.DEV && typeof window !== "undefined" &&
+  sessionStorage.getItem(MOCK_AVATARS_STORAGE) === "1";
 
 const mockModelControlsEnabled =
   globalThis.__nyxidAssistantHttpFaults?.modelControlsEnabled ??
@@ -44,6 +52,8 @@ const MOCK_USER = {
       "assistant:system-skills",
       ...(mockModelControlsEnabled ? ["assistant:model-controls"] : []),
       ...(mockNyxbotEnabled ? ["assistant:nyxagent-engine"] : []),
+      ...(mockNotificationsEnabled ? ["assistant:notifications"] : []),
+      ...(mockAvatarsEnabled ? ["assistant:avatars"] : []),
       ...(globalThis.__nyxidAssistantHttpFaults?.voiceEnabled ? ["assistant:voice"] : []),
     ],
   },
@@ -641,7 +651,7 @@ const MOCK_NODES = [
       id: MOCK_USER.id,
       display_name: "Dannick Young",
     },
-    status: "Online",
+    status: "online",
     is_connected: true,
     last_heartbeat_at: "2026-05-06T14:30:00Z",
     connected_at: "2026-05-01T08:00:00Z",
@@ -672,7 +682,7 @@ const MOCK_NODES = [
       id: MOCK_USER.id,
       display_name: "Dannick Young",
     },
-    status: "Online",
+    status: "online",
     is_connected: true,
     last_heartbeat_at: "2026-05-06T14:28:00Z",
     connected_at: "2026-05-03T10:00:00Z",
@@ -1070,10 +1080,11 @@ const MOCK_SESSIONS = [
 
 // ── Push Devices ──
 const MOCK_PUSH_DEVICES = {
+  push_enabled: true,
   devices: [
     {
-      id: "dev-0001",
-      platform: "ios",
+      device_id: "dev-0001",
+      platform: "apns",
       device_name: "iPhone 15 Pro",
       registered_at: "2026-04-01T09:00:00Z",
       last_used_at: "2026-05-06T14:00:00Z",
@@ -2186,7 +2197,7 @@ const MOCK_ADMIN_NODES = [
     name: "prod-us-east",
     user_id: MOCK_ADMIN_USERS[0]!.id,
     user_email: "dannick@nyxid.dev",
-    status: "Online",
+    status: "online",
     is_connected: true,
     last_heartbeat_at: "2026-05-14T09:30:00Z",
     connected_at: "2026-05-12T08:00:00Z",
@@ -2214,7 +2225,7 @@ const MOCK_ADMIN_NODES = [
     name: "staging-eu",
     user_id: MOCK_ADMIN_USERS[0]!.id,
     user_email: "dannick@nyxid.dev",
-    status: "Online",
+    status: "online",
     is_connected: true,
     last_heartbeat_at: "2026-05-14T09:28:00Z",
     connected_at: "2026-05-10T10:00:00Z",
@@ -2242,7 +2253,7 @@ const MOCK_ADMIN_NODES = [
     name: "alex-dev-local",
     user_id: MOCK_ADMIN_USERS[1]!.id,
     user_email: "alex@chronoai.dev",
-    status: "Offline",
+    status: "offline",
     is_connected: false,
     last_heartbeat_at: "2026-05-13T18:00:00Z",
     connected_at: null,
@@ -2270,7 +2281,7 @@ const MOCK_ADMIN_NODES = [
     name: "prod-drain-test",
     user_id: MOCK_ADMIN_USERS[0]!.id,
     user_email: "dannick@nyxid.dev",
-    status: "Draining",
+    status: "draining",
     is_connected: true,
     last_heartbeat_at: "2026-05-14T09:29:00Z",
     connected_at: "2026-05-14T06:00:00Z",
@@ -3201,9 +3212,22 @@ export function getMockResponse(
     }
   }
   // Demo events never leave the local fixture.
+  if (method === "GET" && path === "/assistant/nyxagent/cma-sessions") return { sessions: [], connections: [], next_cursor: null };
+  if (method === "GET" && path === "/saved-logins") return [];
+  if (method === "GET" && path === "/service-preferences") return { groups: [], version: 0, updated_at: null };
+  if (method === "GET" && path === "/triggers") return { triggers: [] };
   if (path === "/users/me/analytics/events" && method === "POST") return null;
   const setup = mockSetupResponse(path, method, body);
   if (setup !== undefined) return setup;
+  if (method === "GET" && path === "/channel-bots") {
+    const registered = mockCreatedBots().map((bot) => ({
+      ...bot, user_id: bot.demo_owner_id ?? MOCK_USER.id, is_active: true, webhook_registered: true,
+      platform_bot_id: bot.id, conversations_count: 0,
+      created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+    }));
+    const bots = [...MOCK_CHANNEL_BOTS_DATA, ...registered];
+    return { bots, total: bots.length };
+  }
   if (
     method === "GET" &&
     path === "/catalog" &&

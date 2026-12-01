@@ -53,6 +53,7 @@ export interface ChatMessage {
   readonly capacityWaitStartedAt?: string | null;
   readonly capacityWaitDeadline?: string | null;
   readonly channelDelivery?: { readonly status: string; readonly heard_prefix_chars?: number | null; readonly heard_prefix_matches_sent: boolean } | null;
+  readonly channelBotNotices?: readonly (import("@/schemas/assistant-nyxagent").ChannelBotNotice | null)[];
   readonly turnMetadata?: { readonly attempts?: number | null; readonly capacityWaitMs?: number | null } | null;
   readonly errorDetail?: { readonly failureReason?: import("@/schemas/assistant-nyxagent").NyxAgentFailureReason | null; readonly attempts?: number | null; readonly capacityWaitMs?: number | null; readonly upstreamCode?: string | null; readonly stage: string; readonly httpStatus?: number | null; readonly upstreamRequestId?: string | null; readonly responseId?: string | null; readonly continuations: number; readonly turnId: string; readonly occurredAt?: string } | null;
   readonly errorCode?: string | null;
@@ -67,6 +68,7 @@ export interface ChatMessage {
   /** A user message written in a chat app: its platform. */
   readonly via?: string | null;
   readonly activityTotal?: number;
+  readonly continuedAfterRestart?: boolean;
   readonly turnStatus?: import("./turn-status").TurnStatus | null;
   /** Settled permission decisions and automatic receipts of this reply's turn. */
   readonly decisions?: readonly import("@/schemas/assistant-nyxagent").NyxAgentAcknowledgement[];
@@ -90,6 +92,7 @@ export interface SkillActionLine {
 }
 
 export interface ChatImage {
+  readonly pdf?: import("@/schemas/assistant-nyxagent").NyxAgentAttachment["pdf"];
   readonly origin?: string;
   readonly filename?: string;
   readonly source?: string;

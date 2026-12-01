@@ -116,9 +116,11 @@ an ordinary skill.
    what it expects back, matching the smaller skill's Needs and Produces. The
    parent step is done when that work is done; if it fails or is skipped, the
    parent step fails or is skipped too.
-6. Display is one level deep: the parent's steps are shown, and a smaller
-   skill's own steps are read when that step starts. Nested reads stay inside the
-   set pinned with the original skill.
+6. A card or run binds exactly one skill pin and its pinned dependency closure.
+   Its checklist shows only that skill's Approach steps. A `Uses` dependency's
+   progress appears only as the parent step's detail line; nested member steps
+   are not displayed. Dependency reads stay inside the set pinned with the
+   original skill.
 
 ## How NyxID uses it
 
@@ -173,6 +175,12 @@ never grants permissions, approves actions or changes the access mode. Nothing
 is stored on the agent; the outline is read from the hash-verified package each
 time, and no audit or log entry contains outline text.
 
+Ordinary file and dependency reads use the separate
+[source fingerprint contract](AGENT_SKILLS.md#packages-and-disclosure), including
+when outlines are disabled. Carry the root file listing's `source_fingerprint`
+across files and dependencies; `outline_fingerprint` binds only rendered outline
+pages and cannot establish complete package coverage.
+
 ## Capability skills and skillsets
 
 Write reusable skills at three levels, none of them tied to a business:
@@ -192,7 +200,8 @@ repository: capability skills such as `sms-send-twilio`, `records-notion` and
 `voice-agent-telnyx`, behaviour and workflow skills such as
 `caller-details-readback` and `booking-with-availability`, and the
 `phone-front-desk-sg` skillset. Agents pin individual skills; a skillset is
-not pinned as one skill.
+not pinned as one skill. Skillsets are browsed in Ornn and their members are
+pinned one by one; nested member steps are not displayed.
 
 
 ## Skill cards
@@ -271,7 +280,8 @@ carries the latest record; after checking it, a second press works.
 
 ## Runs and steps
 
-A run is the started card's checklist: one step per outline step, starting
+A run binds the started card's single exact skill pin and its dependency closure.
+Its checklist has one step per Approach step of that skill, starting
 with the first step running.
 
 - **Run states.** `running`, `waiting`, `paused`, `done`, `failed`,
@@ -384,7 +394,7 @@ not offered.
   authentication can refuse the provider-side cancel call while the
   recovery-enrolled turn's `stopped_window` is still set. The watch is then
   retired as cancelled without notifying the provider, and the operation may
-  keep running there. Chat Stop on `dev` has the same limitation. Async
+  keep running there. The same gate applies to chat Stop. Async
   operations started by earlier turns are not cancelled. Each cleanup step
   runs even if another fails.
   After the bound turn ends, repeated run Stop answers `already_ended`.
@@ -392,10 +402,10 @@ not offered.
   window chat Stop has (chat Stop itself has no turn fence).
 
   There is no extra stop record or recovery sweep. Runtime cleanup runs only
-  when its execution select ends `cancelled` and main's platform/invocation
+  when its execution select ends `cancelled` and the platform/invocation
   guard permits it (including a snapshot with no active turn). Shutdown
   drain, forced settlement, lost-turn reclaim and direct voice-tool turns
-  do not run this cleanup, on main or here. Durable cancellation does not
+  do not invoke runtime cleanup. Durable cancellation does not
   guarantee node delivery or cleanup on every path. A test explicitly calling
   the helper after a commit proves that helper, not crash recovery.
 - **Nothing resumes by itself.** Every path that cancels a run (run Stop,
@@ -572,3 +582,59 @@ let queued skill actions drain, then roll back. Old binaries ignore the new
 field `receipts` and never select a `retired` watch;
 a run left bound to a turn an old binary settled is ended as `turn_lost`
 once a current binary sees it.
+## Public gallery
+
+`/testing` lists curated Ornn skills. A title links to
+`/testing?skill=<template-slug>`, which shows that template first. **Try
+this** opens a setup dialog over the gallery at
+`/testing/welcome?skill=<template-slug>`. The dialog shows the selected
+skill and the three setup steps. Guests can choose **Log in** or **Create
+an account**. Signed-in visitors choose **Open NyxBot**. An optional
+`code` from the gallery is carried to the existing registration flow.
+
+Continuing records the visitor's intent to start the skill and builds a
+same-origin return URL at `/assistant?skill=<template-slug>&skillSetup=<id>`.
+A host-only cookie and a same-tab session record must agree. Both expire
+after 30 minutes and are cleared before launch. A plain SSO landing on
+`/`, `/zh`, or `/assistant` can recover the same-tab selection after the visitor
+starts a provider from the NyxID sign-in form. Other return destinations
+retain precedence. A shared deep link opens the preview with an explicit
+**Start skill** action.
+
+The browser sends a structured launch to
+`POST /api/v1/assistant/nyxagent/skill-templates/{slug}/start`. NyxID
+verifies the Ornn GUID, version, SHA-256, and dependency closure. It
+attaches the exact enabled pin, creates a private thread, and queues one
+`gallery_skill_started` event in the same transaction. This explicit
+start uses regular turn capacity and billing. It has its own opening turn
+outside the hourly quota for autonomous background events. An account-bound setup ID lets
+the browser recover the same thread after a refresh or lost response.
+
+The chat shows the overview and starting template above the transcript.
+NyxBot reads the verified skill and begins by asking for any missing
+inputs. The composer starts empty. The standard turn history shows the
+server notice and NyxBot's response. The owner can cancel while the
+opening event is queued or stop the active turn.
+
+The shared gallery allowlist lives in `shared/nyxbot-skill-templates.json`.
+The localized starting templates live in
+`frontend/src/lib/assistant/skill-templates.ts`. The gallery works with
+`assistant:skill-runs` off and includes curated input prompts and expected
+output for skills without a supported outline. With that flag enabled,
+a supported outline from the verified package appears in the chat.
+
+### Preview with hosted sign-in
+
+From `frontend/`, start the local app on a loopback address.
+
+```sh
+NYXID_TEMPLATE_PREVIEW=1 BACKEND_URL=https://api.nyxid.ai FRONTEND_URL=https://nyxid.ai \
+  npm run dev -- --host 127.0.0.1 --port 4739 --strictPort
+```
+
+Open `http://nyxbot-preview.localhost:4739/testing`, select **Try this**,
+then choose **Log in** or **Create an account**. Choose a provider and open
+its sign-in tab. The provider returns to NyxID’s hosted device verification
+page. Matching the displayed code and approving the browser delivers a
+session to the original local tab. The selected skill starts in a private NyxBot chat. The preview uses
+the signed-in person’s live skills and chat account.

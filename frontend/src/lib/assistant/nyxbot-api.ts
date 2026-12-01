@@ -1,4 +1,6 @@
+import { recordCreatedAvatar } from "../../../../shared/agent-avatars/created";
 import { z } from "zod";
+import { groupTaskSchema, groupTaskListSchema, groupTaskProposalSchema, type DecideGroupTaskProposal, type CreateGroupTask, type UpdateGroupTask } from "@/schemas/group-task";
 import { orgChannelPreviewSchema } from "@/schemas/org-specialist-channel";
 import { publicModelListSchema } from "@/schemas/platform-models";
 import { assistantJson } from "@/lib/assistant/assistant-http";
@@ -7,6 +9,7 @@ import {
   nyxAgentChannelThreadListSchema,
   nyxAgentChannelThreadStoppedSchema,
   assistantAgentCreatedSchema,
+  assistantAgentActivitySchema,
   assistantAgentDestroyedSchema,
   assistantAgentDetailSchema,
   assistantAgentListSchema,
@@ -43,9 +46,14 @@ const groupPath = (id: string) => `${ROOT}/groups/${encodeURIComponent(id)}`;
 /** NyxBot agents, settings and channel-bot endpoints. The server owns all state. */
 export const nyxBotApi = {
   /** NyxBot first, then specialists; NyxBot is created on first use. */
-  async agents(includeDestroyed = true) {
+  async agents(includeDestroyed = true, authorityGuard?: () => void) {
     return assistantAgentListSchema.parse(
-      await assistantJson(`${ROOT}/agents?include_destroyed=${String(includeDestroyed)}`),
+      await assistantJson(`${ROOT}/agents?include_destroyed=${String(includeDestroyed)}`, { authorityGuard }),
+    );
+  },
+  async activity(signal?: AbortSignal) {
+    return assistantAgentActivitySchema.parse(
+      await assistantJson(`${ROOT}/agents/activity`, { signal, reportErrors: false }),
     );
   },
   async agent(id: string) {
@@ -57,7 +65,7 @@ export const nyxBotApi = {
   },
   /** Blank display name and persona are left out (the agent has none). */
   async createAgent({ display_name, persona, ...body }: AssistantAgentCreate) {
-    return assistantAgentCreatedSchema.parse(
+    const created = assistantAgentCreatedSchema.parse(
       await assistantJson(`${ROOT}/agents`, {
         method: "POST",
         body: {
@@ -67,10 +75,12 @@ export const nyxBotApi = {
         },
       }),
     );
+    recordCreatedAvatar(created.id);
+    return created;
   },
   /** An empty `display_name` or `persona` clears it. */
-  async updateAgent(id: string, body: AssistantAgentUpdate) {
-    await assistantJson(agentPath(id), { method: "PATCH", body });
+  async updateAgent(id: string, body: AssistantAgentUpdate, authorityGuard?: () => void) {
+    await assistantJson(agentPath(id), { method: "PATCH", body, authorityGuard });
   },
   /** Replaces a specialist's grants. */
   async setGrants(id: string, body: AssistantAgentGrantsRequest, authorityGuard?: () => void) {
@@ -138,10 +148,16 @@ export const nyxBotApi = {
       await assistantJson(`${ROOT}/onboarding`, { method: "PUT", body: answers }),
     );
   },
-  /** Hides the home's suggestions until the intro is retaken. */
+  /** Hides the home's suggestions until restored or the intro is retaken. */
   async hideSuggestions() {
     return assistantOnboardingSchema.parse(
       await assistantJson(`${ROOT}/onboarding/suggestions/hide`, { method: "POST" }),
+    );
+  },
+  /** Restores the home's suggestions without changing the intro answers. */
+  async showSuggestions() {
+    return assistantOnboardingSchema.parse(
+      await assistantJson(`${ROOT}/onboarding/suggestions/show`, { method: "POST" }),
     );
   },
   async channels() {
@@ -241,14 +257,31 @@ export const nyxBotApi = {
       await assistantJson(groupPath(id), { method: "PATCH", body }),
     );
   },
+  async groupTasks(groupId: string) {
+    return groupTaskListSchema.parse(await assistantJson(`${groupPath(groupId)}/tasks`)).tasks;
+  },
+  async decideGroupTaskProposal(groupId: string, sourceMessageId: string, body: DecideGroupTaskProposal) {
+    return groupTaskProposalSchema.parse(await assistantJson(
+      `${groupPath(groupId)}/task-proposals/${encodeURIComponent(sourceMessageId)}/decision`,
+      { method: "POST", body },
+    ));
+  },
+  async createGroupTask(groupId: string, body: CreateGroupTask) {
+    return groupTaskSchema.parse(await assistantJson(`${groupPath(groupId)}/tasks`, { method: "POST", body }));
+  },
+  async updateGroupTask(groupId: string, taskId: string, body: UpdateGroupTask) {
+    return groupTaskSchema.parse(await assistantJson(
+      `${groupPath(groupId)}/tasks/${encodeURIComponent(taskId)}`, { method: "PATCH", body },
+    ));
+  },
   async deleteGroup(id: string) {
     await assistantJson(groupPath(id), { method: "DELETE" });
   },
   /** The newest page, or the page before `beforeSeq`; messages ascend by seq. */
-  async groupMessages(id: string, beforeSeq?: number) {
+  async groupMessages(id: string, beforeSeq?: number, proposalSourceIds?: string[]) {
     const query = beforeSeq ? `&before_seq=${String(beforeSeq)}` : "";
     return assistantGroupMessagesSchema.parse(
-      await assistantJson(`${groupPath(id)}/messages?limit=50${query}`),
+      await assistantJson(`${groupPath(id)}/messages?limit=50${query}${proposalSourceIds?.length ? `&proposal_source_ids=${encodeURIComponent(proposalSourceIds.join(","))}` : ""}`),
     );
   },
   /** Accepted (202): replies arrive later as new messages. */

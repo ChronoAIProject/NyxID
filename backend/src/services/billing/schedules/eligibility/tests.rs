@@ -33,6 +33,12 @@ pub(super) async fn after_calendar_insert() {
 
 #[tokio::test]
 async fn calendar_hook_does_not_mint_a_window_that_elapsed_during_its_period_read() {
+    TEST_CALENDAR_NOW
+        .scope(Utc::now(), check_elapsed_window())
+        .await;
+}
+
+async fn check_elapsed_window() {
     for expiry in [CreditExpiryPolicy::Never, CreditExpiryPolicy::EndOfPeriod] {
         let (db, now) = setup("eligibility_period_boundary").await;
         let mut request = input(BillingTargetKind::AllUsers, ScheduleTiming::Calendar);
@@ -73,6 +79,15 @@ async fn calendar_hook_does_not_mint_a_window_that_elapsed_during_its_period_rea
 
 #[tokio::test]
 async fn calendar_hook_rechecks_expiry_after_loading_the_claimed_period() {
+    TEST_CALENDAR_NOW
+        .scope(
+            "2024-02-29T23:59:59Z".parse().unwrap(),
+            check_expiry_after_period_read(),
+        )
+        .await;
+}
+
+async fn check_expiry_after_period_read() {
     let (db, now) = setup("eligibility_expiry_boundary").await;
     let schedule = create_schedule(
         &db,
@@ -92,20 +107,24 @@ async fn calendar_hook_rechecks_expiry_after_loading_the_claimed_period() {
         )
         .await
         .unwrap();
-    grant_on_eligibility(
-        &db,
-        "late",
-        Eligibility::Account,
-        now,
-        now - Duration::seconds(1),
-    )
-    .await
-    .unwrap();
+    let before = now - Duration::seconds(1);
+    TEST_CALENDAR_NOW
+        .scope(
+            before,
+            AFTER_PERIOD_READ_TIME.scope(
+                now,
+                grant_on_eligibility(&db, "late", Eligibility::Account, before, before),
+            ),
+        )
+        .await
+        .unwrap();
     assert!(grants_for(&db, "late").await.is_empty());
 }
 
 fn input(target_kind: BillingTargetKind, timing: ScheduleTiming) -> CreateScheduleInput {
     CreateScheduleInput {
+        allow_org_transfer: false,
+
         amount_credits: 20,
         recurrence: ScheduleRecurrence::Monthly,
         timing,
@@ -133,7 +152,7 @@ async fn setup(name: &str) -> (mongodb::Database, DateTime<Utc>) {
     crate::services::role_service::seed_system_roles(&db)
         .await
         .unwrap();
-    let now = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
+    let now = DateTime::from_timestamp_millis(calendar_now().timestamp_millis()).unwrap();
     let mut user = test_user("existing", UserType::Person);
     user.created_at = now - Duration::days(10);
     db.collection::<User>(USERS).insert_one(user).await.unwrap();
@@ -152,6 +171,12 @@ async fn grants_for(db: &mongodb::Database, user_id: &str) -> Vec<CreditGrant> {
 
 #[tokio::test]
 async fn every_signup_path_receives_the_current_period_after_the_walk_completed() {
+    TEST_CALENDAR_NOW
+        .scope(Utc::now(), check_calendar_signup_paths())
+        .await;
+}
+
+async fn check_calendar_signup_paths() {
     let (db, now) = setup("signup_calendar_grant").await;
     let schedule = create_schedule(
         &db,
@@ -164,7 +189,7 @@ async fn every_signup_path_receives_the_current_period_after_the_walk_completed(
     disburse_due(&db, now, MAX_RECIPIENTS_PER_TICK)
         .await
         .unwrap();
-    let window = schedule_period(schedule.recurrence, Utc::now());
+    let window = schedule_period(schedule.recurrence, now);
 
     let registered = auth_service::register_user(
         &db,
@@ -237,11 +262,11 @@ async fn every_signup_path_receives_the_current_period_after_the_walk_completed(
     }
 
     // Retried hooks and later walks converge on the same grant.
-    grant_on_eligibility(&db, &registered, Eligibility::Account, now, Utc::now())
+    grant_on_eligibility(&db, &registered, Eligibility::Account, now, now)
         .await
         .unwrap();
     assert_eq!(
-        disburse_due(&db, Utc::now(), MAX_RECIPIENTS_PER_TICK)
+        disburse_due(&db, now, MAX_RECIPIENTS_PER_TICK)
             .await
             .unwrap()
             .grants_created,
@@ -266,7 +291,8 @@ async fn every_signup_path_receives_the_current_period_after_the_walk_completed(
 
     // The next period's ordinary walk includes the new account normally.
     let next = window.end + Duration::hours(1);
-    disburse_due(&db, next, MAX_RECIPIENTS_PER_TICK)
+    TEST_CALENDAR_NOW
+        .scope(next, disburse_due(&db, next, MAX_RECIPIENTS_PER_TICK))
         .await
         .unwrap();
     let next_window = schedule_period(schedule.recurrence, next);
@@ -280,6 +306,12 @@ async fn every_signup_path_receives_the_current_period_after_the_walk_completed(
 
 #[tokio::test]
 async fn an_unclaimed_period_leaves_the_new_account_to_the_ordinary_walk() {
+    TEST_CALENDAR_NOW
+        .scope(Utc::now(), check_unclaimed_period())
+        .await;
+}
+
+async fn check_unclaimed_period() {
     let (db, now) = setup("signup_unclaimed_period").await;
     let schedule = create_schedule(
         &db,
@@ -303,10 +335,10 @@ async fn an_unclaimed_period_leaves_the_new_account_to_the_ordinary_walk() {
         0,
         "account creation must never open a period"
     );
-    disburse_due(&db, Utc::now(), MAX_RECIPIENTS_PER_TICK)
+    disburse_due(&db, now, MAX_RECIPIENTS_PER_TICK)
         .await
         .unwrap();
-    let window = schedule_period(schedule.recurrence, Utc::now());
+    let window = schedule_period(schedule.recurrence, now);
     assert_eq!(
         grants_for(&db, "fresh").await[0].id,
         grant_id(&schedule.id, window.start, "fresh")
@@ -315,6 +347,12 @@ async fn an_unclaimed_period_leaves_the_new_account_to_the_ordinary_walk() {
 
 #[tokio::test]
 async fn paused_and_member_targeted_schedules_grant_nothing_at_signup() {
+    TEST_CALENDAR_NOW
+        .scope(Utc::now(), check_ineligible_signup())
+        .await;
+}
+
+async fn check_ineligible_signup() {
     let (db, now) = setup("signup_ineligible_schedules").await;
     let paused = create_schedule(
         &db,
@@ -435,6 +473,12 @@ fn assert_current_grant(
 
 #[tokio::test]
 async fn organization_joins_receive_the_current_week_once_across_paths_and_rejoins() {
+    TEST_CALENDAR_NOW
+        .scope(Utc::now(), check_current_week_joins())
+        .await;
+}
+
+async fn check_current_week_joins() {
     let (db, now) = setup("eligibility_org_join").await;
     for org in ["org-a", "org-b"] {
         insert_owner(&db, org, UserType::Org, now - Duration::days(30)).await;
@@ -457,16 +501,28 @@ async fn organization_joins_receive_the_current_week_once_across_paths_and_rejoi
     )
     .await
     .unwrap();
-    // This week's walk finishes before anyone below joins.
-    disburse_due(&db, now, MAX_RECIPIENTS_PER_TICK)
+    // The first claim includes the committed old membership.
+    let initial_walk = TEST_CALENDAR_NOW
+        .scope(Utc::now(), disburse_due(&db, now, MAX_RECIPIENTS_PER_TICK))
         .await
         .unwrap();
-    let window = schedule_period(schedule.recurrence, Utc::now());
+    assert_eq!(initial_walk.grants_created, 1);
+    let window = schedule_period(schedule.recurrence, now);
 
     // Admin add and invite acceptance both grant this week immediately.
     insert_owner(&db, "added", UserType::Person, now).await;
     join_org(&db, "org-a", "added").await;
     insert_owner(&db, "invited", UserType::Person, now).await;
+    insert_owner(&db, "admin-id", UserType::Person, now).await;
+    db.collection::<crate::models::org_membership::OrgMembership>("org_memberships")
+        .insert_one(crate::test_utils::test_membership(
+            "org-b",
+            "admin-id",
+            OrgRole::Admin,
+            None,
+        ))
+        .await
+        .unwrap();
     let invite = org_invite_service::create_invite(
         &db,
         "org-b",
@@ -500,7 +556,7 @@ async fn organization_joins_receive_the_current_week_once_across_paths_and_rejoi
         "added",
     );
     assert_eq!(
-        disburse_due(&db, Utc::now(), MAX_RECIPIENTS_PER_TICK)
+        disburse_due(&db, now, MAX_RECIPIENTS_PER_TICK)
             .await
             .unwrap()
             .grants_created,
@@ -509,7 +565,8 @@ async fn organization_joins_receive_the_current_week_once_across_paths_and_rejoi
 
     // The next week's ordinary walk includes the new members normally.
     let next = window.end + Duration::hours(1);
-    disburse_due(&db, next, MAX_RECIPIENTS_PER_TICK)
+    TEST_CALENDAR_NOW
+        .scope(next, disburse_due(&db, next, MAX_RECIPIENTS_PER_TICK))
         .await
         .unwrap();
     let next_window = schedule_period(schedule.recurrence, next);
@@ -523,6 +580,12 @@ async fn organization_joins_receive_the_current_week_once_across_paths_and_rejoi
 
 #[tokio::test]
 async fn untargeted_inactive_and_paused_organizations_grant_nothing_on_join() {
+    TEST_CALENDAR_NOW
+        .scope(Utc::now(), check_ineligible_joins())
+        .await;
+}
+
+async fn check_ineligible_joins() {
     let (db, now) = setup("eligibility_org_ineligible").await;
     for org in ["targeted", "other"] {
         insert_owner(&db, org, UserType::Org, now - Duration::days(30)).await;
@@ -561,7 +624,7 @@ async fn untargeted_inactive_and_paused_organizations_grant_nothing_on_join() {
         )
         .await
         .unwrap();
-    grant_on_eligibility(&db, "stale", Eligibility::Org("targeted"), now, Utc::now())
+    grant_on_eligibility(&db, "stale", Eligibility::Org("targeted"), now, now)
         .await
         .unwrap();
     assert!(grants_for(&db, "stale").await.is_empty());
@@ -591,6 +654,12 @@ async fn untargeted_inactive_and_paused_organizations_grant_nothing_on_join() {
 
 #[tokio::test]
 async fn group_additions_receive_the_current_period_once() {
+    TEST_CALENDAR_NOW
+        .scope(Utc::now(), check_current_period_group_additions())
+        .await;
+}
+
+async fn check_current_period_group_additions() {
     let (db, now) = setup("eligibility_group_join").await;
     db.collection::<Group>(GROUPS)
         .insert_one(Group {
@@ -619,7 +688,7 @@ async fn group_additions_receive_the_current_period_once() {
     disburse_due(&db, now, MAX_RECIPIENTS_PER_TICK)
         .await
         .unwrap();
-    let window = schedule_period(schedule.recurrence, Utc::now());
+    let window = schedule_period(schedule.recurrence, now);
     group_service::add_member(&db, "team", "existing")
         .await
         .unwrap();
@@ -721,6 +790,12 @@ pub(crate) async fn assert_login_credits(
 
 #[tokio::test]
 async fn calendar_progress_counts_a_grant_that_seed_already_observed_once() {
+    TEST_CALENDAR_NOW
+        .scope(Utc::now(), check_calendar_progress())
+        .await;
+}
+
+async fn check_calendar_progress() {
     let (db, now) = setup("eligibility_count_race").await;
     let schedule = create_schedule(
         &db,
@@ -741,7 +816,7 @@ async fn calendar_progress_counts_a_grant_that_seed_already_observed_once() {
     );
     let seed = async {
         inserted.notified().await;
-        let result = seeding::seed_missing(&db, &schedule.id, Default::default(), Utc::now()).await;
+        let result = seeding::seed_missing(&db, &schedule.id, Default::default(), now).await;
         resume.notify_one();
         result.unwrap()
     };
@@ -764,6 +839,12 @@ async fn calendar_progress_counts_a_grant_that_seed_already_observed_once() {
 
 #[tokio::test]
 async fn organization_join_follows_frozen_policy_and_exit_preserves_issued_credits() {
+    TEST_CALENDAR_NOW
+        .scope(Utc::now(), check_frozen_join_policy())
+        .await;
+}
+
+async fn check_frozen_join_policy() {
     let (db, now) = setup("eligibility_frozen_org").await;
     for id in ["targeted", "unrelated"] {
         insert_owner(&db, id, UserType::Org, now).await;
@@ -797,7 +878,7 @@ async fn organization_join_follows_frozen_policy_and_exit_preserves_issued_credi
     join_org(&db, "unrelated", "existing").await;
     assert!(grants_for(&db, "existing").await.is_empty());
     join_org(&db, "targeted", "existing").await;
-    let window = schedule_period(schedule.recurrence, Utc::now());
+    let window = schedule_period(schedule.recurrence, now);
     let grants = grants_for(&db, "existing").await;
     assert_current_grant(&grants, &schedule, window.start, "existing");
     assert_login_credits(&db, &unrelated, "existing", false).await;

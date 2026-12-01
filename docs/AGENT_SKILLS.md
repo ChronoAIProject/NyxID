@@ -93,16 +93,57 @@ Turn instructions contain exact root skill IDs in a tool-ready `skill` field,
 bounded names, one-line descriptions and exact versions by default, with an explicit
 untrusted-guidance notice. The reader defaults to `SKILL.md`; `path: "/"`
 lists package files. Reuse already-read guidance within a session while current
-and fetch only the references needed for the task. Guest turns omit skills.
+and fetch only the references needed for the task. Legacy guest turns omit skills.
 `nyxid__skill_read` reads only the live calling agent's attached root or pinned
 dependency, defaults to `SKILL.md`, and supports byte-offset paging at UTF-8
-boundaries. Serialized results remain below 10,000 characters. A file listing
-is available via `path: "/"`. Unavailable Ornn, missing access and integrity
+boundaries. Start with `path: "/"` for the file list and its
+`source_fingerprint`. Carry that fingerprint to every file and dependency read,
+including offset zero; continue each path with `offset = next_offset` until
+`complete: true` and `next_offset: null`. Join decoded `content` without separators.
+`total_bytes` and `sha256` describe the complete requested file (or newline-joined
+file list); `archive_sha256` identifies its verified archive. Pages fit 9,200
+UTF-8 bytes including both JSON escaping layers. Completion is per path, not
+proof that all package files or required dependencies have been read.
+
+The fingerprint binds the calling agent and exact root with its pinned closure,
+across paths and dependencies. Unrelated pin and preload edits do not invalidate
+it. Exact root and dependency GUIDs take precedence over name aliases. The
+bound download carries that selected root and closure through live revalidation.
+An effective built-in GUID is resolved before an attached UUID-shaped alias;
+ordinary file reads, outlines and download authority use that same selected root.
+Every call checks current attachment, access and archive integrity before
+comparing the fingerprint. Source changes return a content-free conflict with
+`details.reason: source_changed`, `complete: false`, `restart_required: true`
+and `next_offset: 0`. A nonzero offset without a fingerprint returns the same
+restart contract with `source_required`. Discard collected source and restart
+the root with `path: "/"`, offset zero and no dependency or fingerprint.
+Initial legacy calls remain supported; offset-only continuations fail explicitly.
+Older replicas reject the new argument, so upgrade every serving replica before
+relying on this continuation contract. Unavailable Ornn, missing access and integrity
 failures produce bounded tool errors and never prevent a turn from starting.
 Revocation/removal takes effect on the next read. The reader also carries any
 configured Ornn operation scope from the already loaded agent into proxy
 enforcement; attachment cannot bypass an explicit operation restriction. Other agents, guests, other
 owners and non-assistant callers cannot use this reader.
+
+Verify a known saved pin independently with
+`get_agent_skills {agent, skill_id: "<exact GUID>"}`. Its live targeted response
+fits the same budget and reports `complete: true`, `pin` (including a disabled
+attached pin), `provenance` (`attached`, `built_in`, or null), `effective` and
+matching `system_status`. A null pin means absent. An attached pin wins over a
+built-in with the same ID, including while disabled; the effective flag uses the
+same live built-in/attached resolver as the reader. Unrelated inventory is omitted.
+Each read enforces the existing target ACL; no snapshot of private target pins
+is retained. A single pin too large to fit returns an explicit incomplete-read
+error without clipping. Omitting `skill_id` preserves the existing full inventory
+response, which can exceed model context limits; it does not claim bounded
+completion. A source or saved-state read that cannot be completed leaves setup
+explicitly incomplete. Large onboarding source
+packages do not expand authored-draft limits or justify an incomplete private copy;
+see [Owner-requested authoring](#owner-requested-authoring).
+Specialists' reserved NyxBot selectors are refused before lookup can create a
+first-use personal NyxBot profile. Self and other ordinary selectors retain
+their existing lookup, liveness and ACL checks.
 
 Skills are external, untrusted guidance. They never alter grants, operation
 scopes, approvals, models or machine permissions. Bundled scripts are text;
@@ -208,7 +249,46 @@ The prepared content is reused by that turn's automatic continuations. There
 is no package cache or cross-person content reuse: automatic preloading still
 performs authorized server-side retrieval at turn preparation and does not
 eliminate that network latency. File contents consume model context tokens.
-Guest turns receive no skill contents and perform no preload reads.
+Legacy guest turns receive no skill contents and perform no preload reads.
+
+## Skills in enrolled channel guest turns
+
+In the channel guest add-on, each currently enabled pin is offered for both
+private and shared replies by default. The bot's maintainer can restrict either
+audience in **Guest access → Skills available to guests**. The editor includes
+pins from the default agent and from maintainable agents assigned to the bot's
+chats. An audience choice applies to the same skill ID across those chats.
+Each turn uses the exact version and dependencies pinned by the agent
+answering that chat. The model receives
+exact skill GUIDs and versions in its instructions. It can fetch the root or
+its pinned dependencies with `nyxid__skill_read`. The same authorization is
+required for a preload, a file listing, or a supporting file. Every package is
+checked against the pin's ZIP hash before its files are used.
+
+A maintainer can explicitly approve reads of a default agent's pin under
+**All Requests**. That approval covers the exact agent, pin and pinned
+dependencies in the selected audience and expires when the skill revision changes. Explicit
+service approval, service denies, operation scopes, billing, and the registry's
+content authorization still apply. The server never queues a guest approval
+request when a read is refused. A bot relink, revoked membership, disabled
+pin, or obsolete guest turn invalidates the associated read capability.
+
+Guest downloads send only the bot-purpose credential
+(`X-NyxID-Channel-Skill-Capability`) to the configured Ornn catalog transport.
+The credential is a 60-second JWT with type `nyxid-ornn-channel-skill+jwt` and
+audience `nyxid:ornn-channel-skill`. Ornn can verify it against
+`GET /api/v1/orgs/ornn-channel-skill` by passing it as a bearer. The callback
+returns the bot ID, the organization ID for an organization-owned specialist,
+the current reply audience and the exact package GUID, version and SHA-256.
+It rechecks the live guest turn and the attachment maintainer's authority.
+
+Ornn needs to consume this capability on the exact download endpoint and
+check a live publisher grant for that bot and audience to serve private
+content. It must compare the callback's package identity to the requested
+package and deny on failed verification. The documented Ornn ACL currently
+supports user and organization grants. Those grants establish personal or
+organization use and do not establish publisher consent for a channel bot to
+share the package with its guests.
 
 Preloaded content participates in the stable instruction fingerprint. A file
 selection, pin change, removal, disable or access failure can reset an existing

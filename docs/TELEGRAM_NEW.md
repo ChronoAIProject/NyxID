@@ -13,15 +13,21 @@ Starting from the website takes two application steps:
 
 The modal updates automatically, closes on connection, and opens the connected bot’s settings. The manager also sends a best-effort completion message with **Open your bot** as the primary action, linking directly to the new Telegram chat. **Bot settings** is a secondary link. The user can stay in Telegram throughout creation and connection; no return to NyxID is required to finish connecting. Telegram requires the user to tap the chat link; the manager cannot force a chat switch. Connection continues if the user closes the modal or the browser. Only **Cancel setup** cancels the request. Choosing an AI agent for replies remains part of the existing bot settings; connecting the channel alone does not configure an agent.
 
+Registration opened from an organization specialist’s Agent details keeps the specialist’s organization fixed. A saved Telegram request resumes only when its owner matches that organization. A request for a personal account or another organization is not adopted, relaunched, cancelled or connected from this contextual flow. The customer can open the existing setup separately or choose another platform. A matching request retains its saved label and organization. Completion returns to the same agent’s Available bots; selecting the bot and verifying the messaging account remain separate steps.
+
+Contextual owner checks use the saved request even while its configuration is invalidated or unavailable. They hide a foreign request’s setup notice and recovery controls. Matching-owner cancellation and legacy completion remain available independently of creation-form recovery readiness; opening a creation form also requires the current recovery configuration and generation fences described below.
+
 These are two application steps, not a guarantee of two physical taps. Telegram controls its Start prompt and creation form. The direct `t.me/newbot/...` form link cannot carry an arbitrary setup identifier, and `ManagedBotCreated` does not echo the keyboard’s `request_id`. The private `/start` handoff is retained to correlate the Telegram sender with the saved NyxID request. It does not establish a verified Telegram login identity for the NyxID account.
 
-The manager sends ordinary setup instructions and the saved destination before a separate **Create bot** keyboard. The website reports sending, rejected, unknown, or accepted delivery when an attempt was recorded; absent delivery metadata is shown as unavailable rather than an unconfirmed send. If the button is missing, the instructions advise updating Telegram and sending `/start` again. **Accepted** means Telegram returned a valid message ID; it does not prove the client displayed a button, a bot was created, or an agent replied. A rejected or unknown message leaves the page waiting for verified creation, with an explicit recovery action where eligible. There is no client-upgrade claim inferred from an API error.
+The manager sends ordinary setup instructions and the saved destination before a separate **Create bot** keyboard. The website reports sending, rejected, unknown, or accepted delivery when an attempt was recorded; absent delivery metadata is shown as unavailable rather than an unconfirmed send. The website localizes these delivery explanations and safe reason guidance in English, Simplified Chinese and Traditional Chinese. **Accepted** means Telegram returned a valid message ID; it does not prove the client displayed a button, a bot was created, or an agent replied. A rejected or unknown message leaves the page waiting for verified creation, with an explicit recovery action where eligible. There is no client-upgrade claim inferred from an API error.
 
 An instruction-send rejection remains retryable. After accepted instructions, keyboard failure or an uncertain response is acknowledged and recorded so Telegram does not repeatedly dispatch it. Duplicate webhook updates cannot replay a started keyboard; a new explicit `/start` can retry the same live request after the current attempt finishes or its current phase’s 45-second dispatch horizon passes. `attempted_at` records the current phase start: instructions and keyboard each renew it transactionally only while the exact claim is still live. Before sending, NyxID requires the full 20-second provider-call budget to fit inside that phase’s horizon; a slow write or commit cannot dispatch on an aged claim. This preserves the original sender, creation boundary, destination, revision and expiry. Database-only admission, phase and outcome transactions retry definite transient conflicts without replaying Telegram sends. A lost outcome write leaves delivery unconfirmed; no automatic send worker replays it. An explicit start for an expired setup receives an expiry reply. If the live setup context has closed, the reply directs the user to review the setup without authorizing a new destination.
 
 **Open creation form** opens Telegram's documented native `https://t.me/newbot/{manager}/{suggested_username}?name=...` form for the saved request after its private sender handoff. Use the same Telegram account and check the saved NyxID destination. The instruction message offers an explicit **Open creation form** button and two alternative usernames when eligible. This action creates no NyxID bot, assistant, request or route. It cannot authorize an expired, cancelled, terminal, unbound, legacy consent, Telegram-first claim, or platform-installation setup request. New website requests explicitly record standalone origin or the exact hosted link/watch provenance. Legacy rows without that origin keep their existing handoff but cannot use the new recovery. Hosted recovery refuses a deleted, replaced, expired or retargeted link, watch, specialist or source; it never chooses a replacement. Hidden group-member sources retain their original visible group return path.
 
-The provider form URL is not a revocable NyxID capability and carries neither the setup challenge nor a request ID. A copied URL may still open Telegram after NyxID expiry. The UI removes known-expired recovery actions and cached links, and server admission still requires fresh original private `managed_bot_created` proof, the already-bound sender, update/time/manager observation and live authority. `managed_bot`, username lookup, `/recover`, API acceptance and browser navigation do not substitute for creation proof. A person submitting multiple provider forms can create remote extra bots; NyxID consumes at most one bot per request. Direct-link event semantics and actual replies require the live verification gates below.
+For an eligible, unexpired website-first `waiting_bot` setup, the manager's scoped instructions and both hosted and standalone web setup lead with submitted-form guidance: check the saved setup's progress in NyxID before any repeat; while creation is unconfirmed, wait and check again without submitting another form. When **Create bot** or the native form fails to open, use the same Telegram account in an up-to-date official Telegram client supporting managed bot creation, open the existing manager private chat, reveal its bot keyboard and tap **Create bot**. The official mobile app is an example, without a validated client/version claim. If the keyboard is still absent, send `/start` once in that same chat for the same live setup and displayed destination. The web recovery area provides **Check progress**, including on the hosted full-page caller. Recovery keeps the setup and destination; it does not ask the person to restart NyxBot, create another assistant or start another request. Legacy, Telegram-first and platform-installation flows retain their existing guidance and authority boundaries.
+
+The provider form URL is not a revocable NyxID capability and carries neither the setup challenge nor a request ID. A copied URL may still open Telegram after NyxID expiry. The UI removes known-expired recovery actions and cached links. An in-flight form response is discarded after an account, caller request or hosted-link change, an unsuccessful current-progress refresh, or a setup notice/refusal in either the refreshed request or returned DTO; both observations must still match the saved request, revision, destination owner, waiting status and live expiry. A failed progress read discards any cached form link; a later successful read does not restore it without fresh form issuance. The existing setup notice and its recovery links take precedence over creation guidance; the standalone modal retains its read-only **Check progress** action with a notice. Server admission still requires fresh original private `managed_bot_created` proof, the already-bound sender, update/time/manager observation and live authority. `managed_bot`, username lookup, `/recover`, API acceptance and browser navigation do not substitute for creation proof. A person submitting multiple provider forms can create remote extra bots; NyxID consumes at most one bot per request. Direct-link event semantics and actual replies require the live verification gates below.
 
 Starting from the Telegram manager chat also has two application steps:
 
@@ -327,8 +333,9 @@ per-message entities, so emphasis, links and code do not depend on parsing an
 unfinished Markdown fragment. Native manager and proactive posts use the same
 platform-specific limits (including Slack scalar and Lark JSON-byte accounting).
 
-Authored post requests retain their 4,000-character input limit; Unicode can
-still require multiple provider messages. Saved manager replies and automation
+Authored post requests accept at most 32,768 characters of input. This input
+limit is separate from the platform's single-message limit, so a post can still
+require multiple provider messages. Saved manager replies and automation
 results use the larger delivery bound below, with their saved thread as the
 source for any overflow link.
 
@@ -339,18 +346,44 @@ label-plus-URL text. WhatsApp uses its native style markers and `label (URL)`;
 unsafe literal markers use the smallest code span. Colliding backticks that its
 documented code syntax cannot represent pass through unchanged. Formatting never
 adds a refusal; URLs exceeding one message retain the existing split behavior.
-Slack and Telegram output remain unchanged.
+New Slack assistant text plans use renderer v3. A plan uses rich text when
+CommonMark-escaped `*`, `_` or `~` survives as display text outside code and
+link labels. In such a plan, each part containing an escaped delimiter or
+a literal backtick sends one `rich_text` block within the ordinary
+40,000-scalar fallback text budget. Other parts use ordinary Slack text
+formatting. The block retains authored styles, preformatted code and
+supported HTTP, HTTPS and mailto links. Link labels retain their text and
+style. Inline code inside a label is a text run and surrounding label
+runs link to the authored destination. A wholly code label displays only its
+code. Other unsupported destinations appear as visible text. Escaped
+delimiters in bare URLs also trigger rich text. Bare URLs preserve CommonMark
+character-reference decoding, and decoded whitespace ends the link.
+Authored angle autolinks preserve their original bytes. Mention-like text
+remains literal.
+
+The block part also carries entity-escaped plain display text and
+`mrkdwn: false`. Masked destinations appear once in that fallback text
+and the fallback fits the ordinary 40,000-scalar budget. Under the same
+delivery claim, an HTTP 200 Slack response with `ok: false` and
+`invalid_blocks`, `invalid_blocks_format` or `msg_blocks_too_long` records
+`slack_formatting_fallback` and sends the same text once without the block.
+An uncertain response keeps the existing delivery fence. The fallback
+applies to journaled assistant text. Raw sends, edits and upload captions
+use their adapter contracts. For a plan without a surviving escape, literal
+backticks still select whole-reply plain-text mode.
 
 The journal pins the renderer version with its fingerprint and notice inputs.
 An absent version means v1, retained only to finish recorded plans. New workers
 resume each version's pending suffix without replaying accepted parts. An old
-worker encountering v2 refuses its different fingerprint before claiming a part;
+worker without the pinned renderer refuses its different fingerprint before claiming a part;
 the recipient keeps the accepted prefix. Normal source-specific failure/recovery
 reporting still applies. Never reset a journal to change its renderer.
 
 Each text delivery is bounded to 64 messages, matching ordinary channel relay's
 amplification bound. An oversized result sends 63 content messages and a final
-plain notice linking the exact saved thread for the remainder. Ordinary replies
+plain notice linking the exact saved thread for the remainder. (Agent replies
+through `/channel-relay/reply` follow a different rule: more than 64 parts fails
+before sending; see [Complete IM replies](CHANNEL_COMPLETE_REPLIES.md#bounds-and-splitting).) Ordinary replies
 contain their content without an automatic NyxID link. Chat-decidable action
 requests retain their chat instructions; a pending action requiring web review
 adds a link. Native attachment failures also explain where to find the item.
@@ -476,6 +509,13 @@ original positions. Quoted files do not add gateway envelope attachments or
 change the message type; a text-only external reply remains admissible with
 gateway media disabled. The gateway's existing `CMAEG_MEDIA_ENABLED=true` setting
 is needed for the sending message's own top-level media.
+
+When the gateway refuses an authorized message's own media, the bot replies to
+that message in its original chat and Telegram topic. The English notice reads
+“I couldn’t process this attachment here. Please resend the relevant details as
+text.” NyxBot uses the chat's fixed-notice language when configured. The notice
+contains only this text and starts no assistant turn.
+[Delivery and replay rules](CHANNEL_EVENT_GATEWAY.md#telegram-media-refused-at-gateway-ingress-3026)
 
 Known demo limitation: on `nyxid_relay` gateway channels, NyxBot receives the
 gateway's plain text plus `relay_input`'s authenticated original-message flag and

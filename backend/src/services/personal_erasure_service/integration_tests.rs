@@ -565,6 +565,32 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
         include_str!("../../../test_data/account-export-models.json"),
     )
     .unwrap();
+    // Redacted collections otherwise use selector-only rows below. Exercise
+    // embedded proposal content on the real private-owner deletion path too.
+    let mut bystander_proposal = None;
+    for person in [&owner, &other] {
+        let mut message: crate::models::assistant_group::GroupMessage =
+            bson::from_document(model_inputs["assistant_group_messages"][0].clone()).unwrap();
+        message.id = format!("proposal-source-{person}");
+        message.group_id = format!("nyxg-{}", uuid::Uuid::new_v4().simple());
+        message.user_id = person.clone();
+        message.author_user_id = None;
+        message.role = "user".into();
+        message.org_group = false;
+        message.collaboration = None;
+        let proposal = message.task_proposal.as_ref().unwrap();
+        assert!(!proposal.contract.deliverables.is_empty());
+        assert!(!proposal.assignees.is_empty());
+        assert!(!proposal.intent_digest.is_empty());
+        let row = bson::to_document(&message).unwrap();
+        db.collection::<Document>("assistant_group_messages")
+            .insert_one(row.clone())
+            .await
+            .unwrap();
+        if person == &other {
+            bystander_proposal = Some(row);
+        }
+    }
     let mut domain_rows = Vec::new();
     let mut covered_fields = std::collections::BTreeSet::new();
     for (collection, fields) in super::local::inventory_owner_fields(&owner) {
@@ -587,17 +613,8 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
                     if entry.collection == "users" {
                         continue;
                     }
-                    for person in [&owner, &other] {
-                        let id = format!(
-                            "domain-{}-{}-{}",
-                            entry.collection,
-                            field,
-                            if person == &owner {
-                                "target"
-                            } else {
-                                "bystander"
-                            }
-                        );
+                    for person in [&owner, &other, &org] {
+                        let id = format!("domain-{}-{field}-{person}", entry.collection);
                         let mut row = settled_durable_fixture(entry.collection, person, &id)
                             .or_else(|| {
                                 model_inputs
@@ -634,17 +651,7 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
                                 row.insert("status", "offline");
                             }
                             "node_pending_credentials" | "node_service_bindings" => {
-                                row.insert(
-                                    "node_id",
-                                    format!(
-                                        "domain-nodes-user_id-{}",
-                                        if person == &owner {
-                                            "target"
-                                        } else {
-                                            "bystander"
-                                        }
-                                    ),
-                                );
+                                row.insert("node_id", format!("domain-nodes-user_id-{person}"));
                             }
                             "oracle_pools" => {
                                 row.insert("is_active", false);
@@ -729,7 +736,7 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
                         }
                     } else if entry.collection == "service_change_events" && *field == "owner_id" {
                         covered_fields.insert((entry.collection, (*field).to_owned()));
-                        for person in [&owner, &other] {
+                        for person in [&owner, &other, &org] {
                             let id = format!("history-owner-{person}");
                             let row = doc! {"_id": &id, "owner_id": person};
                             db.collection::<Document>(entry.collection)
@@ -890,15 +897,22 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
         "joined-child fixture drifted from registry"
     );
     let mut joined_children = Vec::new();
+    // MCP children remain joined to a person under either session storage format.
+    let legacy = uuid::Uuid::new_v4().to_string();
+    let hashed = crate::services::mcp_session_storage::hash(&uuid::Uuid::new_v4().to_string());
+    for key in [legacy, hashed] {
+        let child_id = format!("{key}:1");
+        db.collection::<Document>("mcp_sessions")
+            .insert_one(doc! {"_id":&key,"user_id":&owner})
+            .await
+            .unwrap();
+        db.collection::<Document>("mcp_session_notifications")
+            .insert_one(doc! {"_id":&child_id,"session_id":&key,"sequence":1_i64})
+            .await
+            .unwrap();
+        joined_children.push(("mcp_session_notifications", child_id));
+    }
     for (index, (child, parent, field)) in joined_cases.into_iter().enumerate() {
-        let parent_id = format!("registry-joined-parent-{index}");
-        let child_id = if child == "channel_send_claims" {
-            format!("{parent_id}:claim")
-        } else if field == "_id" {
-            parent_id.clone()
-        } else {
-            format!("registry-joined-child-{index}")
-        };
         let parent_owner_field = crate::services::personal_data_registry::find(parent)
             .and_then(|entry| match entry.owner {
                 crate::services::personal_data_registry::OwnerSelector::Fields(fields) => {
@@ -907,24 +921,56 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
                 crate::services::personal_data_registry::OwnerSelector::NotPersonal => None,
             })
             .unwrap_or("user_id");
-        let mut parent_row = doc! {"_id": &parent_id};
-        parent_row.insert(parent_owner_field, &owner);
-        db.collection::<Document>(parent)
-            .insert_one(parent_row)
-            .await
-            .unwrap();
-        let mut child_row = doc! {"_id": &child_id, "fixture_marker": "registry-joined"};
-        if field != "_id" {
-            child_row.insert(field, &parent_id);
+        for person in [&owner, &other, &org] {
+            let parent_id = format!("registry-joined-parent-{index}-{person}");
+            let child_id = if child == "channel_send_claims" {
+                format!("{parent_id}:claim")
+            } else if field == "_id" {
+                parent_id.clone()
+            } else {
+                format!("registry-joined-child-{index}-{person}")
+            };
+            let mut parent_row = doc! {"_id": &parent_id};
+            parent_row.insert(parent_owner_field, person);
+            db.collection::<Document>(parent)
+                .insert_one(&parent_row)
+                .await
+                .unwrap();
+            let mut child_row = doc! {"_id": &child_id, "fixture_marker": "registry-joined"};
+            if field != "_id" {
+                child_row.insert(field, &parent_id);
+            }
+            if child == "channel_send_claims" {
+                child_row.insert("status", "sent");
+            }
+            db.collection::<Document>(child)
+                .insert_one(&child_row)
+                .await
+                .unwrap();
+            if person == &owner {
+                joined_children.push((child, child_id));
+            } else {
+                bystander_rows.push((parent, parent_id.into(), parent_row));
+                bystander_rows.push((child, child_id.into(), child_row));
+            }
         }
-        if child == "channel_send_claims" {
-            child_row.insert("status", "sent");
-        }
-        db.collection::<Document>(child)
-            .insert_one(child_row)
-            .await
-            .unwrap();
-        joined_children.push((child, child_id));
+    }
+    let agents = db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME);
+    for (id, fields) in [
+        ("acl-user", doc! {"org_user_ids":[&owner,&other]}),
+        (
+            "acl-maintainer",
+            doc! {"org_maintainer_user_ids":[&owner,&other]},
+        ),
+        (
+            "acl-both",
+            doc! {"org_user_ids":[&owner,&other],"org_maintainer_user_ids":[&owner,&other]},
+        ),
+    ] {
+        let mut agent =
+            doc! {"_id":id,"user_id":&org,"kind":"specialist","org_access_revision":7_i64};
+        agent.extend(fields);
+        agents.insert_one(agent).await.unwrap();
     }
     // Force one lease expiry between pages to cover interruption/resumption.
     step(&state).await;
@@ -942,6 +988,47 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
         status(&db, &owner).await.unwrap().unwrap().status,
         ErasureStatus::Complete
     );
+    let messages = db.collection::<Document>("assistant_group_messages");
+    assert!(
+        messages
+            .find_one(doc! {"_id":format!("proposal-source-{owner}")})
+            .await
+            .unwrap()
+            .is_none(),
+        "owner proposal source and embedded contract must be erased"
+    );
+    assert_eq!(
+        messages
+            .find_one(doc! {"_id":format!("proposal-source-{other}")})
+            .await
+            .unwrap(),
+        bystander_proposal,
+        "bystander proposal must remain byte-for-byte intact"
+    );
+    for (id, used, maintained) in [
+        ("acl-user", true, false),
+        ("acl-maintainer", false, true),
+        ("acl-both", true, true),
+    ] {
+        let agent = agents.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+        assert_eq!(agent.get_str("user_id"), Ok(org.as_str()));
+        assert_eq!(agent.get_i64("org_access_revision"), Ok(8));
+        for (field, revision, pruned) in [
+            ("org_user_ids", "org_use_revision", used),
+            (
+                "org_maintainer_user_ids",
+                "org_maintain_revision",
+                maintained,
+            ),
+        ] {
+            assert_eq!(agent.get_i64(revision), Ok(i64::from(pruned)));
+            if pruned {
+                assert_eq!(agent.get(field), Some(&bson::bson!([&other])));
+            } else {
+                assert!(!agent.contains_key(field));
+            }
+        }
+    }
     for (collection, id, before, target, disposition) in domain_rows {
         let row = db
             .collection::<Document>(collection)
@@ -1261,7 +1348,7 @@ async fn stuck_source_cleanup_recovers_without_repair_or_replaying_completed_dom
     db.collection::<Document>(JOBS).insert_one(doc! {
         "_id":&id,"user_id":&owner,"requested_by":&owner,"owner_deletion_policy":bson::Bson::Null,
         "status":"pending","inventory_version":INVENTORY_VERSION,"domains":domains,
-        "local_inventory_revision":super::local::LOCAL_INVENTORY_REVISION,
+        "local_inventory_revision":super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION,
         "accepted_at":at,"updated_at":at,"completed_at":bson::Bson::Null,
         "lease_token":bson::Bson::Null,"lease_expires_at":bson::Bson::Null,"retry_at":bson::Bson::Null,
     }).await.unwrap();
@@ -1506,7 +1593,7 @@ async fn in_flight_old_inventory_reconciles_before_source_and_survives_legacy_wr
         assert_eq!(complete.status, ErasureStatus::Complete);
         assert_eq!(
             complete.local_inventory_revision,
-            super::local::LOCAL_INVENTORY_REVISION
+            super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION
         );
         assert_delivery_bystanders_unchanged(&db, &preserved).await;
         assert_eq!(
@@ -1550,7 +1637,11 @@ async fn in_flight_old_inventory_reconciles_before_source_and_survives_legacy_wr
 
 #[tokio::test]
 async fn completed_erasure_redacts_every_persisted_attribution_and_global_identity_scan_is_clean() {
-    use crate::services::personal_attribution_service::test_support as attribution;
+    use crate::models::credits::Credits;
+    use crate::services::{
+        audit_chain_service, audit_service, billing::ledger,
+        personal_attribution_service::test_support as attribution,
+    };
     let (db, owner) = tests::fixture().await;
     let org = uuid::Uuid::new_v4().to_string();
     db.collection::<User>(USERS)
@@ -1620,11 +1711,27 @@ async fn completed_erasure_redacts_every_persisted_attribution_and_global_identi
         .await
         .unwrap()
         .unwrap();
-    let ledger =
-        doc! {"_id": "immutable-ledger", "owner_id": &owner, "entry_hash": "immutable-test-hash"};
-    db.collection::<Document>("billing_ledger")
-        .insert_one(ledger.clone())
+    let ledger_key = uuid::Uuid::new_v4().into_bytes();
+    let ledger_entry = ledger::exact_entry(
+        &owner,
+        "immutable-ledger",
+        "usage_settled",
+        "usage-settled:erasure-fixture".into(),
+        ledger::transfer(
+            format!("wallet:{owner}"),
+            "platform:usage".into(),
+            Credits::from_whole(1),
+        ),
+        None,
+    );
+    let ledger_entry = ledger::append_chained_entry(&db, ledger_entry, &ledger_key)
         .await
+        .unwrap();
+    let ledger_before = db
+        .collection::<Document>("billing_ledger")
+        .find_one(doc! {"_id": &ledger_entry.id})
+        .await
+        .unwrap()
         .unwrap();
     let state = test_app_state(db.clone());
     until_source_removed(&state, &owner).await;
@@ -1675,10 +1782,33 @@ async fn completed_erasure_redacts_every_persisted_attribution_and_global_identi
     );
     assert_eq!(
         db.collection::<Document>("billing_ledger")
-            .find_one(doc! {"_id": "immutable-ledger"})
+            .find_one(doc! {"_id": &ledger_entry.id})
             .await
             .unwrap(),
-        Some(ledger)
+        Some(ledger_before)
+    );
+    let audit_report = audit_chain_service::verify_chain(
+        &db,
+        audit_service::audit_chain_hmac_key().expect("fixture audit chain key"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        audit_report.status,
+        audit_chain_service::AuditChainStatus::Ok
+    );
+    assert!(audit_report.checked_count > 0);
+    let ledger_report = ledger::verify_chain(&db, &ledger_key, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(ledger_report.status, ledger::BillingLedgerStatus::Ok);
+    assert_eq!(ledger_report.checked_count, 1);
+    assert_eq!(
+        ledger_report.head_hash.as_deref(),
+        Some(ledger_entry.entry_hash.as_str())
     );
 }
 
@@ -2589,6 +2719,30 @@ async fn notification_feed_is_erased_for_exact_person_and_blocks_completion_if_l
             .unwrap()
             .is_some()
     );
+    let retained_transfers =
+        db.collection::<Document>(crate::models::billing_credit_transfer::COLLECTION_NAME);
+    let rows=(0..40).map(|i|doc! {"_id":format!("erase-note-{i}"),"actor_user_id":&owner,"source_owner_id":&owner,
+        "destination_owner_id":"org","note":"personal text","status":"completed","amount":crate::models::credits::Credits::from_whole(1),
+        "idempotency_key":format!("erase-{i}")}).collect::<Vec<_>>();
+    retained_transfers.insert_many(rows).await.unwrap();
+    assert!(!local::source(&db, &job).await.unwrap());
+    assert_eq!(
+        retained_transfers
+            .count_documents(doc! {"source_owner_id":&owner,"note":{"$ne":null}})
+            .await
+            .unwrap(),
+        8
+    );
+    assert!(!local::source(&db, &job).await.unwrap());
+    assert_eq!(
+        retained_transfers
+            .count_documents(doc! {"source_owner_id":&owner,"note":null})
+            .await
+            .unwrap(),
+        40
+    );
+    assert!(local::source(&db, &job).await.unwrap());
+    assert_eq!(retained_transfers.count_documents(doc! {"source_owner_id":&owner,"amount":crate::models::credits::Credits::from_whole(1)}).await.unwrap(),40);
     let leftover = crate::test_utils::seed_notification_purge_probe(&db, &owner, doc! {}).await;
     assert!(!local::source(&db, &job).await.unwrap());
     db.collection::<Document>("assistant_notifications")

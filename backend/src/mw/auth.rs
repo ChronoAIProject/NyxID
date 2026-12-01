@@ -1,7 +1,5 @@
-use std::net::SocketAddr;
-
 use axum::{
-    extract::{ConnectInfo, FromRequestParts, OriginalUri},
+    extract::{FromRequestParts, OriginalUri},
     http::{HeaderMap, Method, header, request::Parts},
     middleware::Next,
     response::IntoResponse,
@@ -113,8 +111,7 @@ pub struct AuthUser {
     /// Per-agent rate limit (from ApiKey), None = use user-level defaults
     pub rate_limit_per_second: Option<u32>,
     pub rate_limit_burst: Option<u32>,
-    /// Client IP captured at extraction time (from X-Forwarded-For, X-Real-IP, or
-    /// the TCP peer address). Used to enrich audit log entries.
+    /// Client IP resolved at the trusted proxy boundary for audit entries.
     pub ip_address: Option<String>,
     /// Client User-Agent header captured at extraction time. Used to enrich audit
     /// log entries.
@@ -137,38 +134,6 @@ impl AuthUser {
             app_policy_revision: None,
         }
     }
-}
-
-/// Extract the client IP from common reverse-proxy headers, falling back to the
-/// TCP peer address available via `ConnectInfo`.
-///
-/// Lookup order: `X-Forwarded-For` (first hop), `X-Real-IP`, then the peer
-/// socket address.
-fn extract_request_ip(parts: &Parts) -> Option<String> {
-    if let Some(forwarded) = parts
-        .headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.split(',').next().unwrap_or("").trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return Some(forwarded);
-    }
-
-    if let Some(real_ip) = parts
-        .headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return Some(real_ip);
-    }
-
-    parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip().to_string())
 }
 
 /// Extract the User-Agent header.
@@ -227,16 +192,17 @@ impl AuthUser {
             return self.ensure_conversation_key_route_with_method(method, path);
         }
         if self.assistant_turn_fence.is_none()
-            || (!self
-                .assistant_turn_fence
-                .as_ref()
-                .is_some_and(|f| f.invocation_controlled)
-                && !crate::services::feature_flag_service::personal_flag_enabled(
-                    db,
-                    &self.user_id.to_string(),
-                    crate::services::feature_flag_service::ASSISTANT_LIVE_TURN_GATE_FLAG_KEY,
-                )
-                .await?)
+            || (!self.assistant_turn_fence.as_ref().is_some_and(|f| {
+                f.invocation_controlled
+                    || crate::services::channel_guest_access::is_hosted_conversation(
+                        &f.conversation_id,
+                    )
+            }) && !crate::services::feature_flag_service::personal_flag_enabled(
+                db,
+                &self.user_id.to_string(),
+                crate::services::feature_flag_service::ASSISTANT_LIVE_TURN_GATE_FLAG_KEY,
+            )
+            .await?)
         {
             return Ok(());
         }
@@ -559,6 +525,19 @@ fn permission_key_execution_readback(api_key: &ApiKey, method: &Method, path: &s
             .is_some_and(|id| Uuid::parse_str(id).is_ok())
 }
 
+fn exact_channel_reply_path(method: &Method, path: &str) -> bool {
+    *method == Method::POST
+        && matches!(
+            path,
+            "/api/v1/channel-relay/reply"
+                | "/api/v1/channel-relay/reply/update"
+                | "/api/v1/channel-relay/reply/commonmark"
+                | "/api/v1/channel-relay/reply/update/commonmark"
+                | "/api/v1/channel-relay/thread-reply"
+                | "/api/v1/channel-relay/thread-reply/commonmark"
+        )
+}
+
 pub(crate) fn ensure_api_key_purpose_route(api_key: &ApiKey, path: &str) -> Result<(), AppError> {
     // Public activation remains unavailable; no generic route, scope, child
     // or feature flag may turn this purpose into ordinary execution authority.
@@ -573,6 +552,14 @@ pub(crate) fn ensure_api_key_purpose_route(api_key: &ApiKey, path: &str) -> Resu
                 "Permission-bound keys require the permission execution endpoints".into(),
             ))
         };
+    }
+    if api_key.purpose == ApiKeyPurpose::General
+        && !api_key.allow_all_services
+        && path_matches_prefix(path, "/api/v1/providers")
+    {
+        return Err(AppError::ApiKeyScopeForbidden(
+            "Provider management requires provider-wide access. Use a human session or an unrestricted service allowlist.".into(),
+        ));
     }
     if api_key.purpose != ApiKeyPurpose::ScheduledInvocation {
         return Ok(());
@@ -684,7 +671,10 @@ fn is_delegated_native_path(path: &str) -> bool {
 /// never reach. Matching is segment-based so adjacent names such as
 /// `/nodesXYZ` and `/administer` remain ordinary default-allowed GET paths.
 fn delegated_read_denied_path(path: &str) -> bool {
-    if path == "/api/v1/llm/gateway/v1/assistant-model-context" {
+    if matches!(
+        path,
+        "/api/v1/llm/gateway/v1/assistant-model-context" | "/api/v1/orgs/ornn-channel-skill"
+    ) {
         return true;
     }
     let Some(segments) = api_v1_path_segments(path) else {
@@ -774,6 +764,7 @@ fn delegated_read_denied_path(path: &str) -> bool {
     matches!(
         segments.as_slice(),
         ["providers", "callback"]
+            | ["providers", "callback", "continuation", ..]
             | ["providers", "codex-connection"]
             | ["providers", _, "callback"]
             | ["providers", _, "connect", "oauth"]
@@ -836,6 +827,69 @@ fn ensure_delegated_claim_consistency(claims: &jwt::Claims) -> Result<(), AppErr
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccessScheme {
+    Bearer,
+    Dpop,
+}
+
+impl AccessScheme {
+    pub(crate) fn parse(header: &str) -> Option<(Self, &str)> {
+        let (scheme, token) = header.split_once(' ')?;
+        match scheme {
+            "Bearer" => Some((Self::Bearer, token)),
+            "DPoP" => Some((Self::Dpop, token)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn require_binding(self, claims: &jwt::Claims) -> AppResult<()> {
+        if self == Self::Dpop
+            && claims
+                .cnf
+                .as_ref()
+                .and_then(|cnf| cnf.jkt.as_ref())
+                .is_none()
+        {
+            return Err(AppError::Unauthorized(
+                "DPoP requires a key-bound access token".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn request_token(headers: &HeaderMap) -> Option<&str> {
+    AccessScheme::parse(headers.get(header::AUTHORIZATION)?.to_str().ok()?).map(|(_, token)| token)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OAuthConsentRoute;
+
+#[derive(Clone, Copy)]
+struct ServiceAccountsExcluded;
+
+fn relay_execution_route(method: &Method, path: &str) -> bool {
+    if path_matches_prefix(path, "/api/v1/proxy") || path_matches_prefix(path, "/api/v1/llm") {
+        return true;
+    }
+    let Some(segments) = api_v1_path_segments(path) else {
+        return false;
+    };
+    matches!(
+        (method, segments.as_slice()),
+        (
+            &Method::GET,
+            ["approvals", "requests", _, "status"]
+                | ["approvals", "exact-service", "requests", _, "status"]
+        ) | (
+            &Method::POST,
+            ["approvals", "exact-service", "requests"]
+                | ["approvals", "exact-service", "requests", _, "redeem"]
+        )
+    )
+}
+
 pub(crate) async fn validate_dpop_bound_access(
     parts: &Parts,
     state: &AppState,
@@ -850,7 +904,10 @@ pub(crate) async fn validate_dpop_bound_access(
     let proof_jkt = crate::crypto::dpop::validate_configured_proof(
         proof,
         parts.method.as_str(),
-        parts.uri.path(),
+        parts
+            .extensions
+            .get::<OriginalUri>()
+            .map_or_else(|| parts.uri.path(), |uri| uri.path()),
         &state.config,
         &state.db,
     )
@@ -1227,6 +1284,37 @@ pub(crate) fn is_assistant_conversation_key_candidate(
             || key.allow_auto_connected_services)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AccountManagementRoute;
+
+async fn check_app_management(state: &AppState, parts: &Parts, client_id: &str) -> AppResult<()> {
+    if parts.extensions.get::<AccountManagementRoute>().is_none() {
+        return Ok(());
+    }
+    let route = parts
+        .extensions
+        .get::<axum::extract::MatchedPath>()
+        .map_or("<unmatched>", axum::extract::MatchedPath::as_str);
+    if parts.method == Method::GET
+        && matches!(
+            route,
+            "/api/v1/channel-bots" | "/api/v1/channel-conversations"
+        )
+    {
+        return Ok(());
+    }
+    state
+        .app_management_observations
+        .record(&state.shutdown, client_id, &parts.method, route);
+    if crate::services::feature_flag_service::app_token_management_enforced(&state.db).await? {
+        return Err(AppError::unsupported_credential(
+            "A first-party human account session is required",
+            CredentialType::OauthClient,
+        ));
+    }
+    Ok(())
+}
+
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = AppError;
 
@@ -1242,7 +1330,7 @@ impl FromRequestParts<AppState> for AuthUser {
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
         async move {
             let authenticated = async {
-            let request_ip = extract_request_ip(parts);
+            let request_ip = super::rate_limit::AuditIp::from_transport(&parts.headers, &parts.extensions, state).0;
             let request_ua = extract_request_user_agent(parts);
             // Nested routers strip their mount prefixes from `parts.uri`.
             // Route authorization must use Axum's original request target.
@@ -1256,10 +1344,8 @@ impl FromRequestParts<AppState> for AuthUser {
                     AppError::Unauthorized("Invalid authorization header".to_string())
                 })?;
 
-                let bearer_token = auth_str.strip_prefix("Bearer ");
-                let dpop_token = auth_str.strip_prefix("DPoP ");
-                if let Some(token) = bearer_token.or(dpop_token) {
-                    let allow_api_key_fallback = bearer_token.is_some();
+                if let Some((scheme, token)) = AccessScheme::parse(auth_str) {
+                    let allow_api_key_fallback = scheme == AccessScheme::Bearer;
                     // Try JWT verification first. If it fails for a reason
                     // other than expiry, fall back to API-key validation so
                     // that OpenAI-compatible clients (which send API keys as
@@ -1272,7 +1358,9 @@ impl FromRequestParts<AppState> for AuthUser {
                             if !allow_api_key_fallback {
                                 return Err(jwt_err);
                             }
-                            match crate::services::key_service::validate_api_key(&state.db, token)
+                            match crate::services::key_service::validate_api_key_for_channel(
+                                &state.db, token, exact_channel_reply_path(&parts.method, request_path),
+                            )
                                 .await
                             {
                                 Ok((_api_user_id_str, api_key, credential_id)) => {
@@ -1312,6 +1400,14 @@ impl FromRequestParts<AppState> for AuthUser {
 
                     if claims.token_type != "access" {
                         return Err(AppError::Unauthorized("Expected access token".to_string()));
+                    }
+
+                    scheme.require_binding(&claims)?;
+                    if claims.relay == Some(true) && !relay_execution_route(&parts.method, request_path) {
+                        return Err(AppError::unsupported_credential("Relay tokens cannot access this endpoint", CredentialType::Relay));
+                    }
+                    if claims.sa == Some(true) && parts.extensions.get::<ServiceAccountsExcluded>().is_some() {
+                        return Err(AppError::unsupported_credential("Service accounts cannot access this endpoint", CredentialType::ServiceAccount));
                     }
 
                     if let Some(claims_jkt) = claims.cnf.as_ref().and_then(|c| c.jkt.as_deref()) {
@@ -1423,7 +1519,10 @@ impl FromRequestParts<AppState> for AuthUser {
                         .map_err(|_| AppError::Unauthorized("Invalid token subject".to_string()))?;
 
                     let user_id_str = user_id.to_string();
-                    crate::services::oauth_token_authority_service::validate_claims(&state.db, &claims).await?;
+                    let unflagged_client = crate::services::oauth_token_authority_service::validate_claims(&state.db, &claims).await?;
+                    if let Some(client_id) = unflagged_client.as_deref() {
+                        check_app_management(state, parts, client_id).await?;
+                    }
 
                     // Verify the user account is still active
                     let user_model = state
@@ -1761,7 +1860,9 @@ impl FromRequestParts<AppState> for AuthUser {
                     .map_err(|_| AppError::Unauthorized("Invalid API key header".to_string()))?;
 
                 let (_user_id_str, key, credential_id) =
-                    crate::services::key_service::validate_api_key(&state.db, api_key).await?;
+                    crate::services::key_service::validate_api_key_for_channel(
+                        &state.db, api_key, exact_channel_reply_path(&parts.method, request_path),
+                    ).await?;
                 let permission_readback = permission_key_execution_readback(&key, &parts.method, request_path);
                 if !permission_readback {ensure_api_key_purpose_route(&key, request_path)?;}
 
@@ -1871,20 +1972,28 @@ pub async fn ensure_relay_agent_key_active(
     db: &mongodb::Database,
     claims: &crate::crypto::jwt::Claims,
 ) -> Result<ApiKey, AppError> {
+    use crate::services::channel_guest_access::relay::RetainedRelayKey;
     let api_key_id = claims.relay_api_key_id.as_deref().ok_or_else(|| {
         AppError::Unauthorized("Relay token is missing its agent key binding".to_string())
     })?;
 
     let key = db
-        .collection::<ApiKey>(API_KEYS)
+        .collection::<RetainedRelayKey>(API_KEYS)
         .find_one(doc! { "_id": api_key_id, "is_active": true })
         .await
         .map_err(|e| AppError::Internal(format!("Relay agent key lookup failed: {e}")))?
         .ok_or_else(|| {
             AppError::Unauthorized("Relay token's agent key is inactive or revoked".to_string())
         })?;
-    crate::services::key_service::require_ordinary_purpose(key.purpose)?;
-    Ok(key)
+    crate::services::key_service::require_ordinary_purpose(key.key.purpose)?;
+    if crate::services::erasure_admission::is_erasure_accepted(db, &key.key.user_id).await? {
+        return Err(AppError::Unauthorized(
+            "Relay token's agent key is inactive or revoked".into(),
+        ));
+    }
+    key.require_relay_bearer(db, claims.relay_guest_assignment.as_deref())
+        .await?;
+    Ok(key.key)
 }
 
 /// Middleware that rejects relay access tokens from non-proxy endpoints.
@@ -1910,15 +2019,7 @@ pub async fn reject_relay_tokens(
 
 /// Check if the request bears a relay token.
 fn is_relay_request(request: &axum::http::Request<axum::body::Body>) -> bool {
-    if let Some(auth_header) = request.headers().get("authorization")
-        && let Ok(auth_str) = auth_header.to_str()
-        && let Some(token) = auth_str.strip_prefix("Bearer ")
-        && is_jwt_relay(token)
-    {
-        return true;
-    }
-
-    false
+    request_token(request.headers()).is_some_and(is_jwt_relay)
 }
 
 /// Peek at the JWT payload (without verifying signature) to check the `relay`
@@ -1926,24 +2027,8 @@ fn is_relay_request(request: &axum::http::Request<axum::body::Body>) -> bool {
 /// is still rejected later by signature verification in the `AuthUser`
 /// extractor.
 fn is_jwt_relay(token: &str) -> bool {
-    let parts: Vec<&str> = token.splitn(3, '.').collect();
-    if parts.len() < 2 {
-        return false;
-    }
-
-    let payload = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(parts[1]) {
-        Ok(bytes) => bytes,
-        Err(_) => match base64::engine::general_purpose::URL_SAFE.decode(parts[1]) {
-            Ok(bytes) => bytes,
-            Err(_) => return false,
-        },
-    };
-
-    if let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&payload) {
-        return claims.get("relay") == Some(&serde_json::Value::Bool(true));
-    }
-
-    false
+    peek_jwt_claims(token)
+        .is_some_and(|claims| claims.get("relay") == Some(&serde_json::Value::Bool(true)))
 }
 
 /// Fail-fast middleware for delegated tokens on management routers.
@@ -1954,7 +2039,7 @@ pub async fn reject_delegated_tokens(
     request: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<impl IntoResponse, AppError> {
-    if let Some(token) = delegated_bearer_token(&request)
+    if let Some(token) = request_token(request.headers())
         && is_jwt_delegated(token)
     {
         let scope = peek_jwt_scope(token).unwrap_or_default();
@@ -1971,15 +2056,6 @@ pub async fn reject_delegated_tokens(
         }
     }
     Ok(next.run(request).await)
-}
-
-fn delegated_bearer_token(request: &axum::http::Request<axum::body::Body>) -> Option<&str> {
-    request
-        .headers()
-        .get("authorization")?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
 }
 
 /// Peek at the JWT payload (without verifying signature) to check the `delegated` field.
@@ -2023,7 +2099,7 @@ fn peek_jwt_claims(token: &str) -> Option<serde_json::Value> {
 
 /// Middleware that rejects service account tokens from human-only endpoints.
 pub async fn reject_service_account_tokens(
-    request: axum::http::Request<axum::body::Body>,
+    mut request: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<impl IntoResponse, AppError> {
     if is_service_account_request(&request) {
@@ -2032,6 +2108,7 @@ pub async fn reject_service_account_tokens(
             CredentialType::ServiceAccount,
         ));
     }
+    request.extensions_mut().insert(ServiceAccountsExcluded);
     Ok(next.run(request).await)
 }
 
@@ -2047,15 +2124,7 @@ pub async fn reject_oauth_client_tokens(
         .path()
         .split('/')
         .any(|part| part == "nyxagent")
-        && let Some(token) = request
-            .headers()
-            .get("authorization")
-            .and_then(|header| header.to_str().ok())
-            .and_then(|header| {
-                header
-                    .strip_prefix("Bearer ")
-                    .or_else(|| header.strip_prefix("DPoP "))
-            })
+        && let Some(token) = request_token(request.headers())
         && let Some(claims) = peek_jwt_claims(token)
         && claims
             .get("client_id")
@@ -2088,11 +2157,7 @@ fn is_api_key_request(request: &axum::http::Request<axum::body::Body>) -> bool {
         return true;
     }
 
-    request
-        .headers()
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+    request_token(request.headers())
         .map(|token| {
             token.starts_with("nyx_")
                 || token.starts_with("nyxid_")
@@ -2104,49 +2169,21 @@ fn is_api_key_request(request: &axum::http::Request<axum::body::Body>) -> bool {
 
 /// Check if the request bears a service account token.
 fn is_service_account_request(request: &axum::http::Request<axum::body::Body>) -> bool {
-    // Check Authorization header
-    if let Some(auth_header) = request.headers().get("authorization")
-        && let Ok(auth_str) = auth_header.to_str()
-        && let Some(token) = auth_str.strip_prefix("Bearer ")
-        && is_jwt_service_account(token)
-    {
-        return true;
-    }
-
-    false
+    request_token(request.headers()).is_some_and(is_jwt_service_account)
 }
 
 /// Peek at the JWT payload (without verifying signature) to check the `sa` field.
 fn is_jwt_service_account(token: &str) -> bool {
-    let parts: Vec<&str> = token.splitn(3, '.').collect();
-    if parts.len() < 2 {
-        return false;
-    }
-
-    let payload = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(parts[1]) {
-        Ok(bytes) => bytes,
-        Err(_) => match base64::engine::general_purpose::URL_SAFE.decode(parts[1]) {
-            Ok(bytes) => bytes,
-            Err(_) => return false,
-        },
-    };
-
-    if let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&payload) {
-        return claims.get("sa") == Some(&serde_json::Value::Bool(true));
-    }
-
-    false
+    peek_jwt_claims(token)
+        .is_some_and(|claims| claims.get("sa") == Some(&serde_json::Value::Bool(true)))
 }
 
-/// Non-rejecting version of `AuthUser`.
-///
-/// Returns `None` instead of 401 when no valid credentials are found.
-/// Used by the OAuth authorize endpoint to support unauthenticated browser
-/// visits (MCP clients that haven't logged in yet).
+/// Optional identity for browser entry and callback protocols. OAuth consent
+/// permits anonymous entry but propagates explicit credential failures.
 pub struct OptionalAuthUser(pub Option<AuthUser>);
 
 impl FromRequestParts<AppState> for OptionalAuthUser {
-    type Rejection = std::convert::Infallible;
+    type Rejection = AppError;
 
     #[allow(clippy::manual_async_fn)]
     fn from_request_parts(
@@ -2154,12 +2191,25 @@ impl FromRequestParts<AppState> for OptionalAuthUser {
         state: &AppState,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
         async move {
+            let consent = parts.extensions.get::<OAuthConsentRoute>().is_some();
+            let explicit = parts.headers.contains_key(header::AUTHORIZATION)
+                || parts.headers.contains_key("x-api-key");
             let result = AuthUser::from_request_parts(parts, state).await;
+            if consent {
+                if let Ok(user) = &result {
+                    require_first_party_human(user)?;
+                }
+                if explicit {
+                    return result.map(|user| OptionalAuthUser(Some(user)));
+                }
+            }
             match result {
                 Ok(user) => Ok(OptionalAuthUser(Some(user))),
                 Err(AppError::Unauthorized(_)) | Err(AppError::TokenExpired) => {
                     Ok(OptionalAuthUser(None))
                 }
+                Err(error @ AppError::ApiKeyScopeForbidden(_)) => Err(error),
+                Err(error) if consent => Err(error),
                 Err(AppError::Forbidden(error))
                 | Err(AppError::ForbiddenWithGuidance { message: error, .. }) => {
                     tracing::debug!(%error, "OptionalAuthUser rejected credentials");
@@ -2625,6 +2675,7 @@ mod tests {
             "/api/v1/remote-machines/?page=2",
             "/api/v1/saved-logins/login-id",
             "/api/v1/auth/social/github",
+            "/api/v1/auth/social/google/mobile-code",
             "/login/device",
             "/api/v1/devices/code/poll",
             "/api/v1/cli-pairings/pairing-id/poll",
@@ -2889,6 +2940,7 @@ mod tests {
             cnf: None,
             relay: None,
             relay_api_key_id: None,
+            relay_guest_assignment: None,
             relay_api_key_name: None,
             relay_allowed_service_ids: None,
             relay_allowed_node_ids: None,
@@ -3144,6 +3196,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn channel_events_authorizes_method_before_polling_body() {
+        let db = crate::test_utils::connect_test_database("events_auth_order")
+            .await
+            .unwrap();
+        let actor = Uuid::new_v4();
+        db.collection::<User>(USERS)
+            .insert_one(crate::test_utils::test_user(
+                &actor.to_string(),
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        let state = crate::test_utils::test_app_state(db);
+        let session = jwt::generate_access_token(
+            &state.jwt_keys,
+            &state.config,
+            &actor,
+            "proxy:*",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let (_, private) = crate::routes::build_router_with_state(state.clone());
+        let app = private.with_state(state);
+        for credential in [None, Some(session)] {
+            let polled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let observed = polled.clone();
+            let body = Body::from_stream(futures::stream::once(async move {
+                observed.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"invalid"))
+            }));
+            let mut request = Request::post("/api/v1/channel-events/device")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(token) = credential {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(body).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(!polled.load(std::sync::atomic::Ordering::Relaxed));
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_events_bounds_authenticated_stream() {
+        use futures::StreamExt;
+        let db = crate::test_utils::connect_test_database("events_body_cap")
+            .await
+            .unwrap();
+        let actor = Uuid::new_v4();
+        db.collection::<User>(USERS)
+            .insert_one(crate::test_utils::test_user(
+                &actor.to_string(),
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        let raw = "nyxid_ag_event_cap_fixture";
+        let key = delegated_fixture_api_key(
+            &Uuid::new_v4().to_string(),
+            &actor.to_string(),
+            &hash_token(raw),
+        );
+        db.collection::<crate::models::api_key::ApiKey>(API_KEYS)
+            .insert_one(key)
+            .await
+            .unwrap();
+        let mut state = crate::test_utils::test_app_state(db);
+        state.config.proxy_max_body_size = 8;
+        let (_, private) = crate::routes::build_router_with_state(state.clone());
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = polls.clone();
+        let chunks = futures::stream::iter([b"12345", b"67890", b"abcde"]).map(move |chunk| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(chunk))
+        });
+        let request = Request::post("/api/v1/channel-events/device")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {raw}"))
+            .body(Body::from_stream(chunks))
+            .unwrap();
+        let response = private.with_state(state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
     async fn channel_platform_catalog_accepts_all_management_auth_and_denies_media_delegation() {
         use crate::{crypto::jwt, models::user::UserType};
         let Some(db) = crate::test_utils::connect_test_database("channel_catalog_auth").await
@@ -3225,7 +3370,7 @@ mod tests {
                 .await
                 .unwrap();
             let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(json["platforms"].as_array().unwrap().len(), 10);
+            assert_eq!(json["platforms"].as_array().unwrap().len(), 12);
         }
         for token in [&delegated, &service] {
             let response = delegated_router_response(
@@ -3278,6 +3423,43 @@ mod tests {
             assert!(delegated_read_denied_path(path));
         }
         db.drop().await.unwrap();
+    }
+
+    #[test]
+    fn provider_management_requires_provider_wide_authority() {
+        let mut key = delegated_fixture_api_key("key", "owner", "hash");
+        for path in [
+            "/api/v1/providers",
+            "/api/v1/providers/my-tokens",
+            "/api/v1/providers/provider",
+            "/api/v1/providers/provider/icon",
+            "/api/v1/providers/provider/services",
+            "/api/v1/providers/provider/services/service",
+            "/api/v1/providers/provider/connect/api-key",
+            "/api/v1/providers/provider/connect/oauth",
+            "/api/v1/providers/provider/connect/device-code/initiate",
+            "/api/v1/providers/provider/connect/device-code/poll",
+            "/api/v1/providers/provider/connect/telegram",
+            "/api/v1/providers/provider/connect/telegram/callback",
+            "/api/v1/providers/provider/disconnect",
+            "/api/v1/providers/provider/authorization",
+            "/api/v1/providers/provider/refresh",
+            "/api/v1/providers/provider/credentials",
+            "/api/v1/providers/provider/credentials/authorization",
+            "/api/v1/providers/callback",
+        ] {
+            key.allow_all_services = true;
+            assert!(ensure_api_key_purpose_route(&key, path).is_ok(), "{path}");
+            key.allow_all_services = false;
+            key.allowed_service_ids = vec!["service".into()];
+            assert!(
+                matches!(
+                    ensure_api_key_purpose_route(&key, path),
+                    Err(AppError::ApiKeyScopeForbidden(_))
+                ),
+                "{path}"
+            );
+        }
     }
 
     pub(super) fn delegated_fixture_api_key(
@@ -3436,7 +3618,6 @@ mod tests {
             ServicePoolMember,
         };
         use crate::models::user::{COLLECTION_NAME as USERS, UserType};
-        use crate::models::user_api_key::{COLLECTION_NAME as USER_API_KEYS, UserApiKey};
         use crate::models::user_endpoint::COLLECTION_NAME as USER_ENDPOINTS;
         use crate::models::user_provider_credentials::{
             COLLECTION_NAME as USER_PROVIDER_CREDENTIALS, UserProviderCredentials,
@@ -3485,6 +3666,7 @@ mod tests {
         let invite_nonce = "redeemable-org-invite-nonce-fixture";
         db.collection::<OrgInvite>(ORG_INVITES)
             .insert_one(OrgInvite {
+                targeted: None,
                 id: Uuid::new_v4().to_string(),
                 org_user_id: visible_org_id.to_string(),
                 nonce: invite_nonce.to_string(),
@@ -3538,43 +3720,30 @@ mod tests {
             .unwrap();
 
         let raw_credential = "delegated-account-read-plaintext-secret-fixture";
-        let actor_external_key_id = Uuid::new_v4().to_string();
-        let encrypted_credential = state
-            .encryption_keys
-            .encrypt(raw_credential.as_bytes())
-            .await
-            .unwrap();
-        db.collection::<UserApiKey>(USER_API_KEYS)
-            .insert_one(UserApiKey {
-                secret_context_versions: Default::default(),
-                oauth_app_observation: None,
-                id: actor_external_key_id.clone(),
-                user_id: actor_id.to_string(),
-                label: "Secret-bearing fixture".to_string(),
-                credential_type: "api_key".to_string(),
-                credential_encrypted: Some(encrypted_credential),
-                access_token_encrypted: None,
-                refresh_token_encrypted: None,
+        let actor_external_key_id = crate::services::user_api_key_service::create_api_key(
+            &db,
+            &state.encryption_keys,
+            &actor_id.to_string(),
+            crate::services::user_api_key_service::CreateApiKeyParams {
+                label: "Secret-bearing fixture",
+                credential_type: "api_key",
+                credential: raw_credential,
+                access_token: None,
+                refresh_token: None,
                 token_scopes: None,
                 expires_at: None,
                 provider_config_id: None,
                 connection_id: None,
-                oauth_attempt_nonce: None,
-                user_oauth_client_id_encrypted: None,
-                user_oauth_client_secret_encrypted: None,
-                credential_source: None,
-                status: "active".to_string(),
-                last_used_at: None,
-                last_authorized_at: None,
-                error_message: None,
-                source: Some("user_created".to_string()),
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                status: "active",
+                source: Some("user_created"),
                 source_id: None,
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-                credential_epoch: 1,
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await
+        .unwrap()
+        .id;
 
         let actor_endpoint_id = Uuid::new_v4().to_string();
         let visible_org_endpoint_id = Uuid::new_v4().to_string();
@@ -3761,11 +3930,13 @@ mod tests {
                 delegation_scopes: "proxy:*".to_string(),
                 default_service_catalog_slugs: Vec::new(),
                 broker_capability_enabled: false,
+                first_party_management: false,
                 revocation_webhook_url: None,
                 revocation_webhook_secret_encrypted: Some(vec![19, 20, 21]),
                 connection_webhook_url: None,
                 connection_webhook_secret_encrypted: None,
                 connection_webhook_key_id: None,
+                secret_context_versions: Default::default(),
                 connection_webhook_enabled: false,
                 created_by: Some(actor_id.to_string()),
                 created_at: chrono::Utc::now(),
@@ -3975,46 +4146,6 @@ mod tests {
         )
         .await;
         assert_eq!(actor_node.status(), StatusCode::OK);
-    }
-
-    #[test]
-    fn extract_request_ip_prefers_first_forwarded_for_hop() {
-        let mut parts = request_parts_with_headers(&[
-            ("x-forwarded-for", " 203.0.113.7, 10.0.0.1 "),
-            ("x-real-ip", "198.51.100.9"),
-        ]);
-        parts
-            .extensions
-            .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 55], 443))));
-
-        assert_eq!(extract_request_ip(&parts), Some("203.0.113.7".to_string()));
-    }
-
-    #[test]
-    fn extract_request_ip_falls_back_to_real_ip_when_forwarded_for_empty() {
-        let parts = request_parts_with_headers(&[
-            ("x-forwarded-for", " , 10.0.0.1"),
-            ("x-real-ip", " 198.51.100.9 "),
-        ]);
-
-        assert_eq!(extract_request_ip(&parts), Some("198.51.100.9".to_string()));
-    }
-
-    #[test]
-    fn extract_request_ip_falls_back_to_connect_info_peer() {
-        let mut parts = request_parts_with_headers(&[]);
-        parts
-            .extensions
-            .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 55], 443))));
-
-        assert_eq!(extract_request_ip(&parts), Some("192.0.2.55".to_string()));
-    }
-
-    #[test]
-    fn extract_request_ip_returns_none_without_headers_or_peer() {
-        let parts = request_parts_with_headers(&[]);
-
-        assert_eq!(extract_request_ip(&parts), None);
     }
 
     #[test]

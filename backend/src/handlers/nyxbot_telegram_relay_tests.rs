@@ -15,7 +15,8 @@ impl Drop for TelegramOrigin {
 
 #[tokio::test]
 async fn gateway_file_failure_or_disabled_sharing_keeps_the_owner_text_turn() {
-    for enabled in [false, true] {
+    let caption = "Keep the forwarded text despite the file failure";
+    for (enabled, text) in [(false, caption), (true, caption), (true, "")] {
         let (state, calls, model) = setup("telegram_file_degrade").await;
         let (row, agent_key) = channel(&state, "gateway").await;
         state
@@ -27,13 +28,13 @@ async fn gateway_file_failure_or_disabled_sharing_keeps_the_owner_text_turn() {
             )
             .await
             .unwrap();
-        let token = state
-            .encryption_keys
-            .encrypt(b"123:quoted-relay-test-secret")
-            .await
-            .unwrap();
-        state.db.collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
-            .update_one(doc!{"_id":&row.channel_bot_id},doc!{"$set":{"bot_token_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:token}}}).await.unwrap();
+        set_bot_secrets(
+            &state,
+            &row,
+            doc! {},
+            &[(BotSecret::Token, b"123:quoted-relay-test-secret")],
+        )
+        .await;
         crate::services::feature_flag_service::set_platform_override(
             &state.db,
             crate::services::feature_flag_service::ASSISTANT_CHANNEL_MEDIA_FLAG_KEY,
@@ -68,7 +69,7 @@ async fn gateway_file_failure_or_disabled_sharing_keeps_the_owner_text_turn() {
             .insert_one(doc!{"_id":&id,"channel_bot_id":&row.channel_bot_id,"agent_api_key_id":&row.route_api_key_id,
                 "direction":"inbound","sender_platform_id":"7","original_message":false,
                 "attachments":[{"content_type":"file","provider_ref":"too-large","filename":"large.txt","size_bytes":64_i64*1024*1024}]}).await.unwrap();
-        let mut body = event("Keep the forwarded text despite the file failure", "7", &id);
+        let mut body = event(text, "7", &id);
         body["event_context"]["activity"]
             .as_object_mut()
             .unwrap()
@@ -80,8 +81,9 @@ async fn gateway_file_failure_or_disabled_sharing_keeps_the_owner_text_turn() {
         assert!(body_text(response).await.contains("Here is your answer"));
         let captured = calls.lock().await;
         assert_eq!(captured.len(), 1);
-        let input = captured[0].to_string();
-        assert!(input.contains("Keep the forwarded text despite the file failure"));
+        let input = captured[0]["input"].as_str().unwrap();
+        let (_, user_text) = input.rsplit_once("]\n\n").unwrap();
+        assert_eq!(user_text, if text.is_empty() { "📎" } else { text });
         let expected_notes: &[&str] = if enabled {
             &["too large: 1"]
         } else {
@@ -123,22 +125,13 @@ async fn quoted_files_stay_out_of_gateway_payload_but_reach_the_owner_turn() {
         )
         .await
         .unwrap();
-    let token = state
-        .encryption_keys
-        .encrypt(b"123:quoted-relay-test-secret")
-        .await
-        .unwrap();
-    state
-        .db
-        .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
-        .update_one(
-            doc! {"_id":&row.channel_bot_id},
-            doc! {"$set":{"bot_token_encrypted":bson::Binary {
-                subtype:bson::spec::BinarySubtype::Generic, bytes:token
-            }}},
-        )
-        .await
-        .unwrap();
+    set_bot_secrets(
+        &state,
+        &row,
+        doc! {},
+        &[(BotSecret::Token, b"123:quoted-relay-test-secret")],
+    )
+    .await;
     assert_eq!(
         put_binding(
             State(state.clone()),
@@ -380,6 +373,7 @@ async fn exact_group_route(same_key: bool, org: bool) {
     };
     let gateway = MockServer::start().await;
     let other = MockServer::start().await;
+    let _other_origin = crate::services::resource_adapter::register_test_origin(&other.uri());
     let routes = std::slice::from_ref(row.route_id.as_ref().unwrap());
     let bot = channel_bot_service::get_bot(&state.db, &row.channel_bot_id)
         .await
@@ -430,20 +424,53 @@ async fn exact_group_route(same_key: bool, org: bool) {
     } else {
         &other_key.id
     };
-    let exact = channel_routing_service::create_conversation(
-        &state.db,
-        &bot.user_id,
-        Some(&bot.id),
-        &bot.platform,
-        "-100200",
-        "group",
-        None,
-        selected_key,
-        false,
-        false,
+    use crate::handlers::channel_conversations as conversations;
+    use crate::test_utils::test_auth_user;
+    let (_, Json(exact)) = Box::pin(conversations::create_conversation(
+        State(state.clone()),
+        test_auth_user(OWNER),
+        Default::default(),
+        Json(
+            serde_json::from_value(json!({
+                "channel_bot_id": bot.id, "platform_conversation_id": "-100200",
+                "platform_conversation_type": "group", "agent_api_key_id": selected_key,
+                "target_org_id": row.bot_owner_id,
+            }))
+            .unwrap(),
+        ),
+    ))
+    .await
+    .unwrap();
+    let warning = if same_key {
+        json!("telegram_group_route_outside_source")
+    } else {
+        Value::Null
+    };
+    assert_eq!(
+        serde_json::to_value(&exact).unwrap()["route_warning"],
+        warning
+    );
+    let list = conversations::list_conversations(
+        State(state.clone()),
+        test_auth_user(OWNER),
+        axum::extract::Query(conversations::ListConversationsQuery {
+            bot_id: Some(bot.id.clone()),
+            org_id: row.bot_owner_id.clone(),
+        }),
     )
     .await
     .unwrap();
+    for item in &list.conversations {
+        let expected = if item.id == exact.id {
+            &warning
+        } else {
+            &Value::Null
+        };
+        assert_eq!(
+            &serde_json::to_value(item).unwrap()["route_warning"],
+            expected
+        );
+    }
     let bots = state
         .db
         .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME);
@@ -547,6 +574,66 @@ async fn exact_group_route(same_key: bool, org: bool) {
             .contains("Conversation Routes")
     );
     assert!(health.recommended_action_text.contains(&exact.id));
+    if same_key {
+        let Json(updated) = Box::pin(conversations::update_conversation(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            Path(exact.id.clone()),
+            Json(serde_json::from_value(json!({"agent_api_key_id": other_key.id})).unwrap()),
+        ))
+        .await
+        .unwrap();
+        assert!(
+            serde_json::to_value(&updated)
+                .unwrap()
+                .get("route_warning")
+                .is_none()
+        );
+        let Json(updated) = Box::pin(conversations::update_conversation(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            Path(exact.id.clone()),
+            Json(
+                serde_json::from_value(json!({"agent_api_key_id": row.route_api_key_id})).unwrap(),
+            ),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&updated).unwrap()["route_warning"],
+            warning
+        );
+    }
+    if same_key && org {
+        use crate::models::org_membership::{COLLECTION_NAME, OrgRole};
+        for role in [OrgRole::Member, OrgRole::Viewer] {
+            let actor = Uuid::new_v4().to_string();
+            state
+                .db
+                .collection(COLLECTION_NAME)
+                .insert_one(crate::test_utils::test_membership(
+                    &bot.user_id,
+                    &actor,
+                    role,
+                    None,
+                ))
+                .await
+                .unwrap();
+            let Json(item) = conversations::get_conversation(
+                State(state.clone()),
+                test_auth_user(&actor),
+                Path(exact.id.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(
+                serde_json::to_value(item)
+                    .unwrap()
+                    .get("route_warning")
+                    .is_none()
+            );
+        }
+    }
     model.abort();
     state.db.drop().await.unwrap();
 }
@@ -829,6 +916,7 @@ async fn telegram_webhook(
     update: &Value,
     receiver: &MockServer,
 ) {
+    let _receiver_origin = crate::services::resource_adapter::register_test_origin(&receiver.uri());
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-telegram-bot-api-secret-token",
@@ -1044,3 +1132,6 @@ async fn telegram_group_redelivery_preserves_native_event_and_bot_diagnostics() 
     model.abort();
     db.drop().await.unwrap();
 }
+
+#[path = "nyxbot_telegram_media_refusal_tests.rs"]
+mod media_refusal;

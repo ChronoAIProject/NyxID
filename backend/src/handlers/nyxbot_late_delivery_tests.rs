@@ -13,6 +13,7 @@ mod image_delivery_tests;
 mod source_queue_tests;
 
 struct Fixture {
+    thread_id: String,
     calls: Calls,
     state: AppState,
     channel: NyxbotChannel,
@@ -21,6 +22,15 @@ struct Fixture {
     gateway: MockServer,
     upstream: tokio::task::JoinHandle<()>,
 }
+impl Fixture {
+    async fn seal_reference(
+        &self,
+        keys: &crate::crypto::aes::EncryptionKeys,
+        bytes: &[u8],
+    ) -> Vec<u8> {
+        seal_thread_reference(keys, &self.thread_id, OWNER, &self.channel.id, bytes).await
+    }
+}
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.upstream.abort();
@@ -28,7 +38,14 @@ impl Drop for Fixture {
 }
 
 async fn fixture(name: &str) -> Fixture {
-    let (state, calls, upstream) = setup(name).await;
+    Box::pin(fixture_with_record_writes(name, true)).await
+}
+
+async fn fixture_with_record_writes(name: &str, contextual: bool) -> Fixture {
+    let (mut state, calls, upstream) = setup(name).await;
+    let mut keys = crate::test_utils::test_encryption_keys();
+    keys.set_contextual_record_writes(contextual);
+    state.encryption_keys = Arc::new(keys);
     let (mut channel, key) = Box::pin(channel(&state, "gateway")).await;
     channel.owner_sender_ids = vec!["7".into()];
     state
@@ -80,8 +97,9 @@ async fn fixture(name: &str) -> Fixture {
     ))
     .await
     .unwrap();
+    let thread_id = Uuid::new_v4().to_string();
     state.db.collection::<bson::Document>(THREADS).insert_one(doc! {
-        "_id": Uuid::new_v4().to_string(), "channel_id": &channel.id, "user_id": OWNER,
+        "_id": &thread_id, "channel_id": &channel.id, "user_id": OWNER,
         "partition": PARTITION, "conversation_id": &conversation.id, "kind": "private", "owner_chat": true,
         "platform_chat_id": "chat-1", "created_at": bson::DateTime::now(), "updated_at": bson::DateTime::now(),
     }).await.unwrap();
@@ -89,14 +107,15 @@ async fn fixture(name: &str) -> Fixture {
     let mut event = admission(&channel.id, "original");
     event.conversation_id = Some(conversation.id.clone());
     event.turn_id = Some(Uuid::new_v4().to_string());
-    event.event_context_ciphertext = Some(
-        state
-            .encryption_keys
-            .encrypt(br#"{"event_ref":"cmaeg1.ev.original"}"#)
-            .await
-            .unwrap(),
-    );
+    set_event_context(
+        &state.encryption_keys,
+        &mut event,
+        br#"{"event_ref":"cmaeg1.ev.original"}"#,
+    )
+    .await;
     event.delivery = Some(ChannelTurnDelivery {
+        restart_owner_verified: false,
+        notice_language: None,
         execution_source_bound: false,
         execution_owner_verified: false,
         sender_kind: None,
@@ -119,6 +138,7 @@ async fn fixture(name: &str) -> Fixture {
         stream_deadline: now + ChronoDuration::seconds(570),
         checked_at: now,
         claim_id: None,
+        target_context_version: None,
         target_ciphertext: None,
         target_expires_at: None,
     });
@@ -132,6 +152,7 @@ async fn fixture(name: &str) -> Fixture {
         .await
         .unwrap();
     Fixture {
+        thread_id,
         calls,
         state,
         channel,
@@ -200,7 +221,10 @@ async fn long_turn_deadline_is_quiet_then_durable_late_answer_once() {
         f.event.id.clone(),
         "response".into(),
         json!({"type":"response.created"}),
-        receiver,
+        InboundTurn {
+            receiver,
+            hosted_reply: None,
+        },
         Utc::now() - ChronoDuration::seconds(late_delivery::STREAM_SECS + 1),
     );
     let text = body_text(response).await;
@@ -238,7 +262,10 @@ async fn committed_stream_is_never_late_sent_even_after_deadline() {
         f.event.id.clone(),
         "response".into(),
         json!({"type":"response.created"}),
-        receiver,
+        InboundTurn {
+            receiver,
+            hosted_reply: None,
+        },
         Utc::now(),
     );
     assert!(body_text(response).await.contains("Useful answer"));
@@ -247,6 +274,108 @@ async fn committed_stream_is_never_late_sent_even_after_deadline() {
     delivery::detach(&f.state.db, &f.event.id).await.unwrap();
     late_delivery::sweep(&f.state).await.unwrap();
     assert!(sends(&f).await.is_empty());
+}
+
+#[tokio::test]
+async fn hosted_reply_delivery_custom_replay_rechecks_the_original_event() {
+    use futures::StreamExt;
+
+    let mut f = fixture("hosted_reply_custom_replay").await;
+    let ordinary = f.event.conversation_id.clone();
+    let hosted = || Some(format!("nyxag-{}", Uuid::new_v4().simple()));
+    let events = f.state.db.collection::<NyxbotEvent>(EVENTS);
+    for (conversation, replacement, expect_answer) in [
+        (hosted(), None, false),
+        (hosted(), ordinary.clone(), false),
+        (ordinary.clone(), None, true),
+    ] {
+        f.event.conversation_id = conversation;
+        f.event.turn_id = Some(Uuid::new_v4().to_string());
+        f.event.custom_binding_id = Some("custom-test".into());
+        f.event.status = "completed".into();
+        f.event.delivery.as_mut().unwrap().guest = true;
+        events
+            .replace_one(doc! {"_id": &f.event.id}, &f.event)
+            .upsert(true)
+            .await
+            .unwrap();
+        settled(&f, false).await;
+
+        let response = custom_replay(&f.state, &f.event.id, "response").await;
+        let mut chunks = response.into_body().into_data_stream();
+        let created = chunks.next().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&created).contains("response.created"));
+        events.delete_one(doc! {"_id": &f.event.id}).await.unwrap();
+        if let Some(replacement) = replacement {
+            let mut event = f.event.clone();
+            event.conversation_id = Some(replacement);
+            events.insert_one(event).await.unwrap();
+        }
+        let mut body = String::new();
+        while let Some(chunk) = chunks.next().await {
+            body.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+        }
+
+        assert!(body.contains("response.completed"), "{body}");
+        assert_eq!(body.contains("Useful answer"), expect_answer, "{body}");
+    }
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn hosted_reply_delivery_active_direct_stream_requires_its_original_turn() {
+    let f = fixture("hosted_reply_direct_stream").await;
+    let events = f.state.db.collection::<NyxbotEvent>(EVENTS);
+    let conversation = "nyxag-1234567890abcdef1234567890abcdef";
+    let original_turn = Uuid::new_v4().to_string();
+    let response = |hosted_reply| {
+        let (sender, receiver) = broadcast::channel(8);
+        sender
+            .send(json!({"event":"block.completed","block":{"text":"Useful answer"}}))
+            .unwrap();
+        sender
+            .send(json!({"event":"turn.completed","status":"completed"}))
+            .unwrap();
+        late_delivery::provider_stream_direct(
+            f.state.clone(),
+            f.event.id.clone(),
+            "response".into(),
+            json!({"type":"response.created"}),
+            InboundTurn {
+                receiver,
+                hosted_reply,
+            },
+            Utc::now(),
+        )
+    };
+
+    let missing = response(late_delivery::HostedReply::new(
+        conversation,
+        Some(&original_turn),
+    ));
+    events.delete_one(doc! {"_id": &f.event.id}).await.unwrap();
+    let missing = body_text(missing).await;
+    assert!(missing.contains("response.completed"), "{missing}");
+    assert!(!missing.contains("Useful answer"), "{missing}");
+
+    let mut replaced = f.event.clone();
+    replaced.conversation_id = Some(conversation.into());
+    replaced.delivery.as_mut().unwrap().guest = true;
+    events.insert_one(replaced).await.unwrap();
+    let stale = body_text(response(late_delivery::HostedReply::new(
+        conversation,
+        Some(&original_turn),
+    )))
+    .await;
+    assert!(stale.contains("response.completed"), "{stale}");
+    assert!(!stale.contains("Useful answer"), "{stale}");
+    assert_eq!(status(&f).await, "waiting");
+
+    // Old provider streams can finish a direct result after the event is gone.
+    let ordinary = response(None);
+    events.delete_one(doc! {"_id": &f.event.id}).await.unwrap();
+    assert!(body_text(ordinary).await.contains("Useful answer"));
+    f.state.db.drop().await.unwrap();
 }
 
 #[tokio::test]
@@ -388,6 +517,7 @@ async fn guest_access_and_reply_mode_are_live_at_late_delivery() {
 #[tokio::test]
 async fn original_reply_target_survives_event_expiry_and_newer_chat_activity() {
     let f = fixture("channel_late_original_target").await;
+    assert_eq!(f.event.event_context_version, Some(3));
     delivery::detach(&f.state.db, &f.event.id).await.unwrap();
     late_delivery::sweep(&f.state).await.unwrap(); // mint before settlement
     let event = f
@@ -398,7 +528,8 @@ async fn original_reply_target_survives_event_expiry_and_newer_chat_activity() {
         .await
         .unwrap()
         .unwrap();
-    assert!(event.delivery.unwrap().target_ciphertext.is_some());
+    let delivery = event.delivery.as_ref().unwrap();
+    assert_eq!(delivery.target_context_version, Some(3));
     patch(
         &f,
         doc! {"created_at": bson::DateTime::from_chrono(Utc::now() - ChronoDuration::hours(1))},
@@ -566,7 +697,10 @@ async fn partial_failure_is_a_committed_provider_message_not_generic_failure() {
         f.event.id.clone(),
         "response".into(),
         json!({"type":"response.created"}),
-        receiver,
+        InboundTurn {
+            receiver,
+            hosted_reply: None,
+        },
         Utc::now(),
     );
     let text = body_text(response).await;
@@ -846,14 +980,15 @@ async fn checking_notice_arrives_after_five_seconds_without_consuming_final_answ
         .unwrap();
     patch(&f, doc! {"turn_id": &f.event.turn_id}).await;
     let reference = f
-        .state
-        .encryption_keys
-        .encrypt(b"cmaeg1.ev.original")
-        .await
-        .unwrap();
+        .seal_reference(&f.state.encryption_keys, b"cmaeg1.ev.original")
+        .await;
     f.state.db.collection::<bson::Document>(THREADS).update_one(
-        doc! {"channel_id": &f.channel.id, "partition": PARTITION},
-        doc! {"$set": {"event_ref_ciphertext": bson::Binary {subtype: bson::spec::BinarySubtype::Generic, bytes: reference}, "event_ref_expires_at": bson::DateTime::from_chrono(Utc::now() + ChronoDuration::hours(1))}},
+        doc! {"_id": &f.thread_id},
+        doc! {"$set": {
+            "event_ref_ciphertext": bson::Binary {subtype: bson::spec::BinarySubtype::Generic, bytes: reference},
+            "event_ref_context_version": event_record::version(&f.state.encryption_keys).map(i32::from),
+            "event_ref_expires_at": bson::DateTime::from_chrono(Utc::now() + ChronoDuration::hours(1)),
+        }},
     ).await.unwrap();
     let egress = crate::handlers::assistant_nyxagent::http_egress(
         f.state.clone(),
@@ -928,6 +1063,8 @@ async fn guest_1995_route_refusal_is_safe_chat_text_for_stream_and_late_delivery
             let f = fixture("guest_1995_channel_refusal").await;
             settled(&f, false).await;
             let metadata = crate::models::assistant_message::TurnMetadata {
+                eligibility_revision: 0,
+                continued_after_restart: false,
                 voice_link_publication: None,
                 links_in_chat: None,
                 artifact_recovery_target: None,
@@ -963,7 +1100,10 @@ async fn guest_1995_route_refusal_is_safe_chat_text_for_stream_and_late_delivery
                     f.event.id.clone(),
                     "response".into(),
                     json!({"type":"response.created"}),
-                    receiver,
+                    InboundTurn {
+                        receiver,
+                        hosted_reply: None,
+                    },
                     Utc::now(),
                 );
                 let text = body_text(response).await;
@@ -985,11 +1125,12 @@ async fn guest_1995_route_refusal_is_safe_chat_text_for_stream_and_late_delivery
 
 async fn typing_fixture(
     name: &str,
+    contextual: bool,
 ) -> (
     Fixture,
     crate::models::assistant_conversation::AssistantConversation,
 ) {
-    let mut f = fixture(name).await;
+    let mut f = Box::pin(fixture_with_record_writes(name, contextual)).await;
     let request: engine::TurnRequest =
         serde_json::from_value(json!({"text":"Check", "conversation_id":&f.event.conversation_id}))
             .unwrap();
@@ -1015,19 +1156,24 @@ async fn typing_fixture(
         )
         .await
         .unwrap();
-    let encrypted = f
-        .state
-        .encryption_keys
-        .encrypt(br#"{"event_ref":"cmaeg1.ev.original","capabilities":{"typing":true}}"#)
-        .await
-        .unwrap();
-    patch(&f, doc! {"turn_id":&f.event.turn_id,"event_context_ciphertext":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:encrypted}}).await;
+    set_event_context(
+        &f.state.encryption_keys,
+        &mut f.event,
+        br#"{"event_ref":"cmaeg1.ev.original","capabilities":{"typing":true}}"#,
+    )
+    .await;
+    patch(&f, doc! {
+        "turn_id": &f.event.turn_id,
+        "event_context_ciphertext": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: f.event.event_context_ciphertext.clone().unwrap() },
+        "event_context_version": f.event.event_context_version.map(i32::from),
+    }).await;
     (f, row)
 }
 
 #[tokio::test]
 async fn channel_typing_refreshes_without_messages_and_stops_with_turn() {
-    let (f, row) = typing_fixture("channel_typing_lifecycle").await;
+    // The unwrap budget uses the v2_current counter for both stored fields.
+    let (f, row) = typing_fixture("channel_typing_lifecycle", false).await;
     Mock::given(method("POST"))
         .and(path("/events/cmaeg1.ev.original/typing"))
         .and(wiremock::matchers::header(
@@ -1076,13 +1222,13 @@ async fn channel_typing_refreshes_without_messages_and_stops_with_turn() {
     assert_eq!(status(&f).await, "waiting");
 }
 
-#[tokio::test]
-async fn relay_recovery_and_late_sender_share_one_irreversible_claim() {
+async fn pending_recovery(
+    f: &mut Fixture,
+) -> crate::models::nyxbot_gateway_response::GatewayResponse {
     use crate::{
         models::nyxbot_gateway_response::{COLLECTION_NAME as RESPONSES, GatewayResponse},
         services::nyxbot_response_recovery as recovery,
     };
-    let mut f = fixture("relay_recovery_delivery_race").await;
     f.channel.binding_id = Some("recovery-binding".into());
     f.state
         .db
@@ -1091,7 +1237,7 @@ async fn relay_recovery_and_late_sender_share_one_irreversible_claim() {
         .await
         .unwrap();
     let payload = recovery::Payload::new("recovery-race", "nyxbot-test", Default::default());
-    let stored = GatewayResponse {
+    let mut stored = GatewayResponse {
         id: Uuid::new_v4().to_string(),
         response_id: "recovery-race".into(),
         user_id: OWNER.into(),
@@ -1102,17 +1248,88 @@ async fn relay_recovery_and_late_sender_share_one_irreversible_claim() {
         request_hash: "test".into(),
         conversation_id: f.event.conversation_id.clone(),
         terminal: false,
+        answer_delivery: None,
         revision: 0,
-        payload_ciphertext: payload.seal(&f.state.encryption_keys).await.unwrap(),
+        payload_context_version: None,
+        payload_ciphertext: Vec::new(),
         created_at: Utc::now(),
         expires_at: Utc::now() + ChronoDuration::hours(1),
     };
+    recovery::storage::install(&f.state.encryption_keys, &mut stored, &payload)
+        .await
+        .unwrap();
     f.state
         .db
         .collection::<GatewayResponse>(RESPONSES)
         .insert_one(&stored)
         .await
         .unwrap();
+    stored
+}
+
+#[tokio::test]
+async fn relay_recovery_explains_guest_refusal_and_uncertain_writes() {
+    for (code, count, partial, expected) in [
+        ("guest_model_route_required", Some(0_i64), "", "No tool ran"),
+        (
+            "assistant_start_unavailable",
+            Some(0),
+            "",
+            "Nothing was done",
+        ),
+        ("guest_model_route_required", None, "", "Check its result"),
+        (
+            "guest_model_route_required",
+            Some(1),
+            "",
+            "Check its result",
+        ),
+        ("outcome_unknown", Some(0), "", "Check its result"),
+        (
+            "idle_timeout",
+            Some(1),
+            "Receipt FG-test",
+            "Check its result",
+        ),
+    ] {
+        let mut f = fixture("basket_failure_recovery").await;
+        let stored = pending_recovery(&mut f).await;
+        patch(&f, doc! {"relay_message_id":"test-inbound"}).await;
+        settled(&f, true).await;
+        f.state
+            .db
+            .collection::<bson::Document>(crate::models::assistant_message::COLLECTION_NAME)
+            .update_one(
+                doc! {"turn_id": &f.event.turn_id},
+                doc! {"$set":{"error_code":code, "text":partial, "activity_count":count}},
+            )
+            .await
+            .unwrap();
+        let response = Box::pin(native_responses::snapshot(
+            State(f.state.clone()),
+            Path(stored.response_id.clone()),
+            bearer(&f.key),
+        ))
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let snapshot: Value = serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(snapshot["status"], "completed", "{code}");
+        let output = snapshot["output"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(output.contains(expected), "{code}: {output}");
+        assert!(output.starts_with(partial));
+        late_delivery::process(&f.state, &f.event.id).await;
+        assert!(sends(&f).await.is_empty());
+        f.state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn relay_recovery_and_late_sender_share_one_irreversible_claim() {
+    use crate::services::nyxbot_response_recovery as recovery;
+    let mut f = fixture("relay_recovery_delivery_race").await;
+    let stored = pending_recovery(&mut f).await;
     for _ in 0..8 {
         patch(
             &f,
@@ -1139,7 +1356,9 @@ async fn relay_recovery_and_late_sender_share_one_irreversible_claim() {
         .await
         .unwrap();
     assert_eq!(status(&f).await, "unknown");
-    let mut body = payload;
+    let mut body = recovery::payload(&f.state.encryption_keys, &stored)
+        .await
+        .unwrap();
     body.finish(Some("already possibly delivered"), false);
     relay_responses::suppress_output(&mut body);
     assert_eq!(body.snapshot["output"], json!([]));
@@ -1157,7 +1376,7 @@ async fn relay_recovery_and_late_sender_share_one_irreversible_claim() {
 #[tokio::test]
 async fn channel_typing_stops_on_first_platform_error_or_live_refusal() {
     for cause in ["platform", "stop", "event", "channel"] {
-        let (f, row) = typing_fixture("typing_refusal").await;
+        let (f, row) = typing_fixture("typing_refusal", true).await;
         Mock::given(method("POST"))
             .and(path("/events/cmaeg1.ev.original/typing"))
             .respond_with(if cause == "platform" {
@@ -1310,7 +1529,10 @@ async fn model_approval_channel_stream_delivers_actionable_settings_url() {
         f.event.id.clone(),
         "response".into(),
         json!({"type":"response.created"}),
-        receiver,
+        InboundTurn {
+            receiver,
+            hosted_reply: None,
+        },
         Utc::now(),
     );
     let body = body_text(response).await;
@@ -1792,3 +2014,94 @@ mod gateway_reply_tests;
 
 #[path = "nyxbot_response_read_delivery_tests.rs"]
 mod response_read_delivery_tests;
+
+#[path = "nyxbot_channel_capacity_tests.rs"]
+mod channel_capacity_tests;
+
+#[tokio::test]
+async fn event_record_context_target_and_guest_setup_bind_source_owner_channel_and_purpose() {
+    use crate::services::nyxbot_event_record as record;
+    let f = fixture("event_record_swaps").await;
+    let keys = &f.state.encryption_keys;
+    let mut event = f.event.clone();
+    event.event_context_version = Some(3);
+    let mut delivery = event.delivery.clone().unwrap();
+    delivery.target_context_version = Some(3);
+    for path in [
+        "event_context_ciphertext",
+        "delivery.target_ciphertext",
+        "guest_setup_payload",
+    ] {
+        let sealed = bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: record::seal(
+                keys,
+                &event.id,
+                &event.user_id,
+                &[path, &event.channel_id],
+                b"fixture bytes",
+            )
+            .await
+            .unwrap(),
+        };
+        for (identity, value) in [
+            ("_id", "swapped"),
+            ("user_id", "swapped"),
+            ("channel_id", "swapped"),
+            ("_id", event.id.as_str()),
+        ] {
+            let original = value == event.id;
+            let mut source = bson::to_document(&event).unwrap();
+            source.insert(identity, value);
+            source.insert("guest_setup_context_version", 3);
+            source.insert("guest_setup_payload", sealed.clone());
+            let row = bson::from_document(source.clone()).unwrap();
+            for (reader, result) in [
+                (
+                    "event_context_ciphertext",
+                    record::event_context(keys, &row, &sealed.bytes).await,
+                ),
+                (
+                    "delivery.target_ciphertext",
+                    record::delivery_target(keys, &row, &delivery, &sealed.bytes).await,
+                ),
+                (
+                    "guest_setup_payload",
+                    record::guest_setup(keys, &source).await,
+                ),
+            ] {
+                if original && path == reader {
+                    assert_eq!(result.unwrap().as_slice(), b"fixture bytes");
+                } else {
+                    assert!(
+                        result.is_err(),
+                        "{reader} accepted {path} after {identity} substitution"
+                    );
+                }
+            }
+        }
+    }
+    let mut compatible = crate::test_utils::test_encryption_keys();
+    compatible.set_contextual_record_writes(false);
+    let legacy = record::seal(
+        &compatible,
+        &event.id,
+        &event.user_id,
+        &[record::GUEST, &event.channel_id],
+        b"fixture bytes",
+    )
+    .await
+    .unwrap();
+    let mut raw = bson::to_document(&event).unwrap();
+    raw.insert(
+        "guest_setup_payload",
+        bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: legacy,
+        },
+    );
+    for invalid in [bson::Bson::Int32(8), bson::Bson::String("3".into())] {
+        raw.insert("guest_setup_context_version", invalid);
+        assert!(record::guest_setup(keys, &raw).await.is_err());
+    }
+}

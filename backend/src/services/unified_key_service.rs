@@ -1027,10 +1027,9 @@ async fn create_key_inner(
             .await?
             .ok_or_else(|| AppError::NotFound(format!("Catalog service '{slug}' not found")))?;
 
-        if crate::services::retired_service_service::is_retired(&svc) {
-            return Err(AppError::NotFound(format!(
-                "Catalog service '{slug}' not found"
-            )));
+        super::catalog_service::require_connection_access(db, user_id, &svc).await?;
+        if user_id != actor_user_id {
+            super::catalog_service::require_connection_access(db, actor_user_id, &svc).await?;
         }
 
         if matches!(
@@ -1484,7 +1483,12 @@ async fn create_key_inner(
 
         let now = Utc::now();
         let base_url = ssh_service::target_base_url(&built_ssh_config.host, built_ssh_config.port);
-        let empty_credential = encryption_keys.encrypt(b"").await?;
+        let empty_credential = super::catalog_credential_record_service::empty_credential(
+            encryption_keys,
+            &ds_id,
+            user_id,
+        )
+        .await?;
         let internal_ds_slug = format!("_ssh_{ds_id}");
         let ds = DownstreamService {
             secret_context_versions: Default::default(),
@@ -1511,7 +1515,7 @@ async fn create_key_inner(
             auth_type: Some("ssh".to_string()),
             auth_scheme: None,
             auth_key_name: String::new(),
-            credential_encrypted: empty_credential.clone(),
+            credential_encrypted: empty_credential,
             platform_key: None,
             openapi_spec_url: None,
             asyncapi_spec_url: None,
@@ -1522,6 +1526,8 @@ async fn create_key_inner(
             requires_user_credential: false,
             is_active: true,
             created_by: user_id.to_string(),
+            caller_token_approved_destinations: Default::default(),
+            approved_private_base_url: None,
             catalog_manager_created: false,
             tools_manager_created: false,
             icon_url: None,
@@ -5191,6 +5197,8 @@ async fn enrich_view_with_oauth_client_id(
 
 #[cfg(test)]
 mod tests {
+    use crate::services::credential_record_service::fixtures;
+    mod catalog_placeholders;
     mod optional_provider_tests {
         include!("unified_key_service_optional_provider_tests.rs");
     }
@@ -5529,16 +5537,22 @@ mod tests {
                 credential_user_id: None,
                 token_type: "oauth2".to_string(),
                 access_token_encrypted: Some(
-                    test_encryption_keys()
-                        .encrypt(b"fixture-access-token")
-                        .await
-                        .unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        user_id,
+                        "access_token_encrypted",
+                        b"fixture-access-token",
+                    )
+                    .await,
                 ),
                 refresh_token_encrypted: Some(
-                    test_encryption_keys()
-                        .encrypt(b"fixture-refresh-token")
-                        .await
-                        .unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        user_id,
+                        "refresh_token_encrypted",
+                        b"fixture-refresh-token",
+                    )
+                    .await,
                 ),
                 token_scopes: None,
                 expires_at: None,
@@ -5631,6 +5645,8 @@ mod tests {
             requires_user_credential: true,
             is_active: true,
             created_by: "system".to_string(),
+            caller_token_approved_destinations: Default::default(),
+            approved_private_base_url: None,
             catalog_manager_created: false,
             tools_manager_created: false,
             icon_url: None,
@@ -5982,7 +5998,7 @@ mod tests {
                 &user_id,
                 &user_id,
                 None,
-                Some("https://api.example.com"),
+                Some("https://127.0.0.1"),
                 "secret-token",
                 "Race Service",
                 None,
@@ -6003,7 +6019,7 @@ mod tests {
                 &user_id,
                 &user_id,
                 None,
-                Some("https://api.example.com"),
+                Some("https://127.0.0.1"),
                 "secret-token",
                 "Race Service",
                 None,
@@ -6154,6 +6170,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_connection_paths_require_current_access() {
+        use crate::services::{assistant_connection_service, connect_link_service, mcp_service};
+        use crate::test_utils::{connect_transaction_test_database, test_user_service};
+
+        let db = connect_transaction_test_database("catalog_connection_access").await;
+        let actor = uuid::Uuid::new_v4().to_string();
+        crate::services::role_service::seed_system_roles(&db)
+            .await
+            .unwrap();
+        db.collection::<crate::models::user::User>(crate::models::user::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_user(
+                &actor,
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        let keys = test_encryption_keys();
+        let nodes = crate::services::node_ws_manager::NodeWsManager::new(30, 100);
+        let mut catalog = sample_catalog_service();
+        catalog.visibility = "private".into();
+        catalog.service_category = "internal".into();
+        catalog.requires_user_credential = false;
+        catalog.auth_method = "none".into();
+        db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+            .insert_one(&catalog)
+            .await
+            .unwrap();
+
+        auto_provision_no_auth_services(&db, &actor).await.unwrap();
+        let connections = db.collection::<UserService>(USER_SERVICES);
+        assert_eq!(
+            connections
+                .count_documents(doc! {"user_id": &actor})
+                .await
+                .unwrap(),
+            0
+        );
+        db.collection::<UserEndpoint>(USER_ENDPOINTS)
+            .insert_one(crate::test_utils::test_user_endpoint(
+                "endpoint",
+                &actor,
+                "Existing",
+                &catalog.base_url,
+                None,
+                Some(&catalog.id),
+            ))
+            .await
+            .unwrap();
+        connections
+            .insert_one(test_user_service(
+                "existing",
+                &actor,
+                "existing",
+                "endpoint",
+                Some(&catalog.id),
+                None,
+            ))
+            .await
+            .unwrap();
+
+        let unified = create_catalog_key(&db, &keys, &actor, &catalog.slug, "Catalog").await;
+        let hosted = connect_link_service::create(
+            &db,
+            connect_link_service::CreateInput {
+                user_id: actor.clone(),
+                service_slug: catalog.slug.clone(),
+                use_platform_key: None,
+                scopes: vec![],
+                label: None,
+                endpoint_url: None,
+                requested_by: None,
+                callback_url: None,
+                ttl_secs: None,
+                oauth_client_id: None,
+                assistant_intent_locked: false,
+            },
+        )
+        .await;
+        let mcp = mcp_service::connect_service(
+            &db,
+            &keys,
+            &nodes,
+            &actor,
+            &catalog.id,
+            None,
+            None,
+            "https://example.test",
+            None,
+            &[],
+        )
+        .await;
+        let assistant =
+            assistant_connection_service::resolve_catalog(&db, &actor, Some(&catalog.id), None)
+                .await;
+        let existing =
+            crate::services::proxy_service::read_connection_authority(&db, &actor, "existing")
+                .await;
+        let errors = [
+            unified.err(),
+            hosted.err(),
+            mcp.err(),
+            assistant.err(),
+            existing.err(),
+        ];
+        let outcomes = errors
+            .each_ref()
+            .map(|err| err.as_ref().map(AppError::error_code));
+        assert!(
+            errors
+                .iter()
+                .all(|err| matches!(err, Some(AppError::NotFound(_)))),
+            "unified, hosted, MCP, assistant, existing connection error codes: {outcomes:?}"
+        );
+        assert_eq!(
+            connections
+                .count_documents(doc! {"user_id": &actor})
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn create_key_uses_explicit_slug_override_for_catalog_services() {
         let Some(db) = connect_test_database("unified_key_service").await else {
             eprintln!("skipping unified_key_service integration test: no local MongoDB available");
@@ -6275,7 +6414,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "secret-token",
             "Custom Service",
             Some("custom-service"),
@@ -6479,7 +6618,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "secret-token",
             "Header Service",
             Some("header-service"),
@@ -7535,7 +7674,6 @@ mod tests {
 
     async fn insert_modern_oauth_service(
         db: &mongodb::Database,
-        encryption_keys: &crate::crypto::aes::EncryptionKeys,
         user_id: &str,
         provider_id: &str,
         service_id: &str,
@@ -7550,13 +7688,35 @@ mod tests {
             .unwrap()
             .unwrap();
         key.connection_id = Some(uuid::Uuid::new_v4().to_string());
-        key.access_token_encrypted = Some(encryption_keys.encrypt(b"access-token").await.unwrap());
+        key.access_token_encrypted = Some(
+            fixtures::key(
+                &key.id,
+                &key.user_id,
+                "access_token_encrypted",
+                b"access-token",
+            )
+            .await,
+        );
         if let Some(client_id) = oauth_client_id {
             key.credential_source = Some("byo".to_string());
-            key.user_oauth_client_id_encrypted =
-                Some(encryption_keys.encrypt(client_id.as_bytes()).await.unwrap());
-            key.user_oauth_client_secret_encrypted =
-                Some(encryption_keys.encrypt(b"client-secret").await.unwrap());
+            key.user_oauth_client_id_encrypted = Some(
+                fixtures::key(
+                    &key.id,
+                    &key.user_id,
+                    "user_oauth_client_id_encrypted",
+                    client_id.as_bytes(),
+                )
+                .await,
+            );
+            key.user_oauth_client_secret_encrypted = Some(
+                fixtures::key(
+                    &key.id,
+                    &key.user_id,
+                    "user_oauth_client_secret_encrypted",
+                    b"client-secret",
+                )
+                .await,
+            );
         } else {
             key.credential_source = Some("platform".to_string());
         }
@@ -7623,15 +7783,7 @@ mod tests {
             .insert_one(&provider)
             .await
             .unwrap();
-        insert_modern_oauth_service(
-            &db,
-            &encryption_keys,
-            &user_id,
-            &provider.id,
-            "disabled-github",
-            None,
-        )
-        .await;
+        insert_modern_oauth_service(&db, &user_id, &provider.id, "disabled-github", None).await;
         db.collection::<UserService>(USER_SERVICES)
             .update_one(
                 doc! { "_id": "disabled-github" },
@@ -7688,15 +7840,7 @@ mod tests {
             .await
             .unwrap();
         for service_id in ["active-github", "disabled-github", "deleted-github"] {
-            insert_modern_oauth_service(
-                &db,
-                &encryption_keys,
-                &user_id,
-                &provider.id,
-                service_id,
-                None,
-            )
-            .await;
+            insert_modern_oauth_service(&db, &user_id, &provider.id, service_id, None).await;
         }
         db.collection::<UserService>(USER_SERVICES)
             .update_many(
@@ -7772,24 +7916,8 @@ mod tests {
             .insert_one(&provider)
             .await
             .unwrap();
-        insert_modern_oauth_service(
-            &db,
-            &encryption_keys,
-            &user_id,
-            &provider.id,
-            "svc-primary",
-            None,
-        )
-        .await;
-        insert_modern_oauth_service(
-            &db,
-            &encryption_keys,
-            &user_id,
-            &provider.id,
-            "svc-sibling",
-            None,
-        )
-        .await;
+        insert_modern_oauth_service(&db, &user_id, &provider.id, "svc-primary", None).await;
+        insert_modern_oauth_service(&db, &user_id, &provider.id, "svc-sibling", None).await;
         let mut orphan_key = sample_api_key("oauth2");
         orphan_key.id = "orphan-key".to_string();
         orphan_key.user_id = user_id.clone();
@@ -7861,15 +7989,7 @@ mod tests {
             .await
             .unwrap();
         for service_id in ["svc-primary", "svc-sibling"] {
-            insert_modern_oauth_service(
-                &db,
-                &encryption_keys,
-                &user_id,
-                &provider.id,
-                service_id,
-                None,
-            )
-            .await;
+            insert_modern_oauth_service(&db, &user_id, &provider.id, service_id, None).await;
         }
 
         let result = super::disconnect_credentials(
@@ -8016,7 +8136,7 @@ mod tests {
             .insert_one(&provider)
             .await
             .unwrap();
-        insert_modern_oauth_service(&db, &keys, &owner, &provider.id, "crash-source", None).await;
+        insert_modern_oauth_service(&db, &owner, &provider.id, "crash-source", None).await;
         let pause = Arc::new(super::DisconnectClaimPause::default());
         let stopped = pause.clone();
         let task_db = db.clone();
@@ -8173,8 +8293,7 @@ mod tests {
                 .insert_one(&other_provider)
                 .await
                 .unwrap();
-            insert_modern_oauth_service(&db, &keys, &owner, &provider.id, "held-disconnect", None)
-                .await;
+            insert_modern_oauth_service(&db, &owner, &provider.id, "held-disconnect", None).await;
             let pause = Arc::new(super::DisconnectClaimPause::default());
             let task_db = db.clone();
             let task_owner = owner.clone();
@@ -8321,10 +8440,7 @@ mod tests {
             .insert_one(&provider)
             .await
             .unwrap();
-        let shared_ciphertext = encryption_keys
-            .encrypt(b"shared-access-token")
-            .await
-            .unwrap();
+        let shared_ciphertext = fixtures::historical::shared_access();
         let token_id = insert_provider_token(&db, &user_id, &provider.id).await;
         db.collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
             .update_one(
@@ -8427,15 +8543,7 @@ mod tests {
             .insert_one(&provider)
             .await
             .unwrap();
-        insert_modern_oauth_service(
-            &db,
-            &encryption_keys,
-            &user_id,
-            &provider.id,
-            "facebook-service",
-            None,
-        )
-        .await;
+        insert_modern_oauth_service(&db, &user_id, &provider.id, "facebook-service", None).await;
 
         let result = super::disconnect_credentials(
             &db,
@@ -8472,15 +8580,8 @@ mod tests {
             ("svc-sibling", "client-a"),
             ("svc-other-app", "client-b"),
         ] {
-            insert_modern_oauth_service(
-                &db,
-                &encryption_keys,
-                &user_id,
-                &provider.id,
-                service_id,
-                Some(client_id),
-            )
-            .await;
+            insert_modern_oauth_service(&db, &user_id, &provider.id, service_id, Some(client_id))
+                .await;
         }
         let mut orphan_other_app = sample_api_key("oauth2");
         orphan_other_app.id = "orphan-other-app".to_string();
@@ -8490,10 +8591,13 @@ mod tests {
         orphan_other_app.connection_id = Some(uuid::Uuid::new_v4().to_string());
         orphan_other_app.credential_source = Some("byo".to_string());
         orphan_other_app.user_oauth_client_id_encrypted = Some(
-            encryption_keys
-                .encrypt(b"client-b")
-                .await
-                .expect("encrypt orphan client id"),
+            fixtures::key(
+                &orphan_other_app.id,
+                &orphan_other_app.user_id,
+                "user_oauth_client_id_encrypted",
+                b"client-b",
+            )
+            .await,
         );
         db.collection::<UserApiKey>(USER_API_KEYS)
             .insert_one(orphan_other_app)
@@ -8576,23 +8680,17 @@ mod tests {
 
         let mut provider = grant_provider();
         provider.revocation.as_mut().unwrap().url = format!("http://{address}/applications");
-        provider.client_id_encrypted = Some(encryption_keys.encrypt(b"client-id").await.unwrap());
-        provider.client_secret_encrypted =
-            Some(encryption_keys.encrypt(b"client-secret").await.unwrap());
+        provider.client_id_encrypted =
+            Some(fixtures::provider(&provider.id, "client_id_encrypted", b"client-id").await);
+        provider.client_secret_encrypted = Some(
+            fixtures::provider(&provider.id, "client_secret_encrypted", b"client-secret").await,
+        );
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .insert_one(&provider)
             .await
             .unwrap();
         for service_id in ["svc-primary", "svc-sibling"] {
-            insert_modern_oauth_service(
-                &db,
-                &encryption_keys,
-                &user_id,
-                &provider.id,
-                service_id,
-                None,
-            )
-            .await;
+            insert_modern_oauth_service(&db, &user_id, &provider.id, service_id, None).await;
         }
 
         crate::test_utils::init_test_audit_chain_hmac_key();
@@ -8915,10 +9013,13 @@ mod tests {
                 token_scopes: None,
                 expires_at: None,
                 api_key_encrypted: Some(
-                    encryption_keys
-                        .encrypt(b"reusable-provider-api-key")
-                        .await
-                        .unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        &user_id,
+                        "api_key_encrypted",
+                        b"reusable-provider-api-key",
+                    )
+                    .await,
                 ),
                 status: "active".to_string(),
                 state_version: 1,
@@ -9010,10 +9111,13 @@ mod tests {
                 token_scopes: None,
                 expires_at: None,
                 api_key_encrypted: Some(
-                    encryption_keys
-                        .encrypt(b"reusable-provider-api-key")
-                        .await
-                        .unwrap(),
+                    fixtures::token(
+                        &token_id,
+                        &user_id,
+                        "api_key_encrypted",
+                        b"reusable-provider-api-key",
+                    )
+                    .await,
                 ),
                 status: "active".to_string(),
                 state_version: 1,
@@ -9640,7 +9744,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "",
             "No Auth Service",
             Some("no-auth-svc"),
@@ -9708,7 +9812,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "",
             "No Cred",
             None,
@@ -10105,7 +10209,7 @@ mod tests {
             &user_id,
             &user_id,
             Some(&catalog.slug),
-            Some("https://custom.example.com/v2"),
+            Some("https://127.0.0.2/v2"),
             "secret",
             "Override EP",
             None,
@@ -10123,7 +10227,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(result.endpoint.url, "https://custom.example.com/v2");
+        assert_eq!(result.endpoint.url, "https://127.0.0.2/v2");
     }
 
     #[tokio::test]
@@ -10428,7 +10532,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "secret",
             "With Spec",
             Some("with-spec"),
@@ -10480,7 +10584,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "secret",
             "Identity Svc",
             Some("identity-svc"),
@@ -10524,7 +10628,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api-a.example.com"),
+            Some("https://127.0.0.1"),
             "secret-a",
             "Service A",
             Some("svc-a"),
@@ -10548,7 +10652,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api-b.example.com"),
+            Some("https://127.0.0.2"),
             "secret-b",
             "Service B",
             Some("svc-b"),
@@ -10584,7 +10688,7 @@ mod tests {
         // Verify fields on one of them
         let svc_a = keys.iter().find(|k| k.slug == "svc-a").unwrap();
         assert_eq!(svc_a.label, "Service A");
-        assert_eq!(svc_a.endpoint_url, "https://api-a.example.com");
+        assert_eq!(svc_a.endpoint_url, "https://127.0.0.1");
         assert_eq!(svc_a.auth_method, "bearer");
         assert_eq!(svc_a.status, "active");
         assert!(svc_a.is_active);
@@ -10627,7 +10731,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "my-secret",
             "Get Test",
             Some("get-test"),
@@ -10652,7 +10756,7 @@ mod tests {
         assert_eq!(view.id, created.service.id);
         assert_eq!(view.slug, "get-test");
         assert_eq!(view.label, "Get Test");
-        assert_eq!(view.endpoint_url, "https://api.example.com");
+        assert_eq!(view.endpoint_url, "https://127.0.0.1");
         assert_eq!(view.auth_method, "bearer");
         assert_eq!(view.credential_type, "api_key");
         assert_eq!(view.status, "active");
@@ -10676,7 +10780,7 @@ mod tests {
             &user_a,
             &user_a,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "secret",
             "User A Svc",
             Some("user-a-svc"),
@@ -10779,7 +10883,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api-a.example.com"),
+            Some("https://127.0.0.1"),
             "secret-a",
             "Keep",
             Some("keep-svc"),
@@ -10803,7 +10907,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api-b.example.com"),
+            Some("https://127.0.0.2"),
             "secret-b",
             "Delete",
             Some("delete-svc"),
@@ -11078,7 +11182,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "old-secret",
             "Rotate Test",
             Some("rotate-test"),
@@ -11133,7 +11237,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "",
             "Upgrade Test",
             Some("upgrade-test"),
@@ -11292,7 +11396,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "",
             "Reject Test",
             Some("reject-test"),
@@ -11343,7 +11447,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "secret",
             "No Changes",
             Some("no-changes"),
@@ -11398,7 +11502,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "secret",
             "Active Key",
             Some("active-key"),
@@ -11449,7 +11553,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "",
             "No Auth",
             Some("no-auth"),
@@ -11493,7 +11597,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "",
             "No Auth Reconcile",
             Some("noauth-reconcile"),
@@ -11537,7 +11641,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "my-secret",
             "Has Cred Reconcile",
             Some("hascred-reconcile"),
@@ -11764,7 +11868,7 @@ mod tests {
             &user_id,
             &user_id,
             Some("api-supabase"),
-            Some("https://demo.supabase.co"),
+            Some("https://127.0.0.1"),
             "sb_secret_test",
             "Personal Supabase",
             None,
@@ -11782,7 +11886,7 @@ mod tests {
         .await
         .expect("Supabase catalog connection should be created");
 
-        assert_eq!(result.endpoint.url, "https://demo.supabase.co/rest/v1");
+        assert_eq!(result.endpoint.url, "https://127.0.0.1/rest/v1");
         assert_eq!(result.service.auth_method, "header");
         assert_eq!(result.service.auth_key_name, "apikey");
         assert!(result.api_key.is_some());
@@ -11973,7 +12077,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "secret",
             "Empty Cred",
             Some("empty-cred"),
@@ -12025,7 +12129,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "secret-key-value",
             "Query Auth Svc",
             Some("query-auth-svc"),
@@ -12064,7 +12168,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "secret",
             "Query Empty Key",
             Some("query-empty-key"),
@@ -12103,7 +12207,7 @@ mod tests {
             &user_id,
             &user_id,
             None,
-            Some("https://api.example.com"),
+            Some("https://127.0.0.1"),
             "",
             "No Auth Revoke",
             Some("noauth-revoke"),

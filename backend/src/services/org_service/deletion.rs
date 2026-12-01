@@ -1,4 +1,5 @@
-//! Audit boundaries only. The marker is evidence, not deletion admission or a lease.
+//! Retryable deletion evidence and transactional credit-funding departure.
+//! The audit marker is evidence; the funding flag closes financial admission.
 use bson::{Bson, Document, doc};
 use mongodb::{ClientSession, Database, options::ReturnDocument};
 
@@ -60,7 +61,7 @@ async fn start_in_session(context: &Start<'_>, tx: &mut ClientSession) -> AppRes
             vec![
                 doc! {"$set": {"deletion_audit": {"$ifNull": ["$deletion_audit", {
                     "event_id": {"$literal": &intent.id}, "requested_at": "$$NOW",
-                }]}}},
+                }]}, "credit_funding_deleting": true}},
             ],
         )
         .projection(doc! {"deletion_audit": 1})
@@ -68,6 +69,16 @@ async fn start_in_session(context: &Start<'_>, tx: &mut ClientSession) -> AppRes
         .session(&mut *tx)
         .await?
         .ok_or_else(|| AppError::OrgNotFound((*org).to_owned()))?;
+    // The marker write also fences financial admission on the org row. Keep
+    // departure checks in this transaction so a conflict rolls back the marker.
+    crate::services::billing::transfers::guard_owner_departure_in_session(db, tx, org).await?;
+    crate::services::billing::funding_links::revoke_in_session(
+        db,
+        tx,
+        doc! {"org_id": *org},
+        "organization_deleted",
+    )
+    .await?;
     match previous.get("deletion_audit") {
         None | Some(Bson::Null) => {
             security_effect_service::enqueue_in_session(db, tx, std::slice::from_ref(intent))

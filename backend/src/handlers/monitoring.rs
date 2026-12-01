@@ -88,7 +88,7 @@ async fn admit_check(
     }
     state
         .cluster_slot_manager
-        .acquire("monitoring-check", &access.service_id, 1)
+        .acquire_exclusive("monitoring-check", &access.service_id)
         .await?
         .ok_or(AppError::RateLimitedWithRetry { retry_after: 1 })
 }
@@ -305,6 +305,7 @@ mod tests {
             .db
             .collection::<OrgMembership>(MEMBERSHIPS)
             .insert_one(OrgMembership {
+                eligibility_revision: 0,
                 id: Uuid::new_v4().to_string(),
                 org_user_id: org,
                 member_user_id: auth.user_id.to_string(),

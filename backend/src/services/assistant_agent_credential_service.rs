@@ -44,6 +44,7 @@ pub enum KeyAuthority {
         AgentGrants,
         crate::models::agent_operation_scope::OperationScopes,
         String,
+        crate::models::org_membership::MemberUse,
     ),
 }
 
@@ -57,13 +58,26 @@ impl KeyAuthority {
     }
 
     pub fn for_agent(agent: &AssistantAgent) -> Self {
+        Self::for_member(agent, 0)
+    }
+
+    fn for_member(agent: &AssistantAgent, eligibility_revision: i64) -> Self {
         match agent.kind {
             AgentKind::Nyxbot => Self::Orchestrator,
             AgentKind::Specialist => Self::Subagent(
                 agent.grants.clone(),
                 agent.operation_scopes.clone(),
                 agent.user_id.clone(),
+                agent.member_use(eligibility_revision),
             ),
+        }
+    }
+
+    pub(crate) fn member_use(&self) -> crate::models::org_membership::MemberUse {
+        match self {
+            Self::Subagent(_, _, _, revision) => *revision,
+            Self::Collaboration(inner, _) => inner.member_use(),
+            _ => Default::default(),
         }
     }
 
@@ -103,7 +117,7 @@ impl KeyAuthority {
                 "allow_auto_connected_services": true,
                 "scopes": format!("{ASSISTANT_SCOPES} {ASSISTANT_ACCOUNT_SCOPE}"),
             },
-            Self::Subagent(grants, scopes, owner) => doc! {
+            Self::Subagent(grants, scopes, owner, _) => doc! {
                 "assistant_agent_owner_id": owner,
                 "assistant_operation_scopes": bson::to_bson(scopes).expect("operation scope serialization"),
                 "allow_all_services": false,
@@ -152,7 +166,18 @@ pub async fn authority_in_session(
     conversation: &AssistantConversation,
     session: &mut ClientSession,
 ) -> AppResult<KeyAuthority> {
-    Box::pin(authority_with_access(db, conversation, session, None)).await
+    let current = Box::pin(authority_with_access(
+        db,
+        conversation,
+        session,
+        None,
+        false,
+    ))
+    .await?;
+    if current.member_use() != conversation.member_use {
+        return Err(AppError::Forbidden("Specialist use access changed".into()));
+    }
+    Ok(current)
 }
 
 pub(crate) async fn authority_with_access(
@@ -160,6 +185,7 @@ pub(crate) async fn authority_with_access(
     conversation: &AssistantConversation,
     session: &mut ClientSession,
     snapshot: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
+    turn_admission: bool,
 ) -> AppResult<KeyAuthority> {
     if !conversation.credential_api_key_id.is_empty() {
         require_ordinary_key(
@@ -229,7 +255,7 @@ pub(crate) async fn authority_with_access(
     }
     if agent.user_id != conversation.user_id && conversation.group_id.is_some() {
         let access = match snapshot {
-            Some(access) if access.matches(&conversation.user_id, &agent.user_id) => access.clone(),
+            Some(access) if access.permits_agent(&conversation.user_id, &agent) => access.clone(),
             Some(_) => return Err(super::org_group_service::missing()),
             None => super::org_agent_service::resolve_key_access(
                 db,
@@ -254,7 +280,7 @@ pub(crate) async fn authority_with_access(
             }
         }
     } else if let Some(access) = snapshot {
-        if !access.matches(&conversation.user_id, &agent.user_id) {
+        if !access.permits_agent(&conversation.user_id, &agent) {
             return Err(super::org_group_service::missing());
         }
     } else {
@@ -300,12 +326,20 @@ pub(crate) async fn authority_with_access(
     // rotated key never carries authority the agent no longer has.
     let mut live = filter;
     live.insert("destroyed_at", bson::Bson::Null);
-    let agent = agents
-        .find_one_and_update(live, doc! {"$inc": {"thread_fence": 1}})
-        .return_document(mongodb::options::ReturnDocument::After)
-        .session(&mut *session)
-        .await?
-        .ok_or_else(destroyed)?;
+    let member_admission = turn_admission
+        && super::org_agent_service::ordinary_member_org(conversation).is_some()
+        && !snapshot.is_some_and(|access| access.channel().is_some() || access.shared().is_some());
+    let agent = if member_admission {
+        // Existing keys contend on their own key row with a destroy or grant change.
+        // Admission fences a replacement key on the specialist before commit.
+        agent
+    } else {
+        agents
+            .find_one_and_update(live, doc! {"$inc": {"thread_fence": 1}})
+            .session(&mut *session)
+            .await?
+            .ok_or_else(destroyed)?
+    };
     if let Some(shared) = snapshot.and_then(|a| a.shared()) {
         let mut grants = agent.grants.clone();
         grants.account_read = false;
@@ -335,7 +369,31 @@ pub(crate) async fn authority_with_access(
             agent.user_id.clone(),
         ));
     }
-    Ok(KeyAuthority::for_agent(&agent))
+    let eligibility_revision = if let Some(channel) = snapshot.and_then(|s| s.channel()) {
+        channel.execution().member_use.eligibility_revision
+    } else if agent.user_id != conversation.user_id {
+        let rights = Box::pin(super::org_agent_service::member_rights_in_session(
+            db,
+            session,
+            &conversation.user_id,
+            &agent,
+            if turn_admission {
+                super::org_agent_service::MemberFence::Member
+            } else {
+                super::org_agent_service::MemberFence::MemberAndOrg
+            },
+        ))
+        .await?;
+        if !rights.can_use {
+            return Err(AppError::Forbidden(
+                "Specialist use access is required".into(),
+            ));
+        }
+        rights.eligibility_revision
+    } else {
+        0
+    };
+    Ok(KeyAuthority::for_member(&agent, eligibility_revision))
 }
 
 // MCP x-api-key initialization/tools/call require REST proxy scope. `proxy`
@@ -1628,6 +1686,18 @@ mod tests {
                 "turn_id": &turn.turn_id, "credential_id": &old.api_key_id, "window_key": Uuid::new_v4().to_string()
             }}},
         ).await.unwrap();
+        let mut pending = db.client().start_session().await.unwrap();
+        pending.start_transaction().await.unwrap();
+        assert!(matches!(
+            Box::pin(crate::services::assistant_acknowledgement_service::fence(
+                db,
+                in_flight.assistant_chat.as_deref().unwrap(),
+                &mut pending,
+            ))
+            .await,
+            Err(AppError::AssistantTurnRequired)
+        ));
+        pending.abort_transaction().await.unwrap();
         let tool_request = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
         assert_eq!(
             thread_mcp(&state, &old.raw_key, tool_request)
@@ -1651,6 +1721,7 @@ mod tests {
             &input,
             &state.encryption_keys,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -1660,6 +1731,18 @@ mod tests {
         let committed = engine::get(db, &owner, &row.id).await.unwrap();
         assert!(committed.stopped_window.is_none());
         assert!(committed.credential_version_floor() > in_flight.thread_key_version());
+        let mut session = db.client().start_session().await.unwrap();
+        session.start_transaction().await.unwrap();
+        assert!(matches!(
+            Box::pin(crate::services::assistant_acknowledgement_service::fence(
+                db,
+                in_flight.assistant_chat.as_deref().unwrap(),
+                &mut session
+            ))
+            .await,
+            Err(AppError::Unauthorized(_))
+        ));
+        session.abort_transaction().await.unwrap();
         assert!(matches!(
             Box::pin(crate::handlers::mcp::get_mcp_config(
                 axum::extract::State(state.clone()),
@@ -1737,6 +1820,7 @@ mod tests {
             &start,
             &state.encryption_keys,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -1803,6 +1887,7 @@ mod tests {
             &owner,
             &start,
             &state.encryption_keys,
+            None,
             None,
         ))
         .await

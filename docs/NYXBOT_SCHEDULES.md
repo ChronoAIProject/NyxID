@@ -28,7 +28,7 @@ bots or billing.
 
 - **Triggers:** `backend/src/models/trigger.rs`,
   `backend/src/services/trigger_service.rs`, `backend/src/handlers/` trigger
-  routes, CLAUDE.md "Connection Webhooks and Triggers". Today a trigger is an
+  routes, `AGENTS.md` Critical Rule 14 "Connection Webhooks and Triggers". Today a trigger is an
   inbound webhook (token or HMAC verified) delivered to a webhook URL, a device
   agent conversation, or a notification.
 - **NyxBot event turns:**
@@ -145,6 +145,41 @@ And a new **delivery**:
   dedup claims and payload limits. Event payloads are never persisted beyond
   what the turn transcript naturally stores (existing ADR-013 rules).
 
+#### Context across scheduled runs
+
+Use `new` for a recurring report that reads its sources afresh, such as a daily
+inbox digest. Each occurrence gets its own conversation, transcript, checkpoint
+and live session. Its first request contains the current instructions, agent
+memory notes and this run's input. It contains no previous run's recap.
+A retry or continuation of that same occurrence keeps its assigned thread.
+
+Use `dedicated` when the next run needs to build on the last one. While the
+session binding is valid, NyxID sends the saved conversation ID and the new
+input. NyxAgent resumes the session with earlier exchanges already in context.
+The transcript grows, and the input used for inference can grow with it. NyxID
+sets no schedule-specific compaction threshold or periodic reset. NyxAgent
+manages compaction within the live session.
+
+A lost session, changed stable instructions (including the specialist's role),
+model or credential change, Stop, or a failure that discards the session starts
+a fresh session on the same thread. NyxID supplies current instructions and a
+bounded recap of that thread. For the owner this includes the latest checkpoint
+(goal, action outcomes and output excerpt), earlier owner requests, recent
+messages and attachment references. The checkpoint and recap together use at
+most 16 KiB. Current agent memory notes accompany the first request of each
+owner turn and fresh-session recovery. Editing memory alone keeps an established
+instruction binding. **Reset context** on an idle thread clears the live session
+and checkpoint. The next run skips the recap. Its transcript and agent memory
+notes remain available. [Working context and recovery](chat/08-nyxagent-engine.md#turn-diagnostics-and-context-continuity)
+
+Open **Working context** in the conversation to see how many characters NyxID
+has contributed to the current session through the last settled turn. The count
+includes initial instructions (and any recovery recap) once and the text inputs
+sent on accepted requests. It excludes image data, generated replies, internal
+tool results and the effects of upstream compaction. Billing uses measured
+tokens. An unbound session shows zero. A session whose earlier inputs were
+never counted shows an unavailable length.
+
 ### Notification result delivery
 
 `deliver_to: {"type":"notification"}` selects **mobile push (FCM/APNs)**.
@@ -183,6 +218,11 @@ configuration are reread each time. Retries read the original reply and never
 execute the task again. A transport error, timeout or uncertain crash does not
 authorize retry. Expiry/exhaustion is a visible actionable failure. Delivery waits
 retain ordinary overlap behavior; they do not clear live executions.
+
+When Skip suppresses an occurrence, run history can include `blocking_run_id`
+for the run that occupied the same automation at the overlap check. In
+Automations, open that run to see its current status and any available
+thread or Cancel action. A legacy skip can have no recorded blocking run.
 
 Fields are additive and old unclaimed rows can use this settlement. Legacy
 claimed sends remain non-replayable and receive an uncertainty notice on new
@@ -224,6 +264,23 @@ enabling the flag; old servers reject the additive notification settings.
   (started, completed, failed, skipped with reason), thread ID and duration. It
   is metadata only, bounded per trigger and TTL-expired (e.g. 90 days).
 
+### Export a week of completed work
+
+`nyxid billing work-export --from 2026-11-16T00:00:00Z` writes a JSON array
+to standard output. An optional `--to` sets an earlier exclusive end. The
+default end is seven days after the start. The first-party account owner reads
+`GET /api/v1/billing/work-export?from=…&to=…` with the same window.
+
+Each row has a terminal date, specialist agent ID when known, source
+(`chat` or `schedule`), work ID and success flag. The export deduplicates
+settled turn copies, omits automation child turns and counts a scheduled run
+once at completion. Skipped and failed runs have `success: false`. A stored
+execution outcome takes precedence over later notification delivery. Only
+retained metadata is available. The endpoint returns 500 rows per page in
+source and ID order. When `has_more` is true, pass the last row's `source` and
+`id` as `after_source` and `after_id`. The CLI reads every page. Message text,
+instructions, tool arguments and delivery content stay out of the export.
+
 ### S5. NyxBot sets it up (a breeze)
 
 - **Tools (NyxBot-only team tools):**
@@ -234,7 +291,12 @@ enabling the flag; old servers reject the additive notification settings.
     plain words ("every weekday at 8:00 Singapore time, starting tomorrow").
   - `nyxid__list_schedules`, `nyxid__update_schedule` (including pause and
     resume) and `nyxid__delete_schedule`. Listing and updating also expose
-    assistant webhook automations and their confirmation policy.
+    assistant webhook automations and their confirmation policy. The list returns
+    full records newest first, 20 per page by default (1–50). Use `enabled` or
+    `agent_id` to filter. If a page has a `ref`, concatenate its `content` with
+    each part from `nyxid__read_tool_result(ref, part=next_part)` in the same
+    turn. Pass the assembled page's `next_cursor` as `cursor` with the same
+    filters until `next_cursor` is null.
   - `nyxid__run_schedule_now`: run once now, to test.
 - **Webhook triggers to agents.** Creating one needs its inbound secret shown
   exactly once. Secrets never pass through chat, so NyxBot hands out a
@@ -265,7 +327,7 @@ enabling the flag; old servers reject the additive notification settings.
 - **Run history per trigger,** linking to the thread of each run.
 - **Agent pages** show that agent's schedules.
 - **Owner-only.** Human routes for creating, editing and deleting from the web;
-  agent keys keep today's trigger API rules (CLAUDE.md).
+  agent keys keep today's trigger API rules (`AGENTS.md` Critical Rule 14).
 
 ### S7. Performance (applies to everything here, and is measured)
 
@@ -299,8 +361,8 @@ assume, that schedules and triggers do not slow NyxID or NyxBot down:
   resume, and each run's outcome. No instruction text or payloads in audit or
   logs.
 - **Errors.** Reuse the trigger error block (11600–11606). Add codes there, or
-  in a new reserved block, and update CLAUDE.md's table.
-- **Docs.** Update CLAUDE.md (Triggers rule, NyxAgent paragraph, key routes),
+  in a new reserved block, and update the error-code table in `AGENTS.md` (Critical Rule 3).
+- **Docs.** Update `AGENTS.md` (Triggers rule, NyxAgent paragraph, key routes),
   `docs/chat/09-nyxbot-orchestrator.md`, and this document.
 
 ## Acceptance
@@ -383,9 +445,11 @@ The list retains one denormalized last-outcome snapshot on each trigger so it
 needs no per-row history queries; that status snapshot lasts until a later run
 or trigger deletion. The paged run-history collection itself has the 90-day TTL.
 
-Each replica ticks once per second, selects at most 100 jobs, and processes at
-most 16 concurrently. Work discovery is one covered index query over `at` and
-`_id`. A CAS moves the job 30 seconds forward and assigns a random fence. Schedule
+Each replica ticks once per second and processes up to 16 jobs concurrently.
+One MongoDB aggregation selects up to 100 ordinary jobs by `at` and up to 32
+group-task jobs by `group_task_at`. Each queue selects its oldest due jobs first,
+with `_id` breaking ties. Workers predating group tasks discover only jobs with
+`at`. A CAS moves the job 30 seconds forward and assigns a random fence. Schedule
 advancement, the UUID-v5 occurrence row and its work item commit together. Turn
 admission validates the current fence, authored trigger revision, owner, overlap
 and run budget inside `begin_turn`'s existing transaction. Run and conversation
@@ -428,14 +492,14 @@ contains prompts, payloads or upstream error prose. The complete answer lives in
 the assistant transcript.
 `deliver_to` is `{"type":"thread"}`, `{"type":"notification"}` (push only), or
 `{"type":"chat","chat_id":"..."}`. Chat access is checked both at configuration
-and delivery, through the existing post-to-chat path. Long replies respect the
-destination platform limit and explicitly say they were shortened, with a full
-thread link. Push has a concise preview and thread ID.
+and delivery, through the existing post-to-chat path. Replies longer than one
+platform message are split under the shared 64-part rule in
+[Full saved reply delivery](TELEGRAM_NEW.md#full-saved-reply-delivery). Push has a concise preview and thread ID.
 A run whose saved `deliver_to` targets a chat receives that platform’s one-message
 length guidance in turn-only context, including confirmation continuations and
 specialist reports. Telegram prefers one 4,096-character message; an explicit
 request for long or complete output permits multiple parts. The delivery planner
-keeps all content and splits longer replies. Thread-only runs receive no channel
+splits longer replies under the same 64-part rule. Thread-only runs receive no channel
 length guidance. `list_channel_chats` supplies the same per-destination guidance
 for explicit `post_to_chat` calls.
 
@@ -544,7 +608,7 @@ Webhook setup links are `/assistant/automations?setup=<watch-id>`. The owner-aut
 an owned, pending, unexpired, unused watch. Creation validates and consumes the
 watch in the trigger-insert transaction, so concurrent submissions cannot reuse
 it. No instruction or label enters the URL. The Triggers developer page remains
-available for inbound secrets and replay; Automations sits next to Assistant.
+available for inbound secrets and replay.
 
 ## Performance measurements
 
@@ -577,13 +641,14 @@ it excludes HTTP socket/TLS and authentication middleware overhead:
 | Confirmation decision → completed continuation | 177.912 ms | persisted owner decision, scheduler tick, fake NyxAgent |
 | Three-day outage, five-minute cadence | 85.262 ms | 864 missed occurrences; one execution, one summary, one summary audit |
 
-The 27 scheduler tests passed in 64.28 seconds; the five cron-computation tests
-passed in 0.73 seconds. The scheduler suite includes admission-deadline and
-failure-notification regressions in addition to these measurements.
+Historical record (2026-10-15 run): 27 scheduler tests passed in 64.28 seconds
+and five cron-computation tests in 0.73 seconds. The scheduler suite includes admission-deadline and failure-notification regressions
+in addition to these measurements.
 
-The explain test asserts `PROJECTION_COVERED → IXSCAN`, index
-`trigger_work_due {at:1,_id:1}`, `totalDocsExamined = 0`, and
-`totalKeysExamined = 1` for the one-due fixture. Discovery never scans trigger
+The explain test runs the discovery pipeline with one job due in each queue.
+The ordinary branch uses `trigger_work_due {at:1,_id:1}` and the group-task
+branch uses `trigger_group_task_due {group_task_at:1,_id:1}`. Each branch
+examines one index key and zero documents. Discovery never scans trigger
 records. The mutating CAS fetches the selected job by `_id`; a write itself
 cannot be a covered read. Idle ticks issue exactly one query. Active work costs
 a bounded set of queries/transaction writes per due occurrence, independent of
@@ -763,6 +828,109 @@ children continue draining. Before downgrading, disable everywhere, drain or
 cancel enrolled runs, and require no nonterminal runs, bound queued events,
 active children, pending receipts, group followers, cards or async watches in the
 diagnostic. Observation cannot discover writers predating the observation protocol. A disabled option alone does not make a downgrade safe.
+
+### One-time deadline for a personal group task
+
+The owner opens **Group tasks** in a personal group, chooses **Create group
+task**, assigns the work to owned specialists, chooses a different group member
+to review it, and supplies the deliverables, completion criteria and deadline.
+NyxBot can review when it belongs to the group. The owner's NyxBot coordinates
+the deadline check. The group UI displays dates in the task's recorded time
+zone. A date in an ordinary chat message schedules nothing.
+
+The owner can also explicitly request a reviewed deadline task in the personal
+group chat. A live owned group agent answers through the normal message routing
+and uses `nyxid__propose_group_task` when the request supplies the complete
+deliverables, completion criteria, named assignees, a different reviewer and an
+unambiguous deadline with its IANA timezone. The agent resolves current owned
+group member IDs and asks narrowly in chat for genuinely missing or ambiguous
+details; it never guesses people, permissions or ambiguous wall-clock times.
+The model's ordinary reply cannot create an executable proposal.
+
+The typed proposal is persisted on the original first-party owner message and
+shown directly in the same transcript with all assignee/reviewer names, the
+complete deliverables and criteria, and the absolute deadline in its zone.
+**Approve and start** and **Dismiss** are immediately visible. The proposal's
+UUID is derived from the owner, group and source message; all responders and
+retries share that identity. Its contract is immutable: equal proposals return
+the stored one, and changed input conflicts. Admission captures the exact
+first-party human message supplied to that agent turn. Shared/org agents,
+other groups, agent posts, service keys, events and arbitrary transcript text
+cannot supply this authority. Current turn/key/role/group membership checks run
+again when the native tool writes the proposal. A plain date or timer mention
+does not enroll work.
+
+Only the authenticated first-party human owner can decide through
+`POST /api/v1/assistant/nyxagent/groups/{id}/task-proposals/{source}/decision`,
+with the exact `proposal_id`, `intent_digest` and `action` (`approve` or
+`dismiss`). Approval revalidates the personal group, live owned agents, their
+current group membership, distinct roles and future deadline, then commits the
+decision, task, announcement and scheduler jobs together using the same task
+creation transaction as the form. Retries and concurrent decisions cannot
+create a second task. The turn that proposed it may have settled; no active
+model is needed to approve or start the scheduled work. Before approval and
+after dismissal there is no task, deadline job or task-assignment turn. A
+dismissed proposal cannot be approved later. A stale proposal remains visible
+but approval fails without effects; the owner can dismiss it and request a new
+proposal. Proposals survive reload and inherit the source transcript's group
+deletion and account erasure. Audits contain IDs and decision status only.
+
+The task ID links the original group announcement, individual deliveries,
+review and deadline. Each assignee has an explicit receipt slot. A regular
+reply leaves that slot open even if the reply says the work is complete.
+Submitting the last required receipt schedules the independent reviewer, with
+the receipts in assignment order. Review is bound to this set and this turn.
+Approval records a group-visible integrated result or its exact group receipt reference. The reviewer's
+turn receives the complete delivery texts as untrusted group context. A change request routes the
+reviewer's feedback to the assignees for one further round. A further change
+request leaves the task stalled for the owner. None of these handoffs requires
+an `@mention`.
+
+Task creation and scheduler work commit together. The deadline can fall beyond
+the one-hour coordinator continuation window. A deadline job checks this one
+task when due. While the task is open it can admit one turn in the owner's
+NyxBot thread, consuming one Automation occurrence from the owner's budget.
+The coordinator receives the deadline, receipt IDs, outstanding assignees and
+approval state. Group-authored content stays in the group. The first claim of
+an overdue deadline starts a 15-minute window for busy-thread or pool retries.
+That window survives worker replacement. The stored outcome distinguishes
+admission, an exhausted budget and an unavailable coordinator. A completed or cancelled task has no pending deadline
+wake. Editing the deadline replaces the pending job and fences workers that
+claimed the old date. A worker restart preserves pending work; the transaction
+that admits a turn consumes its job so another worker cannot repeat it.
+Reviews and rework use the owner's per-request and hourly group handoff
+limits. A task supports up to seven assignees, one independent reviewer and
+one revision round. Each admitted turn uses normal model billing. A personal
+group can have up to 12 open tasks. Closed tasks remain available for 90 days.
+Owners can close a task manually. The visible outcome distinguishes owner
+completion from approval of the submitted work. Task-specific handoffs and the deadline check
+operate with `AUTOMATION_CONTINUATION_V2_ENABLED=false`.
+
+The first-party human API is `/api/v1/assistant/nyxagent/groups/{id}/tasks`.
+`POST` takes a client-generated UUID `request_id`, `assignee_agent_ids`,
+`reviewer_agent_id`, `deliverables`, `completion_criteria`, `due_at` (an
+absolute timestamp) and `timezone` (an IANA name). Retrying the same contract
+with the same request ID returns its task; reusing it with different input
+returns a conflict. `GET` lists open tasks and recent history. On
+`/{task_id}`, `GET` returns the current state and message references, and
+`PATCH` changes the deadline or applies one owner action, `cancel` or
+`complete`. The receipt tool requires the exact admitted agent turn, key,
+role and group. Task creation, transitions, handoffs and wake outcomes have
+metadata-only audit events. Group deletion removes the task and queued work.
+
+Receipt calls are immutable within their initiating turn. An exact retry returns
+the committed group message ID, including after approval closes the task or a
+change request clears its working bindings. Changing the action, text or ordered
+delivery IDs conflicts; a later turn cannot reuse the earlier turn's receipt.
+Every retry requires the same live, unstopped bound agent turn in the owner's
+account and its credential, the agent's current group membership and its exact
+role. A completed receipt creates
+one group message, transition and transition audit. Its task-local replay
+metadata contains IDs and a request digest only; it shares the task's deletion
+and expiry and is excluded from public task responses and account export.
+The native receipt tool is discoverable through MCP list and search only for
+the bound assignment/review turn or that still-live turn's committed retry.
+Direct calls and `nyx__call_tool` apply the same receipt authority checks.
 
 ### Verify a scheduled group run
 

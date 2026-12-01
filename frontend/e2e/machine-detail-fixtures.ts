@@ -11,7 +11,8 @@ import {
   remoteMachinePlatformFixture,
 } from "../src/test/remote-machine-fixture";
 import { billingWallet } from "../src/test/billing-fixture";
-import { assistantAgentListSchema } from "../src/schemas/assistant-nyxagent";
+import type { z } from "zod";
+import type { assistantAgentListSchema } from "../src/schemas/assistant-nyxagent";
 import type { ApiKey } from "../src/types/api";
 
 export const machineId = "11111111-1111-4111-8111-111111111111";
@@ -32,6 +33,7 @@ export const agent = {
   owner_id: "test-user",
   owner_kind: "person",
   kind: "specialist",
+  created_by: "user",
   status: "idle",
   can_maintain: true,
   services: ["preserved-service"],
@@ -41,7 +43,7 @@ export const agent = {
   guest_access: { "preserved-service": "read" },
   created_at: createdAt,
   last_active_at: createdAt,
-};
+} satisfies z.input<typeof assistantAgentListSchema>["agents"][number];
 
 export const sourceKey: ApiKey = {
   id: "parent-key",
@@ -164,6 +166,20 @@ export async function installMachineMock(
   page: Page,
   options: Partial<MachineMock> = {},
 ) {
+  // Keep unrelated Assistant fixtures while exercising the real access clients.
+  await page.addInitScript(() => {
+    type Handler = (request: { endpoint: string; init: RequestInit }) => Response | Promise<Response | undefined> | undefined;
+    let handler: Handler | undefined;
+    Object.defineProperty(globalThis, "__nyxidAssistantHttpMock", {
+      configurable: true,
+      get: () => (request: Parameters<Handler>[0]) =>
+        /^\/assistant\/nyxagent\/agents(?:\/|\?|$)/.test(request.endpoint) ||
+        /^\/assistant\/nyxagent\/conversations\/[^/]+(?:\?[^#]*\bcard=|\/acknowledgements\/)/.test(request.endpoint)
+          ? undefined
+          : handler?.(request),
+      set: (next: Handler) => { handler = next; },
+    });
+  });
   const state: MachineMock = {
     machine: {
       ...remoteMachineFixture,
@@ -214,7 +230,7 @@ export async function installMachineMock(
   await page.route("**/*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
-    const local = url.origin === "http://localhost:4628";
+    const local = url.origin === "http://localhost:4611";
     if (!local) return route.abort("blockedbyclient");
     const api = url.pathname.startsWith("/api/");
     if (!api) {
@@ -309,6 +325,8 @@ export async function installMachineMock(
         nodes: state.machine.resource_state === "deleted" ? [] : [node()],
       };
     else if (path === `/nodes/${machineId}`) body = node();
+    else if (path === `/machines/${machineId}/activity`)
+      body = { machine_name: state.machine.name, entries: [], agents: [], next_cursor: null };
     else if (path === `/remote-machines/${machineId}/usage`)
       body = {
         available: false,
@@ -339,7 +357,7 @@ export async function installMachineMock(
     else if (path === "/machine-confirmations")
       body = { confirmations: [], next_cursor: null };
     else if (path === "/assistant/nyxagent/agents")
-      body = assistantAgentListSchema.parse({
+      body = {
         limits: {
           skip_destructive_confirmation: false,
           max_live_subagents: 2,
@@ -357,7 +375,7 @@ export async function installMachineMock(
               },
             ]
           : [],
-      });
+      } satisfies z.input<typeof assistantAgentListSchema>;
     else if (path === `/assistant/nyxagent/agents/${agent.id}`)
       body = {
         agent: {
@@ -388,7 +406,7 @@ export async function installMachineMock(
                 computer: true,
                 developer_browser: true,
               },
-              saved_login_ids: ["saved-login-preserve"],
+              saved_login_ids: ["agent-login-preserve"],
             },
           ]
         : [];

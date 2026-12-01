@@ -15,7 +15,7 @@ const outline: SkillTemplateOutline = {
 
 describe("SkillTemplateCard", () => {
   it("renders the outline as written, with step tags and Needs and produces", () => {
-    render(<SkillTemplateCard name="text-a-customer" version="1.2" kind="skill" outline={outline} onStart={vi.fn()} onDismiss={vi.fn()} />);
+    render(<SkillTemplateCard name="text-a-customer" version="1.2" outline={outline} onStart={vi.fn()} onDismiss={vi.fn()} />);
     expect(screen.getByText("I send one text message. Then I check delivery.")).toBeInTheDocument();
     expect(screen.getByText("It is not for marketing blasts.")).toBeInTheDocument();
     const steps = screen.getByRole("list", { name: "Steps" });
@@ -29,8 +29,7 @@ describe("SkillTemplateCard", () => {
   it("starts or dismisses from the card, and attaches first when needed", () => {
     const onStart = vi.fn();
     const onDismiss = vi.fn();
-    render(<SkillTemplateCard name="front-desk" version="1.0" kind="skillset" members={["a", "b"]} outline={outline} needsAttach onStart={onStart} onDismiss={onDismiss} />);
-    expect(screen.getByText("Skillset · 2 skills")).toBeInTheDocument();
+    render(<SkillTemplateCard name="front-desk" version="1.0" outline={outline} needsAttach onStart={onStart} onDismiss={onDismiss} />);
     fireEvent.click(screen.getByRole("button", { name: "Add & start" }));
     fireEvent.click(screen.getByRole("button", { name: "Not now" }));
     expect(onStart).toHaveBeenCalledOnce();
@@ -38,7 +37,7 @@ describe("SkillTemplateCard", () => {
   });
 
   it("cannot start a skill without an outline", () => {
-    render(<SkillTemplateCard name="legacy" version="1.0" kind="skill" outline={null} onStart={vi.fn()} />);
+    render(<SkillTemplateCard name="legacy" version="1.0" outline={null} onStart={vi.fn()} />);
     expect(screen.getByText(/has no NYX template outline/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
   });
@@ -50,19 +49,19 @@ describe("SkillTemplateCard", () => {
     [{ kind: "platform", name: "Platform Skills", service: "cma", system_skill: true }, "By Platform Skills", "System skill for cma"],
     [{ kind: "agent", name: "NyxBot", agent: { id: "nyxbot", name: "NyxBot", kind: "nyxbot" } }, "Drafted by NyxBot", null],
   ] as const)("shows who wrote the skill (%o)", (author, line, badge) => {
-    render(<SkillTemplateCard name="s" version="1.0" kind="skill" outline={outline} author={author} />);
+    render(<SkillTemplateCard name="s" version="1.0" outline={outline} author={author} />);
     expect(screen.getByText(line)).toBeInTheDocument();
     if (badge) expect(screen.getByText(badge)).toBeInTheDocument();
     else expect(screen.queryByText(/System skill/)).not.toBeInTheDocument();
   });
 
   it("shows no author line without an author", () => {
-    render(<SkillTemplateCard name="s" version="1.0" kind="skill" outline={outline} />);
+    render(<SkillTemplateCard name="s" version="1.0" outline={outline} />);
     expect(screen.queryByText(/^By |^Drafted by /)).not.toBeInTheDocument();
   });
 
   it("replaces the buttons once started", () => {
-    render(<SkillTemplateCard name="text-a-customer" version="1.2" kind="skill" outline={outline} started onStart={vi.fn()} />);
+    render(<SkillTemplateCard name="text-a-customer" version="1.2" outline={outline} started onStart={vi.fn()} />);
     expect(screen.getByRole("status")).toHaveTextContent("Started. Progress continues below.");
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
@@ -160,7 +159,6 @@ describe("SkillTemplateCard states", () => {
       <SkillTemplateCard
         name={HOSTILE}
         version="1.0"
-        kind="skill"
         reason={HOSTILE}
         outline={{ overview: HOSTILE, steps: [{ id: "s", title: HOSTILE, text: HOSTILE }], needs: HOSTILE, produces: HOSTILE }}
         onStart={vi.fn()}

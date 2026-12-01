@@ -19,10 +19,12 @@ import {
 } from "@/components/ui/table";
 import { PageHeader } from "@/components/shared/page-header";
 import { formatRelativeTime } from "@/lib/utils";
-import { useOrgs } from "@/hooks/use-orgs";
+import { Button } from "@/components/ui/button";
+import { useMembershipDecision, useOrgs, usePendingOrgInvitations } from "@/hooks/use-orgs";
 import { CreateOrgDialog } from "@/components/orgs/create-org-dialog";
 import { OrgAvatar } from "@/components/orgs/org-avatar";
 import { RoleBadge } from "@/components/orgs/role-badge";
+import { IncomingOwnershipTransfers } from "@/components/shared/incoming-ownership-transfers";
 
 function OrgsLoading() {
   useUiTranslation();
@@ -52,6 +54,8 @@ function OrgsEmptyState({ onCreate }: { readonly onCreate: () => void }) {
 export function OrgsPage() {
   useUiTranslation();
   const { data: orgs, isLoading, error, refetch } = useOrgs();
+  const invitations = usePendingOrgInvitations();
+  const decision = useMembershipDecision();
   const [createOpen, setCreateOpen] = useState(false);
   const [viewMode, setViewMode] = useViewMode("orgs");
   const navigate = useNavigate();
@@ -68,6 +72,22 @@ export function OrgsPage() {
           </div>
         }
       />
+
+      {invitations.error && <ErrorBanner message={invitations.error.message} onRetry={invitations.refetch} />}
+      {invitations.data && invitations.data.length > 0 && (
+        <section className="space-y-3">
+          <h2 className="type-card-title">{translateUi("Pending invitations")}</h2>
+          {invitations.data.map((invite) => (
+            <div key={invite.id} className="flex flex-wrap items-center gap-3 rounded-lg border p-3">
+              <span>{invite.org_name || invite.org_id}</span>
+              <RoleBadge role={invite.role} />
+              <Button disabled={decision.isPending} onClick={() => decision.mutate({ kind: "accept", id: invite.id })}>{translateUi("Accept")}</Button>
+              <Button variant="outline" disabled={decision.isPending} onClick={() => decision.mutate({ kind: "decline", id: invite.id })}>{translateUi("Decline")}</Button>
+            </div>
+          ))}
+        </section>
+      )}
+      {decision.error && <p role="alert">{decision.error.message}</p>}
 
       {isLoading ? (
         <OrgsLoading />
@@ -179,6 +199,7 @@ export function OrgsPage() {
         </div>
       )}
 
+      <IncomingOwnershipTransfers />
       <CreateOrgDialog open={createOpen} onOpenChange={setCreateOpen} />
     </div>
   );

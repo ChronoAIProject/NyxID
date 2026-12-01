@@ -637,8 +637,8 @@ pub(crate) async fn stop_bound_turn(
     let watches =
         crate::services::async_service_operation::cancel_turn(&state.db, owner, conversation, turn)
             .await;
-    // A recovery stopped_window can block an ordinary watch's provider cancel
-    // call even though the drain retires it; see docs/SKILL_TEMPLATES.md.
+    // Provider cancellation and local retirement follow the Stop contract in
+    // docs/SKILL_TEMPLATES.md#stop-resume-and-retry.
     let drained =
         super::mcp_transport::async_operations::drain_cancellations(state, owner, conversation)
             .await;

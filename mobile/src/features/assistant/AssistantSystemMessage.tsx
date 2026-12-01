@@ -26,6 +26,8 @@ import {
 } from "./assistantEventNotices";
 import type { AssistantMessage } from "./assistantTypes";
 import { AssistantAttachmentView } from "./AssistantAttachmentView";
+import type { AgentIdentity } from "../../components/agentAvatarModel";
+import { NYXBOT_PLACEHOLDER } from "../../lib/avatars/ownNyxBot";
 
 function EventRow({
   notice,
@@ -149,6 +151,7 @@ export function AssistantSystemMessage({
   conversationId,
   onOpenAutomations,
   skillLines,
+  nyxbot = NYXBOT_PLACEHOLDER,
 }: {
   message: AssistantMessage;
   conversationId?: string;
@@ -158,6 +161,8 @@ export function AssistantSystemMessage({
    * admitted carries nothing else, so only these lines show.
    */
   skillLines?: readonly string[];
+  /** The person's own NyxBot, so its messages carry its chosen avatar. */
+  nyxbot?: AgentIdentity;
 }) {
   useAppLanguage();
   const { colors } = useTheme();
@@ -169,7 +174,7 @@ export function AssistantSystemMessage({
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           <AgentAvatar
-            agent={{ id: "nyxbot", name: "NyxBot", kind: "nyxbot" }}
+            agent={nyxbot}
             size="xs"
           />
           <Label muted style={{ fontSize: 10 }}>

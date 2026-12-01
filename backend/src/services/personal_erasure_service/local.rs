@@ -10,7 +10,7 @@ const PAGE: i64 = 32;
 
 /// Bump only when the local inventory gains coverage. `INVENTORY_VERSION` is
 /// the durable domain shape and intentionally remains unchanged for old jobs.
-pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 6;
+pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 7;
 
 pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     use crate::models as m;
@@ -40,6 +40,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner,"kind":"oauth_issuance","status":"complete",
             "reason":{"$in":["credential_installed","protocol_no_issuance"]},
             "capability_encrypted":{"$exists":false},"completion_basis":{"$exists":false}},
+        ),
+        (
+            m::channel_guest_setup::GuestSetup::COLLECTION_NAME,
+            doc! {"owner_id":owner},
         ),
         (m::channel_message::COLLECTION_NAME, doc! {"user_id":owner}),
         (
@@ -135,6 +139,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"approved_user_id":owner},
         ),
         (
+            m::ownership_transfer::PENDING_COLLECTION_NAME,
+            doc! {"$or":[{"actor_user_id":owner},{"previous_owner_user_id":owner},{"new_owner_user_id":owner}]},
+        ),
+        (
             m::oracle_session::COLLECTION_NAME,
             doc! {"owner_user_id":owner},
         ),
@@ -146,7 +154,7 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         // its org is retained, as are redeemed attribution/audit records.
         (
             m::org_invite::COLLECTION_NAME,
-            doc! {"created_by":owner,"redeemed_at":bson::Bson::Null},
+            doc! {"$or":[{"created_by":owner},{"targeted.issuer_id":owner},{"targeted.recipient.user_id":owner}],"redeemed_at":bson::Bson::Null},
         ),
         (
             m::assistant_group::REQUESTS_COLLECTION_NAME,
@@ -163,6 +171,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner,"$or":[{"event_kind":{"$ne":"sms_send"}},{"billing_finalized":true}]},
         ),
         (m::channel_adapter::CLAIMS, doc! {"user_id":owner}),
+        (
+            m::channel_meta::SESSIONS,
+            doc! {"$or":[{"owner_id":owner},{"actor_id":owner}]},
+        ),
         (m::channel_email::SUBSCRIPTIONS, doc! {"user_id":owner}),
         (m::channel_email::SENDS, doc! {"user_id":owner}),
         (m::channel_email::BATCHES, doc! {"user_id":owner}),
@@ -203,6 +215,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         ),
         (m::session::COLLECTION_NAME, doc! {"user_id":owner}),
         (m::session::MFA_CHALLENGES, doc! {"user_id":owner}),
+        (
+            m::mobile_social::MobileSocialDelivery::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
         (m::refresh_token::COLLECTION_NAME, doc! {"user_id":owner}),
         (m::api_key::COLLECTION_NAME, doc! {"user_id":owner}),
         (
@@ -237,7 +253,15 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             m::assistant_tool_result::COLLECTION_NAME,
             doc! {"$or":[{"user_id":owner},{"actor_id":owner}]},
         ),
+        (
+            m::zoho_lark_transfer::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
         (m::lark_base_write::COLLECTION_NAME, doc! {"user_id":owner}),
+        (
+            m::image_publication::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
         (
             m::lark_base_write_photo::COLLECTION_NAME,
             doc! {"user_id":owner},
@@ -401,6 +425,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner},
         ),
         (
+            m::assistant_group_task::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
+        (
             m::assistant_group_collaboration::READ_STATES,
             doc! {"user_id":owner},
         ),
@@ -496,6 +524,9 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     rows
 }
 
+// Transfer receipts require repair independently of additions to the base inventory.
+pub(crate) const EFFECTIVE_LOCAL_INVENTORY_REVISION: u32 = LOCAL_INVENTORY_REVISION + 1;
+
 /// Return the owner field paths used by the inventory filters. This is kept
 /// next to the filters so registry drift cannot silently change the orphan
 /// sweep or export owner selector.
@@ -538,10 +569,20 @@ pub(crate) fn inventory_owner_fields(
     }
 
     let mut fields = std::collections::BTreeMap::new();
-    for (collection, filter) in inventory(owner) {
+    let acl_filter = super::super::org_agent_service::member_list_filter(owner);
+    for (collection, filter) in inventory(owner).into_iter().chain([
+        (crate::models::assistant_agent::COLLECTION_NAME, acl_filter),
+        (
+            crate::models::service_approval_config::COLLECTION_NAME,
+            super::super::org_service_approvers::member_list_filter(owner),
+        ),
+    ]) {
         let mut row = std::collections::BTreeSet::new();
         collect(&bson::Bson::Document(filter), None, owner, &mut row);
-        fields.insert(collection, row);
+        fields
+            .entry(collection)
+            .or_insert_with(std::collections::BTreeSet::new)
+            .extend(row);
     }
     fields
 }
@@ -919,6 +960,22 @@ pub(super) async fn erase_page(
             )
             .await?;
         }
+        if collection == crate::models::channel_bot::COLLECTION_NAME {
+            // Meta control rows are keyed by bot and provider participant, so
+            // they cannot be found through the owner's user_id inventory.  A
+            // bot row is still present in this transaction; remove its
+            // participant identifiers before the parent is erased.
+            db.collection::<Document>(crate::models::coordination::EVENT_DEDUP_COLLECTION_NAME)
+                .delete_many(
+                    doc! {"namespace": "meta-inbox-inbound", "channel_bot_id": {"$in": &ids}},
+                )
+                .session(&mut tx)
+                .await?;
+            db.collection::<Document>(crate::services::channel_adapters::meta::CONTROLS)
+                .delete_many(doc! {"bot_id": {"$in": &ids}})
+                .session(&mut tx)
+                .await?;
+        }
         db.collection::<Document>(collection)
             .delete_many(doc! {"$and":[filter, {"_id":{"$in":ids}}]})
             .session(&mut tx)
@@ -1182,7 +1239,27 @@ pub(super) async fn pass(state: &crate::AppState, job: &PersonalErasureJob) -> A
     if !clear {
         return Ok(false);
     }
-    if redact_shared(&db, &job.user_id).await? {
+    if redact_page(
+        &db,
+        &job.user_id,
+        crate::models::service_approval_config::COLLECTION_NAME,
+        super::super::org_service_approvers::member_list_filter(&job.user_id),
+        super::super::org_service_approvers::prune_update(&job.user_id),
+    )
+    .await?
+    {
+        return Ok(false);
+    }
+    if redact_page(
+        &db,
+        &job.user_id,
+        crate::models::assistant_agent::COLLECTION_NAME,
+        super::super::org_agent_service::member_list_filter(&job.user_id),
+        super::super::org_agent_service::prune_member_update(&job.user_id),
+    )
+    .await?
+        || redact_shared(&db, &job.user_id).await?
+    {
         return Ok(false);
     }
     if super::super::collaboration_group_service::cleanup::erase_person(&db, &job.user_id).await? {
@@ -1425,7 +1502,8 @@ pub(super) async fn source(db: &Database, job: &PersonalErasureJob) -> AppResult
     let result:AppResult<bool>=async {
         if !remote_cleanup_clear(db,&job.user_id,&mut tx).await? {return Ok(false);}
         if db.collection::<Document>(provider::EFFECTS).find_one(doc! {"user_id":&job.user_id,"$or":[{"status":{"$ne":"complete"}},{"capability_encrypted":{"$exists":true}}]}).session(&mut tx).await?.is_some() {return Ok(false);}
-        for (collection,filter) in inventory(&job.user_id) {
+        let acl_filter = super::super::org_agent_service::member_list_filter(&job.user_id);
+        for (collection,filter) in inventory(&job.user_id).into_iter().chain([(crate::models::assistant_agent::COLLECTION_NAME, acl_filter)]) {
             if db.collection::<Document>(collection).find_one(filter).projection(doc! {"_id":1}).session(&mut tx).await?.is_some() {return Ok(false);}
         }
         for spec in super::super::personal_data_registry::ATTRIBUTIONS {
@@ -1444,6 +1522,19 @@ pub(super) async fn source(db: &Database, job: &PersonalErasureJob) -> AppResult
                 return Ok(false);
             }
         }
+        super::super::billing::transfers::guard_owner_departure_in_session(db,&mut tx,&job.user_id).await?;
+        let transfers=db.collection::<Document>(crate::models::billing_credit_transfer::COLLECTION_NAME);
+        let filter=doc! {"note":{"$ne":null},"$or":[{"actor_user_id":&job.user_id},{"source_owner_id":&job.user_id}]};
+        let mut cursor=transfers.find(filter.clone()).projection(doc! {"_id":1}).limit(PAGE).session(&mut tx).await?;
+        let rows:Vec<Document>=cursor.stream(&mut tx).try_collect().await?;
+        if !rows.is_empty() {
+            let ids=rows.into_iter().filter_map(|mut row|row.remove("_id")).collect::<Vec<_>>();
+            let mut filter=filter;
+            filter.insert("_id",doc! {"$in":ids});
+            transfers.update_many(filter,doc! {"$set":{"note":null}}).session(&mut tx).await?;
+            return Ok(false);
+        }
+
         db.collection::<Document>(USERS).delete_one(doc! {"_id":&job.user_id,"is_active":false,"platform_personal_deleting":true,"platform_personal_retirement_pending":{"$ne":true}}).session(&mut tx).await?;
         Ok(db.collection::<Document>(USERS).find_one(doc! {"_id":&job.user_id}).session(&mut tx).await?.is_none())
     }.await;

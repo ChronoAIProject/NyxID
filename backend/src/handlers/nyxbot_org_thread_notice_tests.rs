@@ -205,7 +205,11 @@ async fn callback(f: &Fixture, source: &str, reply: Value, headers: &HeaderMap) 
 async fn deliver(f: &Fixture, c: &Captured, text: &str) {
     platform_reply(f, text, 1).await;
     let (token, _) = thread_reply_headers(&f.state, &f.row, &c.source);
-    let reply = json!({"text":text,"metadata":null});
+    let reply = if c.live.is_some() {
+        json!({"text":text})
+    } else {
+        json!({"text":text,"metadata":{"text_format":"commonmark"}})
+    };
     assert_eq!(
         callback(f, &c.source, reply.clone(), &token).await,
         StatusCode::OK
@@ -260,6 +264,7 @@ async fn provision_guest(f: &mut Fixture) {
             service_ids: Some(vec![]),
             daily_credits: Some(crate::models::credits::Credits::from_whole(1)),
         },
+        None,
     )
     .await
     .unwrap();
@@ -375,6 +380,7 @@ async fn org_notice_2625_member_removal_and_disabled_guests_complete_reads_and_r
                     OWNER,
                     &f.row,
                     serde_json::from_value(json!({"enabled":false})).unwrap(),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -422,7 +428,7 @@ async fn org_notice_2625_member_removal_and_disabled_guests_complete_reads_and_r
 #[tokio::test]
 async fn org_notice_2625_changed_bytes_markup_and_image_refuse_before_dispatch() {
     Box::pin(async {
-        for mutation in ["whitespace","empty","markup","image"] {
+        for mutation in ["whitespace","empty","markup","image","formatted_markup"] {
             let f=Box::pin(Fixture::with_org("org_notice_mismatch",true)).await;
             notice_member(&f).await;
             configure_group(&f).await;
@@ -432,6 +438,7 @@ async fn org_notice_2625_changed_bytes_markup_and_image_refuse_before_dispatch()
             let reply=match mutation {
                 "whitespace"=>json!({"text":format!("{text} ")}),
                 "empty"=>json!({"text":""}),
+                "formatted_markup"=>json!({"text":text,"metadata":{"text_format":"commonmark","card":{}}}),
                 "markup"=>json!({"text":text,"metadata":{"reply_markup":{"inline_keyboard":[]}}}),
                 _=>json!({"text":text,"attachments":[{"kind":"image","source":{"type":"base64","data":"aGVsbG8="}}]}),
             };
@@ -490,7 +497,12 @@ async fn org_notice_2625_token_and_assigned_key_race_over_live_and_replayed_noti
         let (token, jti) = thread_reply_headers(&f.state, &f.row, &c.source);
         let (a, b) = tokio::join!(
             Box::pin(callback(&f, &c.source, json!({"text":live}), &token)),
-            Box::pin(callback(&f, &c.source, json!({"text":replay}), &key))
+            Box::pin(callback(
+                &f,
+                &c.source,
+                json!({"text":replay,"metadata":{"text_format":"commonmark"}}),
+                &key
+            ))
         );
         assert_ne!(a.is_success(), b.is_success(), "{a}, {b}");
         let uses = f
@@ -670,6 +682,18 @@ async fn org_notice_2625_bot_or_route_closed_reads_complete_empty_and_record_hea
                     .modified_count,
                 1
             );
+            // Closed transport must complete the original cursors even when the retained reply cannot open.
+            let changed = f
+                .state
+                .db
+                .collection::<bson::Document>(EVENTS)
+                .update_one(
+                    doc! {"channel_id":&f.row.id,"event_id":&c.source},
+                    doc! {"$set":{"response_reply.context_version":99}},
+                )
+                .await
+                .unwrap();
+            assert_eq!(changed.modified_count, 1);
             let empty = match first_read {
                 "snapshot" => snapshot(&f, &c.id).await,
                 "events" => closed_history(read_events(&f, &c, None).await, text)

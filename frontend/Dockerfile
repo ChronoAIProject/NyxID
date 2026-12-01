@@ -44,6 +44,9 @@ FROM nginxinc/nginx-unprivileged:1.27-alpine
 
 # Copy the built SPA
 COPY --from=builder /build/frontend/dist /usr/share/nginx/html
+COPY --from=builder /build/frontend/dist/public-routing-maps.conf /etc/nginx/public-routing-maps.conf
+COPY --from=builder /build/frontend/dist/public-routing.conf /etc/nginx/public-routing.conf
+
 COPY --from=builder /build/frontend/dist/legal-cache.conf /etc/nginx/legal-cache.conf
 
 # The renderer validates origin-only inputs and emits complete nginx 1.27
@@ -54,6 +57,8 @@ RUN apk add --no-cache python3 \
     && chown 101:101 /etc/nginx/nyxid/generated
 COPY frontend/nginx.conf.template /etc/nginx/nyxid/default.conf.template
 COPY frontend/scripts/render-nginx.py /etc/nginx/nyxid/render-nginx.py
+COPY frontend/scripts/frontend-readiness.py /etc/nginx/nyxid/frontend-readiness.py
+RUN python3 /etc/nginx/nyxid/frontend-readiness.py --inventory
 COPY --chmod=755 frontend/scripts/nginx-policy-entrypoint.sh /docker-entrypoint.d/40-nyxid-policy.sh
 COPY frontend/nginx-default.conf /etc/nginx/conf.d/default.conf
 USER 101

@@ -21,6 +21,16 @@ describe("mock catalog", () => {
   });
 });
 
+it("uses lowercase API node statuses in personal and admin fixtures", () => {
+  for (const endpoint of ["/nodes", "/admin/nodes"]) {
+    const response = getMockResponse(endpoint) as { nodes: { status: string }[] };
+    expect(response.nodes.length).toBeGreaterThan(0);
+    for (const node of response.nodes) {
+      expect(["online", "offline", "draining"]).toContain(node.status);
+    }
+  }
+});
+
 describe("auth device preview mock", () => {
   it("returns a live, richly attributed browser request", () => {
     vi.useFakeTimers();
@@ -122,4 +132,12 @@ describe("built-in skills admin mock", () => {
       .toThrow(expect.objectContaining({ status: 400 }));
     expect(getMockResponse("/admin/assistant/system-skills")).toMatchObject({ revision: 1 });
   });
+});
+
+it("preserves the requested organization owner when listing a newly registered demo bot", () => {
+  sessionStorage.removeItem("nyxid.mock-setup-journeys.v1");
+  const created = getMockResponse("/channel-bots", "POST", { platform: "telegram", label: "Org helper", bot_token: "demo-token", target_org_id: "org-demo" }) as { id: string };
+  const listed = getMockResponse("/channel-bots") as { bots: { id: string; user_id: string }[] };
+  expect(listed.bots.find((bot) => bot.id === created.id)?.user_id).toBe("org-demo");
+  sessionStorage.removeItem("nyxid.mock-setup-journeys.v1");
 });

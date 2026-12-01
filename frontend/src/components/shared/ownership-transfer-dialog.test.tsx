@@ -95,6 +95,23 @@ it("previews before writing and submits the reviewed destination and version", a
   expect(mock.close).toHaveBeenCalledOnce();
 });
 
+it("keeps the sender's resource open while the recipient reviews the transfer", async () => {
+  mock.transfer.mockResolvedValueOnce({ pending: true, transfer_id: "request" });
+  const onTransferred = vi.fn();
+  render(
+    <OwnershipTransferDialog
+      kind="channel_bot"
+      resource={resource}
+      onClose={mock.close}
+      onTransferred={onTransferred}
+    />,
+  );
+  const user = await reviewTransfer();
+  await user.click(screen.getByRole("button", { name: "Confirm transfer" }));
+  await waitFor(() => expect(mock.close).toHaveBeenCalledOnce());
+  expect(onTransferred).not.toHaveBeenCalled();
+});
+
 it("cancelling the review preserves the destination and never transfers", async () => {
   render(
     <OwnershipTransferDialog

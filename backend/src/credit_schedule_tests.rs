@@ -23,6 +23,7 @@ use crate::test_utils::{connect_test_database, test_user};
 
 fn schedule_input() -> schedules::CreateScheduleInput {
     schedules::CreateScheduleInput {
+        allow_org_transfer: false,
         amount: None,
         service_limits: Vec::new(),
         request_id: None,
@@ -307,6 +308,7 @@ async fn elapsed_incomplete_period_is_abandoned_without_dead_credit_backfill() {
     let old_id = schedules::period_id(&schedule.id, old_period.start);
     db.collection::<CreditSchedulePeriod>(CREDIT_SCHEDULE_PERIODS)
         .insert_one(CreditSchedulePeriod {
+            allow_org_transfer: false,
             service_limits: Vec::new(),
             id: old_id.clone(),
             schedule_id: schedule.id.clone(),
@@ -356,6 +358,9 @@ async fn elapsed_incomplete_period_is_abandoned_without_dead_credit_backfill() {
             status: CreditGrantStatus::Active,
             issued_ledgered_at: None,
             terminal_ledgered_at: None,
+            allow_org_transfer: false,
+            transfer_origin: None,
+            transferred_out: crate::models::credits::Credits::ZERO,
             terminal_amount: crate::models::credits::Credits::from_micros(0),
             active_settlement: None,
             created_at: old_period.start,
@@ -464,6 +469,7 @@ async fn frozen_period_policy_and_signup_snapshot_survive_mid_walk_edit() {
         &db,
         &schedule.id,
         schedules::UpdateScheduleInput {
+            allow_org_transfer: None,
             amount_credits: Some(99),
             expiry: Some(CreditExpiryPolicy::Never),
             reason: Some(Some("Edited policy".to_string())),
@@ -517,6 +523,7 @@ async fn pause_finishes_open_period_but_does_not_open_the_next_period() {
         &db,
         &schedule.id,
         schedules::UpdateScheduleInput {
+            allow_org_transfer: None,
             is_active: Some(false),
             ..Default::default()
         },

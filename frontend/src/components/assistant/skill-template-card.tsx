@@ -85,10 +85,7 @@ export type SkillCardState =
 export interface SkillTemplateCardProps {
   readonly name: string;
   readonly version: string;
-  readonly kind: "skill" | "skillset";
   readonly author?: SkillTemplateAuthor | null;
-  /** Skillset members, by name. */
-  readonly members?: readonly string[];
   /** `null` when the skill has no valid outline. */
   readonly outline: SkillTemplateOutline | null;
   /** The skill is not attached yet, so starting attaches it first. */
@@ -120,7 +117,7 @@ export interface SkillTemplateCardProps {
   readonly expandable?: boolean;
   /** Translated: why Start is not offered while another skill starts or runs. */
   readonly blocked?: string | null;
-  /** The small label above the name; defaults to Skill or Skillset. */
+  /** The small label above the name; defaults to Skill. */
   readonly label?: string;
 }
 
@@ -141,9 +138,7 @@ function paragraphs(text: string): string[] {
 export function SkillTemplateCard({
   name,
   version,
-  kind,
   author = null,
-  members = [],
   outline,
   needsAttach = false,
   started = false,
@@ -167,15 +162,11 @@ export function SkillTemplateCard({
   const [expanded, setExpanded] = useState(false);
   const outlineId = useId();
   const compact = compactCard && !(expandable && expanded);
-  const label =
-    heading ??
-    (kind === "skillset"
-      ? t("Skillset · {{count}} skills", { count: members.length })
-      : t("Skill"));
+  const label = heading ?? t("Skill");
   const outcomeLine = cardOutcomeText(outcome);
   return (
     <section
-      aria-label={kind === "skillset" ? t("{{name}} skillset", { name }) : t("{{name}} skill", { name })}
+      aria-label={t("{{name}} skill", { name })}
       className={`${STATUS_CARD_MAX_W} space-y-3 rounded-xl border border-border/50 bg-card p-4`}
     >
       <div className="space-y-1">
@@ -261,19 +252,6 @@ export function SkillTemplateCard({
           {t("This skill has no NYX template outline. NyxBot explains it from its guidance instead.")}
         </p>
       )}
-
-      {!compact && kind === "skillset" && members.length ? (
-        <div className="space-y-1.5 border-t border-border/50 pt-3">
-          <p className="type-group-label text-text-tertiary">{t("Included skills")}</p>
-          <div className="flex flex-wrap gap-1.5">
-            {members.map((member) => (
-              <Badge key={member} variant="secondary" className="max-w-full break-all">
-                {member}
-              </Badge>
-            ))}
-          </div>
-        </div>
-      ) : null}
 
       {!actions ? null : (
         <CardFooter

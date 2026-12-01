@@ -1,3 +1,5 @@
+import { watchAssistantSession } from "@/lib/assistant/account-session";
+import { getAssistantIdentityRevision, subscribeAssistantIdentity } from "@/lib/assistant/identity";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -9,6 +11,8 @@ import {
   lazy,
   Suspense,
   useCallback,
+  useLayoutEffect,
+  useSyncExternalStore,
   type ComponentType,
   type LazyExoticComponent,
 } from "react";
@@ -24,6 +28,7 @@ import { AssistantShell } from "@/components/assistant/assistant-shell";
 import { AssistantEngineSidebar } from "@/components/assistant/assistant-engine-sidebar";
 import { AssistantWireLogAction } from "@/components/assistant/assistant-wire-log-panel";
 import { PluginsView } from "@/components/assistant/plugins-view";
+import { SkillTemplateChat } from "@/components/assistant/skill-template-chat";
 import { useAssistantChat } from "@/hooks/use-assistant-chat";
 import { useDirectAssistantChat } from "@/hooks/use-assistant-direct";
 import { useFeature } from "@/hooks/use-feature-flag";
@@ -34,7 +39,9 @@ import {
 import { directAssistantTransport } from "@/lib/assistant/direct-transport";
 import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
 import { parseAssistantSearch } from "@/lib/assistant/search";
+import { findSkillTemplate } from "@/lib/assistant/skill-templates";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { useAuthStore } from "@/stores/auth-store";
 import type { Conversation } from "@/types/assistant";
 
 const AssistantCmaSandboxesPage = lazy(() => import("./assistant-cma-sandboxes").then((module) => ({ default: module.AssistantCmaSandboxesPage })));
@@ -305,7 +312,13 @@ function NyxAgentWorkspacePage({ view }: { readonly view: WorkspaceView }) {
   );
 }
 
-export function AssistantPage({
+export function AssistantPage(props: { readonly view?: "chat" | WorkspaceView }) {
+  const account = useSyncExternalStore(subscribeAssistantIdentity, getAssistantIdentityRevision);
+  useLayoutEffect(watchAssistantSession, []);
+  return <AssistantContent key={account} {...props} />;
+}
+
+function AssistantContent({
   view = "chat",
 }: {
   readonly view?: "chat" | WorkspaceView;
@@ -313,14 +326,10 @@ export function AssistantPage({
   useUiTranslation();
   const directEnabled = useFeature(FEATURE_FLAG.DIRECT_CHAT_ENGINE);
   const nyxagentEnabled = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
-  const selectedConversationId = useRouterState({
+  const owner = useAuthStore((state) => state.user?.id);
+  const search = useRouterState({
     select: (state) =>
-      parseAssistantSearch(state.location.search as Record<string, unknown>).c,
-  });
-  const drafting = useRouterState({
-    select: (state) =>
-      parseAssistantSearch(state.location.search as Record<string, unknown>)
-        .draft === true,
+      parseAssistantSearch(state.location.search as Record<string, unknown>),
   });
 
   if (view !== "chat") {
@@ -339,6 +348,13 @@ export function AssistantPage({
       workspace
     );
   }
+  const template = findSkillTemplate(search.skill);
+  if (template) {
+    const chat = <SkillTemplateChat key={`${owner}:${template.slug}:${search.skillSetup}:${nyxagentEnabled}`} template={template} available={nyxagentEnabled} setupId={search.skillSetup} />;
+    return AssistantHttpFixtureBoundary && fixtureMode() ? (
+      <Suspense fallback={null}><AssistantHttpFixtureBoundary>{chat}</AssistantHttpFixtureBoundary></Suspense>
+    ) : chat;
+  }
   if (AssistantHttpFixturePage && fixtureMode()) {
     return (
       <Suspense fallback={null}>
@@ -349,8 +365,8 @@ export function AssistantPage({
   const surface = assistantChatSurface({
       nyxagentEnabled,
       directEnabled,
-      drafting,
-      selectedConversationId,
+      drafting: search.draft === true,
+      selectedConversationId: search.c,
     });
   if (surface === "nyxagent") return <NyxAgentAssistantChatPage />;
   if (surface === "direct") {

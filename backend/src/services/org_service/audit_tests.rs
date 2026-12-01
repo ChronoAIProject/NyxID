@@ -42,7 +42,7 @@ impl Action {
     ];
     fn event(self) -> &'static str {
         match self {
-            Self::Add => "org_member_added",
+            Self::Add => "org_invite_created",
             Self::Update => "org_member_updated",
             Self::Revoke => "org_member_revoked",
             Self::Issue => "org_invite_created",
@@ -52,10 +52,10 @@ impl Action {
     }
     fn source_command(self) -> (&'static str, &'static str) {
         match self {
-            Self::Add | Self::Join => ("insert", "org_memberships"),
+            Self::Join => ("insert", "org_memberships"),
             Self::Update => ("findAndModify", "org_memberships"),
             Self::Revoke => ("update", "org_memberships"),
-            Self::Issue => ("insert", "org_invites"),
+            Self::Add | Self::Issue => ("insert", "org_invites"),
             Self::Cancel => ("delete", "org_invites"),
         }
     }
@@ -158,6 +158,7 @@ async fn fixture(action: Action) -> Fixture {
     let now = chrono::Utc::now();
     db.collection::<OrgInvite>("org_invites")
         .insert_one(OrgInvite {
+            targeted: None,
             id: invite.clone(),
             org_user_id: org.clone(),
             nonce: nonce.clone(),
@@ -282,7 +283,7 @@ async fn crash_after_commit(action: Action) {
     assert!(stopped.unwrap_err().is::<ProcessStopped>());
     let db = &f.state.db;
     match action {
-        Action::Add | Action::Join => assert_eq!(
+        Action::Join => assert_eq!(
             db.collection::<Document>("org_memberships")
                 .count_documents(
                     doc! {"org_user_id":&f.org,"member_user_id":&f.target,"revoked_at":null}
@@ -309,7 +310,7 @@ async fn crash_after_commit(action: Action) {
                 .unwrap(),
             1
         ),
-        Action::Issue => assert_eq!(snapshot(db, "org_invites").await.len(), 2),
+        Action::Add | Action::Issue => assert_eq!(snapshot(db, "org_invites").await.len(), 2),
         Action::Cancel => assert!(snapshot(db, "org_invites").await.is_empty()),
     }
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -372,16 +373,41 @@ async fn org_audit_request_command_counts() {
             "ORG_COMMANDS {action:?} total={} commands={commands:?}",
             commands.len()
         );
-        // Add and Join check live membership and read both schedule timings.
+        // Joining reads schedule timings. A targeted invitation also checks the
+        // recipient and existing membership before recording the invitation.
+        // Demotion and removal each revoke linked funding in one bounded write.
         let expected = match action {
-            Action::Add => 20,
-            Action::Update => 18,
-            Action::Revoke => 14,
-            Action::Issue => 7,
+            Action::Add => 12,
+            Action::Update => 20,
+            Action::Revoke => 17,
+            Action::Issue => 10,
             Action::Cancel => 6,
-            Action::Join => 17,
+            Action::Join => 19,
         };
         assert_eq!(commands.len(), expected, "{action:?}");
+        let policy_commands: Vec<_> = commands
+            .iter()
+            .filter(|(_, collection)| {
+                collection == crate::models::service_approval_config::COLLECTION_NAME
+            })
+            .map(|(command, _)| command.as_str())
+            .collect();
+        if matches!(action, Action::Revoke) {
+            assert_eq!(policy_commands, ["update"]);
+        } else {
+            assert!(policy_commands.is_empty());
+        }
+        let specialist_commands: Vec<_> = commands
+            .iter()
+            .filter(|(_, collection)| collection == crate::models::assistant_agent::COLLECTION_NAME)
+            .map(|(command, _)| command.as_str())
+            .collect();
+        if matches!(action, Action::Update | Action::Revoke) {
+            // The demotion and removal each prune explicit specialist selections in one write.
+            assert_eq!(specialist_commands, ["update"], "{action:?}");
+        } else {
+            assert!(specialist_commands.is_empty(), "{action:?}");
+        }
         assert_eq!(
             commands
                 .iter()
@@ -420,13 +446,12 @@ async fn audit_content_matches_legacy(action: Action) {
         .await
         .unwrap();
     let metadata = match action {
-        Action::Add => {
-            serde_json::json!({"org_user_id":f.org,"member_user_id":f.target,"role":"member"})
-        }
         Action::Update | Action::Revoke => {
             serde_json::json!({"org_user_id":f.org,"member_user_id":f.target})
         }
-        Action::Issue => serde_json::json!({"org_user_id":f.org,"invite_id":body["id"]}),
+        Action::Add | Action::Issue => {
+            serde_json::json!({"org_user_id":f.org,"invite_id":body["id"]})
+        }
         Action::Cancel => serde_json::json!({"org_user_id":f.org,"invite_id":f.invite}),
         Action::Join => {
             let m = membership.unwrap();
@@ -551,7 +576,7 @@ async fn org_audit_maximum_occurrences_and_utf8_caps() {
     member.id = raw.clone();
     for action in Action::ALL {
         let build = || match action {
-            Action::Issue | Action::Cancel => {
+            Action::Add | Action::Issue | Action::Cancel => {
                 super::audit::invite_intent(&actor, action.event(), &raw, &raw)
             }
             _ => super::audit::member_intent(&actor, action.event(), &member),
@@ -607,7 +632,7 @@ async fn org_audit_maximum_occurrences_and_utf8_caps() {
         let intent =
             crate::turn_trace::scope(crate::turn_trace::TurnContext::for_turn(&turn), async {
                 match action {
-                    Action::Issue | Action::Cancel => {
+                    Action::Add | Action::Issue | Action::Cancel => {
                         super::audit::invite_intent(&actor, action.event(), &raw, &raw)
                     }
                     _ => super::audit::member_intent(&actor, action.event(), &member),

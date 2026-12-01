@@ -626,6 +626,7 @@ async fn stop_preserves_failed_watch_diagnostics_and_removes_queued_wakes() {
                     &claimed,
                     "connection_finished",
                     Some("upstream_failed"),
+                    None,
                 )
                 .await
                 .unwrap()
@@ -1583,4 +1584,98 @@ async fn two_owned_legacy_watch_publishers_queue_exactly_one_event_and_settle_on
         serde_json::to_value(events).unwrap()
     );
     h.finish().await;
+}
+
+#[tokio::test]
+async fn stale_link_publishers_after_stop_of_resume_and_retry_cannot_reopen_the_run() {
+    for durable in [true, false] {
+        for kind in [ResumeKind::Resume, ResumeKind::Retry] {
+            let h = setup(
+                "skill_run_recovery_link_fence",
+                crate::models::assistant_settings::AccessMode::Nyxmode,
+            )
+            .await;
+            wake_path(&h, durable).await;
+            let (first, run) = bound_run(&h).await;
+            if kind == ResumeKind::Resume {
+                settle(&h, &first.id).await;
+            } else {
+                engine::finish_turn(
+                    &h.state.db,
+                    &first,
+                    &first.credential_api_key_id,
+                    &uuid::Uuid::new_v4().to_string(),
+                    &engine::TurnResult {
+                        text: "failed".into(),
+                        session_id: None,
+                        response_id: None,
+                        error: Some(engine::TurnError::internal("upstream_error", "test")),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            let ended = run_of(&h, &first.id, &run).await;
+            skill_runs::runs::queue_resume(
+                &h.state.db,
+                &ended,
+                kind,
+                &uuid::Uuid::new_v4().to_string(),
+            )
+            .await
+            .unwrap();
+            let mut start = engine::TurnStart::from(&engine::TurnRequest {
+                conversation_id: Some(first.id.clone()),
+                text: String::new(),
+                agent_id: None,
+                model: None,
+                access_mode: None,
+                attachment_ids: vec![],
+                acknowledgement_id: None,
+                retry_of: None,
+            });
+            start.origin = TurnOrigin::Event;
+            let recovered = engine::begin_turn(&h.state.db, OWNER, start, &h.state.encryption_keys)
+                .await
+                .unwrap();
+            let link = handed_out(&h, &recovered, true).await;
+            completed(&h, &link).await;
+            let site = if durable {
+                "connect_link_claimed"
+            } else {
+                "connect_link_pending"
+            };
+            let revision = std::sync::atomic::AtomicI64::new(-1);
+            resume_after(
+                site,
+                crate::handlers::nyxbot::process_watches(&h.state),
+                async {
+                    press_stop(&h, &recovered, &run).await;
+                    revision.store(
+                        run_of(&h, &recovered.id, &run).await.revision,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                },
+            )
+            .await;
+            let after = run_of(&h, &recovered.id, &run).await;
+            assert_eq!(
+                after.state,
+                crate::models::assistant_skill_run::RunState::Cancelled
+            );
+            assert_eq!(
+                after.revision,
+                revision.load(std::sync::atomic::Ordering::SeqCst)
+            );
+            assert!(!continuation_queued(&h, &recovered, &link).await);
+            assert!(
+                engine::get(&h.state.db, OWNER, &recovered.id)
+                    .await
+                    .unwrap()
+                    .open_skill_run_id
+                    .is_none()
+            );
+            h.finish().await;
+        }
+    }
 }

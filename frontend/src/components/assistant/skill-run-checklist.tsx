@@ -18,13 +18,6 @@ export type SkillRunStepStatus =
 /** The run as the server derives it; `unknown` for a state this client does not know. */
 export type SkillRunState = "running" | "waiting" | "paused" | "done" | "failed" | "cancelled" | "unknown";
 
-/** A step of the skill a running step uses, shown one level deep. */
-export interface SkillRunSubstep {
-  readonly id: string;
-  readonly title: string;
-  readonly status: SkillRunStepStatus;
-}
-
 /** What a waiting step waits for, and how to get to it. */
 export interface SkillRunStepWait {
   /** Translated: what the step waits for. */
@@ -41,8 +34,6 @@ export interface SkillRunStep {
   readonly uses?: { readonly name: string; readonly version: string } | null;
   /** What the step is doing now, what it produced, or what it needs from you. */
   readonly detail?: string | null;
-  /** The used skill's own steps, read when this step starts. */
-  readonly substeps?: readonly SkillRunSubstep[];
   /** Translated: why the step failed or was cancelled. */
   readonly outcome?: string | null;
   readonly wait?: SkillRunStepWait | null;
@@ -51,7 +42,6 @@ export interface SkillRunStep {
 export interface SkillRunChecklistProps {
   readonly name: string;
   readonly version: string;
-  readonly kind: "skill" | "skillset";
   readonly steps: readonly SkillRunStep[];
   /** The run's state from the server; without it the state is read from the steps. */
   readonly state?: SkillRunState;
@@ -70,9 +60,9 @@ export interface SkillRunChecklistProps {
 
 const ICON = "size-3.5 shrink-0";
 
-function StepIcon({ status, small = false }: { readonly status: SkillRunStepStatus; readonly small?: boolean }) {
+function StepIcon({ status }: { readonly status: SkillRunStepStatus }) {
   const { t } = useUiTranslation();
-  const size = small ? "size-3 shrink-0" : ICON;
+  const size = ICON;
   switch (status) {
     case "running":
       return (
@@ -136,7 +126,6 @@ function derivedState(steps: readonly SkillRunStep[]): SkillRunState {
 export function SkillRunChecklist({
   name,
   version,
-  kind,
   steps,
   state,
   elapsed,
@@ -162,9 +151,9 @@ export function SkillRunChecklist({
   const heading = (() => {
     switch (runState) {
       case "running":
-        return kind === "skillset" ? t("Running skillset") : t("Running skill");
+        return t("Running skill");
       case "waiting":
-        return legacy ? (kind === "skillset" ? t("Running skillset") : t("Running skill")) : t("Waiting for you");
+        return legacy ? (t("Running skill")) : t("Waiting for you");
       case "paused":
         return t("Paused");
       case "done":
@@ -312,27 +301,7 @@ export function SkillRunChecklist({
                     {step.outcome}
                   </p>
                 ) : null}
-                {(live || asking) && step.substeps?.length ? (
-                  <ul aria-label={t("{{name}} steps", { name: step.uses?.name ?? step.title })} className="space-y-1 border-l border-hairline py-0.5 pl-2.5">
-                    {step.substeps.map((substep) => (
-                      <li key={substep.id} className="flex min-w-0 items-center gap-1.5">
-                        <StepIcon status={substep.status} small />
-                        <span
-                          className={cn(
-                            "type-secondary min-w-0 break-words",
-                            substep.status === "running"
-                              ? "skill-step-shimmer"
-                              : substep.status === "pending"
-                                ? "text-text-tertiary"
-                                : "text-muted-foreground",
-                          )}
-                        >
-                          {substep.title}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
+
               </div>
             </li>
           );

@@ -71,7 +71,6 @@ pub async fn receive_trigger(
         trigger_service::dispatch_webhook_event(
             state.db.clone(),
             state.encryption_keys.clone(),
-            state.http_client.clone(),
             trigger,
             *record,
             body,
@@ -209,7 +208,12 @@ mod tests {
             .await
             .expect("bind receiver");
         let address = listener.local_addr().expect("receiver address");
-        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve receiver") });
+        let origin =
+            crate::services::resource_adapter::register_test_origin(&format!("http://{address}"));
+        tokio::spawn(async move {
+            let _origin = origin;
+            axum::serve(listener, app).await.expect("serve receiver")
+        });
         (format!("http://{address}/hook"), count)
     }
 
@@ -231,19 +235,8 @@ mod tests {
         status: TriggerStatus,
     ) -> Trigger {
         let now = Utc::now();
-        let verification_secret_encrypted =
-            if matches!(verification, TriggerVerification::HmacSha256 { .. }) {
-                Some(
-                    state
-                        .encryption_keys
-                        .encrypt(raw_secret.as_bytes())
-                        .await
-                        .expect("encrypt verification secret"),
-                )
-            } else {
-                None
-            };
-        let trigger = Trigger {
+        let mut trigger = Trigger {
+            assistant_target_owner: None,
             secret_context_versions: Default::default(),
             source: Default::default(),
             setup_watch_id: None,
@@ -257,19 +250,47 @@ mod tests {
             status,
             secret_hash: hash_token(raw_secret),
             verification,
-            verification_secret_encrypted,
+            verification_secret_encrypted: None,
             delivery: TriggerDelivery::Webhook { url },
-            delivery_secret_encrypted: Some(
-                state
-                    .encryption_keys
-                    .encrypt(b"delivery-secret")
-                    .await
-                    .expect("encrypt delivery secret"),
-            ),
+            delivery_secret_encrypted: None,
             delivery_key_id: Some("key_fixture".to_string()),
             created_at: now,
             updated_at: now,
         };
+        let keys = &state.encryption_keys;
+        let verification = matches!(trigger.verification, TriggerVerification::HmacSha256 { .. })
+            .then_some(raw_secret.as_bytes());
+        for (field, slot, plaintext) in [
+            (
+                "verification_secret_encrypted",
+                &mut trigger.verification_secret_encrypted,
+                verification,
+            ),
+            (
+                "delivery_secret_encrypted",
+                &mut trigger.delivery_secret_encrypted,
+                Some(b"delivery-secret".as_slice()),
+            ),
+        ] {
+            if let Some(plaintext) = plaintext {
+                *slot = Some(
+                    crate::services::trigger_record_service::encrypt_secret(
+                        keys,
+                        &trigger.id,
+                        &trigger.user_id,
+                        field,
+                        plaintext,
+                    )
+                    .await
+                    .unwrap(),
+                );
+                crate::services::credential_record_service::mark_version(
+                    &mut trigger.secret_context_versions,
+                    keys,
+                    field,
+                );
+            }
+        }
         state
             .db
             .collection::<Trigger>(TRIGGERS)
@@ -538,6 +559,8 @@ mod tests {
             .await
             .expect("bind slow receiver");
         let address = listener.local_addr().expect("slow receiver address");
+        let _origin =
+            crate::services::resource_adapter::register_test_origin(&format!("http://{address}"));
         tokio::spawn(async move {
             axum::serve(listener, app)
                 .await
@@ -636,6 +659,8 @@ mod tests {
             .await
             .expect("bind failing trigger receiver");
         let address = listener.local_addr().expect("failing trigger address");
+        let _origin =
+            crate::services::resource_adapter::register_test_origin(&format!("http://{address}"));
         tokio::spawn(async move {
             axum::serve(listener, app)
                 .await

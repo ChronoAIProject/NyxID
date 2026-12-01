@@ -31,7 +31,7 @@ pub(crate) async fn encrypt_secret(
     if !TRIGGER_FIELDS.contains(&field) || plain.is_empty() || plain.len() > 8192 {
         return Err(invalid());
     }
-    super::record_field_service::encrypt(keys, TRIGGERS, id, owner, field, plain).await
+    crate::crypto::record_field::encrypt(keys, TRIGGERS, id, owner, field, plain).await
 }
 pub(crate) async fn secret(
     keys: &EncryptionKeys,
@@ -44,7 +44,7 @@ pub(crate) async fn secret(
         _ => return Err(invalid()),
     }
     .ok_or_else(invalid)?;
-    let plain = super::record_field_service::decrypt(
+    let plain = crate::crypto::record_field::decrypt(
         keys,
         TRIGGERS,
         &row.id,
@@ -65,7 +65,7 @@ pub(crate) async fn encrypt_envelope(
     plain: &[u8],
 ) -> AppResult<Vec<u8>> {
     validate_envelope(row, plain)?;
-    super::record_field_service::encrypt_context(
+    crate::crypto::record_field::encrypt_context(
         keys,
         &RecordContext::new(
             DELIVERIES,
@@ -83,7 +83,10 @@ pub(crate) async fn encrypt_envelope(
     )
     .await
 }
-fn validate_envelope(row: &TriggerDeliveryRecord, plain: &[u8]) -> AppResult<()> {
+pub(in crate::services) fn validate_envelope(
+    row: &TriggerDeliveryRecord,
+    plain: &[u8],
+) -> AppResult<()> {
     let body: SecretJson = serde_json::from_slice(plain).map_err(|_| invalid())?;
     if body.get("trigger_id").and_then(serde_json::Value::as_str) != Some(row.trigger_id.as_str())
         || body.get("event_id").and_then(serde_json::Value::as_str) != Some(row.event_id.as_str())
@@ -114,7 +117,7 @@ pub(crate) async fn envelope(
             invalid()
         });
     };
-    let plain = super::record_field_service::decrypt_context(
+    let plain = crate::crypto::record_field::decrypt_context(
         keys,
         &RecordContext::new(
             DELIVERIES,
@@ -135,7 +138,7 @@ pub(crate) async fn envelope(
     validate_envelope(row, &plain)?;
     Ok(plain)
 }
-fn validate_versions(
+pub(in crate::services) fn validate_versions(
     source: &Document,
     fields: &[&str],
 ) -> AppResult<std::collections::BTreeMap<String, u8>> {
@@ -174,7 +177,7 @@ pub(crate) async fn verify_current_snapshot(
             (TRIGGER_FIELDS[1], row.delivery_secret_encrypted.as_deref()),
         ] {
             if let Some(bytes) = bytes {
-                super::record_field_service::verify_current(
+                crate::crypto::record_field::verify_current(
                     keys,
                     TRIGGERS,
                     &row.id,

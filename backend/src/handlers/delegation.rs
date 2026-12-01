@@ -236,6 +236,8 @@ pub async fn refresh_delegation_token(
 
 #[cfg(test)]
 mod tests {
+    use crate::handlers::credential_record_fixtures::KeySecret;
+    use crate::services::credential_record_service;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -274,6 +276,7 @@ mod tests {
     use crate::models::user_api_key::{COLLECTION_NAME as USER_API_KEYS, UserApiKey};
     use crate::models::user_endpoint::{COLLECTION_NAME as USER_ENDPOINTS, UserEndpoint};
     use crate::models::user_service::{COLLECTION_NAME as USER_SERVICES, UserService};
+    use crate::services::oauth_token_authority_service::with_fixture_read_budget;
     use crate::services::{approval_service, consent_service, token_exchange_service};
 
     use super::*;
@@ -432,6 +435,9 @@ mod tests {
             crate::models::service_approval_config::COLLECTION_NAME,
         )
         .insert_one(ServiceApprovalConfig {
+            disabled: false,
+            grant_expiry_days: None,
+            approvers: Default::default(),
             id: Uuid::new_v4().to_string(),
             user_id: TEST_USER_ID.to_string(),
             service_id: "00000000-0000-4000-8000-000000000301".to_string(),
@@ -503,7 +509,7 @@ mod tests {
             Some(&reference),
         )
         .expect("mint full-router source token");
-        let exchanged = token_exchange_service::exchange_token_with_authority(
+        let exchange = token_exchange_service::exchange_token_with_authority(
             &db,
             &state.config,
             &state.jwt_keys,
@@ -517,9 +523,10 @@ mod tests {
             &requested_service_ids,
             Some(false),
             &requested_node_ids,
-        )
-        .await
-        .expect("exchange full-router delegated token");
+        );
+        let exchanged = with_fixture_read_budget(exchange)
+            .await
+            .expect("exchange full-router delegated token");
 
         let (_, private) = crate::routes::build_router();
         let sent_authorizations: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -719,11 +726,12 @@ mod tests {
         } else {
             Body::empty()
         };
-        let response = app
-            .clone()
-            .oneshot(builder.body(body).expect("build router request"))
-            .await
-            .expect("full router response");
+        let response = with_fixture_read_budget(
+            app.clone()
+                .oneshot(builder.body(body).expect("build router request")),
+        )
+        .await
+        .expect("full router response");
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024)
             .await
@@ -751,7 +759,7 @@ mod tests {
     /// mutation would hand the request a brand new valid grant and the
     /// assertion would prove nothing.
     async fn refresh_full_router_delegation(fixture: &mut FullRouterFixture) {
-        let exchanged = token_exchange_service::exchange_token_with_authority(
+        let exchange = token_exchange_service::exchange_token_with_authority(
             &fixture.db,
             &fixture.state.config,
             &fixture.state.jwt_keys,
@@ -765,9 +773,10 @@ mod tests {
             &fixture.requested_service_ids,
             Some(false),
             &fixture.requested_node_ids,
-        )
-        .await
-        .expect("re-exchange full-router delegated token");
+        );
+        let exchanged = with_fixture_read_budget(exchange)
+            .await
+            .expect("re-exchange full-router delegated token");
         let delegated_auth = delegated_auth_from_token(&fixture.state, &exchanged.access_token);
         let grant = fixture
             .db
@@ -1616,11 +1625,13 @@ mod tests {
             delegation_scopes: delegation_scopes.to_string(),
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled: false,
+            first_party_management: false,
             revocation_webhook_url: None,
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,
             connection_webhook_secret_encrypted: None,
             connection_webhook_key_id: None,
+            secret_context_versions: Default::default(),
             connection_webhook_enabled: false,
             created_by: None,
             created_at: now,
@@ -1809,6 +1820,9 @@ mod tests {
         )
         .insert_many([
             ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
+                approvers: Default::default(),
                 id: Uuid::new_v4().to_string(),
                 user_id: TEST_USER_ID.to_string(),
                 service_id: "00000000-0000-4000-8000-000000000301".to_string(),
@@ -1821,6 +1835,9 @@ mod tests {
                 updated_at: Utc::now(),
             },
             ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
+                approvers: Default::default(),
                 id: Uuid::new_v4().to_string(),
                 user_id: TEST_USER_ID.to_string(),
                 service_id: TEST_GENERIC_SERVICE.to_string(),
@@ -1865,7 +1882,7 @@ mod tests {
             Some(&reference),
         )
         .expect("mint direct source token");
-        let exchanged = token_exchange_service::exchange_token_with_authority(
+        let exchange = token_exchange_service::exchange_token_with_authority(
             &db,
             &state.config,
             &state.jwt_keys,
@@ -1879,9 +1896,10 @@ mod tests {
             &requested_service_ids,
             Some(true),
             &[],
-        )
-        .await
-        .expect("mint delegated token and persist live catalog grant");
+        );
+        let exchanged = with_fixture_read_budget(exchange)
+            .await
+            .expect("mint delegated token and persist live catalog grant");
         let delegated_auth = delegated_auth_from_token(&state, &exchanged.access_token);
         crate::services::catalog_delegation_service::validate_live_grant(
             &db,
@@ -3036,46 +3054,14 @@ mod tests {
             .expect("restore selected endpoint");
 
         let credential_id = "00000000-0000-4000-8000-000000000701";
-        fixture
-            .db
-            .collection::<UserApiKey>(USER_API_KEYS)
-            .insert_one(UserApiKey {
-                secret_context_versions: Default::default(),
-                oauth_app_observation: None,
-                id: credential_id.to_string(),
-                user_id: TEST_USER_ID.to_string(),
-                label: "full-router credential".to_string(),
-                credential_type: "bearer".to_string(),
-                credential_encrypted: Some(
-                    fixture
-                        .state
-                        .encryption_keys
-                        .encrypt(b"full-router-secret")
-                        .await
-                        .expect("encrypt full-router credential"),
-                ),
-                access_token_encrypted: None,
-                refresh_token_encrypted: None,
-                token_scopes: None,
-                expires_at: None,
-                provider_config_id: None,
-                connection_id: None,
-                oauth_attempt_nonce: None,
-                user_oauth_client_id_encrypted: None,
-                user_oauth_client_secret_encrypted: None,
-                credential_source: None,
-                status: "active".to_string(),
-                last_used_at: None,
-                last_authorized_at: None,
-                error_message: None,
-                source: Some("user_created".to_string()),
-                source_id: None,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-                credential_epoch: 1,
-            })
-            .await
-            .expect("insert active credential");
+        insert_bearer_credential(
+            &fixture,
+            credential_id,
+            "full-router credential",
+            b"full-router-secret",
+            1,
+        )
+        .await;
         user_services
             .update_one(
                 mongodb::bson::doc! { "_id": TEST_SERVICE_A },
@@ -3508,49 +3494,84 @@ mod tests {
         .await;
     }
 
-    async fn insert_bearer_credential(
-        fixture: &FullRouterFixture,
-        credential_id: &str,
-        secret: &[u8],
-        epoch: i64,
-    ) {
-        let encrypted = fixture
-            .state
-            .encryption_keys
-            .encrypt(secret)
-            .await
-            .expect("encrypt test credential");
+    async fn rotate_router_credential(fixture: &FullRouterFixture, id: &str, secret: &[u8]) {
+        let keys = &fixture.state.encryption_keys;
+        let field = "credential_encrypted";
+        let encrypted = credential_record_service::encrypt(
+            keys,
+            USER_API_KEYS,
+            id,
+            TEST_USER_ID,
+            field,
+            secret,
+        )
+        .await
+        .unwrap();
+        let mut set = mongodb::bson::doc! {
+            field: mongodb::bson::Binary {
+                subtype: mongodb::bson::spec::BinarySubtype::Generic,
+                bytes: encrypted,
+            },
+        };
+        let mut unset = mongodb::bson::Document::new();
+        credential_record_service::mark_classic_update(&mut set, &mut unset, keys, field);
         fixture
             .db
             .collection::<UserApiKey>(USER_API_KEYS)
-            .insert_one(UserApiKey {
-                secret_context_versions: Default::default(),
-                oauth_app_observation: None,
-                id: credential_id.to_string(),
-                user_id: TEST_USER_ID.to_string(),
-                label: "ac5 credential".to_string(),
-                credential_type: "bearer".to_string(),
-                credential_encrypted: Some(encrypted),
-                access_token_encrypted: None,
-                refresh_token_encrypted: None,
-                token_scopes: None,
-                expires_at: None,
-                provider_config_id: None,
-                connection_id: None,
-                oauth_attempt_nonce: None,
-                user_oauth_client_id_encrypted: None,
-                user_oauth_client_secret_encrypted: None,
-                credential_source: None,
-                status: "active".to_string(),
-                last_used_at: None,
-                last_authorized_at: None,
-                error_message: None,
-                source: Some("user_created".to_string()),
-                source_id: None,
-                credential_epoch: epoch,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-            })
+            .update_one(
+                mongodb::bson::doc! { "_id": id },
+                mongodb::bson::doc! {
+                    "$set": set,
+                    "$unset": unset,
+                    "$inc": { "credential_epoch": 1 },
+                },
+            )
+            .await
+            .expect("rotate credential in place");
+    }
+
+    async fn insert_bearer_credential(
+        fixture: &FullRouterFixture,
+        credential_id: &str,
+        label: &str,
+        secret: &[u8],
+        epoch: i64,
+    ) {
+        let mut row = UserApiKey {
+            secret_context_versions: Default::default(),
+            oauth_app_observation: None,
+            id: credential_id.to_string(),
+            user_id: TEST_USER_ID.to_string(),
+            label: label.to_string(),
+            credential_type: "bearer".to_string(),
+            credential_encrypted: None,
+            access_token_encrypted: None,
+            refresh_token_encrypted: None,
+            token_scopes: None,
+            expires_at: None,
+            provider_config_id: None,
+            connection_id: None,
+            oauth_attempt_nonce: None,
+            user_oauth_client_id_encrypted: None,
+            user_oauth_client_secret_encrypted: None,
+            credential_source: None,
+            status: "active".to_string(),
+            last_used_at: None,
+            last_authorized_at: None,
+            error_message: None,
+            source: Some("user_created".to_string()),
+            source_id: None,
+            credential_epoch: epoch,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        KeySecret::Credential
+            .set(&fixture.state.encryption_keys, &mut row, secret)
+            .await;
+        fixture
+            .db
+            .collection::<UserApiKey>(USER_API_KEYS)
+            .insert_one(row)
             .await
             .expect("insert test credential");
     }
@@ -3577,6 +3598,7 @@ mod tests {
         insert_bearer_credential(
             &fixture,
             "00000000-0000-4000-8000-000000000711",
+            "ac5 credential",
             b"secret-a",
             1,
         )
@@ -3584,6 +3606,7 @@ mod tests {
         insert_bearer_credential(
             &fixture,
             "00000000-0000-4000-8000-000000000712",
+            "ac5 credential",
             b"secret-b",
             1,
         )
@@ -3615,53 +3638,24 @@ mod tests {
         .await;
 
         bind_service_credential(&fixture, "00000000-0000-4000-8000-000000000711").await;
-        let rotated = fixture
-            .state
-            .encryption_keys
-            .encrypt(b"secret-a-rotated")
-            .await
-            .expect("encrypt rotated credential");
-        fixture
-            .db
-            .collection::<UserApiKey>(USER_API_KEYS)
-            .update_one(
-                mongodb::bson::doc! { "_id": "00000000-0000-4000-8000-000000000711" },
-                mongodb::bson::doc! {
-                    "$set": { "credential_encrypted": mongodb::bson::Binary {
-                        subtype: mongodb::bson::spec::BinarySubtype::Generic,
-                        bytes: rotated,
-                    } },
-                    "$inc": { "credential_epoch": 1 }
-                },
-            )
-            .await
-            .expect("rotate credential in place");
+        rotate_router_credential(
+            &fixture,
+            "00000000-0000-4000-8000-000000000711",
+            b"secret-a-rotated",
+        )
+        .await;
         let created = create_full_router_request(&fixture, "ac5-cred-rotate").await;
         let request_id = created["request_id"]
             .as_str()
             .expect("create response request_id")
             .to_string();
         approve_full_router_request(&fixture, &request_id).await;
-        fixture
-            .db
-            .collection::<UserApiKey>(USER_API_KEYS)
-            .update_one(
-                mongodb::bson::doc! { "_id": "00000000-0000-4000-8000-000000000711" },
-                mongodb::bson::doc! {
-                    "$set": { "credential_encrypted": mongodb::bson::Binary {
-                        subtype: mongodb::bson::spec::BinarySubtype::Generic,
-                        bytes: fixture
-                            .state
-                            .encryption_keys
-                            .encrypt(b"secret-a-rotated-again")
-                            .await
-                            .expect("encrypt second rotation"),
-                    } },
-                    "$inc": { "credential_epoch": 1 }
-                },
-            )
-            .await
-            .expect("second in-place rotation");
+        rotate_router_credential(
+            &fixture,
+            "00000000-0000-4000-8000-000000000711",
+            b"secret-a-rotated-again",
+        )
+        .await;
         let calls_before = fixture.provider_calls.load(Ordering::SeqCst);
         refresh_full_router_delegation(&mut fixture).await;
         let (status, body) = redeem_full_router_request(&fixture, &created).await;
@@ -3681,43 +3675,41 @@ mod tests {
     #[tokio::test]
     async fn full_router_background_token_refresh_does_not_drift() {
         let mut fixture = setup_full_router_fixture("exact_router_ac5_refresh").await;
-        let access = fixture
-            .state
-            .encryption_keys
-            .encrypt(b"oauth-access")
-            .await
-            .expect("encrypt access token");
+        let mut key = UserApiKey {
+            secret_context_versions: Default::default(),
+            oauth_app_observation: None,
+            id: "00000000-0000-4000-8000-000000000713".to_string(),
+            user_id: TEST_USER_ID.to_string(),
+            label: "oauth refresh canary".to_string(),
+            credential_type: "oauth2".to_string(),
+            credential_encrypted: None,
+            access_token_encrypted: None,
+            refresh_token_encrypted: None,
+            token_scopes: Some("openid".to_string()),
+            expires_at: None,
+            provider_config_id: None,
+            connection_id: None,
+            oauth_attempt_nonce: None,
+            user_oauth_client_id_encrypted: None,
+            user_oauth_client_secret_encrypted: None,
+            credential_source: None,
+            status: "active".to_string(),
+            last_used_at: None,
+            last_authorized_at: None,
+            error_message: None,
+            source: Some("user_created".to_string()),
+            source_id: None,
+            credential_epoch: 1,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        KeySecret::AccessToken
+            .set(&fixture.state.encryption_keys, &mut key, b"oauth-access")
+            .await;
         fixture
             .db
             .collection::<UserApiKey>(USER_API_KEYS)
-            .insert_one(UserApiKey {
-                secret_context_versions: Default::default(),
-                oauth_app_observation: None,
-                id: "00000000-0000-4000-8000-000000000713".to_string(),
-                user_id: TEST_USER_ID.to_string(),
-                label: "oauth refresh canary".to_string(),
-                credential_type: "oauth2".to_string(),
-                credential_encrypted: None,
-                access_token_encrypted: Some(access),
-                refresh_token_encrypted: None,
-                token_scopes: Some("openid".to_string()),
-                expires_at: None,
-                provider_config_id: None,
-                connection_id: None,
-                oauth_attempt_nonce: None,
-                user_oauth_client_id_encrypted: None,
-                user_oauth_client_secret_encrypted: None,
-                credential_source: None,
-                status: "active".to_string(),
-                last_used_at: None,
-                last_authorized_at: None,
-                error_message: None,
-                source: Some("user_created".to_string()),
-                source_id: None,
-                credential_epoch: 1,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-            })
+            .insert_one(&key)
             .await
             .expect("insert oauth key");
         bind_service_credential(&fixture, "00000000-0000-4000-8000-000000000713").await;
@@ -3730,24 +3722,34 @@ mod tests {
             .to_string();
         approve_full_router_request(&fixture, &request_id).await;
 
-        let refreshed = fixture
-            .state
-            .encryption_keys
-            .encrypt(b"oauth-access-refreshed")
-            .await
-            .expect("encrypt refreshed access token");
+        KeySecret::AccessToken
+            .set(
+                &fixture.state.encryption_keys,
+                &mut key,
+                b"oauth-access-refreshed",
+            )
+            .await;
+        let field = "access_token_encrypted";
+        let mut set = mongodb::bson::doc! {
+            field: mongodb::bson::Binary {
+                subtype: mongodb::bson::spec::BinarySubtype::Generic,
+                bytes: key.access_token_encrypted.unwrap(),
+            },
+            "updated_at": mongodb::bson::DateTime::from_chrono(Utc::now()),
+        };
+        let mut unset = mongodb::bson::Document::new();
+        credential_record_service::mark_classic_update(
+            &mut set,
+            &mut unset,
+            &fixture.state.encryption_keys,
+            field,
+        );
         fixture
             .db
             .collection::<UserApiKey>(USER_API_KEYS)
             .update_one(
-                mongodb::bson::doc! { "_id": "00000000-0000-4000-8000-000000000713" },
-                mongodb::bson::doc! { "$set": {
-                    "access_token_encrypted": mongodb::bson::Binary {
-                        subtype: mongodb::bson::spec::BinarySubtype::Generic,
-                        bytes: refreshed,
-                    },
-                    "updated_at": mongodb::bson::DateTime::from_chrono(Utc::now()),
-                } },
+                mongodb::bson::doc! { "_id": &key.id },
+                mongodb::bson::doc! { "$set": set, "$unset": unset },
             )
             .await
             .expect("simulate background token refresh");
@@ -3782,6 +3784,7 @@ mod tests {
         insert_bearer_credential(
             &fixture,
             "00000000-0000-4000-8000-000000000714",
+            "ac5 credential",
             b"injection-matrix-secret",
             1,
         )
@@ -4109,7 +4112,14 @@ mod tests {
     async fn full_router_observe_reports_execution_authority_drift_before_redeem() {
         let mut fixture = setup_full_router_fixture("exact_router_ac5_observe").await;
         let credential_id = "00000000-0000-4000-8000-000000000719";
-        insert_bearer_credential(&fixture, credential_id, b"observe-secret", 1).await;
+        insert_bearer_credential(
+            &fixture,
+            credential_id,
+            "ac5 credential",
+            b"observe-secret",
+            1,
+        )
+        .await;
         bind_service_credential(&fixture, credential_id).await;
         refresh_full_router_delegation(&mut fixture).await;
         let created = create_full_router_request(&fixture, "ac5-observe").await;
@@ -4680,7 +4690,7 @@ mod tests {
             .to_string();
         approve_full_router_request(&fixture, &request_id).await;
 
-        let proxy_only = token_exchange_service::exchange_token_with_authority(
+        let exchange = token_exchange_service::exchange_token_with_authority(
             &fixture.db,
             &fixture.state.config,
             &fixture.state.jwt_keys,
@@ -4694,9 +4704,10 @@ mod tests {
             &fixture.requested_service_ids,
             Some(false),
             &fixture.requested_node_ids,
-        )
-        .await
-        .expect("mint proxy-only delegated token");
+        );
+        let proxy_only = with_fixture_read_budget(exchange)
+            .await
+            .expect("mint proxy-only delegated token");
         let proxy_claims = jwt::verify_token(
             &fixture.state.jwt_keys,
             &fixture.state.config,

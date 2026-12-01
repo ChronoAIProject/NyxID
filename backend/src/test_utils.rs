@@ -31,6 +31,19 @@ use crate::services::ssh_service::SshSessionManager;
 
 mod mongo_readiness;
 
+// MongoDB uses real sockets. Suppress Tokio's automatic clock jumps while I/O
+// is pending so fixtures can advance their timers at known protocol boundaries.
+pub(crate) async fn with_manual_clock<T>(future: impl std::future::Future<Output = T>) -> T {
+    let (release, hold) = tokio::sync::oneshot::channel::<()>();
+    let guard = tokio::task::spawn_blocking(move || hold.blocking_recv());
+    tokio::time::pause();
+    let result = future.await;
+    tokio::time::resume();
+    release.send(()).unwrap();
+    guard.await.unwrap().unwrap();
+    result
+}
+
 const TEST_DB_NAME_PREFIX: &str = "nyxid_test_";
 const TEST_DB_MAX_NAME_LEN: usize = 63;
 const TEST_DB_CREATED_AT_HEX_LEN: usize = 16;
@@ -1888,6 +1901,7 @@ pub(crate) fn test_app_config() -> AppConfig {
         crash_reporting: crate::config::CrashReportingConfig::default(),
         port: 3001,
         shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+        admin_setup_secret_hash: None,
         auth_device_eight_char_codes: false,
         resource_request_proof_enabled: false,
         base_url: "http://localhost:3001".to_string(),
@@ -1966,6 +1980,7 @@ pub(crate) fn test_app_config() -> AppConfig {
         android_app_package: None,
         android_app_sha256_cert_fingerprints: Vec::new(),
         mobile_app_return_schemes: Vec::new(),
+        mobile_social_redirect_uris: Vec::new(),
         apns_sandbox: true,
         key_provider: "local".to_string(),
         aws_kms_key_arn: None,
@@ -1975,6 +1990,8 @@ pub(crate) fn test_app_config() -> AppConfig {
         instance_name: "test-backend".to_string(),
         automation_continuation_v2_enabled: false,
         security_rollout: Default::default(),
+        admin_mfa_enforcement: Default::default(),
+        auth_verification_legacy_cutoff_at: None,
         internal_bind_addr: "127.0.0.1:3002".to_string(),
         internal_advertise_url: "http://127.0.0.1:3002".to_string(),
         internal_dispatch_hmac_key: None,
@@ -1998,6 +2015,7 @@ pub(crate) fn test_app_config() -> AppConfig {
         node_max_ws_connections: 100,
         node_max_stream_duration_secs: 300,
         node_hmac_signing_enabled: true,
+        zoho_lark_transfer_prerelease_drained: false,
         proxy_max_body_size: 100 * 1024 * 1024,
         llm_max_body_size: 10 * 1024 * 1024,
         proxy_stream_idle_timeout_secs: 60,
@@ -2034,6 +2052,7 @@ pub(crate) fn test_app_config() -> AppConfig {
         billing_enabled: false,
         billing_allocations_enabled: false,
         lago_api_url: None,
+        lago_wallet_transfer_v1: false,
         lago_api_key: None,
         lago_plan_code: "starter".to_string(),
         lago_payment_provider_code: None,
@@ -2220,7 +2239,6 @@ pub(crate) fn test_app_state_with_config(db: mongodb::Database, config: AppConfi
     node_ws_manager.attach_cluster_dispatch(Arc::downgrade(&node_dispatch));
     let developer_webhook_dispatcher = Arc::new(
         crate::services::developer_webhook_service::DeveloperWebhookDispatcher::new(
-            http_client.clone(),
             encryption_keys.clone(),
         ),
     );
@@ -2234,6 +2252,9 @@ pub(crate) fn test_app_state_with_config(db: mongodb::Database, config: AppConfi
     let execution_enrollment =
         crate::services::execution_permission_enrollment::snapshot::Cache::for_database(&db);
     AppState {
+        jobs: Arc::new(crate::services::job_health::Jobs::new(&config)),
+        app_management_observations: Arc::default(),
+        staging_qr: crate::services::staging_qr::Peer::Disabled,
         refusal_throttle: Arc::new(crate::mw::refusal_throttle::RefusalThrottle::default()),
         shutdown: crate::services::shutdown::Runtime::default(),
         crash_reports: Arc::new(Default::default()),
@@ -2706,6 +2727,7 @@ pub(crate) fn test_user(user_id: &str, user_type: UserType) -> User {
         avatar_url: None,
         email_verified: true,
         email_verification_token: None,
+        email_verification_expires_at: None,
         password_reset_token: None,
         password_reset_expires_at: None,
         is_active: true,
@@ -2733,6 +2755,7 @@ pub(crate) fn test_membership(
     allowed_service_ids: Option<Vec<String>>,
 ) -> OrgMembership {
     OrgMembership {
+        eligibility_revision: 0,
         id: Uuid::new_v4().to_string(),
         org_user_id: org_user_id.to_string(),
         member_user_id: member_user_id.to_string(),
@@ -2948,6 +2971,8 @@ pub(crate) fn test_auto_connected_catalog_service()
         requires_user_credential: false,
         is_active: true,
         created_by: "system".to_string(),
+        caller_token_approved_destinations: Default::default(),
+        approved_private_base_url: None,
         catalog_manager_created: false,
         tools_manager_created: false,
         icon_url: None,
@@ -3348,6 +3373,23 @@ pub(crate) async fn assert_notification_probe(db: &mongodb::Database, id: &str, 
         present,
         "notification {id} presence after source transition"
     );
+}
+
+/// A valid unencrypted one-page PDF shared by media ingestion and Base wire tests.
+pub fn test_pdf() -> Vec<u8> {
+    use lopdf::{Document, Object, dictionary};
+    let mut pdf = Document::with_version("1.5");
+    let pages = pdf.new_object_id();
+    let page = pdf.add_object(dictionary! {"Type"=>"Page","Parent"=>pages,"MediaBox"=>vec![0.into(),0.into(),100.into(),100.into()]});
+    pdf.objects.insert(
+        pages,
+        Object::Dictionary(dictionary! {"Type"=>"Pages","Kids"=>vec![page.into()],"Count"=>1}),
+    );
+    let catalog = pdf.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    pdf.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).unwrap();
+    bytes
 }
 
 #[cfg(test)]

@@ -301,12 +301,16 @@ async fn verify_snapshot(
             // Locks and markers are durable work in progress. Check
             // these accounts on the next pass after recovery journals.
             if (collection == WALLETS && row.get_i32("exact_accounting_version").ok() != Some(2))
-                || ["active_settlement", "active_topup_expiry"]
-                    .iter()
-                    .any(|field| {
-                        row.get(field)
-                            .is_some_and(|value| *value != bson::Bson::Null)
-                    })
+                || [
+                    "active_settlement",
+                    "active_topup_expiry",
+                    "active_wallet_transfer",
+                ]
+                .iter()
+                .any(|field| {
+                    row.get(field)
+                        .is_some_and(|value| *value != bson::Bson::Null)
+                })
             {
                 deferred += 1;
                 continue;

@@ -16,7 +16,8 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub struct Runtime {
-    turn_restart_ready_until: Arc<Mutex<Option<Instant>>>,
+    pub(crate) retirement_cohort: Option<String>,
+    turn_restart_ready_until: Arc<Mutex<[Option<Instant>; 3]>>,
     pub identity: ReplicaIdentity,
     pub config: RolloutConfig,
     pub platform_policy_required: bool,
@@ -36,6 +37,7 @@ impl Runtime {
         platform_policy_required: bool,
     ) -> Self {
         Self {
+            retirement_cohort: None,
             turn_restart_ready_until: Default::default(),
             identity,
             config,
@@ -102,12 +104,26 @@ pub(crate) fn local_generation() -> Option<&'static str> {
         .map(|runtime| runtime.identity.generation_id.as_str())
 }
 
-pub(crate) const TURN_HANDOFF: &str = "assistant:turn-handoff-v1";
+pub(crate) const TURN_HANDOFF: &str = "assistant:turn-handoff-v2";
+pub(crate) const TEAM_HANDOFF: &str = "assistant:turn-handoff-v3";
+pub(crate) const CHAT_HANDOFF: &str = "assistant:turn-handoff-v4";
 
 pub(crate) fn turn_restart_enrollment_ready() -> bool {
+    handoff_ready(0)
+}
+
+pub(crate) fn team_restart_enrollment_ready() -> bool {
+    handoff_ready(1)
+}
+
+pub(crate) fn chat_restart_enrollment_ready() -> bool {
+    handoff_ready(2)
+}
+
+fn handoff_ready(index: usize) -> bool {
     RUNTIME
         .get()
-        .and_then(|local| *local.turn_restart_ready_until.lock().ok()?)
+        .and_then(|local| local.turn_restart_ready_until.lock().ok()?[index])
         .is_some_and(|until| Instant::now() < until)
 }
 fn runtime() -> AppResult<&'static Runtime> {
@@ -126,9 +142,15 @@ use crate::{
 
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
 pub const CAPABILITIES: &[&str] = &[
+    super::approval_service::RULES_READINESS,
+    super::device_code_service::USER_CODE_READINESS,
     super::billing::schedules::recipients::READINESS,
     super::assistant_wake_service::READINESS,
     TURN_HANDOFF,
+    TEAM_HANDOFF,
+    CHAT_HANDOFF,
+    super::mcp_session_storage::READINESS,
+    super::billing::transfers::READINESS,
     super::assistant_platform_model::READINESS,
     super::feature_flag_service::ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY,
     super::platform_model_service::REGISTRY_READINESS,
@@ -138,7 +160,9 @@ pub const CAPABILITIES: &[&str] = &[
     super::billing::model_tariffs::READINESS,
     "assistant:generated-artifacts",
     "assistant:org-agents",
+    super::feature_flag_service::ORG_AGENT_ACCESS_FLAG_KEY,
     super::org_channel_service::FLAG,
+    super::channel_guest_access::FLAG,
     super::org_channel_service::GUEST_GRANTS_READINESS,
     "assistant:shared-agents",
     super::collaboration_group_service::READINESS,
@@ -160,11 +184,13 @@ pub const CAPABILITIES: &[&str] = &[
     super::execution_permission_channel::READINESS,
     super::feature_flag_service::HOSTED_CONNECT_INTENT_FLAG_KEY,
     "approval:required-web-v1",
+    super::org_service_approvers::FLAG,
     // Older transport writers do not wait for relay sockets before remote setup.
     "channel:discord-gateway",
     super::nyxbot_gateway_source::READINESS,
     super::nyxbot_response_recovery::RELAY_READINESS,
     super::nyxbot_dispatch_identity::READINESS,
+    super::telegram_media_notice::READINESS,
     super::channel_media_authority::READINESS,
     super::billing::usage_comparison::coverage::READINESS,
     super::skill_runs::READINESS,
@@ -266,18 +292,30 @@ pub async fn observe_with_automation(
     if automation_enabled {
         capabilities.push(AUTOMATION_COMPLETION);
     }
+    if local.retirement_cohort.is_some() {
+        capabilities.push(super::key_lifecycle::retirement::CAPABILITY);
+    }
     let observed = observe_for(db, local, &capabilities).await;
     let started = Instant::now();
-    let ready = observed.is_ok()
-        && capabilities.contains(&TURN_HANDOFF)
-        && serving_report_for(db, local, TURN_HANDOFF)
-            .await
-            .is_ok_and(|report| report.activated && report.serving_ready);
+    let mut deadlines = [None; 3];
+    for (deadline, capability) in
+        deadlines
+            .iter_mut()
+            .zip([TURN_HANDOFF, TEAM_HANDOFF, CHAT_HANDOFF])
+    {
+        if observed.is_err()
+            || !serving_report_for(db, local, capability)
+                .await
+                .is_ok_and(|report| report.activated && report.serving_ready)
+        {
+            break;
+        }
+        *deadline = Some(started + std::time::Duration::from_secs(15));
+    }
     *local
         .turn_restart_ready_until
         .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) =
-        ready.then(|| started + std::time::Duration::from_secs(15));
+        .unwrap_or_else(|poison| poison.into_inner()) = deadlines;
     observed
 }
 
@@ -343,7 +381,11 @@ async fn publish_observation(
     // Registration precedes serving. Preserve the database-time lower bound
     // on this generation's admission lifetime across every heartbeat. Old
     // generations without it remain unprovable for legacy usage recovery.
-    let fields = bson::to_document(&row).map_err(|_| AppError::SecurityReadinessUnavailable)?;
+    let mut fields = bson::to_document(&row).map_err(|_| AppError::SecurityReadinessUnavailable)?;
+    if let Some(cohort) = &local.retirement_cohort {
+        fields.insert("retirement_cohort", cohort);
+    }
+
     let mut set = bson::Document::new();
     for (key, value) in fields {
         if key != "_id" && key != "observed_at" {
@@ -809,7 +851,69 @@ async fn activation_audit(
     }
 }
 
+/// First activation freezes the service set visible to Grants on existing Meta
+/// bindings. Serialize it with legacy saves that could expand that set.
+pub(crate) async fn fence_org_guest_grants_activation(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+) -> AppResult<()> {
+    db.collection::<bson::Document>(ROLLOUTS)
+        .update_one(
+            doc! {"_id":"nyxbot-org-guest-grants-activation-fence"},
+            doc! {"$inc":{"revision":1_i64}},
+        )
+        .upsert(true)
+        .session(session)
+        .await?;
+    Ok(())
+}
+
+/// A recorded activation is durable even while an incompatible replica returns.
+/// Inspect the indexed marker under the same transaction as the legacy edit.
+pub(crate) async fn org_guest_grants_activated_in_session(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+) -> AppResult<bool> {
+    Ok(db.collection::<bson::Document>(ROLLOUTS)
+        .find_one(doc! {"record_kind":RECORD_KIND,"capability":super::org_channel_service::GUEST_GRANTS_READINESS})
+        .projection(doc! {"_id":1})
+        .session(session)
+        .await?
+        .is_some())
+}
+
 async fn insert_activation(db: &Database, capability: &str) -> AppResult<bool> {
+    if capability == super::mcp_session_storage::READINESS {
+        return super::transaction_service::run_db_only(db, &db, |tx, db| {
+            Box::pin(async move {
+                super::mcp_session_storage::fence_activation(db, tx).await?;
+                publish_activation(db, super::mcp_session_storage::READINESS, Some(tx)).await
+            })
+        })
+        .await;
+    }
+    if capability != super::org_channel_service::GUEST_GRANTS_READINESS {
+        return publish_activation(db, capability, None).await;
+    }
+    super::transaction_service::run_db_only(db, &db, |session, db| {
+        Box::pin(async move {
+            fence_org_guest_grants_activation(db, session).await?;
+            publish_activation(
+                db,
+                super::org_channel_service::GUEST_GRANTS_READINESS,
+                Some(session),
+            )
+            .await
+        })
+    })
+    .await
+}
+
+async fn publish_activation(
+    db: &Database,
+    capability: &str,
+    session: Option<&mut mongodb::ClientSession>,
+) -> AppResult<bool> {
     let record = SecurityCapabilityActivation {
         id: uuid::Uuid::new_v4().to_string(),
         record_kind: RECORD_KIND.into(),
@@ -818,15 +922,18 @@ async fn insert_activation(db: &Database, capability: &str) -> AppResult<bool> {
     };
     // Equal unique-index predicates plus $setOnInsert make concurrent
     // heartbeats converge on one immutable first activation timestamp.
-    let result = db
-        .collection::<SecurityCapabilityActivation>(ROLLOUTS)
+    let activations = db.collection::<SecurityCapabilityActivation>(ROLLOUTS);
+    let update = activations
         .update_one(
             doc! {"record_kind": RECORD_KIND, "capability": capability},
             doc! {"$setOnInsert": bson::to_document(&record)
             .map_err(|_| AppError::SecurityReadinessUnavailable)?},
         )
-        .upsert(true)
-        .await?;
+        .upsert(true);
+    let result = match session {
+        Some(session) => update.session(session).await?,
+        None => update.await?,
+    };
     Ok(result.upserted_id.is_some())
 }
 
@@ -856,7 +963,11 @@ async fn serving_report_for(
 }
 
 fn known_capability(capability: &str) -> bool {
-    CAPABILITIES.contains(&capability) || capability == AUTOMATION_COMPLETION
+    CAPABILITIES.contains(&capability)
+        || matches!(
+            capability,
+            AUTOMATION_COMPLETION | super::key_lifecycle::retirement::CAPABILITY
+        )
 }
 
 /// Execution requires a known capability; unknown contracts fail closed.
@@ -882,7 +993,9 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
         models::EXECUTION_READINESS,
         models::BILLING_READINESS,
     ];
-    let required = if key == models::FLAG {
+    let required = if key == super::billing::transfers::FLAG {
+        &[super::billing::transfers::READINESS][..]
+    } else if key == models::FLAG {
         if model_capabilities
             .iter()
             .any(|capability| !CAPABILITIES.contains(capability))
@@ -934,8 +1047,70 @@ pub(crate) async fn ready_turn_restart_test_replica(db: &Database) {
 }
 
 #[cfg(test)]
+pub(crate) async fn refresh_test_replica_heartbeat(db: &Database) {
+    let result = db
+        .collection::<SecurityReplica>(COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": "test-process"},
+            doc! {"$currentDate": {"observed_at": true}},
+        )
+        .await
+        .expect("refresh the fixture replica heartbeat");
+    assert_eq!(
+        result.matched_count, 1,
+        "fixture replica must be registered"
+    );
+}
+
+#[cfg(test)]
+pub(crate) async fn observe_test_handoff_readiness(db: &Database, ready: bool) {
+    ready_test_replica(db).await;
+    stop_test_replica(db).await;
+    if !ready {
+        let legacy = overlapping_test_replica(db).await;
+        remove_test_replica_capability(db, &legacy, TURN_HANDOFF).await;
+    }
+    observe_with_automation(db, runtime().unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(turn_restart_enrollment_ready(), ready);
+}
+
+#[cfg(test)]
+pub(crate) async fn observe_v2_only_test_fleet(db: &Database) {
+    let legacy = overlapping_test_replica(db).await;
+    remove_test_replica_capability(db, &legacy, TEAM_HANDOFF).await;
+    observe_with_automation(db, runtime().unwrap(), false)
+        .await
+        .unwrap();
+    assert!(turn_restart_enrollment_ready());
+    assert!(!team_restart_enrollment_ready());
+    assert!(!chat_restart_enrollment_ready());
+}
+
+#[cfg(test)]
+pub(crate) async fn observe_v3_only_test_fleet(db: &Database) {
+    let legacy = overlapping_test_replica(db).await;
+    remove_test_replica_capability(db, &legacy, CHAT_HANDOFF).await;
+    observe_with_automation(db, runtime().unwrap(), false)
+        .await
+        .unwrap();
+    assert!(team_restart_enrollment_ready());
+    assert!(!chat_restart_enrollment_ready());
+}
+
+#[cfg(test)]
 pub(crate) async fn ready_automation_test_replica(db: &Database) {
     drop(ready_test_replica_inner(db, true, None).await);
+}
+
+#[cfg(test)]
+pub(crate) async fn observe_retirement_test_replica(db: &Database, cohort: String) {
+    ready_test_replica(db).await;
+    stop_test_replica(db).await;
+    let mut local = runtime().unwrap().clone();
+    local.retirement_cohort = Some(cohort);
+    observe_with_automation(db, &local, false).await.unwrap();
 }
 
 #[cfg(test)]
@@ -1005,6 +1180,7 @@ async fn ready_test_replica_inner(
 ) -> tokio::task::JoinHandle<()> {
     stop_test_replica(db).await;
     let local = Runtime {
+        retirement_cohort: None,
         turn_restart_ready_until: Default::default(),
         identity: ReplicaIdentity {
             instance_name: "test-backend".into(),

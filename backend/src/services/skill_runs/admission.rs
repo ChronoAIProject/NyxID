@@ -47,6 +47,7 @@ pub(crate) struct Admitted {
     pub audits: Vec<(&'static str, Value)>,
     /// The Resume/Retry duplicate fence for this turn (`retry_digests`).
     pub retry_digests: Vec<String>,
+    pub business_identities: Vec<String>,
 }
 
 /// Whether an admission carries queued owner actions: an ordinary event wake
@@ -58,6 +59,7 @@ pub(crate) fn takes_owner_actions(
     voice: bool,
 ) -> bool {
     start.origin == TurnOrigin::Event
+        && !crate::services::assistant_skill_templates::queued_opening(row)
         && eligible_start(row, start, voice)
         && start.acknowledgement_id.is_none()
         && start.retry_of.is_none()
@@ -505,6 +507,9 @@ async fn run_action(
     row.skill_activity = true;
     row.open_skill_run_id = Some(run.id.clone());
     admitted.retry_digests.extend(fenced.digests);
+    admitted
+        .business_identities
+        .extend(fenced.business_identities);
     admitted.owner_action = true;
     admitted.actions.push(OwnerAction {
         kind,

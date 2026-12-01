@@ -12,19 +12,15 @@ const steps: SkillRunStep[] = [
     status: "running",
     uses: { name: "voice-agent-telnyx", version: "1.0" },
     detail: "Writing its instructions.",
-    substeps: [
-      { id: "step-1", title: "Find or create the assistant", status: "done" },
-      { id: "step-2", title: "Write its instructions", status: "running" },
-    ],
   },
-  { id: "step-3", title: "Choose the voice", status: "pending", substeps: [{ id: "step-1", title: "Hidden until started", status: "pending" }] },
+  { id: "step-3", title: "Choose the voice", status: "pending" },
 ];
 
 describe("SkillRunChecklist", () => {
-  it("marks the current step, its progress and the used skill's own steps", () => {
+  it("marks the current step and its progress", () => {
     const onStop = vi.fn();
-    render(<SkillRunChecklist name="front-desk" version="1.0" kind="skillset" steps={steps} elapsed="0:42" onStop={onStop} />);
-    expect(screen.getByText("Running skillset")).toBeInTheDocument();
+    render(<SkillRunChecklist name="front-desk" version="1.0" steps={steps} elapsed="0:42" onStop={onStop} />);
+    expect(screen.getByText("Running skill")).toBeInTheDocument();
     // The visible label carries the running step's elapsed time; the live
     // region announces the step only, never the ticking time.
     expect(screen.getByTestId("skill-run-label")).toHaveTextContent("Step 2 of 3 · 0:42");
@@ -34,9 +30,7 @@ describe("SkillRunChecklist", () => {
     const list = screen.getByRole("list", { name: "Steps" });
     const current = within(list).getAllByRole("listitem").find((item) => item.getAttribute("aria-current") === "step");
     expect(current).toHaveTextContent("Create the voice agent");
-    expect(within(current!).getAllByLabelText("Running")).toHaveLength(2);
-    expect(within(current!).getByRole("list", { name: "voice-agent-telnyx steps" })).toHaveTextContent("Write its instructions");
-    expect(screen.queryByText("Hidden until started")).not.toBeInTheDocument();
+    expect(within(current!).getAllByLabelText("Running")).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     expect(onStop).toHaveBeenCalledOnce();
   });
@@ -46,7 +40,6 @@ describe("SkillRunChecklist", () => {
       <SkillRunChecklist
         name="front-desk"
         version="1.0"
-        kind="skill"
         steps={[first, { id: "step-2", title: "Choose the voice", status: "needs_you", detail: "Pick a voice." }]}
       />,
     );
@@ -62,7 +55,6 @@ describe("SkillRunChecklist", () => {
       <SkillRunChecklist
         name="front-desk"
         version="1.0"
-        kind="skillset"
         steps={[first, { id: "step-2", title: "Payment links", status: "skipped" }]}
         onStop={vi.fn()}
       />,
@@ -79,7 +71,6 @@ describe("SkillRunChecklist", () => {
       <SkillRunChecklist
         name="front-desk"
         version="1.0"
-        kind="skillset"
         steps={[first, failed, { id: "step-3", title: "Payment links", status: "skipped" }]}
         onStop={vi.fn()}
       />,
@@ -92,7 +83,6 @@ describe("SkillRunChecklist", () => {
       <SkillRunChecklist
         name="front-desk"
         version="1.0"
-        kind="skillset"
         steps={[first, failed, { id: "step-3", title: "Payment links", status: "pending" }]}
         onStop={vi.fn()}
       />,
@@ -103,12 +93,11 @@ describe("SkillRunChecklist", () => {
       <SkillRunChecklist
         name="front-desk"
         version="1.0"
-        kind="skillset"
         steps={[first, failed, { id: "step-3", title: "Payment links", status: "running" }]}
         onStop={vi.fn()}
       />,
     );
-    expect(screen.getByText("Running skillset")).toBeInTheDocument();
+    expect(screen.getByText("Running skill")).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Step 3 of 3");
     expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
   });
@@ -125,7 +114,6 @@ describe("SkillRunChecklist with the server's run state", () => {
       <SkillRunChecklist
         name="research"
         version="1.0"
-        kind="skill"
         state="paused"
         steps={[done, { id: "step-2", title: "Research it", status: "paused", detail: "Reading 3 of 5" }]}
         onResume={onResume}
@@ -145,7 +133,6 @@ describe("SkillRunChecklist with the server's run state", () => {
       <SkillRunChecklist
         name="research"
         version="1.0"
-        kind="skill"
         state="cancelled"
         steps={[
           done,
@@ -168,7 +155,6 @@ describe("SkillRunChecklist with the server's run state", () => {
       <SkillRunChecklist
         name="research"
         version="1.0"
-        kind="skill"
         state="failed"
         steps={[done, { id: "step-2", title: "Research it", status: "failed", outcome: "You declined what this step needed." }]}
         onRetry={onRetry}
@@ -189,7 +175,6 @@ describe("SkillRunChecklist with the server's run state", () => {
       <SkillRunChecklist
         name="research"
         version="1.0"
-        kind="skill"
         state="waiting"
         steps={[done, {
           id: "step-2", title: "Open the issue", status: "needs_you",
@@ -214,18 +199,18 @@ describe("SkillRunChecklist with the server's run state", () => {
       { id: "step-2", title: "Research it", status: second === "running" ? "running" : "pending", detail: second === "running" ? detail : null },
     ];
     const { rerender } = render(
-      <SkillRunChecklist name="research" version="1.0" kind="skill" state="running" steps={steps("Restating", "pending")} />,
+      <SkillRunChecklist name="research" version="1.0" state="running" steps={steps("Restating", "pending")} />,
     );
     const regions = screen.getAllByRole("status");
     expect(regions).toHaveLength(1);
     expect(regions[0]).toHaveAttribute("aria-live", "polite");
     expect(regions[0]).toHaveTextContent("research: Step 1 of 2, Agree the question. Running.");
-    rerender(<SkillRunChecklist name="research" version="1.0" kind="skill" state="running" steps={steps("Confirming", "pending")} elapsed="0:05" />);
+    rerender(<SkillRunChecklist name="research" version="1.0" state="running" steps={steps("Confirming", "pending")} elapsed="0:05" />);
     expect(screen.getByRole("status")).toHaveTextContent("research: Step 1 of 2, Agree the question. Running.");
     expect(screen.getByRole("status")).not.toHaveTextContent("Confirming");
-    rerender(<SkillRunChecklist name="research" version="1.0" kind="skill" state="running" steps={steps("Reading 1 of 5")} />);
+    rerender(<SkillRunChecklist name="research" version="1.0" state="running" steps={steps("Reading 1 of 5")} />);
     expect(screen.getByRole("status")).toHaveTextContent("research: Step 2 of 2, Research it. Running.");
-    rerender(<SkillRunChecklist name="research" version="1.0" kind="skill" state="done" steps={[done, { ...done, id: "step-2" }]} />);
+    rerender(<SkillRunChecklist name="research" version="1.0" state="done" steps={[done, { ...done, id: "step-2" }]} />);
     expect(screen.getByRole("status")).toHaveTextContent("research: Finished · 2 steps.");
   });
 
@@ -234,7 +219,6 @@ describe("SkillRunChecklist with the server's run state", () => {
       <SkillRunChecklist
         name="research"
         version="1.0"
-        kind="skill"
         state="running"
         steps={[
           done,
@@ -259,7 +243,7 @@ describe("SkillRunChecklist with the server's run state", () => {
   it("works from the keyboard with a visible focus ring", async () => {
     const user = userEvent.setup();
     const onStop = vi.fn();
-    render(<SkillRunChecklist name="research" version="1.0" kind="skill" state="running" steps={[done, { id: "s2", title: "Research it", status: "running" }]} onStop={onStop} />);
+    render(<SkillRunChecklist name="research" version="1.0" state="running" steps={[done, { id: "s2", title: "Research it", status: "running" }]} onStop={onStop} />);
     await user.tab();
     const stop = screen.getByRole("button", { name: "Stop" });
     expect(stop).toHaveFocus();
@@ -273,7 +257,6 @@ describe("SkillRunChecklist with the server's run state", () => {
       <SkillRunChecklist
         name={HOSTILE}
         version="1.0"
-        kind="skill"
         state="running"
         steps={[{ id: "s", title: HOSTILE, status: "running", detail: HOSTILE, outcome: null }]}
       />,

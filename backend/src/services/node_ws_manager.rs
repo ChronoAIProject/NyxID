@@ -1,5 +1,6 @@
 use crate::crypto::secret_json::SecretJson;
 use crate::models::default_request_header::SecretHeaders;
+use nyxid_service_adapters::SecretText;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -96,8 +97,8 @@ pub struct NodeProxyRequest {
     pub service_slug: String,
     pub base_url: String,
     pub method: String,
-    pub path: String,
-    pub query: Option<String>,
+    pub path: SecretText,
+    pub query: Option<SecretText>,
     pub headers: SecretHeaders,
     /// Raw bytes (serialized to base64 in WS message)
     #[serde(default, with = "optional_base64_bytes")]
@@ -220,6 +221,7 @@ pub enum WebTerminalChunk {
 }
 
 pub(crate) enum NodeProxyOutcome {
+    DestinationMismatch,
     Response(ProxyResponseType),
     RetryableFailure {
         message: String,
@@ -284,8 +286,8 @@ pub struct NodeWsProxyRequest {
     pub session_id: String,
     pub service_slug: String,
     pub base_url: String,
-    pub path: String,
-    pub query: Option<String>,
+    pub path: SecretText,
+    pub query: Option<SecretText>,
     pub headers: SecretHeaders,
     pub ws_frame_injections: Vec<WsFrameInjection>,
 }
@@ -376,6 +378,24 @@ pub struct NodeRequestSignature {
     pub timestamp: String,
     pub nonce: String,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination_signature: Option<String>,
+}
+
+fn select_destination_signature(
+    mut prepared: Option<NodeRequestSignature>,
+    required: bool,
+) -> Result<Option<NodeRequestSignature>, NodeProxyFailure> {
+    if required {
+        let error = || {
+            NodeProxyFailure::before_dispatch(AppError::Forbidden(
+                "Destination signature required by node".into(),
+            ))
+        };
+        let signed = prepared.as_mut().ok_or_else(error)?;
+        signed.signature = signed.destination_signature.take().ok_or_else(error)?;
+    }
+    Ok(prepared)
 }
 
 impl fmt::Debug for NodeRequestSignature {
@@ -398,6 +418,7 @@ pub(crate) enum NodeOutboundMessage {
 
 /// Handle for sending messages to a connected node.
 struct NodeConnection {
+    destination_binding_v1: bool,
     desktop_streams: DashMap<String, tokio::sync::broadcast::Sender<Arc<Vec<u8>>>>,
     /// UUID for this exact WebSocket. It fences a reconnect handled by the
     /// same process from teardown performed by the older reader task.
@@ -503,9 +524,10 @@ pub struct NodeWsManager {
     >,
     /// Proxy request timeout in seconds
     proxy_timeout_secs: u64,
-    /// Maximum concurrent WebSocket connections (authenticated + pending auth)
+    /// Maximum concurrent authenticated WebSocket connections
     max_connections: usize,
-    /// Reservations held from upgrade admission through socket teardown.
+    pending_handshakes: Arc<tokio::sync::Semaphore>,
+    /// Reservations held after authentication through socket teardown.
     connection_reservations: AtomicUsize,
     cancelled_proxy_requests: DashMap<String, std::time::Instant>,
     cluster_dispatch:
@@ -538,9 +560,9 @@ struct WsProxyRequest {
     service_slug: String,
     base_url: String,
     method: String,
-    path: String,
+    path: SecretText,
     #[serde(skip_serializing_if = "Option::is_none")]
-    query: Option<String>,
+    query: Option<SecretText>,
     headers: SecretJson,
     #[serde(skip_serializing_if = "Option::is_none")]
     body: Option<String>,
@@ -600,9 +622,9 @@ struct WsProxyOpen {
     session_id: String,
     service_slug: String,
     base_url: String,
-    path: String,
+    path: SecretText,
     #[serde(skip_serializing_if = "Option::is_none")]
-    query: Option<String>,
+    query: Option<SecretText>,
     headers: SecretJson,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ws_frame_injections: Vec<WsFrameInjection>,
@@ -674,6 +696,8 @@ struct WsSshExecCancel {
 
 #[derive(Debug, Serialize)]
 struct WsSshNodeExecOpen {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature_version: Option<u8>,
     #[serde(rename = "type")]
     msg_type: &'static str,
     request_id: String,
@@ -1254,6 +1278,7 @@ pub(crate) fn map_retryable_node_failure(message: String, reason: Option<&str>) 
 
 fn map_ssh_exec_result_error(message: String, code: Option<u32>, node_key: bool) -> AppError {
     match code {
+        Some(8014) => AppError::NodeCredentialDestinationMismatch,
         Some(1011) => AppError::SshNodeKeyMissing(message),
         Some(1012) => AppError::SshHostKeyMismatch(message),
         Some(1013) => AppError::SshNodeExecChannelClosed(message),
@@ -1288,21 +1313,23 @@ pub fn compute_hmac_signature(
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 
-    let body_b64 = body
-        .map(|b| {
+    let body_b64 = zeroize::Zeroizing::new(
+        body.map(|b| {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD.encode(b)
         })
-        .unwrap_or_default();
-
-    let message = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        timestamp,
-        nonce,
-        method,
-        path,
-        query.unwrap_or(""),
-        body_b64,
+        .unwrap_or_default(),
+    );
+    let message = SecretText::from(
+        [
+            timestamp,
+            nonce,
+            method,
+            path,
+            query.unwrap_or(""),
+            &body_b64,
+        ]
+        .join("\n"),
     );
 
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key size");
@@ -1316,28 +1343,40 @@ pub fn compute_http_v2_signature(
     nonce: &str,
     request: &NodeProxyRequest,
 ) -> String {
+    compute_http_destination_signature(secret, timestamp, nonce, request, "nyxid-node-http.v2")
+}
+
+fn compute_http_destination_signature(
+    secret: &[u8],
+    timestamp: &str,
+    nonce: &str,
+    request: &NodeProxyRequest,
+    domain: &str,
+) -> String {
     use base64::Engine;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
-    let body = request
-        .body
-        .as_ref()
-        .map(|body| base64::engine::general_purpose::STANDARD.encode(body))
-        .unwrap_or_default();
-    let message = serde_json::json!([
-        "nyxid-node-http.v2",
+    let body = zeroize::Zeroizing::new(
+        request
+            .body
+            .as_ref()
+            .map(|body| base64::engine::general_purpose::STANDARD.encode(body))
+            .unwrap_or_default(),
+    );
+    let message = crate::crypto::secret_json::to_secret_string(&[
+        domain,
         timestamp,
         nonce,
-        request.service_id,
-        request.service_slug,
+        &request.service_id,
+        &request.service_slug,
         request.target_id.as_deref().unwrap_or(""),
-        request.base_url,
-        request.method,
-        request.path,
+        &request.base_url,
+        &request.method,
+        request.path.as_str(),
         request.query.as_deref().unwrap_or(""),
-        body,
+        &body,
     ])
-    .to_string();
+    .expect("string fields serialize to JSON");
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key size");
     mac.update(message.as_bytes());
     hex::encode(mac.finalize().into_bytes())
@@ -1360,6 +1399,15 @@ pub fn sign_proxy_request(secret: &[u8], request: &NodeProxyRequest) -> NodeRequ
         )
     };
     NodeRequestSignature {
+        destination_signature: request.target_id.is_none().then(|| {
+            compute_http_destination_signature(
+                secret,
+                &timestamp,
+                &nonce,
+                request,
+                "nyxid-node-http.v3",
+            )
+        }),
         timestamp,
         nonce,
         signature,
@@ -1405,6 +1453,7 @@ pub fn sign_ssh_tunnel_request(
         request.port,
     );
     NodeRequestSignature {
+        destination_signature: None,
         timestamp,
         nonce,
         signature,
@@ -1468,6 +1517,7 @@ pub fn sign_ssh_exec_request(secret: &[u8], request: &NodeSshExecRequest) -> Nod
         },
     );
     NodeRequestSignature {
+        destination_signature: None,
         timestamp,
         nonce,
         signature,
@@ -1515,6 +1565,7 @@ pub fn sign_ssh_node_exec_request(
     secret: &[u8],
     request: &NodeSshNodeKeyExecRequest,
 ) -> NodeRequestSignature {
+    use hmac::Mac;
     let timestamp = chrono::Utc::now().to_rfc3339();
     let nonce = uuid::Uuid::new_v4().to_string();
     let signature = compute_ssh_node_exec_hmac_signature(
@@ -1530,6 +1581,16 @@ pub fn sign_ssh_node_exec_request(
         },
     );
     NodeRequestSignature {
+        destination_signature: Some(hex::encode(
+            nyxid_machine::signing::ssh_destination_mac(
+                secret,
+                &signature,
+                request.target_host.as_deref(),
+                request.target_port,
+            )
+            .finalize()
+            .into_bytes(),
+        )),
         timestamp,
         nonce,
         signature,
@@ -1608,6 +1669,7 @@ pub fn sign_web_terminal_request(
         },
     );
     NodeRequestSignature {
+        destination_signature: None,
         timestamp,
         nonce,
         signature,
@@ -1644,6 +1706,7 @@ impl NodeWsManager {
             proxy_timeout_secs,
             max_connections,
             connection_reservations: AtomicUsize::new(0),
+            pending_handshakes: Arc::new(tokio::sync::Semaphore::new(32)),
             cancelled_proxy_requests: DashMap::new(),
             cluster_dispatch: std::sync::OnceLock::new(),
         }
@@ -1656,7 +1719,11 @@ impl NodeWsManager {
         let _ = self.cluster_dispatch.set(dispatch);
     }
 
-    /// Total sockets reserved before upgrade, including pending authentication.
+    pub fn try_reserve_handshake(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.pending_handshakes.clone().try_acquire_owned().ok()
+    }
+
+    /// Authenticated sockets that hold an established connection slot.
     pub fn total_connection_count(&self) -> usize {
         self.connection_reservations.load(Ordering::Acquire)
     }
@@ -1666,7 +1733,7 @@ impl NodeWsManager {
         self.max_connections
     }
 
-    /// Atomically reserve one per-replica socket slot before the HTTP upgrade.
+    /// Reserve an established slot after authentication succeeds.
     pub fn try_reserve_connection(self: &Arc<Self>) -> Option<NodeConnectionReservation> {
         let mut current = self.connection_reservations.load(Ordering::Acquire);
         loop {
@@ -1721,11 +1788,22 @@ impl NodeWsManager {
             .0
     }
 
+    #[cfg(test)]
     pub(crate) fn register_connection_with_id(
         &self,
         node_id: &str,
         connection_id: String,
         tx: mpsc::Sender<NodeOutboundMessage>,
+    ) -> NodeConnectionRegistration {
+        self.register_negotiated_connection(node_id, connection_id, tx, false)
+    }
+
+    pub(crate) fn register_negotiated_connection(
+        &self,
+        node_id: &str,
+        connection_id: String,
+        tx: mpsc::Sender<NodeOutboundMessage>,
+        destination_binding_v1: bool,
     ) -> NodeConnectionRegistration {
         let (close_tx, close_rx) = tokio::sync::watch::channel(None);
         let pending = Arc::new(DashMap::new());
@@ -1739,6 +1817,7 @@ impl NodeWsManager {
         let previous = self.connections.insert(
             node_id.to_string(),
             NodeConnection {
+                destination_binding_v1,
                 desktop_streams: DashMap::new(),
                 connection_id,
                 tx,
@@ -2019,6 +2098,26 @@ impl NodeWsManager {
         expected_connection_id: Option<&str>,
         _billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
     ) -> Result<ProxyResponseType, NodeProxyFailure> {
+        self.send_proxy_request_classified_prepared_guarded(
+            node_id,
+            request,
+            prepared_signature,
+            expected_connection_id,
+            _billing_egress_permit,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_proxy_request_classified_prepared_guarded(
+        &self,
+        node_id: &str,
+        request: NodeProxyRequest,
+        prepared_signature: Option<NodeRequestSignature>,
+        expected_connection_id: Option<&str>,
+        _billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
+        guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
+    ) -> Result<ProxyResponseType, NodeProxyFailure> {
         let mut operation = crate::turn_trace::Operation::start(
             crate::turn_trace::TurnContext::current(),
             crate::turn_trace::Stage::NodeHeaders,
@@ -2055,6 +2154,13 @@ impl NodeWsManager {
                     ));
                 }
             }
+            let bound = conn.destination_binding_v1 && request.target_id.is_none();
+            let signature_version = if bound {
+                Some(3)
+            } else {
+                request.target_id.as_ref().map(|_| 2)
+            };
+            let prepared_signature = select_destination_signature(prepared_signature, bound)?;
             let node_body_limit = conn
                 .capabilities
                 .lock()
@@ -2071,23 +2177,6 @@ impl NodeWsManager {
             }
             let request_id = request.request_id.clone();
             let dispatch_gate = conn.proxy_dispatch_gate.clone();
-            let _dispatch_guard = dispatch_gate.lock().map_err(|_| {
-                NodeProxyFailure::before_dispatch(AppError::Internal(
-                    "Node proxy dispatch gate is unavailable".to_string(),
-                ))
-            })?;
-            if self.take_proxy_cancellation(node_id, &request_id) {
-                return Err(NodeProxyFailure::before_dispatch(
-                    AppError::ClientDisconnected,
-                ));
-            }
-
-            // Create oneshot channel for response correlation. The response may be a
-            // complete payload or a live streaming receiver.
-            let (resp_tx, resp_rx) = oneshot::channel();
-            conn.pending
-                .insert(request_id.clone(), PendingRequest::Awaiting(resp_tx));
-
             // Build headers as JSON object
             let headers_map: serde_json::Map<String, serde_json::Value> = request
                 .headers
@@ -2112,7 +2201,7 @@ impl NodeWsManager {
 
             // Build WS message
             let ws_msg = WsProxyRequest {
-                signature_version: request.target_id.as_ref().map(|_| 2),
+                signature_version,
                 target_id: request.target_id,
                 msg_type: "proxy_request",
                 request_id: request_id.clone(),
@@ -2130,11 +2219,45 @@ impl NodeWsManager {
             };
 
             let msg_json = crate::crypto::secret_json::to_secret_string(&ws_msg).map_err(|e| {
-                conn.pending.remove(&request_id);
                 NodeProxyFailure::before_dispatch(AppError::Internal(format!(
                     "Failed to serialize proxy request: {e}"
                 )))
             })?;
+
+            // All request encoding/capability checks precede the fixed transfer's
+            // durable wire CAS. Never hold the synchronous cancellation lock
+            // across its database/authority awaits.
+            let connection_id = conn.connection_id.clone();
+            drop(conn);
+            #[cfg(test)]
+            tests::before_proxy_wire()
+                .await
+                .map_err(NodeProxyFailure::before_dispatch)?;
+            if let Some(guard) = guard {
+                guard
+                    .begin_zoho_lark_dispatch()
+                    .await
+                    .map_err(NodeProxyFailure::before_dispatch)?;
+            }
+            let conn = self
+                .connection_for(node_id, Some(&connection_id))
+                .map_err(NodeProxyFailure::before_dispatch)?;
+            let _dispatch_guard = dispatch_gate.lock().map_err(|_| {
+                NodeProxyFailure::before_dispatch(AppError::Internal(
+                    "Node dispatch gate unavailable".into(),
+                ))
+            })?;
+            if self.take_proxy_cancellation(node_id, &request_id) {
+                return Err(NodeProxyFailure::before_dispatch(
+                    AppError::ClientDisconnected,
+                ));
+            }
+
+            // Correlation and enqueue share the cancellation gate. No pending
+            // entry or transport cancellation guard exists across the await.
+            let (resp_tx, resp_rx) = oneshot::channel();
+            conn.pending
+                .insert(request_id.clone(), PendingRequest::Awaiting(resp_tx));
 
             // H4: Use try_send on bounded channel. If the channel is full, the node
             // is not keeping up (slow or malicious) — treat as offline.
@@ -2167,6 +2290,9 @@ impl NodeWsManager {
                     cancellation_guard.armed = false;
                     Ok(response)
                 }
+                Ok(Ok(NodeProxyOutcome::DestinationMismatch)) => Err(
+                    NodeProxyFailure::before_dispatch(AppError::NodeCredentialDestinationMismatch),
+                ),
                 Ok(Ok(NodeProxyOutcome::RetryableFailure { message, reason })) => {
                     let error = map_retryable_node_failure(message, reason.as_deref());
                     if matches!(error, AppError::NodeCredentialMissing(_)) {
@@ -2204,7 +2330,7 @@ impl NodeWsManager {
     /// buffered requests, a dispatched upload is never replayed on a fallback.
     pub(crate) async fn proxy_upload(
         self: &Arc<Self>,
-        request: nyxid_machine::Request,
+        request: nyxid_machine::Request<nyxid_service_adapters::secret_json::WireJson>,
         body: axum::body::Body,
         expected_connection_id: Option<&str>,
     ) -> Result<ProxyResponseType, NodeProxyFailure> {
@@ -2215,7 +2341,7 @@ impl NodeWsManager {
         let result: Result<ProxyResponseType, NodeProxyFailure> = async {
         use futures::StreamExt;
         let header_timeout = if request.operation == nyxid_machine::Operation::ProxyUpload
-            && request.parameters["git"] == true
+            && request.parameters.0["git"] == true
         {
             nyxid_machine::GIT_UPLOAD_TIMEOUT_SECS
         } else {
@@ -2246,22 +2372,27 @@ impl NodeWsManager {
                 AppError::MachineCapabilityDisabled,
             ));
         }
-        let mut value = serde_json::to_value(request).map_err(|_| {
+        let mut value = SecretJson(serde_json::to_value(&request).map_err(|_| {
             NodeProxyFailure::before_dispatch(AppError::Internal(
                 "Upload metadata encoding failed".into(),
             ))
-        })?;
+        })?);
         value["type"] = serde_json::json!(if value["version"] == 2 {
             "proxy_upload_v2"
         } else {
             "proxy_upload"
         });
+        let opening = crate::crypto::secret_json::to_secret_string(&value).map_err(|_| {
+            NodeProxyFailure::before_dispatch(AppError::Internal(
+                "Upload metadata encoding failed".into(),
+            ))
+        })?;
         let (response_tx, response_rx) = oneshot::channel();
         conn.pending
             .insert(request_id.clone(), PendingRequest::Awaiting(response_tx));
         let sender = conn.tx.clone();
         if sender
-            .try_send(NodeOutboundMessage::Text((value.to_string()).into()))
+            .try_send(NodeOutboundMessage::Text(opening))
             .is_err()
         {
             conn.pending.remove(&request_id);
@@ -2340,6 +2471,7 @@ impl NodeWsManager {
                 Ok(ProxyResponseType::Streaming(receiver.into()))
             }
             Ok(Ok(NodeProxyOutcome::Response(response))) => Ok(response),
+            Ok(Ok(NodeProxyOutcome::DestinationMismatch)) => Err(NodeProxyFailure::before_dispatch(AppError::NodeCredentialDestinationMismatch)),
             Ok(Ok(NodeProxyOutcome::RetryableFailure { message, reason })) => {
                 Err(NodeProxyFailure::after_dispatch(
                     map_retryable_node_failure(message, reason.as_deref()),
@@ -3302,7 +3434,9 @@ impl NodeWsManager {
         {
             match pending {
                 PendingRequest::Awaiting(sender) => {
-                    let outcome = if retryable {
+                    let outcome = if reason == Some("node_credential_destination_mismatch") {
+                        NodeProxyOutcome::DestinationMismatch
+                    } else if retryable {
                         NodeProxyOutcome::RetryableFailure {
                             message: error.to_string(),
                             reason: reason.map(str::to_string),
@@ -3689,6 +3823,8 @@ impl NodeWsManager {
         let conn = self
             .connection_for(node_id, expected_connection_id)
             .map_err(NodeProxyFailure::before_dispatch)?;
+        let bound = conn.destination_binding_v1;
+        let prepared_signature = select_destination_signature(prepared_signature, bound)?;
         let request_id = request.request_id.clone();
 
         let (resp_tx, resp_rx) = oneshot::channel();
@@ -3715,6 +3851,7 @@ impl NodeWsManager {
             .unwrap_or((None, None, None));
 
         let msg = crate::crypto::secret_json::to_secret_string(&WsSshNodeExecOpen {
+            signature_version: bound.then_some(2),
             msg_type: "ssh_node_exec_open",
             request_id: request.request_id,
             service_slug: request.service_slug,
@@ -4655,7 +4792,12 @@ impl NodeWsManager {
         {
             match pending {
                 PendingWsProxy::Awaiting(sender) => {
-                    let _ = sender.send(Err(AppError::WsProxyDownstream(error.to_string())));
+                    let refusal = if error == "node_credential_destination_mismatch" {
+                        AppError::NodeCredentialDestinationMismatch
+                    } else {
+                        AppError::WsProxyDownstream(error.to_string())
+                    };
+                    let _ = sender.send(Err(refusal));
                 }
                 PendingWsProxy::Active(tx) => {
                     let _ = tx.try_send(WsProxyFrame::Error(error.to_string()));
@@ -4680,15 +4822,17 @@ pub fn compute_ws_proxy_hmac_signature(
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 
-    let message = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        timestamp,
-        nonce,
-        session_id,
-        service_slug,
-        base_url,
-        path,
-        query.unwrap_or("")
+    let message = SecretText::from(
+        [
+            timestamp,
+            nonce,
+            session_id,
+            service_slug,
+            base_url,
+            path,
+            query.unwrap_or(""),
+        ]
+        .join("\n"),
     );
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key size");
     mac.update(message.as_bytes());
@@ -4709,6 +4853,7 @@ pub fn sign_ws_proxy_request(secret: &[u8], request: &NodeWsProxyRequest) -> Nod
         request.query.as_deref(),
     );
     NodeRequestSignature {
+        destination_signature: None,
         timestamp,
         nonce,
         signature,
@@ -4758,6 +4903,138 @@ mod tests {
         .expect("test billing route classification must be valid")
     }
 
+    tokio::task_local! {
+        static BEFORE_PROXY_WIRE: std::cell::RefCell<Option<futures::future::BoxFuture<'static, AppResult<()>>>>;
+    }
+    pub(super) async fn before_proxy_wire() -> AppResult<()> {
+        if let Some(hook) = BEFORE_PROXY_WIRE
+            .try_with(|slot| slot.borrow_mut().take())
+            .ok()
+            .flatten()
+        {
+            hook.await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pre_wire_refusal_drop_and_cancellation_do_not_cancel_or_close_shared_node() {
+        for outcome in ["refuse", "drop", "cancel"] {
+            let manager = NodeWsManager::new(5, 100);
+            let (tx, mut rx) = mpsc::channel(1);
+            manager.register_connection_with_id("node", "socket".into(), tx);
+            manager.record_capabilities(
+                "node",
+                &NodeCapabilitiesMsg {
+                    http_cancellation: true,
+                    ..Default::default()
+                },
+            );
+            let close = manager
+                .connections
+                .get("node")
+                .unwrap()
+                .close_tx
+                .subscribe();
+            manager
+                .connections
+                .get("node")
+                .unwrap()
+                .tx
+                .try_send(NodeOutboundMessage::Text("occupied".to_owned().into()))
+                .unwrap();
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (arrived, proceed) = (reached.clone(), release.clone());
+            let hook: futures::future::BoxFuture<'static, AppResult<()>> = Box::pin(async move {
+                arrived.notify_one();
+                if outcome == "refuse" {
+                    return Err(AppError::Forbidden("synthetic pre-wire refusal".into()));
+                }
+                proceed.notified().await;
+                Ok(())
+            });
+            let mut pending = Box::pin(BEFORE_PROXY_WIRE.scope(
+                std::cell::RefCell::new(Some(hook)),
+                manager.send_proxy_request_classified_prepared(
+                    "node",
+                    cancellation_request("never-sent"),
+                    None,
+                    Some("socket"),
+                    billing_egress_permit(crate::services::billing::BillingIngress::Proxy),
+                ),
+            ));
+            if outcome == "refuse" {
+                let failure = pending.await.err().expect("pre-wire refusal");
+                assert!(!failure.dispatched);
+            } else {
+                tokio::time::timeout(Duration::from_secs(1),async {
+                    tokio::select! { _ = reached.notified()=>{}, _ = &mut pending=>panic!("guard must wait") }
+                }).await.unwrap();
+                assert!(!manager.has_pending_proxy_request("node", "never-sent"));
+                if outcome == "cancel" {
+                    manager
+                        .cancel_proxy_request_if("node", "socket", "never-sent")
+                        .unwrap();
+                    release.notify_one();
+                    let failure = pending.await.err().expect("cancelled before enqueue");
+                    assert!(!failure.dispatched);
+                    assert!(matches!(failure.error, AppError::ClientDisconnected));
+                } else {
+                    drop(pending);
+                }
+            }
+            assert!(!manager.has_pending_proxy_request("node", "never-sent"));
+            assert!(
+                close.borrow().is_none(),
+                "a no-send refusal cannot close the shared connection"
+            );
+            let NodeOutboundMessage::Text(occupied) = rx.try_recv().unwrap() else {
+                panic!("sentinel")
+            };
+            assert_eq!(occupied.as_str(), "occupied");
+            assert!(
+                rx.try_recv().is_err(),
+                "neither request nor cancellation was queued"
+            );
+            assert!(manager.has_connection("node", "socket"));
+            // Ordinary traffic on the same socket still completes, without a
+            // cancellation frame or a connection lifecycle signal.
+            let ordinary = manager.send_proxy_request_classified_prepared(
+                "node",
+                cancellation_request("ordinary"),
+                None,
+                Some("socket"),
+                billing_egress_permit(crate::services::billing::BillingIngress::Proxy),
+            );
+            let respond = async {
+                let NodeOutboundMessage::Text(frame) = rx.recv().await.unwrap() else {
+                    panic!("ordinary request")
+                };
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(frame["type"], "proxy_request");
+                assert_eq!(frame["request_id"], "ordinary");
+                manager.deliver_proxy_response(
+                    "node",
+                    NodeProxyResponse {
+                        request_id: "ordinary".into(),
+                        status: 200,
+                        headers: vec![],
+                        body: b"synthetic".to_vec(),
+                    },
+                );
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(ordinary, respond)
+            })
+            .await
+            .unwrap();
+            assert!(result.is_ok());
+            assert!(rx.try_recv().is_err());
+            assert!(close.borrow().is_none());
+        }
+    }
+
     #[tokio::test]
     async fn pool_node_cancel_queue_failure_closes_only_capable_session() {
         for capable in [false, true] {
@@ -4803,6 +5080,61 @@ mod tests {
             query: None,
             headers: Vec::new().into(),
             body: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn destination_binding_negotiates_per_socket_and_surfaces_refusal() {
+        let key = uuid::Uuid::new_v4();
+        for bound in [false, true] {
+            let manager = NodeWsManager::new(5, 100);
+            let (tx, mut rx) = mpsc::channel(4);
+            manager.register_negotiated_connection("node", "socket".into(), tx, bound);
+            let request = cancellation_request("binding");
+            let send = manager.send_proxy_request_classified(
+                "node",
+                request.clone(),
+                Some(key.as_bytes()),
+                billing_egress_permit(crate::services::billing::BillingIngress::Proxy),
+            );
+            let receive = async {
+                let Some(NodeOutboundMessage::Text(frame)) = rx.recv().await else {
+                    panic!("expected proxy request")
+                };
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                let signature = frame["signature"].as_str().unwrap();
+                let verify = |message: &Value| {
+                    nyxid_node_proxy_test::verify_request_signature(
+                        message,
+                        &hex::encode(key.as_bytes()),
+                        signature,
+                    )
+                };
+                assert!(verify(&frame));
+                if bound {
+                    assert_eq!(frame["signature_version"], 3);
+                    for field in ["service_id", "service_slug", "base_url", "path", "query"] {
+                        let mut other = frame.clone();
+                        other[field] =
+                            format!("{}-changed", frame[field].as_str().unwrap_or_default()).into();
+                        assert!(!verify(&other), "{field}");
+                    }
+                } else {
+                    assert!(frame.get("signature_version").is_none());
+                }
+                manager.deliver_proxy_error(
+                    "node",
+                    "binding",
+                    "refused",
+                    403,
+                    false,
+                    Some("node_credential_destination_mismatch"),
+                );
+            };
+            let (result, ()) = tokio::join!(send, receive);
+            let error = result.err().unwrap();
+            assert!(!error.dispatched);
+            assert_eq!(error.error.error_code(), 8014);
         }
     }
 
@@ -5032,7 +5364,7 @@ mod tests {
                     service_slug: "service".to_string(),
                     base_url: "https://example.test".to_string(),
                     method: "GET".to_string(),
-                    path: "/resource".to_string(),
+                    path: "/resource".into(),
                     query: None,
                     headers: (vec![]).into(),
                     body: None,
@@ -5071,7 +5403,7 @@ mod tests {
                     service_slug: "service".to_string(),
                     base_url: "https://example.test".to_string(),
                     method: "POST".to_string(),
-                    path: "/resource".to_string(),
+                    path: "/resource".into(),
                     query: None,
                     headers: (vec![]).into(),
                     body: None,
@@ -5118,7 +5450,7 @@ mod tests {
                     service_slug: "service".to_string(),
                     base_url: "https://example.test".to_string(),
                     method: "POST".to_string(),
-                    path: "/upload".to_string(),
+                    path: "/upload".into(),
                     query: None,
                     headers: (vec![]).into(),
                     body: Some(vec![0; 5]),
@@ -5156,7 +5488,7 @@ mod tests {
                     service_slug: "service".to_string(),
                     base_url: "https://example.test".to_string(),
                     method: "POST".to_string(),
-                    path: "/upload".to_string(),
+                    path: "/upload".into(),
                     query: None,
                     headers: (vec![]).into(),
                     body: Some(vec![0; LEGACY_NODE_PROXY_MAX_BODY_SIZE + 1]),
@@ -5621,7 +5953,7 @@ mod tests {
                     service_slug: "demo".to_string(),
                     base_url: "https://api.example.com".to_string(),
                     method: "GET".to_string(),
-                    path: "/stream".to_string(),
+                    path: "/stream".into(),
                     query: None,
                     headers: (vec![]).into(),
                     body: None,
@@ -5666,7 +5998,7 @@ mod tests {
                     service_slug: "demo".to_string(),
                     base_url: "https://api.example.com".to_string(),
                     method: "POST".to_string(),
-                    path: "/executions".to_string(),
+                    path: "/executions".into(),
                     query: None,
                     headers: (vec![]).into(),
                     body: Some(b"{}".to_vec()),
@@ -5697,7 +6029,7 @@ mod tests {
                     service_slug: "demo".to_string(),
                     base_url: "https://api.example.com".to_string(),
                     method: "POST".to_string(),
-                    path: "/executions".to_string(),
+                    path: "/executions".into(),
                     query: None,
                     headers: (vec![]).into(),
                     body: Some(b"{}".to_vec()),
@@ -5752,7 +6084,7 @@ mod tests {
                     service_slug: "demo".to_string(),
                     base_url: "https://api.example.com".to_string(),
                     method: "GET".to_string(),
-                    path: "/stream".to_string(),
+                    path: "/stream".into(),
                     query: None,
                     headers: (vec![]).into(),
                     body: None,
@@ -5820,7 +6152,7 @@ mod tests {
                     service_slug: "demo".to_string(),
                     base_url: "https://api.example.com".to_string(),
                     method: "GET".to_string(),
-                    path: "/models".to_string(),
+                    path: "/models".into(),
                     query: None,
                     headers: (vec![]).into(),
                     body: None,
@@ -5878,7 +6210,7 @@ mod tests {
                     service_slug: "demo".to_string(),
                     base_url: "https://api.example.com".to_string(),
                     method: "GET".to_string(),
-                    path: "/models".to_string(),
+                    path: "/models".into(),
                     query: None,
                     headers: (vec![]).into(),
                     body: None,

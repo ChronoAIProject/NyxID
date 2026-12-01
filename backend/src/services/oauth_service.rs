@@ -18,6 +18,8 @@ use crate::models::refresh_token::{COLLECTION_NAME as REFRESH_TOKENS, RefreshTok
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 use crate::services::oauth_resource_service;
 
+pub(crate) mod observations;
+
 /// Validate an OAuth client and its redirect URI.
 pub async fn validate_client(
     db: &mongodb::Database,
@@ -25,9 +27,9 @@ pub async fn validate_client(
     redirect_uri: &str,
 ) -> AppResult<OauthClient> {
     // Always apply the execution-time redirect policy before looking at any
-    // stored registration branch. Legacy rows and public fallback redirects
+    // stored registration branch. Legacy rows and native registrations
     // must receive exactly the same scheme checks as new registrations.
-    validate_redirect_uri_scheme(redirect_uri).inspect_err(|_| {
+    let parsed = validate_redirect_uri_scheme(redirect_uri).inspect_err(|_| {
         tracing::warn!(
             client_id,
             reason = "invalid_redirect",
@@ -49,19 +51,103 @@ pub async fn validate_client(
         return Ok(client);
     }
 
-    // For public clients, also accept:
-    // - Loopback redirect URIs per RFC 8252 s7.3 (http://127.0.0.1:PORT/...)
-    // - Private-use URI scheme redirects per RFC 8252 s7.1 (cursor://, vscode://, etc.)
-    //
-    // Both are safe because our authorize endpoint requires PKCE (S256), which
-    // prevents authorization code interception attacks.
-    if client.client_type == "public"
-        && (is_loopback_redirect_uri(redirect_uri) || is_private_use_uri_scheme(redirect_uri))
-    {
-        return Ok(client);
+    if client.client_type == "public" {
+        let strict = loopback_redirect_parts(redirect_uri).is_some_and(|requested| {
+            client
+                .redirect_uris
+                .iter()
+                .any(|registered| loopback_redirect_parts(registered) == Some(requested))
+        });
+        let legacy = match parsed.scheme() {
+            "http" => {
+                matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+                    && parsed.port().is_some()
+            }
+            "https" => false,
+            _ => true,
+        };
+        if !strict {
+            observe_redirect(&client, &parsed, "unregistered_redirect");
+        }
+        let mut allowed = legacy;
+        if legacy != strict
+            && super::feature_flag_service::oauth_exact_redirects_enforced(db).await?
+        {
+            allowed = strict;
+        }
+        if allowed {
+            return Ok(client);
+        }
     }
 
     Err(AppError::InvalidRedirectUri)
+}
+
+#[derive(Clone, Hash, Eq, PartialEq)]
+struct RedirectObservation {
+    client_id: String,
+    scheme: String,
+    reason: &'static str,
+    host_class: &'static str,
+    path_matched: bool,
+}
+
+fn observe_redirect(client: &OauthClient, parsed: &Url, reason: &'static str) {
+    use std::sync::LazyLock;
+    static WINDOWS: LazyLock<observations::Windows<RedirectObservation>> =
+        LazyLock::new(Default::default);
+    let host_class = match parsed.scheme() {
+        "http" | "https"
+            if matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) =>
+        {
+            "loopback"
+        }
+        "https" => "https",
+        "http" => "http",
+        _ => "custom_scheme",
+    };
+    let path_matched = client
+        .redirect_uris
+        .iter()
+        .filter_map(|uri| Url::parse(uri).ok())
+        .any(|registered| registered.path() == parsed.path());
+    let scheme = if parsed.scheme().len() <= 64 {
+        parsed.scheme()
+    } else {
+        "other"
+    };
+    let key = RedirectObservation {
+        scheme: scheme.to_owned(),
+        client_id: client.id.clone(),
+        reason,
+        host_class,
+        path_matched,
+    };
+    WINDOWS.record(key, |key| "other".clone_into(&mut key.scheme), |key, count| {
+        tracing::info!(parent: None, client_id = %key.client_id,
+        client_type = "public", reason = key.reason, scheme = %key.scheme, host_class = key.host_class,
+        path_matched = key.path_matched, count, "oauth_redirect_policy_observation")
+    });
+}
+
+pub async fn reviewed_redirect_requires_prompt(
+    db: &mongodb::Database,
+    client: &OauthClient,
+    uri: &str,
+    grant: &crate::models::consent::Consent,
+) -> AppResult<bool> {
+    if client.client_type != "public"
+        || grant.reviewed_redirect_hash.as_deref() == Some(&hash_token(uri))
+    {
+        return Ok(false);
+    }
+    let reason = if grant.reviewed_redirect_hash.is_none() {
+        "missing_reviewed_redirect"
+    } else {
+        "reviewed_redirect_changed"
+    };
+    observe_redirect(client, &validate_redirect_uri_scheme(uri)?, reason);
+    super::feature_flag_service::oauth_exact_redirects_enforced(db).await
 }
 
 const REJECTED_REDIRECT_SCHEMES: &[&str] = &[
@@ -250,7 +336,10 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 ///
 /// Compares the SHA-256 hash of the provided secret against the stored hash.
 /// Public clients (client_type == "public") do not require a secret.
-fn validate_client_secret(client: &OauthClient, client_secret: Option<&str>) -> AppResult<()> {
+pub(super) fn validate_client_secret(
+    client: &OauthClient,
+    client_secret: Option<&str>,
+) -> AppResult<()> {
     if client.client_type == "confidential" {
         let secret = client_secret.ok_or_else(|| {
             AppError::Unauthorized("client_secret is required for confidential clients".to_string())
@@ -505,19 +594,19 @@ pub async fn exchange_authorization_code(
                     )
                     .await?;
 
-                return Err(AppError::BadRequest(
+                return Err(AppError::ExternalTokenInvalid(
                     "Authorization code has already been used".to_string(),
                 ));
             }
 
-            return Err(AppError::BadRequest(
+            return Err(AppError::ExternalTokenInvalid(
                 "Invalid authorization code".to_string(),
             ));
         }
     };
 
     if stored.expires_at < Utc::now() {
-        return Err(AppError::BadRequest(
+        return Err(AppError::ExternalTokenInvalid(
             "Authorization code has expired".to_string(),
         ));
     }
@@ -733,36 +822,26 @@ pub async fn revoke_issued_refresh(db: &mongodb::Database, jti: &str) -> AppResu
     Ok(())
 }
 
-/// Check whether a redirect URI is a loopback address per RFC 8252 section 7.3.
-///
-/// For native/desktop OAuth clients (like MCP clients), the redirect URI is
-/// `http://localhost:{random_port}/callback`. The port varies per session because
-/// the client binds an ephemeral port. Only `http` scheme is accepted (loopback
-/// connections never leave the machine, so TLS is unnecessary).
-fn is_loopback_redirect_uri(uri: &str) -> bool {
-    let Ok(parsed) = validate_redirect_uri_scheme(uri) else {
-        return false;
+/// The port is the only component a native loopback registration can vary.
+fn loopback_redirect_parts(uri: &str) -> Option<(&str, &str)> {
+    let (scheme, address) = uri.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let boundary = address.find(['/', '?', '#']).unwrap_or(address.len());
+    let (authority, suffix) = address.split_at(boundary);
+    let host = match authority.rsplit_once(':') {
+        Some((host, port))
+            if port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok() =>
+        {
+            host
+        }
+        _ => authority,
     };
-    parsed.scheme() == "http"
-        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-        && parsed.port().is_some()
-}
-
-/// Check whether a redirect URI uses a private-use URI scheme per RFC 8252
-/// section 7.1.
-///
-/// Native/desktop OAuth clients (Cursor, Claude Code, VS Code, etc.) register
-/// custom URI schemes like `cursor://...` or `vscode://...` with the OS to
-/// receive authorization callbacks. These are safe for public clients because
-/// PKCE prevents authorization code interception attacks.
-///
-/// Only non-standard schemes are accepted (`http` and `https` require explicit
-/// registration to prevent open-redirector vulnerabilities).
-fn is_private_use_uri_scheme(uri: &str) -> bool {
-    let Ok(parsed) = validate_redirect_uri_scheme(uri) else {
-        return false;
-    };
-    !matches!(parsed.scheme(), "http" | "https")
+    if host != "127.0.0.1" && host != "[::1]" && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    Some((&uri[..scheme.len() + 3 + host.len()], suffix))
 }
 
 #[cfg(test)]
@@ -789,11 +868,13 @@ mod tests {
             delegation_scopes: String::new(),
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled: false,
+            first_party_management: false,
             revocation_webhook_url: None,
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,
             connection_webhook_secret_encrypted: None,
             connection_webhook_key_id: None,
+            secret_context_versions: Default::default(),
             connection_webhook_enabled: false,
             created_by: Some("test".to_string()),
             created_at: now,
@@ -833,32 +914,6 @@ mod tests {
     fn validate_scopes_preserves_requested_order_and_duplicates() {
         let result = validate_scopes("email openid email", "openid profile email").unwrap();
         assert_eq!(result, "email openid email");
-    }
-
-    #[test]
-    fn loopback_redirect_uri_requires_http_loopback_host_and_port() {
-        assert!(is_loopback_redirect_uri("http://127.0.0.1:49152/callback"));
-        assert!(is_loopback_redirect_uri("http://localhost:3000/callback"));
-        assert!(is_loopback_redirect_uri("http://[::1]:31337/callback"));
-
-        assert!(!is_loopback_redirect_uri(
-            "https://127.0.0.1:49152/callback"
-        ));
-        assert!(!is_loopback_redirect_uri("http://127.0.0.1/callback"));
-        assert!(!is_loopback_redirect_uri(
-            "http://192.168.1.10:3000/callback"
-        ));
-        assert!(!is_loopback_redirect_uri("not a uri"));
-    }
-
-    #[test]
-    fn private_use_redirect_uri_rejects_standard_web_schemes() {
-        assert!(is_private_use_uri_scheme("cursor://oauth/callback"));
-        assert!(is_private_use_uri_scheme("vscode://nyxid/auth"));
-
-        assert!(!is_private_use_uri_scheme("http://localhost:3000/callback"));
-        assert!(!is_private_use_uri_scheme("https://app.example/callback"));
-        assert!(!is_private_use_uri_scheme("not a uri"));
     }
 
     #[test]
@@ -909,7 +964,11 @@ mod tests {
         let db = connect_test_database("oauth_val_ok")
             .await
             .expect("local MongoDB required for oauth_service tests");
-        let public = test_client("public-client", "public", "");
+        let mut public = test_client("public-client", "public", "");
+        public.redirect_uris.extend([
+            "http://127.0.0.1/callback".into(),
+            "cursor://nyxid/callback".into(),
+        ]);
         insert_client(&db, &public).await;
 
         let exact = validate_client(&db, &public.id, "https://app.example/callback")
@@ -926,6 +985,88 @@ mod tests {
             .await
             .expect("public private-use redirect accepted");
         assert_eq!(private_scheme.id, public.id);
+    }
+
+    #[tokio::test]
+    async fn public_redirect_registration_varies_only_the_loopback_port() {
+        let db = connect_test_database("oauth_registered_native")
+            .await
+            .unwrap();
+        let mut client = test_client("native", "public", "");
+        client.redirect_uris = vec![
+            "http://127.0.0.1/callback".into(),
+            "com.example.app:/done".into(),
+        ];
+        insert_client(&db, &client).await;
+        use tracing::instrument::WithSubscriber;
+        let (file, subscriber) = observations::capture();
+        async {
+            for _ in 0..3 {
+                validate_client(
+                    &db,
+                    &client.id,
+                    "http://localhost:32222/private-path?marker=private-query",
+                )
+                .await
+                .unwrap();
+            }
+            validate_client(&db, &client.id, "com.example.other:/done")
+                .await
+                .unwrap();
+        }
+        .with_subscriber(subscriber)
+        .await;
+        let log = std::fs::read_to_string(file.path()).unwrap();
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("oauth_redirect_policy_observation"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].contains("unregistered_redirect")
+                && lines[0].contains("loopback")
+                && lines[0].contains("path_matched=false")
+        );
+        assert!(
+            lines[1].contains("com.example.other")
+                && lines[1].contains("custom_scheme")
+                && lines[1].contains("path_matched=true")
+        );
+        for line in lines {
+            for field in ["native", "public", "count=1"] {
+                assert!(line.contains(field));
+            }
+            for private in ["localhost", "private-path", "private-query", ":/done"] {
+                assert!(!line.contains(private));
+            }
+        }
+        super::super::feature_flag_service::set_platform_override(
+            &db,
+            super::super::feature_flag_service::OAUTH_EXACT_REDIRECTS_FLAG_KEY,
+            &super::super::feature_flag_service::FlagTarget::Global,
+            true,
+            "test",
+        )
+        .await
+        .unwrap();
+        for allowed in ["http://127.0.0.1:32123/callback", "com.example.app:/done"] {
+            validate_client(&db, &client.id, allowed).await.unwrap();
+        }
+        for other in [
+            "http://127.0.0.1:32123/other",
+            "http://localhost:32123/callback",
+            "http://127.0.0.1:32123/callback?mode=test",
+            "com.example.other:/done",
+            "com.example.app:/other",
+        ] {
+            assert!(
+                matches!(
+                    validate_client(&db, &client.id, other).await,
+                    Err(AppError::InvalidRedirectUri)
+                ),
+                "{other}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1479,9 +1620,11 @@ mod tests {
             Ok(_) => panic!("used code rejected as replay"),
             Err(err) => err,
         };
+        assert_eq!(err.oauth_error_code(), "invalid_grant");
+        assert_eq!(err.oauth_status(), axum::http::StatusCode::BAD_REQUEST);
         assert!(matches!(
             err,
-            AppError::BadRequest(message) if message == "Authorization code has already been used"
+            AppError::ExternalTokenInvalid(message) if message == "Authorization code has already been used"
         ));
 
         let revoked = db
@@ -1491,5 +1634,66 @@ mod tests {
             .expect("query refresh")
             .expect("refresh token remains");
         assert!(revoked.revoked);
+    }
+
+    #[tokio::test]
+    async fn exchange_authorization_code_unknown_and_expired_are_invalid_grant() {
+        let db = connect_test_database("oauth_invalid_code")
+            .await
+            .expect("local MongoDB required for oauth_service tests");
+        let config = crate::test_utils::test_app_config();
+        let jwt_keys = crate::test_utils::cached_test_jwt_keys();
+        let now = Utc::now();
+        let client_id = "client-invalid-code";
+        db.collection::<AuthorizationCode>(AUTH_CODES)
+            .insert_one(AuthorizationCode {
+                protected_consent: None,
+                incremental_consent: None,
+                id: Uuid::new_v4().to_string(),
+                code_hash: hash_token("expired-code"),
+                client_id: client_id.to_string(),
+                user_id: Uuid::new_v4().to_string(),
+                redirect_uri: "https://app.example/callback".to_string(),
+                scope: "openid".to_string(),
+                code_challenge: None,
+                code_challenge_method: None,
+                nonce: None,
+                external_subject: None,
+                binding_grant_id: None,
+                resource_uris: Vec::new(),
+                allowed_service_ids: Vec::new(),
+                allow_all_services: false,
+                expires_at: now - Duration::seconds(1),
+                used: false,
+                created_at: now - Duration::minutes(10),
+            })
+            .await
+            .expect("insert expired authorization code");
+
+        for code in ["unknown-code", "expired-code"] {
+            let error = match exchange_authorization_code(
+                &db,
+                &config,
+                &jwt_keys,
+                CodeBrokerRequirements::known(false, false),
+                std::future::pending(),
+                code,
+                client_id,
+                "https://app.example/callback",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(_) => panic!("invalid authorization code must not issue tokens"),
+                Err(error) => error,
+            };
+            assert_eq!(error.oauth_error_code(), "invalid_grant");
+            assert_eq!(error.oauth_status(), axum::http::StatusCode::BAD_REQUEST);
+        }
     }
 }

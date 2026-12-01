@@ -150,14 +150,18 @@ impl From<BrokerPolicy> for CachedBrokerPolicy {
 /// Shared application state available to all handlers via Axum's State extractor.
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) app_management_observations:
+        Arc<mw::app_management_observations::AppManagementObservations>,
     pub(crate) refusal_throttle: Arc<mw::refusal_throttle::RefusalThrottle>,
     pub shutdown: services::shutdown::Runtime,
+    pub(crate) jobs: Arc<services::job_health::Jobs>,
     pub crash_reports: Arc<services::crash_report_export::CrashConfig>,
     #[cfg(test)]
     pub(crate) local_machine_platform: Option<Arc<crate::test_utils::LocalMachinePlatform>>,
     pub db: DbHandle,
     pub config: AppConfig,
     pub jwt_keys: JwtKeys,
+    pub staging_qr: services::staging_qr::Peer,
     pub http_client: reqwest::Client,
     /// Pre-computed JWK for the JWKS endpoint
     pub jwk_json: serde_json::Value,
@@ -633,6 +637,8 @@ async fn server_run(cli: Cli) {
 
     // Load configuration
     let mut config = AppConfig::from_env();
+    services::proxy_destination::validate_configuration()
+        .expect("Invalid proxy destination configuration");
     config.validate_ssh_runtime_config();
     config.validate_cluster_runtime_config();
     if config.trusted_proxy_ips.is_empty() {
@@ -658,6 +664,18 @@ async fn server_run(cli: Cli) {
     {
         return;
     }
+    let admission = services::key_lifecycle::admit_startup(&db, &config)
+        .await
+        .expect("Key lifecycle startup admission failed");
+    if let Some(signals) = &startup_signals
+        && signals.stop_requested("ring_admitted").await
+    {
+        return;
+    }
+    let initialization =
+        services::key_lifecycle::retirement::Initialization::begin(&db, admission.as_ref())
+            .await
+            .expect("Key lifecycle initialization fence unavailable");
     db::initialize(&db)
         .await
         .expect("Failed to initialize database");
@@ -669,6 +687,10 @@ async fn server_run(cli: Cli) {
         keys.export_new(path)
             .expect("Failed to export existing HMAC keyset");
         tracing::info!("Existing HMAC domain keys exported to a restricted file");
+        initialization
+            .finish(&db)
+            .await
+            .expect("Key lifecycle initialization fence changed");
         return;
     }
     services::platform_help_service::ensure(&db)
@@ -715,6 +737,10 @@ async fn server_run(cli: Cli) {
             .await
             .expect("Failed to backfill platform role memberships");
         run_promote_admin(&db, &email).await;
+        initialization
+            .finish(&db)
+            .await
+            .expect("Key lifecycle initialization fence changed");
         return;
     }
     if let Some(Commands::TelemetryErasure(args)) = post_db_command {
@@ -722,6 +748,10 @@ async fn server_run(cli: Cli) {
             eprintln!("Erasure reconciliation failed: {error}");
             std::process::exit(1);
         }
+        initialization
+            .finish(&db)
+            .await
+            .expect("Key lifecycle initialization fence changed");
         return;
     }
     if let Some(Commands::CleanupOrphans(args)) = post_db_command {
@@ -729,9 +759,14 @@ async fn server_run(cli: Cli) {
             eprintln!("Cleanup failed: {error}");
             std::process::exit(1);
         }
+        initialization
+            .finish(&db)
+            .await
+            .expect("Key lifecycle initialization fence changed");
         return;
     }
 
+    let jobs = Arc::new(services::job_health::Jobs::new(&config));
     services::billing::exact_migration::spawn(db.clone(), config.billing_exact_cutover_drained);
     services::billing::account_reconciliation::spawn(
         db.clone(),
@@ -743,6 +778,7 @@ async fn server_run(cli: Cli) {
         audit_chain_hmac_key.clone(),
         billing_ledger_hmac_key.clone(),
         config.chain_verify_interval_secs,
+        jobs.chain_verify.clone(),
     );
 
     #[cfg(all(test, unix))]
@@ -846,6 +882,10 @@ async fn server_run(cli: Cli) {
         );
     }
 
+    services::proxy_destination::approve_existing_catalog(&db, audit_chain_hmac_key.as_slice())
+        .await
+        .expect("Failed to approve existing private catalog destinations");
+
     services::inference_service::backfill(&db)
         .await
         .expect("Failed to backfill inference metadata");
@@ -917,6 +957,15 @@ async fn server_run(cli: Cli) {
         "Platform role membership backfill complete"
     );
 
+    let approved = Box::pin(services::caller_token_approval::bootstrap(
+        &db,
+        audit_chain_hmac_key.as_slice(),
+    ))
+    .await
+    .expect("Failed to initialize catalog caller-token approvals");
+    for (service_id, slug) in approved {
+        tracing::info!(%service_id, %slug, "Approved existing catalog base destination for caller-token forwarding");
+    }
     // Run unified collection migration (idempotent, non-fatal)
     if let Err(e) = db::migrate_to_unified_collections(&db, &encryption_keys).await {
         tracing::warn!("Unified collection migration encountered errors: {e}");
@@ -1023,11 +1072,12 @@ async fn server_run(cli: Cli) {
     services::personal_erasure_service::ensure_startup_indexes(&db)
         .await
         .expect("late startup indexes failed");
-    let readiness_runtime = services::security_readiness_service::Runtime::new(
+    let mut readiness_runtime = services::security_readiness_service::Runtime::new(
         (*replica_identity).clone(),
         config.security_rollout.clone(),
         services::proxy_service::actor_addressed_policy_required(),
     );
+    readiness_runtime.retirement_cohort = admission.and_then(|a| a.cohort);
     services::security_readiness_service::initialize(readiness_runtime.clone());
     services::security_readiness_service::observe_with_automation(
         &db,
@@ -1036,6 +1086,10 @@ async fn server_run(cli: Cli) {
     )
     .await
     .expect("security replica observation failed");
+    initialization
+        .finish(&db)
+        .await
+        .expect("Key lifecycle initialization fence changed");
     let readiness_db = db.clone();
     let automation_enabled = config.automation_continuation_v2_enabled;
     services::shutdown::process().spawn_worker(async move {
@@ -1155,7 +1209,6 @@ async fn server_run(cli: Cli) {
         .expect("Failed to load platform broker policy");
     let developer_webhook_dispatcher = Arc::new(
         services::developer_webhook_service::DeveloperWebhookDispatcher::new(
-            http_client.clone(),
             encryption_keys.clone(),
         ),
     );
@@ -1190,7 +1243,12 @@ async fn server_run(cli: Cli) {
         services::crash_report_export::CrashConfig::from_config(&config)
             .expect("Invalid crash reporting configuration"),
     );
+    let staging_qr = services::staging_qr::Peer::from_environment(&config)
+        .expect("Invalid staging QR configuration");
     let state = AppState {
+        jobs,
+        app_management_observations: Arc::default(),
+        staging_qr,
         refusal_throttle: Arc::new(mw::refusal_throttle::RefusalThrottle::default()),
         shutdown: services::shutdown::process(),
         crash_reports: crash_reports.clone(),
@@ -1412,6 +1470,7 @@ async fn server_run(cli: Cli) {
     let _billing_reconcile_worker = services::billing::reconcile::spawn_reconcile_worker(
         state.billing.reconciler(),
         config.billing_reconcile_interval_secs,
+        state.jobs.billing_reconcile.clone(),
     );
     state.billing.spawn_refresh_worker();
     services::assistant_upload_retention::refresh(&state.db, &state.upload_retention)
@@ -1655,12 +1714,36 @@ async fn server_run(cli: Cli) {
                 break;
             }
             if let Err(error) =
+                services::platform_entry_receipts::cleanup_expired(&platform_cleanup_state.db, 128)
+                    .await
+            {
+                tracing::warn!(%error, "Native entry receipt cleanup failed");
+            }
+            if services::shutdown::process().is_draining() {
+                break;
+            }
+            if let Err(error) =
                 services::platform_setup_service::expire(&platform_cleanup_state.db).await
             {
                 tracing::warn!(
                     error_code = error.error_code(),
                     "Platform setup expiry sweep failed"
                 );
+            }
+        }
+    });
+
+    let migration_db = services::transaction_service::durable_database(&state.db);
+    services::shutdown::process().spawn_worker(async move {
+        let mut after = None;
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while let Some(_work) = services::shutdown::process().tick(&mut interval).await {
+            if services::mcp_session_storage::migrate_batch(&migration_db, &mut after)
+                .await
+                .is_err()
+            {
+                tracing::warn!("MCP session storage migration will retry");
             }
         }
     });
@@ -1762,6 +1845,42 @@ async fn server_run(cli: Cli) {
         });
     }
 
+    {
+        let meta_state = state.clone();
+        services::shutdown::process().spawn_worker(async move {
+            let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let Some(_work) = services::shutdown::process().tick(&mut ticks).await else {
+                    break;
+                };
+                if let Err(error) = services::channel_meta_service::sweep(&meta_state).await {
+                    tracing::warn!(
+                        error_code = error.error_code(),
+                        "Meta inbox lifecycle reconciliation deferred"
+                    );
+                }
+            }
+        });
+    }
+
+    {
+        let db = state.db.clone();
+        services::shutdown::process().spawn_worker(async move {
+            let mut ticks = tokio::time::interval(std::time::Duration::from_secs(30));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            while let Some(_work) = services::shutdown::process().tick(&mut ticks).await {
+                if let Err(error) = services::channel_bot_service::sweep_guest_retirement(&db).await
+                {
+                    tracing::warn!(
+                        error_code = error.error_code(),
+                        "Channel guest retirement reconciliation deferred"
+                    );
+                }
+            }
+        });
+    }
+
     let discord_shutdown = tokio_util::sync::CancellationToken::new();
     let discord_worker = services::shutdown::process().spawn_worker(
         services::discord_gateway::run(state.clone(), discord_shutdown.clone()),
@@ -1775,11 +1894,12 @@ async fn server_run(cli: Cli) {
             60
         };
         services::shutdown::process().spawn_worker(async move {
+            let job = &poll_state.jobs.channel_polls;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_interval));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
             loop {
-                let Some(_work) = services::shutdown::process().tick(&mut interval).await else {
+                let Some(_work) = job.tick(&poll_state.shutdown, &mut interval).await else {
                     break;
                 };
                 if services::channel_billing_service::sweep(&poll_state)
@@ -1791,7 +1911,8 @@ async fn server_run(cli: Cli) {
                     );
                 }
                 if poll_state.config.channel_poll_interval_secs > 0
-                    && services::channel_poll_service::sweep(&poll_state)
+                    && job
+                        .observe(services::channel_poll_service::sweep(&poll_state))
                         .await
                         .is_err()
                 {
@@ -1839,7 +1960,9 @@ async fn server_run(cli: Cli) {
         )
         .await
         {
-            Ok(()) => tracing::info!("Telegram webhook registered: {webhook_url}"),
+            Ok(()) => {
+                tracing::info!(host = %crate::services::url_validation::url_host_for_logs(webhook_url), "Telegram webhook registered")
+            }
             Err(e) => tracing::error!("Failed to register Telegram webhook: {e}"),
         }
 
@@ -1996,7 +2119,8 @@ async fn server_run(cli: Cli) {
         .layer(axum_mw::from_fn_with_state(
             shutdown_state.shutdown.clone(),
             mw::shutdown::track,
-        ));
+        ))
+        .layer(axum_mw::map_request(handlers::proxy::ingress::stamp));
 
     // Bind both listeners before serving. Internal routes never enter the
     // public router and therefore cannot be exposed by an ingress path rule.
@@ -2059,6 +2183,10 @@ async fn server_run(cli: Cli) {
         internal_body_limit,
         std::time::Duration::from_secs(config.internal_duplex_handshake_timeout_secs),
     )
+    .merge(handlers::health::worker_health_router(
+        shutdown_state.jobs.clone(),
+        shutdown_state.shutdown.clone(),
+    ))
     .layer(axum_mw::from_fn_with_state(
         shutdown_state.shutdown.clone(),
         mw::shutdown::track,
@@ -2498,6 +2626,7 @@ fn private_cors(allowed_origins: std::collections::HashSet<axum::http::HeaderVal
             "X-API-Key".parse().unwrap(),
             "X-NyxID-Client".parse().unwrap(),
             "X-NyxID-Client-Version".parse().unwrap(),
+            "X-NyxID-Chat-Capabilities".parse().unwrap(),
             "X-NyxID-Analytics".parse().unwrap(),
             "X-NyxID-Analytics-Account".parse().unwrap(),
             "DNT".parse().unwrap(),
@@ -3265,7 +3394,7 @@ mod tests {
                         .header("Access-Control-Request-Method", "PUT")
                         .header(
                             "Access-Control-Request-Headers",
-                            "content-type,x-nyxid-analytics,x-nyxid-analytics-account,dnt",
+                            "content-type,x-nyxid-analytics,x-nyxid-analytics-account,dnt,x-nyxid-chat-capabilities",
                         )
                         .body(axum::body::Body::empty())
                         .unwrap(),
@@ -3289,6 +3418,7 @@ mod tests {
                 assert!(allowed.contains("x-nyxid-analytics"));
                 assert!(allowed.contains("x-nyxid-analytics-account"));
                 assert!(allowed.contains("dnt"));
+                assert!(allowed.contains("x-nyxid-chat-capabilities"));
             } else {
                 assert!(
                     !response

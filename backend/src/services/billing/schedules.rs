@@ -30,6 +30,19 @@ mod progress;
 pub mod recipients;
 pub mod seeding;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_CALENDAR_NOW: DateTime<Utc>;
+}
+
+pub(crate) fn calendar_now() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Ok(now) = TEST_CALENDAR_NOW.try_with(|at| *at) {
+        return now;
+    }
+    Utc::now()
+}
+
 pub const DISBURSEMENT_CHUNK: usize = 200;
 pub const MAX_RECIPIENTS_PER_TICK: usize = 5_000;
 pub const PERIOD_LEASE_SECS: i64 = 300;
@@ -37,6 +50,8 @@ const MAX_SCHEDULES_PER_TICK: i64 = 500;
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct CreateScheduleInput {
+    #[serde(skip_serializing_if = "super::grants::is_false")]
+    pub allow_org_transfer: bool,
     pub amount_credits: i64,
     pub recurrence: ScheduleRecurrence,
     #[serde(skip_serializing_if = "calendar_timing")]
@@ -57,6 +72,7 @@ pub struct CreateScheduleInput {
 
 #[derive(Clone, Debug, Default)]
 pub struct UpdateScheduleInput {
+    pub allow_org_transfer: Option<bool>,
     pub amount_credits: Option<i64>,
     pub amount: Option<Credits>,
     pub service_limits: Option<Vec<crate::models::credit_service_limit::CreditServiceLimitInput>>,
@@ -98,6 +114,10 @@ pub async fn create_schedule(
     db: &mongodb::Database,
     input: CreateScheduleInput,
 ) -> AppResult<CreditSchedule> {
+    if input.allow_org_transfer {
+        super::grants::validate_org_transfer_policy(db, input.target_kind, &input.target_user_ids)
+            .await?;
+    }
     let payload = serde_json::to_string(&input).map_err(|e| AppError::Internal(e.to_string()))?;
     if let Some(row) =
         super::submissions::existing(db, &input.created_by, input.request_id.as_deref(), &payload)
@@ -134,6 +154,7 @@ pub async fn create_schedule(
     let request_id = input.request_id.clone();
     let actor = input.created_by.clone();
     let schedule = CreditSchedule {
+        allow_org_transfer: input.allow_org_transfer,
         id: Uuid::new_v4().to_string(),
         amount_credits: amount.display_whole(),
         amount,
@@ -237,6 +258,9 @@ async fn update_schedule_with_current(
     input: UpdateScheduleInput,
     current: CreditSchedule,
 ) -> AppResult<CreditSchedule> {
+    let allow_org_transfer = input
+        .allow_org_transfer
+        .unwrap_or(current.allow_org_transfer);
     let amount = match (input.amount, input.amount_credits) {
         (Some(amount), _) => validate_exact_amount(amount)?,
         (None, Some(amount_credits)) => validate_amount(amount_credits)?,
@@ -259,6 +283,9 @@ async fn update_schedule_with_current(
             input.target_group_ids,
         ],
     )?;
+    if allow_org_transfer {
+        super::grants::validate_org_transfer_policy(db, target_kind, &requested_targets).await?;
+    }
     let target_user_ids = validate_targets(
         db,
         target_kind,
@@ -318,6 +345,7 @@ async fn update_schedule_with_current(
                 "updated_at": bson::DateTime::from_chrono(current.updated_at),
             },
             doc! { "$set": {
+                "allow_org_transfer": allow_org_transfer,
                 "amount_credits": amount.display_whole(),
                 "amount": amount,
                 "expiry": encode(&expiry, "schedule expiry")?,
@@ -469,7 +497,9 @@ pub async fn disburse_due(
                         break;
                     }
                     let last_recipient = recipients.last().cloned().expect("chunk is non-empty");
-                    let grants = grants_for_recipients(&schedule, &period, recipients, Utc::now());
+                    let mut grants =
+                        grants_for_recipients(&schedule, &period, recipients, Utc::now());
+                    super::grants::disable_org_transfer_for_org_recipients(db, &mut grants).await?;
                     let outcome = insert_grant_chunk(db, &grants).await?;
                     stats.recipients_examined += grants.len();
                     stats.grants_created += outcome.inserted_indices.len();
@@ -573,10 +603,11 @@ async fn claim_period(
     allow_insert: bool,
 ) -> AppResult<PeriodClaim> {
     let id = period_id(&schedule.id, period.start);
-    let claim_time = Utc::now();
+    let claim_time = calendar_now();
     let update = doc! {
         "$setOnInsert": {
             "schedule_id": &schedule.id,
+            "allow_org_transfer": schedule.allow_org_transfer,
             "period_start": bson::DateTime::from_chrono(period.start),
             "period_end": bson::DateTime::from_chrono(period.end),
             "status": "disbursing",
@@ -724,6 +755,9 @@ fn grants_for_recipients(
             status: CreditGrantStatus::Active,
             issued_ledgered_at: None,
             terminal_ledgered_at: None,
+            allow_org_transfer: period.allow_org_transfer,
+            transfer_origin: None,
+            transferred_out: crate::models::credits::Credits::ZERO,
             terminal_amount: Credits::ZERO,
             active_settlement: None,
             created_at: now,

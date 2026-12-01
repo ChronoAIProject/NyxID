@@ -1,5 +1,6 @@
 use super::*;
 use crate::errors::AppResult;
+use crate::handlers::credential_record_fixtures::set_catalog_credential;
 use crate::models::billing_wallet::BillingWallet;
 use crate::models::credits::Credits;
 use crate::models::downstream_service::DownstreamService;
@@ -100,12 +101,12 @@ async fn billed_fixture(label: &str, first_response: ResponseTemplate) -> Billed
     catalog.auth_key_name = "Authorization".into();
     catalog.platform_key =
         Some(serde_json::from_value(json!({ "enabled": true, "audience": "public" })).unwrap());
-    catalog.credential_encrypted = proxy
-        .state
-        .encryption_keys
-        .encrypt(b"review-platform-secret")
-        .await
-        .unwrap();
+    set_catalog_credential(
+        &pool_credential_writer(),
+        &mut catalog,
+        b"review-platform-secret",
+    )
+    .await;
     let lane = |code: &str| LanePricing {
         model_prices: Vec::new(),
         metric: BillingMetric::Tokens,
@@ -146,20 +147,7 @@ async fn billed_fixture(label: &str, first_response: ResponseTemplate) -> Billed
     db.collection::<Document>("user_services").update_one(doc! { "slug": "review-first" }, doc! { "$set": {
         "credential_binding": "platform", "auth_method": "bearer", "auth_key_name": "Authorization"
     } }).await.unwrap();
-    let key_id = Uuid::new_v4().to_string();
-    let encrypted = proxy
-        .state
-        .encryption_keys
-        .encrypt(b"review-byok-secret")
-        .await
-        .unwrap();
-    let now = mongodb::bson::DateTime::now();
-    db.collection::<Document>("user_api_keys").insert_one(doc! {
-        "_id": &key_id, "user_id": &owner, "label": "Review BYOK", "credential_type": "bearer",
-        "status": "active", "credential_epoch": 1_i64,
-        "credential_encrypted": mongodb::bson::Binary { subtype: mongodb::bson::spec::BinarySubtype::Generic, bytes: encrypted },
-        "created_at": now, "updated_at": now,
-    }).await.unwrap();
+    let key_id = insert_pool_bearer_key(&proxy, &owner, "Review BYOK", b"review-byok-secret").await;
     db.collection::<Document>("user_services")
         .update_one(
             doc! { "slug": "review-second" },
@@ -169,6 +157,7 @@ async fn billed_fixture(label: &str, first_response: ResponseTemplate) -> Billed
         )
         .await
         .unwrap();
+    let now = mongodb::bson::DateTime::now();
     db.collection::<Document>("billing_wallet").insert_one(doc! {
         "_id": Uuid::new_v4().to_string(), "owner_id": &owner, "lago_customer_id": &owner,
         "lago_wallet_id": "review-wallet", "lago_subscription_id": "review-plan", "plan_kind": "prepaid",
@@ -662,18 +651,17 @@ async fn pool_proxy_paused_consumer_renews_lease_and_lease_loss_closes_provider(
         .expect("stream headers and first frame");
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["x-nyxid-pool-attempts"], "1");
-    tokio::time::timeout(std::time::Duration::from_secs(5), filled_rx)
+    filled_rx
         .await
-        .unwrap()
-        .unwrap();
+        .expect("provider filled the unpolled stream");
     let rows = db.collection::<UsageMeterRow>("usage_meter");
     let initial = rows.find_one(doc! {}).await.unwrap().unwrap();
     assert!(!initial.released);
     let initial_lease = initial.pool_attempt.as_ref().unwrap().lease_until;
-    // The heartbeat renews every 10 s. Observe two full intervals plus margin,
-    // because a loaded CI runner can delay one tick past a single interval
-    // without the renewal ever stopping. The renewal itself is still required.
-    tokio::time::timeout(std::time::Duration::from_secs(25), async {
+    // Advance only the heartbeat. The paused consumer and its idle timer stay
+    // in place through the renewal, recovery, and provider disconnect.
+    crate::test_utils::with_manual_clock(async {
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
         loop {
             let current = rows
                 .find_one(doc! { "_id": &initial.id })
@@ -684,32 +672,28 @@ async fn pool_proxy_paused_consumer_renews_lease_and_lease_loss_closes_provider(
             if current.pool_attempt.as_ref().unwrap().lease_until > initial_lease {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
         }
-    })
-    .await
-    .expect("lease renewal must continue while the response body is unpolled");
 
-    rows.update_one(
-        doc! { "_id": &initial.id },
-        doc! { "$set": { "pool_attempt.lease_until": mongodb::bson::DateTime::from_chrono(chrono::Utc::now() - chrono::Duration::seconds(1)) } },
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        crate::services::billing::pool_attempt::recover_expired(db, chrono::Utc::now())
-            .await
-            .unwrap(),
-        1
-    );
-    let closed = tokio::time::timeout(std::time::Duration::from_secs(14), provider)
+        rows.update_one(
+            doc! { "_id": &initial.id },
+            doc! { "$set": { "pool_attempt.lease_until": mongodb::bson::DateTime::from_chrono(chrono::Utc::now() - chrono::Duration::seconds(1)) } },
+        )
         .await
-        .expect("lost billing lease must cancel the provider while the consumer is paused")
         .unwrap();
-    assert!(
-        matches!(closed, Ok(0)) || closed.is_err(),
-        "provider connection must terminate"
-    );
+        assert_eq!(
+            crate::services::billing::pool_attempt::recover_expired(db, chrono::Utc::now())
+                .await
+                .unwrap(),
+            1
+        );
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        let closed = provider.await.expect("provider task panicked");
+        assert!(
+            matches!(closed, Ok(0)) || closed.is_err(),
+            "provider connection must terminate"
+        );
+    }).await;
     assert!(fixture.second.received_requests().await.unwrap().is_empty());
     assert!(fixture.first.received_requests().await.unwrap().is_empty());
     let released = rows

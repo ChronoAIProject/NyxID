@@ -629,9 +629,7 @@ async fn the_owners_in_app_edit_republishes_and_the_old_card_goes_stale() {
         .unwrap()
         .unwrap();
     let mut prefill: GeneratedProposal = serde_json::from_slice(
-        &f.state
-            .encryption_keys
-            .decrypt(&proposal.body_encrypted)
+        &crate::services::assistant_learning_record::body(&f.state.encryption_keys, &proposal)
             .await
             .unwrap(),
     )

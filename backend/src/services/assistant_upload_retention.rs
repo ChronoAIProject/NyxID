@@ -20,7 +20,7 @@ use mongodb::{
     bson::{self, Document, doc},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, RwLock},
     time::Duration as StdDuration,
 };
@@ -166,8 +166,8 @@ async fn ensure_settings(db: &Database) -> AppResult<()> {
 
 fn projection() -> Document {
     doc! {"_id":1, "user_id":1, "conversation_id":1, "group_id":1, "collaboration_group_id":1, "origin":1,
-    "content_type":1, "message_id":1, "created_at":1, "bound_at":1, "expires_at":1,
-    "first_used_turn_id":1, "first_used_conversation_id":1, "first_turn_settled_at":1}
+    "content_type":1, "message_id":1, "created_at":1, "bound_at":1, "expires_at":1, "source":1,
+    "parent_attachment_id":1, "first_used_turn_id":1, "first_used_conversation_id":1, "first_turn_settled_at":1}
 }
 fn date(row: &Document, key: &str) -> Option<DateTime<Utc>> {
     row.get_datetime(key).ok().map(|v| v.to_chrono())
@@ -273,6 +273,16 @@ async fn expired(
     policy: Policy,
     now: DateTime<Utc>,
 ) -> AppResult<bool> {
+    if row.get_str("origin").ok() == Some(super::assistant_upload_service::pdf_vision::ORIGIN) {
+        let Some(parent_id) = row.get_str("parent_attachment_id").ok() else {
+            return Ok(true);
+        };
+        let parent = db.collection::<Document>(ATTACHMENTS).find_one(doc! {"_id":parent_id,"user_id":row.get_str("user_id").unwrap_or_default(),"origin":"user_upload","content_type":"application/pdf"}).projection(projection()).await?;
+        return match parent {
+            Some(parent) => Box::pin(expired(db, &parent, policy, now)).await,
+            None => Ok(true),
+        };
+    }
     if age_expired(row, policy, now) {
         return Ok(true);
     }
@@ -294,12 +304,22 @@ pub async fn require_available(db: &Database, filter: Document) -> AppResult<()>
     available_row(db, filter).await.map(|_| ())
 }
 pub async fn available_row(db: &Database, filter: Document) -> AppResult<Document> {
+    available_row_for_caller(db, filter, None).await
+}
+
+/// Private file scope is checked before expiry, including after payload cleanup.
+pub async fn available_row_for_caller(
+    db: &Database,
+    filter: Document,
+    bound_conversation: Option<&str>,
+) -> AppResult<Document> {
     let row = db
         .collection::<Document>(ATTACHMENTS)
         .find_one(filter.clone())
         .projection(projection())
         .await?;
     if let Some(row) = row {
+        require_file_scope(&row, bound_conversation, false)?;
         if Box::pin(expired(
             db,
             &row,
@@ -312,24 +332,46 @@ pub async fn available_row(db: &Database, filter: Document) -> AppResult<Documen
         }
         return Ok(row);
     }
-    if db
+    if let Some(row) = db
         .collection::<Document>(TOMBSTONES)
         .find_one(filter)
         .await?
-        .is_some()
     {
+        require_file_scope(&row, bound_conversation, true)?;
         return Err(AppError::AssistantAttachmentExpired);
     }
     Err(AppError::NotFound("Attachment not found".into()))
 }
 
+fn require_file_scope(row: &Document, bound: Option<&str>, tombstone: bool) -> AppResult<()> {
+    let private = row.get_bool("private_file").ok().unwrap_or_else(|| row.get_str("origin").ok() == Some("generated_artifact")
+        || (row.get_str("origin").ok() == Some("tool")
+            && (row.get_str("source").ok() == Some(super::assistant_tool_files::CMA_DOWNLOAD_SOURCE)
+                // Old tombstones did not preserve source; fail closed for another key.
+                || (tombstone && !row.contains_key("source")))));
+    if private && bound.is_some_and(|bound| row.get_str("conversation_id").ok() != Some(bound)) {
+        return Err(AppError::NotFound("Attachment not found".into()));
+    }
+    Ok(())
+}
+
 /// One bounded metadata batch for a transcript page; never load encrypted bodies.
-pub async fn expired_ids(db: &Database, user: &str, ids: &[String]) -> AppResult<HashSet<String>> {
+#[derive(Default)]
+pub struct TranscriptAvailability {
+    pub expired: HashSet<String>,
+    pub cma_expiry: HashMap<String, DateTime<Utc>>,
+}
+
+pub async fn transcript_availability(
+    db: &Database,
+    user: &str,
+    ids: &[String],
+) -> AppResult<TranscriptAvailability> {
+    let mut result = TranscriptAvailability::default();
     if ids.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(result);
     }
     let policy = load(db).await?.policy.unwrap_or_default();
-    let mut result = HashSet::new();
     for chunk in ids.chunks(200) {
         let filter = doc! {"_id":{"$in":chunk},"user_id":user};
         let rows: Vec<Document> = db
@@ -340,8 +382,17 @@ pub async fn expired_ids(db: &Database, user: &str, ids: &[String]) -> AppResult
             .try_collect()
             .await?;
         for row in rows {
+            let id = row.get_str("_id").unwrap_or_default();
             if Box::pin(expired(db, &row, policy, Utc::now())).await? {
-                result.insert(row.get_str("_id").unwrap_or_default().into());
+                result.expired.insert(id.into());
+            } else if row.get_str("origin").ok() == Some("tool")
+                && row.get_str("source").ok()
+                    == Some(super::assistant_tool_files::CMA_DOWNLOAD_SOURCE)
+                && let Some((created, days)) = date(&row, "created_at").zip(policy.tool_image_days)
+            {
+                result
+                    .cma_expiry
+                    .insert(id.into(), created + Duration::days(i64::from(days)));
             }
         }
         let rows: Vec<Document> = db
@@ -352,10 +403,16 @@ pub async fn expired_ids(db: &Database, user: &str, ids: &[String]) -> AppResult
             .try_collect()
             .await?;
         for row in rows {
-            result.insert(row.get_str("_id").unwrap_or_default().into());
+            result
+                .expired
+                .insert(row.get_str("_id").unwrap_or_default().into());
         }
     }
     Ok(result)
+}
+
+pub async fn expired_ids(db: &Database, user: &str, ids: &[String]) -> AppResult<HashSet<String>> {
+    Ok(transcript_availability(db, user, ids).await?.expired)
 }
 
 /// A recovered owner input needs every original upload, including metadata
@@ -429,6 +486,13 @@ async fn delete_root(db: &Database, session: &mut ClientSession, row: &Document)
                 tombstone.insert(key, value.clone());
             }
         }
+        tombstone.insert(
+            "private_file",
+            row.get_str("origin").ok() == Some("generated_artifact")
+                || (row.get_str("origin").ok() == Some("tool")
+                    && row.get_str("source").ok()
+                        == Some(super::assistant_tool_files::CMA_DOWNLOAD_SOURCE)),
+        );
         db.collection::<Document>(TOMBSTONES)
             .replace_one(doc! {"_id":id}, tombstone)
             .upsert(true)
@@ -441,7 +505,7 @@ async fn delete_root(db: &Database, session: &mut ClientSession, row: &Document)
         .projection(doc! {"_id":1})
         .session(&mut *session)
         .await?;
-    let roots: Vec<Document> = children.stream(&mut *session).try_collect().await?;
+    let roots: Vec<Document> = crate::db::read_documents(&mut children, session).await?;
     let ids: Vec<&str> = roots
         .iter()
         .filter_map(|row| row.get_str("_id").ok())
@@ -673,6 +737,8 @@ async fn sweep_batch(db: &Database, token: &LeaseToken) -> AppResult<usize> {
             deleted += 1;
         }
     }
+    // These are direct dependents: raw payload chunks OR inline PDF pages.
+    // PDF pages never have chunks; deleting the root remains one bounded level.
     let chunk_cursor = previous
         .and_then(|v| v.get_str("chunk_cursor").ok())
         .unwrap_or_default();

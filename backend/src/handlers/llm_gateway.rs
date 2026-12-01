@@ -449,11 +449,21 @@ async fn llm_proxy_request_inner(
     // policies can short-circuit without decrypting downstream credentials.
     let request_method_str = request.method().as_str().to_string();
     let method = request.method().clone();
+    let caller_uri = request.uri().clone();
+    let caller_path = path.clone();
     let query = request.uri().query().map(String::from);
     let headers = request.headers().clone();
     let body_bytes =
         super::body_limit::read_request_body(request, state.config.llm_max_body_size, "LLM proxy")
             .await?;
+    check_channel_guest_model_request(
+        &auth_user,
+        &method,
+        &path,
+        query.as_deref(),
+        &headers,
+        &body_bytes,
+    )?;
 
     capture_permission_input(
         &auth_user,
@@ -762,6 +772,7 @@ async fn llm_proxy_request_inner(
         owner_for_approval.as_deref(),
         is_auto_connected_for_approval,
         llm_scope.guest,
+        operation_user_service_id.as_deref(),
         crate::services::mcp_service::http_carries_method_override(
             method.as_str(),
             &headers,
@@ -849,7 +860,7 @@ async fn llm_proxy_request_inner(
                 .await
                 .inspect_err(|error| request_audit.admission_error(error))?
         };
-    let billing_ctx = billing_ctx
+    let mut billing_ctx = billing_ctx
         .with_assistant_payer(auth_user.assistant_chat.as_deref())
         .with_assistant_provenance(
             auth_user.assistant_turn_fence.is_some(),
@@ -863,6 +874,7 @@ async fn llm_proxy_request_inner(
         )
         .with_operation(priced_operation.as_deref())
         .with_request_body(Some(&body_bytes));
+    billing_ctx.capture_requested_model(&body_bytes);
     let metered = state
         .billing
         .open(&billing_ctx)
@@ -943,6 +955,13 @@ async fn llm_proxy_request_inner(
                 model_request.as_ref(),
             )
         });
+    let egress_guard =
+        crate::services::assistant_service_execution::HttpEgressGuard::with_channel_guest(
+            egress_guard,
+            &state.db,
+            auth_user.assistant_chat.as_deref(),
+            None,
+        );
     let execution = Box::pin(async {
         if let (Some(chat), Some(admission), Some(id)) = (
             auth_user.assistant_chat.as_deref(),
@@ -1020,6 +1039,7 @@ async fn llm_proxy_request_inner(
             );
 
             state.billing.mark_forwarded(&metered).await?;
+            fence_guest_model_dispatch(&state, &auth_user, &metered).await?;
             if let Some(guard) = egress_guard.as_ref()
                 && let Err(error) = guard.revalidate().await
             {
@@ -1057,8 +1077,15 @@ async fn llm_proxy_request_inner(
             let reqwest_headers = convert_headers(&headers);
 
             state.billing.mark_forwarded(&metered).await?;
+            let location = super::proxy::AsyncLocationContext::new(
+                &target,
+                &caller_uri,
+                &caller_path,
+                &delegated,
+            );
+            fence_guest_model_dispatch(&state, &auth_user, &metered).await?;
             let downstream_result = proxy_service::forward_request_with_egress_guard(
-                llm_scope.client(&state.http_client),
+                llm_scope.redirects(),
                 &target,
                 reqwest_method,
                 &path,
@@ -1070,7 +1097,7 @@ async fn llm_proxy_request_inner(
                 None,
                 &state.token_exchange_cache,
                 &state.cloud_response_cache,
-                Vec::new(),
+                vec![llm_usage_service::identity_encoding_header()],
                 billing_egress_permit,
                 egress_guard.as_ref(),
             )
@@ -1092,6 +1119,7 @@ async fn llm_proxy_request_inner(
                     downstream_result,
                 )
                 .await?;
+            llm_usage_service::warn_http_usage_encoding(&service_id, &downstream_response);
 
             let usage_context = llm_usage_service::UsageAuditContext {
                 db: state.db.clone(),
@@ -1104,8 +1132,10 @@ async fn llm_proxy_request_inner(
                 api_key_name: auth_user.api_key_name.clone(),
             };
 
+            let location = location.map(|ctx| ctx.after_redirects(&downstream_response));
             build_filtered_response(
                 downstream_response,
+                location.as_ref(),
                 Some(usage_context),
                 state.config.proxy_stream_idle_timeout_secs,
                 metered.clone(),
@@ -1264,6 +1294,14 @@ async fn gateway_request_inner(
         "LLM gateway",
     )
     .await?;
+    check_channel_guest_model_request(
+        &auth_user,
+        &method,
+        &path,
+        query.as_deref(),
+        &headers,
+        &body_bytes,
+    )?;
 
     capture_permission_input(
         &auth_user,
@@ -1358,6 +1396,28 @@ async fn gateway_request_inner(
             .cloned(),
     ))
     .await
+}
+
+async fn fence_guest_model_dispatch(
+    state: &AppState,
+    auth: &AuthUser,
+    metered: &crate::services::billing::meter::MeteredProxyContext,
+) -> AppResult<()> {
+    if auth
+        .assistant_chat
+        .as_ref()
+        .is_some_and(|chat| chat.channel_guest.is_some())
+        && let Err(error) = auth
+            .ensure_live_assistant_turn(&state.db, "llm.dispatch")
+            .await
+    {
+        state
+            .billing
+            .reject_before_send(metered, "assistant_authority_changed", false)
+            .await?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 // Provider-specific resolution and translation is outside the pool entrance's
@@ -1713,6 +1773,7 @@ async fn gateway_provider_request(
         effective_owner_for_approval.as_deref(),
         is_auto_connected_for_approval,
         llm_scope.guest,
+        operation_user_service_id.as_deref(),
         crate::services::mcp_service::http_carries_method_override(
             method.as_str(),
             &headers,
@@ -1800,7 +1861,7 @@ async fn gateway_provider_request(
                 .await
                 .inspect_err(|error| request_audit.admission_error(error))?
         };
-    let billing_ctx = billing_ctx
+    let mut billing_ctx = billing_ctx
         .with_assistant_payer(auth_user.assistant_chat.as_deref())
         .with_assistant_provenance(
             auth_user.assistant_turn_fence.is_some(),
@@ -1814,6 +1875,7 @@ async fn gateway_provider_request(
         )
         .with_operation(priced_operation.as_deref())
         .with_request_body(Some(&body_bytes));
+    billing_ctx.capture_requested_model(&body_bytes);
     let metered = state
         .billing
         .open(&billing_ctx)
@@ -1934,6 +1996,13 @@ async fn gateway_provider_request(
                 model_request.as_ref(),
             )
         });
+    let egress_guard =
+        crate::services::assistant_service_execution::HttpEgressGuard::with_channel_guest(
+            egress_guard,
+            &state.db,
+            auth_user.assistant_chat.as_deref(),
+            None,
+        );
     let execution = Box::pin(async {
         if let (Some(chat), Some(admission), Some(id)) = (
             auth_user.assistant_chat.as_deref(),
@@ -1986,6 +2055,7 @@ async fn gateway_provider_request(
             );
 
             state.billing.mark_forwarded(&metered).await?;
+            fence_guest_model_dispatch(&state, &auth_user, &metered).await?;
             if let Some(guard) = egress_guard.as_ref()
                 && let Err(error) = guard.revalidate().await
             {
@@ -2009,8 +2079,11 @@ async fn gateway_provider_request(
             .await?
         } else {
             state.billing.mark_forwarded(&metered).await?;
+            // The body selects the provider, so only external downloads have a caller URL.
+            let location = super::proxy::AsyncLocationContext::for_target(&target, &delegated);
+            fence_guest_model_dispatch(&state, &auth_user, &metered).await?;
             let downstream_result = proxy_service::forward_request_with_egress_guard(
-                llm_scope.client(&state.http_client),
+                llm_scope.redirects(),
                 &target,
                 reqwest_method,
                 &final_path,
@@ -2022,7 +2095,7 @@ async fn gateway_provider_request(
                 None,
                 &state.token_exchange_cache,
                 &state.cloud_response_cache,
-                Vec::new(),
+                vec![llm_usage_service::identity_encoding_header()],
                 billing_egress_permit,
                 egress_guard.as_ref(),
             )
@@ -2044,9 +2117,10 @@ async fn gateway_provider_request(
                     downstream_result,
                 )
                 .await?;
+            llm_usage_service::warn_http_usage_encoding(&service_id, &downstream_response);
 
             // If translator needs translation, parse and translate the response
-            if translator.needs_translation() {
+            if translator.needs_translation() && !downstream_response.status().is_redirection() {
                 if is_streaming {
                     // Streaming: translate SSE events on the fly
                     build_translated_sse_response(
@@ -2074,6 +2148,7 @@ async fn gateway_provider_request(
             } else {
                 build_filtered_response(
                     downstream_response,
+                    location.as_ref(),
                     Some(usage_context),
                     idle_timeout_secs,
                     metered.clone(),
@@ -2134,6 +2209,26 @@ async fn gateway_provider_request(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn check_channel_guest_model_request(
+    auth: &AuthUser,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+) -> AppResult<()> {
+    use crate::services::channel_guest_access::{guest_tools, policy};
+    if auth
+        .assistant_chat
+        .as_deref()
+        .is_some_and(|chat| chat.channel_guest.is_some())
+        && !guest_tools::stateless_model_request(method, path, query, headers, body)
+    {
+        return Err(policy::denied());
+    }
+    Ok(())
+}
 
 /// Assistant selection is resolved before legacy provider fallback. In
 /// particular an org primary must reach its exact consent gate instead of
@@ -2368,6 +2463,7 @@ async fn read_response_with_limit(response: reqwest::Response) -> AppResult<byte
 
 async fn build_filtered_response(
     downstream_response: reqwest::Response,
+    location: Option<&super::proxy::AsyncLocationContext>,
     usage_context: Option<llm_usage_service::UsageAuditContext>,
     idle_timeout_secs: u64,
     metered: crate::services::billing::MeteredProxyContext,
@@ -2389,6 +2485,14 @@ async fn build_filtered_response(
         let name_lower = name.as_str().to_lowercase();
         // Skip content-length for SSE -- the body is streamed, length unknown
         if is_sse && name_lower == "content-length" {
+            continue;
+        }
+        if status.is_redirection() && name_lower == "location" {
+            if let Some(value) = location
+                .and_then(|context| context.header_value(status, &name_lower, value.to_str().ok()?))
+            {
+                response_builder = response_builder.header(name, value);
+            }
             continue;
         }
         if ALLOWED_RESPONSE_HEADERS.contains(&name_lower.as_str())
@@ -2877,17 +2981,20 @@ pub(super) async fn preflight_llm_deny_before_resolution(
     // before approvals, billing and dispatch. Checking here would use the
     // catalog-only identity and intersect sibling connections' scopes.
     let operation = operation_descriptor::build_llm_descriptor(method_str, path, body);
-    let denied = approval_service::evaluate_deny_only(
+    // Every admitted effect below passes the full approval evaluator. This
+    // preflight may reject Deny, but must let an explicit Ask reach that gate.
+    let policy = approval_service::resolve_org_aware_approval(
         &state.db,
         &approval_owner_user_id,
         &hint.service_owner_id,
         &hint.service_id,
         &operation,
         hint.is_auto_connected,
+        auth_user.api_key_id.as_deref(),
     )
     .await?;
 
-    if denied {
+    if policy.effect == crate::models::service_approval_config::ApprovalEffect::Deny {
         crate::services::assistant_model_observer::denied_before_resolution(
             state,
             auth_user,
@@ -2918,6 +3025,7 @@ pub(crate) async fn check_llm_approval(
     service_owner_user_id: Option<&str>,
     is_auto_connected: bool,
     operation_guest: bool,
+    connection_id: Option<&str>,
     method_override: bool,
 ) -> AppResult<Option<crate::services::assistant_acknowledgement_service::AutoAllowed>> {
     let mut operation = operation_descriptor::build_llm_descriptor(method_str, path, body);
@@ -2941,6 +3049,7 @@ pub(crate) async fn check_llm_approval(
         service_owner_user_id,
         is_auto_connected,
         operation_guest,
+        connection_id,
     )
     .await
 }
@@ -2957,6 +3066,7 @@ pub(super) async fn check_llm_approval_descriptor(
     service_owner_user_id: Option<&str>,
     is_auto_connected: bool,
     operation_guest: bool,
+    connection_id: Option<&str>,
 ) -> AppResult<Option<crate::services::assistant_acknowledgement_service::AutoAllowed>> {
     let approval_owner_user_id = auth_user.effective_approval_owner_user_id();
     let owner_for_resolution = service_owner_user_id.unwrap_or(&approval_owner_user_id);
@@ -2966,12 +3076,14 @@ pub(super) async fn check_llm_approval_descriptor(
         &approval_owner_user_id,
         owner_for_resolution,
         service_id,
+        connection_id,
         &operation,
         auth_user.approval_requester_type(),
         &auth_user.approval_requester_id(),
         auth_user.auth_method == crate::mw::auth::AuthMethod::Session,
         is_auto_connected,
         auth_user.assistant_chat.as_deref(),
+        auth_user.api_key_id.as_deref(),
     )
     .await?;
 
@@ -3013,6 +3125,9 @@ pub(super) async fn check_llm_approval_descriptor(
         &operation,
         pending.resolution.grant_scope.clone(),
     );
+    request_operation.fresh_decision = pending.resolution.fresh_decision;
+    request_operation.caller_api_key_id = auth_user.api_key_id.clone();
+    request_operation.org_policy = pending.resolution.policy_stamp();
     request_operation.assistant_group = crate::services::org_group_service::approval_binding(
         &state.db,
         auth_user.assistant_group_id.as_deref(),
@@ -3020,6 +3135,7 @@ pub(super) async fn check_llm_approval_descriptor(
         auth_user.api_key_id.as_deref(),
     )
     .await?;
+    request_operation.apply_connected_budget(timeout_secs);
     let approval_request = approval_service::create_approval_request(
         &state.db,
         &state.config,
@@ -3052,6 +3168,17 @@ pub(super) async fn check_llm_approval_descriptor(
                 &state.config.frontend_url,
             )
         })?;
+    approval_service::recheck_after_decision(
+        &state.db,
+        &approval_owner_user_id,
+        owner_for_resolution,
+        service_id,
+        &operation,
+        is_auto_connected,
+        auth_user.api_key_id.as_deref(),
+        &approval_request.approval_mode,
+    )
+    .await?;
     if let Some(chat) = auth_user.assistant_chat.as_deref() {
         crate::services::assistant_invocation_service::revalidate_after_approval(&state.db, chat)
             .await?;
@@ -3196,11 +3323,11 @@ impl LlmOperationScope {
         )
     }
 
-    fn client<'a>(&self, shared: &'a reqwest::Client) -> &'a reqwest::Client {
+    fn redirects(&self) -> proxy_service::Redirects {
         if self.guest || self.identity.is_some() {
-            proxy_service::no_redirect_http_client()
+            proxy_service::Redirects::Return
         } else {
-            shared
+            proxy_service::Redirects::SameOrigin
         }
     }
 }
@@ -3258,6 +3385,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             ),
         )
@@ -3307,6 +3435,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             method_override,
         );
         tokio::pin!(request);
@@ -3523,7 +3652,7 @@ mod tests {
             auth_key_name: "Authorization".into(),
             credential: "test-token".to_owned().into(),
             service,
-            catalog_default_headers: Vec::new(),
+            catalog_default_headers: Default::default(),
             user_service_default_headers: Vec::new(),
             ws_frame_injections: Vec::new(),
             connection_id: None,

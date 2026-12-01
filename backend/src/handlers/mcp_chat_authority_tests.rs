@@ -1,4 +1,5 @@
 use super::*;
+use crate::handlers::credential_record_fixtures::set_catalog_credential;
 use crate::models::assistant_agent::GuestAccess;
 use crate::services::{
     assistant_acknowledgement_service as acks, assistant_agent_credential_service as credentials,
@@ -14,6 +15,13 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+
+#[path = "mcp_retry_defensive_tests.rs"]
+mod retry_defensive;
+#[path = "mcp_skill_source_tests.rs"]
+mod skill_source;
+#[path = "mcp_zoho_lark_transfer_tests.rs"]
+mod zoho_lark_transfer;
 
 // Keep the fixture future's construction outside these test drivers as well as
 // its polling; boxing at an await site still leaves a large debug temporary.
@@ -730,12 +738,12 @@ async fn subagents_request_platform_services_and_execute_after_allow() {
     service.base_url = address;
     service.service_category = "internal".into();
     service.auth_method = "bearer".into();
-    service.credential_encrypted = f
-        .state
-        .encryption_keys
-        .encrypt(uuid::Uuid::new_v4().to_string().as_bytes())
-        .await
-        .unwrap();
+    set_catalog_credential(
+        &f.state.encryption_keys,
+        &mut service,
+        uuid::Uuid::new_v4().to_string().as_bytes(),
+    )
+    .await;
     f.state
         .db
         .collection::<crate::models::downstream_service::DownstreamService>(
@@ -1523,6 +1531,7 @@ async fn specialist_guest_turns_never_use_owner_tools_or_ssh() {
     // to the usual checks (what guests may do with a service is decided
     // before, from the owner's guest access).
     let target = crate::services::mcp_approval::McpApprovalTarget {
+        connection_id: None,
         service_id: uuid::Uuid::new_v4().to_string(),
         service_name: "Example".into(),
         service_slug: "example".into(),
@@ -1534,19 +1543,34 @@ async fn specialist_guest_turns_never_use_owner_tools_or_ssh() {
         operation_descriptor::SshOperationKind::Exec,
         Some("ls"),
     );
-    let refused = authorize_mcp_operation(&f.state, &auth, target.clone(), &ssh, Some(json!(1)))
-        .await
-        .unwrap_err();
+    let refused =
+        authorize_mcp_operation(&f.state, &auth, target.clone(), &ssh, Some(json!(1)), None)
+            .await
+            .unwrap_err();
     assert_eq!(result(refused, true).await["error"], "owner_only");
-    authorize_mcp_operation(&f.state, &auth, target.clone(), &delete, Some(json!(1)))
-        .await
-        .unwrap_or_else(|_| panic!("DELETE"));
+    authorize_mcp_operation(
+        &f.state,
+        &auth,
+        target.clone(),
+        &delete,
+        Some(json!(1)),
+        None,
+    )
+    .await
+    .unwrap_or_else(|_| panic!("DELETE"));
     for method in ["GET", "POST", "PUT", "PATCH"] {
         let operation =
             operation_descriptor::build_mcp_descriptor(method, "/api/services/light/turn_on", None);
-        authorize_mcp_operation(&f.state, &auth, target.clone(), &operation, Some(json!(1)))
-            .await
-            .unwrap_or_else(|_| panic!("{method}"));
+        authorize_mcp_operation(
+            &f.state,
+            &auth,
+            target.clone(),
+            &operation,
+            Some(json!(1)),
+            None,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{method}"));
     }
 }
 
@@ -1709,6 +1733,9 @@ async fn specialist_guests_use_a_granted_service_as_far_as_the_owner_lets_them()
         )
         .insert_one(
             crate::models::service_approval_config::ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
+                approvers: Default::default(),
                 id: uuid::Uuid::new_v4().to_string(),
                 user_id: f.owner.clone(),
                 service_id: service.clone(),
@@ -1767,6 +1794,7 @@ async fn specialist_guests_use_a_granted_service_as_far_as_the_owner_lets_them()
             crate::models::approval_grant::COLLECTION_NAME,
         )
         .insert_one(crate::models::approval_grant::ApprovalGrant {
+            org_policy: None,
             execution_review: None,
             execution_last_used_at: None,
             execution_use: None,
@@ -3073,6 +3101,9 @@ async fn assistant_operation_scopes_hide_typed_tools_and_preserve_guest_and_webh
         )
         .insert_one(
             crate::models::service_approval_config::ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
+                approvers: Default::default(),
                 id: uuid::Uuid::new_v4().to_string(),
                 user_id: f.owner.clone(),
                 service_id: catalog.id.clone(),
@@ -3097,6 +3128,7 @@ async fn assistant_operation_scopes_hide_typed_tools_and_preserve_guest_and_webh
                     crate::models::approval_grant::COLLECTION_NAME,
                 )
                 .insert_one(crate::models::approval_grant::ApprovalGrant {
+                    org_policy: None,
                     execution_review: None,
                     execution_last_used_at: None,
                     execution_use: None,
@@ -3261,7 +3293,6 @@ async fn assistant_operation_scopes_specialist_request_cannot_silently_widen() {
 
 #[tokio::test]
 async fn assistant_operation_scopes_rollout_gate_blocks_configuration_and_pending_requests() {
-    use crate::errors::AppError;
     use crate::models::{agent_operation_scope::OperationSelection, assistant_agent::AgentGrants};
     use crate::services::assistant_team_service as team;
     use crate::test_utils::set_agent_operation_scopes_enabled as rollout;
@@ -3293,7 +3324,7 @@ async fn assistant_operation_scopes_rollout_gate_blocks_configuration_and_pendin
     )
     .await;
     assert!(
-        matches!(denied, Err(AppError::ValidationError(message)) if message.contains("not enabled yet"))
+        matches!(denied, Err(error) if error.error_key() == "validation_error" && error.to_string().contains("not enabled yet"))
     );
     let nyxbot = authenticate_id(&f, &f.nyxbot_thread).await;
     let specialist = authenticate(&f).await;
@@ -4533,7 +4564,11 @@ async fn specialist_request_tool_is_denied_audited_and_routed_when_allowed() {
         true,
     )
     .await;
-    assert_eq!(denied, acks::access_request_denied());
+    let expected = acks::access_request_denied();
+    assert_eq!(denied["error"], expected["error"]);
+    assert_eq!(denied["instructions"], expected["instructions"]);
+    assert_eq!(denied["message"], expected["instructions"]);
+    assert_eq!(denied["details"]["reason"], "scope_access_denied");
     let audits = f
         .state
         .db
@@ -5220,6 +5255,9 @@ async fn full_access_service_approval_executes_with_receipt_while_auto_waits() {
             .db
             .collection::<ServiceApprovalConfig>(CONFIGS)
             .insert_one(ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
+                approvers: Default::default(),
                 id: uuid::Uuid::new_v4().to_string(),
                 user_id: f.owner.clone(),
                 service_id: service.clone(),
@@ -5494,6 +5532,9 @@ async fn invocation_cancel_during_approval_wait_denies_direct_meta_and_http_disp
                 .db
                 .collection(configs::COLLECTION_NAME)
                 .insert_one(configs::ServiceApprovalConfig {
+                    disabled: false,
+                    grant_expiry_days: None,
+                    approvers: Default::default(),
                     id: uuid::Uuid::new_v4().to_string(),
                     user_id: f.owner.clone(),
                     service_id: service_id.clone(),
@@ -5631,28 +5672,24 @@ async fn invocation_cancel_during_approval_wait_denies_direct_meta_and_http_disp
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         };
-        let pending = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::select! {
-                response = &mut action => {
-                    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-                        .await
-                        .unwrap();
-                    let body: Value = serde_json::from_slice(&bytes).unwrap();
-                    // These fixtures send no secret-bearing arguments. Report
-                    // only the tool's safe error text, never auth/fixture state.
-                    panic!(
-                        "{dispatch} ({credential_header}) returned before service approval: {}",
-                        body["result"]["content"][0]["text"]
-                            .as_str()
-                            .or_else(|| body["message"].as_str())
-                            .unwrap_or("missing error result")
-                    );
-                }
-                pending = pending_approval => pending,
+        let pending = tokio::select! {
+            response = &mut action => {
+                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                // These fixtures send no secret-bearing arguments. Report
+                // only the tool's safe error text, never auth/fixture state.
+                panic!(
+                    "{dispatch} ({credential_header}) returned before service approval: {}",
+                    body["result"]["content"][0]["text"]
+                        .as_str()
+                        .or_else(|| body["message"].as_str())
+                        .unwrap_or("missing error result")
+                );
             }
-        })
-        .await
-        .expect("tool must reach service approval before cancellation");
+            pending = pending_approval => pending,
+        };
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         receipts::cancel(&f.state, &f.owner, &key).await.unwrap();
         f.state
@@ -5664,9 +5701,7 @@ async fn invocation_cancel_during_approval_wait_denies_direct_meta_and_http_disp
             )
             .await
             .unwrap();
-        let response = tokio::time::timeout(std::time::Duration::from_secs(5), action)
-            .await
-            .expect("approved cancelled request must resume and refuse dispatch");
+        let response = action.await;
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
@@ -6154,6 +6189,316 @@ async fn guest_operations_do_not_follow_redirects_or_mint_delegation_tokens() {
     f.state.db.drop().await.unwrap();
 }
 
+async fn sheets_connection(f: &Fixture, url: &str) -> String {
+    use crate::services::assistant_team_service as team;
+    let db = &f.state.db;
+    let id = connected(db, &f.owner, "sheets", url).await;
+    let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+    catalog.slug = "api-google-sheets".into();
+    catalog.base_url = url.into();
+    db.collection::<crate::models::downstream_service::DownstreamService>(
+        crate::models::downstream_service::COLLECTION_NAME,
+    )
+    .insert_one(&catalog)
+    .await
+    .unwrap();
+    db.collection::<bson::Document>(crate::models::user_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &id},
+            doc! {"$set": {"catalog_service_id": &catalog.id}},
+        )
+        .await
+        .unwrap();
+    let spec = crate::services::catalog_spec_registry::spec_for_slug(&catalog.slug).unwrap();
+    for (method, path) in [
+        (
+            "post",
+            "/v4/spreadsheets/{spreadsheetId}/values/{range}:append",
+        ),
+        ("put", "/v4/spreadsheets/{spreadsheetId}/values/{range}"),
+    ] {
+        let op = &spec["paths"][path][method];
+        let mut row = crate::test_utils::test_service_endpoint(
+            &catalog.id,
+            op["operationId"].as_str().unwrap(),
+            &method.to_ascii_uppercase(),
+            path,
+        );
+        row.parameters = Some(op["parameters"].clone());
+        row.request_body_schema =
+            Some(op["requestBody"]["content"]["application/json"]["schema"].clone());
+        db.collection::<crate::models::service_endpoint::ServiceEndpoint>(
+            crate::models::service_endpoint::COLLECTION_NAME,
+        )
+        .insert_one(row)
+        .await
+        .unwrap();
+    }
+    if !f.chat.is_orchestrator() {
+        team::set_grants(
+            db,
+            &f.owner,
+            &f.chat.agent_id,
+            team::GrantChange::Add(crate::models::assistant_agent::AgentGrants {
+                service_ids: vec![id.clone()],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    catalog.id
+}
+
+async fn sheets_stub() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(any(|uri: axum::http::Uri| async move {
+            Json(json!({"query": uri.query()}))
+        }));
+        axum::serve(listener, app).await.unwrap();
+    });
+    (url, server)
+}
+
+#[tokio::test]
+async fn sheets_insert_rows_auto_specialist_executes_append_and_confirms_edits() {
+    let f = boxed_chat_fixture("sheets_auto").await;
+    let (url, server) = sheets_stub().await;
+    sheets_connection(&f, &url).await;
+    set_access_mode(&f, crate::models::assistant_settings::AccessMode::Nyxmode).await;
+    let auth = authenticate(&f).await;
+    let args = json!({"spreadsheetId":"sheet","range":"A1","valueInputOption":"RAW","body":{"values":[["value"]]}});
+    let mut append = args.clone();
+    append["insertDataOption"] = json!("INSERT_ROWS");
+    let sent = result(
+        call(&f, &auth, "sheets__sheets_append_values", append).await,
+        false,
+    )
+    .await;
+    assert!(
+        sent["query"]
+            .as_str()
+            .unwrap()
+            .contains("insertDataOption=INSERT_ROWS")
+    );
+    assert!(
+        acks::history(&f.state.db, &f.owner, &f.row.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for tool in [
+        "sheets__sheets_update_values",
+        "sheets__sheets_append_values",
+    ] {
+        let card = result(call(&f, &auth, tool, args.clone()).await, true).await;
+        assert_eq!(card["error"], "acknowledgement_required", "{tool}");
+    }
+    let cards = acks::history(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap();
+    assert_eq!(cards.len(), 2);
+    assert!(
+        cards
+            .iter()
+            .all(|card| card.confirmation.as_ref().unwrap().risk == "destructive")
+    );
+    server.abort();
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn sheets_put_requires_one_action_card_then_one_service_approval() {
+    use crate::models::approval_request::{ApprovalRequest, COLLECTION_NAME};
+    use crate::services::{feature_flag_admin_service as flags, feature_flag_service};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let mut f = Box::pin(orchestrator_fixture("sheets_card_before_service")).await;
+    let db = &f.state.db;
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"updatedCells":1})))
+        .mount(&server)
+        .await;
+    sheets_connection(&f, &server.uri()).await;
+    set_access_mode(&f, crate::models::assistant_settings::AccessMode::Nyxmode).await;
+    db.collection::<bson::Document>(crate::models::notification_channel::COLLECTION_NAME)
+        .update_one(
+            doc! {"user_id": &f.owner},
+            doc! {"$unset": {"approval_required": ""}},
+        )
+        .await
+        .unwrap();
+    flags::mutate(
+        db,
+        feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
+        flags::Mutation::Override {
+            kind: crate::models::feature_flag_override::FlagTargetKind::User,
+            target_id: Some(f.owner.clone()),
+            enabled: Some(true),
+        },
+        &crate::services::audit_service::AuditActor {
+            user_id: f.owner.clone(),
+            api_key_id: None,
+            api_key_name: None,
+            ip_address: None,
+            user_agent: None,
+        },
+    )
+    .await
+    .unwrap();
+    let request = crate::services::assistant_nyxagent::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: None,
+        conversation_id: None,
+        text: "Update the weekly ledger".into(),
+        model: None,
+        access_mode: None,
+    };
+    let mut start = crate::services::assistant_nyxagent::TurnStart::from(&request);
+    start.execution_enrollment = true;
+    f.row = Box::pin(crate::services::assistant_nyxagent::begin_turn(
+        db,
+        &f.owner,
+        start,
+        &f.state.encryption_keys,
+    ))
+    .await
+    .unwrap();
+    let auth = authenticate(&f).await;
+    assert!(auth.chat.as_ref().unwrap().execution_task.is_some());
+    assert!(auth.execution_permission.is_some());
+    let requests = db.collection::<ApprovalRequest>(COLLECTION_NAME);
+    let tool = "sheets__sheets_update_values";
+    let mut args = json!({"spreadsheetId":"sheet","range":"'Weekly Ledger'!A1","valueInputOption":"RAW","body":{"values":[["value"]]}});
+    let next_approval = || async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(request) = requests.find_one(doc! {"status":"pending"}).await.unwrap() {
+                    return request;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("service approval")
+    };
+    let card = tokio::select! {
+        response = call(&f, &auth, tool, args.clone()) => result(response, true).await,
+        _ = next_approval() => panic!("service approval raised before the action card"),
+    };
+    assert_eq!(card["error"], "acknowledgement_required");
+    assert_eq!(requests.count_documents(doc! {}).await.unwrap(), 0);
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let id = card["acknowledgement_id"].as_str().unwrap();
+    acks::decide(db, &f.owner, &f.row.id, id, true)
+        .await
+        .unwrap();
+    args["acknowledgement_id"] = json!(id);
+    let retry = authenticate(&f).await;
+    let (response, ()) = tokio::join!(direct_call(&f, &retry, tool, args), async {
+        let request = next_approval().await;
+        assert_eq!(
+            request.approval_mode,
+            crate::models::service_approval_config::ApprovalMode::PerRequest
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        approval_service::process_decision(
+            db,
+            &f.state.config,
+            &f.state.http_client,
+            None,
+            None,
+            &request.id,
+            true,
+            None,
+            None,
+            "web",
+        )
+        .await
+        .unwrap();
+    });
+    assert_eq!(result(response, false).await["updatedCells"], 1);
+    assert_eq!(requests.count_documents(doc! {}).await.unwrap(), 1);
+    let cards = acks::history(db, &f.owner, &f.row.id).await.unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].status, "used");
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method.as_str(), "PUT");
+    assert_eq!(
+        sent[0].body_json::<Value>().unwrap(),
+        json!({"values":[["value"]]})
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn sheets_insert_rows_deny_destructive_policy_on_raw_proxy() {
+    use tower::ServiceExt;
+    let f = boxed_chat_fixture("sheets_deny_destructive").await;
+    let (url, server) = sheets_stub().await;
+    let catalog_id = sheets_connection(&f, &url).await;
+    set_access_mode(&f, crate::models::assistant_settings::AccessMode::Autopilot).await;
+    let now = bson::DateTime::now();
+    f.state.db.collection::<bson::Document>(crate::models::service_approval_config::COLLECTION_NAME)
+        .insert_one(doc! {"_id":"sheets-policy", "user_id":&f.owner, "service_id":catalog_id,
+            "service_name":"Sheets", "approval_required":false, "default_effect":"auto_allow",
+            "rules":[{"verbs":["destructive"],"effect":"deny"}], "created_at":now, "updated_at":now})
+        .await.unwrap();
+    let key = credentials::load_for_conversation(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &f.row.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (_, router) = crate::routes::build_router_with_state(f.state.clone());
+    let router = router.with_state(f.state.clone());
+    for (method, suffix, status) in [
+        (
+            "POST",
+            ":append?insertDataOption=INSERT_ROWS",
+            StatusCode::OK,
+        ),
+        ("POST", ":append", StatusCode::FORBIDDEN),
+        ("PUT", "", StatusCode::FORBIDDEN),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri(format!(
+                        "/api/v1/proxy/s/sheets/v4/spreadsheets/sheet/values/A1{suffix}"
+                    ))
+                    .header("x-api-key", key.raw_key.as_str())
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"values":[["value"]]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let actual = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            actual,
+            status,
+            "{method} {suffix}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    server.abort();
+    f.state.db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn guest_append_mcp_checks_actual_query_and_intersects_guest_level() {
     use crate::services::assistant_team_service as team;
@@ -6246,9 +6591,10 @@ async fn guest_append_mcp_checks_actual_query_and_intersects_guest_level() {
                 .is_none(),
             allowed
         );
-        assert!(
-            prepared.guest_effects(metadata).destructive,
-            "owner approval classification stays destructive"
+        assert_eq!(prepared.effects().destructive, !allowed);
+        assert_eq!(
+            prepared.operation_descriptor().verb.as_str(),
+            if allowed { "write" } else { "destructive" }
         );
     }
     // A generic fallback must still classify the actual compiled route even
@@ -7298,12 +7644,7 @@ async fn chat_master_and_platform_catalogs_without_platform_selection_keep_legac
             enabled: platform_enabled,
             ..Default::default()
         });
-        catalog.credential_encrypted = f
-            .state
-            .encryption_keys
-            .encrypt(b"internal-master")
-            .await
-            .unwrap();
+        set_catalog_credential(&f.state.encryption_keys, &mut catalog, b"internal-master").await;
         f.state
             .db
             .collection::<crate::models::downstream_service::DownstreamService>(
@@ -7778,19 +8119,30 @@ async fn assistant_connect_reports_unavailable_providers_and_accepts_configured_
         0
     );
     // Public device-code clients need an ID, but no client secret.
-    let client_id = f
-        .state
-        .encryption_keys
-        .encrypt(b"public-device-client")
-        .await
-        .unwrap();
+    use crate::services::credential_record_service as records;
+    let provider_id = catalog.provider_config_id.as_deref().unwrap();
+    let keys = &f.state.encryption_keys;
+    let field = "client_id_encrypted";
+    let bytes = records::encrypt(
+        keys,
+        crate::models::provider_config::COLLECTION_NAME,
+        provider_id,
+        records::PLATFORM_OWNER,
+        field,
+        b"public-device-client",
+    )
+    .await
+    .unwrap();
+    let mut set =
+        doc! { field: bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes } };
+    let mut unset = bson::Document::new();
+    records::mark_classic_update(&mut set, &mut unset, keys, field);
     f.state
         .db
-        .collection::<bson::Document>("provider_configs")
+        .collection::<bson::Document>(crate::models::provider_config::COLLECTION_NAME)
         .update_one(
-            doc! {"_id":catalog.provider_config_id.as_deref().unwrap()},
-            doc! {"$set":{"client_id_encrypted":bson::Binary {
-            subtype:bson::spec::BinarySubtype::Generic, bytes:client_id}}},
+            doc! {"_id": provider_id},
+            doc! {"$set": set, "$unset": unset},
         )
         .await
         .unwrap();
@@ -7838,12 +8190,12 @@ async fn assistant_connect_accepts_catalog_slug_or_id_locks_personal_intent_and_
         audience: crate::models::downstream_service::PlatformKeyAudience::Public,
         ..Default::default()
     });
-    catalog.credential_encrypted = f
-        .state
-        .encryption_keys
-        .encrypt(b"fixture-platform-key")
-        .await
-        .unwrap();
+    set_catalog_credential(
+        &f.state.encryption_keys,
+        &mut catalog,
+        b"fixture-platform-key",
+    )
+    .await;
     f.state
         .db
         .collection::<crate::models::downstream_service::DownstreamService>("downstream_services")
@@ -7965,7 +8317,10 @@ async fn assistant_connect_accepts_catalog_slug_or_id_locks_personal_intent_and_
 
 // #2271: drive both direct native and nyx__call_tool discovery through the
 // real authenticated handler. Only synthetic lengths/IDs enter these fixtures.
-async fn operation_discovery_fixture(name: &'static str) -> (Fixture, String, Vec<String>) {
+async fn operation_discovery_fixture(
+    name: &'static str,
+    count: usize,
+) -> (Fixture, String, Vec<String>) {
     use crate::models::assistant_agent::AgentGrants;
     use crate::services::assistant_team_service as team;
     let f = boxed_chat_fixture(name).await;
@@ -7989,7 +8344,7 @@ async fn operation_discovery_fixture(name: &'static str) -> (Fixture, String, Ve
     .unwrap();
     let mut ids = Vec::new();
     let now = bson::DateTime::now();
-    let rows:Vec<_>=(0..120).map(|i| {
+    let rows:Vec<_>=(0..count).map(|i| {
         let id=uuid::Uuid::new_v4().to_string(); ids.push(id.clone());
         doc!{"_id":id,"service_id":&service,"name":format!("operation_{i}"),
             "description":"中文 JSON \"value\"\n# Markdown\\path".repeat(8),
@@ -8007,7 +8362,7 @@ async fn operation_discovery_fixture(name: &'static str) -> (Fixture, String, Ve
 
 #[tokio::test]
 async fn assistant_team_operation_discovery_mcp_pages_are_complete_bounded_and_filtered() {
-    let (f, service, expected) = operation_discovery_fixture("discovery_pages").await;
+    let (f, service, expected) = operation_discovery_fixture("discovery_pages", 120).await;
     let auth = authenticate_id(&f, &f.nyxbot_thread).await;
     let hidden = connected(
         &f.state.db,
@@ -8091,7 +8446,7 @@ async fn assistant_team_operation_discovery_mcp_pages_are_complete_bounded_and_f
 async fn assistant_team_operation_discovery_live_revocation_and_cursor_binding() {
     use crate::models::assistant_agent::AgentGrants;
     use crate::services::assistant_team_service as team;
-    let (f, service, ids) = operation_discovery_fixture("discovery_fences").await;
+    let (f, service, ids) = operation_discovery_fixture("discovery_fences", 120).await;
     let auth = authenticate_id(&f, &f.nyxbot_thread).await;
     let initial = json!({"subagent":"worker","limit":1});
     let first = result(
@@ -8697,4 +9052,564 @@ async fn voice_rpc_error_envelopes_redact_links_in_json_and_sse_without_changing
         1
     );
     f.state.db.drop().await.unwrap();
+}
+
+async fn operation_effect_fixture(name: &'static str) -> (Fixture, String, Vec<String>) {
+    let (f, service, ids) = operation_discovery_fixture(name, 5).await;
+    crate::test_utils::set_agent_operation_scopes_enabled(&f.state.db, &f.owner, true).await;
+    let endpoints = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::service_endpoint::COLLECTION_NAME);
+    endpoints
+        .update_one(doc! {"_id":&ids[4]}, doc! {"$set":{"publication":"draft"}})
+        .await
+        .unwrap();
+    for (id, method, risk) in [
+        (&ids[1], "POST", None),
+        (&ids[2], "POST", Some("read")),
+        (&ids[3], "DELETE", None),
+    ] {
+        endpoints
+            .update_one(
+                doc! {"_id":id},
+                doc! {"$set":{"method":method,"risk":risk,"name":format!("read_{id}")}},
+            )
+            .await
+            .unwrap();
+    }
+    (f, service, ids)
+}
+
+#[tokio::test]
+async fn agent_operation_effect_filter_uses_closed_classes() {
+    let (f, service, ids) = operation_effect_fixture("closed_effect_filter").await;
+    let auth = authenticate_id(&f, &f.nyxbot_thread).await;
+    for (class, expected) in [
+        ("read", vec![&ids[0], &ids[2]]),
+        ("change", vec![&ids[1]]),
+        ("destructive", vec![&ids[3]]),
+        ("sensitive", vec![]),
+    ] {
+        let page = result(
+            call(
+                &f,
+                &auth,
+                "nyxid__get_agent_operations",
+                json!({"subagent":"worker","service_id":service,"effect_class":class}),
+            )
+            .await,
+            false,
+        )
+        .await;
+        let actual: Vec<_> = page["services"][0]["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|op| op["endpoint_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_operation_effect_read_only_snapshot_never_grows() {
+    let (f, service, ids) = operation_effect_fixture("closed_effect_snapshot").await;
+    let auth = authenticate_id(&f, &f.nyxbot_thread).await;
+    let selection = json!({"subagent":"worker","service_id":service,"selection":{"expected_revision":0,"read_only":true}});
+    let saved = result(
+        call(&f, &auth, "nyxid__set_agent_operations", selection.clone()).await,
+        false,
+    )
+    .await;
+    assert_eq!(saved["revision"], 1);
+    let endpoints = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::service_endpoint::COLLECTION_NAME);
+    endpoints
+        .update_one(
+            doc! {"_id":&ids[4]},
+            doc! {"$set":{"publication":"published"}},
+        )
+        .await
+        .unwrap();
+    let _ = result(
+        call(&f, &auth, "nyxid__set_agent_operations", selection).await,
+        true,
+    )
+    .await;
+    let page = result(
+        call(
+            &f,
+            &auth,
+            "nyxid__get_agent_operations",
+            json!({"subagent":"worker","service_id":service}),
+        )
+        .await,
+        false,
+    )
+    .await;
+    assert_eq!(page["services"][0]["revision"], 1);
+    assert_eq!(page["services"][0]["all_operations"], false);
+    assert_eq!(
+        page["services"][0]["endpoint_ids"],
+        json!([&ids[0], &ids[2]])
+    );
+    assert_eq!(
+        page["services"][0]["operations"].as_array().unwrap().len(),
+        5
+    );
+    // Existing selected reads keep their value limits, and a read omitted by
+    // the owner's explicit selection stays omitted on a later snapshot.
+    let limits = json!({"query":{"lang":{"required":true,"rule":{"type":"exact","value":"en"}}}});
+    let restricted = json!({"subagent":"worker","service_id":service,"selection":{
+        "expected_revision":1,"endpoint_ids":[ids[0]],"inputs":{(&ids[0]):limits}}});
+    result(
+        call(&f, &auth, "nyxid__set_agent_operations", restricted).await,
+        false,
+    )
+    .await;
+    result(
+        call(
+            &f,
+            &auth,
+            "nyxid__set_agent_operations",
+            json!({"subagent":"worker","service_id":service,
+        "selection":{"expected_revision":2,"read_only":true}}),
+        )
+        .await,
+        false,
+    )
+    .await;
+    let filtered = result(
+        call(
+            &f,
+            &auth,
+            "nyxid__get_agent_operations",
+            json!({"subagent":"worker","service_id":service,"effect_class":"read"}),
+        )
+        .await,
+        false,
+    )
+    .await;
+    assert_eq!(filtered["services"][0]["endpoint_ids"], json!([ids[0]]));
+    assert_eq!(filtered["services"][0]["inputs"][&ids[0]], limits);
+    f.state.db.drop().await.unwrap();
+}
+
+async fn unconfirmed_skill_save(mode: crate::models::assistant_settings::AccessMode) {
+    use crate::models::assistant_settings::AccessMode;
+    use crate::services::{
+        assistant_activity_decision, assistant_nyxagent, assistant_settings_service,
+        assistant_skill_authoring::tests::{fixture, input, setup_ornn},
+    };
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let f = fixture("mcp_unconfirmed_skill_save").await;
+    assistant_settings_service::update(
+        &f.state.db,
+        &f.owner,
+        assistant_settings_service::Update {
+            access_mode: Some(mode),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let server = setup_ornn(&f).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/skill-format/validate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"valid":true}})))
+        .mount(&server)
+        .await;
+    const PRIVATE: &str = "private-storage-host/bucket/operation";
+    Mock::given(method("POST"))
+        .and(path("/api/v1/skills"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"detail":PRIVATE})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/skill-search"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data":{"items":[],"totalPages":0}})),
+        )
+        .mount(&server)
+        .await;
+    let auth = authenticate(&f).await;
+    let draft = || {
+        call(
+            &f,
+            &auth,
+            "nyxid__draft_agent_skill",
+            input(&f.chat.agent_id),
+        )
+    };
+    let result_value = result(draft().await, true).await;
+    let reviewed = mode != AccessMode::Autopilot;
+    let card = if reviewed {
+        assert_eq!(result_value["error"], "acknowledgement_required");
+        Some(result_value["acknowledgement_id"].as_str().unwrap())
+    } else {
+        None
+    };
+    let decide = |id: &str| {
+        crate::handlers::assistant_nyxagent::decide_acknowledgement(
+            axum::extract::State(f.state.clone()),
+            crate::test_utils::test_auth_user(&f.owner),
+            axum::extract::Path((f.row.id.clone(), id.to_owned())),
+            Json(serde_json::from_value(json!({"decision":"allow"})).unwrap()),
+        )
+    };
+    let failure = if let Some(id) = card {
+        let error = decide(id).await.err().unwrap();
+        assert_eq!(error.status_code(), StatusCode::CONFLICT);
+        serde_json::to_value(error.response_body()).unwrap()
+    } else {
+        result_value.clone()
+    };
+    assert_eq!(
+        failure["details"]["reason"], "publication_ambiguous",
+        "{failure}"
+    );
+    assert_eq!(failure["details"]["recovery"], "check");
+    assert_eq!(failure["details"]["upstream_status"], 500);
+    assert!(!failure.to_string().contains(PRIVATE));
+    assert!(
+        failure["message"]
+            .as_str()
+            .unwrap()
+            .contains("was not confirmed")
+    );
+    let mut activities = assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap()
+        .active_turn
+        .unwrap()
+        .activities;
+    assistant_activity_decision::refresh(
+        &f.state.db,
+        &f.owner,
+        &f.row.id,
+        activities.iter_mut().collect(),
+    )
+    .await
+    .unwrap();
+    let activity = activities.last().unwrap();
+    let diagnostic = activity.failure.as_ref().unwrap();
+    assert_eq!(diagnostic.reason.as_deref(), Some("publication_ambiguous"));
+    assert_eq!(diagnostic.status, Some(500));
+    assert!(!serde_json::to_string(activity).unwrap().contains(PRIVATE));
+    if let Some(id) = card {
+        assert_eq!(activity.decision.as_ref().unwrap().state, "failed");
+        let error = decide(id).await.err().unwrap();
+        assert_eq!(error.response_body().details.unwrap()["recovery"], "check");
+    } else {
+        assert_eq!(activity.status, "error");
+        assert!(activity.decision.is_none());
+        assert!(
+            failure["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("setup is incomplete")
+        );
+        assert!(
+            failure["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("guess a cause")
+        );
+        let proposal = f
+            .state
+            .db
+            .collection::<crate::models::assistant_agent_learning::AssistantAgentLearningProposal>(
+                crate::models::assistant_agent_learning::PROPOSALS_COLLECTION_NAME,
+            )
+            .find_one(doc! {"agent_id":&f.chat.agent_id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(proposal.failure_code.as_deref(), Some("publish_uncertain"));
+        assert!(proposal.publication.unwrap().uncertain_dispatch);
+    }
+    server.verify().await;
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn unconfirmed_skill_save_full_access() {
+    Box::pin(unconfirmed_skill_save(
+        crate::models::assistant_settings::AccessMode::Autopilot,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn unconfirmed_skill_save_review_card() {
+    Box::pin(unconfirmed_skill_save(
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn authored_skill_registry_5xx_reports_the_failed_step() {
+    Box::pin(async {
+        use crate::models::{
+            assistant_agent::{AssistantAgent, COLLECTION_NAME as AGENTS},
+            assistant_settings::AccessMode,
+            catalog_skill_revision::SkillReference,
+        };
+        use crate::services::{
+            assistant_nyxagent, assistant_settings_service,
+            assistant_skill_authoring::tests::{fixture, input, setup_ornn},
+        };
+        use wiremock::{
+            Mock, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        const PRIVATE: &str = "private-storage-host/bucket/verification";
+        for (reason, recovery, write_count) in [
+            ("source_skill_unavailable", "retry_later", 0),
+            ("ornn_unavailable", "retry_later", 0),
+            ("verify_failed", "check", 1),
+        ] {
+            let f = fixture("mcp_authored_skill_registry_5xx").await;
+            assistant_settings_service::update(
+                &f.state.db,
+                &f.owner,
+                assistant_settings_service::Update {
+                    access_mode: Some(AccessMode::Autopilot),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let server = setup_ornn(&f).await;
+            let registry_failure =
+                ResponseTemplate::new(503).set_body_json(json!({"detail":PRIVATE}));
+            let skill_id = uuid::Uuid::new_v4().to_string();
+            let mut args = input(&f.chat.agent_id);
+            if reason == "source_skill_unavailable" {
+                let pin = SkillReference {
+                    source: "ornn".into(),
+                    skill_id: skill_id.clone(),
+                    name: "weekly-review".into(),
+                    version: "1.0".into(),
+                    sha256: "a".repeat(64),
+                    dependencies: vec![],
+                    disabled: false,
+                };
+                f.state
+                    .db
+                    .collection::<bson::Document>(AGENTS)
+                    .update_one(
+                        doc! {"_id":&f.chat.agent_id},
+                        doc! {"$set":{"skills":bson::to_bson(&[pin]).unwrap()}},
+                    )
+                    .await
+                    .unwrap();
+                args["base_skill"] = json!({"skill_id":skill_id,"version":"1.0"});
+            }
+            Mock::given(method("POST"))
+                .and(path("/api/v1/skill-format/validate"))
+                .respond_with(if reason == "ornn_unavailable" {
+                    registry_failure.clone()
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({"data":{"valid":true}}))
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/api/v1/skills"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"data":{"guid":skill_id}})),
+                )
+                .expect(write_count)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/api/v1/skills/{skill_id}")))
+                .respond_with(registry_failure)
+                .expect(u64::from(reason != "ornn_unavailable"))
+                .mount(&server)
+                .await;
+            let auth = authenticate(&f).await;
+            let error = result(
+                call(&f, &auth, "nyxid__draft_agent_skill", args.clone()).await,
+                true,
+            )
+            .await;
+            assert_eq!(error["error"], "conflict", "{error}");
+            assert_eq!(error["error_code"], 1004);
+            assert_eq!(
+                error["details"],
+                json!({
+                    "reason":reason, "recovery":recovery, "upstream_status":503
+                })
+            );
+            assert!(
+                error["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("setup is incomplete")
+            );
+            let activity = assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+                .await
+                .unwrap()
+                .active_turn
+                .unwrap()
+                .activities
+                .pop()
+                .unwrap();
+            assert_eq!(activity.status, "error");
+            assert!(activity.decision.is_none());
+            let serialized_activity = serde_json::to_string(&activity).unwrap();
+            let failure = activity.failure.unwrap();
+            assert_eq!(failure.reason.as_deref(), Some(reason));
+            assert_eq!(failure.status, Some(503));
+            for forbidden in [
+                PRIVATE,
+                args["skill_md"].as_str().unwrap(),
+                args["files"][0]["content"].as_str().unwrap(),
+            ] {
+                assert!(!error.to_string().contains(forbidden));
+                assert!(!serialized_activity.contains(forbidden));
+            }
+            let agent = f
+                .state
+                .db
+                .collection::<AssistantAgent>(AGENTS)
+                .find_one(doc! {"_id":&f.chat.agent_id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                agent.skills.len(),
+                usize::from(reason == "source_skill_unavailable")
+            );
+            let proposal = f
+                .state
+                .db
+                .collection::<bson::Document>(
+                    crate::models::assistant_agent_learning::PROPOSALS_COLLECTION_NAME,
+                )
+                .find_one(doc! {"agent_id":&f.chat.agent_id})
+                .await
+                .unwrap()
+                .unwrap();
+            if reason == "source_skill_unavailable" {
+                assert!(proposal.get_document("publication").is_err());
+            } else {
+                assert_eq!(proposal.get_str("failure_code").unwrap(), reason);
+                let publication = proposal.get_document("publication").unwrap();
+                assert_eq!(publication.get_bool("started").unwrap(), write_count == 1);
+            }
+            server.verify().await;
+            f.state.db.drop().await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn agent_operation_grant_discover_set_round_trips_query_limits_on_first_submission() {
+    let f = boxed_chat_fixture("operation_first_submission").await;
+    let db = &f.state.db;
+    crate::test_utils::set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+    set_access_mode(&f, crate::models::assistant_settings::AccessMode::Autopilot).await;
+    let service = connected(db, &f.owner, "google-sheets", "http://127.0.0.1:9").await;
+    let endpoint = uuid::Uuid::new_v4().to_string();
+    let now = mongodb::bson::DateTime::now();
+    db.collection::<mongodb::bson::Document>(crate::models::service_endpoint::COLLECTION_NAME)
+        .insert_one(
+            doc! {"_id": &endpoint, "service_id": &service, "name":"get_spreadsheet",
+            "method":"GET","path":"/v4/spreadsheets/{spreadsheetId}","is_active":true,
+            "created_at":now,"updated_at":now},
+        )
+        .await
+        .unwrap();
+    let auth = authenticate_id(&f, &f.nyxbot_thread).await;
+    result(
+        call(
+            &f,
+            &auth,
+            "nyxid__grant_subagent",
+            json!({"subagent":"worker","services":[service]}),
+        )
+        .await,
+        false,
+    )
+    .await;
+    let get = json!({"subagent":"worker","service_id":service});
+    let page = result(
+        call(&f, &auth, "nyxid__get_agent_operations", get.clone()).await,
+        false,
+    )
+    .await;
+    let row = &page["services"][0];
+    assert_eq!(row["revision"], 0);
+    assert_eq!(row["operations"][0]["endpoint_id"], endpoint);
+    let limits = json!({"query":{"fields":{"rule":{"type":"max_length","value":40},"required":true},
+        "limit":{"rule":{"type":"max_integer","value":10},"required":false}}});
+    let args = json!({"subagent":"worker","service_id":row["service_id"],"selection":{
+        "expected_revision":row["revision"],"endpoint_ids":[row["operations"][0]["endpoint_id"]],
+        "inputs":{(&endpoint):limits}}});
+    let saved = result(
+        call(&f, &auth, "nyxid__set_agent_operations", args.clone()).await,
+        false,
+    )
+    .await;
+    assert_eq!(saved["revision"], 1);
+    let page = result(
+        call(&f, &auth, "nyxid__get_agent_operations", get).await,
+        false,
+    )
+    .await;
+    let row = &page["services"][0];
+    assert_eq!(row["revision"], 1);
+    assert_eq!(row["expected_revision"], row["revision"]);
+    assert_eq!(row["endpoint_ids"], json!([endpoint]));
+    assert_eq!(row["inputs"][&endpoint], limits);
+    let retained = json!({"subagent":"worker","service_id":row["service_id"],"selection":{
+        "expected_revision":row["expected_revision"],"endpoint_ids":row["endpoint_ids"],"inputs":row["inputs"]}});
+    let saved = result(
+        call(&f, &auth, "nyxid__set_agent_operations", retained).await,
+        false,
+    )
+    .await;
+    assert_eq!(saved["revision"], 2);
+    let response = call(&f, &auth, "nyxid__set_agent_operations", args.clone()).await;
+    let refusal = result(response, true).await;
+    assert_eq!(refusal["details"]["reason"], "scope_revision_changed");
+    assert_eq!(refusal["details"]["expected_revision"], 0);
+    assert_eq!(refusal["details"]["current_revision"], 2);
+    assert_eq!(refusal["retry_tool"], "nyxid__get_agent_operations");
+    assert_eq!(
+        refusal["retry_arguments"],
+        json!({"subagent":"worker","service_id":service})
+    );
+    assert!(
+        refusal["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("get_agent_operations")
+    );
+    let mut invalid = args;
+    invalid["selection"] = json!({"expected_revision":2,"endpoint_ids":["private-sentinel"]});
+    let response = call(&f, &auth, "nyxid__set_agent_operations", invalid).await;
+    assert_eq!(
+        tool_failure(&response).unwrap().reason.as_deref(),
+        Some("scope_endpoint_unavailable")
+    );
+    let refusal = result(response, true).await;
+    assert_eq!(refusal["details"]["reason"], "scope_endpoint_unavailable");
+    assert!(!refusal.to_string().contains("private-sentinel"));
+    db.drop().await.unwrap();
 }

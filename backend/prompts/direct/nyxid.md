@@ -62,7 +62,7 @@ The CLI stores tokens at `~/.nyxid/` and auto-refreshes them. The base URL is sa
 >   --invite-code NYX-XXXXXXXX
 > ```
 >
-> When the gate is enabled, social login (Google, GitHub, Apple) only works for **existing** users -- first-time social sign-ups are blocked. Users must register with email + invite code first, then link a social provider afterwards by signing in with the same email. When the gate is disabled (public-launch mode), both email registration and first-time social sign-ups work without an invite code.
+> When the gate is enabled, enter an invite code on the web registration page and choose Google, GitHub, Apple, or email. Returning users can sign in with their linked social identity or a matching verified email. When the gate is disabled (public-launch mode), both email registration and first-time social sign-ups work without an invite code.
 
 ## Updating
 

@@ -411,11 +411,13 @@ pub(super) async fn execute_with_runtime(
         None,
         false,
         false,
+        None,
         false,
     )
     .await?;
     let request_id = uuid::Uuid::new_v4().to_string();
     let context = execution::Context {
+        assistant_chat: None,
         db: &state.db,
         keys: &state.encryption_keys,
         billing: &state.billing,
@@ -442,6 +444,7 @@ pub(super) async fn execute_with_runtime(
     let response_id = request_id.clone();
     crate::services::shutdown::process().spawn_cleanup(async move {
         let context = execution::Context {
+            assistant_chat: None,
             db: &state.db,
             keys: &state.encryption_keys,
             billing: &state.billing,

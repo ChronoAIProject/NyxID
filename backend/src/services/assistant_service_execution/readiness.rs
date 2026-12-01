@@ -69,6 +69,7 @@ impl AudienceReadiness {
         let status = match self.guest_readiness.status {
             "ready" => "ready",
             "setting_up" => "setting up",
+            "pending" => "setup starts automatically on the first visitor message",
             _ => "not ready",
         };
         let mut text = format!("Customer model: {status}");
@@ -268,11 +269,7 @@ pub async fn guest_readiness(
                 {
                     return Ok(GuestReadiness::ready());
                 }
-                return Ok(GuestReadiness {
-                    status: "setting_up",
-                    reason: None,
-                    fix: None,
-                });
+                return Ok(GuestReadiness::refused(Reason::RouteMismatch));
             }
             _ => {}
         }
@@ -317,93 +314,14 @@ pub async fn guest_readiness(
             }
         }
     }
-    let Some(config) = super::guest_model_defaults::ROUTES.get(profile) else {
-        return Ok(GuestReadiness::refused(Reason::ProfileUnknown));
-    };
-    let Some(catalog) = db
-        .collection::<DownstreamService>("downstream_services")
-        .find_one(doc! {"slug":&config.service_slug,"is_active":true})
-        .await?
-    else {
-        return Ok(GuestReadiness::refused(Reason::CatalogInactiveOrNotMaster));
-    };
-    let authority = match crate::services::proxy_service::read_default_model_authority(
-        db,
-        owner,
-        &config.service_slug,
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(error @ AppError::DatabaseError(_)) => return Err(error),
-        Err(_) => return Ok(GuestReadiness::refused(Reason::ConnectionNotPlatform)),
-    };
-    if authority.as_ref().is_some_and(|a| !a.master_credential) {
-        return Ok(GuestReadiness::refused(Reason::ConnectionNotPlatform));
-    }
-    if catalog.inference.is_none()
-        || catalog.credential_encrypted.is_empty()
-        || !(crate::services::platform_key_service::has_platform_key(&catalog)
-            || catalog.service_category == "internal" && !catalog.requires_user_credential)
-    {
-        return Ok(GuestReadiness::refused(Reason::CatalogInactiveOrNotMaster));
-    }
-    if let Some(authority) = authority {
-        if !authority.master_credential
-            || authority.node_id.is_some()
-            || authority.pool_selection.is_some()
-        {
-            return Ok(GuestReadiness::refused(Reason::ConnectionNotPlatform));
-        }
-        if authority.target.service.id != catalog.id
-            || authority.target.base_url != catalog.base_url
-            || authority.target.target_id.is_some()
-        {
-            return Ok(GuestReadiness::refused(Reason::TargetMismatch));
-        }
-        if let Some(row) = row.as_ref() {
-            let override_key =
-                crate::services::proxy_service::read_agent_credential_override_identity(
-                    db,
-                    owner,
-                    &row.credential_api_key_id,
-                    &authority.user_service_id,
-                    &authority.target,
-                )
-                .await?;
-            if override_key.is_some() {
-                return Ok(GuestReadiness::refused(Reason::ConnectionOverride));
-            }
-        }
-        let connection = db
-            .collection::<UserService>("user_services")
-            .find_one(doc! {"_id":&authority.user_service_id})
-            .await?;
-        if connection.is_some_and(|c| {
-            c.default_request_headers
-                .as_ref()
-                .is_some_and(|h| !h.is_empty())
-        }) {
-            return Ok(GuestReadiness::refused(Reason::HeaderMismatch));
-        }
-    } else {
-        // Same ACL as catalog execution, without materializing credentials.
-        if crate::services::proxy_service::authorize_master_credential(
-            db,
-            &catalog,
-            &crate::services::proxy_service::EffectiveActor::from_user_id(owner),
-        )
-        .await
-        .is_err()
-        {
-            return Ok(GuestReadiness::refused(Reason::ConnectionNotPlatform));
-        }
-    }
-    // A stale recorded route takes precedence over bootstrap at execution too.
     if bound.is_some() {
         return Ok(GuestReadiness::refused(Reason::RouteMismatch));
     }
-    Ok(GuestReadiness::ready())
+    Ok(GuestReadiness {
+        status: "pending",
+        reason: None,
+        fix: None,
+    })
 }
 
 pub(crate) async fn bound_target(
@@ -412,7 +330,7 @@ pub(crate) async fn bound_target(
     owner: &str,
     bound: &crate::models::assistant_agent::OwnerModelRoute,
 ) -> AppResult<Option<crate::services::proxy_service::ProxyTarget>> {
-    use crate::services::{default_header_service, platform_key_service, proxy_service};
+    use crate::services::{platform_key_service, proxy_service};
     if let Some(id) = &bound.connection_id {
         return Ok(
             proxy_service::read_proxy_authority_snapshot_by_user_service_id(
@@ -475,7 +393,7 @@ pub(crate) async fn bound_target(
         auth_method: service.auth_method.clone(),
         auth_key_name: service.auth_key_name.clone(),
         credential: Default::default(),
-        catalog_default_headers: default_header_service::catalog(Some(keys), &service).await?,
+        catalog_default_headers: proxy_service::CatalogHeaders::load(Some(keys), &service).await?,
         user_service_default_headers: Vec::new(),
         ws_frame_injections: service.ws_frame_injections.clone(),
         connection_id: None,

@@ -1,5 +1,4 @@
-import { useUiTranslation } from "@/i18n/use-ui-translation";
-import { translateUi } from "@/i18n/use-ui-translation";
+import { useCardTranslation } from "@/components/assistant/card-language";
 import { useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import {
@@ -16,11 +15,12 @@ import {
   ShieldQuestionMark,
   ShieldX,
 } from "lucide-react";
-import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
+import { AgentAvatar, type AvatarAgent } from "@/components/assistant/nyxbot-agent-avatar";
 import { MessageTime } from "@/components/assistant/message-time";
 import { ToolImage } from "./blocks/tool-image";
 import type { ChatMessage } from "@/lib/assistant/chat-types";
 import {
+  describeChannelBot,
   describeEventNotice,
   eventNotices,
   type EventNotice,
@@ -38,7 +38,6 @@ const TONE: Record<EventNoticeTone, string> = {
 };
 
 function NoticeIcon({ notice }: { readonly notice: EventNotice }) {
-  useUiTranslation();
   const className = cn("h-3.5 w-3.5 shrink-0", TONE[notice.tone]);
   switch (notice.kind) {
     case "reply":
@@ -75,7 +74,7 @@ function EventRow({
   readonly icon?: ReactNode;
   readonly action?: ReactNode;
 }) {
-  useUiTranslation();
+  const { t: translateUi } = useCardTranslation();
   const [open, setOpen] = useState(false);
   const head = (
     <>
@@ -115,7 +114,7 @@ function EventRow({
 
 /** The message an automation run starts with: its name, the instruction on demand. */
 function AutomationNotice({ message }: { readonly message: ChatMessage }) {
-  useUiTranslation();
+  const { t: translateUi } = useCardTranslation();
   // A webhook automation records the event payload as its own message.
   const payload = message.id.startsWith("trigger-event:");
   const label = message.automation?.label;
@@ -144,14 +143,17 @@ function AutomationNotice({ message }: { readonly message: ChatMessage }) {
  * rather than a bubble.
  */
 export function NyxBotEventNotice({ message }: { readonly message: ChatMessage }) {
-  useUiTranslation();
+  const { t: translateUi } = useCardTranslation();
   if (message.origin === "trigger" || message.automation) {
     return <AutomationNotice message={message} />;
   }
   // An event admitted by the owner's skill action carries nothing else: it
   // shows only its translated lines, named from the card or run.
   const skillLines = message.skillActions ?? [];
-  const notices = skillLines.length ? [] : eventNotices(message.content).map(describeEventNotice);
+  const notices = skillLines.length ? [] : eventNotices(message.content).map((text, index) => {
+    const bot = message.channelBotNotices?.[index];
+    return (bot && describeChannelBot(bot, translateUi, text)) ?? describeEventNotice(text, translateUi);
+  });
   return (
     <div
       role="group"
@@ -180,12 +182,19 @@ export function NyxBotEventNotice({ message }: { readonly message: ChatMessage }
 const NYXBOT_MARK = { id: "nyxbot", name: "NyxBot", kind: "nyxbot" } as const;
 
 /** An instruction NyxBot sent to this specialist: shaped like a user turn, labelled as NyxBot's. */
-export function NyxBotOrchestratorMessage({ message }: { readonly message: ChatMessage }) {
-  useUiTranslation();
+export function NyxBotOrchestratorMessage({
+  message,
+  nyxbot,
+}: {
+  readonly message: ChatMessage;
+  /** The owner's NyxBot, so the mark shows its chosen avatar. */
+  readonly nyxbot?: AvatarAgent;
+}) {
+  const { t: translateUi } = useCardTranslation();
   return (
     <article aria-label={translateUi("Message from NyxBot")} className="group/message flex flex-col items-end gap-1">
       <div className="flex items-center gap-1.5 text-12 text-text-tertiary">
-        <AgentAvatar agent={NYXBOT_MARK} size="xs" />{translateUi("From NyxBot")}</div>
+        <AgentAvatar agent={nyxbot ?? NYXBOT_MARK} size="xs" />{translateUi("From NyxBot")}</div>
       <div className="ml-auto max-w-[90%] whitespace-pre-wrap rounded-lg border border-hairline bg-overlay px-3 py-2 text-16 text-foreground [overflow-wrap:anywhere] sm:max-w-[78%]">
         {message.content}
       </div>

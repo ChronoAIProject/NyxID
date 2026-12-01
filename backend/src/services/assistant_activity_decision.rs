@@ -7,7 +7,8 @@ use crate::{
         approval_request::COLLECTION_NAME as APPROVALS,
         assistant_acknowledgement::{AuthoredSkillReview, COLLECTION_NAME as ACKS},
         assistant_conversation::{
-            ActivityDecision, ActivityExecution, COLLECTION_NAME as CONVERSATIONS, TurnActivity,
+            ActivityDecision, ActivityExecution, COLLECTION_NAME as CONVERSATIONS, ToolFailure,
+            TurnActivity,
         },
     },
 };
@@ -83,7 +84,17 @@ pub(crate) async fn bind_in_session(
     executing: bool,
     session: &mut ClientSession,
 ) -> AppResult<Option<ActivityBinding>> {
-    bind_inner(db, chat, kind, id, executing, Some(session), false).await
+    bind_inner(db, chat, kind, id, executing, Some(session), false, false).await
+}
+
+pub(crate) async fn bind_meta_in_session(
+    db: &Database,
+    chat: &ChatAuthority,
+    kind: &str,
+    id: &str,
+    session: &mut ClientSession,
+) -> AppResult<Option<ActivityBinding>> {
+    bind_inner(db, chat, kind, id, false, Some(session), false, true).await
 }
 
 /// Called only at trusted gates, after their owner/key/turn checks. The update
@@ -96,7 +107,7 @@ pub async fn bind(
     executing: bool,
     session: Option<&mut ClientSession>,
 ) -> AppResult<()> {
-    bind_inner(db, chat, kind, id, executing, session, true)
+    bind_inner(db, chat, kind, id, executing, session, true, false)
         .await
         .map(|_| ())
 }
@@ -110,6 +121,7 @@ async fn bind_inner(
     executing: bool,
     mut session: Option<&mut ClientSession>,
     publish_flags: bool,
+    require_match: bool,
 ) -> AppResult<Option<ActivityBinding>> {
     // A card or approval raised by a skill run's bound turn holds the run's
     // step; using the decision continues it (#2331). No read without an open
@@ -193,13 +205,12 @@ async fn bind_inner(
             "active_turn.activities.id": &execution.activity_id},
         doc! {"$set": {"active_turn.activities.$.decision": bson::to_bson(&decision).expect("decision metadata")}},
     );
-    match session {
-        Some(session) => {
-            update.session(session).await?;
-        }
-        None => {
-            update.await?;
-        }
+    let changed = match session {
+        Some(session) => update.session(session).await?,
+        None => update.await?,
+    };
+    if require_match && changed.matched_count != 1 {
+        return Err(crate::errors::AppError::AssistantTurnRequired);
     }
     Ok(Some(binding))
 }
@@ -362,6 +373,25 @@ fn authored_skill(row: &Document) -> Option<AuthoredSkillReview> {
     bson::from_document(row.get_document("authored_skill").ok()?.clone()).ok()
 }
 
+fn authored_save_failure(proposal: &Document) -> Option<ToolFailure> {
+    use super::assistant_learning_publication::FailureCode;
+    if proposal.get_str("status").ok()? != "publication_failed" {
+        return None;
+    }
+    let publication = proposal.get_document("publication").ok()?;
+    let code = FailureCode::parse(proposal.get_str("failure_code").ok()?)?;
+    match (publication.get_str("last_stage").ok()?, code) {
+        ("publish", _) | ("reconcile", FailureCode::PublishUncertain) => {
+            let status = publication
+                .get_i32("last_registry_status")
+                .ok()
+                .and_then(|n| u16::try_from(n).ok());
+            code.save_failure(status).map(|failure| failure.activity())
+        }
+        _ => None,
+    }
+}
+
 /// ID-batched presentation reads only for new linked activities. Legacy rows
 /// cause no extra queries. Never load/decrypt provider results or draft bodies.
 pub async fn refresh(
@@ -417,6 +447,7 @@ async fn refresh_scoped(
         }
     }
     let mut states = HashMap::new();
+    let mut skill_failures = HashMap::new();
     if !ack_ids.is_empty() {
         ack_ids.sort();
         ack_ids.dedup();
@@ -456,7 +487,8 @@ async fn refresh_scoped(
         if !proposals.is_empty() {
             let proposals: Vec<Document> = db.collection(crate::models::assistant_agent_learning::PROPOSALS_COLLECTION_NAME)
                 .find(doc! {"_id":{"$in":proposals}})
-                .projection(doc! {"_id":1,"agent_id":1,"revision":1,"status":1,"publication.acknowledgement_id":1})
+                .projection(doc! {"_id":1,"agent_id":1,"revision":1,"status":1,"publication.acknowledgement_id":1,"failure_code":1,
+                    "publication.last_registry_status":1,"publication.last_stage":1})
                 .await?.try_collect().await?;
             for row in &rows {
                 if let Some(skill) = authored_skill(row)
@@ -477,6 +509,10 @@ async fn refresh_scoped(
                         "used" | "allowed"
                     )
                 {
+                    if let Some(failure) = authored_save_failure(p) {
+                        skill_failures
+                            .insert(row.get_str("_id").unwrap_or_default().to_owned(), failure);
+                    }
                     states.insert(
                         (
                             "acknowledgement".into(),
@@ -491,14 +527,20 @@ async fn refresh_scoped(
     if !approval_ids.is_empty() {
         approval_ids.sort();
         approval_ids.dedup();
-        let mut rows: Vec<Document> = db
-            .collection(APPROVALS)
-            .find(doc! {
-                "_id":{"$in":approval_ids}, "$or":[{"user_id":user},{"notify_user_ids":user}],
-            })
-            .projection(projection())
-            .await?
-            .try_collect()
+        let mut fields = projection();
+        fields.insert("from_org_policy", 1);
+        let mut rows = super::org_service_approvers::CardVisibility::default()
+            .find(
+                db,
+                user,
+                doc! {
+                    "_id":{"$in":approval_ids}, "$or":[{"user_id":user},{"notify_user_ids":user}],
+                },
+                mongodb::options::FindOptions::builder()
+                    .projection(fields)
+                    .build(),
+                |row: &Document| row.get_bool("from_org_policy") == Ok(true),
+            )
             .await?;
         refresh_machines(db, user, &mut rows).await?;
         refresh_incomplete(db, user, &mut rows).await?;
@@ -546,6 +588,14 @@ async fn refresh_scoped(
     }
     for activity in activities {
         if let Some(d) = &mut activity.decision {
+            if d.kind == "acknowledgement"
+                && let Some(failure) = skill_failures.get(&d.id)
+            {
+                activity.failure = Some(crate::models::assistant_conversation::ActivityFailure {
+                    classification: failure.clone(),
+                    provider_detail: None,
+                });
+            }
             d.state = states
                 .get(&(d.kind.clone(), d.id.clone()))
                 .cloned()
