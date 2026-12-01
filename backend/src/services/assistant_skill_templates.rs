@@ -418,6 +418,20 @@ mod skill_run_integration_tests {
             .await
             .unwrap();
             f.row = engine::get(&f.state.db, &f.owner, &id).await.unwrap();
+            for _ in 0..team::EVENT_TURNS_PER_HOUR {
+                assert!(
+                    crate::services::coordination_service::RateWindowStore::admit(
+                        &f.state.db,
+                        "assistant_event_turns",
+                        &f.owner,
+                        team::EVENT_TURNS_PER_HOUR,
+                        std::time::Duration::from_secs(3600),
+                    )
+                    .await
+                    .unwrap()
+                    .allowed
+                );
+            }
             let opening = harness::event_turn(&f).await.unwrap();
             let turn = opening.active_turn.as_ref().unwrap();
             assert_eq!(turn.events.len(), 1);
@@ -456,6 +470,17 @@ mod skill_run_integration_tests {
                     skill_runs::EVENT_KIND
                 );
                 assert!(next.open_skill_run_id.is_some());
+                let budget = f
+                    .state
+                    .db
+                    .collection::<crate::models::coordination::RateWindowRecord>(
+                        crate::models::coordination::RATE_WINDOW_COLLECTION_NAME,
+                    )
+                    .find_one(doc! {"namespace":"assistant_event_turns"})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(budget.count, i64::from(team::EVENT_TURNS_PER_HOUR));
             } else {
                 let messages = engine::messages(&f.state.db, &f.owner, &id, 100, None)
                     .await
