@@ -726,6 +726,7 @@
   "the published retention period": "已公布的保留期限",
   "to inspect granted machines before execution. Tool availability still depends on the server’s external authority protocol; configuration alone does not grant access.": "以便在執行前檢查已授予的機器。工具是否可用仍取決於伺服器的外部授權協定；僅靠設定並不會授予存取權限。",
   "vCPU · ": "vCPU · ",
+  "{{action}} request accepted. Waiting for the resource and runtime result.": "{{action}}要求已接受。正在等待資源與執行階段結果。",
   "{{cpu}} vCPU · {{memory}} GiB memory · {{storage}} GiB workspace": "{{cpu}} vCPU · {{memory}} GiB 記憶體 · {{storage}} GiB 工作區",
   "{{state}} · awaiting confirmation": "{{state}} · 等待確認",
   "{{value1}} Credits": "{{value1}} 額度",

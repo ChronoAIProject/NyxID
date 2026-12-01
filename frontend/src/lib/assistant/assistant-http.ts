@@ -286,7 +286,10 @@ export async function assistantHttp(
   const failure = new AssistantHttpError(response, {
     ...errorBody,
     message: (response.status === 402 ? billingError(errorBody.error)?.message : undefined)
-      ?? (options.preserveErrorMessage
+      ?? (options.preserveErrorMessage &&
+        errorBody.error !== "security_readiness_unavailable" &&
+        response.status !== 401 &&
+        response.status !== 429
         ? errorBody.message
         : assistantRequestErrorMessage(
             response.status,

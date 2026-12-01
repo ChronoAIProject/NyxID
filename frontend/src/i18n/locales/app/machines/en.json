@@ -726,6 +726,7 @@
   "the published retention period": "the published retention period",
   "to inspect granted machines before execution. Tool availability still depends on the server’s external authority protocol; configuration alone does not grant access.": "to inspect granted machines before execution. Tool availability still depends on the server’s external authority protocol; configuration alone does not grant access.",
   "vCPU · ": "vCPU · ",
+  "{{action}} request accepted. Waiting for the resource and runtime result.": "{{action}} request accepted. Waiting for the resource and runtime result.",
   "{{cpu}} vCPU · {{memory}} GiB memory · {{storage}} GiB workspace": "{{cpu}} vCPU · {{memory}} GiB memory · {{storage}} GiB workspace",
   "{{state}} · awaiting confirmation": "{{state}} · awaiting confirmation",
   "{{value1}} Credits": "{{value1}} Credits",

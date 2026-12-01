@@ -16,6 +16,7 @@ import type {
 } from "@/schemas/machines";
 import type { NodeInfo } from "@/types/nodes";
 import { useAuthStore } from "@/stores/auth-store";
+import { appI18n } from "@/i18n";
 import { RemoteMachineDetail } from "./remote-machine-detail";
 import {
   remoteMachineOperationFixture,
@@ -215,6 +216,54 @@ afterEach(() => {
     "specialist_assignment_error",
   ])
     Reflect.deleteProperty(fixture.machine, key);
+});
+
+it("localizes transitional hosted state and runtime accounting", async () => {
+  Object.assign(fixture.machine, {
+    resource_state: "resuming",
+    billing_state: "free",
+  });
+  try {
+    const detail = <RemoteMachineDetail machineId={fixture.machine.node_id} />;
+    const view = render(detail);
+    await act(async () => {
+      await appI18n.changeLanguage("zh-CN");
+    });
+    expect(screen.getByText("正在恢复 · 等待确认")).toBeInTheDocument();
+    expect(screen.getByText("免费运行环境 · 无付费合约")).toBeInTheDocument();
+
+    expect(screen.queryByText("Resuming · awaiting confirmation")).not.toBeInTheDocument();
+    expect(screen.queryByText("Free runtime · no paid contract")).not.toBeInTheDocument();
+    fixture.machine.billing_state = "ready";
+    fixture.billing = {
+      node_id: fixture.machine.node_id,
+      run_id: "22222222-2222-4222-8222-222222222222",
+      state: "running",
+      rate_version: "rate-one",
+      accepted_credits_per_second: "0.000040",
+      covered_until: "2026-10-14T08:15:00Z",
+      cumulative_seconds: 4,
+      settled_credits: "0",
+      reserved_credits: "0.02",
+      pending_credits: "0",
+      funds: {
+        wallet_available: "3", wallet_reserved: "0.02", pending_debits: "0", pending_expiry: "0",
+        matching_allowance_seconds: 0, available_grants: "0", estimated_seconds: "75000", shared_account_estimate_only: true,
+      },
+      intervals: [], next_interval_offset: null, attribution: "machine_runtime", service_costs_included: false,
+    };
+    view.rerender(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
+    expect(screen.getByText("运行合约：运行中")).toBeInTheDocument();
+    expect(screen.getByText("尚未确认账务结清。")).toBeInTheDocument();
+    expect(screen.queryByText("Runtime contract Running")).not.toBeInTheDocument();
+    fixture.billing.state = "closed";
+    view.rerender(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
+    expect(screen.getByText("运行合约已结清")).toBeInTheDocument();
+  } finally {
+    await act(async () => {
+      await appI18n.changeLanguage("en");
+    });
+  }
 });
 
 function stoppedDelete() {

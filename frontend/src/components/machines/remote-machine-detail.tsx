@@ -101,7 +101,7 @@ const actionReviewSchema = z.object({
 });
 type OwnerAction = "pause" | "resume" | "delete";
 function readable(value: string) {
-  return value.replaceAll("_", " ");
+  return translateUi(value.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase()));
 }
 function time(value: string | null | undefined) {
   return value ? new Date(value).toLocaleString(getFormattingLocale()) : translateUi("Not reported");
@@ -233,27 +233,27 @@ function RemoteMachineDetailView({
       : undefined;
   const accounting: MachineAccountingView = freeSlot
     ? {
-        label: "Free runtime · no paid contract",
-        detail: "Downstream services are charged independently.",
+        label: translateUi("Free runtime · no paid contract"),
+        detail: translateUi("Downstream services are charged independently."),
         closed: true,
       }
     : billingData
       ? {
           label:
             billingData.state === "closed"
-              ? "Runtime contract closed"
-              : `Runtime contract ${readable(billingData.state)}`,
+              ? translateUi("Runtime contract closed")
+              : translateUi("Runtime contract {{state}}", { state: readable(billingData.state) }),
           detail:
             billingData.state === "closed"
-              ? "The runtime billing read confirms accounting closure."
-              : "Accounting closure has not been confirmed.",
+              ? translateUi("The runtime billing read confirms accounting closure.")
+              : translateUi("Accounting closure has not been confirmed."),
           closed: billingData.state === "closed",
         }
       : {
-          label: "Accounting finality unknown",
+          label: translateUi("Accounting finality unknown"),
           detail: billing.isPending
-            ? "Reading the runtime billing contract…"
-            : "The runtime contract could not be confirmed. Open Billing to review or retry.",
+            ? translateUi("Reading the runtime billing contract…")
+            : translateUi("The runtime contract could not be confirmed. Open Billing to review or retry."),
           closed: false,
         };
   const notifications = useRemoteMachineEvents(machine?.node_id);
@@ -394,7 +394,7 @@ function RemoteMachineDetailView({
         refreshing={query.isFetching || operationQuery.isFetching}
         status={
           <Badge variant={statusVariant(machine.resource_state)} className="capitalize">
-            {translateUi(readable(machine.resource_state))}
+            {readable(machine.resource_state)}
           </Badge>
         }
         capabilities={machine.capabilities}
@@ -431,7 +431,7 @@ function RemoteMachineDetailView({
                   )}
                   {acceptancePending && acceptedAction && (
                     <p role="status" className="text-14">
-                      {translateUi(readable(acceptedAction))}{translateUi(" request accepted. Waiting for the resource and runtime result.")}</p>
+                      {translateUi("{{action}} request accepted. Waiting for the resource and runtime result.", { action: readable(acceptedAction) })}</p>
                   )}
                   {activeOperation && !succeeded && (
                     <RemoteMachineOperationCard
@@ -481,9 +481,9 @@ function RemoteMachineDetailView({
                 </div>
                 <div className="min-w-0 space-y-1">
                   <p className="text-13 text-muted-foreground">{translateUi("Runtime billing")}</p>
-                  <p className="type-card-title">{translateUi(accounting.label)}</p>
+                  <p className="type-card-title">{accounting.label}</p>
                   <p className="text-13 text-muted-foreground">
-                    {translateUi(accounting.detail)}
+                    {accounting.detail}
                   </p>
                   <Button variant="link" onClick={() => setTab("billing")}>{translateUi("Review billing")}</Button>
                 </div>

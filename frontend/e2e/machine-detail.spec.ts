@@ -246,7 +246,7 @@ for (const width of [1440, 320]) {
       panel.getByText(operationId, { exact: true }).first(),
     ).toBeVisible();
     await expect(
-      panel.getByText("deleting", { exact: true }).first(),
+      panel.getByText("Deleting", { exact: true }).first(),
     ).toBeVisible();
     await noOverflow(page);
     await page.screenshot({

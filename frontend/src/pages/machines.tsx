@@ -308,7 +308,7 @@ function MachinesContent() {
         open={Boolean(selected || remoteDetailId)}
         onOpenChange={(open) => { if (!open) closeMachine(); }}
       >
-        <SheetContent aria-describedby={undefined} className="w-full min-w-0 overflow-y-auto sm:max-w-3xl">
+        <SheetContent className="w-full min-w-0 overflow-y-auto sm:max-w-3xl">
           <SheetHeader className="sr-only h-0 overflow-hidden p-0">
             <SheetTitle>{translateUi("Machine details")}</SheetTitle>
             <SheetDescription>{translateUi("Overview, access, activity and settings for this machine.")}</SheetDescription>

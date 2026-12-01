@@ -37,6 +37,16 @@ export function MachineDetailLayout({
   const guard = useGroupedDraftGuard();
   const tabList = useRef<HTMLDivElement>(null);
   const [moreTabs, setMoreTabs] = useState(false);
+  const sections = [
+    ["overview", translateUi("Overview")],
+    ["access", translateUi("Access")],
+    ["activity", translateUi("Activity")],
+    ["settings", translateUi("Settings and rules")],
+    ["jobs", translateUi("Jobs")],
+    ["confirmations", translateUi("Confirmations")],
+    ["billing", translateUi("Billing")],
+  ] as const;
+  const sectionKeys = sections.filter(([key]) => Boolean(panels[key])).map(([key]) => key).join(",");
   useEffect(() => {
     const list = tabList.current;
     if (!list) return;
@@ -47,19 +57,10 @@ export function MachineDetailLayout({
     list.querySelectorAll("[role=tab]").forEach(item => resize.observe(item));
     list.addEventListener("scroll", measure);
     return () => { resize.disconnect(); list.removeEventListener("scroll", measure); };
-  }, [panels]);
+  }, [sectionKeys]);
   useEffect(() => {
     tabList.current?.querySelector<HTMLElement>("[data-state=active]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [tab]);
-  const sections = [
-    ["overview", translateUi("Overview")],
-    ["access", translateUi("Access")],
-    ["activity", translateUi("Activity")],
-    ["settings", translateUi("Settings and rules")],
-    ["jobs", translateUi("Jobs")],
-    ["confirmations", translateUi("Confirmations")],
-    ["billing", translateUi("Billing")],
-  ] as const;
   return (
     <div className="min-w-0 space-y-6 [&_h2]:break-words max-sm:[&_div.flex.text-14]:flex-col max-sm:[&_div.flex.text-14]:items-start max-sm:[&_div.flex.text-14]:gap-1 max-sm:[&_div.flex.text-14>div]:max-w-full max-sm:[&_.text-right]:text-left">
       <div className="space-y-3">

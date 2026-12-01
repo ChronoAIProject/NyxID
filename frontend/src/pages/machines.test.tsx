@@ -208,6 +208,7 @@ it("lists usable machines with connection and isolation state and opens their se
     screen.getByRole("button", { name: "Details for My VM" }),
   );
   const detail = screen.getByRole("dialog", { name: "Machine details" });
+  expect(detail).toHaveAccessibleDescription("Overview, access, activity and settings for this machine.");
   expect(within(detail).getByText("Overview for My VM")).toBeVisible();
   expect(within(detail).getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
     "Overview", "Access", "Activity", "Settings and rules",

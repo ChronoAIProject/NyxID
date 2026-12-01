@@ -51,7 +51,7 @@ The sole rollout key is `experimental:remote-machines`, default **false** in pro
 
 | Operation | Flag requirement | Existing authority and safety |
 |---|---|---|
-| NyxID hosted option in Add a machine and direct hosted form | Current authenticated person's flag ON; absent/loading/OFF fail closed | Keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
+| Managed by NyxID option in Add a machine and direct hosted form | Current authenticated person's flag ON; absent/loading/OFF fail closed | Keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
 | `POST /api/v1/remote-machine-quotes`, `POST /api/v1/remote-machines` | Personal actor ON before quote/funding/resource effects, including retries | First-party human, personal-owner and existing profile/consent/idempotency checks remain |
 | User Resume or Rekey, dedicated and generic action routes | Personal actor ON before platform, replay, funding or outbox effects | Rekey can restore a paused runtime, so it shares this admission gate; re-enabling preserves exact replay |
 | Runtime-rate stage/resync/retire writes | Personal actor ON after first-party human and platform-admin checks | Ordinary users, operators, external/delegated callers and API keys gain no write permission |
@@ -638,7 +638,7 @@ P2 内部按依赖推进：先定义 `ExternalPrincipalRef`、grant/索引和授
 | U3 到期与条件 | [expiry 清理与 Retain/Delete](https://github.com/kubernetes-sigs/agent-sandbox/blob/86ad94178a85aa26788077a55894cdc234c5ea6a/controllers/sandbox_controller.go#L1791-L1888) |
 | U4 卷归属与 GC 前提 | [PVC 创建/ownerReference](https://github.com/kubernetes-sigs/agent-sandbox/blob/86ad94178a85aa26788077a55894cdc234c5ea6a/controllers/sandbox_controller.go#L1714-L1789) |
 | U5 隔离责任 | [README RuntimeClass 说明](https://github.com/kubernetes-sigs/agent-sandbox/blob/86ad94178a85aa26788077a55894cdc234c5ea6a/README.md#L20) |
-| N1 Machine 现有合同 | [工具](MACHINE_NODES.md#L158)、[进程/重连/roots](MACHINE_NODES.md#L235)、[逐 job gateway](MACHINE_NODES.md#L415) |
+| N1 Machine 现有合同 | [工具](MACHINE_NODES.md#d4-tools)、[进程/重连/roots](MACHINE_NODES.md#d6-on-the-machine-node-agent)、[逐 job gateway](MACHINE_NODES.md#d14-connected-services-from-the-machine-git-sdks-scripts-clis) |
 | N2 远程客户端配置 | [Claude Code](../frontend/src/pages/settings.helpers.tsx#L92)、[Codex](../frontend/src/pages/settings.helpers.tsx#L115) |
 | N3 认证与当前 gate | [MCP 认证上下文](../backend/src/handlers/mcp_transport.rs#L431)、[owner-turn gate](../backend/src/handlers/mcp_transport.rs#L2993) |
 | N4 签名 authority | [版本/短租约/当前 chat 结构](../machine/src/authority.rs#L6) |
