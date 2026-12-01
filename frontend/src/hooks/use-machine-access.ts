@@ -34,7 +34,7 @@ export function useSetMachineAccess(id: string) {
   return useAgentOwnerMutation({
     mutationFn: async ({ node, selection }: { node: string; selection: MachineSelection }, guard) => {
       const owner = useAuthStore.getState().user?.id;
-      const updated = machineAccessSchema.array().parse(await assistantJson(`${path(id)}/${encodeURIComponent(node)}`, { method: "PUT", body: selection, authorityGuard: guard }));
+      const updated = machineAccessSchema.array().parse(await assistantJson(`${path(id)}/${encodeURIComponent(node)}`, { method: "PUT", body: selection, authorityGuard: guard, preserveErrorMessage: true }));
       guard();
       client.setQueryData([...nyxBotQueryKeys.agents(owner), id, "machine-access"], updated);
       return updated;

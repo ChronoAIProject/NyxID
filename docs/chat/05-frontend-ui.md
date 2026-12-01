@@ -29,15 +29,13 @@ permissions and authority retain drafts and adopt the new revision; changed
 permissions require explicit recovery. The initial machine link is consumed once,
 so returning to Access after Back does not reopen it. A blocked draft names its machine
 and provides inline refresh/reload. Saves adopt the server-accepted values and
-revision. Owner mode requests link to the returned approval card and retain their
-independent owner approval path. See [Machine nodes](../MACHINE_NODES.md#shared-machines-action-cards-and-activity)
+revision. Owner mode requests show the returned approval card inline outside the capability-save form and provide **Open owner approval card** for the same NyxBot card. They retain their independent owner approval path. See [Machine nodes](../MACHINE_NODES.md#shared-machines-action-cards-and-activity)
 for the governing machine contract.
 
 The expanded Agent details avatar is 44px; compact chrome uses 32px. Selected
 service, machine and login checkmarks inherit the row text color. Read-only
 explanations scroll with tab content. Machine cards separate identity/connection
-from metadata, and hosted detail sheets present one visible header with scrolling
-tabs that reveal the selected section.
+from metadata. Connected and hosted machines share the Machines → Details sheet, with one visible header and close control, and scrolling tabs that reveal the selected section.
 
 Connection, verification, audience, memory Forget/Delete and skill actions report their immediate outcomes separately. They are not undone by discarding staged forms. Adding or editing a memory note uses its registered Review changes / Save changes form. Learning is analysis of eligible conversations, and may yield a private proposal or none. A publication request can immediately publish and attach under the approving chat’s Full access mode; otherwise the server returns its confirmation card. Threshold editing is available only while learning is enabled, accepts integers 1–50 and displays the server-accepted value after saving.
 

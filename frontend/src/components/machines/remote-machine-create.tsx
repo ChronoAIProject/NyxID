@@ -1,7 +1,7 @@
-import { isEligibleMachineSpecialist } from "@/lib/machine-agent-eligibility";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
+import { isEligibleMachineSpecialist } from "@/lib/machine-agent-eligibility";
 import { Label, FieldHelp } from "@/components/ui/label";
 import { flushSync } from "react-dom";
 import {
@@ -143,7 +143,7 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
     resolver: zodResolver(formSchema),
     defaultValues: {
       ...remoteMachineHostedConfigurationSchema.parse(
-        stored.intent?.body ?? {},
+        stored.intent?.body ?? { capabilities: ["browser"] },
       ),
       acknowledged: false,
     },
@@ -174,6 +174,7 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
   const platform = !entitlement.error
     ? (preflight?.platform ?? entitlement.data?.platform)
     : undefined;
+  const quota = preflight?.quota ?? (!entitlement.error ? entitlement.data?.quota : undefined);
   const canCreate = Boolean(
     ownerId &&
     !unreadable &&
@@ -282,6 +283,11 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
       );
     }
   }
+  const walletBalance = (
+    <p>{translateUi("Account wallet available:")}{" "}{available === null
+      ? translateUi("Unavailable")
+      : translateUi("{{value1}} Credits", { value1: formatExactCredits(available, 12) })}</p>
+  );
   return (
     <Form {...form}>
       <form
@@ -308,7 +314,7 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
             )}
           />
         </GroupedList>
-        <GroupedList title={translateUi("Enable on this machine")}>
+        <GroupedList title={translateUi("Enable on this machine")} footer={translateUi("Browser runs in the managed browser. Enable Commands, Files or Computer if your task needs them.")}>
           <fieldset disabled={locked}>
             <Label asChild><legend className="sr-only">{translateUi("Enable on this machine")}</legend></Label>
             {(["shell", "files", "browser", "computer"] as const).map(
@@ -353,7 +359,7 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
         </GroupedList>
         <GroupedList
           title={translateUi("Specialist access")}
-          footer={translateUi("Enabling a capability does not grant access to a client. Specialist assignment and permissions are separate; review any pending permissions in agent settings after creation. External OAuth and Agent Key tools remain limited to authorized Commands and Files.")}
+          footer={translateUi("After creation, open Access on this machine to choose an agent, review its workspace and grant tools. External OAuth and Agent Key clients can use granted Commands and Files.")}
         >
           <FormField
             control={form.control}
@@ -484,45 +490,52 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
                   <p>{translateUi("Charging draws continuously from the shared account balance with no per-instance spending cap. A ready machine continues billing while idle; there is no automatic idle pause. Cumulative whole running seconds are charged at the accepted rate; a final fractional second is free. Downstream service usage is charged separately.")}</p>
                 </>
               ) : null}
-              <RemoteMachinePlatformReadiness grouped platform={platform} />
-              <RemoteMachineQuota grouped
-                quota={
-                  preflight?.quota ??
-                  (!entitlement.error ? entitlement.data?.quota : undefined)
-                }
-              />
+              {!saved && !quote.isPending && !entitlement.isPending && !quote.error && !entitlement.error && !platform?.configuration_ready && (
+                <p role="alert">{translateUi("Machine setup is unavailable. Check the technical details below and refresh to try again.")}</p>
+              )}
+              {quota?.status === "insufficient" && quota.valid_until && Date.parse(quota.valid_until) > now && (
+                <p role="status">{translateUi("There may be too little capacity to start this machine. Refresh to check again.")}</p>
+              )}
               {expired ? (
                 <p role="alert">{translateUi("This preflight has expired. Refresh before making a new request.")}</p>
               ) : null}
-              <p>
-                {preflight ? (
-                  <>{translateUi("Profile: ")}{preflight.profile.profile_version}{translateUi(". New Machine fixed specification: ")}{preflight.profile.cpu_millis / 1000}{" "}{translateUi("vCPU · ")}{preflight.profile.memory_mib / 1024}{translateUi(" GiB memory ·")}{" "}
-                    {preflight.profile.workspace_gib}{translateUi(" GiB /workspace.")}{" "}
-                  </>
-                ) : (
-                  translateUi("Machine specification is unavailable until preflight succeeds. ")
-                )}{translateUi("Memory includes the supervisor, browser, desktop and output cache. Workspace expansion and automatic upgrades are not available. Bandwidth and IOPS are not unlimited.")}</p>
-              <p>{translateUi("Temporary storage is managed by the deployment environment, with no fixed capacity commitment, selectable size or extra storage charge. HOME, /tmp, logs and the writable layer remain temporary. Temporary data may be lost after pause or Pod recreation. Full disks can cause writes and jobs to fail, and disk pressure can evict the Pod.")}</p>
-              <p>{translateUi("Each personal account has one free slot, with no entitlement expiry or monthly runtime limit. A paused Machine still occupies the slot and retains its workspace indefinitely until owner-confirmed deletion. Cleanup and accounting finalization must complete before the slot becomes available again.")}</p>
-              <p>{translateUi("Account wallet available:")}{" "}
-                {available === null
-                  ? translateUi("Unavailable")
-                  : translateUi("{{value1}} Credits", { value1: formatExactCredits(available, 12) })}
-                {translateUi(". Free runtime does not require a funded wallet. Downstream services use their own billing and authorization. ")}</p>
-              <p>{translateUi("Paid creation requires a live synchronized quote and explicit account-balance acceptance. An occupied free slot never switches this request to paid. Paid running Machines share account funds and have no per-instance spending cap; adding funds never resumes a paused Machine automatically.")}</p>
-              <p>{translateUi("All clients share the OS and workspace. File roots do not isolate shell commands. No inbound ports, public IP, persistent environment variables, snapshots or restore. Only /workspace persists; HOME, /tmp, browser profiles and downloads are temporary unless safely saved in the workspace. Job environment variables are temporary.")}</p>
-              <p>{translateUi("At most two jobs run concurrently. Default command timeout is 120 seconds, maximum one hour. Each output cache is bounded to 1 MiB; the Machine cache is bounded to 32 MiB. Raw output remains only on the Node, lasts at most one hour after termination, and may disappear sooner.")}</p>
-              <p>{translateUi("Job metadata remains for 30 days and terminal operation history for 90 days. Deletion queues workspace cleanup, targets completion within 24 hours, and retains necessary billing, cleanup and idempotency evidence. Underlying storage follows its reclaim policy; physical storage release is not verified. Paused workspace storage is free.")}</p>
-              {policy || saved ? (
-                <p>{translateUi("Policy: ")}{saved?.body.policy_version ?? policy?.policy_version}{translateUi(". Data policy:")}{" "}
-                  {saved?.body.data_policy_version ?? policy?.data_policy_version}.
-                </p>
-              ) : null}
+              {preflight ? (
+                <p className="font-medium text-foreground">{translateUi("{{cpu}} vCPU · {{memory}} GiB memory · {{storage}} GiB workspace", {
+                  cpu: preflight.profile.cpu_millis / 1000,
+                  memory: preflight.profile.memory_mib / 1024,
+                  storage: preflight.profile.workspace_gib,
+                })}</p>
+              ) : <p>{translateUi("Machine specification is unavailable until preflight succeeds. ")}</p>}
+              {freeSlot ? (
+                <p>{translateUi("Runtime is free in your personal slot. Pausing keeps the slot occupied. Connected services may charge separately.")}</p>
+              ) : walletBalance}
+              <p>{translateUi("Authorized agents share this machine. Save files in /workspace to keep them when the machine pauses or restarts. Deleting the machine deletes those files.")}</p>
+              <details className="mt-2">
+                <summary className="cursor-pointer font-medium text-foreground">{translateUi("Technical details and policies")}</summary>
+                <div className="mt-2 space-y-2">
+                  <RemoteMachinePlatformReadiness grouped platform={platform} />
+                  <RemoteMachineQuota grouped quota={quota} />
+                  {freeSlot && walletBalance}
+                  {preflight && <p>{translateUi("Profile: ")}{preflight.profile.profile_version}</p>}
+                  <p>{translateUi("Memory includes the supervisor, browser, desktop and output cache. Workspace expansion and automatic upgrades are not available. Bandwidth and IOPS are not unlimited.")}</p>
+                  <p>{translateUi("Temporary storage is managed by the deployment environment, with no fixed capacity commitment, selectable size or extra storage charge. HOME, /tmp, logs and the writable layer remain temporary. Temporary data may be lost after pause or Pod recreation. Full disks can cause writes and jobs to fail, and disk pressure can evict the Pod.")}</p>
+                  <p>{translateUi("Each personal account has one free slot, with no entitlement expiry or monthly runtime limit. A paused Machine still occupies the slot and retains its workspace indefinitely until owner-confirmed deletion. Cleanup and accounting finalization must complete before the slot becomes available again.")}</p>
+                  <p>{translateUi("Paid creation requires a live synchronized quote and explicit account-balance acceptance. An occupied free slot never switches this request to paid. Paid running Machines share account funds and have no per-instance spending cap; adding funds never resumes a paused Machine automatically.")}</p>
+                  <p>{translateUi("All clients share the OS and workspace. File roots do not isolate shell commands. No inbound ports, public IP, persistent environment variables, snapshots or restore. Only /workspace persists; HOME, /tmp, browser profiles and downloads are temporary unless safely saved in the workspace. Job environment variables are temporary.")}</p>
+                  <p>{translateUi("At most two jobs run concurrently. Default command timeout is 120 seconds, maximum one hour. Each output cache is bounded to 1 MiB; the Machine cache is bounded to 32 MiB. Raw output remains only on the Node, lasts at most one hour after termination, and may disappear sooner.")}</p>
+                  <p>{translateUi("Job metadata remains for 30 days and terminal operation history for 90 days. Deletion queues workspace cleanup, targets completion within 24 hours, and retains necessary billing, cleanup and idempotency evidence. Underlying storage follows its reclaim policy; physical storage release is not verified. Paused workspace storage is free.")}</p>
+                  {policy || saved ? (
+                    <p>{translateUi("Policy: ")}{saved?.body.policy_version ?? policy?.policy_version}{translateUi(". Data policy:")}{" "}
+                      {saved?.body.data_policy_version ?? policy?.data_policy_version}.
+                    </p>
+                  ) : null}
+                </div>
+              </details>
             </>
           }
         >
           {!entitlement.error && entitlement.data && (
-            <GroupedRow title={translateUi("Eligibility")} accessory={entitlement.data.eligible ? "Eligible" : "Ineligible"} />
+            <GroupedRow title={translateUi("Eligibility")} accessory={translateUi(entitlement.data.eligible ? "Eligible" : "Ineligible")} />
           )}
           <GroupedRow asChild interactive>
             <button

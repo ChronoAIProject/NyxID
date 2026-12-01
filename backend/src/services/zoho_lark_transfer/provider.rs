@@ -348,16 +348,17 @@ impl BoundConnection {
             path,
             None,
         );
-        if crate::services::approval_service::evaluate_deny_only(
+        let policy = crate::services::approval_service::resolve_org_aware_approval(
             &state.db,
             &owner,
             &owner,
             &self.policy_service_id,
             &operation,
             false,
+            auth.api_key_id.as_deref(),
         )
-        .await?
-        {
+        .await?;
+        if policy.effect == crate::models::service_approval_config::ApprovalEffect::Deny {
             return Err(self.leg.denied());
         }
         Ok(())

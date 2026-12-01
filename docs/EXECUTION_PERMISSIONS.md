@@ -51,7 +51,7 @@ control. Nothing in this release changes those gates.
 | Floor | May v1 permission satisfy it? |
 | --- | --- |
 | Access-mode risk prompts (Auto/Ask) | Yes, within the permission's complete scope. |
-| Personal service approval layer (Grant/PerRequest) | Yes, only for the acting person's own connection. |
+| Personal service approval layer (Grant/PerRequest) | Yes, only for the acting person's own connection; an explicit key-matched per-request Ask requires a fresh decision and cannot be covered. |
 | Shared-agent connection consent | Yes, only that exact actor in the shared lane, their connection and bound agent behavior. |
 | Webhook/automation confirmation (untrusted input) | **No.** |
 | `machine_confirm` | **No.** |
@@ -62,6 +62,10 @@ control. Nothing in this release changes those gates.
 | Separately authored org per-operation mandatory review | **No.** |
 | Exact approval / durable operation one-use claims | **No.** |
 | Any guest execution | **No; prohibited**, even with a matching permission. |
+
+A key-matched fresh Ask stays in its ordinary approval flow and does not add a
+personal-service floor to an execution-permission proposal. Other eligible
+floors retain their own review requirements.
 
 Full/Auto/Ask remain defaults for uncovered actions; the dispatcher
 uses coverage only for the three eligible floors. Existing org NeedsApproval

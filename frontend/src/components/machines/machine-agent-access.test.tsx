@@ -12,12 +12,12 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
-import { RemoteMachineAgentAccess } from "./remote-machine-agent-access";
+import { MachineAgentAccess } from "./machine-agent-access";
 import { useAuthStore } from "@/stores/auth-store";
 import type { MachineAccess } from "@/schemas/machine-access";
-import type { NodeInfo } from "@/types/nodes";
 
 const state = vi.hoisted(() => ({
+  accessRead: vi.fn(),
   setGrants: vi.fn(),
   setCapabilities: vi.fn(),
   refetch: vi.fn(),
@@ -32,6 +32,9 @@ vi.mock("@/hooks/use-nyxbot-agents", () => ({
   useNyxBotAgents: () => ({
     data: {
       agents: [
+        ...["my-org", "another-org"].map((id) => ({
+          id, name: id, owner_kind: "org", owner_id: id, kind: "specialist", status: "idle", can_maintain: false,
+        })),
         {
           id: "agent-1",
           name: "Researcher",
@@ -53,12 +56,15 @@ vi.mock("@/hooks/use-nyxbot-agents", () => ({
   useSetNyxBotAgentGrants: () => ({ mutateAsync: state.setGrants }),
 }));
 vi.mock("@/hooks/use-machine-access", () => ({
-  useMachineAccess: () => ({
-    refetch: state.refetch,
-    error: state.readError,
-    isPending: state.loading,
-    data: state.machine ? [state.machine] : undefined,
-  }),
+  useMachineAccess: (id: string, enabled: boolean) => {
+    state.accessRead(id, enabled);
+    return {
+      refetch: state.refetch,
+      error: state.readError,
+      isPending: state.loading,
+      data: state.machine ? [state.machine] : undefined,
+    };
+  },
   useSetMachineAccess: () => ({ mutateAsync: state.setCapabilities }),
   useRequestMachineContext: () => ({ mutateAsync: vi.fn() }),
 }));
@@ -112,7 +118,7 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 async function show() {
-  const view = render(<RemoteMachineAgentAccess machineId="machine-1" />);
+  const view = render(<MachineAgentAccess machineId="machine-1" />);
   await userEvent.click(
     screen.getByRole("combobox", { name: "Agent for machine access" }),
   );
@@ -120,16 +126,22 @@ async function show() {
   return view;
 }
 
-it("renders Node machine_confirm as read-only detail data", async () => {
-  const node = { id: "node-1", machine_confirm: "changes" } as NodeInfo;
-  render(<RemoteMachineAgentAccess machineId="machine-1" node={node} />);
-  expect(screen.getByText("Confirm changes")).toBeInTheDocument();
-  expect(
-    screen.getByText(/does not save confirmation settings/),
-  ).toBeInTheDocument();
-  expect(
-    screen.queryByRole("button", { name: "Save confirmation policy" }),
-  ).not.toBeInTheDocument();
+it("offers only eligible personal and same-organization specialists, with read-only grants protected", async () => {
+  const view = render(<MachineAgentAccess machineId="machine-1" />);
+  const picker = screen.getByRole("combobox", { name: "Agent for machine access" });
+  await userEvent.click(picker);
+  expect(screen.queryByRole("option", { name: "my-org" })).toBeNull();
+  await userEvent.keyboard("{Escape}");
+  view.rerender(<MachineAgentAccess machineId="machine-1" owner={{ id: "my-org", kind: "org", display_name: "Team" }} />);
+  await userEvent.click(picker);
+  expect(screen.getByRole("option", { name: "Researcher" })).toBeVisible();
+  expect(screen.queryByRole("option", { name: "another-org" })).toBeNull();
+  await userEvent.click(screen.getByRole("option", { name: "my-org" }));
+  expect(within(screen.getByRole("form", { name: "Specialist machine membership" })).getByRole("switch")).toBeDisabled();
+  expect(state.accessRead).toHaveBeenCalledWith("my-org", false);
+  expect(state.accessRead).not.toHaveBeenCalledWith("my-org", true);
+  expect(screen.getByText("Detailed workspace separation and per-machine capability settings are visible only to maintainers.")).toBeVisible();
+  expect(screen.queryByRole("checkbox", { name: "Shell commands" })).toBeNull();
 });
 
 it("updates specialist membership through existing grants while preserving services and other machines", async () => {
@@ -165,7 +177,7 @@ it("keeps a successful assignment when the separate capability save fails", asyn
   await waitFor(() => expect(state.setGrants).toHaveBeenCalled());
   // The real grants mutation invalidates and refreshes the Agent list.
   state.assigned = true;
-  view.rerender(<RemoteMachineAgentAccess machineId="machine-1" />);
+  view.rerender(<MachineAgentAccess machineId="machine-1" />);
   expect(
     await screen.findByText(/Machine assignment saved/),
   ).toBeInTheDocument();
@@ -188,7 +200,7 @@ it("keeps a successful assignment when the separate capability save fails", asyn
   ).toBeChecked();
   expect(state.setGrants).toHaveBeenCalledTimes(1);
   state.assigned = false;
-  view.rerender(<RemoteMachineAgentAccess machineId="machine-1" />);
+  view.rerender(<MachineAgentAccess machineId="machine-1" />);
   await waitFor(() =>
     expect(
       within(
@@ -204,7 +216,7 @@ it("keeps a successful assignment when the separate capability save fails", asyn
 it("refreshes authoritative membership without keeping another Machine's feedback", async () => {
   const view = await show();
   state.assigned = true;
-  view.rerender(<RemoteMachineAgentAccess machineId="machine-1" />);
+  view.rerender(<MachineAgentAccess machineId="machine-1" />);
   await waitFor(() =>
     expect(
       within(
@@ -212,7 +224,7 @@ it("refreshes authoritative membership without keeping another Machine's feedbac
       ).getByRole("switch"),
     ).toBeChecked(),
   );
-  view.rerender(<RemoteMachineAgentAccess machineId="different-machine" />);
+  view.rerender(<MachineAgentAccess machineId="different-machine" />);
   expect(
     within(
       screen.getByRole("form", { name: "Specialist machine membership" }),
@@ -463,12 +475,12 @@ it("retains hosted capability drafts on a refresh error or concurrent revision c
   const view = await show();
   await userEvent.click(screen.getByRole("checkbox", { name: "File tools" }));
   state.readError = new Error("Refresh unavailable");
-  view.rerender(<RemoteMachineAgentAccess machineId="machine-1" />);
+  view.rerender(<MachineAgentAccess machineId="machine-1" />);
   expect(screen.getByRole("checkbox", { name: "File tools" })).toBeChecked();
   expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
   state.readError = null;
   state.machine = { ...state.machine!, revision: 9, capabilities: { ...state.machine!.capabilities, shell: true } };
-  view.rerender(<RemoteMachineAgentAccess machineId="machine-1" />);
+  view.rerender(<MachineAgentAccess machineId="machine-1" />);
   expect(screen.getByRole("checkbox", { name: "File tools" })).toBeChecked();
   expect(screen.getByText(/Machine access changed while you were editing/)).toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: "Discard edits and reload" }));
@@ -479,19 +491,19 @@ it("retains hosted capability drafts on a refresh error or concurrent revision c
 it("preselects an assigned specialist and distinguishes loading from failed capability reads", async () => {
   state.machine = undefined;
   state.loading = true;
-  const view = render(<RemoteMachineAgentAccess machineId="machine-1" initialAgentId="agent-1" />);
+  const view = render(<MachineAgentAccess machineId="machine-1" preferredAgentId="agent-1" />);
   expect(screen.getByText("Loading capabilities…")).toBeVisible();
   expect(screen.queryByText(/not yet available/)).toBeNull();
   state.loading = false;
   state.readError = new Error("Unavailable");
-  view.rerender(<RemoteMachineAgentAccess machineId="machine-1" initialAgentId="agent-1" />);
+  view.rerender(<MachineAgentAccess machineId="machine-1" preferredAgentId="agent-1" />);
   expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
   expect(screen.queryByText(/not yet available/)).toBeNull();
 });
 it("keeps context selection actionable when capability editing is off", () => {
   state.feature = false;
   state.machine = { ...state.machine!, mode: "selection_required", selection_required: true, separated: { available: true, landlock_abi: 8, reason: null } };
-  render(<RemoteMachineAgentAccess machineId="machine-1" initialAgentId="agent-1" />);
+  render(<MachineAgentAccess machineId="machine-1" preferredAgentId="agent-1" />);
   expect(screen.getByRole("button", { name: "Separate workspace and browser for this agent" })).toBeEnabled();
   expect(screen.getByRole("checkbox", { name: "Shell commands" })).toBeDisabled();
 });

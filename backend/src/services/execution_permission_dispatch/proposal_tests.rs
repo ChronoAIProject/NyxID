@@ -1523,6 +1523,94 @@ async fn execution_proposal_recovers_a_matching_operation_reservation_before_sen
 }
 
 #[tokio::test]
+async fn fresh_keyed_ask_uses_ordinary_approval_without_an_execution_proposal() {
+    use crate::services::approval_service;
+    for global in [false, true] {
+        let (f, _) = assistant_for_cohort("fresh_keyed_ask_proposal_floor", global).await;
+        assistant_settings_service::update(
+            &f.state.db,
+            &f.owner,
+            assistant_settings_service::Update {
+                access_mode: Some(AccessMode::Autopilot),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        f.state
+            .db
+            .collection::<Document>("service_approval_configs")
+            .update_one(
+                doc! {"user_id":&f.owner,"service_id":&f.catalog},
+                doc! {"$set":{
+                    "approval_required":false,"rules":[{
+                        "methods":["POST"],"resource_pattern":"*","verbs":[],
+                        "effect":"require_approval","mode":"per_request","api_key_ids":[&f.key]
+                    }]
+                }},
+            )
+            .await
+            .unwrap();
+        let auth = f.auth().await;
+        assert!(auth.execution_permission.is_some());
+        assert_eq!(
+            crate::services::assistant_acknowledgement_service::effective_access_mode(
+                &f.state.db,
+                auth.assistant_chat.as_ref().unwrap(),
+            )
+            .await
+            .unwrap(),
+            AccessMode::Autopilot
+        );
+        {
+            let call = write_call(&f);
+            tokio::pin!(call);
+            let pending = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::select! {
+                    response = &mut call => panic!("fresh approval must wait without a proposal: {response:?}"),
+                    pending = async {
+                        loop {
+                            if let Some(request) = f.state.db.collection::<ApprovalRequest>("approval_requests")
+                                .find_one(doc! {"status":"pending","execution_proposal":null}).await.unwrap() {
+                                break request;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                    } => pending,
+                }
+            }).await.expect("ordinary fresh approval request");
+            assert!(pending.fresh_decision);
+            assert_eq!(pending.caller_api_key_id.as_deref(), Some(f.key.as_str()));
+            assert_eq!(count(&f, "approval_requests").await, 1);
+            assert!(f.server.received_requests().await.unwrap().is_empty());
+            approval_service::process_decision(
+                &f.state.db,
+                &f.state.config,
+                &f.state.http_client,
+                None,
+                None,
+                &pending.id,
+                false,
+                None,
+                None,
+                "web",
+            )
+            .await
+            .unwrap();
+            let (status, _) = tokio::time::timeout(std::time::Duration::from_secs(10), &mut call)
+                .await
+                .unwrap();
+            assert!(!status.is_success());
+        }
+        assert_eq!(count(&f, "approval_grants").await, 0);
+        assert_eq!(count(&f, "approval_requests").await, 1);
+        assert!(f.server.received_requests().await.unwrap().is_empty());
+        crate::services::security_readiness_service::stop_test_replica(&f.state.db).await;
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
 async fn execution_proposal_personal_policy_coverage_never_satisfies_an_org_or_other_actor_review()
 {
     use crate::models::service_approval_config::{ApprovalEffect, ApprovalMode};
@@ -1537,6 +1625,7 @@ async fn execution_proposal_personal_policy_coverage_never_satisfies_an_org_or_o
         ApprovalOutcome::NeedsApproval(PendingApproval {
             options: Default::default(),
             resolution: ApprovalResolution {
+                fresh_decision: false,
                 org_config: None,
                 connection_id: None,
                 required: true,
@@ -1560,7 +1649,15 @@ async fn execution_proposal_personal_policy_coverage_never_satisfies_an_org_or_o
         ),
         ApprovalOutcome::Allowed { required: false }
     ));
-    for outcome in [pending(&f.owner, true), pending("another-person", false)] {
+    let mut fresh = pending(&f.owner, false);
+    if let ApprovalOutcome::NeedsApproval(pending) = &mut fresh {
+        pending.resolution.fresh_decision = true;
+    }
+    for outcome in [
+        pending(&f.owner, true),
+        pending("another-person", false),
+        fresh,
+    ] {
         assert!(matches!(
             approval_outcome(Some(&context), &f.owner, Some(&f.connection), outcome),
             ApprovalOutcome::NeedsApproval(_)
