@@ -375,7 +375,14 @@ async fn execution_proposal_twenty_duplicate_decisions_and_resumes_send_once_eve
         (0..20).map(|_| proposals::decide(&f.state, &f.owner, &request.id, &input)),
     )
     .await;
-    assert!(results.iter().all(Result::is_ok));
+    assert!(
+        results.iter().all(Result::is_ok),
+        "duplicate attempts must observe the winning receipt: {:?}",
+        results
+            .iter()
+            .filter_map(|result| result.as_ref().err().map(ToString::to_string))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(count(&f, "approval_grants").await, 1);
     let _ = f.call("/proxy/s/execution-fixture/status").await;
     assert!(
@@ -393,7 +400,14 @@ async fn execution_proposal_twenty_duplicate_decisions_and_resumes_send_once_eve
         (0..20).map(|_| proposals::resume_turn(&f.state, egress.as_ref(), &resumed, &credential)),
     )
     .await;
-    assert!(results.iter().all(Result::is_ok));
+    assert!(
+        results.iter().all(Result::is_ok),
+        "duplicate attempts must observe the winning receipt: {:?}",
+        results
+            .iter()
+            .filter_map(|result| result.as_ref().err().map(ToString::to_string))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
     let _ = f.call("/proxy/s/execution-fixture/status").await;
     assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
