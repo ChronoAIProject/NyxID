@@ -1267,7 +1267,10 @@ async fn unread_activity_survives_transport_move(back_to_relay: bool, fallback: 
         assert!(!listed.items[0].read);
         assert_eq!(listed.items[0].preview, "The deployment completed");
         assert_eq!(
-            feed::summary(&state.db, OWNER).await.unwrap().unread_count,
+            feed::summary(&state.db, OWNER, false)
+                .await
+                .unwrap()
+                .unread_count,
             1
         );
     }

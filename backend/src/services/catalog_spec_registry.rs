@@ -429,6 +429,20 @@ static COMPILED_ROUTES: LazyLock<HashMap<&'static str, Vec<CompiledRoute>>> = La
     specs
 });
 
+pub(crate) fn matched_template(
+    slug: &str,
+    method: &str,
+    path: &super::proxy_authorization::CanonicalPath,
+) -> Option<&'static str> {
+    COMPILED_ROUTES
+        .get(spec_key_for_slug(slug)?)?
+        .iter()
+        .find_map(|(rule, _)| {
+            super::proxy_authorization::rule_matches(rule, method, path)
+                .then_some(rule.path_template.as_str())
+        })
+}
+
 pub(crate) fn compiled_effects(
     key: &str,
     method: &reqwest::Method,

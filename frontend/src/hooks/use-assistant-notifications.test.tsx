@@ -62,6 +62,7 @@ beforeEach(() => {
     capabilities: { enabled_features: [FEATURE_FLAG.NYXAGENT_ENGINE, FEATURE_FLAG.ASSISTANT_NOTIFICATIONS] },
   });
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    expect(new Headers(init.headers).get("X-NyxID-Chat-Capabilities")).toBe("agent-grants-v1");
     const method = init.method ?? "GET";
     const body = typeof init.body === "string" ? JSON.parse(init.body) as unknown : undefined;
     requests.push({ endpoint, method, body });
