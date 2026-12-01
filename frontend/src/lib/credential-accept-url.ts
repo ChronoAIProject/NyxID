@@ -34,7 +34,7 @@ export async function buildStandaloneCredentialAcceptUrl(
   const runtimeConfig = await fetchRuntimeConfig();
   const url = new URL(
     `/nodes/${encodeURIComponent(nodeId)}/credentials/pending/${encodeURIComponent(pendingId)}/accept`,
-    runtimeConfig.api_base_url,
+    runtimeConfig.browser_origin ?? runtimeConfig.api_base_url,
   );
   url.searchParams.set("return_to", safeRelativeReturnTo(returnTo));
   return url.href;

@@ -480,6 +480,17 @@ async fn exercise_identity(
             .await
             .unwrap();
         assert_eq!(approved.status(), StatusCode::OK);
+        assert!(
+            approved
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|value| {
+                    let value = value.to_str().unwrap();
+                    value.starts_with(&format!("{}=;", cookie_name(id)))
+                        && value.contains("Max-Age=0")
+                })
+        );
         let delivered = client
             .post(format!("{base}/auth/device/v2/poll"))
             .json(&json!({"device_code": request.device_code}))
@@ -537,6 +548,16 @@ async fn exercise_identity(
         .await
         .unwrap();
     assert_eq!(denied.status(), StatusCode::OK);
+    assert!(
+        denied
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|value| {
+                let value = value.to_str().unwrap();
+                value.starts_with(&format!("{}=;", cookie_name(id))) && value.contains("Max-Age=0")
+            })
+    );
     assert_eq!(
         client
             .get(&approval)

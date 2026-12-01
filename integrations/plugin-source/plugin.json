@@ -2,17 +2,17 @@
   "name": "nyxid",
   "version": "0.9.0",
   "mcp_url": "https://nyx-api.chrono-ai.fun/mcp",
-  "homepage": "https://nyx.chrono-ai.fun",
+  "homepage": "https://nyxid.ai",
   "repository": "https://github.com/ChronoAIProject/NyxID",
   "license": "Apache-2.0",
   "author": {
     "name": "ChronoAI",
-    "url": "https://nyx.chrono-ai.fun"
+    "url": "https://nyxid.ai"
   },
   "support_url": "https://github.com/ChronoAIProject/NyxID/issues",
-  "privacy_url": "https://nyx.chrono-ai.fun/privacy",
-  "terms_url": "https://nyx.chrono-ai.fun/terms",
-  "manage_access_url": "https://nyx.chrono-ai.fun/settings/consents",
+  "privacy_url": "https://nyxid.ai/privacy",
+  "terms_url": "https://nyxid.ai/terms",
+  "manage_access_url": "https://nyxid.ai/settings/consents",
   "stores": {
     "claude": {
       "package": "integrations/claude-plugin",

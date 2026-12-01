@@ -14,7 +14,7 @@ Install the [CLI](/docs/cli/getting-started/install), then log into a dedicated
 profile. Choose **full account access** on the approval page:
 
 ```bash
-nyxid login --profile nyxbot-owner --base-url https://nyx-api.chrono-ai.fun
+nyxid login --profile nyxbot-owner --base-url https://api.nyxid.ai
 nyxid nyxbot run --profile nyxbot-owner \
   --text 'Summarize my pending work' --output json
 ```

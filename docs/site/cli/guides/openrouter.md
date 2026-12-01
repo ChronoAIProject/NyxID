@@ -45,14 +45,14 @@ Both flags are required — a service list without `--allow-all-services false` 
 OpenRouter speaks the OpenAI Chat Completions API, and model IDs use the `vendor/model` form — `anthropic/claude-sonnet-4`, `openai/gpt-4o`, `meta-llama/llama-3.3-70b-instruct`:
 
 ```bash
-curl -X POST "https://nyx-api.chrono-ai.fun/api/v1/proxy/s/llm-openrouter/chat/completions" \
+curl -X POST "https://api.nyxid.ai/api/v1/proxy/s/llm-openrouter/chat/completions" \
   -w "\nHTTP=%{http_code}\n" \
   -H "Authorization: Bearer nyx_..." \
   -H "Content-Type: application/json" \
   -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"ping"}]}'
 ```
 
-A successful response carries `X-NyxID-Agent-Id: <uuid>` — the request was attributed to your Agent Key in the audit log. For OpenAI-SDK tools, the equivalent base URL is `https://nyx-api.chrono-ai.fun/api/v1/llm/openrouter/v1`.
+A successful response carries `X-NyxID-Agent-Id: <uuid>` — the request was attributed to your Agent Key in the audit log. For OpenAI-SDK tools, the equivalent base URL is `https://api.nyxid.ai/api/v1/llm/openrouter/v1`.
 
 ## Maintain the connection
 

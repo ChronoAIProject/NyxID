@@ -6,11 +6,11 @@ This is the Web UI flow. If you want CLI, AI-driven, or curl instead, see the [h
 
 ## Hosted (recommended for first-time users)
 
-Console URL: **https://nyx.chrono-ai.fun**
+Console URL: **https://nyxid.ai**
 
 ### 1. Sign in
 
-If you don't have an account yet, register at [nyx.chrono-ai.fun/register](https://nyx.chrono-ai.fun/register) with invite code `NYX-FGNY85AF`.
+If you don't have an account yet, register at [nyxid.ai/register](https://nyxid.ai/register) with invite code `NYX-FGNY85AF`.
 
 ### 2. Add an AI Service
 

@@ -113,7 +113,14 @@ pub async fn list_keys(
     method: Method,
     headers: HeaderMap,
     Query(query): Query<super::keys::ListKeysQuery>,
+    federation: Option<axum::Extension<crate::services::browser_sso_rp::FederatedBrowserSession>>,
 ) -> AppResult<Response> {
+    if federation.is_some() {
+        let Json(response) =
+            super::keys::list_key_inventory(state, auth, query.include_tool_bindings, false)
+                .await?;
+        return Ok(Json(KeyListReadResponse::User(response)).into_response());
+    }
     if auth.auth_method != AuthMethod::ServiceAccount {
         let Json(response) = if query.include_tool_bindings {
             super::keys::list_keys_with_tool_bindings(state, auth, true).await?

@@ -494,6 +494,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Create or disable the environment-managed browser SSO registration.
+    BrowserSsoClient {
+        #[arg(long)]
+        disable: bool,
+    },
+    /// Bind an upstream subject to an existing local person.
+    BrowserSsoEnroll {
+        #[arg(long)]
+        subject: uuid::Uuid,
+        #[arg(long)]
+        user: uuid::Uuid,
+        #[arg(long)]
+        remove: bool,
+    },
     /// Authenticate with a NyxID server and print an access token.
     Login(login_cli::LoginArgs),
     /// SSH client helper commands for certificate issuance and ProxyCommand integration.
@@ -657,6 +671,9 @@ async fn server_run(cli: Cli) {
     let db = db::create_connection(&config)
         .await
         .expect("Failed to connect to database");
+    let browser_cutover = mw::browser_cookies::resolve_configuration(&db, &mut config)
+        .await
+        .expect("Failed to resolve browser cookie configuration");
     #[cfg(all(test, unix))]
     startup_signal_tests::at_step("database_ready").await;
     if let Some(signals) = &startup_signals
@@ -692,6 +709,35 @@ async fn server_run(cli: Cli) {
             .await
             .expect("Key lifecycle initialization fence changed");
         return;
+    }
+    match post_db_command.as_ref() {
+        Some(Commands::BrowserSsoClient { disable }) => {
+            let result = services::browser_sso_provider::provision(&db, &config, *disable).await;
+            initialization
+                .finish(&db)
+                .await
+                .expect("Key lifecycle initialization fence changed");
+            result.expect("Could not provision browser SSO client");
+            return;
+        }
+        Some(Commands::BrowserSsoEnroll {
+            subject,
+            user,
+            remove,
+        }) => {
+            let result = async {
+                services::browser_sso_rp::initialize(&db, &config).await?;
+                services::browser_sso_rp::enroll(&db, &config, *subject, *user, *remove).await
+            }
+            .await;
+            initialization
+                .finish(&db)
+                .await
+                .expect("Key lifecycle initialization fence changed");
+            result.expect("Could not change browser SSO enrollment");
+            return;
+        }
+        _ => {}
     }
     services::platform_help_service::ensure(&db)
         .await
@@ -765,6 +811,18 @@ async fn server_run(cli: Cli) {
             .expect("Key lifecycle initialization fence changed");
         return;
     }
+
+    // Only serving startup activates browser cutover and SSO runtime indexes.
+    // Maintenance commands above retain read-only configuration validation.
+    mw::browser_cookies::initialize_resolved(&db, &mut config, browser_cutover)
+        .await
+        .expect("Failed to initialize browser cookie cutover");
+    services::browser_sso_provider::initialize(&db, &config)
+        .await
+        .expect("Failed to initialize browser SSO provider");
+    services::browser_sso_rp::initialize(&db, &config)
+        .await
+        .expect("Failed to initialize browser SSO relying party");
 
     let jobs = Arc::new(services::job_health::Jobs::new(&config));
     services::billing::exact_migration::spawn(db.clone(), config.billing_exact_cutover_drained);

@@ -89,6 +89,32 @@ export async function refreshDelegatedToken(fetchImpl, config, delegatedToken) {
     return (await response.json());
 }
 export async function listServices(fetchImpl, config, profile) {
+    // Use /api/v1/keys for full service discovery (includes user-created services
+    // with custom slugs like llm-anthropic-2). Falls back to /api/v1/proxy/services
+    // for backward compatibility with older backends.
+    const keysResponse = await fetchImpl(`${config.baseUrl}/api/v1/keys`, {
+        headers: buildAuthHeaders(profile),
+    });
+    if (keysResponse.ok) {
+        const keys = (await keysResponse.json());
+        return {
+            services: keys.map((k) => ({
+                id: k.id,
+                slug: k.slug,
+                name: k.label,
+                description: null,
+                proxy_url: k.proxy_url,
+                connected: k.is_active && k.status === "active",
+                requires_connection: false,
+                proxy_url_slug: `/api/v1/proxy/s/${k.slug}`,
+                service_category: k.service_type,
+            })),
+            total: keys.length,
+            page: 1,
+            per_page: keys.length,
+        };
+    }
+    // Fallback to legacy endpoint
     const response = await fetchImpl(`${config.baseUrl}/api/v1/proxy/services`, {
         headers: buildAuthHeaders(profile),
     });

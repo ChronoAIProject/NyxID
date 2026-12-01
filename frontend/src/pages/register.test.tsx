@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RegisterPage } from "./register";
 
 const { storeState } = vi.hoisted(() => ({
-  storeState: { mfaRequired: false },
+  storeState: { mfaRequired: false, mfaToken: null as string | null },
 }));
 
 // Stub children so we can assert WHICH one renders and WITH WHAT props.
@@ -20,13 +20,14 @@ vi.mock("@/components/auth/mfa-verify-form", () => ({
 }));
 
 vi.mock("@/stores/auth-store", () => ({
-  useAuthStore: (selector: (s: { mfaRequired: boolean }) => unknown) =>
-    selector({ mfaRequired: storeState.mfaRequired }),
+  useAuthStore: (selector: (s: typeof storeState) => unknown) =>
+    selector(storeState),
 }));
 
 beforeEach(() => {
   vi.clearAllMocks();
   storeState.mfaRequired = false;
+  storeState.mfaToken = null;
   window.history.pushState({}, "", "/register");
 });
 
@@ -67,6 +68,7 @@ describe("RegisterPage", () => {
 
   it("renders MfaVerifyForm (not AuthFlow) when mfaRequired is true, passing returnTo", () => {
     storeState.mfaRequired = true;
+    storeState.mfaToken = "tok";
     window.history.pushState({}, "", "/register?return_to=%2Fteam");
 
     render(<RegisterPage />);
@@ -75,6 +77,27 @@ describe("RegisterPage", () => {
     const form = screen.getByTestId("mfa-verify-form");
     expect(JSON.parse(form.dataset.props ?? "{}")).toEqual({
       returnTo: "/team",
+      cookieChallenge: false,
     });
   });
+
+  it.each([false, true])(
+    "renders the cookie MFA challenge (query=%s)",
+    (query) => {
+      storeState.mfaRequired = !query;
+      window.history.pushState(
+        {},
+        "",
+        `/register?return_to=%2Fteam${query ? "&mfa=required" : ""}`,
+      );
+      render(<RegisterPage />);
+      expect(screen.queryByTestId("auth-flow")).not.toBeInTheDocument();
+      expect(
+        JSON.parse(screen.getByTestId("mfa-verify-form").dataset.props ?? "{}"),
+      ).toEqual({
+        returnTo: "/team",
+        cookieChallenge: true,
+      });
+    },
+  );
 });
