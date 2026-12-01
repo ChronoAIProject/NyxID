@@ -99,8 +99,8 @@ it("publishes the parsed authoritative revision even when subsequent reads are u
   });
   expect(client.getQueryData([...nyxBotQueryKeys.agents("owner"), "agent", "machine-access"])).toEqual([expect.objectContaining({ revision: 4 })]);
 });
-it("validates the owner-card handoff response", async () => {
-  read.mockResolvedValue({ status: "pending", acknowledgement_id: "11111111-1111-4111-8111-111111111111", conversation_id: "conv-1", message: "Requested" });
+it.each([undefined, "Requested"])("validates the owner-card handoff response with message %s", async message => {
+  read.mockResolvedValue({ status: "pending", acknowledgement_id: "11111111-1111-4111-8111-111111111111", conversation_id: "conv-1", ...(message === undefined ? {} : { message }) });
   const wrapper = ({ children }: PropsWithChildren) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
   const { result } = renderHook(() => useRequestMachineContext("agent"), { wrapper });
   await act(async () => { expect(await result.current.mutateAsync({ node: "node", selection: { mode: "shared_legacy", expected_revision: 3, capabilities: off, saved_login_ids: [] } })).toMatchObject({ conversation_id: "conv-1" }); });

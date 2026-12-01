@@ -80,6 +80,7 @@ impl AppError {
             | Self::AssistantTurnActive
             | Self::VoiceQueueFull
             | Self::VoiceProviderUnavailable
+            | Self::AttachmentExtractionUnavailable
             | Self::MonitoringUnavailable
             | Self::MonitoringNotConfigured
             | Self::DiagnosticNotReady
@@ -285,6 +286,7 @@ mod tests {
             AppError::AssistantTurnActive,
             AppError::VoiceQueueFull,
             AppError::VoiceProviderUnavailable,
+            AppError::AttachmentExtractionUnavailable,
             AppError::MonitoringUnavailable,
             AppError::MonitoringNotConfigured,
             AppError::DiagnosticNotReady,

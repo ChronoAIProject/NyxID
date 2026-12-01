@@ -2243,6 +2243,8 @@ mod tests {
             )
             .insert_one(
                 crate::models::service_approval_config::ServiceApprovalConfig {
+                    disabled: false,
+                    grant_expiry_days: None,
                     approvers: Default::default(),
                     id: uuid::Uuid::new_v4().to_string(),
                     user_id: f.owner.clone(),

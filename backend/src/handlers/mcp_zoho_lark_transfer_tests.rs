@@ -1,6 +1,11 @@
 use super::*;
 use crate::services::zoho_lark_transfer::{chat::TOOL, provider::tests as vendors};
 
+async fn cleanup_archive_fixture(f: &Fixture) {
+    crate::services::security_readiness_service::stop_test_replica(&f.state.db).await;
+    crate::test_utils::drop_test_database(&f.state.db).await;
+}
+
 // The real owner routes must expose and decide the card in Full access. Calling
 // acks::decide alone misses both the HTTP authority check and client projection.
 async fn mounted_archive_owner_review(f: &Fixture, card_id: &str) {
@@ -543,7 +548,7 @@ async fn zoho_lark_transfer_owner_card_binds_selection_and_returns_only_receipt(
         0
     );
     server.abort();
-    f.state.db.drop().await.unwrap();
+    cleanup_archive_fixture(&f).await;
 }
 
 // Exercise the mounted MCP ingress and human routes, including authentication,
@@ -709,7 +714,7 @@ async fn zoho_lark_transfer_mounted_terminal_replay_previews_once_and_requires_l
         }
     }
     server.abort();
-    f.state.db.drop().await.unwrap();
+    cleanup_archive_fixture(&f).await;
 }
 
 async fn mounted_owner_allow_archive(f: &Fixture, args: Value) -> Value {
@@ -728,7 +733,12 @@ async fn mounted_owner_allow_archive(f: &Fixture, args: Value) -> Value {
     approved
 }
 
-async fn deny_archive_upload_all(f: &Fixture, connection: &str) {
+async fn archive_upload_policy(
+    f: &Fixture,
+    connection: &str,
+    upload_effect: crate::models::service_approval_config::ApprovalEffect,
+    api_key_ids: Vec<String>,
+) {
     use crate::models::service_approval_config::{
         self, ApprovalEffect, ApprovalMode, ApprovalRule, ServiceApprovalConfig,
     };
@@ -737,6 +747,8 @@ async fn deny_archive_upload_all(f: &Fixture, connection: &str) {
         .db
         .collection::<ServiceApprovalConfig>(service_approval_config::COLLECTION_NAME)
         .insert_one(ServiceApprovalConfig {
+            disabled: false,
+            grant_expiry_days: None,
             approvers: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             user_id: f.owner.clone(),
@@ -755,10 +767,11 @@ async fn deny_archive_upload_all(f: &Fixture, connection: &str) {
             service_name: "Synthetic Lark".into(),
             approval_required: true,
             approval_mode: ApprovalMode::PerRequest,
-            // Granular rules auto-allow unmatched operations. Keep the
-            // preparation POST gated when installing the final-upload deny.
+            // Granular rules auto-allow unmatched operations. Keep preparation
+            // gated independently of the selected upload policy.
             rules: vec![
                 ApprovalRule {
+                    api_key_ids: api_key_ids.clone(),
                     mandatory_review: false,
                     methods: vec!["POST".into()],
                     resource_pattern: "/drive/v1/files/upload_prepare".into(),
@@ -767,11 +780,12 @@ async fn deny_archive_upload_all(f: &Fixture, connection: &str) {
                     mode: ApprovalMode::PerRequest,
                 },
                 ApprovalRule {
+                    api_key_ids,
                     mandatory_review: false,
                     methods: vec!["POST".into()],
                     resource_pattern: "/drive/v1/files/upload_all".into(),
                     verbs: vec![],
-                    effect: ApprovalEffect::Deny,
+                    effect: upload_effect,
                     mode: ApprovalMode::PerRequest,
                 },
             ],
@@ -788,7 +802,7 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
     use crate::models::{
         approval_request,
         assistant_settings::AccessMode,
-        service_approval_config::{self, ServiceApprovalConfig},
+        service_approval_config::{self, ApprovalEffect, ServiceApprovalConfig},
         zoho_lark_transfer::{self, Transfer, TransferState},
     };
     let _budget = crate::services::assistant_upload_service::byte_budget::test_guard().await;
@@ -836,6 +850,7 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
         .collection::<Transfer>(zoho_lark_transfer::COLLECTION_NAME);
     for (case, folder) in [
         ("allow", "folder_ok"),
+        ("keyed_ask", "folder_keyed_ask"),
         ("deny", "folder_denied"),
         ("timeout", "folder_lost"),
         ("target_refusal", "folder_revoked"),
@@ -857,7 +872,21 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
         assert_eq!(before.state, TransferState::Reviewed);
         let writes = vendor.uploads.lock().unwrap().len();
         if case == "policy_deny" {
-            deny_archive_upload_all(&f, &selection.destination_connection_id).await;
+            archive_upload_policy(
+                &f,
+                &selection.destination_connection_id,
+                ApprovalEffect::Deny,
+                vec![],
+            )
+            .await;
+        } else if case == "keyed_ask" {
+            archive_upload_policy(
+                &f,
+                &selection.destination_connection_id,
+                ApprovalEffect::RequireApproval,
+                vec![f.row.credential_api_key_id.clone()],
+            )
+            .await;
         }
         let action = mounted_archive_call(&f, approved);
         tokio::pin!(action);
@@ -883,6 +912,13 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
             );
             assert_eq!(pending.get_str("http_method").unwrap(), "POST");
             assert_eq!(pending.get_str("approval_mode").unwrap(), "per_request");
+            if case == "keyed_ask" {
+                assert!(pending.get_bool("fresh_decision").unwrap());
+                assert_eq!(
+                    pending.get_str("caller_api_key_id").unwrap(),
+                    f.row.credential_api_key_id
+                );
+            }
             assert_eq!(vendor.uploads.lock().unwrap().len(), writes);
             let waiting = transfers
                 .find_one(doc! {"_id":&before.id})
@@ -895,7 +931,13 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
                 "human waiting is not a wire attempt"
             );
             if leg == "upload_all" && case == "late_policy_deny" {
-                deny_archive_upload_all(&f, &selection.destination_connection_id).await;
+                archive_upload_policy(
+                    &f,
+                    &selection.destination_connection_id,
+                    ApprovalEffect::Deny,
+                    vec![f.row.credential_api_key_id.clone()],
+                )
+                .await;
                 let operation = crate::services::operation_descriptor::build_http_descriptor(
                     pending.get_str("http_method").unwrap(),
                     pending.get_str("resource").unwrap(),
@@ -909,6 +951,7 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
                         pending.get_str("service_id").unwrap(),
                         &operation,
                         false,
+                        Some(&f.row.credential_api_key_id),
                     )
                     .await
                     .unwrap(),
@@ -956,7 +999,7 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
         let response = tokio::time::timeout(std::time::Duration::from_secs(15), &mut action)
             .await
             .unwrap();
-        if case == "allow" {
+        if matches!(case, "allow" | "keyed_ask") {
             let value = result(response, false).await;
             assert_eq!(
                 value,
@@ -1001,7 +1044,7 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
             assert_ne!(fresh["acknowledgement_id"], old_acknowledgement);
             assert_eq!(vendor.uploads.lock().unwrap().len(), writes);
         }
-        if matches!(case, "policy_deny" | "late_policy_deny") {
+        if matches!(case, "policy_deny" | "late_policy_deny" | "keyed_ask") {
             f.state
                 .db
                 .collection::<ServiceApprovalConfig>(service_approval_config::COLLECTION_NAME)
@@ -1019,7 +1062,7 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
         .unwrap();
     assert_eq!(
         records.len(),
-        11,
+        13,
         "one ordinary evaluation per POST, including refused attempts"
     );
     // Includes the stored operation descriptor, summaries and all nested fields.
@@ -1036,9 +1079,9 @@ async fn zoho_lark_transfer_mounted_default_approvals_allow_deny_expire_and_refu
             "ordinary approval metadata must omit payload and credentials"
         );
     }
-    assert_eq!(vendor.uploads.lock().unwrap().len(), 1);
+    assert_eq!(vendor.uploads.lock().unwrap().len(), 2);
     server.abort();
-    f.state.db.drop().await.unwrap();
+    cleanup_archive_fixture(&f).await;
 }
 
 #[tokio::test]
@@ -1134,5 +1177,5 @@ async fn zoho_lark_transfer_mounted_connect_refusal_is_actionable_and_allows_fre
     assert!(vendor.uploads.lock().unwrap().is_empty());
     assert_eq!(vendor.downloads.load(Ordering::SeqCst), 1);
     server.abort();
-    f.state.db.drop().await.unwrap();
+    cleanup_archive_fixture(&f).await;
 }

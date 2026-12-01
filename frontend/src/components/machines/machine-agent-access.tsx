@@ -39,47 +39,42 @@ import {
   SelectItem,
   SelectValue,
 } from "@/components/ui/select";
+import { NewAgentDialog } from "@/components/assistant/nyxbot-agent-forms";
 import { ErrorBanner } from "@/components/shared/error-banner";
 
 const membershipSchema = z.object({ assigned: z.boolean() });
 
-export function RemoteMachineAgentAccess({
-  node,
+export function MachineAgentAccess({
+  owner,
   machineId,
-  initialAgentId,
+  preferredAgentId,
 }: {
-  readonly initialAgentId?: string;
-  readonly node?: NodeInfo;
+  readonly preferredAgentId?: string;
+  readonly owner?: NodeInfo["owner"];
   readonly machineId: string;
 }) {
   useUiTranslation();
   const agents = useNyxBotAgents();
   const userId = useAuthStore((s) => s.user?.id);
-  const [agentId, setAgentId] = useState<string | undefined>(initialAgentId);
+  const [creating, setCreating] = useState(false);
+  const [agentId, setAgentId] = useState<string>();
   const guard = useGroupedDraftGuard();
   const options =
     agents.data?.agents.filter(
       (agent) =>
         agent.status !== "destroyed" &&
-        agent.owner_kind !== "org" &&
         !agent.share_role &&
-        agent.can_maintain !== false &&
-        (!agent.owner_id || agent.owner_id === userId),
+        (agent.owner_kind === "org"
+          ? owner?.kind === "org" && agent.owner_id === owner.id
+          : !agent.owner_id || agent.owner_id === userId),
     ) ?? [];
-  const selected = options.find((agent) => agent.id === agentId);
+  const selected = agentId
+    ? options.find((agent) => agent.id === agentId)
+    : options.find((agent) => agent.id === preferredAgentId) ??
+      options.find((agent) => agent.kind === "nyxbot");
   return (
     <GroupedDraftOwnerContext value="machine-access">
-      <div className="space-y-6 px-4 py-3">
-        {node ? (
-          <OwnerConfirmation node={node} />
-        ) : (
-          <GroupedList
-            title={translateUi("Owner confirmation")}
-            footer={translateUi("Confirmation settings will be available when the Node record can be loaded.")}
-          >
-            <GroupedRow title={translateUi("Node record unavailable")} />
-          </GroupedList>
-        )}
+      <div className="space-y-6">
         {agents.error ? (
           <GroupedList footer={<ErrorBanner
             message={translateUi("Agent assignments could not be loaded.")}
@@ -92,10 +87,7 @@ export function RemoteMachineAgentAccess({
             <GroupedList
               title={translateUi("Agent access")}
               footer={
-                <>{translateUi("NyxBot and specialist access uses the existing Agent assignment policy. It remains bound to an owner turn; guests cannot use this machine. A grant does not bypass a paused runtime or funding requirement.")}{!options.length && (
-                    <p>{translateUi("No eligible personal agents are available.")}</p>
-                  )}
-                </>
+                translateUi("In your chat with the selected agent, ask it to use this machine by name. Review its workspace and allowed tools below.")
               }
             >
               <GroupedRow
@@ -124,7 +116,20 @@ export function RemoteMachineAgentAccess({
                   </Select>
                 }
               />
+              {!options.some((agent) => agent.kind !== "nyxbot") && (
+                (agents.data?.agents ?? []).some(agent => agent.kind === "specialist" && agent.status !== "destroyed") ? (
+                  <GroupedRow title={translateUi("No eligible specialists for this machine")} description={translateUi("Only specialists you maintain with a compatible owner can be assigned here.")} />
+                ) : <GroupedRow asChild interactive>
+                  <button type="button" onClick={() => setCreating(true)}>{translateUi("Create a specialist")}</button>
+                </GroupedRow>
+              )}
             </GroupedList>
+            {creating && (
+              <NewAgentDialog onClose={() => setCreating(false)} onCreated={(agent) => {
+                setCreating(false);
+                setAgentId(agent.id);
+              }} />
+            )}
             {selected ? (
               <AgentAssignment
                 key={`${userId}:${machineId}:${selected.id}`}
@@ -139,30 +144,6 @@ export function RemoteMachineAgentAccess({
   );
 }
 
-function OwnerConfirmation({ node }: { readonly node: NodeInfo }) {
-  useUiTranslation();
-  return (
-    <GroupedList
-      title={translateUi("Owner confirmation")}
-      aria-label={translateUi("Remote machine owner confirmation")}
-      footer={translateUi("Read from the current Node record. This hosted machine detail view does not save confirmation settings; applicable Assistant confirmation rules still apply to each operation.")}
-    >
-      <GroupedRow
-        title={translateUi("Owner confirmation policy")}
-        accessory={
-          node.machine_confirm === "changes"
-            ? translateUi("Confirm changes")
-            : node.machine_confirm === "all"
-              ? translateUi("Confirm every operation")
-              : node.machine_confirm === "none"
-                ? translateUi("No machine-specific confirmation")
-                : translateUi("Not reported")
-        }
-      />
-    </GroupedList>
-  );
-}
-
 function AgentAssignment({
   agent,
   machineId,
@@ -172,7 +153,7 @@ function AgentAssignment({
 }) {
   useUiTranslation();
   const mutation = useSetNyxBotAgentGrants();
-  const query = useMachineAccess(agent.id);
+  const query = useMachineAccess(agent.id, agent.can_maintain !== false);
   const assigned = agent.machines?.includes(machineId) ?? false;
   const form = useAppForm<z.infer<typeof membershipSchema>>({
     resolver: zodResolver(membershipSchema),
@@ -257,6 +238,7 @@ function AgentAssignment({
                 <Label>
                   <Switch
                     className="order-last shrink-0"
+                    disabled={agent.can_maintain === false}
                     checked={form.watch("assigned")}
                     onCheckedChange={(value) =>
                       form.setValue("assigned", value === true)
@@ -282,14 +264,16 @@ function AgentAssignment({
             />
           </form>
         )}
-        {query.error ? (
+        {agent.can_maintain !== false && query.error ? (
           <ErrorBanner
             message={translateUi("Could not load the current capability revision.")}
             onRetry={() => void query.refetch()}
           />
         ) : null}
-        {assignment ? (
-          <HostedCapabilities
+        {agent.can_maintain === false ? (
+          <GroupedList title={translateUi("Capabilities")}><GroupedRow title={translateUi("Detailed workspace separation and per-machine capability settings are visible only to maintainers.")} /></GroupedList>
+        ) : assignment ? (
+          <AgentCapabilities
             key={agent.id}
             agent={agent}
             agentId={agent.id}
@@ -315,22 +299,22 @@ function AgentAssignment({
   );
 }
 
-function HostedCapabilities({
+function AgentCapabilities({
   agentId,
   machine,
-  onSaveError,
-  onSaveSuccess,
-  unavailable,
   agent,
+  unavailable,
   refreshing,
   onRefresh,
+  onSaveError,
+  onSaveSuccess,
 }: {
-  readonly agent: AssistantAgent;
-  readonly refreshing?: boolean;
-  readonly onRefresh?: () => void;
-  readonly unavailable?: boolean;
   readonly agentId: string;
   readonly machine: MachineAccess;
+  readonly agent: AssistantAgent;
+  readonly unavailable?: boolean;
+  readonly refreshing?: boolean;
+  readonly onRefresh?: () => void;
   readonly onSaveError?: () => void;
   readonly onSaveSuccess?: () => void;
 }) {
@@ -338,7 +322,7 @@ function HostedCapabilities({
   const enabled = useFeature(FEATURE_FLAG.MACHINE_CAPABILITIES);
   const contextsEnabled = useFeature(FEATURE_FLAG.MACHINE_CONTEXTS);
   return (
-    <section aria-label={translateUi("Hosted agent capabilities")} className="space-y-3">
+    <section aria-label={translateUi("Machine capabilities")} className="space-y-3">
       <GroupedList
         title={translateUi("Capability policy")}
         footer={
@@ -358,12 +342,12 @@ function HostedCapabilities({
       <MachineCapabilityForm
         machine={machine}
         agentId={agentId}
-        agent={agent}
-        contextEnabled={contextsEnabled}
         capabilityEditing={enabled}
+        agent={agent}
+        unavailable={unavailable}
         refreshing={refreshing}
         onRefresh={onRefresh}
-        unavailable={unavailable}
+        contextEnabled={contextsEnabled}
         onSaveError={onSaveError}
         onSaveSuccess={onSaveSuccess}
       />

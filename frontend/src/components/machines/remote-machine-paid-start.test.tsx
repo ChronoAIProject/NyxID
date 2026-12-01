@@ -187,7 +187,7 @@ it("shows the exact offered rate and requires explicit paid terms before real ac
   expect(state.create.mock.calls[0]![0]).toEqual({
     body: {
       name: "my-remote-machine",
-      capabilities: ["shell", "files"],
+      capabilities: ["browser"],
       specialist_id: null,
       free_slot: false,
       profile_version: "remote-machine",

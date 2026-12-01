@@ -50,6 +50,13 @@ impl Drop for Extracted {
     }
 }
 
+fn document_read_error(error: std::io::Error) -> AppError {
+    match error.kind() {
+        std::io::ErrorKind::OutOfMemory => AppError::AttachmentExtractionUnavailable,
+        _ => malformed(),
+    }
+}
+
 fn bad(message: &'static str) -> AppError {
     AppError::BadRequest(message.into())
 }
@@ -251,7 +258,7 @@ fn parse_document(
             (&mut file)
                 .take(remaining + 1)
                 .read_to_end(&mut expanded)
-                .map_err(|_| malformed())?;
+                .map_err(document_read_error)?;
             if expanded.len() as u64 > remaining {
                 return Err(bad("DOCX exceeds the 40 MiB decompression limit."));
             }
@@ -477,7 +484,7 @@ pub fn worker() {
                 std::io::stdin()
                     .take((MAX_BYTES + 33) as u64)
                     .read_to_end(&mut input)
-                    .map_err(|_| malformed())?;
+                    .map_err(|_| AppError::AttachmentExtractionUnavailable)?;
                 let split = input
                     .iter()
                     .position(|b| *b == b'\n')
@@ -499,7 +506,8 @@ pub fn worker() {
     let response: Result<WorkerOutput, String> = match result {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(AppError::BadRequest(message))) => Err(message),
-        _ => Err("Attachment extraction failed. Export a simpler document.".into()),
+        // Only parser refusals are valid error replies. The parent handles worker failures.
+        _ => std::process::exit(1),
     };
     // Prefix also lets the test harness invoke the same worker without an extra binary.
     let _ = std::io::stdout().write_all(b"NYX_ATTACHMENT\n");
@@ -536,8 +544,30 @@ async fn run_worker<T: serde::de::DeserializeOwned + Send + 'static>(
         };
     let bytes = zeroize::Zeroizing::new(bytes);
     let _permit = WORKERS.acquire().await.map_err(|_| malformed())?;
-    let mut command =
-        tokio::process::Command::new(std::env::current_exe().map_err(|_| malformed())?);
+    let executable =
+        std::env::current_exe().map_err(|_| AppError::AttachmentExtractionUnavailable)?;
+    #[cfg(target_os = "linux")]
+    let address_space: libc::rlim_t = 1024 * 1024 * 1024;
+    // Budget separately for the re-executed test image, including coverage builds.
+    // The on-disk length includes debug sections, so this allowance is test-only.
+    #[cfg(all(test, target_os = "linux"))]
+    let address_space = {
+        let image_bytes = executable
+            .metadata()
+            .map_err(|_| AppError::AttachmentExtractionUnavailable)?
+            .len() as libc::rlim_t;
+        let mut inherited = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut inherited) } != 0 {
+            return Err(AppError::AttachmentExtractionUnavailable);
+        }
+        address_space
+            .saturating_add(image_bytes)
+            .min(inherited.rlim_cur)
+    };
+    let mut command = tokio::process::Command::new(executable);
     #[cfg(not(test))]
     command.arg("--attachment-worker");
     #[cfg(test)]
@@ -557,11 +587,11 @@ async fn run_worker<T: serde::de::DeserializeOwned + Send + 'static>(
         command.env("NYX_ATTACHMENT_PAGE", format!("{page}/{chunk}"));
     }
     // Keep glibc's per-thread arena reservations from crowding the instrumented test binary under RLIMIT_AS.
-    #[cfg(all(test, coverage, target_os = "linux", target_env = "gnu"))]
+    #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
     command.env("MALLOC_ARENA_MAX", "1");
     #[cfg(unix)]
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             // Only async-signal-safe syscalls between fork and exec.
             let cpu = libc::rlimit {
                 rlim_cur: 6,
@@ -573,8 +603,8 @@ async fn run_worker<T: serde::de::DeserializeOwned + Send + 'static>(
             #[cfg(target_os = "linux")]
             {
                 let memory = libc::rlimit {
-                    rlim_cur: 1024 * 1024 * 1024,
-                    rlim_max: 1024 * 1024 * 1024,
+                    rlim_cur: address_space,
+                    rlim_max: address_space,
                 };
                 if libc::setrlimit(libc::RLIMIT_AS, &memory) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -588,7 +618,7 @@ async fn run_worker<T: serde::de::DeserializeOwned + Send + 'static>(
     }
     let mut child = command
         .spawn()
-        .map_err(|_| bad("Attachment extraction is unavailable. Try again."))?;
+        .map_err(|_| AppError::AttachmentExtractionUnavailable)?;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let operation = async {
@@ -608,12 +638,19 @@ async fn run_worker<T: serde::de::DeserializeOwned + Send + 'static>(
                 .await?;
             Ok::<_, std::io::Error>(result)
         };
-        let (_, output) = tokio::try_join!(send, receive).map_err(|_| malformed())?;
-        let status = child.wait().await.map_err(|_| malformed())?;
-        if !status.success() || output.len() > MAX_OUTPUT {
+        let (_, output) = tokio::try_join!(send, receive)
+            .map_err(|_| AppError::AttachmentExtractionUnavailable)?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| AppError::AttachmentExtractionUnavailable)?;
+        if output.len() > MAX_OUTPUT {
             return Err(bad(
                 "Document exceeds extraction limits. Export a smaller document.",
             ));
+        }
+        if !status.success() {
+            return Err(AppError::AttachmentExtractionUnavailable);
         }
         // Decode away from the async executor too; only bounded output crosses back.
         tokio::task::spawn_blocking(move || {
@@ -621,18 +658,18 @@ async fn run_worker<T: serde::de::DeserializeOwned + Send + 'static>(
             let start = output
                 .windows(marker.len())
                 .position(|w| w == marker)
-                .ok_or_else(malformed)?
+                .ok_or(AppError::AttachmentExtractionUnavailable)?
                 + marker.len();
             let mut stream = serde_json::Deserializer::from_slice(&output[start..])
                 .into_iter::<Result<T, String>>();
             stream
                 .next()
-                .ok_or_else(malformed)?
-                .map_err(|_| malformed())?
+                .ok_or(AppError::AttachmentExtractionUnavailable)?
+                .map_err(|_| AppError::AttachmentExtractionUnavailable)?
                 .map_err(AppError::BadRequest)
         })
         .await
-        .map_err(|_| malformed())?
+        .map_err(|_| AppError::AttachmentExtractionUnavailable)?
     };
     match tokio::time::timeout(deadline, operation).await {
         Ok(result) => result,
@@ -761,6 +798,24 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn worker_failures_are_retryable_and_malformed_documents_keep_their_error() {
+        assert!(matches!(
+            document_read_error(std::io::ErrorKind::OutOfMemory.into()),
+            AppError::AttachmentExtractionUnavailable
+        ));
+        let error = extract(b"PK fake".to_vec(), "docx".into())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), malformed().to_string());
+        assert_eq!(error.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            AppError::AttachmentExtractionUnavailable.status_code(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
     #[tokio::test]
     async fn isolated_extraction_and_timeout_release_worker() {
         assert_eq!(
