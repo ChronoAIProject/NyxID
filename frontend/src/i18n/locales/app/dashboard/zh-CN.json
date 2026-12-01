@@ -773,6 +773,7 @@
   "Save new view": "保存新视图",
   "Save this now. The full secret is only shown here once. Scoped to": "请立即保存。完整密钥只会在此显示一次。适用范围：",
   "Saved #": "已保存顺位 #",
+  "Saved logins could not be loaded.": "无法加载已保存的登录。",
   "Saved order position {{value1}}; {{value2}}": "已保存的顺序位置 {{value1}}；{{value2}}",
   "Saving named views requires the updated server.": "保存命名视图需要更新服务器。",
   "Scale": "缩放",

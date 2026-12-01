@@ -10,6 +10,7 @@ import argparse
 from collections import OrderedDict
 import datetime as dt
 import json
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -20,7 +21,7 @@ MAX_RECORDS = 20_000
 MAX_LINES = 1_000_000
 MAX_BYTES = 128 * 1024 * 1024
 SERVICES = {"nyxid", "nyxagent", "cma"}
-STAGES = {"ingress", "admission", "execution", "engine", "first_output", "mcp", "proxy", "proxy_headers", "proxy_body", "node_headers", "capacity_wait", "channel", "channel_part", "replay", "gateway", "model", "tool", "platform"}
+STAGES = {"ingress", "admission", "execution", "engine", "first_output", "mcp", "proxy", "proxy_headers", "proxy_body", "node_headers", "capacity_wait", "skill_preload", "runtime_prepare", "runtime_start", "channel", "channel_part", "replay", "gateway", "model", "tool", "platform"}
 OUTCOMES = {"completed", "failed", "cancelled", "unknown", "streamed", "silent", "confirmed", "rejected", "partial"}
 PHASES = {"start", "end", "link", "milestone"}
 GUEST_SERVICE_FAILURES = {"approval_required", "approval_denied", "guest_operation_denied",
@@ -54,8 +55,17 @@ def clean_record(raw: object) -> dict | None:
     instance, request, current = identifier(raw.get("instance_id")), identifier(raw.get("request_id")), span(raw.get("span_id"))
     if not instance or not request or not current:
         return None
+    timestamp = raw.get("timestamp")
+    # Validate before fromisoformat: its fractional-second acceptance differs
+    # between Python 3.9 and 3.11+. Rust emits up to nanosecond precision.
+    if not isinstance(timestamp, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})", timestamp):
+        return None
+    timestamp = re.sub(r"\.([0-9]{1,9})(?=Z$|[+-][0-9]{2}:[0-9]{2}$)",
+                       lambda m: "." + m[1][:6].ljust(6, "0"), timestamp)
     try:
-        stamp = dt.datetime.fromisoformat(raw["timestamp"].replace("Z", "+00:00"))
+        stamp = dt.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
         if stamp.utcoffset() is None:
             return None
         stamp = stamp.astimezone(dt.timezone.utc).isoformat()

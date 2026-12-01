@@ -168,6 +168,10 @@ pub(super) fn error(error: AppError) -> Response {
 
 // A fixed number of slots; no unauthenticated identifiers or database work.
 static WARN_AFTER: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+#[allow(
+    deprecated,
+    reason = "fetch_update supports the pinned Rust 1.98.1 CI toolchain"
+)]
 fn warn(endpoint: Endpoint, status: StatusCode, code: &str) {
     let now = chrono::Utc::now().timestamp().max(0) as u64;
     let slot = &WARN_AFTER[endpoint as usize];

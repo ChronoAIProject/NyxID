@@ -365,6 +365,30 @@ export function ScheduleDialog({
 
                 <FormField
                   control={form.control}
+                  name="allow_org_transfer"
+                  render={({ field }) => (
+                    <FormItem className="flex items-center justify-between">
+                      <FormLabel>
+                        {translateUi(
+                          "Allow personal credits to be contributed to organizations",
+                        )}
+                      </FormLabel>
+                      <FormControl>
+                        <Switch
+                          checked={
+                            values.target_kind === "selected_users" &&
+                            (field.value ?? false)
+                          }
+                          disabled={values.target_kind !== "selected_users"}
+                          onCheckedChange={field.onChange}
+                        />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
                   name="all_services"
                   render={({ field }) => (
                     <FormItem className="flex items-center justify-between rounded-lg border border-border px-3 py-2">

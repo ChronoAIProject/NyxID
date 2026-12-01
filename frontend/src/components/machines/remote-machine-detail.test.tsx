@@ -16,6 +16,7 @@ import type {
 } from "@/schemas/machines";
 import type { NodeInfo } from "@/types/nodes";
 import { useAuthStore } from "@/stores/auth-store";
+import { appI18n } from "@/i18n";
 import { RemoteMachineDetail } from "./remote-machine-detail";
 import {
   remoteMachineOperationFixture,
@@ -66,9 +67,9 @@ const fixture = vi.hoisted(() => ({
   nodeError: undefined as Error | undefined,
   loading: false,
   missing: false,
-  createRecovery: vi.fn(),
   retryDelete: vi.fn(),
   retryPending: false,
+  createRecovery: vi.fn(),
 }));
 vi.mock("@tanstack/react-router", () => ({
   useRouter: () => undefined,
@@ -89,6 +90,7 @@ vi.mock("@tanstack/react-router", () => ({
   ),
 }));
 vi.mock("@/hooks/use-machines", () => ({
+  useRemoteMachineCreateRecovery: () => ({ mutate: fixture.createRecovery, isPending: false }),
   useRemoteMachineQuote: () => ({
     mutate: fixture.quote,
     data: undefined,
@@ -121,7 +123,6 @@ vi.mock("@/hooks/use-machines", () => ({
   useRemoteMachineEntitlement: () => ({
     data: { policy: remoteMachinePaidQuoteFixture.policy },
   }),
-  useRemoteMachineCreateRecovery: () => ({ mutate: fixture.createRecovery, isPending: false }),
   useRetryRemoteMachineDelete: () => ({
     mutateAsync: fixture.retryDelete,
     isPending: fixture.retryPending,
@@ -215,6 +216,54 @@ afterEach(() => {
     "specialist_assignment_error",
   ])
     Reflect.deleteProperty(fixture.machine, key);
+});
+
+it("localizes transitional hosted state and runtime accounting", async () => {
+  Object.assign(fixture.machine, {
+    resource_state: "resuming",
+    billing_state: "free",
+  });
+  try {
+    const detail = <RemoteMachineDetail machineId={fixture.machine.node_id} />;
+    const view = render(detail);
+    await act(async () => {
+      await appI18n.changeLanguage("zh-CN");
+    });
+    expect(screen.getByText("正在恢复 · 等待确认")).toBeInTheDocument();
+    expect(screen.getByText("免费运行环境 · 无付费合约")).toBeInTheDocument();
+
+    expect(screen.queryByText("Resuming · awaiting confirmation")).not.toBeInTheDocument();
+    expect(screen.queryByText("Free runtime · no paid contract")).not.toBeInTheDocument();
+    fixture.machine.billing_state = "ready";
+    fixture.billing = {
+      node_id: fixture.machine.node_id,
+      run_id: "22222222-2222-4222-8222-222222222222",
+      state: "running",
+      rate_version: "rate-one",
+      accepted_credits_per_second: "0.000040",
+      covered_until: "2026-10-14T08:15:00Z",
+      cumulative_seconds: 4,
+      settled_credits: "0",
+      reserved_credits: "0.02",
+      pending_credits: "0",
+      funds: {
+        wallet_available: "3", wallet_reserved: "0.02", pending_debits: "0", pending_expiry: "0",
+        matching_allowance_seconds: 0, available_grants: "0", estimated_seconds: "75000", shared_account_estimate_only: true,
+      },
+      intervals: [], next_interval_offset: null, attribution: "machine_runtime", service_costs_included: false,
+    };
+    view.rerender(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
+    expect(screen.getByText("运行合约：运行中")).toBeInTheDocument();
+    expect(screen.getByText("尚未确认账务结清。")).toBeInTheDocument();
+    expect(screen.queryByText("Runtime contract Running")).not.toBeInTheDocument();
+    fixture.billing.state = "closed";
+    view.rerender(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
+    expect(screen.getByText("运行合约已结清")).toBeInTheDocument();
+  } finally {
+    await act(async () => {
+      await appI18n.changeLanguage("en");
+    });
+  }
 });
 
 function stoppedDelete() {
@@ -479,7 +528,7 @@ it("deduplicates real notification events and preserves stable operation links",
   );
 });
 
-it("does not describe a completed live operation as still awaiting acceptance", () => {
+it("keeps a successful create and its completion event in Activity", async () => {
   Object.assign(fixture.machine, {
     resource_state: "ready",
     authorization_state: "active",
@@ -505,15 +554,13 @@ it("does not describe a completed live operation as still awaiting acceptance", 
     },
   ];
   render(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
-  const attention = within(
-    screen.getByRole("region", { name: "Current attention" }),
-  );
-  expect(
-    attention.getByText("Lifecycle operation completed"),
-  ).toBeInTheDocument();
-  expect(
-    attention.queryByText(/An accepted request is awaiting/),
-  ).not.toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "Current attention" })).not.toBeInTheDocument();
+  expect(screen.queryByText("Lifecycle operation completed")).not.toBeInTheDocument();
+  expect(screen.queryByText("Recovery code")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("tab", { name: "Activity" }));
+  const activity = within(screen.getByRole("tabpanel"));
+  expect(activity.getByText("Lifecycle operation completed")).toBeInTheDocument();
+  expect(activity.getByText("succeeded")).toBeInTheDocument();
 });
 
 it.each(["succeeded", "failed"] as const)(
@@ -544,15 +591,10 @@ it.each(["succeeded", "failed"] as const)(
       },
     ];
     render(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
-    const attention = within(
-      screen.getByRole("region", { name: "Current attention" }),
-    );
-    expect(
-      attention.queryByText("Lifecycle operation accepted"),
-    ).not.toBeInTheDocument();
-    expect(
-      attention.queryByText(/An accepted request is awaiting/),
-    ).not.toBeInTheDocument();
+    const overview = within(screen.getByRole("tabpanel"));
+    expect(overview.queryByText("Lifecycle operation accepted")).not.toBeInTheDocument();
+    expect(overview.queryByText(/An accepted request is awaiting/)).not.toBeInTheDocument();
+    if (state === "failed") expect(overview.getByText("failed")).toBeInTheDocument();
   },
 );
 
@@ -626,9 +668,7 @@ it.each([
     for (const label of ["Commands", "Files", "Browser", "Computer"])
       expect(capabilities.getByText(label)).toBeInTheDocument();
     expect(screen.getByText(message)).toBeInTheDocument();
-    expect(
-      screen.getByRole("link", { name: "Open specialist settings" }),
-    ).toHaveAttribute("href", "/assistant/automations");
+    expect(screen.getByRole("link", { name: "Open specialist settings" })).toHaveAttribute("href", "/assistant");
     expect(
       screen.getByRole("button", { name: "Review agent access" }),
     ).toBeInTheDocument();
@@ -1241,7 +1281,7 @@ it("shows loaded event counts and event detail without replacing the active oper
     },
   ];
   render(<RemoteMachineDetail machineId={fixture.machine.node_id} />);
-  await userEvent.click(screen.getByRole("tab", { name: "Events" }));
+  await userEvent.click(screen.getByRole("tab", { name: "Activity" }));
   expect(screen.getByText("Loaded 1 event on this page")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Event details" }));
   expect(
@@ -1392,6 +1432,25 @@ it("recovers the identical unknown retry after remount even if the lifetime coun
   expect(fixture.retryDelete.mock.calls[1]?.[0]).toEqual(first);
 });
 
+it("reveals a linked tab when remote details finish loading", () => {
+  fixture.missing = true;
+  fixture.loading = true;
+  const calls: HTMLElement[] = [];
+  const original = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = function () { calls.push(this); };
+  try {
+    const view = render(<RemoteMachineDetail machineId={fixture.machine.node_id} confirmationId="linked-confirmation" />);
+    expect(screen.getByRole("status", { name: "Loading remote machine" })).toBeVisible();
+    fixture.missing = false;
+    fixture.loading = false;
+    view.rerender(<RemoteMachineDetail machineId={fixture.machine.node_id} confirmationId="linked-confirmation" />);
+    const tab = screen.getByRole("tab", { name: "Confirmations" });
+    expect(tab).toHaveAttribute("data-state", "active");
+    expect(calls).toContain(tab);
+  } finally {
+    HTMLElement.prototype.scrollIntoView = original;
+  }
+});
 
 it("binds provisioning actions to the pending create and shows the server limit", async () => {
   Object.assign(fixture.machine, { resource_state: "resuming", active_operation_id: "operation-1" });

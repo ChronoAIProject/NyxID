@@ -131,6 +131,15 @@ function elements(root: Element): Element[] {
       ),
   ];
 }
+const MODE = "Listening mode for this call";
+function surface(f: { all: () => Element[] }) {
+  const area = f.all().find((row) => row.props.testID === "voice-hold-surface");
+  assert.ok(area, "Expected the voice hold surface");
+  return area;
+}
+function mode(f: { button: (label: string) => Element }) {
+  return f.button(MODE).props.accessibilityValue?.text;
+}
 function setup(
   input: {
     viewport?: { width: number; height: number; fontScale: number };
@@ -433,8 +442,11 @@ function setup(
       "expo-linear-gradient": { LinearGradient: "LinearGradient" },
       "lucide-react-native": Object.fromEntries(
         [
+          "AudioLines",
           "ChevronDown",
           "ChevronLeft",
+          "ChevronsUpDown",
+          "Hand",
           "ChevronUp",
           "MessageSquareText",
           "X",
@@ -874,8 +886,11 @@ test("the aura surrounds the current voice controls without adding a second tran
   );
   assert.ok(f.button("Mute microphone"));
   assert.ok(f.button("End voice"));
-  assert.ok(f.button("Use hands-free for this call"));
-  assert.ok(f.button("Use Hold to talk for this call"));
+  assert.equal(mode(f), "Hands-free");
+  assert.equal(
+    f.button(MODE).props.accessibilityHint,
+    "Use Hold to talk for this call",
+  );
   assert.equal(
     f.find("Voice preferences"),
     undefined,
@@ -1054,15 +1069,13 @@ test("the visible selector changes the current call without saving defaults or r
   const f = setup({ active: true });
   const originalMedia = f.media();
   const originalSession = f.voice.snapshot?.session.id;
-  assert.equal(
-    f.button("Use hands-free for this call").props.accessibilityState.checked,
-    true,
-  );
-  f.button("Use Hold to talk for this call").props.onPress();
+  assert.equal(mode(f), "Hands-free");
+  f.button(MODE).props.onPress();
   f.harness.flush();
+  assert.equal(mode(f), "Hold to talk");
   assert.equal(
-    f.button("Use Hold to talk for this call").props.accessibilityState.checked,
-    true,
+    f.button(MODE).props.accessibilityHint,
+    "Use hands-free for this call",
   );
   assert.ok(f.button("Hold to talk"));
   assert.equal(f.find("Mute microphone"), undefined);
@@ -1072,10 +1085,9 @@ test("the visible selector changes the current call without saving defaults or r
     true,
     "next-call defaults remain independent from the live selection",
   );
-  // Selecting the current choice again does not reapply its input gate.
-  f.button("Use Hold to talk for this call").props.onPress();
-  f.button("Use hands-free for this call").props.onPress();
+  f.button(MODE).props.onPress();
   f.harness.flush();
+  assert.equal(mode(f), "Hands-free");
   assert.ok(f.button("Mute microphone"));
   assert.equal(f.find("Hold to talk"), undefined);
   assert.equal(f.media().key, originalMedia.key);
@@ -1092,12 +1104,9 @@ test("the visible selector changes the current call without saving defaults or r
 test("a refused mode switch retains the displayed current mode and controls", () => {
   const f = setup({ active: true });
   f.voice.setInputMode = () => false;
-  f.button("Use Hold to talk for this call").props.onPress();
+  f.button(MODE).props.onPress();
   f.harness.flush();
-  assert.equal(
-    f.button("Use hands-free for this call").props.accessibilityState.checked,
-    true,
-  );
+  assert.equal(mode(f), "Hands-free");
   assert.ok(f.button("Mute microphone"));
   assert.equal(f.find("Hold to talk"), undefined);
   f.harness.unmount();
@@ -1119,7 +1128,7 @@ test("mode callbacks cannot affect a changed, inactive or unmounted call", () =>
     "unmount",
   ]) {
     const f = setup({ active: true });
-    const select = f.button("Use Hold to talk for this call").props.onPress;
+    const select = f.button(MODE).props.onPress;
     if (change === "starting") f.voice.starting = true;
     if (change === "disconnected") f.voice.connected = false;
     if (change === "closing")
@@ -1142,11 +1151,7 @@ test("mode callbacks cannot affect a changed, inactive or unmounted call", () =>
     if (change === "new-media") f.voice.mediaAttempt++;
     f.harness.render();
     if (!["new-session", "new-media", "unmount"].includes(change))
-      assert.equal(
-        f.button("Use Hold to talk for this call").props.disabled,
-        true,
-        change,
-      );
+      assert.equal(f.button(MODE).props.disabled, true, change);
     if (change === "unmount") f.harness.unmount();
     select();
     assert.equal(f.events.some(([event]) => event === "mode"), false, change);
@@ -1159,22 +1164,27 @@ test("Grok visibly retains Hold to talk with unsupported hands-free disabled", (
     active: true,
     source: { ...source, voice: { ...source.voice, protocol: "xai_realtime" } },
   });
-  assert.equal(f.button("Use hands-free for this call").props.disabled, true);
+  assert.equal(f.button(MODE).props.disabled, true);
+  assert.equal(mode(f), "Hold to talk");
   assert.equal(
-    f.button("Use Hold to talk for this call").props.accessibilityState.checked,
-    true,
+    f.button(MODE).props.accessibilityHint,
+    "Grok supports Hold to talk.",
   );
-  f.button("Use hands-free for this call").props.onPress();
+  assert.equal(
+    f.all().some((row) => row.type === "ChevronsUpDown"),
+    false,
+    "a fixed mode shows no switch affordance",
+  );
+  f.button(MODE).props.onPress();
   assert.deepEqual(f.events, []);
   assert.ok(f.button("Hold to talk"));
-  assert.match(f.text(), /Grok supports Hold to talk/);
   f.harness.unmount();
 });
 
 test("End blocks a previously captured mode action before the next render", async () => {
   const pending = deferred<boolean>();
   const f = setup({ active: true });
-  const select = f.button("Use Hold to talk for this call").props.onPress;
+  const select = f.button(MODE).props.onPress;
   f.setEnd(pending.promise);
   f.button("End voice").props.onPress();
   select();
@@ -1762,7 +1772,7 @@ test("PTT uses press, release and cancellation while respecting server input gat
     saved: { ...saved, input_mode: "push_to_talk" },
     inputEnabled: false,
   });
-  const hold = f.button("Hold to talk");
+  const hold = surface(f);
   assert.equal(f.aura().phase, "resting");
   hold.props.onPressIn();
   f.harness.render();
@@ -1782,7 +1792,9 @@ test("PTT uses press, release and cancellation while respecting server input gat
     ["hold", true],
     ["hold", false],
   ]);
-  hold.props.onAccessibilityAction({ nativeEvent: { actionName: "activate" } });
+  f.button("Hold to talk").props.onAccessibilityAction({
+    nativeEvent: { actionName: "activate" },
+  });
   f.harness.render();
   assert.equal(f.voice.holding, true);
   assert.equal(f.aura().phase, "listening");
@@ -1791,8 +1803,66 @@ test("PTT uses press, release and cancellation while respecting server input gat
     session: { ...snapshot.session, input_muted: true },
   };
   f.harness.render();
-  assert.equal(f.button("Hold to talk").props.disabled, true);
+  assert.equal(surface(f).props.disabled, true);
+  assert.equal(
+    f.button("Hold to talk").props.accessibilityState.disabled,
+    true,
+  );
   assert.equal(f.aura().phase, "muted");
+  f.harness.unmount();
+});
+
+test("call controls follow the dictation row in either listening mode", () => {
+  const f = setup({
+    active: true,
+    saved: { ...saved, input_mode: "push_to_talk" },
+    inputEnabled: false,
+  });
+  // Asserts the labelled controls appear once each, in this document order.
+  const assertOrder = (...labels: string[]) => {
+    const rows = f.all();
+    const indexes = labels.map((label) =>
+      rows.findIndex((row) => row.props.accessibilityLabel === label),
+    );
+    assert.ok(indexes.every((index) => index >= 0), labels.join(", "));
+    assert.deepEqual([...indexes].sort((a, b) => a - b), indexes);
+  };
+  assertOrder(MODE, "Hold to talk", "End voice");
+  assert.equal(f.find("Mute microphone"), undefined);
+  // Idle Hold to talk says the call is ready and the hint says what to do.
+  assert.match(f.text(), /\bReady\b/);
+  assert.match(f.text(), /Press and hold anywhere to speak/);
+  // The whole call area is the hold target, while its own buttons stay
+  // separately reachable for touch and assistive technology.
+  const area = () => surface(f);
+  assert.equal(area().props.accessible, false);
+  assert.equal(area().props.disabled, false);
+  assert.ok(area().props.pressRetentionOffset.top >= 40);
+  for (const label of [MODE, "Hold to talk", "End voice"])
+    assert.ok(elements(area()).some((row) => row.props.accessibilityLabel === label));
+  const line = () =>
+    elements(f.button("Hold to talk")).find(
+      (row) => row.type === "DictationWaveform",
+    );
+  assert.equal(line(), undefined);
+  area().props.onPressIn();
+  f.harness.render();
+  assert.equal(
+    f.button("Hold to talk").props.accessibilityState.selected,
+    true,
+  );
+  assert.match(f.text(), /Release to send/);
+  assert.equal(line()?.props.subscribe, f.levels.subscribeLevel);
+  assert.match(f.text(), /Listening/);
+  area().props.onPressOut();
+  f.harness.render();
+  f.button(MODE).props.onPress();
+  f.harness.flush();
+  assertOrder("Mute microphone", MODE, "End voice");
+  assert.equal(f.find("Hold to talk"), undefined);
+  // Hands-free never captures from a stray press on the panel.
+  assert.equal(area().props.disabled, true);
+  assert.equal(area().props.onPressIn, undefined);
   f.harness.unmount();
 });
 
@@ -2213,14 +2283,13 @@ test("offline and focus loss finish local cleanup and return to text without cla
   }
 });
 
-test("reduced motion keeps the small waveform still while retaining live status", () => {
+test("reduced motion keeps the shared level line while retaining live status", () => {
   const f = setup({ active: true, reducedMotion: true });
   assert.equal(f.aura().reducedMotion, true);
-  const bars = f.all().filter((row) => row.type === "WaveBar");
-  assert.equal(bars.length, 5);
-  assert.ok(
-    bars.every((row) => row.props.style.at(-1).transform[0].scaleY === 1),
-  );
+  // The shared dictation level line owns its own reduced-motion stillness.
+  const lines = f.all().filter((row) => row.type === "DictationWaveform");
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0]!.props.subscribe, f.levels.subscribeLevel);
   assert.match(f.text(), /Listening/);
   f.harness.unmount();
 });

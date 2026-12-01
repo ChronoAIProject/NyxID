@@ -219,12 +219,15 @@ pub(crate) async fn mark_expired_attachments(
     attachments: Vec<&mut AttachmentResponse>,
 ) -> AppResult<()> {
     let ids = attachments.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
-    let expired = Box::pin(crate::services::assistant_upload_retention::expired_ids(
-        db, user, &ids,
-    ))
+    let availability = Box::pin(
+        crate::services::assistant_upload_retention::transcript_availability(db, user, &ids),
+    )
     .await?;
     for attachment in attachments {
-        attachment.expired = expired.contains(&attachment.id);
+        attachment.expired = availability.expired.contains(&attachment.id);
+        if let Some(expiry) = availability.cma_expiry.get(&attachment.id) {
+            attachment.expires_at = Some(*expiry);
+        }
     }
     Ok(())
 }
@@ -357,8 +360,16 @@ pub struct ConversationResponse {
     agent: Option<AgentRefResponse>,
     /// Wake-up events waiting for this thread's next turn.
     pending_events: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gallery_skill: Option<GallerySkillResponse>,
     channel: Option<ChannelOriginResponse>,
 }
+#[derive(Serialize)]
+struct GallerySkillResponse {
+    slug: String,
+    state: crate::models::assistant_conversation::GallerySkillState,
+}
+
 impl ConversationResponse {
     async fn project_model(&mut self, db: &mongodb::Database, actor: &str) -> AppResult<()> {
         let public =
@@ -490,6 +501,10 @@ impl From<AssistantConversation> for ConversationResponse {
                 destroyed: false,
             }),
             pending_events: row.pending_events.len(),
+            gallery_skill: row.gallery_skill.map(|launch| GallerySkillResponse {
+                slug: launch.slug,
+                state: launch.state,
+            }),
             channel: row.channel.map(|channel| ChannelOriginResponse {
                 parent_chat_id: None,
                 thread_id: None,
@@ -1440,6 +1455,7 @@ pub struct ContextResponse {
     pub conversation_id: String,
     pub agent_id: Option<String>,
     pub binding_state: &'static str,
+    pub session_input_chars: Option<u32>,
     pub reset_reason: Option<String>,
     pub reset_at: Option<DateTime<Utc>>,
     pub active_turn_id: Option<String>,
@@ -1495,6 +1511,14 @@ impl From<engine::CheckpointSummary> for ContextResponse {
             conversation_id: summary.conversation.id,
             agent_id: summary.conversation.agent_id,
             binding_state: summary.binding_state,
+            session_input_chars: match summary.conversation.nyxagent_session_id.as_ref() {
+                None => Some(0),
+                Some(session) => summary
+                    .conversation
+                    .nyxagent_instruction_binding
+                    .filter(|binding| &binding.session_id == session)
+                    .and_then(|binding| binding.session_input_chars),
+            },
             reset_reason: summary.conversation.context_reset_reason,
             reset_at: summary.conversation.context_reset_at,
             pending_actions: summary.pending_actions,
@@ -1686,7 +1710,11 @@ pub struct AcknowledgementResponse {
 impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
     for AcknowledgementResponse
 {
-    fn from(row: crate::models::assistant_acknowledgement::AssistantAcknowledgement) -> Self {
+    fn from(mut row: crate::models::assistant_acknowledgement::AssistantAcknowledgement) -> Self {
+        let mandatory = acknowledgements::mandatory_confirmation(&row);
+        if let Some(confirmation) = &mut row.confirmation {
+            confirmation.mandatory = mandatory;
+        }
         let status = acknowledgements::presentation_status(&row).to_owned();
         Self {
             review_path: crate::services::assistant_links::AssistantPage::ReviewCard { conversation: &row.conversation_id, card: &row.id }.path(),
@@ -1738,11 +1766,30 @@ pub async fn decide_acknowledgement(
     engine::require_public_conversation(&id)?;
     let user = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user).await?;
-    if let Some(card) = state.db.collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
-        .find_one(doc! {"_id":&ack_id,"user_id":&user,"conversation_id":&id,"authored_skill":{"$ne":bson::Bson::Null}}).await? {
-        super::login_client_context::require_first_party_human(&auth)?;
-        let card = Box::pin(super::assistant_agent_learning::decide_authored_with_scope(&state, &auth, card, matches!(body.decision, Decision::Allow), body.accept_reduced_scope)).await?;
-        return Ok(Json(card.into()));
+    if let Some(card) = state
+        .db
+        .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+        )
+        .find_one(doc! {"_id":&ack_id,"user_id":&user,"conversation_id":&id})
+        .await?
+    {
+        if card.authored_skill.is_some()
+            || acknowledgements::mandatory_confirmation(&card).is_some()
+        {
+            super::login_client_context::require_first_party_human(&auth)?;
+        }
+        if card.authored_skill.is_some() {
+            let card = Box::pin(super::assistant_agent_learning::decide_authored_with_scope(
+                &state,
+                &auth,
+                card,
+                matches!(body.decision, Decision::Allow),
+                body.accept_reduced_scope,
+            ))
+            .await?;
+            return Ok(Json(card.into()));
+        }
     }
     let row = acknowledgements::decide(
         &state.db,
@@ -1875,6 +1922,19 @@ pub async fn stop(
     let user_id = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user_id).await?;
     let target = engine::get_public(&state.db, &user_id, &id).await?;
+    use crate::models::assistant_conversation::GallerySkillState;
+    let target = if target
+        .gallery_skill
+        .as_ref()
+        .is_some_and(|launch| launch.state == GallerySkillState::Queued)
+    {
+        if crate::services::assistant_skill_templates::cancel_queued(&state.db, &target).await? {
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        engine::get_public(&state.db, &user_id, &id).await?
+    } else {
+        target
+    };
     let stopped = engine::request_stop_row_target(&state.db, &target).await?;
     if let Some(row) = stopped.as_ref().filter(|row| {
         row.active_turn
@@ -2250,6 +2310,7 @@ async fn proxy(
         turn_id,
         None,
         policy,
+        None,
     )
     .await
 }
@@ -2289,6 +2350,7 @@ async fn proxy_raw(
     turn_id: Option<&str>,
     destination: Option<crate::services::platform_manager_contract::NyxAgentDestination>,
     policy: Option<BillingRoutePolicy>,
+    turn_usage: Option<&crate::models::usage_meter::TurnUsageIdentity>,
 ) -> AppResult<Response> {
     let service =
         assistant_service::resolve_admin_service_by_slug(&state.db, engine::SERVICE_SLUG).await?;
@@ -2343,6 +2405,9 @@ async fn proxy_raw(
     if let Some(policy) = policy {
         request.extensions_mut().insert(policy);
     }
+    if let Some(identity) = turn_usage {
+        request.extensions_mut().insert(identity.clone());
+    }
     if let Some(proof) = platform_model {
         request.extensions_mut().insert(proof);
     }
@@ -2378,13 +2443,31 @@ async fn proxy_raw(
 struct HttpNyxAgentEgress {
     state: AppState,
     auth: AuthUser,
+    turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
 }
 
+#[cfg(test)]
 pub(crate) fn http_egress(
     state: AppState,
     auth: AuthUser,
 ) -> std::sync::Arc<dyn crate::services::platform_manager_contract::NyxAgentEgress> {
-    std::sync::Arc::new(HttpNyxAgentEgress { state, auth })
+    std::sync::Arc::new(HttpNyxAgentEgress {
+        state,
+        auth,
+        turn_usage: None,
+    })
+}
+
+pub(crate) fn turn_http_egress(
+    row: &AssistantConversation,
+    state: AppState,
+    auth: AuthUser,
+) -> std::sync::Arc<dyn crate::services::platform_manager_contract::NyxAgentEgress> {
+    std::sync::Arc::new(HttpNyxAgentEgress {
+        state,
+        auth,
+        turn_usage: crate::services::billing::turn_usage_identity(row),
+    })
 }
 
 #[async_trait::async_trait]
@@ -2614,6 +2697,7 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
                         .then_some(request.idempotency_key.as_str()),
                     request.destination,
                     request.billing_policy,
+                    self.turn_usage.as_deref().filter(|id| id.turn_id == *turn),
                 )
                 .await
             },
@@ -2836,6 +2920,7 @@ pub(super) async fn restart_metadata(
                     None,
                     Some(destination),
                     policy,
+                    None,
                 )
                 .await
             },
@@ -3015,7 +3100,7 @@ pub(crate) async fn run_turn(
     {
         manager_egress(&state)
     } else {
-        http_egress(state.clone(), auth.clone())
+        turn_http_egress(&row, state.clone(), auth.clone())
     };
     let settled = crate::services::assistant_nyxagent_runtime::run_owner_turn(
         state.clone(),
@@ -3084,7 +3169,7 @@ async fn execute_turn(
     partial: &mut String,
     instruction_context: &mut Option<crate::services::assistant_instruction_context::Prepared>,
 ) -> Result<engine::TurnResult, TurnError> {
-    let egress = http_egress(state.clone(), auth.clone());
+    let egress = turn_http_egress(row, state.clone(), auth.clone());
     let context = crate::services::assistant_nyxagent_runtime::owner_context(row)
         .map_err(|_| TurnError::new("assistant_unavailable"))?;
     crate::services::assistant_nyxagent_runtime::execute_owner_turn(

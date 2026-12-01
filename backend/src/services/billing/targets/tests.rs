@@ -274,6 +274,7 @@ async fn group_recipients_dedupe_direct_members_and_exclude_orgs_and_inactive_pe
 
 fn grant_input(kind: BillingTargetKind) -> grants::IssueCreditGrantInput {
     grants::IssueCreditGrantInput {
+        allow_org_transfer: false,
         amount: None,
         service_limits: Vec::new(),
         request_id: None,

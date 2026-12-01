@@ -311,6 +311,101 @@ async fn tool_file_chunk(state: &AppState, owner: &str, thread: &str, parent: &s
 }
 
 #[tokio::test]
+async fn private_file_expiry_keeps_not_found_precedence_before_and_after_cleanup() {
+    let (state, owner, thread) = fixture().await;
+    policy(
+        &state,
+        &owner,
+        Policy {
+            tool_image_days: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    for source in [Some("cma"), Some("ordinary-producer"), None] {
+        let id = tool_image(&state, &owner, &thread, "files", Duration::days(2)).await;
+        if let Some(source) = source {
+            state
+                .db
+                .collection::<Document>(ATTACHMENTS)
+                .update_one(doc! {"_id":&id}, doc! {"$set":{"source":source}})
+                .await
+                .unwrap();
+        }
+        for swept in [false, true] {
+            if swept {
+                let root = state
+                    .db
+                    .collection::<Document>(ATTACHMENTS)
+                    .find_one(doc! {"_id":&id})
+                    .projection(projection())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut session = state.db.client().start_session().await.unwrap();
+                session.start_transaction().await.unwrap();
+                delete_root(&state.db, &mut session, &root).await.unwrap();
+                session.commit_transaction().await.unwrap();
+                let tomb = state
+                    .db
+                    .collection::<Document>(TOMBSTONES)
+                    .find_one(doc! {"_id":&id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    tomb.get_bool("private_file").unwrap(),
+                    source == Some("cma")
+                );
+                assert!(!tomb.contains_key("source"));
+            }
+            for bound in [None, Some(thread.as_str()), Some("nyxa-other")] {
+                let result = engine::read_attachment_for_caller(
+                    &state.db,
+                    &state.encryption_keys,
+                    &owner,
+                    &thread,
+                    &id,
+                    bound,
+                )
+                .await;
+                if source == Some("cma") && bound == Some("nyxa-other") {
+                    assert!(matches!(result, Err(AppError::NotFound(_))));
+                } else {
+                    assert!(matches!(result, Err(AppError::AssistantAttachmentExpired)));
+                }
+            }
+        }
+    }
+    let id = Uuid::new_v4().to_string();
+    state
+        .db
+        .collection::<Document>(TOMBSTONES)
+        .insert_one(doc! {
+            "_id":&id,"user_id":&owner,"conversation_id":&thread,"origin":"tool",
+        })
+        .await
+        .unwrap();
+    for bound in [None, Some(thread.as_str()), Some("nyxa-other")] {
+        let result = engine::read_attachment_for_caller(
+            &state.db,
+            &state.encryption_keys,
+            &owner,
+            &thread,
+            &id,
+            bound,
+        )
+        .await;
+        if bound == Some("nyxa-other") {
+            assert!(matches!(result, Err(AppError::NotFound(_))));
+        } else {
+            assert!(matches!(result, Err(AppError::AssistantAttachmentExpired)));
+        }
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn tool_file_retention_and_purge_share_tool_image_policy() {
     let (state, owner, thread) = fixture().await;
     let id = tool_image(&state, &owner, &thread, "files", Duration::days(2)).await;

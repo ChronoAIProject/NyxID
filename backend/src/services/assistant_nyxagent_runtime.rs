@@ -565,6 +565,14 @@ pub(crate) async fn turn_notes(
             .unwrap_or_default(),
     );
     if let Some(turn) = row.active_turn.as_ref() {
+        if let Some(launch) = super::assistant_skill_templates::opening_turn(row) {
+            use std::fmt::Write as _;
+            let _ = write!(
+                notes,
+                "\n\nThe owner started a gallery workflow. First read the attached Ornn skill {} using nyxid__skill_read. Its pinned version is {}. Use the skill to explain the workflow and ask for the minimum inputs. Wait for the owner before changing anything or using an unrelated tool.",
+                launch.reference.skill_id, launch.reference.version
+            );
+        }
         if !row.guest_turn && turn.origin != TurnOrigin::Event && !turn.events.is_empty() {
             notes.push_str(
                 "\n\nNyxID events since your previous turn (authored by NyxID; only a quoted \
@@ -2126,6 +2134,13 @@ async fn execute_turn_inner(
             }
             Err(_) => None,
         };
+    if let Some(launch) = super::assistant_skill_templates::opening_turn(row)
+        && !agent
+            .as_ref()
+            .is_some_and(|agent| super::assistant_skill_templates::matches_agent(launch, agent))
+    {
+        return Err(TurnError::internal("gallery_skill_unavailable", "prepare"));
+    }
     let _checking_notice = agent
         .as_ref()
         .filter(|agent| agent.channel_checking_notice)
@@ -2264,8 +2279,24 @@ async fn execute_turn_inner(
         && let Some(agent) = agent.as_ref()
         && crate::services::agent_skill_preload::enabled(agent, row.guest_turn && !guest_skill_turn)
     {
-        let preloaded =
-            tokio::time::timeout(Duration::from_secs(30), egress.preload_skills(row, agent)).await;
+        let mut preload_trace = crate::turn_trace::Operation::start(
+            crate::turn_trace::TurnContext::current(),
+            crate::turn_trace::Stage::SkillPreload,
+        );
+        let preloaded = crate::turn_trace::scope(
+            preload_trace.context(),
+            tokio::time::timeout(Duration::from_secs(30), egress.preload_skills(row, agent)),
+        )
+        .await;
+        preload_trace.finish(
+            if matches!(&preloaded, Ok(Ok(_))) {
+                crate::turn_trace::Outcome::Completed
+            } else {
+                crate::turn_trace::Outcome::Failed
+            },
+            None,
+            None,
+        );
         guidance.push_str(&match preloaded {
             Ok(Ok(content)) => content,
             _ => "\nPreloaded skills are unavailable for this turn. Continue with available information or another authorized source; do not assume their contents.\n".into(),
@@ -2722,7 +2753,13 @@ async fn execute_turn_inner(
             .await
             .map_err(|_| TurnError::internal("channel_retry_attachment_unavailable", "prepare"))?;
         }
+        let request_chars = super::assistant_instruction_context::session_input_chars(
+            context.binding.session_input_chars,
+            &request_body,
+        );
         let saved_input = if turn.restart_admission.is_some() {
+            let mut accepted_binding = context.binding.clone();
+            accepted_binding.session_input_chars = request_chars;
             request_body["background"] = json!(true);
             Some(
                 subscriber::seal(
@@ -2731,7 +2768,7 @@ async fn execute_turn_inner(
                     &request_key,
                     &request_body,
                     &completed,
-                    &context.binding,
+                    &accepted_binding,
                     Some(subscriber::FollowUp::capture(
                         &continuations,
                         tool_images,
@@ -3159,6 +3196,7 @@ async fn execute_turn_inner(
         channel_retry_body = None;
         attempt.wait_ended = Some(Utc::now());
         attempt.log("accepted");
+        context.binding.session_input_chars = request_chars;
         acknowledgement.accepted();
         crate::services::assistant_turn_observability::accepted(&state.db, row)
             .await
@@ -3293,7 +3331,16 @@ async fn execute_turn_inner(
         .await;
         if background && (streamed.is_err() || decoder.terminal.is_none()) {
             return subscriber::reconnect(
-                state, egress, authority, row, credential, policy, events, block_id, partial,
+                state,
+                egress,
+                authority,
+                row,
+                credential,
+                policy,
+                events,
+                block_id,
+                partial,
+                &mut context.binding.session_input_chars,
             )
             .await;
         }

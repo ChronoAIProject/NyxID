@@ -6,6 +6,7 @@ import { ApiError } from "@/lib/api-client";
 import { Label } from "@/components/ui/label";
 import { formatExactCredits, legacyCredits, hasCredits } from "@/lib/credits";
 import { useState } from "react";
+import { FundingLinkPanel, TransferForm } from "./billing-org-funding";
 import { ExternalLink, Plus } from "lucide-react";
 import {
   DEFAULT_TOP_UP_CREDITS,
@@ -35,6 +36,7 @@ import {
 } from "@/components/ui/tooltip";
 
 interface BillingWalletActionsProps {
+  readonly fundingOrgId?: string;
   readonly wallet: BillingWalletResponse | undefined;
   readonly loading: boolean;
   readonly unavailable: boolean;
@@ -53,6 +55,7 @@ interface BillingWalletActionsProps {
 
 /** Existing checkout and provisioning controls, shared by the balance summary. */
 export function BillingWalletActions({
+  fundingOrgId,
   wallet,
   loading,
   unavailable,
@@ -111,6 +114,7 @@ export function BillingWalletActions({
     );
   return (
     <AddCreditsDialog
+      fundingOrgId={fundingOrgId}
       billingReady={billingReady}
       pending={topUpPending}
       onTopUp={onTopUp}
@@ -168,6 +172,11 @@ export function BillingWalletBreakdown({
             )}
           />
         )}
+        {hasCredits(wallet.pending_transfers) && <BreakdownRow
+          label={translateUi("Pending transfers")}
+          hint={translateUi("Held while a contribution completes")}
+          value={formatCredits(wallet.pending_transfers ?? "0")}
+        />}
         {hasCredits(wallet.overdraft_cap ?? wallet.overdraft_cap_credits) && (
           <BreakdownRow
             label={translateUi("Overdraft")}
@@ -183,18 +192,20 @@ export function BillingWalletBreakdown({
         <span>{translateUi("Plan")}</span>
         <span className="text-foreground">{labelize(wallet.plan_kind)}</span>
       </div>
-      <p className="mt-2 type-secondary text-muted-foreground">{translateUi("Available = Balance - Reserved - Pending - Expiring.")}</p>
+      <p className="mt-2 type-secondary text-muted-foreground">{translateUi("Available = Balance - Reserved - Pending - Expiring - Pending transfers.")}</p>
     </section>
   );
 }
 
 function AddCreditsDialog({
+  fundingOrgId,
   billingReady,
   pending,
   onTopUp,
   open: controlledOpen,
   onOpenChange,
 }: {
+  readonly fundingOrgId?: string;
   readonly billingReady: boolean;
   readonly pending: boolean;
   readonly onTopUp: (amountCredits: number) => Promise<void>;
@@ -203,8 +214,10 @@ function AddCreditsDialog({
 }) {
   useUiTranslation();
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const [mode, setMode] = useState<"buy" | "transfer" | "link">("buy");
   const open = controlledOpen ?? uncontrolledOpen;
   const setOpen = (next: boolean) => {
+    if (!next) setMode("buy");
     setUncontrolledOpen(next);
     onOpenChange?.(next);
   };
@@ -230,11 +243,22 @@ function AddCreditsDialog({
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>{trigger}</DialogTrigger>
       <DialogContent className="sm:max-w-[420px]">
-        <AddCreditsForm
+        {mode !== "buy" && <DialogHeader>
+          <DialogTitle>{mode === "transfer" ? translateUi("Transfer my credits") : translateUi("Link funding")}</DialogTitle>
+          <DialogDescription>{mode === "transfer" ? translateUi("Contribute available personal credits to this organization.") : translateUi("Authorize bounded automatic contributions to the organization.")}</DialogDescription>
+        </DialogHeader>}
+        {fundingOrgId && <div className="flex flex-wrap gap-2" aria-label={translateUi("Funding method")}>
+          <Button size="sm" variant={mode === "buy" ? "secondary" : "outline"} onClick={() => setMode("buy")}>{translateUi("Buy credits")}</Button>
+          <Button size="sm" variant={mode === "transfer" ? "secondary" : "outline"} onClick={() => setMode("transfer")}>{translateUi("Transfer my credits")}</Button>
+          <Button size="sm" variant={mode === "link" ? "secondary" : "outline"} onClick={() => setMode("link")}>{translateUi("Link funding")}</Button>
+        </div>}
+        {fundingOrgId && mode === "transfer" && <TransferForm orgId={fundingOrgId} onClose={() => setOpen(false)} />}
+        {fundingOrgId && mode === "link" && <FundingLinkPanel orgId={fundingOrgId} />}
+        {mode === "buy" && <AddCreditsForm
           pending={pending}
           onTopUp={onTopUp}
           onCancel={() => setOpen(false)}
-        />
+        />}
       </DialogContent>
     </Dialog>
   );

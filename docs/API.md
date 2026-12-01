@@ -4859,6 +4859,11 @@ Token endpoint. Exchanges an authorization code for access, refresh, and ID toke
 
 **Auth:** None (client authenticates via `client_id` and optionally `client_secret`)
 
+Unknown, expired, and already-used authorization codes return HTTP 400
+`invalid_grant`. Replaying an already-used code also revokes the associated
+user/client refresh tokens. Missing required request parameters return
+`invalid_request`.
+
 **Request Body (authorization_code grant):**
 
 | Field           | Type   | Required | Description                              |
@@ -9072,9 +9077,30 @@ Creates or updates a per-service approval override. When set, this value takes p
 }
 ```
 
-| Field               | Type    | Required | Description                              |
-|---------------------|---------|----------|------------------------------------------|
-| `approval_required` | boolean | Yes      | Whether approval is required for this service |
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `approval_required` | boolean, optional | Legacy fallback for a policy with no rules/default. |
+| `approval_mode` | `per_request` or `grant` | Default approval mode; omitted preserves it. |
+| `rules` | ordered array | Whole ordered list of `effect`, `methods`, `resource_pattern`, `verbs`, `mode` and optional `api_key_ids` (maximum 20 IDs per rule, 50 rules). Empty key IDs mean all callers; scoped rules match only the calling NyxID key. |
+| `default_effect` | `auto_allow`, `require_approval`, `deny` or null | Unmatched fallback. Omitted preserves. Null restores the legacy/no-opinion behavior only together with `expected_revision`; without it (older clients), null leaves the stored fallback unchanged and a default-only body still creates a policy. |
+| `grant_expiry_days` | integer 1–365 or null | New remembered approvals use these days. Omitted preserves; null uses the account default. Existing grants retain identity and expiry. |
+| `disabled` | boolean, personal only | Suspend the override without rewriting rules; normal global/account fallback applies. |
+| `expected_revision` | string | Reviewed revision returned by the server; empty means no policy existed. Stale edits return 409, including edits after deletion. Without it, a save keeps the original contract: always written and audited, last write wins, the newer fields are left untouched, and a non-grant policy revokes active service grants and pending grant-mode requests. The same applies to DELETE: without `expected_revision` it revokes every grant for the service (including execution permissions) and expires pending grant-mode requests. |
+
+Rules and days validate and commit together with reconciliation and the audit.
+With `expected_revision`, an identical save is a no-op, only changed rules are
+revalidated, and a stored policy whose connection is gone can still be edited.
+Its reconciliation revokes only ordinary remembered approvals and expires only
+pending requests the new policy no longer requires; explicit execution
+permissions remain, and every use still evaluates the live policy. Key-only rule
+changes keep unrelated grants. New fields require fleet readiness; clients must
+first read `GET /api/v1/approvals/capabilities`. Old replicas return 404 and cannot
+be used to author these fields. List/config responses include `revision`,
+`disabled`, ordered `rules`, nullable `default_effect` and `grant_expiry_days`.
+DELETE accepts `?expected_revision=...` and applies the same stale-edit check;
+with it, removal also keeps explicit execution permissions. This DELETE is
+idempotent: it returns 200 when the policy is already absent, and returns 409
+when a stored policy has a different revision.
 
 **Response (200):**
 
@@ -9669,12 +9695,25 @@ personal owner and `assistant:cma-sandboxes`. Delegated `account:read` is denied
 for every read, stream and upgrade path. Accepted lifecycle commands return
 `202` while pending; acknowledgement alone is not completion.
 
+Owner Sandbox DTOs on list, detail, label and command responses include the
+non-secret boolean `cancel_creation_available`. It is true only for a held,
+unassociated parent that is neither retiring nor retired, with a matching
+creation journal row bound to the owner, CMA service, local parent reference,
+generation and original idempotency key. That row must create a Sandbox through
+`/api/v1/agents`, have a covered key, have no remote Sandbox or Agent ID, and have
+neither `confirmed` nor `confirmed_not_created` submission state. Uncovered,
+direct `/api/v1/sandboxes`, missing and settled creations return false. Clients
+treat an omitted field as false. List pages use one batched local creation
+lookup, and an unavailable upstream observation retains local eligibility in
+the unknown projection. No covered key or recovery material is returned.
+Commands revalidate current durable authority and generation before execution.
+
 | Method | Path | Behavior |
 | --- | --- | --- |
 | GET | `/sandboxes` | NyxID-created resources and account allocation status |
 | GET | `/sandboxes/{id}` | Live detail with durable unknown/pending facts |
 | PATCH | `/sandboxes/{id}` | Local label change bound to generation |
-| POST | `/sandboxes/{id}/commands` | `pause` or `revive`, bound to generation and one stable `Idempotency-Key`; `recover_creation`, bound to generation |
+| POST | `/sandboxes/{id}/commands` | `pause` or `revive`, bound to generation and one stable `Idempotency-Key`; `recover_creation` or eligible `cancel_creation`, bound to generation and the original creation identity |
 | DELETE | `/sandboxes/{id}` | Retirement intent bound to generation and one stable `Idempotency-Key`; release only after exact retirement observation |
 | GET | `/sandboxes/{id}/events` | Bounded Sandbox lifecycle events |
 | GET | `/cma-agents/{id}` | Exact Agent detail and safe profile |
@@ -10281,7 +10320,9 @@ Request ciphertext, request bytes, idempotency keys, and request hashes are omit
 ### POST `/api/v1/admin/cma-sandbox-reservations/{id}/inspect`
 
 No request body. Performs exact owner-authenticated CMA GET observations using
-saved Sandbox, lifecycle operation and Agent identities. Never lists to infer
+saved Sandbox, lifecycle operation and Agent identities. For a covered creation
+it can also query CMA's read-only creation-outcome endpoint using the original
+request identity. Never lists to infer
 absence, replays a creation, or sends a lifecycle mutation. It writes only an
 admin-attributed audit. Sandbox/creation documents, observation timestamps,
 recovery cooldown and revision fences stay unchanged, on success or failure. Response:
@@ -10292,6 +10333,8 @@ contains owner-retry guidance when applicable), where `outcome.kind` is:
 - `proven_absent`: `evidence: "confirmed_not_created"`, the durable non-creation
   state already established by normal admission/recovery. Legacy rows do not
   retain which accepted refusal produced that state; no subtype is invented.
+  `covered_creation_outcome` identifies authoritative evidence for the original
+  covered creation. Release after an inventory check has its own inspection and audit result.
 - `unknown`: a closed `reason`, such as `resource_not_found_without_creation_proof`,
   `idempotency_window_passed`, `creation_dispatch_time_unknown`, `operation_without_resource`,
   `creation_identity_not_observable_without_replay`, or `gateway_unavailable`.
@@ -10362,8 +10405,10 @@ with this diagnostic write. No field is added to existing models.
 An old unknown creation cannot be released on a 404, list omission, timeout or
 elapsed time. CMA must supply durable, owner-authenticated evidence tied to that
 exact creation identity that neither a resource nor a pending creation exists.
-The current read contract cannot supply this proof when every remote receipt is
-missing; inspection reports unknown and leaves the slot held.
+For a covered creation, NyxID can use CMA's terminal refusal or closed-period
+`never_received` result for that exact request. An uncovered creation without
+a remote receipt stays unknown. The separately fenced inventory release has its
+own eligibility checks and records an inventory decision.
 
 ## CMA Sandbox billing producer API
 

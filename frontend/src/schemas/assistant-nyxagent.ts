@@ -157,6 +157,10 @@ export const nyxAgentConversationSchema = z.object({
   agent: nyxAgentConversationAgentSchema.nullable().default(null),
   /** Wake-up events queued for this thread's next turn. */
   pending_events: z.number().int().nonnegative().default(0),
+  gallery_skill: z.object({
+    slug: z.string(),
+    state: z.enum(["queued", "admitted", "cancelled", "unavailable"]),
+  }).optional(),
   /** Set on threads that answer one of the user's channel bots. */
   channel: nyxAgentChannelOriginSchema.nullable().default(null),
 });
@@ -269,6 +273,7 @@ export type NyxAgentAccessMode = z.infer<typeof nyxAgentAccessModeSchema>;
 
 /** Why an action card was raised: its risk, the access mode that asked, and which policy. */
 export const nyxAgentActionConfirmationSchema = z.object({
+  mandatory: z.literal("zoho_lark_archive").nullish().catch(undefined),
   image_publication: z.object({
     draft_id: z.string().uuid(), company: z.string(), company_url: z.string().url().nullish(), caption: z.string(),
     attachment_id: z.string().uuid(), conversation_id: z.string(),

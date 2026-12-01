@@ -444,6 +444,8 @@ pub struct AppConfig {
     pub rate_limit_per_second: u64,
     /// Max burst size for rate limiter
     pub rate_limit_burst: u32,
+    /// CMA coverage epoch for newly issued Sandbox creation keys.
+    pub cma_creation_outcome_epoch: Option<String>,
     /// Sustained per-user request rate for platform-credentialed services.
     /// Zero disables this limiter.
     pub platform_service_rate_limit_per_second: u32,
@@ -663,6 +665,9 @@ pub struct AppConfig {
     // Proxy streaming
     /// Maximum request body size for proxy routes in bytes (default: 100 MB)
     pub proxy_max_body_size: usize,
+    /// Only acknowledges drain of older, unreleased archive draft writers.
+    /// An empty/new ledger requires no acknowledgement.
+    pub zoho_lark_transfer_prerelease_drained: bool,
     /// Maximum request body size for LLM gateway routes in bytes (default: 10 MiB)
     pub llm_max_body_size: usize,
     /// Idle timeout for proxy streaming responses in seconds (default: 60).
@@ -749,6 +754,7 @@ pub struct AppConfig {
     pub billing_allocations_enabled: bool,
     /// Lago API URL for later phases. Empty means no Lago sink configured.
     pub lago_api_url: Option<String>,
+    pub lago_wallet_transfer_v1: bool,
     /// Lago API key for later phases. Redacted from Debug.
     pub lago_api_key: Option<String>,
     /// Default Lago plan code used when provisioning an owner subscription.
@@ -1475,6 +1481,7 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
+            cma_creation_outcome_epoch: env::var("CMA_CREATION_OUTCOME_EPOCH").ok().filter(|value| !value.is_empty()),
             // Default 0 = disabled. Enabling a per-user cap on a shared platform
             // credential is a deliberate operator decision made after observing real
             // traffic; defaulting it on would throttle existing callers at deploy.
@@ -1716,6 +1723,10 @@ impl AppConfig {
                 .ok()
                 .map(|v| v != "false" && v != "0")
                 .unwrap_or(true),
+            zoho_lark_transfer_prerelease_drained: parse_bool_env(
+                "ZOHO_LARK_TRANSFER_PRERELEASE_DRAINED",
+                false,
+            ),
             proxy_max_body_size: env::var("PROXY_MAX_BODY_SIZE")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1845,6 +1856,7 @@ impl AppConfig {
                 .unwrap_or(crate::services::cloud_response_cache::DEFAULT_MAX_ENTRIES),
             billing_enabled: parse_bool_env("BILLING_ENABLED", false),
             billing_allocations_enabled: parse_bool_env("BILLING_ALLOCATIONS_ENABLED", false),
+            lago_wallet_transfer_v1: env::var("LAGO_WALLET_TRANSFER_CAPABILITY").is_ok_and(|value| value == "v1"),
             lago_api_url: env::var("LAGO_API_URL")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -2371,6 +2383,7 @@ mod tests {
             contextual_record_writes: true,
             rate_limit_per_second: 10,
             rate_limit_burst: 30,
+            cma_creation_outcome_epoch: None,
             platform_service_rate_limit_per_second: 2,
             platform_service_rate_limit_burst: 10,
             trusted_proxy_ips: vec![],
@@ -2444,6 +2457,7 @@ mod tests {
             node_max_ws_connections: 100,
             node_max_stream_duration_secs: 300,
             node_hmac_signing_enabled: true,
+            zoho_lark_transfer_prerelease_drained: false,
             proxy_max_body_size: 100 * 1024 * 1024,
             llm_max_body_size: 10 * 1024 * 1024,
             proxy_stream_idle_timeout_secs: 60,
@@ -2482,6 +2496,7 @@ mod tests {
             billing_enabled: false,
             billing_allocations_enabled: false,
             lago_api_url: None,
+            lago_wallet_transfer_v1: false,
             lago_api_key: None,
             lago_plan_code: "starter".to_string(),
             lago_payment_provider_code: None,

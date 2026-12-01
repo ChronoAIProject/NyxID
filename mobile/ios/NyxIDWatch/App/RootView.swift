@@ -99,9 +99,9 @@ struct SettingsView: View {
       List {
         Toggle(isOn: $model.speakReplies) {
           VStack(alignment: .leading, spacing: 1) {
-            Text("Read replies aloud")
+            Text("Read replies in background")
               .font(.body.weight(.semibold))
-            Text("Only with headphones")
+            Text("Voice mode, headphones only")
               .font(.footnote)
               .foregroundStyle(.secondary)
           }

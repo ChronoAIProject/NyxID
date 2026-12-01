@@ -328,6 +328,7 @@ async fn accept_claimed(
         // Same user write fence as membership and call admission. No destructive
         // effects before these guards; any later failure rolls everything back.
         db.collection::<Document>(USERS).update_one(doc! {"_id":user,"user_type":{"$ne":"org"}},doc! {"$inc":{"erasure_acceptance_revision":1_i64}}).session(&mut tx).await?;
+        super::billing::transfers::guard_owner_departure_in_session(db,&mut tx,user).await?;
         guard_shared_provider_dependencies(db,user,&mut tx).await?;
         guard_unsettled_channel_effects(db,user,&mut tx).await?;
         channel::guard_in_session(db,user,&mut tx).await?;

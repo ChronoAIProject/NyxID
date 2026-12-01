@@ -579,6 +579,7 @@ pub fn exact_operation_view(services: &[McpToolService]) -> ExactOperationView {
                 .iter()
                 .filter(|endpoint| {
                     !super::lark_attachment_tool::is_attachment_operation(endpoint)
+                        && !super::lark_base_attachment_read::candidate(endpoint)
                         && !super::image_publication::candidate(endpoint)
                         && !super::lark_im_tool::image_candidate(endpoint)
                 })
@@ -1881,6 +1882,26 @@ async fn load_user_tools_with_grants(
                 catalog_policy.map(|catalog| catalog.slug.as_str()),
             );
             published.durable_metadata.extend(metadata);
+            let reader_rows: Vec<_> = eps_by_svc
+                .get(catalog_id)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|row| row.name == super::lark_base_attachment_read::OPERATION)
+                .collect();
+            if let Some(row) = super::lark_base_attachment_read::append_catalog_operation(
+                &mut published.endpoints,
+                &reader_rows,
+                catalog_policy,
+                user_spec_url,
+            ) {
+                published
+                    .durable_metadata
+                    .extend(service_endpoint_durable_metadata(
+                        &[row],
+                        catalog_policy.map(|catalog| catalog.slug.as_str()),
+                    ));
+            }
         }
         if let Some(catalog) = catalog_policy {
             mark_catalog_operations(&mut published, &catalog.slug);
@@ -2913,8 +2934,8 @@ pub fn generate_tool_definitions(
     // -- Meta-tools (always present) --
     tools.push(McpToolDefinition {
         name: "nyx__search_tools".to_string(),
-        description: "Search connected tools by keyword. Use this when you have many \
-            tools and need to find a specific one. At equal relevance, saved connection order \
+        description: "Search connected tools by keyword. Search for the requested action or output \
+            before telling the user a capability is unavailable. At equal relevance, saved connection order \
             refills only the existing slots of the same catalog service; unrelated services keep \
             their slots. This order is advisory: choose the appropriate tool for the task. For a Lark/Feishu /wiki/ document link, search wiki_get_node; resolve its node token, then read the supported object on the same connection. Never ask the owner to extract a hidden docx ID. If no connection exists, discover services and use nyx__connect_service for a hosted link; specialists require an explicit grant."
             .to_string(),
@@ -3333,6 +3354,7 @@ pub async fn load_public_tools(db: &mongodb::Database) -> AppResult<Vec<McpToolS
             })
             .filter(|endpoint| {
                 !super::lark_attachment_tool::is_attachment_operation(endpoint)
+                    && !super::lark_base_attachment_read::candidate(endpoint)
                     && !super::image_publication::candidate(endpoint)
                     && !super::lark_im_tool::image_candidate(endpoint)
             })
@@ -4183,6 +4205,7 @@ pub struct PreparedProxyCall {
         Option<Box<super::channel_guest_access::guest_tools::SheetsApproval>>,
     lark_message: Option<super::lark_im_tool::MessageMode>,
     managed_base: Option<super::lark_base_writes::Prepared>,
+    base_attachment_read: Option<super::lark_base_attachment_read::Arguments>,
     image_publication: Option<super::image_publication::Prepared>,
     attachment_binding: Option<super::lark_attachment_tool::Binding>,
     resource_source: Option<crate::models::assistant_resource::ResourceSource>,
@@ -4806,6 +4829,7 @@ pub(crate) fn http_carries_method_override(
     PreparedProxyCall {
         lark_message: None,
         managed_base: None,
+        base_attachment_read: None,
         image_publication: None,
         attachment_binding: None,
         resource_source: None,
@@ -4848,6 +4872,9 @@ pub fn prepare_proxy_tool_call(
     endpoint: &McpToolEndpoint,
     args: &serde_json::Value,
 ) -> AppResult<PreparedProxyCall> {
+    if super::lark_base_attachment_read::candidate(endpoint) {
+        return Err(super::lark_base_attachment_read::forbidden());
+    }
     if super::image_publication::candidate(endpoint) {
         return Err(super::image_publication::refused("live_chat_required"));
     }
@@ -4944,6 +4971,7 @@ fn prepare_proxy_tool_call_inner(
     Ok(PreparedProxyCall {
         lark_message,
         managed_base: None,
+        base_attachment_read: None,
         image_publication: None,
         attachment_binding: None,
         resource_source: None,
@@ -4987,6 +5015,19 @@ pub fn prepare_chat_proxy_tool_call<'a>(
     args: &'a serde_json::Value,
 ) -> futures::future::BoxFuture<'a, AppResult<PreparedProxyCall>> {
     Box::pin(async move {
+        if super::lark_base_attachment_read::candidate(endpoint) {
+            let read = super::lark_base_attachment_read::Arguments::parse(
+                args.clone(),
+                chat,
+                scopes,
+                service,
+                endpoint,
+            )?;
+            let mut prepared = prepare_proxy_tool_call_inner(service, endpoint, args)?;
+            prepared.authorize_agent_operations(scopes, service, endpoint)?;
+            prepared.base_attachment_read = Some(read);
+            return Ok(prepared);
+        }
         if super::image_publication::candidate(endpoint) {
             // Normalize the chat alias to the original published wire contract.
             // Existing draft, approval, and operation-generation fences stay valid.
@@ -5609,6 +5650,7 @@ struct ResolvedToolTarget {
     has_server_credential: bool,
     billing_context_builder: McpBillingRouteContextBuilder,
     catalog_service_slug: Option<String>,
+    reader_principal: Option<super::lark_base_attachment_read::Principal>,
 }
 
 fn resolve_tool_target(
@@ -5819,12 +5861,27 @@ fn resolve_tool_target(
                     billing_context_builder.credential_class_override =
                         Some(CredentialClass::AgentOverrideUserOwned);
                 }
+                let reader_principal = if prepared.base_attachment_read.is_some() {
+                    if resolution.master_credential || agent_override {
+                        return Err(super::lark_base_attachment_read::forbidden());
+                    }
+                    Some(super::lark_base_attachment_read::Principal {
+                        id: resolution
+                            .api_key_id
+                            .take()
+                            .ok_or_else(super::lark_base_attachment_read::forbidden)?,
+                        epoch: resolution.credential_epoch,
+                    })
+                } else {
+                    None
+                };
                 (
                     resolution.target,
                     nr,
                     has_cred_for_fallback,
                     billing_context_builder,
                     resolution.catalog_service_slug,
+                    reader_principal,
                 )
             }
             McpToolSource::Platform {
@@ -5904,6 +5961,7 @@ fn resolve_tool_target(
                     has_cred,
                     McpBillingRouteContextBuilder::for_platform_service(billing_principal_user_id),
                     catalog_service_slug,
+                    None,
                 )
             }
         };
@@ -5914,6 +5972,7 @@ fn resolve_tool_target(
             has_server_credential,
             billing_context_builder,
             catalog_service_slug,
+            reader_principal,
         ) = resolved;
         prepared.resolve_destination(&mut target)?;
         target.execution_request = exec_ctx
@@ -5929,6 +5988,7 @@ fn resolve_tool_target(
             has_server_credential,
             billing_context_builder,
             catalog_service_slug,
+            reader_principal,
         })
     })
 }
@@ -5990,7 +6050,7 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
     billing_principal_user_id: &'a str,
     service: &'a McpToolService,
     endpoint: &'a McpToolEndpoint,
-    prepared: PreparedProxyCall,
+    mut prepared: PreparedProxyCall,
     jwt_keys: &'a crate::crypto::jwt::JwtKeys,
     config: &'a crate::config::AppConfig,
     connection_expiry_notifier:
@@ -6000,7 +6060,8 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
     exec_ctx: &'a McpExecContext<'a>,
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
 ) -> futures::future::BoxFuture<'a, AppResult<McpToolExecutionOutcome>> {
-    Box::pin(async move {
+    let is_reader = super::lark_base_attachment_read::candidate(endpoint);
+    let execution = Box::pin(async move {
         super::org_agent_service::authorize_service_with_access(
             db,
             user_id,
@@ -6018,6 +6079,7 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
             has_server_credential,
             billing_context_builder,
             catalog_service_slug,
+            reader_principal,
         } = resolve_tool_target(ToolResolutionContext {
             db,
             encryption_keys,
@@ -6031,6 +6093,9 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
             exec_ctx,
         })
         .await?;
+        if let Some(reader) = prepared.base_attachment_read.as_mut() {
+            reader.principal = reader_principal;
+        }
 
         match Box::pin(execute_tool_resolved(
             http_client,
@@ -6074,7 +6139,16 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
             }
             outcome => Ok(outcome),
         }
-    })
+    });
+    if is_reader {
+        Box::pin(async move {
+            tokio::time::timeout(super::lark_base_attachment_read::DEADLINE, execution)
+                .await
+                .map_err(|_| super::lark_base_attachment_read::timeout())?
+        })
+    } else {
+        execution
+    }
 }
 
 /// Outcome of an MCP provider dispatch. Exact approvals need to distinguish a
@@ -6785,6 +6859,18 @@ async fn execute_tool_resolved_inner(
     } else {
         exec_ctx.response_body_limit
     };
+    if super::lark_base_attachment_read::candidate(endpoint)
+        && (prepared.base_attachment_read.is_none()
+            || !exec_ctx.attachment_owner_key
+            || exec_ctx.assistant_chat.is_none()
+            || node_route.is_some()
+            || attested_delegated_credentials.is_some()
+            || prepared.async_submission.is_some()
+            || prepared.async_continuation.is_some()
+            || target.execution_permission.is_some())
+    {
+        return Err(super::lark_base_attachment_read::forbidden());
+    }
     if super::lark_im_tool::kind(endpoint) == Some(super::lark_im_tool::Kind::Image)
         && (prepared.async_submission.is_some() || prepared.async_continuation.is_some())
     {
@@ -7170,6 +7256,7 @@ async fn execute_tool_resolved_inner(
             channel_guest_approval: _,
             lark_message: _,
             managed_base,
+            base_attachment_read,
             image_publication,
             attachment_binding,
             resource_source: _,
@@ -7461,10 +7548,11 @@ async fn execute_tool_resolved_inner(
             )
             .await?;
         let billing_ctx = billing_ctx.with_assistant_payer(assistant_chat.as_ref());
-        let billing_ctx = billing_ctx.with_assistant_provenance(
+        let mut billing_ctx = billing_ctx.with_assistant_provenance(
             assistant_chat.is_some(), false,
             super::llm_usage_service::model_execution(super::llm_usage_service::inference_service(&target.service), method.as_str(), &path, false),
         ).with_request_body(body.as_deref());
+        if let Some(body) = body.as_deref() { billing_ctx.capture_requested_model(body); }
         let attribution = exec_ctx.attribution.clone().unwrap_or_else(|| {
             super::service_insights_activity::RequestAttribution {
                 actor: super::audit_service::AuditActor {
@@ -7570,6 +7658,38 @@ async fn execute_tool_resolved_inner(
         let request_len = body.as_ref().map(|body| body.len() as i64).unwrap_or(0);
         let node_file_chat = super::assistant_tool_files::eligible(assistant_chat.as_ref())
             .filter(|_| exec_ctx.attachment_owner_key && node_route.is_some());
+
+        if let Some(read) = base_attachment_read.as_ref() {
+            use super::lark_base_attachment_read as reader;
+            return box_mcp_forwarding(|| async move {
+                let admission = assistant_admission.as_ref().ok_or_else(reader::forbidden)?;
+                let chat = assistant_chat.as_ref().ok_or_else(reader::forbidden)?;
+                if !delegated.is_empty() || caller_bearer.is_some() || has_server_owned_headers {
+                    return Err(reader::forbidden());
+                }
+                let guard = reader::Guard {
+                    db, keys: encryption_keys, admission, target: &target, chat, service,
+                    endpoint, path: &path, query: query.as_deref(),
+                };
+                billing.mark_forwarded(&metered).await?;
+                destination_audit.dispatch();
+                let result = reader::execute(read, &guard, &reader::Transport {
+                    tokens: token_exchange_cache, cache: cloud_response_cache, permit: billing_egress_permit,
+                }).await;
+                let status = result.as_ref().err().map_or(200, |error| error.status_code().as_u16());
+                let usage = mcp_platform_usage_for_path(&[], request_len, &target.service, &path, status);
+                billing.settle(&metered, usage, None, None).await?;
+                destination_audit.complete(status);
+                request_audit.response(status).await;
+                let value = result?;
+                if let Some(receipt) = &automatic_receipt {
+                    receipt.record(db, chat).await;
+                } else {
+                    admission.receipt(db, chat, assistant_auto).await;
+                }
+                Ok(McpToolExecutionOutcome::Response(ToolResponse::execution_receipt(status, value.to_string())))
+            }).await;
+        }
 
         if let Some(publication) = image_publication.as_ref() {
             return box_mcp_forwarding(|| async move {
@@ -8138,8 +8258,25 @@ async fn execute_tool_resolved_inner(
             .and_then(|value| value.to_str().ok()).unwrap_or_default().to_owned();
         let disposition = response.headers().get(reqwest::header::CONTENT_DISPOSITION)
             .and_then(|value| value.to_str().ok()).map(str::to_owned);
+        let cma_mp4 = super::assistant_tool_files::eligible(assistant_chat.as_ref())
+            .filter(|chat| exec_ctx.attachment_owner_key && super::generated_artifacts::eligible(chat))
+            .filter(|_| !is_generic_proxy_endpoint && response_body_limit.is_none())
+            .and_then(|chat| {
+                let name = super::assistant_tool_files::cma_mp4_name(
+                    target.catalog_slug.as_deref(), &method, &path, query.as_deref(),
+                )?;
+                Some((chat, name))
+            });
+        let (cma_mp4, cma_eligibility_failed) = match cma_mp4 {
+            Some((chat, name)) => match super::assistant_cma_tools::chat_eligible(db, chat).await {
+                Ok(true) => (Some(name), false),
+                Ok(false) => (None, false),
+                Err(_) => (None, true),
+            },
+            None => (None, false),
+        };
         let file_chat = super::assistant_tool_files::eligible(assistant_chat.as_ref())
-            .filter(|_| exec_ctx.attachment_owner_key && super::assistant_tool_files::candidate(status,&response_mime));
+            .filter(|_| !cma_eligibility_failed && exec_ctx.attachment_owner_key && super::assistant_tool_files::candidate(status,&response_mime));
         let mut file_reservation = if file_chat.is_some()
             && !response.content_length().is_some_and(|size| size > super::attachment_extraction::MAX_BYTES as u64) {
             super::assistant_tool_files::reserve().await
@@ -8157,7 +8294,21 @@ async fn execute_tool_resolved_inner(
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.split(';').next().is_some_and(|mime|
                 mime.trim().eq_ignore_ascii_case("text/event-stream")));
-        let read = if let Some(agent) = cma_receipt_agent.filter(|_| (200..300).contains(&status) && is_sse) {
+        let cma_download_failed = if cma_eligibility_failed {
+            Some((503, "cma_delivery_authority_unavailable"))
+        } else { cma_mp4.as_ref().and_then(|_| {
+            if !(200..300).contains(&status) { Some((status, "cma_file_download_failed")) }
+            else if status != 200 || super::content_type::normalize_content_type(&response_mime) != "application/octet-stream" {
+                Some((502, "cma_file_response_invalid"))
+            } else if response.content_length().is_some_and(|size| size > super::attachment_extraction::MAX_BYTES as u64) {
+                Some((413, "file_exceeds_20_mib"))
+            } else if file_reservation.is_none() { Some((503, "attachment_busy")) }
+            else { None }
+        }) };
+        let read = if let Some((receipt_status, reason)) = cma_download_failed {
+            let usage = mcp_artifact_usage(&[], 0, request_len, &target.service, &path, status);
+            Ok((ToolResponse::execution_receipt(receipt_status, super::assistant_tool_files::omitted(reason)), Some(usage)))
+        } else if let Some(agent) = cma_receipt_agent.filter(|_| (200..300).contains(&status) && is_sse) {
             match super::cma_operation::submission::read_receipt(
                 response.bytes_stream(), &agent, exec_ctx.response_body_limit.unwrap_or(64 * 1024),
             ).await {
@@ -8180,6 +8331,10 @@ async fn execute_tool_resolved_inner(
             let result: Result<_, reqwest::Error> = async {
                 while let Some(chunk) = response.chunk().await? {
                     received = received.saturating_add(chunk.len());
+                    if cma_mp4.is_some() && received > super::attachment_extraction::MAX_BYTES {
+                        file_reservation = None;
+                        break;
+                    }
                     let take = response_body_limit.map_or(chunk.len(), |limit| {
                         chunk.len().min(limit.saturating_add(1).saturating_sub(bytes.len()))
                     });
@@ -8191,6 +8346,15 @@ async fn execute_tool_resolved_inner(
                         file_reservation = None;
                         break;
                     }
+                }
+                if let Some(name) = cma_mp4 {
+                    let (receipt_status, text) = if let Some(reservation) = file_reservation.take() {
+                        super::assistant_tool_files::retain_cma_mp4(db, encryption_keys, chat, &name, bytes, reservation).await
+                    } else {
+                        (413, super::assistant_tool_files::omitted("file_exceeds_20_mib"))
+                    };
+                    let usage = mcp_artifact_usage(&[], received, request_len, &target.service, &path, status);
+                    return Ok((ToolResponse::execution_receipt(receipt_status, text), Some(usage)));
                 }
                 if file_reservation.is_some() {
                     let legacy_text = if std::str::from_utf8(&bytes).is_ok()
@@ -11471,6 +11635,7 @@ mod tests {
     ) -> crate::services::assistant_acknowledgement_service::ChatAuthority {
         crate::services::assistant_acknowledgement_service::ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,

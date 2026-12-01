@@ -375,10 +375,11 @@ async fn org_audit_request_command_counts() {
         );
         // Joining reads schedule timings. A targeted invitation also checks the
         // recipient and existing membership before recording the invitation.
+        // Demotion and removal each revoke linked funding in one bounded write.
         let expected = match action {
             Action::Add => 12,
-            Action::Update => 19,
-            Action::Revoke => 16,
+            Action::Update => 20,
+            Action::Revoke => 17,
             Action::Issue => 10,
             Action::Cancel => 6,
             Action::Join => 19,

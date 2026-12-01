@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 #[derive(Clone)]
 pub struct PreparedChat {
+    pub requested_model: Option<String>,
     pub path: String,
     pub body: bytes::Bytes,
     pub headers: Vec<(String, String)>,
@@ -201,6 +202,12 @@ impl ChatPlan {
             }
         }
         Ok(PreparedChat {
+            requested_model: request
+                .body
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| super::llm_usage_service::valid_model_identifier(s))
+                .map(str::to_owned),
             path: self.path.clone(),
             body: bytes::Bytes::from(
                 serde_json::to_vec(&body).map_err(|_| invalid("Invalid AI body"))?,
@@ -849,6 +856,7 @@ mod tests {
 
     fn prepared(protocol: InferenceWireProtocol, streaming: bool) -> PreparedChat {
         PreparedChat {
+            requested_model: None,
             path: "responses".into(),
             body: bytes::Bytes::new(),
             headers: vec![],

@@ -184,6 +184,7 @@ async fn fixture(label: &str) -> Fixture {
         billing_enabled: true,
         billing_allocations_enabled: false,
         lago_api_url: None,
+        lago_wallet_transfer_v1: false,
         lago_api_key: None,
         ..crate::test_utils::test_app_config()
     });

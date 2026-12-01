@@ -249,6 +249,7 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> 
         )
         .await?;
     ensure_lark_base_write_indexes(db).await?;
+    ensure_zoho_lark_transfer_indexes(db).await?;
     ensure_image_publication_indexes(db).await?;
     db.collection::<crate::models::assistant_skill_draft_attempt::AssistantSkillDraftAttempt>(
         crate::models::assistant_skill_draft_attempt::COLLECTION_NAME,
@@ -331,6 +332,41 @@ pub(crate) async fn ensure_image_publication_indexes(
     db.collection::<Document>(crate::models::image_publication::COLLECTION_NAME)
         .create_indexes(indexes)
         .await?;
+    Ok(())
+}
+
+pub(crate) async fn ensure_zoho_lark_transfer_indexes(
+    db: &Database,
+) -> Result<(), mongodb::error::Error> {
+    db.collection::<Document>(crate::models::zoho_lark_transfer::COLLECTION_NAME)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"user_id":1, "scope_key":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    let rows = db.collection::<Document>(crate::models::zoho_lark_transfer::COLLECTION_NAME);
+    rows.create_index(
+        IndexModel::builder()
+            .keys(doc! {"user_id":1,"resource_key":1})
+            .options(
+                IndexOptions::builder()
+                    .unique(true)
+                    .partial_filter_expression(doc! {"resource_key":{"$type":"string"}})
+                    .build(),
+            )
+            .build(),
+    )
+    .await?;
+    // Non-unique raw lookup: distinct proven provider realms may share IDs.
+    rows.create_index(
+        IndexModel::builder()
+            .keys(doc! {"user_id":1,"scope.account_id":1,"scope.message_id":1,
+            "scope.attachment_id":1,"scope.destination_folder_token":1})
+            .build(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -3952,6 +3988,90 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
                 )
                 .build(),
         )
+        .await?;
+
+    credit_grants
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"transfer_origin.source_grant_id":1})
+                .options(IndexOptions::builder().sparse(true).build())
+                .build(),
+        )
+        .await?;
+    let transfers =
+        db.collection::<Document>(crate::models::billing_credit_transfer::COLLECTION_NAME);
+    transfers
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"actor_user_id":1,"idempotency_key":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"source_owner_id":1,"created_at":-1,"_id":-1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"destination_owner_id":1,"created_at":-1,"_id":-1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"status":1,"lease_until":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"funding_link_id":1,"created_at":-1})
+                .build(),
+        ])
+        .await?;
+
+    db.collection::<Document>(crate::models::billing_transferred_purchase_lot::COLLECTION_NAME)
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"owner_id":1,"expires_at":1,"_id":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"source_owner_id":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"dest_lago_txn_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            IndexModel::builder().keys(doc! {"transfer_id":1}).build(),
+            IndexModel::builder()
+                .keys(doc! {"expiry_blocked_at":1})
+                .build(),
+        ])
+        .await?;
+
+    db.collection::<Document>(crate::models::billing_funding_link::COLLECTION_NAME)
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"org_id":1,"updated_at":-1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"org_id":1})
+                .options(
+                    IndexOptions::builder()
+                        .unique(true)
+                        .partial_filter_expression(doc! {"status":{"$in":["active","paused"]}})
+                        .build(),
+                )
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"org_id":1,"donor_user_id":1})
+                .options(
+                    IndexOptions::builder()
+                        .unique(true)
+                        .partial_filter_expression(
+                            doc! {"status":{"$in":["pending_org_approval","active","paused"]}},
+                        )
+                        .build(),
+                )
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"donor_user_id":1,"updated_at":-1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"status":1,"last_attempt_at":1})
+                .build(),
+        ])
         .await?;
 
     // ── credit_schedules / credit_schedule_periods ──

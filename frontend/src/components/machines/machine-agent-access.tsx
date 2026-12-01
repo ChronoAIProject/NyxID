@@ -39,43 +39,42 @@ import {
   SelectItem,
   SelectValue,
 } from "@/components/ui/select";
+import { NewAgentDialog } from "@/components/assistant/nyxbot-agent-forms";
 import { ErrorBanner } from "@/components/shared/error-banner";
 
 const membershipSchema = z.object({ assigned: z.boolean() });
 
-export function RemoteMachineAgentAccess({
-  node,
+export function MachineAgentAccess({
+  owner,
   machineId,
+  preferredAgentId,
 }: {
-  readonly node?: NodeInfo;
+  readonly preferredAgentId?: string;
+  readonly owner?: NodeInfo["owner"];
   readonly machineId: string;
 }) {
   useUiTranslation();
   const agents = useNyxBotAgents();
   const userId = useAuthStore((s) => s.user?.id);
+  const [creating, setCreating] = useState(false);
   const [agentId, setAgentId] = useState<string>();
   const guard = useGroupedDraftGuard();
   const options =
     agents.data?.agents.filter(
       (agent) =>
         agent.status !== "destroyed" &&
-        agent.owner_kind !== "org" &&
-        (!agent.owner_id || agent.owner_id === userId),
+        !agent.share_role &&
+        (agent.owner_kind === "org"
+          ? owner?.kind === "org" && agent.owner_id === owner.id
+          : !agent.owner_id || agent.owner_id === userId),
     ) ?? [];
-  const selected = options.find((agent) => agent.id === agentId);
+  const selected = agentId
+    ? options.find((agent) => agent.id === agentId)
+    : options.find((agent) => agent.id === preferredAgentId) ??
+      options.find((agent) => agent.kind === "nyxbot");
   return (
     <GroupedDraftOwnerContext value="machine-access">
-      <div className="space-y-6 px-4 py-3">
-        {node ? (
-          <OwnerConfirmation node={node} />
-        ) : (
-          <GroupedList
-            title={translateUi("Owner confirmation")}
-            footer={translateUi("Confirmation settings will be available when the Node record can be loaded.")}
-          >
-            <GroupedRow title={translateUi("Node record unavailable")} />
-          </GroupedList>
-        )}
+      <div className="space-y-6">
         {agents.error ? (
           <GroupedList footer={<ErrorBanner
             message={translateUi("Agent assignments could not be loaded.")}
@@ -88,10 +87,7 @@ export function RemoteMachineAgentAccess({
             <GroupedList
               title={translateUi("Agent access")}
               footer={
-                <>{translateUi("NyxBot and specialist access uses the existing Agent assignment policy. It remains bound to an owner turn; guests cannot use this machine. A grant does not bypass a paused runtime or funding requirement.")}{!options.length && (
-                    <p>{translateUi("No eligible personal agents are available.")}</p>
-                  )}
-                </>
+                translateUi("In your chat with the selected agent, ask it to use this machine by name. Review its workspace and allowed tools below.")
               }
             >
               <GroupedRow
@@ -113,14 +109,27 @@ export function RemoteMachineAgentAccess({
                     <SelectContent>
                       {options.map((agent) => (
                         <SelectItem key={agent.id} value={agent.id}>
-                          {agent.display_name ?? agent.name}
+                          {agent.display_name ?? agent.name}{agent.kind === "nyxbot" || agent.machines?.includes(machineId) ? ` · ${translateUi("Assigned")}` : ""}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 }
               />
+              {!options.some((agent) => agent.kind !== "nyxbot") && (
+                (agents.data?.agents ?? []).some(agent => agent.kind === "specialist" && agent.status !== "destroyed") ? (
+                  <GroupedRow title={translateUi("No eligible specialists for this machine")} description={translateUi("Only specialists you maintain with a compatible owner can be assigned here.")} />
+                ) : <GroupedRow asChild interactive>
+                  <button type="button" onClick={() => setCreating(true)}>{translateUi("Create a specialist")}</button>
+                </GroupedRow>
+              )}
             </GroupedList>
+            {creating && (
+              <NewAgentDialog onClose={() => setCreating(false)} onCreated={(agent) => {
+                setCreating(false);
+                setAgentId(agent.id);
+              }} />
+            )}
             {selected ? (
               <AgentAssignment
                 key={`${userId}:${machineId}:${selected.id}`}
@@ -135,30 +144,6 @@ export function RemoteMachineAgentAccess({
   );
 }
 
-function OwnerConfirmation({ node }: { readonly node: NodeInfo }) {
-  useUiTranslation();
-  return (
-    <GroupedList
-      title={translateUi("Owner confirmation")}
-      aria-label={translateUi("Remote machine owner confirmation")}
-      footer={translateUi("Read from the current Node record. This hosted machine detail view does not save confirmation settings; applicable Assistant confirmation rules still apply to each operation.")}
-    >
-      <GroupedRow
-        title={translateUi("Owner confirmation policy")}
-        accessory={
-          node.machine_confirm === "changes"
-            ? "Confirm changes"
-            : node.machine_confirm === "all"
-              ? "Confirm every operation"
-              : node.machine_confirm === "none"
-                ? "No machine-specific confirmation"
-                : "Not reported"
-        }
-      />
-    </GroupedList>
-  );
-}
-
 function AgentAssignment({
   agent,
   machineId,
@@ -168,7 +153,7 @@ function AgentAssignment({
 }) {
   useUiTranslation();
   const mutation = useSetNyxBotAgentGrants();
-  const query = useMachineAccess(agent.id);
+  const query = useMachineAccess(agent.id, agent.can_maintain !== false);
   const assigned = agent.machines?.includes(machineId) ?? false;
   const form = useAppForm<z.infer<typeof membershipSchema>>({
     resolver: zodResolver(membershipSchema),
@@ -253,18 +238,19 @@ function AgentAssignment({
                 <Label>
                   <Switch
                     className="order-last shrink-0"
+                    disabled={agent.can_maintain === false}
                     checked={form.watch("assigned")}
                     onCheckedChange={(value) =>
                       form.setValue("assigned", value === true)
                     }
                   />
-                  <span className="min-w-0 flex-1">{translateUi("Assign this machine to ")}{agent.display_name ?? agent.name}
+                  <span className="min-w-0 flex-1">{translateUi("Assign this machine to {{name}}", { name: agent.display_name ?? agent.name })}
                   </span>
                 </Label>
               </GroupedRow>
             </GroupedList>
             <GroupedFormActions
-          changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "assigned", label: "Machine membership" }])}
+          changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "assigned", label: translateUi("Machine membership") }])}
               label={translateUi("machine membership")}
               dirty={form.formState.isDirty}
               pending={mutation.isPending}
@@ -278,16 +264,23 @@ function AgentAssignment({
             />
           </form>
         )}
-        {query.error ? (
+        {agent.can_maintain !== false && query.error ? (
           <ErrorBanner
             message={translateUi("Could not load the current capability revision.")}
             onRetry={() => void query.refetch()}
           />
+        ) : null}
+        {agent.can_maintain === false ? (
+          <GroupedList title={translateUi("Capabilities")}><GroupedRow title={translateUi("Detailed workspace separation and per-machine capability settings are visible only to maintainers.")} /></GroupedList>
         ) : assignment ? (
-          <HostedCapabilities
-            key={`${agent.id}:${assignment.revision}`}
+          <AgentCapabilities
+            key={agent.id}
+            agent={agent}
             agentId={agent.id}
             machine={assignment}
+            unavailable={Boolean(query.error)}
+            refreshing={query.isFetching}
+            onRefresh={() => void query.refetch()}
             onSaveError={() => {
               setCapabilitySaveFailed(true);
             }}
@@ -295,32 +288,41 @@ function AgentAssignment({
               setCapabilitySaveFailed(false);
             }}
           />
-        ) : (
+        ) : !query.error ? (
           <GroupedList title={translateUi("Capabilities")}>
-            <GroupedRow title={translateUi("Capabilities are not yet available from this Node.")} />
+            <GroupedRow role={query.isPending ? "status" : undefined} title={translateUi(query.isPending ? "Loading capabilities…" : "Capabilities are not yet available from this machine.")} />
           </GroupedList>
-        )}
+        ) : null}
         <GroupedFormBar />
       </div>
     </GroupedFormScope>
   );
 }
 
-function HostedCapabilities({
+function AgentCapabilities({
   agentId,
   machine,
+  agent,
+  unavailable,
+  refreshing,
+  onRefresh,
   onSaveError,
   onSaveSuccess,
 }: {
   readonly agentId: string;
   readonly machine: MachineAccess;
+  readonly agent: AssistantAgent;
+  readonly unavailable?: boolean;
+  readonly refreshing?: boolean;
+  readonly onRefresh?: () => void;
   readonly onSaveError?: () => void;
   readonly onSaveSuccess?: () => void;
 }) {
   useUiTranslation();
   const enabled = useFeature(FEATURE_FLAG.MACHINE_CAPABILITIES);
+  const contextsEnabled = useFeature(FEATURE_FLAG.MACHINE_CONTEXTS);
   return (
-    <section aria-label={translateUi("Hosted agent capabilities")} className="space-y-3">
+    <section aria-label={translateUi("Machine capabilities")} className="space-y-3">
       <GroupedList
         title={translateUi("Capability policy")}
         footer={
@@ -340,7 +342,12 @@ function HostedCapabilities({
       <MachineCapabilityForm
         machine={machine}
         agentId={agentId}
-        disabled={!enabled}
+        capabilityEditing={enabled}
+        agent={agent}
+        unavailable={unavailable}
+        refreshing={refreshing}
+        onRefresh={onRefresh}
+        contextEnabled={contextsEnabled}
         onSaveError={onSaveError}
         onSaveSuccess={onSaveSuccess}
       />
