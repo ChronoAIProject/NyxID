@@ -22,7 +22,7 @@ describe("channel catalog presentation", () => {
       },
     });
     expect(view.fields[0]!.hint).toBe("Copy this from the developer console.");
-    expect(view.setupNote?.text).toBe("Grant permissions. Enable events.");
+    expect(view.setupNote?.steps).toEqual(["Grant permissions.", "Enable events."]);
     expect(platformView(base).fields[0]!.hint).toBeNull();
   });
   it("does not submit credentials hidden after switching platform", () => {
@@ -51,7 +51,7 @@ describe("Aurinko email setup", () => {
   it("uses account-token onboarding without an OAuth launch", () => {
     expect(platforms.aurinko!.managedFlow).toBeUndefined();
     expect(platforms.aurinko!.label).toBe("Aurinko Email");
-    expect(platforms.aurinko!.setupNote?.text).toContain("stored separately");
+    expect(platforms.aurinko!.setupNote?.steps[0]).toContain("stored separately");
     expect(editableChannelFields(platforms.aurinko!).map((field) => field.name)).toEqual(["bot_token", "app_secret"]);
   });
   it("sends only the selected platform credentials and owner", () => {

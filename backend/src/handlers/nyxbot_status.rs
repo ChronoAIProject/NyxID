@@ -565,7 +565,12 @@ async fn check_delivery(state: &AppState, row: &NyxbotChannel) -> AppResult<()> 
         if let Some(intake) = intake.get(&row.channel_bot_id) {
             if let Some(code) = intake.code {
                 // Connection outages are stored independently of delivery results.
-                if code == crate::services::channel_bot_health::discord::NATIVE_CONNECTION_DOWN {
+                if matches!(
+                    code,
+                    crate::services::channel_bot_health::discord::NATIVE_CONNECTION_DOWN
+                        | crate::services::channel_bot_health::discord::NATIVE_INTENTS_REQUIRED
+                        | crate::services::channel_bot_health::discord::MESSAGE_CONTENT_REQUIRED
+                ) {
                     return native_status;
                 }
                 let mut filter = doc! {"_id":&row.id,"status":"active","transport":&row.transport,"binding_id":&row.binding_id};

@@ -4,6 +4,28 @@ use super::*;
 
 pub(super) const RETRY_MINUTES: i64 = 10;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryCaller {
+    FirstPartyHuman,
+    Assistant,
+}
+impl RetryCaller {
+    fn trigger(self) -> &'static str {
+        match self {
+            Self::FirstPartyHuman => "owner",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+pub(super) fn retry_allowed(row: &NyxbotChannel) -> bool {
+    row.platform == "discord"
+        && row.status == "active"
+        && row.transport == "direct"
+        && (!row.owner_sender_ids.is_empty()
+            || crate::services::nyxbot_gateway_source::intent_retry_exception(row))
+}
+
 pub(super) fn fallback_reason(row: &NyxbotChannel) -> Option<String> {
     if row.platform != "discord" || row.transport != "direct" {
         return None;
@@ -14,6 +36,9 @@ pub(super) fn fallback_reason(row: &NyxbotChannel) -> Option<String> {
         "relay_ready" | "relay_draining" | "gateway_native_draining"
     ) {
         return None;
+    }
+    if code == crate::services::nyxbot_gateway_source::DISCORD_MESSAGE_CONTENT_REQUIRED {
+        return Some(crate::services::channel_bot_health::discord::MESSAGE_CONTENT_GUIDANCE.into());
     }
     let status = "NyxID relay selected; check channel health for delivery status.";
     Some(format!(
@@ -51,10 +76,17 @@ pub async fn retry_channel(
     crate::handlers::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
-    Ok(Json(Box::pin(retry(&state, &owner, &id)).await?))
+    Ok(Json(
+        Box::pin(retry(&state, &owner, &id, RetryCaller::FirstPartyHuman)).await?,
+    ))
 }
 
-pub(crate) async fn retry(state: &AppState, owner: &str, id: &str) -> AppResult<Value> {
+pub(crate) async fn retry(
+    state: &AppState,
+    owner: &str,
+    id: &str,
+    caller: RetryCaller,
+) -> AppResult<Value> {
     let row = load_channel(state, owner, id).await?;
     if row.org_specialist.is_some() {
         crate::services::assistant_team_service::maintained_agent(
@@ -69,7 +101,10 @@ pub(crate) async fn retry(state: &AppState, owner: &str, id: &str) -> AppResult<
     if row.platform != "discord" || row.status != "active" || row.transport != "direct" {
         return Err(refused("native_gateway_retry_not_available"));
     }
-    if row.owner_sender_ids.is_empty() {
+    let owner_unverified_exception = row.owner_sender_ids.is_empty()
+        && caller == RetryCaller::FirstPartyHuman
+        && crate::services::nyxbot_gateway_source::intent_retry_exception(&row);
+    if row.owner_sender_ids.is_empty() && !owner_unverified_exception {
         return Err(refused("owner_verification_required"));
     }
     transport::ready_to_swap(state, &row, true)
@@ -88,6 +123,12 @@ pub(crate) async fn retry(state: &AppState, owner: &str, id: &str) -> AppResult<
     let mut claim = doc! {"_id":&row.id,"user_id":&row.user_id,"status":"active","transport":"direct",
     "route_api_key_id":&row.route_api_key_id,"gateway_attempted_at":row.gateway_attempted_at.map(bson::DateTime::from_chrono),
     "pending_agent_api_key_id":null,"pending_route_api_key_id":null};
+    if owner_unverified_exception {
+        claim.insert(
+            "gateway_native_activation",
+            crate::services::nyxbot_gateway_source::DISCORD_MESSAGE_CONTENT_REQUIRED,
+        );
+    }
     let update = doc! {"$set":{"gateway_attempted_at":bson::DateTime::from_chrono(now),"gateway_native_activation_detail":bson::Bson::Null,"gateway_native_activation_operation":bson::Bson::Null}};
     let result = if row.org_specialist.is_some() {
         let context = (&state.db, &row, owner, &claim, &update);
@@ -127,7 +168,7 @@ pub(crate) async fn retry(state: &AppState, owner: &str, id: &str) -> AppResult<
     }
     let current = load_channel(state, owner, id).await?;
     let details = gateway_diagnostic_audit(
-        json!({"channel_agent_id":id,"platform":row.platform,
+        json!({"channel_agent_id":id,"platform":row.platform,"owner_unverified_exception":owner_unverified_exception,"trigger":caller.trigger(),
         "moved_to_gateway":outcome.is_ok(),"error_code":outcome.err()}),
         &current,
     );

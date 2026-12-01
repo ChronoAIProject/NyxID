@@ -139,6 +139,7 @@ export interface UpdateChannelBotRequest {
 export type XChannelEvent = "dm" | "chat" | "mentions" | "replies" | "posts";
 
 export interface CreateChannelBotResponse {
+  readonly setup_checks?: readonly { readonly code: "discord_message_content_intent"; readonly state: "enabled" | "missing" | "unknown" }[];
   readonly credential_source?: "user" | "platform" | "connection" | "telegram_manager";
   readonly webhook_ingestion?: boolean;
   readonly connection_id?: string | null;

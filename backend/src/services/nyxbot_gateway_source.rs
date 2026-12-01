@@ -14,6 +14,69 @@ use serde_json::{Value, json};
 
 pub const READINESS: &str = "nyxbot:native-gateway-v1";
 pub const DISCORD_INTENTS: u64 = 37_377;
+pub const DISCORD_MESSAGE_CONTENT_REQUIRED: &str = "discord_message_content_intent_required";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntentCheck {
+    Enabled,
+    Missing,
+}
+
+/// The application flags are transient evidence only. Neither flags nor the
+/// credential leave this bounded Discord read.
+pub(crate) async fn discord_application_intent(
+    base: &str,
+    token: &str,
+    bot_id: &str,
+) -> AppResult<IntentCheck> {
+    let app = discord_read_at(base, token, "/applications/@me").await?;
+    let identity_matches = match app.get("bot").filter(|bot| !bot.is_null()) {
+        Some(bot) => {
+            bot["id"].as_str() == Some(bot_id) && bot.get("bot").is_none_or(|value| value == true)
+        }
+        None => app["id"].as_str() == Some(bot_id),
+    };
+    let flags = app["flags"]
+        .as_u64()
+        .filter(|_| identity_matches)
+        .ok_or(AppError::OAuthAuthorityUnavailable)?;
+    Ok(if flags & ((1 << 18) | (1 << 19)) != 0 {
+        IntentCheck::Enabled
+    } else {
+        IntentCheck::Missing
+    })
+}
+
+/// The only unverified-owner recovery exception, shared by human retry and
+/// the server sweep. It grants no sender or execution authority.
+const INTENT_RETRY_FIELDS: [(&str, &str); 4] = [
+    ("platform", "discord"),
+    ("status", "active"),
+    ("transport", "direct"),
+    (
+        "gateway_native_activation",
+        DISCORD_MESSAGE_CONTENT_REQUIRED,
+    ),
+];
+
+pub(crate) fn intent_retry_exception(row: &NyxbotChannel) -> bool {
+    [
+        row.platform.as_str(),
+        row.status.as_str(),
+        row.transport.as_str(),
+        row.gateway_native_activation.as_deref().unwrap_or_default(),
+    ]
+    .into_iter()
+    .zip(INTENT_RETRY_FIELDS)
+    .all(|(actual, (_, expected))| actual == expected)
+}
+
+pub(crate) fn intent_retry_filter() -> bson::Document {
+    INTENT_RETRY_FIELDS
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), bson::Bson::from(value)))
+        .collect()
+}
 pub fn verified_bot_id(source: Option<&GatewaySource>) -> Option<&str> {
     match source {
         Some(GatewaySource::Discord { bot_id }) => Some(bot_id),
@@ -120,6 +183,13 @@ pub async fn select(
     {
         return Err(AppError::Forbidden("gateway_bot_identity_mismatch".into()));
     }
+    if discord_application_intent(&discord_base(bot), &token, &bot.platform_bot_id).await?
+        == IntentCheck::Missing
+    {
+        return Err(AppError::ValidationError(
+            DISCORD_MESSAGE_CONTENT_REQUIRED.into(),
+        ));
+    }
     Ok(Some(GatewaySource::Discord {
         bot_id: bot.platform_bot_id.clone(),
     }))
@@ -128,6 +198,9 @@ pub async fn select(
 pub(crate) fn selection_error_code(error: AppError) -> &'static str {
     if matches!(error, AppError::Conflict(ref code) if code == "gateway_native_draining") {
         "gateway_native_draining"
+    } else if matches!(error, AppError::ValidationError(ref code) if code == DISCORD_MESSAGE_CONTENT_REQUIRED)
+    {
+        DISCORD_MESSAGE_CONTENT_REQUIRED
     } else {
         "gateway_native_unavailable"
     }
@@ -270,15 +343,18 @@ pub(crate) static TEST_DISCORD_BASES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, String>>,
 > = std::sync::LazyLock::new(Default::default);
 pub(crate) async fn discord_read(bot: &ChannelBot, token: &str, path: &str) -> AppResult<Value> {
+    discord_read_at(&discord_base(bot), token, path).await
+}
+fn discord_base(bot: &ChannelBot) -> String {
     let _ = bot;
     #[cfg(test)]
     {
         let base = TEST_DISCORD_BASES.lock().unwrap().get(&bot.id).cloned();
         if let Some(base) = base {
-            return discord_read_at(&base, token, path).await;
+            return base;
         }
     }
-    discord_read_at("https://discord.com/api/v10", token, path).await
+    "https://discord.com/api/v10".into()
 }
 async fn discord_read_at(base: &str, token: &str, path: &str) -> AppResult<Value> {
     let request = gateway::GATEWAY_HTTP_CLIENT
@@ -587,8 +663,65 @@ fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
 /// retry remains inconclusive, while a null or already-due retry makes a
 /// not-ready report conclusive. Stale projections are authoritative down
 /// evidence even when CMA masks the booleans.
-fn discord_connection_state(connection: &Value) -> Option<(DateTime<Utc>, bool)> {
-    if connection["scope"] != "serving_instance" || connection["lease"] != "acquired" {
+pub(crate) fn terminal_discord_failure(code: &str) -> Option<&'static str> {
+    [
+        "disallowed_intents",
+        "invalid_intents",
+        "missing_message_content_intent",
+        "authentication_failed",
+        "discovery_unauthorized",
+        "bot_identity_mismatch",
+        "sharding_required",
+        "sharding_unsupported",
+        "unsupported_version",
+        "invalid_configuration",
+        "hello_timeout",
+        "hello_invalid",
+        "protocol",
+    ]
+    .into_iter()
+    .find(|allowed| *allowed == code)
+}
+
+pub(crate) fn discord_intents_failure(code: &str) -> bool {
+    matches!(
+        code,
+        "disallowed_intents" | "invalid_intents" | "missing_message_content_intent"
+    )
+}
+
+fn discord_connection_state(
+    connection: &Value,
+) -> Option<(DateTime<Utc>, bool, Option<&'static str>)> {
+    if connection["scope"] != "serving_instance" {
+        return None;
+    }
+    let terminal = connection["last_failure_code"]
+        .as_str()
+        .and_then(terminal_discord_failure);
+    if let Some(code) = terminal
+        && connection["outcome"] == "blocked"
+        && connection["stale"] == false
+        && connection.get("retry_at").is_some_and(Value::is_null)
+        && ["connected", "authenticated", "ready"]
+            .iter()
+            .all(|key| connection[*key] == false)
+        && (matches!(
+            connection["lease"].as_str(),
+            Some("acquired" | "released" | "lost")
+        ) || (connection["lease"] == "unknown"
+            && matches!(
+                code,
+                "discovery_unauthorized"
+                    | "bot_identity_mismatch"
+                    | "sharding_unsupported"
+                    | "invalid_configuration"
+                    | "protocol"
+            )))
+    {
+        return Some((timestamp(&connection["observed_at"])?, true, Some(code)));
+    }
+    if connection["lease"] != "acquired" {
         return None;
     }
     let observed_at = timestamp(&connection["observed_at"])?;
@@ -607,17 +740,17 @@ fn discord_connection_state(connection: &Value) -> Option<(DateTime<Utc>, bool)>
         }) {
             return None;
         }
-        return Some((observed_at, true));
+        return Some((observed_at, true, None));
     }
     let connected = connection["connected"].as_bool()?;
     let authenticated = connection["authenticated"].as_bool()?;
     let ready = connection["ready"].as_bool()?;
     if connected && authenticated && ready {
-        return Some((observed_at, false));
+        return Some((observed_at, false, None));
     }
     match retry_at {
-        None => Some((observed_at, true)),
-        Some(retry_at) if retry_at <= observed_at => Some((observed_at, true)),
+        None => Some((observed_at, true, None)),
+        Some(retry_at) if retry_at <= observed_at => Some((observed_at, true, None)),
         Some(_) => None,
     }
 }
@@ -658,7 +791,7 @@ pub(crate) async fn record_discord_connection(
     if !ready(row) || !response_matches_discord_identity(row, body, bot_id) {
         return Ok(());
     }
-    let Some((observed_at, down)) =
+    let Some((observed_at, down, failure_code)) =
         discord_connection_state(&body["native_discord_activation"]["connection"])
     else {
         return Ok(());
@@ -669,6 +802,7 @@ pub(crate) async fn record_discord_connection(
         bot_id: bot_id.clone(),
         observed_at,
         down,
+        failure_code: failure_code.map(str::to_owned),
     };
     let observed_at = bson::DateTime::from_chrono(observed_at);
     let mut newer = vec![
@@ -725,14 +859,8 @@ pub(crate) async fn record_discord_connection(
             && bot.platform_bot_id == *bot_id
             && bot.user_id == row.bot_owner_id.as_ref().unwrap_or(&row.user_id).as_str()
         {
-            let intake = super::channel_bot_health::discord::Intake {
-                receiving_side: "native_gateway",
-                state: "connection_down".into(),
-                code: Some(super::channel_bot_health::discord::NATIVE_CONNECTION_DOWN),
-                block_reason: None,
-                handed_over_at: None,
-                last_inbound_at: None,
-            };
+            let intake =
+                super::channel_bot_health::discord::connection_down_intake(Some(row), &observation);
             let recommendation = super::channel_bot_health::discord::advice(&intake)
                 .expect("native connection down recommendation");
             super::channel_bot_health::notify_failure(db, &bot, &recommendation);
@@ -946,7 +1074,7 @@ mod tests {
         ];
         for (connection, expected) in cases {
             assert_eq!(
-                discord_connection_state(&connection).map(|(_, down)| down),
+                discord_connection_state(&connection).map(|(_, down, _)| down),
                 expected,
                 "{connection}"
             );
@@ -1063,5 +1191,177 @@ mod tests {
         row.transport = "gateway".into();
         row.gateway_native_phase = Some("preparing".into());
         assert!(!ready(&row));
+    }
+}
+
+#[cfg(test)]
+mod issue3176_tests {
+    use super::*;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    #[tokio::test]
+    async fn ac2_application_intent_exact_flags_identity_and_unavailable_shapes() {
+        for (body, expected) in [
+            (
+                json!({"id":"app","bot":{"id":"100","bot":true},"flags":1<<18}),
+                Some(IntentCheck::Enabled),
+            ),
+            (
+                json!({"id":"app","bot":{"id":"100","bot":true},"flags":1<<19}),
+                Some(IntentCheck::Enabled),
+            ),
+            (
+                json!({"id":"100","flags":1<<19}),
+                Some(IntentCheck::Enabled),
+            ),
+            (
+                json!({"id":"100","bot":null,"flags":1<<19}),
+                Some(IntentCheck::Enabled),
+            ),
+            (
+                json!({"bot":{"id":"100"},"flags":0}),
+                Some(IntentCheck::Missing),
+            ),
+            (json!({"bot":{"id":"999","bot":true},"flags":1<<19}), None),
+            (
+                json!({"id":"100","bot":{"id":"100","bot":false},"flags":1<<19}),
+                None,
+            ),
+            (json!({"id":"999","flags":1<<19}), None),
+            (json!({"id":"100"}), None),
+            (json!({"id":"100","flags":null}), None),
+            (json!({"id":"100","flags":"524288"}), None),
+            (json!({"id":"100","flags":-1}), None),
+            (json!({"id":"100","flags":1.5}), None),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/applications/@me"))
+                .and(header("authorization", "Bot fixture-secret"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(
+                discord_application_intent(&server.uri(), "fixture-secret", "100")
+                    .await
+                    .ok(),
+                expected,
+                "{body}"
+            );
+            let requests = server.received_requests().await.unwrap();
+            assert!(!requests[0].url.as_str().contains("fixture-secret"));
+            assert!(requests[0].body.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn ac2_application_intent_http_size_redirect_and_timeout_fail_closed() {
+        for response in [
+            ResponseTemplate::new(401),
+            ResponseTemplate::new(500),
+            ResponseTemplate::new(302).insert_header("location", "https://invalid.example/"),
+            ResponseTemplate::new(200).set_body_string("x".repeat(256 * 1024 + 1)),
+            ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(11)),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(path("/applications/@me"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = discord_application_intent(&server.uri(), "fixture-secret", "100")
+                .await
+                .unwrap_err();
+            assert_eq!(selection_error_code(error), "gateway_native_unavailable");
+        }
+        assert_eq!(
+            selection_error_code(AppError::ValidationError(
+                DISCORD_MESSAGE_CONTENT_REQUIRED.into()
+            )),
+            DISCORD_MESSAGE_CONTENT_REQUIRED
+        );
+    }
+
+    fn blocked(code: &str, lease: &str) -> Value {
+        json!({"scope":"serving_instance","outcome":"blocked","observed_at":"2026-12-01T01:00:00Z",
+            "lease":lease,"stale":false,"retry_at":null,"connected":false,"authenticated":false,"ready":false,"last_failure_code":code})
+    }
+
+    #[test]
+    fn ac4_ac5_terminal_parser_closed_allowlists_and_exact_negative_shapes() {
+        let codes = [
+            "disallowed_intents",
+            "invalid_intents",
+            "missing_message_content_intent",
+            "authentication_failed",
+            "discovery_unauthorized",
+            "bot_identity_mismatch",
+            "sharding_required",
+            "sharding_unsupported",
+            "unsupported_version",
+            "invalid_configuration",
+            "hello_timeout",
+            "hello_invalid",
+            "protocol",
+        ];
+        for code in codes {
+            for lease in ["acquired", "released", "lost", "unknown", "contended"] {
+                let result = discord_connection_state(&blocked(code, lease));
+                let allowed = matches!(lease, "acquired" | "released" | "lost")
+                    || lease == "unknown"
+                        && matches!(
+                            code,
+                            "discovery_unauthorized"
+                                | "bot_identity_mismatch"
+                                | "sharding_unsupported"
+                                | "invalid_configuration"
+                                | "protocol"
+                        );
+                assert_eq!(
+                    result.map(|(_, down, saved)| (down, saved)),
+                    allowed.then_some((true, Some(code))),
+                    "{code} {lease}"
+                );
+            }
+        }
+        for (key, value) in [
+            ("scope", json!("other_instance")),
+            ("outcome", json!("retrying")),
+            ("stale", json!(true)),
+            ("retry_at", json!("2026-12-01T02:00:00Z")),
+            ("connected", json!(true)),
+            ("authenticated", json!(true)),
+            ("ready", json!(true)),
+            ("last_failure_code", json!("new_unknown_code")),
+        ] {
+            let mut report = blocked("disallowed_intents", "released");
+            report[key] = value;
+            assert!(discord_connection_state(&report).is_none(), "{key}");
+        }
+        for key in [
+            "scope",
+            "outcome",
+            "stale",
+            "retry_at",
+            "connected",
+            "authenticated",
+            "ready",
+            "last_failure_code",
+            "observed_at",
+        ] {
+            let mut report = blocked("disallowed_intents", "released");
+            report.as_object_mut().unwrap().remove(key);
+            assert!(discord_connection_state(&report).is_none(), "missing {key}");
+        }
+        let mut legacy = blocked("new_unknown_code", "acquired");
+        legacy.as_object_mut().unwrap().remove("outcome");
+        assert_eq!(
+            discord_connection_state(&legacy).map(|(_, down, code)| (down, code)),
+            Some((true, None))
+        );
     }
 }

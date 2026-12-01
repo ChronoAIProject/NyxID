@@ -1028,6 +1028,8 @@
   "Tracking ended. CMA may still be running.": "跟踪已结束。CMA 可能仍在运行。",
   "Tracking progress": "正在跟踪进度",
   "Truncated": "截断",
+  "Turn on Message Content Intent, then choose Retry native gateway now in channel settings.": "开启 Message Content Intent，然后在频道设置中选择“立即重试原生网关”。",
+  "Turn on Message Content Intent. Ask an administrator to restart native intake, or disconnect, wait at least three minutes, and link the bot again.": "开启 Message Content Intent。请管理员重启原生消息接收，或断开连接，等待至少三分钟后重新关联机器人。",
   "Turn outcome: {{code}}": "回复结果：{{code}}",
   "Turning off Secure browser also turns off Full computer control and Developer browser.": "关闭安全浏览器也会关闭完整计算机控制和开发者浏览器。",
   "Type a request in plain words. The menu on the right sets how often NyxBot asks before it acts.": "用自己的话输入请求。通过右侧菜单，选择 NyxBot 执行操作前何时向你确认。",

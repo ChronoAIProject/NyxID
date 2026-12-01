@@ -1145,7 +1145,16 @@ fn validate_platform_fields(
     Ok(())
 }
 
+fn discord_setup_warning(result: &Value) -> Option<&'static str> {
+    result["setup_checks"].as_array().is_some_and(|checks| checks.iter().any(|check|
+        check["code"] == "discord_message_content_intent" && check["state"] == "missing"))
+        .then_some("Warning: enable Message Content Intent in Discord Developer Portal > Bot > Privileged Gateway Intents before starting message intake.")
+}
+
 fn print_webhook_setup(result: &Value) {
+    if let Some(warning) = discord_setup_warning(result) {
+        eprintln!("{warning}");
+    }
     if let Some(url) = result["webhook_url"].as_str() {
         eprintln!("Callback URL: {url}");
     }
@@ -2884,5 +2893,24 @@ mod meta_delivery_tests {
             );
             server.verify().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod discord_setup_tests {
+    use super::*;
+    #[test]
+    fn ac9_cli_warns_only_for_missing_discord_message_content_check() {
+        for state in ["enabled", "missing", "unknown"] {
+            let value = serde_json::json!({"setup_checks":[{"code":"discord_message_content_intent","state":state}]});
+            assert_eq!(discord_setup_warning(&value).is_some(), state == "missing");
+        }
+        assert!(discord_setup_warning(&serde_json::json!({})).is_none());
+        assert!(
+            discord_setup_warning(
+                &serde_json::json!({"setup_checks":[{"code":"future_check","state":"missing"}]})
+            )
+            .is_none()
+        );
     }
 }

@@ -19,9 +19,14 @@ pub const RELAY_BLOCKED: &str = "discord_relay_blocked";
 pub const RELAY_UNCONFIRMED: &str = "discord_relay_unconfirmed";
 pub const NATIVE_UNCONFIRMED: &str = "discord_native_intake_unconfirmed";
 pub const NATIVE_CONNECTION_DOWN: &str = "discord_native_connection_down";
+pub const NATIVE_INTENTS_REQUIRED: &str = "discord_native_intents_required";
+pub use crate::services::nyxbot_gateway_source::DISCORD_MESSAGE_CONTENT_REQUIRED as MESSAGE_CONTENT_REQUIRED;
+pub const MESSAGE_CONTENT_GUIDANCE: &str = "Message Content Intent is off for this Discord bot, so NyxID did not start Agent Event Gateway message intake. In Discord Developer Portal > Bot > Privileged Gateway Intents, turn on Message Content Intent, then choose Retry native gateway now in the bot's NyxBot channel settings (available ten minutes after the last attempt).";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Intake {
+    #[serde(skip)]
+    pub org_specialist: bool,
     pub receiving_side: &'static str,
     pub state: String,
     pub code: Option<&'static str>,
@@ -30,11 +35,45 @@ pub struct Intake {
     pub last_inbound_at: Option<String>,
 }
 
-fn connection_down_intake(channel: Option<&NyxbotChannel>) -> Intake {
+pub(crate) fn connection_down_intake(
+    channel: Option<&NyxbotChannel>,
+    observation: &crate::models::nyxbot_channel::DiscordConnectionObservation,
+) -> Intake {
+    use crate::services::nyxbot_gateway_source::{
+        discord_intents_failure, terminal_discord_failure,
+    };
     let mut intake = native_intake(channel);
     intake.state = "connection_down".into();
-    intake.code = Some(NATIVE_CONNECTION_DOWN);
+    intake.block_reason = observation
+        .failure_code
+        .as_deref()
+        .and_then(terminal_discord_failure);
+    intake.code = Some(
+        if intake.block_reason.is_some_and(discord_intents_failure) {
+            NATIVE_INTENTS_REQUIRED
+        } else {
+            NATIVE_CONNECTION_DOWN
+        },
+    );
     intake
+}
+
+fn non_serving(state: &str) -> Option<&'static str> {
+    [
+        "capacity_exceeded",
+        "not_selected",
+        "provider_unavailable",
+        "admissions_paused",
+        "disabled",
+        "routing_required",
+        "creation_pending",
+    ]
+    .into_iter()
+    .find(|allowed| *allowed == state)
+}
+
+fn intent_refusal(channel: Option<&NyxbotChannel>) -> bool {
+    channel.is_some_and(crate::services::nyxbot_gateway_source::intent_retry_exception)
 }
 
 fn native_intake(channel: Option<&NyxbotChannel>) -> Intake {
@@ -47,7 +86,16 @@ fn native_intake(channel: Option<&NyxbotChannel>) -> Intake {
         i.last_inbound_at
             .filter(|at| i.handed_over_at.is_none_or(|handover| *at >= handover))
     });
+    let blocked = last
+        .is_none()
+        .then(|| {
+            channel
+                .and_then(|c| c.gateway_native_activation.as_deref())
+                .and_then(non_serving)
+        })
+        .flatten();
     Intake {
+        org_specialist: channel.is_some_and(|c| c.org_specialist.is_some()),
         receiving_side: "native_gateway",
         state: if last.is_some() {
             "event_observed"
@@ -56,7 +104,7 @@ fn native_intake(channel: Option<&NyxbotChannel>) -> Intake {
         }
         .into(),
         code: last.is_none().then_some(NATIVE_UNCONFIRMED),
-        block_reason: None,
+        block_reason: blocked,
         handed_over_at: evidence.and_then(|i| i.handed_over_at.map(|at| at.to_rfc3339())),
         last_inbound_at: last.map(|at| at.to_rfc3339()),
     }
@@ -79,7 +127,12 @@ pub(super) fn project(
                 })
         });
         if down {
-            return connection_down_intake(channel);
+            return connection_down_intake(
+                channel,
+                channel
+                    .and_then(|c| c.gateway_discord_connection.as_ref())
+                    .expect("checked observation"),
+            );
         }
         return native_intake(channel);
     }
@@ -90,6 +143,8 @@ pub(super) fn project(
         .map_or("unknown", |s| s.state.as_str());
     let code = if block.is_some() {
         Some(RELAY_BLOCKED)
+    } else if intent_refusal(channel) && !(state == "connected" && live_lease) {
+        Some(MESSAGE_CONTENT_REQUIRED)
     } else if state == "stopped" {
         Some(RELAY_STOPPED)
     } else if state != "connected" || !live_lease {
@@ -98,8 +153,14 @@ pub(super) fn project(
         None
     };
     Intake {
+        org_specialist: channel.is_some_and(|c| c.org_specialist.is_some()),
         receiving_side: "nyxid_relay",
-        state: state.into(),
+        state: if code == Some(MESSAGE_CONTENT_REQUIRED) {
+            "native_refused"
+        } else {
+            state
+        }
+        .into(),
         code,
         block_reason: block,
         handed_over_at: None,
@@ -213,21 +274,7 @@ pub async fn load(db: &Database, bots: &[ChannelBot]) -> AppResult<HashMap<Strin
         if !native(channel) && !relay_candidate(bot) {
             continue;
         }
-        if !native(channel) && !enabled.contains(&bot.user_id) {
-            result.insert(
-                bot.id.clone(),
-                Intake {
-                    receiving_side: "interactions_only",
-                    state: "not_enabled".into(),
-                    code: None,
-                    block_reason: None,
-                    handed_over_at: None,
-                    last_inbound_at: bot.diagnostics.last_inbound_at.map(|at| at.to_rfc3339()),
-                },
-            );
-            continue;
-        }
-        let block = if !ready {
+        let block = if enabled.contains(&bot.user_id) && !ready {
             Some("readiness_unavailable")
         } else if channel.is_some_and(|c| {
             c.pending_agent_api_key_id.is_some() || c.gateway_setup_release_id.is_some()
@@ -256,10 +303,37 @@ pub async fn load(db: &Database, bots: &[ChannelBot]) -> AppResult<HashMap<Strin
         } else {
             None
         };
+        if !native(channel)
+            && !enabled.contains(&bot.user_id)
+            && (!intent_refusal(channel) || block.is_none())
+        {
+            result.insert(
+                bot.id.clone(),
+                Intake {
+                    org_specialist: channel.is_some_and(|c| c.org_specialist.is_some()),
+                    receiving_side: "interactions_only",
+                    state: if intent_refusal(channel) {
+                        "native_refused"
+                    } else {
+                        "not_enabled"
+                    }
+                    .into(),
+                    code: intent_refusal(channel).then_some(MESSAGE_CONTENT_REQUIRED),
+                    block_reason: None,
+                    handed_over_at: None,
+                    last_inbound_at: bot.diagnostics.last_inbound_at.map(|at| at.to_rfc3339()),
+                },
+            );
+            continue;
+        }
         let lease = leases
             .iter()
             .any(|l| l.get_str("_id") == Ok(format!("discord-gateway:{}", bot.id).as_str()));
-        result.insert(bot.id.clone(), project(bot, channel, block, lease));
+        let mut intake = project(bot, channel, block, lease);
+        if !native(channel) && !enabled.contains(&bot.user_id) {
+            intake.receiving_side = "interactions_only";
+        }
+        result.insert(bot.id.clone(), intake);
     }
     Ok(result)
 }
@@ -310,7 +384,60 @@ fn release_block_reason(row: &Document) -> &'static str {
 }
 
 pub fn advice(intake: &Intake) -> Option<super::Recommendation> {
-    let (action, text) = match intake.code? {
+    let code = intake.code?;
+    if code == MESSAGE_CONTENT_REQUIRED {
+        return Some(super::advice(
+            "reconnect",
+            format!(
+                "{MESSAGE_CONTENT_GUIDANCE} {}",
+                if intake.receiving_side == "nyxid_relay" {
+                    "Until then this bot stays on NyxID's relay."
+                } else {
+                    "Until then this bot receives no ordinary messages."
+                }
+            ),
+        ));
+    }
+    if code == NATIVE_INTENTS_REQUIRED {
+        let recovery = if intake.org_specialist {
+            "an organization admin must disconnect the bot from its agent, wait at least three minutes, and link it again."
+        } else {
+            "disconnect the bot from its agent, wait at least three minutes, and link it again."
+        };
+        return Some(super::advice(
+            "reconnect",
+            format!(
+                "Discord closed the Agent Event Gateway connection because Message Content Intent is off for this bot. Turn it on in Discord Developer Portal > Bot > Privileged Gateway Intents. The gateway does not retry this connection by itself: ask an administrator to restart native intake for this bot, or {recovery}"
+            ),
+        ));
+    }
+    if code == NATIVE_UNCONFIRMED
+        && let Some(state) = intake.block_reason.and_then(non_serving)
+    {
+        return Some(super::advice(
+            "contact_admin",
+            format!(
+                "The Agent Event Gateway has not started intake for this bot (state: {state}). No message can arrive until it does. Ask an administrator to check the gateway's native Discord capacity and admission settings; NyxID has not switched this bot back to relay."
+            ),
+        ));
+    }
+    if code == NATIVE_CONNECTION_DOWN
+        && let Some(reason) = intake
+            .block_reason
+            .and_then(crate::services::nyxbot_gateway_source::terminal_discord_failure)
+    {
+        let mut generic = intake.clone();
+        generic.block_reason = None;
+        let mut recommendation = advice(&generic).expect("generic down advice");
+        recommendation
+            .text
+            .push_str(&format!(" Reported reason: {reason}."));
+        if matches!(reason, "authentication_failed" | "discovery_unauthorized") {
+            recommendation.text.push_str(" Replacing the token in NyxID does not update the gateway copy; an administrator must restart native intake, or the bot must be disconnected and linked again after at least three minutes.");
+        }
+        return Some(recommendation);
+    }
+    let (action, text) = match code {
         RELAY_BLOCKED if intake.block_reason == Some("readiness_unavailable") => (
             "contact_admin",
             "Discord relay is enabled, but fleet readiness is unavailable. An administrator must restore channel:discord-gateway readiness across the serving replicas before intake can resume.",
@@ -385,6 +512,8 @@ pub const INTAKE_CODES: &[&str] = &[
     RELAY_UNCONFIRMED,
     NATIVE_UNCONFIRMED,
     NATIVE_CONNECTION_DOWN,
+    NATIVE_INTENTS_REQUIRED,
+    MESSAGE_CONTENT_REQUIRED,
 ];
 
 pub fn is_intake_code(code: &str) -> bool {

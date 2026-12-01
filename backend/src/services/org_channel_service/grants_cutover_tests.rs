@@ -250,8 +250,13 @@ async fn cutover_adoption_is_admin_only_and_review_binds_grants_and_bot_set() {
         Err(AppError::Forbidden(_))
     ));
     assert!(matches!(
-        crate::handlers::nyxbot::gateway_retry::retry(&f.org.state, &f.org.admin, &f.channel.id)
-            .await,
+        crate::handlers::nyxbot::gateway_retry::retry(
+            &f.org.state,
+            &f.org.admin,
+            &f.channel.id,
+            crate::handlers::nyxbot::gateway_retry::RetryCaller::FirstPartyHuman
+        )
+        .await,
         Err(AppError::Forbidden(_))
     ));
     assert!(matches!(

@@ -453,6 +453,26 @@ impl PlatformAdapter for DiscordAdapter {
         "discord"
     }
 
+    async fn setup_checks(
+        &self,
+        token: &str,
+        bot_id: &str,
+    ) -> Vec<super::super::channel_platform::SetupCheck> {
+        use crate::services::nyxbot_gateway_source::{IntentCheck, discord_application_intent};
+        let state =
+            match discord_application_intent(&self.base_url, normalized_bot_token(token), bot_id)
+                .await
+            {
+                Ok(IntentCheck::Enabled) => "enabled",
+                Ok(IntentCheck::Missing) => "missing",
+                Err(_) => "unknown",
+            };
+        vec![super::super::channel_platform::SetupCheck {
+            code: "discord_message_content_intent",
+            state,
+        }]
+    }
+
     fn registration(&self) -> super::super::channel_platform::RegistrationDescriptor {
         use super::super::channel_registration::{
             BOT_TOKEN_FIELD, RegistrationDescriptor, RegistrationField,
@@ -464,7 +484,8 @@ impl PlatformAdapter for DiscordAdapter {
             required_suffix: " for Discord",
             setup_instructions: &[
                 "The Interactions Endpoint URL is optional and only needed for slash commands/components. For interactions, paste the Callback URL into Discord Developer Portal > General Information > Interactions Endpoint URL. Do not use the Webhooks / Event Webhooks page: Event Webhooks do not deliver ordinary bot chat messages.",
-                "When linked to NyxBot or a specialist, ordinary chat runs through NyxBot's Discord gateway when it is enabled for your account. Other relay bots need channel:discord-gateway enabled by your NyxID administrator. In Discord Developer Portal > Bot > Privileged Gateway Intents, enable Message Content Intent (approval is required for verified apps). NyxID requests Guilds, Guild Messages, Direct Messages and Message Content.",
+                "When linked to NyxBot or a specialist, ordinary chat runs through NyxBot's Discord gateway when it is enabled for your account. Other relay bots need channel:discord-gateway enabled by your NyxID administrator. NyxID requests Guilds, Guild Messages, Direct Messages and Message Content.",
+                "Required: in Discord Developer Portal > Bot > Privileged Gateway Intents, turn on Message Content Intent (approval is required for verified apps).",
                 "Install the app with the bot scope; add applications.commands only if you use interactions. Grant View Channels, Send Messages, Send Messages in Threads and Read Message History; grant Attach Files only for media replies. Private threads require bot membership. NyxID does not create slash commands.",
                 "Assign an agent in NyxID, then send a DM or @mention the bot in a server channel or thread. Group chats default to mentions; followed threads also need NyxID thread follow enabled. Check Health for Gateway connection or intent/token errors.",
             ],

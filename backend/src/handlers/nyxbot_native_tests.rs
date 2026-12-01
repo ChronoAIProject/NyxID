@@ -106,6 +106,14 @@ fn frames(wire: &str) -> Vec<Value> {
         .collect()
 }
 
+pub(super) async fn message_content_enabled(server: &wiremock::MockServer) {
+    use wiremock::{Mock, ResponseTemplate, matchers::path};
+    Mock::given(path("/applications/@me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100","flags":1<<19})))
+        .mount(server)
+        .await;
+}
+
 #[tokio::test]
 async fn native_response_replays_after_restart_with_cursor_and_current_binding() {
     let (state, calls, server) = setup("native_response_replay").await;
@@ -1040,6 +1048,7 @@ async fn activated_native_gateway_select_serves_overlap_and_rejects_unsupported(
         .unwrap()
         .insert(row.channel_bot_id.clone(), http.uri());
     let _guard = NativeDiscordFixtureGuard(row.channel_bot_id.clone());
+    message_content_enabled(&http).await;
     Mock::given(path("/users/@me"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100","bot":true})))
         .expect(1)
@@ -1059,7 +1068,24 @@ async fn activated_native_gateway_select_serves_overlap_and_rejects_unsupported(
         source::select(&state, &row, &bot).await,
         Err(AppError::SecurityReadinessUnavailable)
     ));
-    assert_eq!(http.received_requests().await.unwrap().len(), 1);
+    assert_eq!(
+        http.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/users/@me")
+            .count(),
+        1
+    );
+    assert_eq!(
+        http.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/applications/@me")
+            .count(),
+        1
+    );
     gateway.abort();
     upstream.abort();
 }
@@ -1085,6 +1111,7 @@ async fn native_enrollment_both_paths_gate_preparation_and_preserve_source_on_re
             .unwrap()
             .insert(row.channel_bot_id.clone(), http.uri());
         let _guard = NativeDiscordFixtureGuard(row.channel_bot_id.clone());
+        message_content_enabled(&http).await;
         Mock::given(path("/users/@me"))
             .and(header("authorization", "Bot test-discord-token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"100","bot":true})))

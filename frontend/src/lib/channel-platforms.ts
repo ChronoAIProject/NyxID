@@ -44,7 +44,7 @@ export function platformView(descriptor?: ChannelPlatformDescriptor, id = "") {
     detailFields: (descriptor?.registration.fields ?? []).filter((f) => !f.secret && f.storage !== "platform_bot_id")
       .map((f) => ({ name: f.name as keyof ChannelBotDetail, label: f.label })),
     setupNote: descriptor?.registration.setup_instructions.length ? {
-      title: "Setup instructions", text: descriptor.registration.setup_instructions.join(" "),
+      title: "Setup instructions", steps: descriptor.registration.setup_instructions,
     } : undefined,
     advancedLabel: "Advanced: use your own credentials",
     connectLabel: `Connect ${descriptor?.display_name ?? id} account`,

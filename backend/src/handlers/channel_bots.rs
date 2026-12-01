@@ -255,6 +255,8 @@ pub struct ChannelBotDetailResponse {
 
 #[derive(Serialize)]
 pub struct CreateChannelBotResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub setup_checks: Vec<crate::services::channel_platform::SetupCheck>,
     pub webhook_ingestion: bool,
     pub connection_id: Option<String>,
     pub credential_source: String,
@@ -880,6 +882,7 @@ impl CreateChannelBotResponse {
     ) -> AppResult<Self> {
         let (permission_setup_url, permission_setup_scopes) = lark_permission_payload(&bot);
         Ok(Self {
+            setup_checks: Vec::new(),
             webhook_ingestion: descriptor.webhook_ingestion
                 && (bot.credential_source != "connection" || bot.webhook_registered),
             connection_id: bot.connection_id.clone(),
@@ -1282,18 +1285,24 @@ pub(crate) async fn create_bot_with_link(
         })),
     );
 
+    let token = adapter.registration_token(&fields)?;
+    let setup_checks = adapter
+        .setup_checks(&token, &create_result.bot.platform_bot_id)
+        .await;
+    let mut response = CreateChannelBotResponse::from_bot(
+        create_result.bot,
+        descriptor,
+        webhook_url,
+        webhook_secret,
+    )?;
+    response.setup_checks = setup_checks;
     Ok((
         if create_result.reused {
             StatusCode::OK
         } else {
             StatusCode::CREATED
         },
-        Json(CreateChannelBotResponse::from_bot(
-            create_result.bot,
-            descriptor,
-            webhook_url,
-            webhook_secret,
-        )?),
+        Json(response),
     ))
 }
 

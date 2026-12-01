@@ -1028,6 +1028,8 @@
   "Tracking ended. CMA may still be running.": "Tracking ended. CMA may still be running.",
   "Tracking progress": "Tracking progress",
   "Truncated": "Truncated",
+  "Turn on Message Content Intent, then choose Retry native gateway now in channel settings.": "Turn on Message Content Intent, then choose Retry native gateway now in channel settings.",
+  "Turn on Message Content Intent. Ask an administrator to restart native intake, or disconnect, wait at least three minutes, and link the bot again.": "Turn on Message Content Intent. Ask an administrator to restart native intake, or disconnect, wait at least three minutes, and link the bot again.",
   "Turn outcome: {{code}}": "Turn outcome: {{code}}",
   "Turning off Secure browser also turns off Full computer control and Developer browser.": "Turning off Secure browser also turns off Full computer control and Developer browser.",
   "Type a request in plain words. The menu on the right sets how often NyxBot asks before it acts.": "Type a request in plain words. The menu on the right sets how often NyxBot asks before it acts.",

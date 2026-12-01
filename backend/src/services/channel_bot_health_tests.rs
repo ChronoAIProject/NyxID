@@ -630,6 +630,7 @@ fn org_guest_billing_advice_yields_to_real_faults_for_gateway_and_relay() {
                 8 => failure.failure_reason = Some(codes::NYXBOT_ORG_RESTORATION_PENDING),
                 _ => {
                     failure.discord_intake = Some(discord::Intake {
+                        org_specialist: false,
                         receiving_side: "relay",
                         state: "stopped".into(),
                         code: Some(discord::RELAY_STOPPED),
@@ -1060,4 +1061,306 @@ async fn discord_2945_native_outage_is_isolated_from_meta_health() {
         );
     }
     db.drop().await.unwrap();
+}
+
+fn ac3176_channel(bot: &ChannelBot) -> crate::models::nyxbot_channel::NyxbotChannel {
+    bson::from_document(doc! {
+        "_id":"channel", "user_id":&bot.user_id,"channel_bot_id":&bot.id,
+        "platform":"discord","bot_label":"Bot","transport":"gateway","status":"active",
+        "route_api_key_id":"route","binding_id":"binding","gateway_channel_id":"remote",
+        "gateway_native_phase":"ready","gateway_source":{"type":"discord","bot_id":"100"},
+        "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+    })
+    .unwrap()
+}
+
+#[test]
+fn ac5_ac6_native_terminal_and_non_serving_projection_precedence() {
+    use crate::models::nyxbot_channel::{DiscordConnectionObservation, GatewayIntake};
+    let bot = discord_bot();
+    let mut row = ac3176_channel(&bot);
+    for state in [
+        "capacity_exceeded",
+        "not_selected",
+        "provider_unavailable",
+        "admissions_paused",
+        "disabled",
+        "routing_required",
+        "creation_pending",
+        "selected",
+        "pending_discovery",
+        "unknown",
+    ] {
+        row.gateway_intake = None;
+        row.gateway_native_activation = Some(state.into());
+        let intake = discord::project(&bot, Some(&row), None, false);
+        let non_serving = !matches!(state, "selected" | "pending_discovery" | "unknown");
+        assert_eq!(intake.block_reason, non_serving.then_some(state));
+        assert_eq!(intake.code, Some(discord::NATIVE_UNCONFIRMED));
+        let advice = discord::advice(&intake).unwrap();
+        assert_eq!(advice.action, "contact_admin");
+        assert_eq!(advice.text.contains("No message can arrive"), non_serving);
+        row.gateway_intake = Some(GatewayIntake {
+            binding_id: "binding".into(),
+            handed_over_at: Some(Utc::now() - chrono::Duration::minutes(1)),
+            last_inbound_at: Some(Utc::now()),
+        });
+        assert_eq!(
+            discord::project(&bot, Some(&row), None, false).state,
+            "event_observed"
+        );
+    }
+    for code in [
+        "authentication_failed",
+        "discovery_unauthorized",
+        "bot_identity_mismatch",
+        "sharding_required",
+        "sharding_unsupported",
+        "unsupported_version",
+        "invalid_configuration",
+        "hello_timeout",
+        "hello_invalid",
+        "protocol",
+        "disallowed_intents",
+        "invalid_intents",
+        "missing_message_content_intent",
+    ] {
+        row.gateway_discord_connection = Some(DiscordConnectionObservation {
+            binding_id: "binding".into(),
+            gateway_channel_id: "remote".into(),
+            bot_id: "100".into(),
+            observed_at: Utc::now(),
+            down: true,
+            failure_code: Some(code.into()),
+        });
+        let intake = discord::project(&bot, Some(&row), None, false);
+        assert_eq!(intake.state, "connection_down");
+        assert_eq!(intake.block_reason, Some(code));
+        let intents = crate::services::nyxbot_gateway_source::discord_intents_failure(code);
+        assert_eq!(
+            intake.code,
+            Some(if intents {
+                discord::NATIVE_INTENTS_REQUIRED
+            } else {
+                discord::NATIVE_CONNECTION_DOWN
+            })
+        );
+        let advice = discord::advice(&intake).unwrap();
+        assert_eq!(
+            advice.action,
+            if intents {
+                "reconnect"
+            } else {
+                "contact_admin"
+            }
+        );
+        assert!(advice.text.contains(if intents {
+            "does not retry this connection by itself"
+        } else {
+            "Reported reason:"
+        }));
+        if matches!(code, "authentication_failed" | "discovery_unauthorized") {
+            assert!(advice.text.contains("does not update the gateway copy"));
+        }
+        assert!(
+            !serde_json::to_value(intake)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("org_specialist")
+        );
+    }
+}
+
+#[test]
+fn ac14_relay_failure_reason_cannot_hijack_native_or_direct_intent_advice() {
+    let make_intake = |native, code| discord::Intake {
+        org_specialist: false,
+        receiving_side: if native {
+            "native_gateway"
+        } else {
+            "nyxid_relay"
+        },
+        state: "event_observed".into(),
+        code,
+        block_reason: None,
+        handed_over_at: None,
+        last_inbound_at: None,
+    };
+    for (native, code) in [
+        (false, Some(discord::MESSAGE_CONTENT_REQUIRED)),
+        (true, None),
+        (true, Some(discord::NATIVE_INTENTS_REQUIRED)),
+    ] {
+        let mut facts = facts("discord", "active");
+        facts.gateway = native;
+        facts.answer_delivery = Some(answer::Delivery {
+            state: answer::State::Confirmed,
+            reason: "confirmed",
+        });
+        facts.discord_intake = Some(make_intake(native, code));
+        facts.failure_reason = Some("discord_gateway_intents_required");
+        let recommendation = recommend(&facts);
+        assert_eq!(
+            recommendation.action,
+            if code.is_some() { "reconnect" } else { "none" }
+        );
+        if code.is_none() {
+            assert_eq!(
+                recommendation.text,
+                "The platform confirmed delivery of the latest answer."
+            );
+        } else {
+            assert!(recommendation.text.contains("Message Content Intent"));
+        }
+        facts.failure_reason = Some("discord_event_webhooks_wrong_endpoint");
+        assert!(recommend(&facts).text.contains("Interactions Endpoint URL"));
+        if !native {
+            for failure in [
+                "discord_gateway_invalid_token",
+                "discord_gateway_identity_mismatch",
+            ] {
+                facts.failure_reason = Some(failure);
+                assert_ne!(recommend(&facts).text, recommendation.text);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ac4_terminal_observations_clear_codes_and_notice_only_on_down_transition() {
+    use crate::models::nyxbot_channel::{COLLECTION_NAME as CHANNELS, NyxbotChannel};
+    use serde_json::json;
+    let db = crate::test_utils::connect_test_database("ac4_3176_terminal")
+        .await
+        .unwrap();
+    let mut bot = discord_bot();
+    bot.id = uuid::Uuid::new_v4().to_string();
+    db.collection::<ChannelBot>(crate::models::channel_bot::COLLECTION_NAME)
+        .insert_one(&bot)
+        .await
+        .unwrap();
+    let row = ac3176_channel(&bot);
+    db.collection::<NyxbotChannel>(CHANNELS)
+        .insert_one(&row)
+        .await
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    TEST_NOTICES.lock().unwrap().insert(bot.id.clone(), tx);
+    let base = Utc::now() - chrono::Duration::minutes(1);
+    let report = |seconds: i64, code: Option<&str>, ready: bool| {
+        json!({"native_discord_activation":{"state":"selected","connection":{
+        "scope":"serving_instance","lease":if code.is_some(){"released"}else{"acquired"},"outcome":if code.is_some(){"blocked"}else{"ok"},
+        "observed_at":(base+chrono::Duration::seconds(seconds)).to_rfc3339(),"retry_at":null,"stale":false,
+        "connected":ready,"authenticated":ready,"ready":ready,"last_failure_code":code}}})
+    };
+    record_connection(&db, &row, &report(0, None, false))
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    record_connection(&db, &row, &report(1, Some("disallowed_intents"), false))
+        .await
+        .unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "generic to coded down is one outage"
+    );
+    let saved = db
+        .collection::<NyxbotChannel>(CHANNELS)
+        .find_one(doc! {"_id":&row.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved
+            .gateway_discord_connection
+            .unwrap()
+            .failure_code
+            .as_deref(),
+        Some("disallowed_intents")
+    );
+    let intake = discord::load(&db, std::slice::from_ref(&bot))
+        .await
+        .unwrap();
+    assert_eq!(intake[&bot.id].code, Some(discord::NATIVE_INTENTS_REQUIRED));
+    record_connection(&db, &row, &report(2, None, true))
+        .await
+        .unwrap();
+    let saved = db
+        .collection::<NyxbotChannel>(CHANNELS)
+        .find_one(doc! {"_id":&row.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        saved
+            .gateway_discord_connection
+            .unwrap()
+            .failure_code
+            .is_none()
+    );
+    record_connection(&db, &row, &report(3, Some("disallowed_intents"), false))
+        .await
+        .unwrap();
+    let (_, notice) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(notice.recommended_action, "reconnect");
+    let intake = discord::load(&db, std::slice::from_ref(&bot))
+        .await
+        .unwrap();
+    assert_eq!(
+        notice.recommended_action_text,
+        discord::advice(&intake[&bot.id]).unwrap().text
+    );
+    TEST_NOTICES.lock().unwrap().remove(&bot.id);
+    db.drop().await.unwrap();
+}
+
+#[test]
+fn ac1_connected_live_relay_and_release_fences_precede_direct_intent_refusal() {
+    let mut bot = discord_bot();
+    let mut row = ac3176_channel(&bot);
+    row.transport = "direct".into();
+    row.gateway_native_activation = Some(discord::MESSAGE_CONTENT_REQUIRED.into());
+    bot.diagnostics.discord_gateway = Some(crate::models::discord_gateway::DiscordGatewayStatus {
+        state: "connected".into(),
+        reason: None,
+        updated_at: Utc::now(),
+    });
+    assert_eq!(discord::project(&bot, Some(&row), None, true).code, None);
+    assert_eq!(
+        discord::project(&bot, Some(&row), None, false).code,
+        Some(discord::MESSAGE_CONTENT_REQUIRED)
+    );
+    assert_eq!(
+        discord::project(&bot, Some(&row), Some("release_unresolved"), true).code,
+        Some(discord::RELAY_BLOCKED)
+    );
+    let mut native = discord::Intake {
+        org_specialist: true,
+        receiving_side: "native_gateway",
+        state: "connection_down".into(),
+        code: Some(discord::NATIVE_INTENTS_REQUIRED),
+        block_reason: Some("disallowed_intents"),
+        handed_over_at: None,
+        last_inbound_at: None,
+    };
+    assert!(
+        discord::advice(&native)
+            .unwrap()
+            .text
+            .contains("an organization admin must disconnect")
+    );
+    native.org_specialist = false;
+    assert!(
+        discord::advice(&native)
+            .unwrap()
+            .text
+            .contains("or disconnect the bot")
+    );
 }

@@ -504,8 +504,16 @@ pub(crate) fn recommend_with_gateway_failure(
     {
         return found;
     }
+    let relay_reason_applies = |code: &&str| {
+        let intake = facts.discord_intake.as_ref();
+        !(code.starts_with("discord_gateway_")
+            && intake.is_some_and(|i| i.receiving_side == "native_gateway")
+            || *code == "discord_gateway_intents_required"
+                && intake.is_some_and(|i| i.code == Some(discord::MESSAGE_CONTENT_REQUIRED)))
+    };
     if let Some(code) = facts
         .failure_reason
+        .filter(relay_reason_applies)
         .filter(|code| code.starts_with("discord_"))
         && let Some(found) = for_code(code, facts, false)
     {
@@ -596,6 +604,7 @@ pub(crate) fn recommend_with_gateway_failure(
     }
     if let Some(found) = facts
         .failure_reason
+        .filter(relay_reason_applies)
         .and_then(|code| for_code(code, facts, false))
     {
         return found;

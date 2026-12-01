@@ -2381,3 +2381,54 @@ async fn org_guest_defaults_running_member_turn_survives_policy_switch_and_deliv
         server.abort(); old_server.abort(); state.db.drop().await.unwrap();
     }).await;
 }
+
+#[tokio::test]
+async fn ac3b_iii_ac3c_unverified_org_specialist_requires_live_admin() {
+    use crate::handlers::nyxbot::gateway_retry::{RetryCaller, retry, retry_channel};
+    let (state, _, server) = setup("ac3c_3176_org_admin").await;
+    let _server = tokio_util::task::AbortOnDropHandle::new(server);
+    let (row, _, _, org_id) = org_channel(&state, true).await;
+    state.db.collection::<NyxbotChannel>(CHANNELS).update_one(doc!{"_id":&row.id},doc!{"$set":{
+        "transport":"direct","owner_sender_ids":[],"gateway_native_activation":"discord_message_content_intent_required"},
+        "$unset":{"gateway_attempted_at":"","gateway_setup_release_id":"","gateway_source":"",
+            "gateway_native_phase":"","gateway_channel_id":"","gateway_record_id":"","gateway_version":"",
+            "binding_id":"","agent_api_key_id":"","agent_key_ciphertext":""}}).await.unwrap();
+    state
+        .db
+        .collection::<bson::Document>("org_memberships")
+        .update_one(
+            doc! {"org_user_id":&org_id,"member_user_id":OWNER},
+            doc! {"$set":{"role":"member"}},
+        )
+        .await
+        .unwrap();
+    let current = load_channel(&state, OWNER, &row.id).await.unwrap();
+    assert!(matches!(
+        org_access(&state, &current).await.unwrap(),
+        OrgAccess::Lost
+    ));
+    let auth = crate::test_utils::test_auth_user(OWNER);
+    let result = retry_channel(State(state.clone()), auth, Path(row.id.clone())).await;
+    assert!(matches!(&result, Err(AppError::Forbidden(_))), "{result:?}");
+    let assistant = retry(&state, OWNER, &row.id, RetryCaller::Assistant)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&assistant, AppError::Forbidden(_) | AppError::NotFound(_))
+            || matches!(&assistant, AppError::Conflict(code) if matches!(code.as_str(), "native_gateway_retry_not_available" | "owner_verification_required" | "org_access_lost")),
+        "{assistant:?}"
+    );
+    enable_gateway_for(&state, "discord", OWNER).await;
+    switch_to_gateway(&state).await.unwrap();
+    let saved = state
+        .db
+        .collection::<NyxbotChannel>(CHANNELS)
+        .find_one(doc! {"_id":&row.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(saved.transport, "gateway");
+    assert!(saved.owner_sender_ids.is_empty());
+    assert_eq!(saved.link_code_hash, row.link_code_hash);
+    assert_eq!(state.db.collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME).count_documents(doc!{"event_type":"nyxbot_channel_transport_checked","event_data.owner_unverified_exception":true}).await.unwrap(),0);
+}

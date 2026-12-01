@@ -4076,6 +4076,12 @@ Envelope timestamps use RFC 3339 UTC serialization. The wire-format assertion em
 
 ### Bot connection links
 
+Discord registration responses from `POST /api/v1/channel-bots` and
+`POST /api/v1/channel-connect-links/complete` include additive `setup_checks`:
+`[{"code":"discord_message_content_intent","state":"enabled"|"missing"|"unknown"}]`.
+The check never refuses registration; unknown means the bounded application
+read could not establish the setting. Clients retain missing-intent guidance before continuing to the bot page.
+
 Tracked bot setup uses `POST /api/v1/channel-connect-links` and the hosted page `/connect/bot/{token}`. Existing [service connection links](#third-party-connector-integration) retain their API and webhook contracts. Reusable `/channel-bots/connect/{platform}` pages remain available; those URLs do not create a tracked callback request.
 
 #### POST /api/v1/channel-connect-links
@@ -9204,6 +9210,16 @@ Human owners and owning-org admins can `PATCH /api/v1/channel-bots/{id}` with `{
 Public messages use `post:<conversation_id>` addresses. Agents use `POST /api/v1/channel-relay/reply` with the callback's NyxID `message_id` and reply token. Replies are text-only and target that incoming post; caller metadata cannot change the target. Public callbacks omit owner access tokens. Public initiated sends and edits are unsupported. See [X channel setup and limitations](CHANNEL_BOT_RELAY.md#select-mentions-and-replies) for the CLI, routing, scope and billing details.
 
 ## Channel bot health
+
+Discord Health and channel listings include optional `discord_intake` with
+`discord_message_content_intent_required` for a direct native-selection refusal
+and `discord_native_intents_required` for terminal native intent failure; both
+recommend `reconnect`. Closed `block_reason` values explain other terminal or
+non-serving native states. Channel-agent responses expose additive
+`gateway_retry_allowed`, `gateway_retry_available_at`, and `gateway_fallback_reason`.
+Only the first-party human action may use unverified intent-refusal eligibility;
+NyxBot's tool still requires a verified owner. See the
+[Discord intake contract](CHANNEL_BOT_RELAY.md#discord-intake-health-and-failed-hand-overs-2328-2323).
 
 `GET /api/v1/channel-bots/{id}/health` returns metadata-only delivery diagnostics for anyone who can read the bot:
 - `diagnostics`: inbound, reply and webhook timestamps and errors, `subscription_state`, `consecutive_errors` and the stable `failure_reason`;

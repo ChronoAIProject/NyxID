@@ -139,7 +139,7 @@ pub(super) async fn reconcile(state: &AppState) -> AppResult<()> {
             let outcome = Box::pin(move_to_direct(state, &row)).await;
             let checked = load_channel(state, &row.user_id, &row.id).await?;
             audit(state, &row.user_id, "nyxbot_channel_transport_checked",
-                gateway_diagnostic_audit(json!({"channel_agent_id": row.id, "platform": row.platform,
+                gateway_diagnostic_audit(json!({"channel_agent_id": row.id, "platform": row.platform,"owner_unverified_exception":false,"trigger":"sweep",
                     "moved_to_direct": outcome.is_ok(), "error_code": outcome.err()}), &checked)).await;
             return Ok(()); // At most one attempted move per sweep, either way.
         }
@@ -147,10 +147,11 @@ pub(super) async fn reconcile(state: &AppState) -> AppResult<()> {
     let due = bson::DateTime::from_chrono(now - ChronoDuration::hours(GATEWAY_RETRY_HOURS));
     let Some(row) = channels.find_one_and_update(
         doc! {"status": "active", "transport": "direct", "pending_agent_api_key_id": null,
-            "owner_sender_ids.0": {"$exists": true},
-            "$and": [{"$or": forward}, {"$or": [{"gateway_attempted_at": null}, {"gateway_attempted_at": {"$lt": due}}]}]},
+            "$and": [{"$or":[{"owner_sender_ids.0":{"$exists":true}}, crate::services::nyxbot_gateway_source::intent_retry_filter()]}, {"$or": forward}, {"$or": [{"gateway_attempted_at": null}, {"gateway_attempted_at": {"$lt": due}}]}]},
         doc! {"$set": {"gateway_attempted_at": bson::DateTime::now()}},
     ).sort(doc! {"gateway_attempted_at": 1}).await? else { return Ok(()); };
+    let owner_unverified_exception = row.owner_sender_ids.is_empty()
+        && crate::services::nyxbot_gateway_source::intent_retry_exception(&row);
     let outcome = match ready_to_swap(state, &row, true).await {
         Ok(()) => Box::pin(move_to_gateway(state, &row)).await,
         Err(code) => Err(code),
@@ -167,10 +168,10 @@ pub(super) async fn reconcile(state: &AppState) -> AppResult<()> {
             .update_one(doc! {"_id": &row.id, "transport": "direct"}, {
                 let mut set = doc! {"gateway_fallback_at":bson::DateTime::now()};
                 if row.gateway_source.is_some()
-                    || (row.platform == "discord" && code == "gateway_native_draining")
+                    || (row.platform == "discord" && matches!(code, "gateway_native_draining" | crate::services::nyxbot_gateway_source::DISCORD_MESSAGE_CONTENT_REQUIRED))
                 {
                     set.insert("gateway_native_activation", code);
-                    if code == "gateway_native_draining" {
+                    if matches!(code, "gateway_native_draining" | crate::services::nyxbot_gateway_source::DISCORD_MESSAGE_CONTENT_REQUIRED) {
                         set.insert("gateway_native_activation_detail", bson::Bson::Null);
                         set.insert("gateway_native_activation_operation", bson::Bson::Null);
                     }
@@ -186,7 +187,7 @@ pub(super) async fn reconcile(state: &AppState) -> AppResult<()> {
         &row.user_id,
         "nyxbot_channel_transport_checked",
         gateway_diagnostic_audit(
-            json!({"channel_agent_id": row.id, "platform": row.platform,
+            json!({"channel_agent_id": row.id, "platform": row.platform,"owner_unverified_exception": owner_unverified_exception && !matches!(outcome, Err("org_access_lost" | "org_access_unavailable" | "flag_changed" | "answering" | "storage_unavailable" | "gateway_native_draining")),"trigger":"sweep",
             "moved_to_gateway": outcome.is_ok(), "error_code": outcome.err()}),
             &checked,
         ),

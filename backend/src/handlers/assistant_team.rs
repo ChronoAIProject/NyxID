@@ -3607,15 +3607,33 @@ async fn dispatch_channels(
             super::nyxbot::disconnect(state, owner, text_arg(args, "channel_agent_id")).await?,
             false,
         ),
-        "retry_channel_gateway" => (
-            Box::pin(super::nyxbot::gateway_retry::retry(
+        "retry_channel_gateway" => {
+            let result = Box::pin(super::nyxbot::gateway_retry::retry(
                 state,
                 owner,
                 text_arg(args, "channel_agent_id"),
+                super::nyxbot::gateway_retry::RetryCaller::Assistant,
             ))
-            .await?,
-            false,
-        ),
+            .await;
+            let value = match result {
+                Err(error @ AppError::Conflict(_)) if matches!(&error, AppError::Conflict(code) if code == "owner_verification_required") =>
+                {
+                    let row = super::nyxbot::load_channel(
+                        state,
+                        owner,
+                        text_arg(args, "channel_agent_id"),
+                    )
+                    .await?;
+                    if !crate::services::nyxbot_gateway_source::intent_retry_exception(&row) {
+                        return Err(error);
+                    }
+                    json!({"code":"owner_verification_required",
+                        "instructions":"Use Retry native gateway now in the bot's NyxBot channel settings. Only the first-party owner action can retry an unverified bot refused for Message Content Intent."})
+                }
+                other => other?,
+            };
+            (value, false)
+        }
         _ => return Err(AppError::NotFound("NyxBot tool not found".into())),
     })
 }

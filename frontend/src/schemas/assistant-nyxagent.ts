@@ -849,6 +849,8 @@ export const nyxAgentChannelAgentSchema = z.object({
   discord_intake: discordIntakeSchema.optional(),
   gateway_next_retry_at: z.string().optional(),
   gateway_retry_available_at: z.string().optional(),
+  gateway_retry_allowed: z.boolean().optional(),
+  gateway_fallback_reason: z.string().optional(),
   /** `pending`, `active` or `failed`. */
   status: z.string(),
   last_error: z.string().nullable().default(null),

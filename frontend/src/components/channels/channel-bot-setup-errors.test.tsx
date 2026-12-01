@@ -7,10 +7,10 @@ import { ChannelConnectLinkContext } from "@/hooks/use-channel-connect-link";
 import { channelPlatformViews } from "@/lib/channel-platforms";
 import { platformFixtures } from "@/test/fixtures/channel-platforms";
 
-const mocks = vi.hoisted(() => ({ toastError: vi.fn(), fetch: vi.fn() }));
+const mocks = vi.hoisted(() => ({ toastError: vi.fn(), fetch: vi.fn(), navigate: vi.fn() }));
 vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: vi.fn() } }));
 vi.mock("@tanstack/react-router", () => ({
-  useNavigate: () => vi.fn(),
+  useNavigate: () => mocks.navigate,
   Link: ({ children }: { children: React.ReactNode }) => <span>{children}</span>,
 }));
 vi.mock("@/lib/telemetry", () => ({ isTelemetryActive: () => false }));
@@ -18,8 +18,11 @@ vi.mock("@/hooks/use-orgs", () => ({ useOrgs: () => ({ data: [] }) }));
 vi.mock("@/components/shared/org-scope-select", () => ({ OrgScopeSelect: ({ disabled, value }: { disabled: boolean; value: string | null }) => <select aria-label="Scope" disabled={disabled} value={value ?? "personal"} onChange={() => {}}><option value="personal">Personal</option><option value="org-team">Team</option></select> }));
 vi.mock("@/hooks/use-channel-platforms", () => ({
   useChannelPlatformViews: () => {
-    const platforms = channelPlatformViews(platformFixtures);
-    return { data: { platforms: platformFixtures }, platforms, getPlatform: (id: string) => platforms[id] };
+    const descriptors = platformFixtures.map((platform) => platform.platform === "discord" ? {
+      ...platform, registration: { ...platform.registration, setup_instructions: ["Create a Discord app.", "Required: enable Message Content Intent in Discord Developer Portal > Bot > Privileged Gateway Intents."] },
+    } : platform);
+    const platforms = channelPlatformViews(descriptors);
+    return { data: { platforms: descriptors }, platforms, getPlatform: (id: string) => platforms[id] };
   },
 }));
 vi.mock("./channel-bot-connect", () => ({
@@ -97,3 +100,40 @@ it("keeps contextual org registration scoped and returns through the existing co
   expect(onContinue).toHaveBeenCalledOnce();
   client.clear();
 });
+
+it.each([false, true])("AC8 displays Discord setup as visible ordered steps before credentials (hosted: %s)", (hosted) => {
+  const client = new QueryClient();
+  render(<QueryClientProvider client={client}><ChannelBotSetup open onOpenChange={vi.fn()} defaultOrgId={null} defaultPlatform="discord" defaultLabel="Support" fullPage={hosted} /></QueryClientProvider>);
+  const required = screen.getByText("Required: enable Message Content Intent in Discord Developer Portal > Bot > Privileged Gateway Intents.");
+  expect(required.tagName).toBe("LI");
+  expect(required.parentElement?.tagName).toBe("OL");
+  expect(required.closest("details")).toHaveAttribute("open");
+  expect(required).toBeVisible();
+  expect(required.compareDocumentPosition(screen.getByLabelText("Bot token")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  client.clear();
+});
+
+it.each([false, true].flatMap((hosted) => (["enabled", "missing", "unknown"] as const).map((state) => ({ hosted, state }))))(
+  "AC9 registration completion handles $state intent (hosted: $hosted)", async ({hosted, state}) => {
+    vi.stubGlobal("fetch", mocks.fetch);
+    mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({id:"intent-bot", platform:"discord", platform_bot_username:"fixturebot", status:"pending_webhook", setup_checks:[{code:"discord_message_content_intent",state}]}), {headers:{"content-type":"application/json"}}));
+    const client = new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}});
+    const onOpenChange = vi.fn();
+    render(<QueryClientProvider client={client}><ChannelBotSetup open onOpenChange={onOpenChange} defaultOrgId={null} defaultPlatform="discord" defaultLabel="Support" fullPage={hosted} /></QueryClientProvider>);
+    fireEvent.change(screen.getByLabelText("Bot token"), {target:{value:"fixture-token"}});
+    fireEvent.change(screen.getByLabelText("public_key"), {target:{value:"a".repeat(64)}});
+    const submit = screen.getByRole("button",{name:hosted?"Create channel bot":"Add Bot"});
+    await waitFor(() => expect(submit).toBeEnabled());fireEvent.click(submit);
+    if (hosted || state === "missing") {
+      const copy = state === "missing" ? "Required: turn on Message Content Intent in Discord Developer Portal > Bot > Privileged Gateway Intents before starting message intake."
+        : state === "unknown" ? "NyxID could not check Message Content Intent. Confirm it is on in Discord Developer Portal > Bot > Privileged Gateway Intents." : "Message Content Intent is enabled.";
+      expect(await screen.findByText(copy)).toBeVisible();
+      expect(onOpenChange).not.toHaveBeenCalled();expect(mocks.navigate).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button",{name:"Open channel bot"}));
+      expect(mocks.navigate).toHaveBeenCalledWith({to:"/channel-bots/$botId",params:{botId:"intent-bot"}});
+    } else {
+      await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith({to:"/channel-bots/$botId",params:{botId:"intent-bot"}}));
+    }
+    client.clear();
+  },
+);

@@ -3,6 +3,14 @@ use serde::{Deserialize, Serialize};
 pub use super::channel_registration::{BotCredentials, RegistrationDescriptor, RegistrationValues};
 use crate::errors::AppResult;
 
+/// Metadata-only registration checks; unavailable provider evidence never
+/// prevents registration.
+#[derive(Clone, Debug, Serialize)]
+pub struct SetupCheck {
+    pub code: &'static str,
+    pub state: &'static str,
+}
+
 /// Tracks safe read-only failures and subscription effects across interrupted setup.
 #[derive(Default)]
 pub struct WebhookSetupProgress {
@@ -968,6 +976,10 @@ pub trait PlatformAdapter: Send + Sync {
         _pin: &str,
     ) -> AppResult<String> {
         Err(super::channel_managed::unavailable())
+    }
+
+    async fn setup_checks(&self, _token: &str, _bot_id: &str) -> Vec<SetupCheck> {
+        Vec::new()
     }
 
     fn registration(&self) -> RegistrationDescriptor {

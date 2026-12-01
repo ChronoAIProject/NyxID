@@ -792,6 +792,15 @@ For the Lark/Feishu platform family, `register_webhook()` remains a no-op. Confi
 
 ### Discord: ordinary chat and interactions
 
+Message Content Intent is required for native message intake. Setup shows it
+as a distinct required step in an expanded ordered list before credentials on
+the hosted page. Both ordinary and tracked-link registration return additive
+`setup_checks` with `discord_message_content_intent` and `enabled`, `missing`
+or `unknown`; registration succeeds for all three states. Missing intent keeps
+the completion warning visible, including in the regular create dialog; unknown
+evidence asks the owner to confirm the portal setting. Human CLI registration
+prints a missing-intent warning. See [API responses](API.md#bot-connection-links).
+
 Protocol references: [Discord Gateway](https://docs.discord.com/developers/events/gateway)
 and [Webhook Events](https://docs.discord.com/developers/events/webhook-events).
 The latter also supports Social SDK lobby/game-message events, which are separate
@@ -819,9 +828,16 @@ successful relay reply or connected relay WebSocket does not establish native
 CMA acceptance. The owner may choose **Retry native gateway now** in bot settings
 or agent details, or use NyxBot's `nyxid__retry_channel_gateway`. The human-only
 REST action is `POST /api/v1/assistant/nyxagent/channels/{id}/retry-native-gateway`;
-it preserves owner verification, live org-admin authority, gateway flag,
+it preserves live org-admin authority, gateway flag,
 idle-turn and release/drain fences, and limits attempts to once per ten minutes.
-Refusal leaves the relay in place; re-linking agents does not itself retry.
+Only a first-party human retry or the server sweep may skip owner verification
+for an active direct Discord binding with exactly
+`discord_message_content_intent_required`. Other codes and the assistant tool
+still require a verified owner. The existing link code and sender authority are
+unchanged; the first owner DM verifies through ordinary admission. Connect-time
+attempts count toward the ten-minute spacing. The API exposes retry eligibility
+and availability time. See the [exact retry contract](CHANNEL_EVENT_GATEWAY.md#discord-transport-and-provider-boundary).
+Refusal leaves the transport in place; re-linking agents does not itself retry.
 The retained native source identity is diagnostic, not a transport selection:
 followed-thread answers admitted on the direct relay still use the relay.
 An answer originating from a native event cannot borrow a relay reply target.
@@ -2954,7 +2970,7 @@ same live lease and release-fence checks.
 Unloaded health facts retain their legacy recommendation: intake advice requires
 `discord::load`. The loader applies the same owner flag precedence as ingress;
 when `channel:discord-gateway` is off, direct bots report `interactions_only`
-with no intake error. Flag-on with unavailable serving readiness is a real block (activated roster warnings alone do not block socket acquisition or renewal)
+except a proven native intent refusal, which remains visible. Flag-on with unavailable serving readiness is a real block (activated roster warnings alone do not block socket acquisition or renewal)
 (`readiness_unavailable`). Loading uses at most seven batched reads independent
 of bot count: channels, releases and leases; two flag-resolution reads; and two
 fleet-readiness reads. Native-only lists skip relay flag/readiness reads.
@@ -2984,13 +3000,45 @@ folds it into the existing bot fence write.
   for inspecting authority or identity conflicts.
 - `discord_relay_unconfirmed`: the session is unknown, waiting, connecting,
   disabled or disconnected, or its `connected` report has no live ingress lease.
+- `discord_message_content_intent_required`: native selection refuses before any
+  CMA create because Message Content Intent is off. The direct binding reports
+  `native_refused`, with `nyxid_relay` or `interactions_only` receiving side. Enable
+  the intent in Discord Developer Portal > Bot > Privileged Gateway Intents,
+  then choose **Retry native gateway now** (available ten minutes after the last
+  attempt). Relay-off bots receive no ordinary messages. A connected relay with
+  a live lease supplies positive intake evidence and retains native retry guidance.
+  Retained release/setup blocks keep precedence.
+- `discord_native_intents_required`: a fresh terminal blocked native connection
+  reports `disallowed_intents`, `invalid_intents` or `missing_message_content_intent`.
+  Health and the once-per-down-transition notice use `reconnect`: enable Message
+  Content Intent, then ask an administrator to restart native intake, or disconnect
+  the bot from its agent, wait at least three minutes and link it again. An
+  organization admin performs disconnect/re-link for org-specialist bindings.
+  CMA parks the revision and does not retry it automatically.
 - `discord_native_intake_unconfirmed`: native intake owns the bot, but NyxID has
-  no authenticated event for this hand-over. Check CMA intake; `selected` alone
-  cannot make the bot healthy.
+  no authenticated event for this hand-over. Without current-binding inbound,
+  non-serving activation (`capacity_exceeded`, `not_selected`, `provider_unavailable`,
+  `admissions_paused`, `disabled`, `routing_required`, `creation_pending`) appears
+  as `block_reason`; no message can arrive until gateway capacity/admission is
+  restored by an administrator. `selected`, `pending_discovery`, `unknown` and
+  absent activation retain the generic guidance. Precedence is connection down,
+  current-binding event, non-serving activation, generic unconfirmed.
 - `discord_native_connection_down`: the existing native delivery sweep's
   bounded `GET /channels/{ref}` uses connection reports from a serving instance
-  reporting an acquired lease. Released, lost, contended and unknown leases
-  provide no current-holder evidence. A stale report counts as down even
+  reporting an acquired lease. A fresh `outcome:blocked` report also proves down
+  with acquired, released or lost lease when `retry_at` is present and null,
+  all connection booleans are false, and `last_failure_code` is one of the intent
+  codes above or `authentication_failed`, `discovery_unauthorized`,
+  `bot_identity_mismatch`, `sharding_required`, `sharding_unsupported`,
+  `unsupported_version`, `invalid_configuration`, `hello_timeout`, `hello_invalid`,
+  `protocol`. Only pre-lease `discovery_unauthorized`, `bot_identity_mismatch`,
+  `sharding_unsupported`, `invalid_configuration` and `protocol` also accept
+  `lease:unknown`. Contended leases never provide evidence. Other released/lost/
+  unknown shapes retain their existing inconclusive result. Other terminal codes
+  use `discord_native_connection_down` with a closed `block_reason` and a reported
+  reason in the advice. Authentication failures explain that replacing NyxID's
+  token does not update CMA's copy: restart intake or disconnect, wait at least
+  three minutes and link again. A stale acquired-lease report counts as down even
   with a future retry. A fresh report that shows a disconnected,
   unauthenticated or unready session counts as down when `retry_at` is
   explicitly null or at or before `observed_at`. A future retry in such a
@@ -3006,7 +3054,13 @@ folds it into the existing bot fence write.
   transition, and a ready report without a current-binding inbound event still
   shows `discord_native_intake_unconfirmed`. The existing failure notice goes
   once per down transition to the bot owner or every organization admin, with
-  the `contact_admin` recommendation. Health and channel listings project the
+  the specific recommendation. A newer coded down replaces generic down without
+  a second notice; later ready evidence clears the optional stored `failure_code`.
+  New connection/refusal codes never overwrite stored delivery results. Stale
+  relay-only `discord_gateway_*` diagnostics cannot override native intake health;
+  a direct intent refusal also takes precedence over relay intent advice, while
+  direct invalid-token/identity and wrong-Event-Webhooks advice remain authoritative.
+  Health and channel listings project the
   persisted evidence without gateway requests, including while the connection
   is down.
 

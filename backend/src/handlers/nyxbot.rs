@@ -588,6 +588,7 @@ pub struct ChannelAgentResponse {
     gateway_retry_available_at: Option<chrono::DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gateway_fallback_reason: Option<String>,
+    gateway_retry_allowed: bool,
     /// Admission ships separately; gateway follow also needs a negotiated version.
     follow_readiness: &'static str,
     id: String,
@@ -638,6 +639,7 @@ impl From<&NyxbotChannel> for ChannelAgentResponse {
                 .gateway_attempted_at
                 .map(|at| at + ChronoDuration::minutes(gateway_retry::RETRY_MINUTES)),
             gateway_fallback_reason: gateway_retry::fallback_reason(row),
+            gateway_retry_allowed: gateway_retry::retry_allowed(row),
             follow_readiness: "unavailable",
             id: row.id.clone(),
             channel_bot_id: row.channel_bot_id.clone(),
@@ -2732,6 +2734,12 @@ async fn channel_listing(state: &AppState, owner: &str, with_readiness: bool) ->
         }
         if let Some(intake) = intake.get(&row.channel_bot_id) {
             value["discord_intake"] = json!(intake);
+            if intake.code
+                == Some(crate::services::channel_bot_health::discord::MESSAGE_CONTENT_REQUIRED)
+                && let Some(advice) = crate::services::channel_bot_health::discord::advice(intake)
+            {
+                value["gateway_fallback_reason"] = json!(advice.text);
+            }
             let native_delivery_failure = intake.receiving_side == "native_gateway"
                 && row.delivery_error.as_deref().is_some_and(|code| {
                     !crate::services::channel_bot_health::discord::is_intake_code(code)
@@ -2748,7 +2756,7 @@ async fn channel_listing(state: &AppState, owner: &str, with_readiness: bool) ->
                 });
                 value["delivery_error"] = json!(intake.code);
                 value["delivery_reason"] = json!(advice.text);
-                if row.transport == "direct" {
+                if row.transport == "direct" && row.gateway_native_activation.as_deref() != Some(crate::services::nyxbot_gateway_source::DISCORD_MESSAGE_CONTENT_REQUIRED) {
                     value["gateway_fallback_reason"] = json!(
                         "NyxID relay selected; intake is not confirmed. Check channel health."
                     );

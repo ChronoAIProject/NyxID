@@ -415,7 +415,7 @@ export function ChannelBotsManager({
                       interactive
                       search={{ id: `retry-gateway-${row.id}`, title: translateUi("Retry native gateway now"), breadcrumb: `${translateUi("Channels")} › ${row.bot_label}`, keywords: "Discord gateway activation retry" }}
                     >
-                      <button type="button" disabled={busy || !row.owner_linked} onClick={() => void retryNative(row)}>{translateUi("Retry native gateway now")}</button>
+                      <button type="button" disabled={busy || !(row.gateway_retry_allowed ?? row.owner_linked)} onClick={() => void retryNative(row)}>{translateUi("Retry native gateway now")}</button>
                     </GroupedRow>
                   ) : null}
                   {canManage && live && !row.org_specialist ? (
@@ -681,6 +681,11 @@ function DiscordGatewayStatus({ row }: { readonly row: NyxAgentChannelAgent }) {
       {row.gateway_native_activation === "gateway_native_draining" ? <p>{translateUi("Discord intake is paused while the retained gateway release and safety drain are checked. NyxID keeps checking; retrying activation cannot bypass this safety check.")}</p> : null}
       <p>{translateUi("Receiving side: ")}{intake.receiving_side === "native_gateway" ? translateUi("Agent Event Gateway") : intake.receiving_side === "interactions_only" ? translateUi("Discord interactions") : translateUi("NyxID relay")}{translateUi(". Intake: ")}{intake.state}.</p>
       <p>{translateUi("Last confirmed inbound: ")}{intake.last_inbound_at ? formatDateTime(intake.last_inbound_at) : translateUi("not observed")}.</p>
+      {row.gateway_fallback_reason ? <p>{row.gateway_fallback_reason}</p> : null}
+      {intake.code === "discord_message_content_intent_required" ? <p>{translateUi("Turn on Message Content Intent, then choose Retry native gateway now in channel settings.")}</p> : null}
+      {intake.code === "discord_native_intents_required" ? <p>{translateUi("Turn on Message Content Intent. Ask an administrator to restart native intake, or disconnect, wait at least three minutes, and link the bot again.")}</p> : null}
+      {row.gateway_next_retry_at ? <p>{translateUi("Next automatic retry: ")}{formatDateTime(row.gateway_next_retry_at)}{translateUi(" (while the gateway flag is enabled; deferred while answering).")}</p> : null}
+      {row.gateway_retry_available_at ? <p>{translateUi("Manual retry available after ")}{formatDateTime(row.gateway_retry_available_at)}.</p> : null}
       {intake.handed_over_at ? <p>{translateUi("Handed over: ")}{formatDateTime(intake.handed_over_at)}.</p> : null}
       {intake.block_reason ? <p>{translateUi("Intake blocked by: ")}{intake.block_reason}.</p> : null}
       {row.gateway_native_activation ? <p>{translateUi("Native selection: ")}{row.gateway_native_activation_detail ?? row.gateway_native_activation}{translateUi(". Selection does not confirm connection health.")}</p> : null}

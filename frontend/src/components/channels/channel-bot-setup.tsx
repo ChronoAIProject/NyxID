@@ -260,7 +260,7 @@ export function ChannelBotSetup({
     const payload = channelBotRegistrationPayload(data, descriptor);
     createBot.mutate(payload, {
       onSuccess: (result) => {
-        if (result.webhook_secret || fullPage || stayInPlace) {
+        if (result.webhook_secret || fullPage || stayInPlace || result.setup_checks?.some((check) => check.state === "missing")) {
           setCreatedBot(result);
           if (fullPage) onComplete?.();
           if (!fullPage) reset();
@@ -354,6 +354,15 @@ export function ChannelBotSetup({
               </div>
             </div>
           )}
+          {createdBot?.setup_checks?.map((check) => (
+            <p key={check.code} role={check.state === "missing" ? "alert" : "status"} className={check.state === "missing" ? "rounded-lg border border-warning/30 bg-warning/5 p-3 text-13 text-warning" : "text-13 text-muted-foreground"}>
+              {check.state === "missing"
+                ? translateUi("Required: turn on Message Content Intent in Discord Developer Portal > Bot > Privileged Gateway Intents before starting message intake.")
+                : check.state === "unknown"
+                  ? translateUi("NyxID could not check Message Content Intent. Confirm it is on in Discord Developer Portal > Bot > Privileged Gateway Intents.")
+                  : translateUi("Message Content Intent is enabled.")}
+            </p>
+          ))}
           {createdBot?.webhook_url && (
             <CopyableUrlCallout
               label={createdBot.platform === "discord" ? translateUi("Interactions Endpoint URL") : translateUi("Callback URL")}
@@ -406,7 +415,7 @@ export function ChannelBotSetup({
             >
               {continueLabel ?? (stayInPlace && connectedBotId
                 ? translateUi("Back to chat")
-                : onContinue ? (returnTo ? translateUi("Back to chat") : translateUi("Continue")) : fullPage ? translateUi("Open channel bot") : translateUi("Done"))}
+                : onContinue ? (returnTo ? translateUi("Back to chat") : translateUi("Continue")) : fullPage || createdBot?.setup_checks?.some((check) => check.state === "missing") ? translateUi("Open channel bot") : translateUi("Done"))}
               {fullPage && <ArrowRight aria-hidden="true" />}
             </Button>
           </div>
@@ -547,14 +556,14 @@ export function ChannelBotSetup({
             {setupNote && (
               <details
                 className="rounded-lg border border-border/70 bg-muted/30 p-3"
-                open={!fullPage}
+                open={!fullPage || platform === "discord"}
               >
                 <summary className="cursor-pointer type-row-title">
                   {setupNote.title}
                 </summary>
-                <p className="mt-2 text-13 text-muted-foreground">
-                  {setupNote.text}
-                </p>
+                <ol className="mt-2 list-decimal space-y-2 pl-4 text-13 text-muted-foreground">
+                  {setupNote.steps.map((step) => <li key={step}>{step}</li>)}
+                </ol>
               </details>
             )}
             {getPlatform(platform).fields.map((field) => (

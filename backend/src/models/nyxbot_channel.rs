@@ -78,6 +78,8 @@ pub struct DiscordConnectionObservation {
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub observed_at: DateTime<Utc>,
     pub down: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
 }
 
 /// A channel bot linked to one of the owner's agents (NyxBot or a

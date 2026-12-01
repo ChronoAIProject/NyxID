@@ -789,7 +789,18 @@ old and new ingress readers. See [Discord intake health](CHANNEL_BOT_RELAY.md#di
 
 `channel:discord-gateway` controls NyxID's relay WebSocket ingress.
 `nyxbot:gateway-discord` selects **native Discord** only after authenticated
-`/channel-capabilities` discovery and a bot-token `/users/@me` identity check.
+`/channel-capabilities` discovery, a bot-token `/users/@me` identity check and
+`GET /applications/@me` Message Content application flags. The bounded Discord
+read uses only the Authorization header, no redirects, a ten-second timeout and
+a 256 KiB response cap. A present non-null `bot` must match the bot identity
+(and `bot.bot` must be true when supplied); otherwise the application `id` must
+match. Unsigned integer flags require `GATEWAY_MESSAGE_CONTENT` (`1<<18`) or
+`GATEWAY_MESSAGE_CONTENT_LIMITED` (`1<<19`). Missing, malformed or unavailable
+evidence keeps `gateway_native_unavailable`; a proven missing intent yields
+`discord_message_content_intent_required` before release reservation, key
+preparation or a CMA create. Tokens and raw flags are never retained or exposed.
+Terminal connection reports retain only closed failure codes; see
+[Discord intake health](CHANNEL_BOT_RELAY.md#discord-intake-health-and-failed-hand-overs-2328-2323).
 The source uses intents `37377`, and passes `discord_bot_token` plus the dedicated
 provider `agent_key`. `gateway_bot_mentions` stays off. Upstream group intake is
 broad enough for followed threads; NyxID's local policy decides whether to act.
@@ -900,10 +911,12 @@ and the bounded detail when present. A successful relay message is not native
 acceptance. The channel-agent API and bot settings retain these fields and add
 `gateway_next_retry_at` (last attempt plus 23 hours; a legacy fallback without
 an attempt timestamp is already eligible from its fallback time)
-and `gateway_retry_available_at` (last attempt plus ten minutes), plus a plain
+and `gateway_retry_available_at` (last attempt plus ten minutes), additive
+`gateway_retry_allowed` for the first-party human action, plus a plain
 `gateway_fallback_reason`. The automatic
 time is an eligibility time, not a guarantee: the flag must remain enabled,
-the owner must be verified, the bot must be idle, and the bounded sweep rotates
+the owner must be verified or qualify for the exact intent-refusal exception
+below, the bot must be idle, and the bounded sweep rotates
 among eligible channels.
 
 An owner can use **Retry native gateway now** in the channel bot list or agent
@@ -911,10 +924,24 @@ details, or ask NyxBot to call `nyxid__retry_channel_gateway`. The first-party
 human REST action is `POST /api/v1/assistant/nyxagent/channels/{id}/retry-native-gateway`.
 The tool is NyxBot-only (no guests/specialists) and follows the existing
 channel-management access-mode confirmation. Both paths require the linking
-owner's live org-admin authority, the existing gateway flag, an active verified
-Discord channel on direct transport, and no answer in progress. A timestamp CAS
+owner's live org-admin authority, the existing gateway flag, an active
+Discord channel on direct transport, and no answer in progress. Owner verification
+applies except for the exact human/sweep exception below. A timestamp CAS
 coordinates with the sweep and enforces ten minutes between attempts, including
-connect-time attempts; a pending preparation cannot be replaced. Retry reuses
+connect-time attempts; a pending preparation cannot be replaced. Only the
+first-party human action and the server sweep allow an unverified owner when
+`platform:discord`, `status:active`, `transport:direct` and
+`gateway_native_activation:discord_message_content_intent_required` all match.
+The assistant tool retains `owner_verification_required` and directs the owner
+to **Retry native gateway now** in channel settings. The exception skips only
+sender verification; it never writes owner senders or the existing 24-hour link
+code. All authority, flag, idle, preflight and release/drain fences still apply.
+The sweep adds one eligibility arm to its existing timestamp claim, without
+extra unrelated-bot reads or changing its 23-hour cadence and one-attempt bound.
+Metadata-only retry/sweep audits record `owner_unverified_exception` and
+`trigger` (`owner`, `assistant` or `sweep`). A later transient human retry that
+stores a different activation code requires ordinary owner verification or
+disconnect and re-link recovery. Retry reuses
 source verification, preparation, release/drain and build-beside-then-swap. A
 rejection keeps the relay and persists code/detail, with metadata-only
 `nyxbot_channel_native_gateway_retried` audit. Selecting native transport does

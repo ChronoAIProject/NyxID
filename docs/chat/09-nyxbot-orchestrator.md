@@ -632,7 +632,16 @@ target boundary and recovery contract.
   gateway counts any mention of a bot as addressing it. If the
   gateway refuses, exact-version cleanup is durably queued, the new keys
   are deleted and the bot stays exactly as it was (`gateway_fallback_at`),
-  retried the next day; a manual connect never rebuilds a working bot just to
+  retried the next day. For an active direct Discord bot refused with exactly
+  `discord_message_content_intent_required`, the first-party human **Retry native
+  gateway now** action and automatic sweep allow retry before owner verification;
+  the existing link code and owner senders remain unchanged. The assistant
+  `retry_channel_gateway` tool still returns `owner_verification_required` and
+  directs the owner to channel settings. Live authority, gateway flag, idle,
+  release/drain, application-intent preflight and ten-minute manual spacing remain
+  enforced. Live channel facts expose native intent refusals, terminal intake
+  failure, the fix and retry availability through the same Health projection.
+  A manual connect never rebuilds a working bot just to
   change transport. A new bot on a listed platform the gateway refuses is
   connected through NyxID's relay with a fresh route key the gateway never saw;
   Telegram failures are still reported as errors. With the default-off personal

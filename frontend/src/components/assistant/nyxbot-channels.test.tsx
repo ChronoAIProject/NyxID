@@ -603,3 +603,16 @@ it("cancels contextual registration without changing any connection", async () =
   expect(screen.getByRole("button", { name: "Connect another bot" })).toBeVisible();
   expect(data.connect).not.toHaveBeenCalled();
 });
+
+it("AC3 enables the API-authorized unverified intent retry and displays intake fallback guidance", async () => {
+  data.channels = [nyxAgentChannelAgentSchema.parse({...connection("active"),platform:"discord",transport:"direct",owner_linked:false,
+    gateway_retry_allowed:true,gateway_native_activation:"discord_message_content_intent_required",
+    gateway_fallback_reason:"Message Content Intent is off. Enable it in the Developer Portal.",
+    gateway_retry_available_at:"2026-11-04T01:00:00Z",
+    discord_intake:{receiving_side:"interactions_only",state:"native_refused",code:"discord_message_content_intent_required",block_reason:null,handed_over_at:null,last_inbound_at:null}})];
+  render(<ChannelBotsManager agents={[]} />);
+  expect(screen.getByText("Message Content Intent is off. Enable it in the Developer Portal.")).toBeVisible();
+  expect(screen.getByText(/Manual retry available after/)).toBeVisible();
+  const retry=screen.getByRole("button",{name:"Retry native gateway now"});expect(retry).toBeEnabled();
+  await userEvent.setup().click(retry);expect(data.retryGateway).toHaveBeenCalledWith({channelAgentId:"channel"});
+});
