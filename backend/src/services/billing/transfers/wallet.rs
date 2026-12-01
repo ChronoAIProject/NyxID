@@ -111,7 +111,11 @@ pub async fn transferable_balance(
     wallet: &BillingWallet,
     now: DateTime<Utc>,
 ) -> AppResult<Credits> {
-    if !supported(Some(lago)) || !unencumbered(wallet) || !wallet_ready(wallet) {
+    if !supported(Some(lago))
+        || !unencumbered(wallet)
+        || !wallet_ready(wallet)
+        || require_no_payment_review(wallet).is_err()
+    {
         return Ok(Credits::ZERO);
     }
     let wallet_id = wallet
@@ -142,6 +146,17 @@ pub(crate) fn unencumbered(wallet: &BillingWallet) -> bool {
         && wallet.active_wallet_transfer.is_none()
         && wallet.pending_topup_expiry_credits == Credits::ZERO
         && wallet.pending_transfer_out_credits == Credits::ZERO
+}
+
+fn require_no_payment_review(wallet: &BillingWallet) -> AppResult<()> {
+    if wallet
+        .stripe_enrollment
+        .as_ref()
+        .is_some_and(|enrollment| !enrollment.reversal_holds.is_empty())
+    {
+        return Err(AppError::WalletPaymentReview);
+    }
+    Ok(())
 }
 
 pub async fn submit(
@@ -208,12 +223,14 @@ async fn submit_internal(
         return Ok(Some((existing, true)));
     }
     let source = load_wallet(db, actor).await?;
+    require_no_payment_review(&source)?;
     let destination = load_wallet(db, &candidate.destination_owner_id).await?;
     for wallet in [&source, &destination] {
         super::super::reservation::finish_wallet_settlement(db, &wallet.id, &wallet.owner_id)
             .await?;
     }
     let source = load_wallet(db, actor).await?;
+    require_no_payment_review(&source)?;
     let destination = load_wallet(db, &candidate.destination_owner_id).await?;
     if !unencumbered(&source)
         || !unencumbered(&destination)
@@ -281,7 +298,8 @@ async fn submit_internal(
                     "pending_transfer_out_credits":{"$in":[null,Credits::ZERO]},
                     "pending_topup_expiry_credits":{"$in":[null,Credits::ZERO]}};
                 if outgoing {
-                    filter.extend(doc! {"balance_credits":wallet.balance_credits,"reserved_credits":wallet.reserved_credits,
+                    filter.extend(doc! {"stripe_enrollment.reversal_holds.0":{"$exists":false},
+                        "balance_credits":wallet.balance_credits,"reserved_credits":wallet.reserved_credits,
                         "balance_synced_at":bson::DateTime::from_chrono(wallet.balance_synced_at),
                         "pending_lago_debits":wallet.pending_lago_debits,
                         "$expr":{"$eq":[{"$ifNull":["$snapshot_generation",0_i64]},wallet.snapshot_generation]}});

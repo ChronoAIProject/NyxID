@@ -121,6 +121,9 @@ pub async fn gate_and_reserve(
     let layers = estimate_layer_reservations(db, ctx, rate_cache_ttl_secs).await?;
     // Best effort before the transaction: benefit-only admissions must survive
     // tax provider outages. Wallet funding checks freshness in the transaction.
+    if wallet.stripe_enrollment.is_some() {
+        super::purchases::ensure_usage_period(db, lago, &wallet).await?;
+    }
     let _ = super::taxes::ensure_fresh(db, lago, &wallet, rate_cache_ttl_secs).await;
     let result = if ctx.managed_admission.is_some() {
         crate::services::managed_execution_service::validate_reserved_rates(ctx, &layers)?;
@@ -1419,6 +1422,7 @@ mod tests {
         BillingWallet {
             snapshot_generation: 0,
             tax_generation: 0,
+            stripe_enrollment: None,
             tax_guard_token: None,
             id: Uuid::new_v4().to_string(),
             owner_id: owner_id.to_string(),
