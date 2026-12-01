@@ -102,7 +102,7 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
     }
     commands.store(0, Ordering::SeqCst);
     by_command.lock().unwrap().clear();
-    let stream_commands = crate::test_utils::with_manual_clock(async {
+    let (stream_commands, stream_by_command) = crate::test_utils::with_manual_clock(async {
         let response = turns(
             State(state.clone()),
             test_auth_user(OWNER),
@@ -113,10 +113,12 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
         assert!(drain(response).await.contains("turn.completed"));
         state.shutdown.idle().await;
         assert!(stop_polls.load(Ordering::SeqCst) <= 1);
-        commands.load(Ordering::SeqCst)
+        (
+            commands.load(Ordering::SeqCst),
+            by_command.lock().unwrap().clone(),
+        )
     })
     .await;
-    let stream_by_command = by_command.lock().unwrap().clone();
     let captured = calls.lock().await;
     assert_eq!(captured.len(), 1);
     assert_eq!(
@@ -155,12 +157,21 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
     // Provisioning the conversation's Agent Key inserts it through the personal
     // erasure fence (find + upsert on personal_owner_write_fences, then a
     // service_accounts lookup), added with #2859.
-    // Callback finalization adds a live-owner read and a transaction commit.
-    // Startup/cache paths can avoid reads, so enforce the foreground ceiling.
-    // Count the Stop watcher separately and hold checkpoint/renewal timers.
+    // Live identity caches use real elapsed I/O time. Account for those reads
+    // separately even while the periodic Tokio timers are held. The old fixed
+    // budget minus its ten identity reads is 119; callback finalization adds
+    // one conversation-owner read and one transaction commit, giving 121.
+    let identity_reads: usize = [
+        "find:users",
+        "find:org_memberships",
+        "find:provider_configs",
+    ]
+    .iter()
+    .map(|command| stream_by_command.get(*command).copied().unwrap_or_default())
+    .sum();
     assert!(
-        stream_commands <= 131,
-        "foreground commands: {stream_commands}; by command: {stream_by_command:?}; periodic Stop reads: {}",
+        stream_commands - identity_reads <= 121,
+        "foreground commands: {stream_commands}; identity reads: {identity_reads}; by command: {stream_by_command:?}; periodic Stop reads: {}",
         stop_polls.load(Ordering::SeqCst),
     );
     assert_eq!(stop_commands, 17);
