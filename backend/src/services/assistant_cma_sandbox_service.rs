@@ -1004,6 +1004,7 @@ pub struct SandboxDto {
     pub cma_sandbox_id: Option<String>,
     pub generation: i64,
     pub occupies_account_slot: bool,
+    pub cancel_creation_available: bool,
     pub admission_state: SandboxAdmissionState,
     pub status: SandboxObservationState,
     pub observation_state: SandboxObservationState,
@@ -1029,6 +1030,7 @@ impl From<&AssistantCmaSandbox> for SandboxDto {
             cma_sandbox_id: row.cma_sandbox_id.clone(),
             generation: row.generation,
             occupies_account_slot: row.occupies_account_slot,
+            cancel_creation_available: false,
             admission_state: row.admission_state,
             status: row.observation_state,
             observation_state: row.observation_state,
@@ -1059,6 +1061,83 @@ impl From<&AssistantCmaSandbox> for SandboxDto {
             },
         }
     }
+}
+
+fn cancellation_candidate(row: &AssistantCmaSandbox) -> bool {
+    row.occupies_account_slot
+        && row.cma_sandbox_id.is_none()
+        && !matches!(
+            row.admission_state,
+            SandboxAdmissionState::Retiring | SandboxAdmissionState::Retired
+        )
+        && row.idempotency_key.is_some()
+}
+
+/// Reuse an already loaded journal row without changing recovery's database footprint.
+pub(crate) fn dto_with_creation(
+    row: &AssistantCmaSandbox,
+    creation: &AssistantCmaCreation,
+) -> SandboxDto {
+    let mut dto = SandboxDto::from(row);
+    dto.cancel_creation_available = cancellation_candidate(row)
+        && creation.user_id == row.user_id
+        && creation.cma_service_id == row.cma_service_id
+        && creation.sandbox_ref_id == row.id
+        && creation.sandbox_generation == row.generation
+        && creation.creates_sandbox
+        && row.idempotency_key.as_deref() == Some(creation.idempotency_key.as_str())
+        && creation.covered_key.is_some()
+        && creation.path == "/api/v1/agents"
+        && creation.cma_sandbox_id.is_none()
+        && creation.cma_agent_id.is_none()
+        && !matches!(
+            creation.submission_state.as_str(),
+            "confirmed" | "confirmed_not_created"
+        );
+    dto
+}
+
+/// Only local reference IDs leave this bounded lookup; no recovery material is projected.
+async fn cancellable_creations(
+    db: &Database,
+    rows: &[AssistantCmaSandbox],
+) -> AppResult<HashSet<String>> {
+    let candidates: Vec<Document> = rows
+        .iter()
+        .filter(|row| cancellation_candidate(row))
+        .map(|row| {
+            doc! {
+                "user_id": &row.user_id, "cma_service_id": &row.cma_service_id,
+                "sandbox_ref_id": &row.id, "sandbox_generation": row.generation,
+                "creates_sandbox": true, "idempotency_key": row.idempotency_key.as_deref(),
+                "covered_key": {"$type": "string"}, "path": "/api/v1/agents",
+                "cma_sandbox_id": Bson::Null, "cma_agent_id": Bson::Null,
+                "submission_state": {"$nin": ["confirmed", "confirmed_not_created"]},
+            }
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let creations: Vec<Document> = db
+        .collection(assistant_cma_creation::COLLECTION_NAME)
+        .find(doc! {"$or": candidates})
+        .projection(doc! {"_id": 0, "sandbox_ref_id": 1})
+        .await?
+        .try_collect()
+        .await?;
+    Ok(creations
+        .into_iter()
+        .filter_map(|row| row.get_str("sandbox_ref_id").ok().map(str::to_owned))
+        .collect())
+}
+
+pub(crate) async fn owner_dto(db: &Database, row: &AssistantCmaSandbox) -> AppResult<SandboxDto> {
+    let mut dto = SandboxDto::from(row);
+    dto.cancel_creation_available = cancellable_creations(db, std::slice::from_ref(row))
+        .await?
+        .contains(&row.id);
+    Ok(dto)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1105,8 +1184,16 @@ pub async fn list(
             "occupies_account_slot": true,
         })
         .await? as usize;
+    let cancellable = cancellable_creations(db, &rows).await?;
     Ok(SandboxListDto {
-        sandboxes: rows.iter().map(SandboxDto::from).collect(),
+        sandboxes: rows
+            .iter()
+            .map(|row| {
+                let mut dto = SandboxDto::from(row);
+                dto.cancel_creation_available = cancellable.contains(&row.id);
+                dto
+            })
+            .collect(),
         next_cursor,
         occupied,
         limit: 1,
@@ -1191,15 +1278,21 @@ pub async fn detail_live(
 ) -> AppResult<SandboxDto> {
     // Known lifecycle receipts remain recoverable without their original chat
     // or watch; refresh only observes them and never resubmits creation.
-    super::assistant_cma_admission::recover_owner(db, gateway, owner_id).await?;
+    if let Err(error) = super::assistant_cma_admission::recover_owner(db, gateway, owner_id).await {
+        if observation_unavailable(&error) {
+            let row = get_owned(db, owner_id, id).await?;
+            return Ok(unknown_projection(owner_dto(db, &row).await?));
+        }
+        return Err(error);
+    }
     let row = get_owned(db, owner_id, id).await?;
     if row.cma_sandbox_id.is_none() {
-        return Ok(unknown_projection(SandboxDto::from(&row)));
+        return Ok(unknown_projection(owner_dto(db, &row).await?));
     }
     match observe(db, gateway, owner_id, id, row.generation).await {
-        Ok(observed) => Ok(SandboxDto::from(&observed)),
+        Ok(observed) => owner_dto(db, &observed).await,
         Err(error) if observation_unavailable(&error) => {
-            Ok(unknown_projection(SandboxDto::from(&row)))
+            Ok(unknown_projection(owner_dto(db, &row).await?))
         }
         Err(error) => Err(error),
     }
@@ -1229,7 +1322,7 @@ pub async fn update_label(
         .return_document(ReturnDocument::After)
         .await?
         .ok_or_else(stale)?;
-    Ok(SandboxDto::from(&changed))
+    owner_dto(db, &changed).await
 }
 
 /// Resolve an existing parent only through a durable NyxID creation record.
@@ -1320,7 +1413,7 @@ pub async fn command(
     verify_deployment(gateway, &row).await?;
     if row.admission_state == SandboxAdmissionState::Retired && command == SandboxCommand::Retire {
         return Ok(SandboxCommandDto {
-            sandbox: SandboxDto::from(&row),
+            sandbox: owner_dto(&db, &row).await?,
             pending: false,
         });
     }
@@ -1358,7 +1451,7 @@ pub async fn command(
         };
         if row.admission_state == SandboxAdmissionState::Retired {
             return Ok(SandboxCommandDto {
-                sandbox: SandboxDto::from(&row),
+                sandbox: owner_dto(&db, &row).await?,
                 pending: false,
             });
         }
@@ -1394,12 +1487,12 @@ pub async fn command(
                 }
             };
             Ok(SandboxCommandDto {
-                sandbox: SandboxDto::from(&observed),
+                sandbox: owner_dto(&db, &observed).await?,
                 pending: !completed,
             })
         }
         Err(error) if observation_unavailable(&error) => Ok(SandboxCommandDto {
-            sandbox: unknown_projection(SandboxDto::from(&row)),
+            sandbox: unknown_projection(owner_dto(&db, &row).await?),
             pending: acknowledgement.pending
                 || row.admission_state != SandboxAdmissionState::Retired,
         }),
@@ -2674,12 +2767,14 @@ mod tests {
             "request_ciphertext",
             "request_hash",
             "idempotency_key",
+            "covered_key",
             "creation_ref",
             "agents",
         ] {
             assert!(value.get(field).is_none());
         }
         assert_eq!(value["billing"]["provider"], "cma");
+        assert_eq!(value["cancel_creation_available"], false);
         assert_eq!(value["billing"]["cost_status"], "unknown");
     }
 

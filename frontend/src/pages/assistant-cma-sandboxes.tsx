@@ -319,7 +319,7 @@ export function CmaSandboxCard({
               <Button onClick={() => setAction("recover_creation")}>
                 <RefreshCw />{translateUi("Recover creation")}</Button>
             )}
-            {recoveryAvailable && (
+            {recoveryAvailable && sandbox.cancel_creation_available && (
               <Button variant="outline" onClick={() => setAction("cancel_creation")}>
                 {translateUi("Cancel creation")}
               </Button>

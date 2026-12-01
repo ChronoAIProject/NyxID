@@ -9688,12 +9688,25 @@ personal owner and `assistant:cma-sandboxes`. Delegated `account:read` is denied
 for every read, stream and upgrade path. Accepted lifecycle commands return
 `202` while pending; acknowledgement alone is not completion.
 
+Owner Sandbox DTOs on list, detail, label and command responses include the
+non-secret boolean `cancel_creation_available`. It is true only for a held,
+unassociated parent that is neither retiring nor retired, with a matching
+creation journal row bound to the owner, CMA service, local parent reference,
+generation and original idempotency key. That row must create a Sandbox through
+`/api/v1/agents`, have a covered key, have no remote Sandbox or Agent ID, and have
+neither `confirmed` nor `confirmed_not_created` submission state. Uncovered,
+direct `/api/v1/sandboxes`, missing and settled creations return false. Clients
+treat an omitted field as false. List pages use one batched local creation
+lookup, and an unavailable upstream observation retains local eligibility in
+the unknown projection. No covered key or recovery material is returned.
+Commands revalidate current durable authority and generation before execution.
+
 | Method | Path | Behavior |
 | --- | --- | --- |
 | GET | `/sandboxes` | NyxID-created resources and account allocation status |
 | GET | `/sandboxes/{id}` | Live detail with durable unknown/pending facts |
 | PATCH | `/sandboxes/{id}` | Local label change bound to generation |
-| POST | `/sandboxes/{id}/commands` | `pause` or `revive`, bound to generation and one stable `Idempotency-Key`; `recover_creation`, bound to generation |
+| POST | `/sandboxes/{id}/commands` | `pause` or `revive`, bound to generation and one stable `Idempotency-Key`; `recover_creation` or eligible `cancel_creation`, bound to generation and the original creation identity |
 | DELETE | `/sandboxes/{id}` | Retirement intent bound to generation and one stable `Idempotency-Key`; release only after exact retirement observation |
 | GET | `/sandboxes/{id}/events` | Bounded Sandbox lifecycle events |
 | GET | `/cma-agents/{id}` | Exact Agent detail and safe profile |

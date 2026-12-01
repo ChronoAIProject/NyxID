@@ -696,6 +696,228 @@ fn absence(operation: Option<&str>, code: &str) -> Value {
     json!({"kind":"refused","code":code,"operation_id":operation,"proof_id":"a".repeat(64)})
 }
 
+fn assert_cancellation_availability(
+    dto: &sandboxes::SandboxDto,
+    creation: &AssistantCmaCreation,
+    expected: bool,
+) {
+    assert_eq!(dto.cancel_creation_available, expected);
+    let value = serde_json::to_value(dto).unwrap();
+    assert!(value.get("covered_key").is_none());
+    assert!(
+        !value
+            .to_string()
+            .contains(creation.covered_key.as_deref().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn covered_cancellation_dto_requires_the_exact_unassociated_creation() {
+    let (f, creation) = covered_setup("/api/v1/agents", None).await;
+    let original = parent(&f, &creation).await;
+    for case in [
+        "pending",
+        "unknown",
+        "uncovered",
+        "direct_sandbox",
+        "associated",
+        "creation_sandbox",
+        "creation_agent",
+        "confirmed",
+        "confirmed_not_created",
+        "retiring",
+        "retired",
+        "released",
+        "no_key",
+        "wrong_owner",
+        "wrong_service",
+        "wrong_parent",
+        "wrong_generation",
+        "wrong_key",
+        "not_a_creation",
+        "missing",
+    ] {
+        let mut parent_doc = bson::to_document(&original).unwrap();
+        let mut creation_doc = bson::to_document(&creation).unwrap();
+        match case {
+            "pending" => {
+                parent_doc.insert("admission_state", "creating");
+            }
+            "unknown" => {
+                parent_doc.insert("admission_state", "unknown");
+            }
+            "uncovered" => {
+                creation_doc.remove("covered_key");
+            }
+            "direct_sandbox" => {
+                creation_doc.insert("path", SANDBOX_CREATE);
+            }
+            "associated" => {
+                parent_doc.insert("cma_sandbox_id", "sandbox_1");
+            }
+            "creation_sandbox" => {
+                creation_doc.insert("cma_sandbox_id", "sandbox_1");
+            }
+            "creation_agent" => {
+                creation_doc.insert("cma_agent_id", "agent_1");
+            }
+            "confirmed" | "confirmed_not_created" => {
+                creation_doc.insert("submission_state", case);
+            }
+            "retiring" | "retired" => {
+                parent_doc.insert("admission_state", case);
+            }
+            "released" => {
+                parent_doc.insert("occupies_account_slot", false);
+            }
+            "no_key" => {
+                parent_doc.insert("idempotency_key", bson::Bson::Null);
+            }
+            "wrong_owner" => {
+                creation_doc.insert("user_id", "other-owner");
+            }
+            "wrong_service" => {
+                creation_doc.insert("cma_service_id", "other-service");
+            }
+            "wrong_parent" => {
+                creation_doc.insert("sandbox_ref_id", "other-parent");
+            }
+            "wrong_generation" => {
+                creation_doc.insert("sandbox_generation", original.generation + 1);
+            }
+            "wrong_key" => {
+                creation_doc.insert("idempotency_key", "other-key");
+            }
+            "not_a_creation" => {
+                creation_doc.insert("creates_sandbox", false);
+            }
+            "missing" => {}
+            _ => unreachable!(),
+        }
+        f.db.collection::<Document>(PARENTS)
+            .replace_one(doc! {"_id": &original.id}, parent_doc)
+            .await
+            .unwrap();
+        if case == "missing" {
+            f.db.collection::<Document>(COLLECTION_NAME)
+                .delete_one(doc! {"_id": &creation.id})
+                .await
+                .unwrap();
+        } else {
+            f.db.collection::<Document>(COLLECTION_NAME)
+                .replace_one(doc! {"_id": &creation.id}, creation_doc)
+                .upsert(true)
+                .await
+                .unwrap();
+        }
+        let expected = matches!(case, "pending" | "unknown");
+        let page = sandboxes::list(&f.db, &f.owner, None).await.unwrap();
+        assert_eq!(page.sandboxes.len(), 1, "{case}");
+        assert_eq!(
+            page.sandboxes[0].cancel_creation_available, expected,
+            "{case}"
+        );
+        assert_cancellation_availability(&page.sandboxes[0], &creation, expected);
+        let current_parent = parent(&f, &creation).await;
+        let dto = sandboxes::owner_dto(&f.db, &current_parent).await.unwrap();
+        assert_cancellation_availability(&dto, &creation, expected);
+        if let Some(current) =
+            f.db.collection::<AssistantCmaCreation>(COLLECTION_NAME)
+                .find_one(doc! {"_id": &creation.id})
+                .await
+                .unwrap()
+        {
+            assert_cancellation_availability(
+                &sandboxes::dto_with_creation(&current_parent, &current),
+                &creation,
+                expected,
+            );
+        }
+    }
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn covered_cancellation_list_batches_conflicting_slot_candidates() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::sync::{Arc, Mutex};
+    let commands = Arc::new(Mutex::new(Vec::<Document>::new()));
+    let seen = commands.clone();
+    let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+        "cma_cancel_dto_batch",
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Started(event) = event
+                && event.command.get_str("find") == Ok(COLLECTION_NAME)
+            {
+                seen.lock().unwrap().push(event.command);
+            }
+        }),
+    )
+    .await;
+    let (f, creation) = covered_setup("/api/v1/agents", None).await;
+    let original = parent(&f, &creation).await;
+    // Legacy conflicts can precede the unique slot index. Each page still needs one lookup.
+    for index in 0..3 {
+        let mut row = original.clone();
+        row.id = uuid::Uuid::new_v4().to_string();
+        row.idempotency_key = Some(format!("original-{index}"));
+        let mut c = creation.clone();
+        c.id = uuid::Uuid::new_v4().to_string();
+        c.sandbox_ref_id = row.id.clone();
+        c.idempotency_key = row.idempotency_key.clone().unwrap();
+        if index == 2 {
+            c.covered_key = None;
+        }
+        db.collection::<AssistantCmaSandbox>(PARENTS)
+            .insert_one(&row)
+            .await
+            .unwrap();
+        db.collection::<AssistantCmaCreation>(COLLECTION_NAME)
+            .insert_one(&c)
+            .await
+            .unwrap();
+    }
+    commands.lock().unwrap().clear();
+    let page = sandboxes::list(&db, &f.owner, None).await.unwrap();
+    assert_eq!(page.sandboxes.len(), 3);
+    assert_eq!(
+        page.sandboxes
+            .iter()
+            .filter(|s| s.cancel_creation_available)
+            .count(),
+        2
+    );
+    assert!(page.conflict);
+    let queries = commands.lock().unwrap().clone();
+    assert_eq!(queries.len(), 1);
+    assert_eq!(
+        queries[0].get_document("projection").unwrap(),
+        &doc! {"_id":0,"sandbox_ref_id":1}
+    );
+    for dto in &page.sandboxes {
+        assert_cancellation_availability(dto, &creation, dto.cancel_creation_available);
+    }
+    db.drop().await.unwrap();
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn covered_cancellation_detail_keeps_eligibility_when_observation_is_unavailable() {
+    let (f, creation) = covered_setup("/api/v1/agents", None).await;
+    let held = parent(&f, &creation).await;
+    f.db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
+        .delete_one(doc! {"_id": &f.catalog.id})
+        .await
+        .unwrap();
+    let dto = sandboxes::detail_live(&f.db, &f.gateway(), &f.owner, &held.id)
+        .await
+        .unwrap();
+    assert_eq!(dto.observation_state, SandboxObservationState::Unknown);
+    assert_cancellation_availability(&dto, &creation, true);
+    f.db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn covered_creation_lost_before_allocation_releases_only_on_never_received() {
     let (f, c) = covered_setup(SANDBOX_CREATE, Some(ResponseTemplate::new(503))).await;
@@ -782,6 +1004,34 @@ async fn covered_cancellation_waits_for_terminal_evidence_and_replays_idempotent
     let (f, c) = covered_setup("/api/v1/agents", None).await;
     let before = parent(&f, &c).await;
     assert!(c.operation_id.is_none());
+    let detail = sandboxes::detail_live(&f.db, &f.gateway(), &f.owner, &before.id)
+        .await
+        .unwrap();
+    assert_cancellation_availability(&detail, &c, true);
+    let renamed =
+        sandboxes::update_label(&f.db, &f.owner, &before.id, before.generation, "Renamed")
+            .await
+            .unwrap();
+    assert_cancellation_availability(&renamed, &c, true);
+    covered_reply(
+        &f,
+        &c,
+        json!({"kind":"unknown","reason":"recovery_required"}),
+    )
+    .await;
+    let recovered = recover_creation(
+        &f.db,
+        &f.keys,
+        &f.gateway(),
+        &f.owner,
+        &before.id,
+        before.generation,
+    )
+    .await
+    .unwrap();
+    assert!(recovered.pending);
+    assert_cancellation_availability(&recovered.sandbox, &c, true);
+    f.server.reset().await;
     covered_reply(&f, &c, json!({"kind":"in_progress"})).await;
     assert_eq!(
         recovery::recover_one(&f.db, &f.gateway(), &before)
@@ -821,6 +1071,9 @@ async fn covered_cancellation_waits_for_terminal_evidence_and_replays_idempotent
             .await
             .unwrap();
     assert!(!result.pending);
+    assert_cancellation_availability(&result.sandbox, &c, false);
+    let listed = sandboxes::list(&f.db, &f.owner, None).await.unwrap();
+    assert_cancellation_availability(&listed.sandboxes[0], &c, false);
     assert!(!parent(&f, &c).await.occupies_account_slot);
     assert_eq!(
         f.saved(&c.id).await.operation_id.as_deref(),

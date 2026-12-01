@@ -390,7 +390,7 @@ pub(crate) async fn cancel_covered(
     }
     if !parent.occupies_account_slot && creation.submission_state == "confirmed_not_created" {
         return Ok(sandboxes::SandboxCommandDto {
-            sandbox: sandboxes::SandboxDto::from(&parent),
+            sandbox: sandboxes::owner_dto(db, &parent).await?,
             pending: false,
         });
     }
@@ -415,6 +415,6 @@ pub(crate) async fn cancel_covered(
     }
     Ok(sandboxes::SandboxCommandDto {
         pending: after.occupies_account_slot,
-        sandbox: sandboxes::SandboxDto::from(&after),
+        sandbox: sandboxes::owner_dto(db, &after).await?,
     })
 }

@@ -1751,7 +1751,7 @@ async fn recover_creation_core(
         let parent = sandboxes::get_owned(db, owner, id).await?;
         return Ok(sandboxes::SandboxCommandDto {
             pending: parent.occupies_account_slot && parent.cma_sandbox_id.is_none(),
-            sandbox: sandboxes::SandboxDto::from(&parent),
+            sandbox: sandboxes::owner_dto(db, &parent).await?,
         });
     }
     if !matches!(
@@ -1822,7 +1822,7 @@ async fn recover_creation_core(
     let parent = sandboxes::get_owned(db, owner, id).await?;
     require_parent(&current, &parent)?;
     Ok(sandboxes::SandboxCommandDto {
-        sandbox: sandboxes::SandboxDto::from(&parent),
+        sandbox: sandboxes::dto_with_creation(&parent, &current),
         pending: !matches!(
             current.submission_state.as_str(),
             "confirmed" | "confirmed_not_created"

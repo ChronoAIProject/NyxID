@@ -6,7 +6,10 @@ import {
   within,
 } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
-import type { CmaSandbox } from "@/schemas/assistant-cma-sandbox";
+import {
+  cmaSandboxSchema,
+  type CmaSandbox,
+} from "@/schemas/assistant-cma-sandbox";
 import {
   AssistantCmaSandboxesPage,
   CmaSandboxCard,
@@ -53,6 +56,7 @@ const row: CmaSandbox = {
   cma_sandbox_id: "sbx-one",
   generation: 2,
   occupies_account_slot: true,
+  cancel_creation_available: false,
   admission_state: "associated",
   observation_state: "ready",
   resource_state: "ready",
@@ -122,6 +126,7 @@ it("requires explicit confirmation before cancelling an unknown creation and ret
     <CmaSandboxCard
       sandbox={{
         ...row,
+        cancel_creation_available: true,
         cma_sandbox_id: null,
         admission_state: "unknown",
         observation_state: "unknown",
@@ -130,9 +135,13 @@ it("requires explicit confirmation before cancelling an unknown creation and ret
   );
   fireEvent.click(screen.getByRole("button", { name: "Cancel creation" }));
   const dialog = screen.getByRole("dialog");
-  expect(within(dialog).getByText(/CMA must confirm its terminal outcome/)).toBeVisible();
+  expect(
+    within(dialog).getByText(/CMA must confirm its terminal outcome/),
+  ).toBeVisible();
   expect(mocks.command).not.toHaveBeenCalled();
-  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel creation" }));
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: "Cancel creation" }),
+  );
   await waitFor(() =>
     expect(mocks.command).toHaveBeenCalledWith({
       id: row.id,
@@ -142,6 +151,44 @@ it("requires explicit confirmation before cancelling an unknown creation and ret
   );
   expect(screen.getByText(/allocation remains reserved/i)).toBeVisible();
   expect(mocks.retire).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["an uncovered Agent creation", false],
+  ["a covered direct Sandbox creation", false],
+  ["an older server response without eligibility", undefined],
+] as const)(
+  "keeps recovery available without cancellation for %s",
+  (_, available) => {
+    const sandbox = cmaSandboxSchema.parse({
+      ...row,
+      cma_sandbox_id: null,
+      admission_state: "unknown",
+      observation_state: "unknown",
+      cancel_creation_available: available,
+    });
+    expect(sandbox.cancel_creation_available).toBe(false);
+    render(<CmaSandboxCard sandbox={sandbox} />);
+    expect(
+      screen.getByRole("button", { name: "Recover creation" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Cancel creation" }),
+    ).not.toBeInTheDocument();
+    expect(mocks.command).not.toHaveBeenCalled();
+  },
+);
+
+it("requires an unassociated recoverable slot even when cancellation is advertised", () => {
+  render(
+    <CmaSandboxCard sandbox={{ ...row, cancel_creation_available: true }} />,
+  );
+  expect(
+    screen.queryByRole("button", { name: "Recover creation" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Cancel creation" }),
+  ).not.toBeInTheDocument();
 });
 
 it("offers retirement retry after a failed dialog is closed and the page reopens", async () => {

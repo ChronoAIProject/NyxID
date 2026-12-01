@@ -33,6 +33,7 @@ pub enum Command {
     Pause,
     Revive,
     RecoverCreation,
+    /// The owner DTO advertises eligibility; execution revalidates the durable creation.
     CancelCreation,
 }
 #[derive(Deserialize)]
