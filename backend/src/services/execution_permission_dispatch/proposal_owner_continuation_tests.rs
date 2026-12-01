@@ -1317,22 +1317,27 @@ async fn owner_permission_resume_readiness_failure_preserves_known_success_and_a
                     .is_none()
             );
         } else {
+            // Continuation readiness is optional at the provider-resume boundary.
+            // A failed lookup must not abort the approved effect: it remains a
+            // durable receipt and is not handed to the model for continuation.
             readiness_dependency(&f, true).await;
+            let receipt = execute(&f, &resumed).await.unwrap();
+            assert!(receipt.text.contains("HTTP 200"));
+            assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+            assert_eq!(model.calls.lock().unwrap().len(), 1);
+            readiness_dependency(&f, false).await;
+            let replay = execute(&f, &resumed).await.unwrap();
+            assert!(replay.text.contains("HTTP 200"));
+            assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+            assert_eq!(model.calls.lock().unwrap().len(), 1);
+            drop(model);
+            f.cleanup().await;
+            continue;
         }
         let error = execute(&f, &resumed).await.unwrap_err();
         assert_eq!(error.code, "assistant_unavailable");
-        assert_eq!(
-            error.stage,
-            if after_send {
-                "permission_release"
-            } else {
-                "permission_resume"
-            }
-        );
-        assert_eq!(
-            f.server.received_requests().await.unwrap().len(),
-            usize::from(after_send)
-        );
+        assert_eq!(error.stage, "permission_release");
+        assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
         assert_eq!(model.calls.lock().unwrap().len(), 1);
         readiness_dependency(&f, false).await;
         assert_eq!(
