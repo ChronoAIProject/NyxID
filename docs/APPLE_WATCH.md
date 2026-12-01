@@ -17,9 +17,12 @@ thread.
 - **Agent**: "New chat" starts a new thread with that agent; a thread row
   (title on two lines, age) continues that thread. Untouched empty threads are
   hidden.
-- **New chat**: an agent pill (tap to switch agents), a big mic ("Tap to
-  speak"), one suggestion chip ("Plan my day" for NyxBot, "What's new?" for a
-  specialist) and a keyboard button.
+- **New chat**: an agent pill (tap to switch agents), a **Voice / Dictation**
+  switch, a large input button, one suggestion chip ("Plan my day" for NyxBot,
+  "What's new?" for a specialist) and a keyboard button. Voice says "Speak,
+  then hear the reply"; Dictation says "Dictate a text message". The content
+  scrolls to keep every control reachable on smaller displays and with larger
+  text.
 - **Thread**: the whole conversation, like a messages app: the person's
   messages in bubbles on the right, the agent's replies in full on the left,
   opening at the newest message. "Earlier" loads 30 older messages at a time
@@ -28,7 +31,8 @@ thread.
   activity ("Checking your calendar…") under the last message, and Stop. If the
   agent is waiting on an approval, the line becomes "Needs your approval" with
   "Review ›"; anything else that needs a decision says "Decide on iPhone".
-  The bottom bar has speaker (read the latest reply aloud) and mic (reply).
+  The bottom bar keeps **Voice / Dictation** available while work runs. When
+  idle it has speaker (read the latest reply aloud) and input (reply).
 - **Handoff** needs no button: while a thread is open, the watch advertises
   its web address (`{frontend}/assistant?c=<id>`), so an iPhone or Mac on the
   same Apple ID with Handoff on can continue it. It opens in Safari, because
@@ -36,24 +40,36 @@ thread.
 - **Approvals**: one card at a time ("1 OF 2"): what is asked, who
   asks, "Read-only" / "Makes changes" and how long it lasts. Swipe right or tap
   Allow, swipe left or tap Deny; the result screen offers "Next approval ›".
-- **Settings**: "Read replies aloud" (only with headphones), the account name
-  and Sign out.
+- **Settings**: "Read replies in background" (Voice mode, headphones only),
+  the account name and Sign out.
 - Detail screens put back and the screen's name (agent name, the agent pill,
   "1 OF 2") in the top bar beside the clock. watchOS drops the clock when that
   content is too wide, so it is capped at the screen width minus about 117pt;
   names shrink a little before they truncate (`TopBar` in `App/Theme.swift`).
+  The Ask screen reserves at least 72pt for its compact agent picker so NyxBot
+  and the disclosure arrow fit on a 40mm Watch while retaining the clock.
 - **Setup**: while signed out the watch shows "Connect to iPhone" and a
   six-digit code; see [Sign-in](#sign-in).
 - Agents look the same as on the iPhone and web: NyxBot wears the NyxID mark,
   other agents get initials in a muted colour derived from their id
   (`Core/AgentAvatarModel.swift` mirrors `mobile/src/components/agentAvatarModel.ts`).
 - Colour is earned (`DESIGN.md`): white for the main action and the approvals
-  icon, purple only for unread dots and the working dots. No amber.
+  icon, purple for unread dots and the working dots. Voice mode uses the iPhone
+  composer's mint (`#B4F0DC`), lilac (`#E3B9F4`) and blush (`#F49FDA`) halo
+  around its input button and the conversation edge. The halo brightens during
+  actual speech playback and breathes while work runs. Reduce Motion keeps
+  the glow still; inactive and dimmed displays stop its animation. The glow is
+  decorative and never claims the microphone is recording. No amber.
 - Screen and spoken text stay short; server error prose never reaches the
   watch ("Offline", "Already handled", "Busy. Try again soon").
 - When a reply arrives the watch taps; if the app isn't on screen it posts a
-  local notification with the start of the reply. Replies are read aloud automatically
-  only when headphones are connected.
+  local notification with the start of the reply. Voice reads its submitted
+  question's answer aloud while the chat is active. In the background it reads
+  only with headphones and "Read replies in background" enabled. Dictation
+  keeps replies in text. Switching to Dictation stops playback and cancels
+  automatic reading for a pending answer, even if Voice is selected again.
+  Leaving the chat prevents that chat from starting later playback. The
+  speaker button can read the latest answer explicitly in either mode.
 - Unread activity needs `assistant:notifications`. Without it the Unread page
   shows approvals only and agents show no dots.
 
@@ -147,12 +163,15 @@ API keys, so the watch session is a full account session, like the iPhone's.
   agent dots come from the same list. Opening a thread sends
   `POST /assistant/nyxagent/notifications/read` with
   `{"source":{"type":"conversation","id":…}}`.
-- The mic opens WatchKit's system input chooser with a microphone option and
-  a suggested question. It passes a nonempty suggestions list so watchOS shows
-  the chooser instead of opening the QWERTY keyboard. Dictation returns one
-  text message; cancelling or accepting empty input sends nothing. The separate
-  keyboard button uses `TextFieldLink` for typing. The speech-recognition API
-  isn't available on watchOS.
+- Voice and Dictation share WatchKit's system input chooser. The switch is
+  available on both the Ask screen and each chat; its selection persists on the
+  watch and defaults to Dictation. In either mode the mic passes a nonempty
+  suggestions list so watchOS shows the chooser with a microphone option and a
+  suggested question. Ask uses the agent's suggestion; chat uses "Tell me more".
+  Accepted text sends one trimmed message; cancelling or accepting empty or
+  invalid input sends nothing. Duplicate input presentations are suppressed.
+  The separate keyboard button uses `TextFieldLink` for typing. The
+  speech-recognition API isn't available on watchOS.
 - Opening either dictation or keyboard input stops reply speech and releases
   its playback audio session before presenting the system sheet. Stopping,
   cancelling and completing speech all release the session. Delayed callbacks

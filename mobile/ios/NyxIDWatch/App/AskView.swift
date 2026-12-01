@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// "Tap to speak": ask an agent something. The question goes to the agent's
+/// Choose Voice or Dictation and ask an agent. The question goes to the agent's
 /// own thread, or to a new one (`fresh`), and the chat opens to follow it.
 struct AskView: View {
   let agentId: String?
@@ -15,54 +15,54 @@ struct AskView: View {
   }
 
   var body: some View {
-    VStack(spacing: 6) {
-      Spacer(minLength: 0)
-      DictationButton(suggestion: suggestion, onSubmit: send) {
-        ZStack {
-          Circle()
-            .strokeBorder(Color.white.opacity(0.18), lineWidth: 6)
-            .frame(width: 86, height: 86)
-          Circle()
-            .fill(Color.white)
-            .frame(width: 70, height: 70)
-          Image(systemName: "mic.fill")
-            .font(.system(size: 28, weight: .semibold))
-            .foregroundStyle(.black)
+    @Bindable var model = model
+    ScrollView {
+      VStack(spacing: 12) {
+        WatchInputModePicker(selection: $model.inputMode)
+        DictationButton(
+          suggestion: suggestion,
+          accessibilityLabel: model.inputMode == .voice ? "Speak a question" : "Dictate a message",
+          onSubmit: send
+        ) {
+          WatchMicrophoneLabel(mode: model.inputMode)
+            .padding(8)
+        }
+        .buttonStyle(.plain)
+        Text(model.inputMode == .voice ? "Speak, then hear the reply" : "Dictate a text message")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .multilineTextAlignment(.center)
+        HStack(spacing: 6) {
+          Button(suggestion) {
+            send(suggestion)
+          }
+          .buttonStyle(PillButtonStyle())
+          TextFieldLink(prompt: Text("Ask \(agent?.label ?? "")")) {
+            Image(systemName: "keyboard")
+          } onSubmit: { text in
+            send(text)
+          }
+          .buttonStyle(TextInputButtonStyle(circle: CircleButtonStyle(size: 32)))
+          .accessibilityLabel("Type instead")
         }
       }
-      .buttonStyle(.plain)
-      Text("Tap to speak")
-        .font(.footnote)
-        .foregroundStyle(.secondary)
-      Spacer(minLength: 0)
-      HStack(spacing: 6) {
-        Button(suggestion) {
-          send(suggestion)
-        }
-        .buttonStyle(PillButtonStyle())
-        TextFieldLink(prompt: Text("Ask \(agent?.label ?? "")")) {
-          Image(systemName: "keyboard")
-        } onSubmit: { text in
-          send(text)
-        }
-        .buttonStyle(TextInputButtonStyle(circle: CircleButtonStyle(size: 32)))
-        .accessibilityLabel("Type instead")
-      }
+      .padding(.horizontal, 2)
+      .padding(.vertical, 8)
     }
-    .topBar {
+    .topBar(minimumTitleWidth: 72) {
       Button {
         choosingAgent = true
       } label: {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
           Text(agent?.label ?? "Agent")
-            .font(.footnote.weight(.semibold))
+            .font(.caption2.weight(.semibold))
             .lineLimit(1)
             .minimumScaleFactor(0.75)
           Image(systemName: "chevron.down")
-            .font(.caption2.weight(.bold))
+            .font(.system(size: 8, weight: .bold))
             .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 4)
         .padding(.vertical, 6)
         .background(Capsule().fill(Color.nyxSurface))
       }

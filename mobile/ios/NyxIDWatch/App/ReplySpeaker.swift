@@ -29,8 +29,8 @@ final class ReplySpeaker: NSObject, AVSpeechSynthesizerDelegate {
     synthesizer.delegate = self
   }
 
-  /// Replies are read out automatically only through headphones; the
-  /// speaker button reads them on the watch too.
+  /// Background automatic replies require headphones. Foreground Voice mode
+  /// and the explicit speaker button can use the watch's speaker too.
   static var headphonesConnected: Bool {
     let headphones: Set<AVAudioSession.Port> = [.bluetoothA2DP, .bluetoothLE, .bluetoothHFP, .headphones, .airPlay]
     return AVAudioSession.sharedInstance().currentRoute.outputs.contains { headphones.contains($0.portType) }

@@ -5,7 +5,7 @@ import WatchKit
 
 /// One thread with an agent: the whole conversation, newest at the bottom,
 /// older messages on request. Send a message, follow the work as it
-/// happens, then read (and, with headphones, hear) the answer.
+/// happens, then read or hear the answer in the selected input mode.
 @MainActor
 @Observable
 final class ChatModel {
@@ -40,6 +40,10 @@ final class ChatModel {
   private(set) var waitingForApproval = false
   private(set) var waitingForCard = false
   private(set) var speaking = false
+  private(set) var inputMode: WatchInputMode
+  private var submittedMode: WatchInputMode = .dictation
+  private var foreground = true
+  private var visible = false
   private var follower: Task<Void, Never>?
   private var sentFirstMessage = false
   private var lastSeq = 0
@@ -48,9 +52,10 @@ final class ChatModel {
   static let pollInterval: UInt64 = 2_000_000_000
   static let followLimit: TimeInterval = 10 * 60
 
-  init(target: ChatTarget, service: WatchService) {
+  init(target: ChatTarget, service: WatchService, inputMode: WatchInputMode) {
     self.target = target
     self.service = service
+    self.inputMode = inputMode
     self.conversationId = target.conversationId
     ReplySpeaker.shared.onChange = { [weak self] value in self?.speaking = value }
   }
@@ -59,6 +64,7 @@ final class ChatModel {
   var isEmpty: Bool { messages.isEmpty && pendingQuestion == nil }
 
   func load() async {
+    visible = true
     do {
       if conversationId == nil, !target.fresh, !target.agentId.isEmpty {
         conversationId = try await service.threadId(agentId: target.agentId, home: nil)
@@ -71,6 +77,7 @@ final class ChatModel {
         turnActive = history.conversation.activeTurn != nil
         try? await service.markThreadRead(id)
       }
+      guard visible, !Task.isCancelled else { return }
       if let first = target.firstMessage, !sentFirstMessage {
         sentFirstMessage = true
         status = .idle
@@ -100,8 +107,9 @@ final class ChatModel {
 
   func send(_ raw: String) async {
     let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, !status.isBusy else { return }
+    guard visible, !text.isEmpty, !status.isBusy else { return }
     ReplySpeaker.shared.stop()
+    submittedMode = inputMode
     let baseline = lastSeq
     pendingQuestion = text
     workingLine = "Thinking…"
@@ -114,6 +122,7 @@ final class ChatModel {
     }
     do {
       conversationId = try await service.send(turn)
+      guard visible, !Task.isCancelled else { return }
       WKInterfaceDevice.current().play(.click)
       status = .working
       follow(after: baseline, announce: true)
@@ -145,7 +154,25 @@ final class ChatModel {
     ReplySpeaker.shared.stop()
   }
 
+  func setInputMode(_ mode: WatchInputMode) {
+    inputMode = mode
+    // Once the person chooses text, this turn cannot start reading later,
+    // even if Voice is selected again before the answer arrives.
+    if mode == .dictation {
+      submittedMode = .dictation
+      stopSpeaking()
+    }
+  }
+
+  func setForeground(_ value: Bool) {
+    foreground = value
+    if !value && (!ReplySpeaker.headphonesConnected || !WatchAppModel.shared.speakReplies) {
+      stopSpeaking()
+    }
+  }
+
   func leave() {
+    visible = false
     follower?.cancel()
     follower = nil
     ReplySpeaker.shared.stop()
@@ -165,6 +192,7 @@ final class ChatModel {
   }
 
   private func follow(after baseline: Int, announce: Bool) {
+    guard visible else { return }
     follower?.cancel()
     follower = Task { [weak self] in
       let deadline = Date().addingTimeInterval(Self.followLimit)
@@ -173,6 +201,7 @@ final class ChatModel {
         try? await Task.sleep(nanoseconds: Self.pollInterval)
         guard let self, !Task.isCancelled, let id = self.conversationId else { return }
         guard let history = try? await self.service.history(conversationId: id, limit: 10) else { continue }
+        guard !Task.isCancelled, self.visible else { return }
         self.apply(history)
         switch TurnProgress.evaluate(history, afterSeq: baseline) {
         case .working:
@@ -202,11 +231,14 @@ final class ChatModel {
     }
   }
 
-  /// "We'll tap you when it's ready": a tap, then the answer aloud when
-  /// headphones are connected, or an alert if the wrist is down.
+  /// A tap, the spoken answer in Voice mode, and an alert if the wrist is down.
   private func announceReply() {
     WKInterfaceDevice.current().play(.notification)
-    if WatchAppModel.shared.speakReplies, ReplySpeaker.headphonesConnected {
+    if visible, inputMode.readsReply(
+      submittedIn: submittedMode, foreground: foreground,
+      headphones: ReplySpeaker.headphonesConnected,
+      backgroundReplies: WatchAppModel.shared.speakReplies)
+    {
       speakReply()
     }
     guard WKApplication.shared().applicationState != .active, let reply = latestReply, !reply.failed
@@ -234,6 +266,7 @@ final class ChatModel {
 
 struct ChatView: View {
   @Environment(WatchAppModel.self) private var app
+  @Environment(\.scenePhase) private var scenePhase
   @State private var chat: ChatModel?
   let target: ChatTarget
 
@@ -252,11 +285,14 @@ struct ChatView: View {
       }
     }
     .task {
-      let model = chat ?? ChatModel(target: target, service: app.service)
+      let model = chat ?? ChatModel(target: target, service: app.service, inputMode: app.inputMode)
       chat = model
+      model.setForeground(scenePhase == .active)
       await model.load()
       await app.refreshUnread()
     }
+    .onChange(of: app.inputMode) { _, mode in chat?.setInputMode(mode) }
+    .onChange(of: scenePhase) { _, phase in chat?.setForeground(phase == .active) }
     .onDisappear {
       chat?.leave()
       Task { await app.refreshUnread() }
@@ -265,6 +301,7 @@ struct ChatView: View {
 }
 
 private struct ChatContent: View {
+  @Environment(WatchAppModel.self) private var app
   let chat: ChatModel
   private static let bottomId = "bottom"
 
@@ -297,7 +334,7 @@ private struct ChatContent: View {
           Color.clear.frame(height: 1).id(Self.bottomId)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, 56)
+        .padding(.bottom, 8)
       }
       .onChange(of: chat.messages.last?.id) { _, _ in
         proxy.scrollTo(Self.bottomId, anchor: .bottom)
@@ -309,6 +346,12 @@ private struct ChatContent: View {
     }
     .safeAreaInset(edge: .bottom, spacing: 0) {
       bottomBar
+    }
+    .overlay {
+      if chat.inputMode == .voice {
+        WatchVoiceGlow(working: chat.status.isBusy, speaking: chat.speaking, cornerRadius: 32)
+          .ignoresSafeArea()
+      }
     }
     .topBar {
       // The name alone: beside the clock there is no room for an avatar too.
@@ -369,38 +412,50 @@ private struct ChatContent: View {
 
   @ViewBuilder
   private var bottomBar: some View {
-    HStack {
-      if chat.status.isBusy {
-        Spacer()
-        Button {
-          Task { await chat.stop() }
-        } label: {
-          Label("Stop", systemImage: "stop.fill")
+    VStack(spacing: 6) {
+      WatchInputModePicker(selection: Binding(
+        get: { app.inputMode },
+        set: { mode in
+          app.inputMode = mode
+          chat.setInputMode(mode)
+        }))
+      HStack {
+        if chat.status.isBusy {
+          Spacer()
+          Button {
+            Task { await chat.stop() }
+          } label: {
+            Label("Stop", systemImage: "stop.fill")
+          }
+          .buttonStyle(PillButtonStyle())
+          Spacer()
+        } else {
+          Button {
+            if chat.speaking { chat.stopSpeaking() } else { chat.speakReply() }
+          } label: {
+            Image(systemName: chat.speaking ? "speaker.slash.fill" : "speaker.wave.2.fill")
+          }
+          .buttonStyle(CircleButtonStyle(size: 32))
+          .disabled(chat.latestReply == nil)
+          .accessibilityLabel(chat.speaking ? "Stop reading" : "Read aloud")
+          Spacer()
+          DictationButton(
+            accessibilityLabel: chat.inputMode == .voice ? "Speak a question" : "Dictate a message",
+            onSubmit: { text in
+              Task { await chat.send(text) }
+            }
+          ) {
+            WatchMicrophoneLabel(mode: chat.inputMode, size: 42)
+              .padding(8)
+          }
+          .buttonStyle(.plain)
+          .disabled(chat.status == .loading)
+          Spacer()
+          // Same width as the speaker button, so the mic stays centred.
+          Color.clear
+            .frame(width: 32, height: 32)
+            .accessibilityHidden(true)
         }
-        .buttonStyle(PillButtonStyle())
-        Spacer()
-      } else {
-        Button {
-          if chat.speaking { chat.stopSpeaking() } else { chat.speakReply() }
-        } label: {
-          Image(systemName: chat.speaking ? "speaker.slash.fill" : "speaker.wave.2.fill")
-        }
-        .buttonStyle(CircleButtonStyle(size: 32))
-        .disabled(chat.latestReply == nil)
-        .accessibilityLabel(chat.speaking ? "Stop reading" : "Read aloud")
-        Spacer()
-        DictationButton(onSubmit: { text in
-          Task { await chat.send(text) }
-        }) {
-          Image(systemName: "mic.fill")
-        }
-        .buttonStyle(CircleButtonStyle(primary: true, size: 42))
-        .disabled(chat.status == .loading)
-        Spacer()
-        // Same width as the speaker button, so the mic stays centred.
-        Color.clear
-          .frame(width: 32, height: 32)
-          .accessibilityHidden(true)
       }
     }
     .padding(.horizontal, 6)

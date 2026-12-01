@@ -4,6 +4,7 @@ import WatchKit
 /// The microphone opens the system voice chooser; typing has its own button.
 struct DictationButton<Label: View>: View {
   var suggestion = "Tell me more"
+  var accessibilityLabel = "Dictate message"
   let onSubmit: (String) -> Void
   @ViewBuilder let label: Label
 
@@ -34,7 +35,7 @@ struct DictationButton<Label: View>: View {
       label
     }
     .disabled(opening)
-    .accessibilityLabel("Dictate message")
+    .accessibilityLabel(accessibilityLabel)
     .accessibilityHint("Opens voice input. Choose the microphone to speak.")
     .alert("Couldn't open dictation", isPresented: $unavailable) {
       Button("OK", role: .cancel) {}

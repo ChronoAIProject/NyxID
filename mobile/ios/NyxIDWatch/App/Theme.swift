@@ -9,6 +9,98 @@ extension Color {
   static let nyxDeny = Color.red
 }
 
+/// The iPhone voice composer's mint, lilac and blush halo. It follows real
+/// working/playback state; it never suggests that the microphone is recording.
+struct WatchVoiceGlow: View {
+  var working = false
+  var speaking = false
+  var cornerRadius: CGFloat = 28
+
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.isLuminanceReduced) private var dimmed
+  @Environment(\.scenePhase) private var scenePhase
+
+  private let colors = [
+    Color(red: 180 / 255, green: 240 / 255, blue: 220 / 255),
+    Color(red: 227 / 255, green: 185 / 255, blue: 244 / 255),
+    Color(red: 244 / 255, green: 159 / 255, blue: 218 / 255),
+    Color(red: 180 / 255, green: 240 / 255, blue: 220 / 255),
+  ]
+
+  var body: some View {
+    let animate = !reduceMotion && !dimmed && scenePhase == .active && (working || speaking)
+    TimelineView(.animation(minimumInterval: 1 / 20, paused: !animate)) { context in
+      let time = animate ? context.date.timeIntervalSinceReferenceDate : 0
+      let breath = animate ? (sin(time * .pi / 1.6) + 1) / 2 : 0
+      let gradient = AngularGradient(
+        colors: colors, center: .center,
+        angle: .degrees(animate ? time.truncatingRemainder(dividingBy: 16) / 16 * 360 : 0))
+      let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+      ZStack {
+        shape
+          .strokeBorder(gradient, lineWidth: speaking ? 7 : 5)
+          .blur(radius: speaking ? 8 : 6)
+          .opacity(dimmed ? 0.15 : (speaking ? 0.8 : 0.5) + breath * 0.15)
+        shape
+          .strokeBorder(gradient, lineWidth: 1.5)
+          .opacity(dimmed ? 0.15 : (speaking ? 0.9 : 0.55) + breath * 0.1)
+      }
+    }
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+  }
+}
+
+/// Kept in reach on both the Ask screen and an existing conversation.
+struct WatchInputModePicker: View {
+  @Binding var selection: WatchInputMode
+
+  var body: some View {
+    HStack(spacing: 2) {
+      ForEach(WatchInputMode.allCases) { mode in
+        Button {
+          selection = mode
+        } label: {
+          Label(mode.title, systemImage: mode.symbol)
+            .font(.system(size: 11, weight: .semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .frame(maxWidth: .infinity, minHeight: 34)
+            .foregroundStyle(selection == mode ? Color.white : Color.secondary)
+            .background(Capsule().fill(selection == mode ? Color(white: 0.22) : .clear))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(mode.title) mode")
+        .accessibilityAddTraits(selection == mode ? .isSelected : [])
+        .accessibilityHint(mode == .voice ? "Speak a question and hear the reply" : "Dictate a message with text replies")
+      }
+    }
+    .padding(3)
+    .background(Capsule().fill(Color.nyxSurface))
+  }
+}
+
+struct WatchMicrophoneLabel: View {
+  let mode: WatchInputMode
+  var size: CGFloat = 70
+
+  var body: some View {
+    ZStack {
+      if mode == .voice {
+        WatchVoiceGlow(cornerRadius: size / 2 + 8)
+          .frame(width: size + 16, height: size + 16)
+      }
+      Circle().fill(Color.white)
+        .frame(width: size, height: size)
+      Image(systemName: mode.symbol)
+        .font(.system(size: size * 0.4, weight: .semibold))
+        .foregroundStyle(.black)
+    }
+    .frame(width: size, height: size)
+    .accessibilityHidden(true)
+  }
+}
+
 /// Releases reply playback before the keyboard's TextFieldLink opens.
 /// A primitive style covers touch and accessibility activation equally.
 struct TextInputButtonStyle: PrimitiveButtonStyle {
@@ -94,6 +186,7 @@ struct PageHeader: View {
 /// the system top bar beside the clock: `.topBar { … }`.
 struct TopBar<Title: View>: View {
   @Environment(\.dismiss) private var dismiss
+  var minimumTitleWidth: CGFloat = 56
   @ViewBuilder let title: Title
 
   var body: some View {
@@ -112,7 +205,7 @@ struct TopBar<Title: View>: View {
       }
       .lineLimit(1)
       .minimumScaleFactor(0.7)
-      .frame(maxWidth: Self.titleWidth, alignment: .leading)
+      .frame(maxWidth: max(minimumTitleWidth, Self.titleWidth), alignment: .leading)
       .fixedSize(horizontal: false, vertical: true)
     }
   }
@@ -138,10 +231,10 @@ extension View {
 
   /// Puts back + title in the top bar. Scrolling screens otherwise keep an
   /// empty title band, which wastes a fifth of the screen.
-  func topBar<Title: View>(@ViewBuilder _ title: @escaping () -> Title) -> some View {
+  func topBar<Title: View>(minimumTitleWidth: CGFloat = 56, @ViewBuilder _ title: @escaping () -> Title) -> some View {
     toolbar {
       ToolbarItem(placement: .topBarLeading) {
-        TopBar(title: title)
+        TopBar(minimumTitleWidth: minimumTitleWidth, title: title)
       }
     }
   }
