@@ -1008,6 +1008,8 @@ jobs:
           swift test
 
   mobile-ios-dependencies:
+    permissions:
+      contents: read
     name: Mobile iOS dependency compatibility
     needs: changes
     if: >-

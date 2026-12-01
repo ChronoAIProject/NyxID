@@ -1842,6 +1842,28 @@ async fn cli_callback_code_requires_pkce_and_installs_session_once_on_redemption
         .update_one(doc! {"_id": &id}, doc! {"$set":{"mfa_enabled":true}})
         .await
         .unwrap();
+    // A rollout-exempt session is still usable, but cannot derive a new login
+    // without actual MFA assurance. A fully unassured session is rejected by
+    // AuthUser before the derivation guard and would not test this boundary.
+    state
+        .db
+        .collection::<Session>(SESSIONS)
+        .update_one(
+            doc! {"_id": &tokens.session_id},
+            doc! {"$set":{"mfa_exemption":"mobile_rollout"}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .get(format!("{base}/identity"))
+            .bearer_auth(&tokens.access_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
     let response = issue().send().await.unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let error: Value = response.json().await.unwrap();
