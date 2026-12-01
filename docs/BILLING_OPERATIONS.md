@@ -665,7 +665,10 @@ Their presence on the monthly tax invoice requires separate acceptance evidence.
 ## Resolve a Stripe refund or dispute
 
 Stripe records the money returned and the outcome of a dispute. NyxID holds
-further spending while a refund or dispute needs review. A successful refund
+further spending while a refund or dispute needs review. The hold also blocks
+outgoing purchased-credit transfers and wallet-backed linked funding,
+as specified in the [transfer payment-review contract](plans/org-credit-funding.md#stripe-payment-review-holds).
+Incoming transfers retain the destination's hold. A successful refund
 requires an explicit credit decision. Refunds use the untaxed offer price: a USD
 20 refund at USD 1 per credit corresponds to 20 credits; USD 100 corresponds to
 100 credits. The approved reversal cannot exceed that untaxed price conversion;
