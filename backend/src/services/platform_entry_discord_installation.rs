@@ -754,6 +754,10 @@ mod tests {
         failed_creates: Arc<AtomicUsize>,
     }
     impl Fixture {
+        #[allow(
+            deprecated,
+            reason = "fetch_update supports the pinned Rust 1.98.1 CI toolchain"
+        )]
         async fn new() -> Self {
             let db =
                 crate::test_utils::connect_transaction_test_database("native_discord_installation")

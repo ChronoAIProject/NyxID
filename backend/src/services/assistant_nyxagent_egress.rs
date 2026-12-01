@@ -356,6 +356,7 @@ impl NyxAgentEgress for Egress {
             &service.id,
             &operation,
             false,
+            Some(&key.id),
         )
         .await?
         {
@@ -431,6 +432,9 @@ impl NyxAgentEgress for Egress {
         if let Some(body) = request.body.as_ref().filter(|_| request.relative_path == "v1/responses")
             && let Some(proof) = super::assistant_platform_model::Orchestration::for_body(state, &row, body).await? {
             context = context.with_platform_model_orchestration(&proof);
+        }
+        if context.billing_owner_id == row.user_id {
+            context.turn_usage = super::billing::turn_usage_identity(&row);
         }
         context.org_channel_guest = org_access
             .as_ref()

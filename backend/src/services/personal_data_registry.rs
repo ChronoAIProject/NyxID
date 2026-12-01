@@ -956,12 +956,28 @@ pub static ENTRIES: &[Entry] = &[
         why: "billing_account_verify_state is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
     },
     Entry {
+        collection: "billing_credit_transfers",
+        owner: OwnerSelector::Fields(&["actor_user_id", "source_owner_id", "destination_owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "billing_credit_transfers retains immutable financial transfer and recovery evidence; source erasure scrubs free-text notes while preserving accounting and opaque attribution.",
+    },
+    Entry {
         collection: "billing_cutover_operations",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::NotPersonal("shared or coordination record"),
         export: Export::Excluded(ExclusionReason::NotPersonal),
         export_selector: ExportSelector::None,
         why: "billing_cutover_operations is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
+    },
+    Entry {
+        collection: "billing_funding_links",
+        owner: OwnerSelector::Fields(&["donor_user_id", "org_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "billing_funding_links retains two-sided consent and revocation evidence for linked personal funding; erasure revokes live links while preserving financial accountability.",
     },
     Entry {
         collection: "billing_hold_observations",
@@ -1086,6 +1102,14 @@ pub static ENTRIES: &[Entry] = &[
         export: Export::Excluded(ExclusionReason::RetainedRecord),
         export_selector: ExportSelector::None,
         why: "billing_topup_sessions is retained as FinancialBilling evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
+    },
+    Entry {
+        collection: "billing_transferred_purchase_lots",
+        owner: OwnerSelector::Fields(&["owner_id", "source_owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "billing_transferred_purchase_lots retains purchase provenance and targeted-expiry recovery evidence so erasure cannot change purchased-credit accounting.",
     },
     Entry {
         collection: "billing_usage_comparison_control",
@@ -3433,6 +3457,14 @@ pub static ENTRIES: &[Entry] = &[
         export: Export::Section("account"),
         export_selector: ExportSelector::Person("_id"),
         why: "users is cleaned by the source lifecycle, which applies the domain-specific external-effect and ownership fences.",
+    },
+    Entry {
+        collection: "zoho_lark_transfers",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("account"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "zoho_lark_transfers holds personal archive consent and receipts. Owner erasure removes local records while leaving external Drive files with their owner.",
     },
 ];
 

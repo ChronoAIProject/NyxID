@@ -64,6 +64,18 @@ describe("parseAssistantSearch", () => {
       {},
     );
   });
+
+  it("preserves a machine target only in Access, including server-linked groups", () => {
+    const group = `nyxg-${"a".repeat(32)}`;
+    expect(parseAssistantSearch({ agent: "a1", details: "grants", machine: "node-1", c: group }))
+      .toEqual({ agent: "a1", details: "grants", machine: "node-1", g: group });
+    for (const details of [undefined, "overview", "skills", "memory", "channels"]) {
+      expect(parseAssistantSearch({ details, machine: "node-1" })).not.toHaveProperty("machine");
+    }
+    for (const machine of ["", 1, true, ["node-1"]]) {
+      expect(parseAssistantSearch({ details: "grants", machine })).toEqual({ details: "grants" });
+    }
+  });
 });
 
 /**

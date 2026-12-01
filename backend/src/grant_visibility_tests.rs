@@ -107,6 +107,9 @@ fn grant(recipient_user_id: &str, issued_ledgered_at: Option<DateTime<Utc>>) -> 
         status: CreditGrantStatus::Active,
         issued_ledgered_at,
         terminal_ledgered_at: None,
+        allow_org_transfer: false,
+        transfer_origin: None,
+        transferred_out: crate::models::credits::Credits::ZERO,
         terminal_amount: crate::models::credits::Credits::from_micros(0),
         active_settlement: None,
         created_at: now,
@@ -268,6 +271,7 @@ async fn admin_grant_responses_expose_rollout_and_pending_activation() {
         State(fixture.state.clone()),
         test_auth_user(&fixture.platform_admin_id),
         Json(IssueGrantRequest {
+            allow_org_transfer: false,
             amount: None,
             service_limits: Vec::new(),
             request_id: None,

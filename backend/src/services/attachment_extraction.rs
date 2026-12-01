@@ -12,6 +12,12 @@ use tokio::{
     sync::Semaphore,
 };
 
+mod ephemeral;
+mod pdf_forms;
+mod pdf_metrics;
+mod pdf_text;
+pub(crate) use ephemeral::extract_ephemeral;
+
 pub const MAX_BYTES: usize = nyxid_machine::MAX_ATTACHMENT_UPLOAD_BYTES;
 pub(crate) const MAX_PDF_PAGES: usize = 200;
 const MAX_TEXT: usize = 1_000_000;
@@ -44,11 +50,60 @@ impl Drop for Extracted {
     }
 }
 
+fn document_read_error(error: std::io::Error) -> AppError {
+    match error.kind() {
+        std::io::ErrorKind::OutOfMemory => AppError::AttachmentExtractionUnavailable,
+        _ => malformed(),
+    }
+}
+
 fn bad(message: &'static str) -> AppError {
     AppError::BadRequest(message.into())
 }
 fn malformed() -> AppError {
     bad("Malformed or unsupported attachment. Use PDF, DOCX, UTF-8 text, PNG, JPEG, GIF or WebP.")
+}
+
+// Content/encoding failures belong to one page. Resource failures must never
+// become a successful partial document, including reads of an earlier page.
+#[derive(Debug)]
+enum PdfError {
+    Unread,
+    Limit(AppError),
+}
+
+impl std::fmt::Display for PdfError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unread => f.write_str("Unread PDF page"),
+            Self::Limit(error) => error.fmt(f),
+        }
+    }
+}
+
+type PdfResult<T> = Result<T, PdfError>;
+
+fn pdf_unread() -> PdfError {
+    PdfError::Unread
+}
+
+fn pdf_limit() -> PdfError {
+    PdfError::Limit(bad("PDF exceeds the text or Form resource limit."))
+}
+
+#[derive(Default)]
+struct PdfTextBudget(usize);
+
+impl PdfTextBudget {
+    fn charge(&mut self, chars: usize) -> PdfResult<()> {
+        self.0 = self.0.saturating_add(chars);
+        if self.0 > MAX_TEXT {
+            return Err(PdfError::Limit(bad(
+                "Document exceeds one million extracted characters.",
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// PDFs can consist entirely of UTF-8 bytes; recognize their structure before
@@ -57,8 +112,25 @@ pub(crate) fn is_pdf(bytes: &[u8]) -> bool {
     bytes.starts_with(b"%PDF-")
 }
 
+// ZIP local-file, empty-archive and spanned-archive signatures. A two-byte
+// prefix also matches ordinary UTF-8 text beginning with "PK".
+fn is_zip(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+}
+
 /// Filename is only a hint for text dialects; every hinted structure is validated.
+#[cfg(test)]
 fn parse(bytes: &[u8], extension: &str) -> AppResult<Extracted> {
+    parse_document(bytes, extension, None)
+}
+
+fn parse_document(
+    bytes: &[u8],
+    extension: &str,
+    requested_page: Option<usize>,
+) -> AppResult<Extracted> {
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
         return Err(bad("Upload must contain 1 byte to 20 MiB."));
     }
@@ -96,7 +168,10 @@ fn parse(bytes: &[u8], extension: &str) -> AppResult<Extracted> {
             ));
         }
         let pages = document.get_pages();
-        if pages.is_empty() || pages.len() > MAX_PDF_PAGES {
+        if pages.is_empty() {
+            return Err(malformed());
+        }
+        if pages.len() > MAX_PDF_PAGES {
             return Err(bad("PDF must contain at most 200 pages."));
         }
         let mut out = Extracted {
@@ -107,11 +182,25 @@ fn parse(bytes: &[u8], extension: &str) -> AppResult<Extracted> {
         };
         let mut coverage = crate::models::assistant_upload::PdfCoverage::default();
         let mut chars = 0;
-        for page in pages.keys() {
-            let text = document.extract_text(&[*page]).map_err(|_| malformed())?;
+        let mut budget = PdfTextBudget::default();
+        let mut requested_error = None;
+        for (page, object_id) in &pages {
+            let (text, unread) =
+                match pdf_text::page_text_bounded(&document, *page, *object_id, &mut budget) {
+                    Ok(text) => (text, false),
+                    Err(PdfError::Unread) => (String::new(), true),
+                    Err(PdfError::Limit(error)) => return Err(error),
+                };
             if text.chars().any(|c| !c.is_whitespace()) {
                 coverage.text_pages.push(*page);
             } else {
+                if requested_page == Some(*page as usize) {
+                    requested_error = Some(if unread {
+                        malformed()
+                    } else {
+                        ephemeral::textless_page(&document, *object_id)?
+                    });
+                }
                 coverage.unread_pages.push(*page);
             }
             out.sections.push(Section {
@@ -124,6 +213,13 @@ fn parse(bytes: &[u8], extension: &str) -> AppResult<Extracted> {
             }
             out.text.push_str(&text);
             out.text.push('\n');
+            budget.charge(1).map_err(|error| match error {
+                PdfError::Limit(error) => error,
+                PdfError::Unread => malformed(),
+            })?;
+        }
+        if let Some(error) = requested_error {
+            return Err(error);
         }
         coverage.classification = if coverage.text_pages.is_empty() {
             "no_text"
@@ -136,7 +232,7 @@ fn parse(bytes: &[u8], extension: &str) -> AppResult<Extracted> {
         out.pdf = Some(coverage);
         return Ok(out);
     }
-    if bytes.starts_with(b"PK") {
+    if is_zip(bytes) {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| malformed())?;
         if archive.len() > 1000 {
             return Err(bad("DOCX contains too many ZIP entries."));
@@ -162,7 +258,7 @@ fn parse(bytes: &[u8], extension: &str) -> AppResult<Extracted> {
             (&mut file)
                 .take(remaining + 1)
                 .read_to_end(&mut expanded)
-                .map_err(|_| malformed())?;
+                .map_err(document_read_error)?;
             if expanded.len() as u64 > remaining {
                 return Err(bad("DOCX exceeds the 40 MiB decompression limit."));
             }
@@ -216,6 +312,7 @@ fn parse(bytes: &[u8], extension: &str) -> AppResult<Extracted> {
             label: "Document".into(),
         }];
         let mut document = false;
+        let mut in_run = false;
         let mut in_text = false;
         let mut chars = 0;
         let mut structure = XmlStructure::default();
@@ -231,9 +328,26 @@ fn parse(bytes: &[u8], extension: &str) -> AppResult<Extracted> {
                     }
                     document = true;
                 }
+                Event::Start(e) if e.local_name().as_ref() == b"r" => in_run = true,
+                Event::End(e) if e.local_name().as_ref() == b"r" => in_run = false,
                 Event::Start(e) if e.local_name().as_ref() == b"t" => in_text = true,
                 Event::End(e) if e.local_name().as_ref() == b"t" => in_text = false,
+                Event::Start(e) | Event::Empty(e)
+                    if in_run && matches!(e.local_name().as_ref(), b"tab" | b"br" | b"cr") =>
+                {
+                    text.push(if e.local_name().as_ref() == b"tab" {
+                        '\t'
+                    } else {
+                        '\n'
+                    });
+                    chars += 1;
+                }
                 Event::Text(e) if in_text => {
+                    let decoded = e.xml10_content().map_err(|_| malformed())?;
+                    chars += decoded.chars().count();
+                    text.push_str(&decoded);
+                }
+                Event::CData(e) if in_text => {
                     let decoded = e.xml10_content().map_err(|_| malformed())?;
                     chars += decoded.chars().count();
                     text.push_str(&decoded);
@@ -353,31 +467,47 @@ impl XmlStructure {
 }
 
 /// Worker protocol: extension line then raw bytes; JSON response, never parser stderr.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WorkerOutput {
+    Document(Extracted),
+    Page(ephemeral::EphemeralPage),
+}
+
 pub fn worker() {
     let result = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("worker runtime")
         .block_on(async {
             tokio::task::spawn_blocking(|| {
-                let mut input = Vec::new();
+                let mut input = zeroize::Zeroizing::new(Vec::new());
                 std::io::stdin()
                     .take((MAX_BYTES + 33) as u64)
                     .read_to_end(&mut input)
-                    .map_err(|_| malformed())?;
+                    .map_err(|_| AppError::AttachmentExtractionUnavailable)?;
                 let split = input
                     .iter()
                     .position(|b| *b == b'\n')
                     .filter(|n| *n <= MAX_EXTENSION_HINT_BYTES)
                     .ok_or_else(malformed)?;
                 let extension = std::str::from_utf8(&input[..split]).map_err(|_| malformed())?;
-                parse(&input[split + 1..], extension)
+                let bytes = &input[split + 1..];
+                if let Ok(cursor) = std::env::var("NYX_ATTACHMENT_PAGE") {
+                    let (page, chunk) = cursor.split_once('/').ok_or_else(malformed)?;
+                    let page = page.parse().map_err(|_| malformed())?;
+                    let chunk = chunk.parse().map_err(|_| malformed())?;
+                    ephemeral::read(bytes, extension, page, chunk).map(WorkerOutput::Page)
+                } else {
+                    parse_document(bytes, extension, None).map(WorkerOutput::Document)
+                }
             })
             .await
         });
-    let response: Result<Extracted, String> = match result {
+    let response: Result<WorkerOutput, String> = match result {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(AppError::BadRequest(message))) => Err(message),
-        _ => Err("Attachment extraction failed. Export a simpler document.".into()),
+        // Only parser refusals are valid error replies. The parent handles worker failures.
+        _ => std::process::exit(1),
     };
     // Prefix also lets the test harness invoke the same worker without an extra binary.
     let _ = std::io::stdout().write_all(b"NYX_ATTACHMENT\n");
@@ -392,6 +522,15 @@ async fn extract_deadline(
     extension: String,
     deadline: Duration,
 ) -> AppResult<Extracted> {
+    run_worker(bytes, extension, deadline, None).await
+}
+
+async fn run_worker<T: serde::de::DeserializeOwned + Send + 'static>(
+    bytes: Vec<u8>,
+    extension: String,
+    deadline: Duration,
+    cursor: Option<(usize, usize)>,
+) -> AppResult<T> {
     if bytes.len() > MAX_BYTES {
         return Err(bad("Attachment exceeds 20 MiB."));
     }
@@ -403,9 +542,32 @@ async fn extract_deadline(
         } else {
             extension
         };
+    let bytes = zeroize::Zeroizing::new(bytes);
     let _permit = WORKERS.acquire().await.map_err(|_| malformed())?;
-    let mut command =
-        tokio::process::Command::new(std::env::current_exe().map_err(|_| malformed())?);
+    let executable =
+        std::env::current_exe().map_err(|_| AppError::AttachmentExtractionUnavailable)?;
+    #[cfg(target_os = "linux")]
+    let address_space: libc::rlim_t = 1024 * 1024 * 1024;
+    // Budget separately for the re-executed test image, including coverage builds.
+    // The on-disk length includes debug sections, so this allowance is test-only.
+    #[cfg(all(test, target_os = "linux"))]
+    let address_space = {
+        let image_bytes = executable
+            .metadata()
+            .map_err(|_| AppError::AttachmentExtractionUnavailable)?
+            .len() as libc::rlim_t;
+        let mut inherited = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut inherited) } != 0 {
+            return Err(AppError::AttachmentExtractionUnavailable);
+        }
+        address_space
+            .saturating_add(image_bytes)
+            .min(inherited.rlim_cur)
+    };
+    let mut command = tokio::process::Command::new(executable);
     #[cfg(not(test))]
     command.arg("--attachment-worker");
     #[cfg(test)]
@@ -421,12 +583,15 @@ async fn extract_deadline(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if let Some((page, chunk)) = cursor {
+        command.env("NYX_ATTACHMENT_PAGE", format!("{page}/{chunk}"));
+    }
     // Keep glibc's per-thread arena reservations from crowding the instrumented test binary under RLIMIT_AS.
-    #[cfg(all(test, coverage, target_os = "linux", target_env = "gnu"))]
+    #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
     command.env("MALLOC_ARENA_MAX", "1");
     #[cfg(unix)]
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             // Only async-signal-safe syscalls between fork and exec.
             let cpu = libc::rlimit {
                 rlim_cur: 6,
@@ -438,8 +603,8 @@ async fn extract_deadline(
             #[cfg(target_os = "linux")]
             {
                 let memory = libc::rlimit {
-                    rlim_cur: 1024 * 1024 * 1024,
-                    rlim_max: 1024 * 1024 * 1024,
+                    rlim_cur: address_space,
+                    rlim_max: address_space,
                 };
                 if libc::setrlimit(libc::RLIMIT_AS, &memory) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -453,7 +618,7 @@ async fn extract_deadline(
     }
     let mut child = command
         .spawn()
-        .map_err(|_| bad("Attachment extraction is unavailable. Try again."))?;
+        .map_err(|_| AppError::AttachmentExtractionUnavailable)?;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let operation = async {
@@ -466,19 +631,26 @@ async fn extract_deadline(
             Ok::<_, std::io::Error>(())
         };
         let receive = async {
-            let mut result = Vec::new();
+            let mut result = zeroize::Zeroizing::new(Vec::new());
             stdout
                 .take((MAX_OUTPUT + 1) as u64)
                 .read_to_end(&mut result)
                 .await?;
             Ok::<_, std::io::Error>(result)
         };
-        let (_, output) = tokio::try_join!(send, receive).map_err(|_| malformed())?;
-        let status = child.wait().await.map_err(|_| malformed())?;
-        if !status.success() || output.len() > MAX_OUTPUT {
+        let (_, output) = tokio::try_join!(send, receive)
+            .map_err(|_| AppError::AttachmentExtractionUnavailable)?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| AppError::AttachmentExtractionUnavailable)?;
+        if output.len() > MAX_OUTPUT {
             return Err(bad(
                 "Document exceeds extraction limits. Export a smaller document.",
             ));
+        }
+        if !status.success() {
+            return Err(AppError::AttachmentExtractionUnavailable);
         }
         // Decode away from the async executor too; only bounded output crosses back.
         tokio::task::spawn_blocking(move || {
@@ -486,18 +658,18 @@ async fn extract_deadline(
             let start = output
                 .windows(marker.len())
                 .position(|w| w == marker)
-                .ok_or_else(malformed)?
+                .ok_or(AppError::AttachmentExtractionUnavailable)?
                 + marker.len();
             let mut stream = serde_json::Deserializer::from_slice(&output[start..])
-                .into_iter::<Result<Extracted, String>>();
+                .into_iter::<Result<T, String>>();
             stream
                 .next()
-                .ok_or_else(malformed)?
-                .map_err(|_| malformed())?
+                .ok_or(AppError::AttachmentExtractionUnavailable)?
+                .map_err(|_| AppError::AttachmentExtractionUnavailable)?
                 .map_err(AppError::BadRequest)
         })
         .await
-        .map_err(|_| malformed())?
+        .map_err(|_| AppError::AttachmentExtractionUnavailable)?
     };
     match tokio::time::timeout(deadline, operation).await {
         Ok(result) => result,
@@ -509,6 +681,34 @@ async fn extract_deadline(
             ))
         }
     }
+}
+
+#[cfg(test)]
+fn docx_fixture(data: &[u8]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    writer.start_file("[Content_Types].xml", options).unwrap();
+    writer.write_all(br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).unwrap();
+    writer.start_file("_rels/.rels", options).unwrap();
+    writer.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).unwrap();
+    writer.start_file("word/document.xml", options).unwrap();
+    writer.write_all(data).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+#[cfg(test)]
+fn word_run_fixture(repetitions: usize) -> (Vec<u8>, String) {
+    let paragraphs = r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr><w:r><w:t xml:space="preserve">  Alpha &amp; 中文</w:t><w:tab/><w:t>Beta</w:t><w:br/><w:t>Gamma</w:t><w:cr/><w:t>Delta <![CDATA[<&amp;> 中文]]></w:t></w:r><w:r><w:instrText><![CDATA[ignored instruction]]></w:instrText></w:r></w:p><w:p><w:r><w:t>Second</w:t><w:tab></w:tab><w:t>line</w:t><w:br></w:br><w:t>next</w:t><w:cr></w:cr><w:t>last</w:t></w:r></w:p>"#;
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{}</w:body></w:document>"#,
+        paragraphs.repeat(repetitions)
+    );
+    (
+        docx_fixture(document.as_bytes()),
+        "  Alpha & 中文\tBeta\nGamma\nDelta <&amp;> 中文\nSecond\tline\nnext\nlast\n"
+            .repeat(repetitions),
+    )
 }
 
 #[cfg(test)]
@@ -528,6 +728,94 @@ mod tests {
         assert!(parse(b"{no}", "json").is_err());
         assert!(parse(b"<svg/>", "svg").is_err());
     }
+
+    #[tokio::test]
+    async fn word_runs_preserve_separators_and_literal_cdata_in_shared_worker() {
+        let (bytes, expected) = word_run_fixture(1);
+        let result = extract(bytes, "docx".into()).await.unwrap();
+        assert_eq!(result.text, expected);
+        assert_eq!(result.sections.len(), 1);
+        assert_eq!(result.sections[0].offset, 0);
+    }
+
+    #[tokio::test]
+    async fn pk_prefixed_text_keeps_dialect_and_declared_format_validation() {
+        let source = "PK résumé 中文\n";
+        for (extension, mime) in [
+            ("", "text/plain"),
+            ("txt", "text/plain"),
+            ("text", "text/plain"),
+            ("md", "text/markdown"),
+            ("markdown", "text/markdown"),
+            ("csv", "text/csv"),
+        ] {
+            let parsed = parse(source.as_bytes(), extension).unwrap();
+            assert_eq!(parsed.content_type, mime);
+            assert_eq!(parsed.text, source);
+        }
+        assert_eq!(parse(b"PK", "txt").unwrap().text, "PK");
+        assert_eq!(
+            extract(source.as_bytes().to_vec(), "txt".into())
+                .await
+                .unwrap()
+                .text,
+            source
+        );
+        for extension in ["docx", "pdf", "png", "json", "unknown"] {
+            assert!(parse(source.as_bytes(), extension).is_err());
+        }
+        for signature in [b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"] {
+            assert!(parse(signature, "docx").is_err());
+            assert!(parse(signature, "txt").is_err());
+        }
+    }
+
+    #[test]
+    fn word_separators_and_cdata_count_toward_unicode_limits_and_section_offsets() {
+        let prefix = "中".repeat(4997);
+        let document = format!(
+            "<w:document><w:p><w:r><w:t>{prefix}</w:t><w:tab/><w:t><![CDATA[甲]]></w:t></w:r></w:p><w:p><w:r><w:t>end</w:t></w:r></w:p></w:document>"
+        );
+        let parsed = parse(&docx_fixture(document.as_bytes()), "docx").unwrap();
+        assert_eq!(parsed.text, format!("{prefix}\t甲\nend\n"));
+        assert_eq!(parsed.sections.len(), 2);
+        assert_eq!(parsed.sections[1].offset, 5000);
+
+        let prefix = "中".repeat(MAX_TEXT - 4);
+        for (extra, accepted) in [
+            ("", true),
+            ("<w:tab/>", false),
+            ("<w:t><![CDATA[甲]]></w:t>", false),
+        ] {
+            let document = format!(
+                "<w:document><w:p><w:r><w:t><![CDATA[{prefix}]]></w:t><w:tab/><w:br/><w:cr/>{extra}</w:r></w:p></w:document>"
+            );
+            let result = parse(&docx_fixture(document.as_bytes()), "docx");
+            if accepted {
+                assert_eq!(result.unwrap().text.chars().count(), MAX_TEXT);
+            } else {
+                assert!(result.err().unwrap().to_string().contains("one million"));
+            }
+        }
+    }
+    #[tokio::test]
+    async fn worker_failures_are_retryable_and_malformed_documents_keep_their_error() {
+        assert!(matches!(
+            document_read_error(std::io::ErrorKind::OutOfMemory.into()),
+            AppError::AttachmentExtractionUnavailable
+        ));
+        let error = extract(b"PK fake".to_vec(), "docx".into())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), malformed().to_string());
+        assert_eq!(error.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            AppError::AttachmentExtractionUnavailable.status_code(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
     #[tokio::test]
     async fn isolated_extraction_and_timeout_release_worker() {
         assert_eq!(
@@ -621,23 +909,31 @@ mod tests {
     }
     #[test]
     fn docx_expansion_is_bounded_and_entities_are_not_resolved() {
-        fn zip(data: &[u8]) -> Vec<u8> {
-            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            writer.start_file("[Content_Types].xml", options).unwrap();
-            writer.write_all(br#"<Types><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#).unwrap();
-            writer.start_file("word/document.xml", options).unwrap();
-            writer.write_all(data).unwrap();
-            writer.finish().unwrap().into_inner()
-        }
-        assert!(parse(&zip(&vec![b'a'; MAX_EXPANDED as usize + 1]), "docx").is_err());
-        assert!(parse(&zip(b"<!DOCTYPE a SYSTEM 'file:///private'><a/>"), "docx").is_err());
-        assert!(parse(&zip(b"<w:document><w:p><w:t>unclosed"), "docx").is_err());
-        assert!(parse(&zip(b"<w:document></w:document><w:document/>"), "docx").is_err());
+        assert!(
+            parse(
+                &docx_fixture(&vec![b'a'; MAX_EXPANDED as usize + 1]),
+                "docx"
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &docx_fixture(b"<!DOCTYPE a SYSTEM 'file:///private'><a/>"),
+                "docx"
+            )
+            .is_err()
+        );
+        assert!(parse(&docx_fixture(b"<w:document><w:p><w:t>unclosed"), "docx").is_err());
+        assert!(
+            parse(
+                &docx_fixture(b"<w:document></w:document><w:document/>"),
+                "docx"
+            )
+            .is_err()
+        );
         assert_eq!(
             parse(
-                &zip(b"<w:document><w:p><w:t>Hello &amp; bye</w:t></w:p></w:document>"),
+                &docx_fixture(b"<w:document><w:p><w:t>Hello &amp; bye</w:t></w:p></w:document>"),
                 "docx"
             )
             .unwrap()

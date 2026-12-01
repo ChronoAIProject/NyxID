@@ -2546,6 +2546,17 @@ async fn handle_tools_list(
         );
         return rpc_error(request.id.clone(), -32603, "Failed to load tools");
     }
+    if let Err(error) = crate::services::lark_base_attachment_read::filter_discovery(
+        &state.db,
+        auth.attachment_chat(),
+        &auth.assistant_operation_scopes,
+        &mut services,
+    )
+    .await
+    {
+        tracing::warn!(code = error.error_code(), "Failed to filter Lark reader");
+        return rpc_error(request.id.clone(), -32603, "Failed to load tools");
+    }
     crate::services::agent_operation_scope_service::filter_catalog(
         &auth.assistant_operation_scopes,
         &mut services,
@@ -3389,6 +3400,15 @@ async fn dispatch_tools_call(
             state,
             auth,
             tool_name,
+            &arguments,
+            request.id.clone(),
+        ))
+        .await;
+    }
+    if tool_name == crate::services::zoho_lark_transfer::chat::TOOL {
+        return Box::pin(handle_archive_zoho(
+            state,
+            auth,
             &arguments,
             request.id.clone(),
         ))
@@ -4385,7 +4405,11 @@ fn dispatch_service_tool<'a>(
             .await;
         }
         let (content, business_digest) =
-            box_tool_future(|| retained_results::project(state, auth, content, is_error)).await;
+            if crate::services::lark_base_attachment_read::candidate(endpoint) {
+                (content, None)
+            } else {
+                box_tool_future(|| retained_results::project(state, auth, content, is_error)).await
+            };
         let mut result = content_result_with_diagnostic(
             request.id.clone(),
             content,
@@ -4605,6 +4629,7 @@ async fn authorize_mcp_operation(
             auth.auth_method == AuthMethod::Session,
             target.is_auto_connected,
             auth.chat.as_ref(),
+            auth.api_key_id.as_deref(),
         )
     })
     .await
@@ -4646,6 +4671,7 @@ async fn authorize_mcp_operation(
                         catalog: target.service_id,
                         descriptor: operation.clone(),
                         auto_connected: target.is_auto_connected,
+                        api_key_id: auth.api_key_id.clone(),
                     },
                 ));
             }
@@ -4713,6 +4739,8 @@ async fn wait_for_mcp_approval(
         operation,
         pending.resolution.grant_scope.clone(),
     );
+    request_operation.fresh_decision = pending.resolution.fresh_decision;
+    request_operation.caller_api_key_id = auth.api_key_id.clone();
     request_operation.org_policy = pending.resolution.policy_stamp();
     request_operation.assistant_group = crate::services::org_group_service::approval_binding(
         &state.db,
@@ -4779,6 +4807,19 @@ async fn wait_for_mcp_approval(
                 approval_service::wait_failure_result(error, &req_id, &state.config.frontend_url);
             outcome.to_string()
         })?;
+    approval_service::recheck_after_decision(
+        &state.db,
+        &auth.effective_approval_owner_user_id(),
+        &target.service_owner_user_id,
+        &target.service_id,
+        operation,
+        target.is_auto_connected,
+        auth.api_key_id.as_deref(),
+        &approval_request.approval_mode,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+
     if let Some(chat) = auth.chat.as_ref() {
         crate::services::assistant_activity_decision::approval(
             &state.db,
@@ -5555,6 +5596,32 @@ async fn handle_account_tool(
     tool_result(request_id, &result.value.to_string(), result.is_error)
 }
 
+async fn handle_archive_zoho(
+    state: &AppState,
+    auth: &McpAuthContext,
+    args: &serde_json::Value,
+    id: Option<serde_json::Value>,
+) -> Response {
+    use crate::services::zoho_lark_transfer::chat;
+    let outcome = async {
+        let user = build_permission_dispatch_auth(auth, auth.api_key_credential_id.clone())?;
+        Box::pin(chat::execute(state, &user, args)).await
+    }
+    .await;
+    match outcome {
+        Ok(chat::ResultBody::Card(card)) => tool_result(id, &card.to_string(), true),
+        Ok(chat::ResultBody::Receipt(receipt)) => {
+            tool_result(id, &serde_json::json!(receipt).to_string(), false)
+        }
+        Err(error) => tool_result(
+            id,
+            &serde_json::json!({"error":error.error_key(),"message":error.response_body().message})
+                .to_string(),
+            true,
+        ),
+    }
+}
+
 async fn handle_artifact_delivery(
     state: &AppState,
     auth: &McpAuthContext,
@@ -5925,6 +5992,9 @@ async fn handle_meta_call_tool(
         update_activity_label(state, auth, tool_name).await;
     }
 
+    if tool_name == crate::services::zoho_lark_transfer::chat::TOOL {
+        return Box::pin(handle_archive_zoho(state, auth, &inner_args, request_id)).await;
+    }
     if crate::services::machine_tools::is_tool(tool_name) {
         return handle_machine_tool(state, auth, tool_name, inner_args, request_id).await;
     }
@@ -6386,7 +6456,11 @@ async fn handle_meta_call_tool(
     }
 
     let (content, business_digest) =
-        box_tool_future(|| retained_results::project(state, auth, content, is_error)).await;
+        if crate::services::lark_base_attachment_read::candidate(endpoint) {
+            (content, None)
+        } else {
+            box_tool_future(|| retained_results::project(state, auth, content, is_error)).await
+        };
     // Embed tools/list_changed inline for SSE-capable clients
     let mut result = if changed && client_accepts_sse {
         content_result_with_notifications_and_diagnostic(
@@ -6422,6 +6496,9 @@ async fn chat_native_definitions(
     chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
 ) -> Vec<mcp_service::McpToolDefinition> {
     let mut tools = Box::pin(machine_discovery_definitions(state, chat)).await;
+    if crate::services::zoho_lark_transfer::chat::available(chat) {
+        tools.push(crate::services::zoho_lark_transfer::chat::definition());
+    }
     tools.push(crate::services::assistant_upload_service::definition());
     tools.push(crate::services::assistant_upload_service::list_definition());
     tools.push(crate::services::assistant_nyxagent::conversation_history_definition());
@@ -6762,6 +6839,13 @@ async fn load_all_services_for_meta_tools(
     crate::services::image_publication::filter_discovery(
         &state.db,
         auth.chat.as_ref(),
+        &mut services,
+    )
+    .await?;
+    crate::services::lark_base_attachment_read::filter_discovery(
+        &state.db,
+        auth.attachment_chat(),
+        &auth.assistant_operation_scopes,
         &mut services,
     )
     .await?;
@@ -9507,6 +9591,8 @@ mod tests {
 
         let now = chrono::Utc::now();
         let config = ServiceApprovalConfig {
+            disabled: false,
+            grant_expiry_days: None,
             approvers: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             user_id: org_id.clone(),
@@ -9731,6 +9817,8 @@ mod tests {
             .expect("insert allowlisted cancellation endpoint");
         db.collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
             .insert_one(ServiceApprovalConfig {
+                disabled: false,
+                grant_expiry_days: None,
                 approvers: Default::default(),
                 id: uuid::Uuid::new_v4().to_string(),
                 user_id: actor_id.clone(),
@@ -12606,6 +12694,7 @@ mod skill_authoring_discovery_tests {
         auth.api_key_id = Some("chat-key".into());
         auth.chat = Some(ChatAuthority {
             key_version: 0,
+            turn_usage: None,
             voice_parent_conversation_id: None,
             channel_guest: None,
             platform_model_context: None,

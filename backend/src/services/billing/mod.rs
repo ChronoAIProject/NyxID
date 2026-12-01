@@ -6,6 +6,7 @@ pub mod config;
 mod diagnostic_tests;
 mod diagnostic_text;
 pub mod funding;
+pub mod funding_links;
 pub mod grants;
 mod hold_conservation;
 pub mod lago_client;
@@ -39,6 +40,7 @@ pub(crate) mod stuck_requests;
 mod targets;
 pub mod taxes;
 pub mod topup_expiry;
+pub mod transfers;
 pub(crate) mod usage_checkpoint;
 pub(crate) mod usage_comparison;
 pub(crate) mod usage_delivery;
@@ -224,6 +226,42 @@ pub async fn startup_diagnostics(
     items.extend(topup_expiry::unresolved_diagnostics(db).await?);
     items.extend(hold_conservation::diagnostics(db).await?);
     items.extend(stuck_requests::diagnostics(db).await?);
+    let transfers = db.collection::<crate::models::billing_credit_transfer::BillingCreditTransfer>(
+        crate::models::billing_credit_transfer::COLLECTION_NAME,
+    );
+    let now = Utc::now();
+    let mut stuck=transfers.find(doc! {"$or":[{"status":"manual_review_required"},
+        {"status":{"$in":["source_held","provider_committed"]},"$or":[{"recovery_attempts":{"$gte":5}},{"created_at":{"$lte":mongodb::bson::DateTime::from_chrono(now-chrono::Duration::minutes(30))}}]}]})
+        .limit(50).await?;
+    while let Some(transfer) = stuck.try_next().await? {
+        items.push(BillingStartupDiagnostic {
+            severity: DiagnosticSeverity::Action,
+            technical_details: None,
+            code:"billing_credit_transfer_recovery".into(),summary:"Credit transfer needs operator attention".into(),
+            detail:format!("Transfer {} ({:?}), {} recovery attempts",transfer.id,transfer.status,transfer.recovery_attempts),
+            remediation:"Inspect the immutable provider receipt and the wallet holds. Resolve recovery before releasing funds.".into(),
+            detected_at:transfer.updated_at,
+        });
+    }
+    let mut blocked=db.collection::<crate::models::billing_transferred_purchase_lot::BillingTransferredPurchaseLot>(
+        crate::models::billing_transferred_purchase_lot::COLLECTION_NAME)
+        .find(doc! {"expiry_blocked_at":{"$type":"date"},"$expr":{"$lt":["$expired_credits","$amount"]}}).limit(50).await?;
+    while let Some(lot) = blocked.try_next().await? {
+        items.push(BillingStartupDiagnostic {
+            severity: DiagnosticSeverity::Action,
+            technical_details: None,
+            code: "billing_transferred_purchase_expiry".into(),
+            summary: "Transferred purchase expiry is blocked".into(),
+            detail: format!(
+                "Transferred purchase lot {} for owner {}",
+                lot.id, lot.owner_id
+            ),
+            remediation:
+                "Restore the targeted expiry provider capability and verify purchase provenance."
+                    .into(),
+            detected_at: lot.expiry_blocked_at.unwrap_or(now),
+        });
+    }
     Ok(items)
 }
 
@@ -268,7 +306,9 @@ impl BillingService {
         let lago = match (&config.lago_api_url, &config.lago_api_key) {
             (Some(url), Some(key)) => match LagoClient::new(url.clone(), key.clone()) {
                 Ok(client) => Some(Arc::new(
-                    client.with_payment_provider_code(config.lago_payment_provider_code.clone()),
+                    client
+                        .with_payment_provider_code(config.lago_payment_provider_code.clone())
+                        .with_wallet_transfers(config.lago_wallet_transfer_v1),
                 ) as Arc<dyn LagoApi>),
                 Err(error) => {
                     tracing::warn!(error = %error, "Lago billing client is not configured");
@@ -403,6 +443,7 @@ impl BillingService {
             return;
         }
         webhook::spawn_refresh_worker(self.db.clone(), self.lago.clone());
+        funding_links::spawn(self.db.clone(), self.lago.clone());
     }
 
     pub fn reconciler(&self) -> reconcile::BillingReconciler {
@@ -1927,6 +1968,7 @@ mod tests {
         grants::issue_grants(
             &db,
             grants::IssueCreditGrantInput {
+                allow_org_transfer: false,
                 amount: None,
                 service_limits: Vec::new(),
                 request_id: None,
@@ -2563,6 +2605,8 @@ mod tests {
                 reserved_credits: crate::models::credits::Credits::from_whole(0),
                 pending_lago_debits: crate::models::credits::Credits::from_whole(0),
                 pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+                pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+                active_wallet_transfer: None,
                 has_payment_instrument: false,
                 overdraft_cap_credits: crate::models::credits::Credits::from_whole(0),
                 suspended: false,
@@ -2604,3 +2648,49 @@ mod allocation_policy_tests;
 
 #[cfg(test)]
 mod plan_writers_tests;
+
+/// Snapshot only identifiers exposed by the owner's thread history.
+pub(crate) fn turn_usage_identity(
+    row: &crate::models::assistant_conversation::AssistantConversation,
+) -> Option<Box<crate::models::usage_meter::TurnUsageIdentity>> {
+    let turn = row.active_turn.as_ref()?;
+    if super::channel_guest_access::is_hosted_conversation(&row.id)
+        || row.meta_grant.is_some()
+        || row.guest_model_setup
+        || row.group_id.is_some()
+        || row.collaboration.is_some()
+        || row.platform_thread.is_some()
+        || turn.channel_guest.is_some()
+        || row
+            .channel
+            .as_ref()
+            .is_some_and(|channel| channel.org_execution.is_some())
+    {
+        return None;
+    }
+    let model_label = match row.model.as_str() {
+        "nyxagent/chat" => Some("Default model".into()),
+        model if super::assistant_nyxagent::valid_legacy_model(model) => {
+            model.strip_prefix("nyxagent/").map(str::to_owned)
+        }
+        model if super::assistant_platform_model::valid_id(model) => Some(model.into()),
+        _ => None,
+    };
+    Some(Box::new(crate::models::usage_meter::TurnUsageIdentity {
+        conversation_id: row
+            .voice_parent_conversation_id
+            .as_ref()
+            .unwrap_or(&row.id)
+            .clone(),
+        turn_id: turn.turn_id.clone(),
+        agent_id: row.agent_id.clone(),
+        run_id: turn
+            .automation_work
+            .as_ref()
+            .map(|work| work.run_id.clone())
+            .or_else(|| turn.trigger_run_id.clone()),
+        model_label,
+    }))
+}
+
+pub mod work_export;

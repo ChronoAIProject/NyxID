@@ -1348,7 +1348,7 @@ async fn stuck_source_cleanup_recovers_without_repair_or_replaying_completed_dom
     db.collection::<Document>(JOBS).insert_one(doc! {
         "_id":&id,"user_id":&owner,"requested_by":&owner,"owner_deletion_policy":bson::Bson::Null,
         "status":"pending","inventory_version":INVENTORY_VERSION,"domains":domains,
-        "local_inventory_revision":super::local::LOCAL_INVENTORY_REVISION,
+        "local_inventory_revision":super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION,
         "accepted_at":at,"updated_at":at,"completed_at":bson::Bson::Null,
         "lease_token":bson::Bson::Null,"lease_expires_at":bson::Bson::Null,"retry_at":bson::Bson::Null,
     }).await.unwrap();
@@ -1593,7 +1593,7 @@ async fn in_flight_old_inventory_reconciles_before_source_and_survives_legacy_wr
         assert_eq!(complete.status, ErasureStatus::Complete);
         assert_eq!(
             complete.local_inventory_revision,
-            super::local::LOCAL_INVENTORY_REVISION
+            super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION
         );
         assert_delivery_bystanders_unchanged(&db, &preserved).await;
         assert_eq!(
@@ -2719,6 +2719,30 @@ async fn notification_feed_is_erased_for_exact_person_and_blocks_completion_if_l
             .unwrap()
             .is_some()
     );
+    let retained_transfers =
+        db.collection::<Document>(crate::models::billing_credit_transfer::COLLECTION_NAME);
+    let rows=(0..40).map(|i|doc! {"_id":format!("erase-note-{i}"),"actor_user_id":&owner,"source_owner_id":&owner,
+        "destination_owner_id":"org","note":"personal text","status":"completed","amount":crate::models::credits::Credits::from_whole(1),
+        "idempotency_key":format!("erase-{i}")}).collect::<Vec<_>>();
+    retained_transfers.insert_many(rows).await.unwrap();
+    assert!(!local::source(&db, &job).await.unwrap());
+    assert_eq!(
+        retained_transfers
+            .count_documents(doc! {"source_owner_id":&owner,"note":{"$ne":null}})
+            .await
+            .unwrap(),
+        8
+    );
+    assert!(!local::source(&db, &job).await.unwrap());
+    assert_eq!(
+        retained_transfers
+            .count_documents(doc! {"source_owner_id":&owner,"note":null})
+            .await
+            .unwrap(),
+        40
+    );
+    assert!(local::source(&db, &job).await.unwrap());
+    assert_eq!(retained_transfers.count_documents(doc! {"source_owner_id":&owner,"amount":crate::models::credits::Credits::from_whole(1)}).await.unwrap(),40);
     let leftover = crate::test_utils::seed_notification_purge_probe(&db, &owner, doc! {}).await;
     assert!(!local::source(&db, &job).await.unwrap());
     db.collection::<Document>("assistant_notifications")

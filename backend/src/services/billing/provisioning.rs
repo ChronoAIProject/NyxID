@@ -12,6 +12,7 @@ use crate::models::billing_wallet::{
     BillingWallet, COLLECTION_NAME as BILLING_WALLET, CollectionState, PlanKind,
 };
 use crate::models::coordination::LEASE_COLLECTION_NAME as COORDINATION_LEASES;
+use crate::models::credits::Credits;
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 
 use super::lago_client::{
@@ -278,6 +279,8 @@ async fn provision_under_lease(
         reserved_credits: crate::models::credits::Credits::from_whole(0),
         pending_lago_debits: crate::models::credits::Credits::from_whole(0),
         pending_topup_expiry_credits: crate::models::credits::Credits::from_whole(0),
+        pending_transfer_out_credits: crate::models::credits::Credits::ZERO,
+        active_wallet_transfer: None,
         has_payment_instrument: false,
         overdraft_cap_credits: crate::models::credits::Credits::from_whole(
             default_overdraft_cap_credits,
@@ -428,6 +431,7 @@ pub async fn create_topup_checkout(
         paid_at: None,
         credits_expire_at: None,
         expired_credits: crate::models::credits::Credits::ZERO,
+        transferred_out_credits: Credits::ZERO,
         credits_expired_at: None,
         expiry_void_transaction_id: None,
         created_at: now,
@@ -1746,6 +1750,10 @@ mod tests {
         }
     }
 
+    #[allow(
+        deprecated,
+        reason = "fetch_update supports the pinned Rust 1.98.1 CI toolchain"
+    )]
     fn take_failure(remaining: &AtomicUsize) -> bool {
         remaining
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {

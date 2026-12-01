@@ -7,6 +7,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAuthStore } from "@/stores/auth-store";
 import { NewAgentDialog } from "./nyxbot-agent-forms";
 
+vi.mock("@tanstack/react-router", () => ({
+  useRouter: () => undefined,
+  Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
+}));
+
 vi.mock("@/hooks/use-agent-grant-services", () => ({
   useAgentGrantServices: () => ({
     isPending: false,
@@ -19,6 +24,7 @@ vi.mock("@/hooks/use-agent-grant-services", () => ({
 
 vi.mock("@/hooks/use-nodes", () => ({ useNodes: () => ({ data: [{ id: "machine-1", name: "Workspace VM", machine: { shell: true } }] }) }));
 vi.mock("@/hooks/use-saved-logins", () => ({ useSavedLogins: () => ({ data: [{ id: "login-1", label: "GitHub website" }] }) }));
+vi.mock("@/hooks/use-platform-models", () => ({ usePlatformModels: () => ({ data: { pages: [{ models: [] }] } }) }));
 
 let orgEnabled = false;
 vi.mock("@/hooks/use-feature-flag", () => ({ useFeature: () => orgEnabled }));
@@ -187,7 +193,7 @@ it("includes selected machines and saved logins when creating the specialist", a
   const { onCreated, user } = renderDialog();
   await user.type(screen.getByRole("textbox", { name: "Name" }), "developer");
   await user.type(screen.getByRole("textbox", { name: "Role" }), "Fixes code");
-  await user.click(screen.getByRole("checkbox", { name: "Workspace VM" }));
+  await user.click(screen.getByRole("checkbox", { name: /Workspace VM/ }));
   await user.click(screen.getByRole("checkbox", { name: "GitHub website" }));
   await user.click(screen.getByRole("button", { name: "Create agent" }));
   await waitFor(() => expect(onCreated).toHaveBeenCalled());

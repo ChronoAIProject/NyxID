@@ -43,6 +43,8 @@ export interface AssistantHttpRequest {
   /** A streaming turn's owner reports one terminal event. */
   readonly reportErrors?: boolean;
   readonly onError?: (error: unknown) => void;
+  /** Preserve the server message for owner-facing machine capability diagnostics. */
+  readonly preserveErrorMessage?: boolean;
 }
 
 export class AssistantHttpError extends ApiError {
@@ -284,11 +286,16 @@ export async function assistantHttp(
   const failure = new AssistantHttpError(response, {
     ...errorBody,
     message: (response.status === 402 ? billingError(errorBody.error)?.message : undefined)
-      ?? assistantRequestErrorMessage(
-        response.status,
-        errorBody.message,
-        errorBody.error,
-      ),
+      ?? (options.preserveErrorMessage &&
+        errorBody.error !== "security_readiness_unavailable" &&
+        response.status !== 401 &&
+        response.status !== 429
+        ? errorBody.message
+        : assistantRequestErrorMessage(
+            response.status,
+            errorBody.message,
+            errorBody.error,
+          )),
   });
   reportError(failure);
   if (response.status === 401 && DEAD_SESSION_CODES.has(errorBody.error_code)) {

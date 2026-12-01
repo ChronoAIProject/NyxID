@@ -142,6 +142,7 @@ use crate::{
 
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
 pub const CAPABILITIES: &[&str] = &[
+    super::approval_service::RULES_READINESS,
     super::device_code_service::USER_CODE_READINESS,
     super::billing::schedules::recipients::READINESS,
     super::assistant_wake_service::READINESS,
@@ -149,6 +150,7 @@ pub const CAPABILITIES: &[&str] = &[
     TEAM_HANDOFF,
     CHAT_HANDOFF,
     super::mcp_session_storage::READINESS,
+    super::billing::transfers::READINESS,
     super::assistant_platform_model::READINESS,
     super::feature_flag_service::ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY,
     super::platform_model_service::REGISTRY_READINESS,
@@ -990,7 +992,9 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
         models::EXECUTION_READINESS,
         models::BILLING_READINESS,
     ];
-    let required = if key == models::FLAG {
+    let required = if key == super::billing::transfers::FLAG {
+        &[super::billing::transfers::READINESS][..]
+    } else if key == models::FLAG {
         if model_capabilities
             .iter()
             .any(|capability| !CAPABILITIES.contains(capability))

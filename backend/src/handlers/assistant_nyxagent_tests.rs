@@ -202,6 +202,7 @@ async fn new_user_nyxagent_chat_transport_completes_without_approval_preferences
             Some("new-user-turn"),
             None,
             Some(SERVER_TURN_POLICY),
+            None,
         )
         .await
         .unwrap();
@@ -248,6 +249,7 @@ async fn pinned_nyxagent_request_refuses_a_changed_destination_before_forwarding
             Some("pinned-window"),
             Some(NyxAgentDestination::for_service(&service.id, url)),
             Some(SERVER_TURN_POLICY),
+            None,
         )
         .await;
         if succeeds {
@@ -3071,6 +3073,10 @@ async fn approval_wait_2705_history_surfaces_every_linked_proxy_card() {
             .await
             .unwrap();
     let request = |label: &str, status: &str, minutes: i64| ApprovalRequest {
+        fresh_decision: false,
+        caller_api_key_id: None,
+        approval_protocol: None,
+        grant_expiry_days_snapshot: None,
         org_policy: None,
         activity_outcome: None,
         activity_execution: None,
@@ -4564,7 +4570,7 @@ async fn optional_image_preparation_read_failure_does_not_start_a_round() {
         !images
             .prepare(
                 &state,
-                http_egress(state.clone(), test_auth_user(OWNER)).as_ref(),
+                turn_http_egress(&row, state.clone(), test_auth_user(OWNER)).as_ref(),
                 &crate::services::assistant_nyxagent_runtime::owner_context(&row).unwrap(),
                 &row,
                 &credential,

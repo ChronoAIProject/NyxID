@@ -119,6 +119,8 @@ export function useTelegramNew(requestId?: string) {
     },
   });
   return { configuration, begin, launch, creationLink, regenerateUsername, cancel, connect,
+    // Ownership checks must retain the cached owner even while recovery reads are invalidated.
+    getCurrentRequest: () => client.getQueryData<{ request: TelegramNewRequest | null }>(["telegram-new", actor, requestId, link?.id])?.request,
     // Error counts survive successful refetches. Read the live cache so even a
     // failure and recovery between renders permanently fence an older issuance.
     getRecoveryGeneration: () => `${client.getQueryState(["telegram-new", actor, requestId, link?.id])?.errorUpdateCount ?? 0}:${link?.getRecoveryGeneration?.() ?? 0}`,

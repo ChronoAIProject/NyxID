@@ -9,6 +9,21 @@ reviewable as collections change.
 
 Personal erasure prunes the erased person from each organization specialist’s user and maintainer lists. Each affected capability revision advances once. Organization specialists remain with the organization.
 
+
+Organization credit funding retains `billing_credit_transfers`,
+`billing_funding_links`, and `billing_transferred_purchase_lots` as
+`FinancialBilling` evidence. These rows preserve immutable transfer receipts,
+two-sided consent, exact accounting, and purchased-lot provenance. They are
+excluded from personal-account export as `RetainedRecord`, matching top-up
+sessions; protocol-private provider inputs, receipts, recovery leases, and
+counterparty financial state must not enter the export. The financial history
+APIs apply caller-specific redaction independently. Source erasure scrubs free-text
+transfer `note` values in bounded pages while retaining the receipt amount.
+Non-terminal transfers block owner departure; lifecycle transactions revoke
+future linked contributions. Startup indexes cover each registered owner field:
+transfer actor/source/destination, funding donor/organization, and purchased-lot
+owner/source.
+
 ## Owner-index rollout
 
 These startup additions never drop, rename, or rebuild an existing index. They
@@ -234,10 +249,16 @@ per-effect reconciliation disclosure.
 ### Upgrade compatibility and repair cadence
 
 An in-flight job whose `local_inventory` checkpoint was completed by an older
-binary re-runs that domain when `local_inventory_revision` is below 6, before
-continuing to source cleanup. This binary stamps the current revision when its
-local-inventory checkpoint completes; its newly completed jobs need no repair
-scan.
+binary re-runs that domain when `local_inventory_revision` is below the
+effective current revision, before continuing to source cleanup. This binary
+stamps the current revision when its local-inventory checkpoint completes; its
+newly completed jobs need no repair scan.
+
+The base local inventory revision is 6 and includes personal group tasks.
+The effective revision is 7. It adds one to the base revision for
+personal `zoho_lark_transfers` receipts. Completed jobs below that revision
+receive local inventory repair under their surviving admission barrier;
+removal of a receipt leaves the external Drive file with its owner.
 
 Each worker scans for old completed jobs immediately on process start. Finding
 a candidate keeps the one-second scan cadence; finding none pauses only this
@@ -482,7 +503,10 @@ backend/src/models/auth_device_code.rs: COLLECTION_NAME=auth_device_codes, V2_CO
 backend/src/models/authorization_code.rs: COLLECTION_NAME=authorization_codes | external_user_id, user_id
 backend/src/models/billing_lago_carry.rs: COLLECTION_NAME=billing_lago_carry | owner_id
 backend/src/models/billing_ledger.rs: COLLECTION_NAME=billing_ledger | owner_id
+backend/src/models/billing_credit_transfer.rs: COLLECTION_NAME=billing_credit_transfers | actor_user_id, source_owner_id, destination_owner_id
+backend/src/models/billing_funding_link.rs: COLLECTION_NAME=billing_funding_links | donor_user_id, org_id
 backend/src/models/billing_topup_session.rs: COLLECTION_NAME=billing_topup_sessions | owner_id
+backend/src/models/billing_transferred_purchase_lot.rs: COLLECTION_NAME=billing_transferred_purchase_lots | owner_id, source_owner_id
 backend/src/models/billing_wallet.rs: COLLECTION_NAME=billing_wallet | owner_id
 backend/src/models/catalog_delegation_grant.rs: COLLECTION_NAME=catalog_delegation_grants | user_id
 backend/src/models/channel_adapter.rs: BINDINGS=channel_adapter_bindings, SESSIONS=channel_adapter_sessions, EVENTS=channel_adapter_events, CLAIMS=channel_adapter_resource_claims | user_id
@@ -590,6 +614,7 @@ backend/src/models/user_provider_credentials.rs: COLLECTION_NAME=user_provider_c
 backend/src/models/user_provider_token.rs: COLLECTION_NAME=user_provider_tokens | credential_user_id, user_id
 backend/src/models/user_service.rs: COLLECTION_NAME=user_services | created_by, identity_include_email, identity_include_user_id, user_id
 backend/src/models/user_service_connection.rs: COLLECTION_NAME=user_service_connections | user_id
+backend/src/models/zoho_lark_transfer.rs: COLLECTION_NAME=zoho_lark_transfers | user_id
 ```
 
 Targeted organization invitations expire after 24 hours. The local inventory deletes pending invitations for the departing issuer or target user ID. The export includes the existing metadata projection for invitations the account redeemed.
@@ -890,7 +915,7 @@ exports still retain their query timeouts and report unavailable subsections.
 ## Crash diagnostics collections
 
 `client_error_reports` is owner-linked by `user_id` and is deleted by the local
-personal-erasure inventory. Revision 5 reopens revision-4 and earlier local
+personal-erasure inventory. The effective current revision reopens older local
 checkpoints, including completed jobs, to remove these reports. Admission uses
 the existing owner erasure barrier.
 `client_error_report_counters` contains only anonymous hourly platform/outcome
