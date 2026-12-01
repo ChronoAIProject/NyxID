@@ -712,7 +712,7 @@ pub async fn flush(db: &Database, owner: &str, run_id: &str) -> AppResult<bool> 
     for _ in 0..WRITE_ATTEMPTS {
         let run = db
             .collection::<AssistantSkillRun>(RUNS)
-            .find_one(doc! {"_id": run_id, "user_id": owner})
+            .find_one(doc! {"_id": run_id, "user_id": owner, "open": true})
             .await?;
         let Some(run) = run else {
             return Ok(false);
@@ -730,7 +730,7 @@ pub async fn flush(db: &Database, owner: &str, run_id: &str) -> AppResult<bool> 
             None,
             &run,
             &mut next,
-            doc! {"pending_detail.at": bson::DateTime::from_chrono(pending.at)},
+            doc! {"open": true, "pending_detail.at": bson::DateTime::from_chrono(pending.at)},
         )
         .await?
         {

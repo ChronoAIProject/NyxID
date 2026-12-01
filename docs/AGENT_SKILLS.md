@@ -327,7 +327,7 @@ own private thread with their personal agent gains three native tools
 
 | Tool | Who | What it does |
 | --- | --- | --- |
-| `nyxid__propose_skill` | NyxBot and personal specialists | Shows a skill card for one exact pin with a NYX outline, plus up to two alternatives. NyxBot may pass an Ornn GUID with the exact version it previewed (the card then offers Add & start); specialists propose only their own attached skills. |
+| `nyxid__propose_skill` | NyxBot and personal specialists | Shows a skill card for one exact pin with a NYX outline, plus up to two alternatives. NyxBot may pass an Ornn GUID with the exact version it previewed (the card then offers Add & start); specialists propose their own attached skills and enabled inherited built-in skills at their effective pins. |
 | `nyxid__start_skill` | Same | Starts the card the owner's own latest message picked; NyxID repeats the match and refuses any other card. |
 | `nyxid__skill_step` | The run's bound turn | Sets one step to `running`, `done`, `skipped`, `failed` or `waiting`, with an optional detail line. |
 

@@ -3396,3 +3396,82 @@ async fn skillset_and_multi_pin_selectors_cannot_be_proposed_as_one_skill() {
     );
     f.state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_stale_attach_continuation_preserves_a_requeued_card_after_stop() {
+    let (f, ornn) = ready("skill_attach_requeued_after_stop", &[]).await;
+    set_mode(&f, crate::models::assistant_settings::AccessMode::Autopilot).await;
+    let card_id = add_and_start(&f, &ornn).await;
+    let selection = exact(&f, &ornn).await;
+    let old_chat = chat(&f).await;
+    let chain = attach::candidate(&f.state.db, &old_chat, &agent(&f).await, &selection)
+        .await
+        .unwrap()
+        .unwrap();
+    engine::request_stop(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap();
+    settle(&f, Some("cancelled")).await;
+    assert_eq!(card(&f, &card_id).await.outcome, Some(CardOutcome::Stopped));
+    assert_eq!(
+        press_start(&f, &ornn, &card_id).await,
+        cards::Outcome::Attaching
+    );
+    let queued = card(&f, &card_id).await;
+    let pending = row(&f).await.pending_events;
+    assert!(queued.revision > chain.card.revision);
+    assert_eq!(queued.status, CardStatus::Attaching);
+    assert!(
+        attach::attached(&f.state.db, &old_chat, &chain, &selection.skills)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let current = card(&f, &card_id).await;
+    assert_eq!(current.revision, queued.revision);
+    assert_eq!(current.status, CardStatus::Attaching);
+    assert_eq!(
+        serde_json::to_value(row(&f).await.pending_events).unwrap(),
+        serde_json::to_value(pending).unwrap()
+    );
+    assert!(runs_of(&f).await.is_empty());
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stale_reply_cannot_begin_attachment_after_chat_stop() {
+    let (f, ornn) = ready("skill_attach_reply_after_stop", &[]).await;
+    let proposed = propose(
+        &f,
+        &ornn,
+        json!({"skill": FIRECRAWL, "version": "1.0", "reason": "Fits"}),
+    )
+    .await
+    .unwrap();
+    let card_id = id(&proposed, 0);
+    owner_turn(&f, "start firecrawl-via-nyxid").await;
+    let stale_chat = chat(&f).await;
+    let current_agent = agent(&f).await;
+    let before = card(&f, &card_id).await;
+    engine::request_stop(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap();
+    let outcome = cards::start_by_reply(
+        &f.state.db,
+        &ornn,
+        &ornn,
+        &stale_chat,
+        &current_agent,
+        &card_id,
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        Err(AppError::AssistantTurnRequired) | Ok(Err(_))
+    ));
+    let after = card(&f, &card_id).await;
+    assert_eq!(after.status, CardStatus::Open);
+    assert_eq!(after.revision, before.revision);
+    assert!(row(&f).await.open_skill_run_id.is_none());
+    f.state.db.drop().await.unwrap();
+}

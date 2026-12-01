@@ -216,8 +216,8 @@ every action in a run still goes through the normal confirmations.
 - **Proposing.** `nyxid__propose_skill` takes `skill`, an optional `version`,
   up to two `alternatives` and a `reason` (one plain line, at most 200
   characters). NyxBot may propose an attached skill or an Ornn GUID with the
-  exact version it previewed; a specialist proposes only its own attached
-  skills. A skill without an outline, a disabled pin or a different version
+  exact version it previewed; a specialist proposes its own attached skills
+  and its enabled inherited built-in skills at their effective pins. A skill without an outline, a disabled pin or a different version
   than the attached one is refused with a fixed code and no card. A new
   proposal replaces the thread's open and stale cards. After **Not now**, the
   same skill is proposed again in that thread only when the owner's own
@@ -496,7 +496,9 @@ metadata only (identifiers, states, fixed codes and counts, never skill text
 or details): `assistant_skill_card_proposed`, `assistant_skill_card_dismissed`,
 `assistant_skill_run_started`, `assistant_skill_step_changed`,
 `assistant_skill_run_completed`, `assistant_skill_run_failed` and
-`assistant_skill_run_cancelled`.
+`assistant_skill_run_cancelled`. Wait-decision audits use only the before and
+after states committed by that decision; deciding a retained action card after
+a run ends adds no skill-run transition audit.
 
 ## Rollout and rollback
 

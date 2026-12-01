@@ -18,8 +18,7 @@ use crate::{
         assistant_agent::AssistantAgent,
         assistant_conversation::AssistantConversation,
         assistant_skill_card::{
-            AssistantSkillCard, AttachAttempt, COLLECTION_NAME as CARDS, CardOutcome, CardStatus,
-            StartKind,
+            AssistantSkillCard, AttachAttempt, COLLECTION_NAME as CARDS, CardOutcome, StartKind,
         },
         catalog_skill_revision::SkillReference,
     },
@@ -229,14 +228,8 @@ pub async fn attached(
                     "The skill is attached and its run has started, as the owner chose with Add & start. Read its outline with skill_read (section outline) and follow it step by step. Every action still needs its normal confirmation.",
                 ))),
                 None => {
-                    if let Some(current) =
-                        cards::get(db, &card.user_id, &card.conversation_id, &card.id).await?
-                        && current.status == CardStatus::Attaching
-                    {
-                        let mut session = db.client().start_session().await?;
-                        cards::exit_in_session(db, &mut session, &current, CardOutcome::RunOpen)
-                            .await?;
-                    }
+                    let mut session = db.client().start_session().await?;
+                    cards::exit_in_session(db, &mut session, card, CardOutcome::RunOpen).await?;
                     Ok(None)
                 }
             }

@@ -138,9 +138,29 @@ async fn bound(h: &Harness, recovery: bool) -> Bound {
         access_mode: None,
     });
     start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
-    let row = engine::begin_turn(&h.state.db, OWNER, start, &h.state.encryption_keys)
-        .await
-        .unwrap();
+    let metadata = if recovery {
+        Some(
+            crate::handlers::assistant_nyxagent::restart_metadata(
+                &h.state,
+                &test_auth_user(OWNER),
+                Some(crate::handlers::assistant_nyxagent::SERVER_TURN_POLICY),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let row = engine::claim_turn(
+        &h.state.db,
+        OWNER,
+        start,
+        &h.state.encryption_keys,
+        None,
+        metadata,
+    )
+    .await
+    .unwrap()
+    .conversation;
     assert_eq!(
         row.active_turn
             .as_ref()

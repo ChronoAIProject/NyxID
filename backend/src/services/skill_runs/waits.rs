@@ -10,7 +10,6 @@ use mongodb::{
     ClientSession, Database,
     bson::{Document, doc},
 };
-use serde_json::json;
 
 use super::steps::{self, code};
 use crate::{
@@ -504,53 +503,51 @@ pub async fn decided_in_session(
     if !changed {
         return Ok(());
     }
+    steps::fold_pending(&mut next);
     steps::bump(&mut next, now);
     if steps::store(db, Some(&mut *session), &run, &mut next, doc! {}).await? {
-        steps::clear_marker(db, Some(session), &next).await?;
+        steps::clear_marker(db, Some(&mut *session), &next).await?;
+        // Keep the committed before/after metadata with the decision, rather
+        // than reconstructing it from a run that can stop or resume later.
+        let records = mongodb::bson::to_bson(&steps::audits(&run, &next))
+            .map_err(|error| AppError::Internal(error.to_string()))?;
+        db.collection::<Document>(ACKS)
+            .update_one(
+                doc! {"_id": &ack.id, "user_id": &ack.user_id},
+                doc! {"$set": {"skill_run_decision_audits": records}},
+            )
+            .session(session)
+            .await?;
     }
     Ok(())
 }
 
-/// After a decision commits: metadata-only audit of what it did to the run.
-/// Reads only for a card that holds a run step.
+/// After a decision commits: emit only its committed transition metadata,
+/// once. A decision on a retained card after the run ended has no records.
+/// This follows the existing best-effort audit delivery contract.
 pub async fn audit_decision(db: &Database, ack: &AssistantAcknowledgement) {
-    let Some(run_id) = ack.skill_run_id.as_deref() else {
+    if ack.skill_run_id.is_none() {
         return;
-    };
-    let Ok(Some(run)) = db
-        .collection::<AssistantSkillRun>(RUNS)
-        .find_one(doc! {"_id": run_id, "user_id": &ack.user_id})
+    }
+    let Ok(Some(row)) = db
+        .collection::<Document>(ACKS)
+        .find_one_and_update(
+            doc! {"_id": &ack.id, "user_id": &ack.user_id,
+            "skill_run_decision_audits": {"$exists": true}},
+            doc! {"$unset": {"skill_run_decision_audits": ""}},
+        )
         .await
     else {
         return;
     };
-    let Some(step) = run.steps.iter().find(|step| {
-        step.waits.iter().any(|w| {
-            w.kind == WaitKind::Acknowledgement && w.id.as_deref() == Some(ack.id.as_str())
-        })
-    }) else {
+    let Some(records) = row.get("skill_run_decision_audits") else {
         return;
     };
-    let mut records = vec![(
-        "assistant_skill_step_changed",
-        json!({
-            "conversation_id": run.conversation_id, "agent_id": run.agent_id,
-            "run_id": run.id, "step_id": step.id, "from": StepState::Waiting.as_str(),
-            "to": step.state.as_str(), "acknowledgement_id": ack.id,
-            "code": step.outcome.as_ref().map(|o| o.code.clone()),
-        }),
-    )];
-    if run.state == crate::models::assistant_skill_run::RunState::Failed {
-        records.push((
-            "assistant_skill_run_failed",
-            json!({
-                "conversation_id": run.conversation_id, "agent_id": run.agent_id,
-                "card_id": run.card_id, "run_id": run.id, "skill_id": run.skill.skill_id,
-                "version": run.skill.version, "steps": run.steps.len(),
-                "done": run.steps.iter().filter(|s| steps::finished(s.state)).count(),
-                "attempt": run.attempts.max(1),
-            }),
-        ));
+    let Ok(records) = mongodb::bson::from_bson::<Vec<(String, serde_json::Value)>>(records.clone())
+    else {
+        return;
+    };
+    for (event, data) in records {
+        super::audit(db, &ack.user_id, None, &event, data).await;
     }
-    steps::emit(db, &ack.user_id, None, &records).await;
 }

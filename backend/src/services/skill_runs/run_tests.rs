@@ -473,6 +473,8 @@ async fn denying_the_card_fails_step_three_and_starts_no_turn() {
     assert!(after.active_turn.is_none());
     waits::audit_decision(&f.state.db, &decided).await;
     assert_eq!(audits(&f, "assistant_skill_run_failed").await.len(), 1);
+    waits::audit_decision(&f.state.db, &decided).await;
+    assert_eq!(audits(&f, "assistant_skill_run_failed").await.len(), 1);
     f.state.db.drop().await.unwrap();
 }
 
@@ -2105,5 +2107,82 @@ async fn stop_fences_every_runner_writer_during_initial_resume_and_retry_turns()
             assert!(row(&f).await.open_skill_run_id.is_none());
             db.drop().await.unwrap();
         }
+    }
+}
+
+#[tokio::test]
+async fn deciding_a_retained_action_card_after_stop_emits_no_run_transition() {
+    for allow in [true, false] {
+        let (f, ornn) = ready("skill_run_retained_card_audit", &[RESEARCH]).await;
+        set_mode(
+            &f,
+            crate::models::assistant_settings::AccessMode::AskEveryTime,
+        )
+        .await;
+        let (run, ack) = waiting_on_card(&f, &ornn).await;
+        runs::stop(&f.state.db, &f.owner, &f.row.id, &run.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let stopped = fetch(&f, &run.id).await;
+        let before = audits(&f, "assistant_skill_step_changed").await.len();
+        let decided = acks::decide(&f.state.db, &f.owner, &f.row.id, &ack, allow)
+            .await
+            .unwrap();
+        waits::audit_decision(&f.state.db, &decided).await;
+        assert_eq!(
+            audits(&f, "assistant_skill_step_changed").await.len(),
+            before
+        );
+        assert!(audits(&f, "assistant_skill_run_failed").await.is_empty());
+        let current = fetch(&f, &run.id).await;
+        assert_eq!(current.state, RunState::Cancelled);
+        assert_eq!(current.revision, stopped.revision);
+        assert!(row(&f).await.open_skill_run_id.is_none());
+        f.state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn wait_denial_and_expiry_fold_pending_details_before_ending_the_run() {
+    for deny in [true, false] {
+        let (f, ornn) = ready("skill_run_wait_terminal_detail", &[RESEARCH]).await;
+        set_mode(
+            &f,
+            crate::models::assistant_settings::AccessMode::AskEveryTime,
+        )
+        .await;
+        let (run, ack) = waiting_on_card(&f, &ornn).await;
+        // A held detail from the coalescing window must settle with the wait.
+        f.state.db.collection::<bson::Document>(RUNS).update_one(
+            doc! {"_id": &run.id}, doc! {"$set": {"pending_detail": {
+                "step_id": "step-3", "text": "waiting on confirmation", "at": bson::DateTime::now()
+            }, "wait_check_at": bson::DateTime::now()}}).await.unwrap();
+        if deny {
+            acks::decide(&f.state.db, &f.owner, &f.row.id, &ack, false)
+                .await
+                .unwrap();
+        } else {
+            f.state
+                .db
+                .collection::<bson::Document>(
+                    crate::models::assistant_acknowledgement::COLLECTION_NAME,
+                )
+                .update_one(
+                    doc! {"_id": &ack},
+                    doc! {"$set": {"status": "expired", "expiry_reason": "timeout"}},
+                )
+                .await
+                .unwrap();
+            lifecycle::run_waits_at(&f.state.db, 8, chrono::Utc::now())
+                .await
+                .unwrap();
+        }
+        let ended = fetch(&f, &run.id).await;
+        assert_eq!(ended.state, RunState::Failed);
+        assert!(ended.pending_detail.is_none());
+        assert!(!steps::flush(&f.state.db, &f.owner, &run.id).await.unwrap());
+        assert_eq!(fetch(&f, &run.id).await.revision, ended.revision);
+        f.state.db.drop().await.unwrap();
     }
 }

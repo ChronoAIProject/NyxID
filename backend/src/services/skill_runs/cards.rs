@@ -887,7 +887,7 @@ pub async fn start_by_reply(
             let mut set = super::cards::status_set(CardStatus::Attaching, None);
             set.insert("start_kind", "reply");
             set.insert("attach_turn_id", &turn_id);
-            let moved = attach_in_turn(db, &card, set).await?;
+            let moved = attach_in_turn(db, &card, &turn_id, set).await?;
             if !moved {
                 return Ok(Err(refusal(
                     "run_open",
@@ -908,10 +908,12 @@ pub async fn start_by_reply(
 async fn attach_in_turn(
     db: &Database,
     card: &AssistantSkillCard,
+    turn_id: &str,
     set: Document,
 ) -> AppResult<bool> {
     let db_tx = db.clone();
     let card_tx = card.clone();
+    let turn_id = turn_id.to_owned();
     let mut session = db.client().start_session().await?;
     let moved = session
         .start_transaction()
@@ -928,6 +930,15 @@ async fn attach_in_turn(
                 {
                     return Ok(false);
                 }
+                runs::mark_thread_in_session(
+                    &db_tx,
+                    session,
+                    &card_tx.user_id,
+                    &card_tx.conversation_id,
+                    None,
+                    Some(&turn_id),
+                )
+                .await?;
                 transition(&db_tx, Some(&mut *session), &card_tx, set.clone()).await
             })
             .await;
