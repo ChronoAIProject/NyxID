@@ -16,6 +16,12 @@ export default function register(api) {
             authorize: async ({ redirectUri, state, scope }) => {
                 const config = normalizeConfig(globalThis.OPENCLAW_NYXID_CONFIG);
                 requireOAuthClient(config);
+                const response = await fetch(`${config.baseUrl}/api/v1/public/config`);
+                if (!response.ok)
+                    throw new Error("Could not load the NyxID browser origin.");
+                const { frontend_url } = await response.json();
+                if (!frontend_url)
+                    throw new Error("NyxID did not advertise a browser origin.");
                 const pkce = createPkcePair();
                 const finalState = state || createOpaqueState();
                 return {
@@ -24,7 +30,7 @@ export default function register(api) {
                         state: finalState,
                         challenge: pkce.challenge,
                         scope,
-                    }),
+                    }, frontend_url),
                     verifier: pkce.verifier,
                     state: finalState,
                 };
@@ -69,7 +75,7 @@ export default function register(api) {
     }
     api.registerTool?.({
         name: "nyxid_list_services",
-        description: "List services available through the current user's NyxID account.",
+        description: "List AI services configured in the current user's NyxID account. Returns service slugs for use with nyxid_proxy.",
         execute: async (_params, context) => {
             const config = normalizeConfig(context.config);
             const profile = await loadProfile(context, config);
@@ -93,7 +99,7 @@ export default function register(api) {
     });
     api.registerTool?.({
         name: "nyxid_proxy",
-        description: "Call a user-connected external service through the NyxID proxy.",
+        description: "Call an external service through the NyxID proxy. NyxID injects the user's stored credentials automatically.",
         parameters: {
             type: "object",
             properties: {

@@ -1361,6 +1361,41 @@
       }
     }
   ],
+  "browser_sso_enrollments": [
+    {
+      "_id": "fixture-value",
+      "issuer": "https://issuer.example.test",
+      "subject": "fixture-upstream-subject",
+      "user_id": "fixture-value",
+      "revision": "fixture-value"
+    }
+  ],
+  "browser_sso_grants": [
+    {
+      "_id": "fixture-value",
+      "client_id": "fixture-client",
+      "client_revision": "fixture-revision",
+      "source_session_id": "fixture-source",
+      "user_id": "fixture-value",
+      "generation": 0,
+      "protected_consent": {
+        "consent_id": "fixture-consent",
+        "consent_revision": "fixture-consent-revision"
+      },
+      "userinfo_hash": "fixture-credential-hash",
+      "userinfo_expires_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "expires_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "revoked": false
+    }
+  ],
   "billing_wallet": [
     {
       "_id": "fixture-value",

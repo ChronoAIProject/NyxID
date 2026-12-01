@@ -229,6 +229,7 @@ pub async fn reject_unassured(
             if changed.modified_count == 0 {
                 return Ok(());
             }
+            super::browser_sso_provider::revoke_source(db, tx, id).await?;
             db.collection::<Document>(REFRESH_TOKENS)
                 .update_many(
                     doc! {"user_id": user, "session_id": id, "revoked": false},
@@ -318,7 +319,7 @@ pub(crate) async fn revoke_all_in_transaction(
     db.collection::<Document>(USERS)
         .update_one(
             doc! {"_id": user_id},
-            doc! {"$inc": {"mfa_state_version": 1_i64}},
+            doc! {"$inc": {"mfa_state_version": 1_i64, "browser_sso_generation": 1_i64}},
         )
         .session(&mut *transaction)
         .await?;
@@ -351,6 +352,13 @@ pub(crate) async fn revoke_other_sessions_in_transaction(
     current_session_id: Option<&str>,
     transaction: &mut mongodb::ClientSession,
 ) -> crate::errors::AppResult<u64> {
+    db.collection::<Document>(USERS)
+        .update_one(
+            doc! {"_id": user_id},
+            doc! {"$inc": {"browser_sso_generation": 1_i64}},
+        )
+        .session(&mut *transaction)
+        .await?;
     let mut filter = doc! {"user_id": user_id, "revoked": false};
     if let Some(current) = current_session_id {
         filter.insert("_id", doc! {"$ne": current});

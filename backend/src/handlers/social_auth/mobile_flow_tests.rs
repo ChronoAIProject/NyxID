@@ -417,7 +417,7 @@ async fn mobile_cookie_and_state_round_trip_on_the_issuing_origin() {
     headers.insert(header::COOKIE, cookie.parse().unwrap());
     assert!(!state_matches_cookie_hash(
         &raw,
-        extract_cookie_value(&headers, SOCIAL_STATE_COOKIE).as_deref()
+        crate::mw::browser_cookies::read_cookie(&headers, SOCIAL_STATE_COOKIE, false)
     ));
     assert!(
         cancel(&app, "google", &raw, headers)

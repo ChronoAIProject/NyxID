@@ -38,7 +38,7 @@ pub async fn openid_configuration(State(state): State<AppState>) -> Json<serde_j
     Json(serde_json::json!({
         "issuer": state.config.jwt_issuer,
         "nyxid_api_origins": state.config.accepted_base_urls().collect::<Vec<_>>(),
-        "authorization_endpoint": format!("{base}/oauth/authorize"),
+        "authorization_endpoint": crate::mw::browser_cookies::authorize_url(&state.config),
         "token_endpoint": format!("{base}/oauth/token"),
         "pushed_authorization_request_endpoint": format!("{base}/oauth/par"),
         "require_pushed_authorization_requests": false,
@@ -83,7 +83,7 @@ pub async fn oauth_authorization_server_metadata(
 
     Json(serde_json::json!({
         "issuer": state.config.jwt_issuer,
-        "authorization_endpoint": format!("{base}/oauth/authorize"),
+        "authorization_endpoint": crate::mw::browser_cookies::authorize_url(&state.config),
         "token_endpoint": format!("{base}/oauth/token"),
         "pushed_authorization_request_endpoint": format!("{base}/oauth/par"),
         "require_pushed_authorization_requests": false,
@@ -473,6 +473,7 @@ mod tests {
     async fn openid_configuration_returns_expected_metadata() {
         let mut state = crate::test_utils::test_app_state_no_db().await;
         state.config.base_url = "https://id.example.test".to_string();
+        state.config.frontend_url = "https://web.example.test".to_string();
         state.config.jwt_issuer = "nyxid-test".to_string();
 
         let axum::Json(value) = openid_configuration(State(state)).await;
@@ -480,7 +481,7 @@ mod tests {
         assert_eq!(value["issuer"], "nyxid-test");
         assert_eq!(
             value["authorization_endpoint"],
-            "https://id.example.test/oauth/authorize"
+            "https://web.example.test/oauth/authorize"
         );
         assert_eq!(
             value["token_endpoint"],

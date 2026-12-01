@@ -351,6 +351,7 @@ async fn oversized_forwarded_ip_header_cannot_block_admin_action() {
         mfa_method: None,
         mfa_assured: Some(false),
         mfa_exemption: None,
+        federation: None,
         token_hash: crate::crypto::token::hash_token(&raw_session),
         ip_address: None,
         user_agent: None,

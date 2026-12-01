@@ -62,7 +62,7 @@ See [KMS_MIGRATION_GUIDE.md](KMS_MIGRATION_GUIDE.md) and [KMS_OPERATIONS_GUIDE.m
 | `INVOCATION_DIAGNOSTICS_ENABLED` | `false` | Startup-only opt-in for automatic failure diagnostic handles; requires `CHRONO_PROBE_URL`. Only ordinary unconstrained access-token callers and downstream 5xx/eligible transport failures qualify. Off performs no diagnostic database write or response decoration. Redemption still checks the live `services:monitoring` flag. |
 | `BASE_URL_ALIASES` | *(empty)* | Comma-separated HTTPS API origins accepted during migration; no paths, credentials, query or fragment. Adds JWT issuer/audience verification overlap and equivalent resource, DPoP, webhook and hosted-asset origins. Minted URLs use `BASE_URL`. |
 | `FRONTEND_URL` | `http://localhost:3000` | Frontend origin for CORS |
-| `FRONTEND_URL_ALIASES` | *(empty)* | Comma-separated HTTPS frontend origins additionally trusted by CORS, CSRF, social `return_to`, login approvals and voice. Does not add JWT issuers/audiences. |
+| `FRONTEND_URL_ALIASES` | *(empty)* | Comma-separated HTTPS frontend origins additionally trusted by CORS and non-isolated browser flows. Isolated browser sessions, CSRF, approvals and voice trust only `FRONTEND_URL`; isolated social `return_to` accepts that origin and accepted API origins. Does not add JWT issuers/audiences. |
 | `COOKIE_DOMAIN` | *(unset)* | Domain for first-party auth cookies; unset means host-only cookies. |
 | `COOKIE_DOMAIN_ALIASES` | *(empty)* | Comma-separated DNS cookie domains (optional leading dot). On first-party auth responses, the longest matching configured alias replaces `COOKIE_DOMAIN`. Uses Host, or a single `X-Forwarded-Host` only from a peer in `TRUSTED_PROXY_IPS`. Never derives a cookie domain from an arbitrary host. |
 | `ENVIRONMENT` | `development` | `development`, `staging`, `production` |
@@ -72,6 +72,22 @@ entries. HTTPS origins may have one trailing slash, which is removed. Cookie
 domains must be DNS names, without ports, paths, wildcards or attributes. An empty
 list preserves existing behavior. Configure only domains you control; see
 [Domain migration](DOMAIN_MIGRATION.md) for rollout and retirement ordering.
+
+### Browser SSO and cookie cutover
+
+| Variable | Default | Description |
+|---|---|---|
+| `BROWSER_COOKIE_ISOLATION` | `false` | Opt in to host-only browser cookies on a fresh database. Serving startup persists the cutover; its durable marker keeps isolation active after this flag is removed. Requires HTTPS. |
+| `BROWSER_LEGACY_COOKIE_DOMAINS` | *(unset)* | Historical cookie domains on the browser host for expiration headers only. |
+| `SSO_RESTRICTED_CLIENT_ID` | *(unset)* | Activate an operator-provisioned restricted browser client on the issuer. |
+| `SSO_UPSTREAM_ISSUER` | *(unset)* | Exact HTTPS issuer for a relying-party deployment. |
+| `SSO_UPSTREAM_BROWSER_ORIGIN` | *(unset)* | Upstream HTTPS browser origin for top-level authorization. |
+| `SSO_CLIENT_ID` | *(unset)* | Relying-party client ID from the issuer operator. |
+| `SSO_CLIENT_SECRET` | *(unset)* | Server-only relying-party secret. |
+| `SSO_STATUS_MAX_AGE_SECS` | `300` | Maximum positive grant-status age, from 1 to 300 seconds. |
+| `SSO_UPSTREAM_CA_FILE` | *(unset)* | Additional trusted CA PEM bundle for the relying party. |
+
+See [Browser SSO operations](BROWSER_SSO_OPERATIONS.md) for client setup, enrollment, browser-host routing, cutover, and rollback.
 
 ### Frontend nginx policy
 
@@ -912,7 +928,7 @@ credential is inherited or copied to the command environment. See
 
 `ALLOW_LEGACY_RECORD_READS`
 controls legacy decoding in converted contextual-encryption field adapters.
-Converted Node, MFA, saved-login and provider credential adapters consume it. Set `false` only after
+Converted Node, MFA, saved-login, provider credential and connector continuation adapters consume it. Set `false` only after
 an authenticated migration/readiness pass and coordinated old-reader/writer
 drain. A mutable database version marker cannot re-enable legacy decoding when
 this trusted setting is false. This switch does not retire unconverted fields,

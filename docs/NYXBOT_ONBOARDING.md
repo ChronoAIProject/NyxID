@@ -86,11 +86,11 @@ Using the owner's existing local browser tab/session, `/users/me` authenticated 
 
 ## Local Preview Against Hosted NyxID
 
-The owner selected `https://nyx.chrono-ai.fun` for integration. Its API is `https://nyx-api.chrono-ai.fun`; the public configuration enables Google, GitHub and Apple, requires invite codes for registration, and disables email authentication. Run the existing frontend against that environment from `frontend/`:
+The production browser origin is `https://nyxid.ai`. Its API is `https://api.nyxid.ai`; the public configuration enables Google, GitHub and Apple, requires invite codes for registration, and disables email authentication. Run the existing frontend against that environment from `frontend/`:
 
 ```sh
-BACKEND_URL=https://nyx-api.chrono-ai.fun \
-FRONTEND_URL=https://nyx.chrono-ai.fun \
+BACKEND_URL=https://api.nyxid.ai \
+FRONTEND_URL=https://nyxid.ai \
 npm run dev -- --host 127.0.0.1 --port 3000 --strictPort
 ```
 
@@ -98,7 +98,7 @@ npm run dev -- --host 127.0.0.1 --port 3000 --strictPort
 
 On the current development machine, native Node HTTPS connections need the already-running local network proxy. With Node 25, also set `NODE_USE_ENV_PROXY=1`, `HTTPS_PROXY=http://127.0.0.1:7897`, `HTTP_PROXY=http://127.0.0.1:7897` and `NO_PROXY=127.0.0.1,localhost` when starting Vite. Without these, the proxy can fail with `ECONNRESET` before TLS negotiation. Vite's proxy disables the global agent, so `vite.config.ts` explicitly supplies a native HTTPS agent with `proxyEnv` when the flag is enabled for an HTTPS backend. Origin/Referer rewriting runs on the proxy's `start` event, before outgoing request creation, because a proxy agent may send headers before `proxyReq`. TLS certificate verification remains enabled. The opt-in requires a Node version supporting `Agent.proxyEnv` (verified with 25.9.0); machine-specific addresses remain in the local launch environment.
 
-For a local browser session, use the existing **Continue with the NyxID app** flow. Read its displayed code, open the displayed `https://nyx.chrono-ai.fun/login/device` address in a browser already signed in to the same NyxID environment, enter the code, and review and approve that login. The local page polls `/api/v1/auth/device/poll-web`, receives a real browser session cookie through the proxy and returns to `/nyxbot/onboarding?step=source` (preserving any channel hint), where real grants determine whether Google consent is required or Continue is available. No account cookie, access token or OAuth secret needs to be copied between browsers or applications.
+For a local browser session, use the existing **Continue with the NyxID app** flow. Read its displayed code, open the displayed `https://nyxid.ai/login/device` address in a browser already signed in to the same NyxID environment, enter the code, and review and approve that login. The local page polls `/api/v1/auth/device/poll-web`, receives a real browser session cookie through the proxy and returns to `/nyxbot/onboarding?step=source` (preserving any channel hint), where real grants determine whether Google consent is required or Continue is available. No account cookie, access token or OAuth secret needs to be copied between browsers or applications.
 
 Verified on 8 September 2026: proxied public configuration returned HTTP 200 with the three social providers, and this device login flow established the local browser session and reached the data-source step. That step still reported Google Workspace authorization unavailable; account sign-in does not establish Drive/Calendar grants. The Google platform-readiness item above remains open.
 

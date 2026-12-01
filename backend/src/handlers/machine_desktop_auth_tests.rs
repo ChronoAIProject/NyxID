@@ -30,6 +30,7 @@ pub(super) async fn session(state: &AppState, owner: &str) -> (String, String) {
             mfa_method: None,
             mfa_assured: Some(true),
             mfa_exemption: None,
+            federation: None,
             ip_address: None,
             user_agent: None,
             expires_at: Utc::now() + chrono::Duration::hours(1),
