@@ -37,10 +37,17 @@ export function templateSignInPreview(): Plugin {
         const allowedHosts = ["127.0.0.1", "nyxbot-preview.localhost"].map(
           (host) => `${host}:${address.port}`,
         );
-        if (
-          req.method !== "GET" ||
-          !allowedHosts.includes(req.headers.host ?? "")
-        ) {
+        if (!allowedHosts.includes(req.headers.host ?? "")) {
+          res.writeHead(403).end();
+          return;
+        }
+        // Registration first requests an authorization URL with POST. Let the
+        // auth form use its GET fallback to open this browser-only preview.
+        if (req.method === "POST") {
+          res.writeHead(405, { Allow: "GET" }).end();
+          return;
+        }
+        if (req.method !== "GET") {
           res.writeHead(403).end();
           return;
         }
