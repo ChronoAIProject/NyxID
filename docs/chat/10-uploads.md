@@ -950,7 +950,9 @@ variables. Retention is the runtime admin policy above:
 
 An ingress-generated HTTP 413 below these limits indicates that a proxy's body
 limit needs updating. Invalid/encrypted documents and extraction deadlines return
-HTTP 400 with a fixed actionable message. No filenames or content are logged.
+HTTP 400 with a fixed actionable message. When the extraction worker cannot start,
+exits unexpectedly or fails to return a readable result, uploads return HTTP 503
+with `attachment_extraction_unavailable` and can be retried. No filenames or content are logged.
 
 
 ## Generated Sandbox files
