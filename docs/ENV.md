@@ -795,6 +795,12 @@ and worker payloads at 16 MiB. Ordinary API JSON extractors retain the app-wide 
 All manual forwarding limits return the structured `request_body_too_large` error (HTTP
 413, code 11700) and state the effective byte limit.
 
+## Archive draft compatibility
+
+| Variable | Default | Description |
+|---|---|---|
+| `ZOHO_LARK_TRANSFER_PRERELEASE_DRAINED` | `false` | Acknowledge that older unreleased archive draft writers have stopped before proving matching historical transfer rows. Empty ledgers and resources with no matching legacy rows need no acknowledgement. This does not resolve ambiguous history or authorize another upload. See [Archive one Zoho Mail attachment in Lark Drive](API_DISCOVERY.md#archive-one-zoho-mail-attachment-in-lark-drive). |
+
 ## SSH Tunneling (Optional)
 
 | Variable | Default | Description |
@@ -1061,3 +1067,18 @@ private maps are retained only when upload is configured or
 `sourceMappingURL`. The frontend image publication workflow passes optional
 GitHub secret `CRASH_ARTIFACTS_SENTRY` as BuildKit `crash_artifacts_sentry`.
 Missing/empty secrets perform no upload or uploader dependency installation.
+### Organization credit funding
+
+`experimental:org-credit-funding` defaults off. Enable it only after the
+`billing:org-credit-funding-v1` capability is serving across the full fleet.
+Grant and schedule authoring requires the same readiness before persisting
+`allow_org_transfer=true`. Existing grants and schedules remain opt-out.
+
+`LAGO_WALLET_TRANSFER_CAPABILITY=disabled|v1` defaults to disabled. The v1
+setting requires the pinned provider extension, including atomic purchased
+transfer and explicit purchase-lot expiry support. Wallet transfer submission
+returns code 13600 (`credit_transfer_unsupported`) on the default provider.
+Keep the upgraded readers, workers and provider available until outstanding
+operations settle and retained transfer purchase lots can continue to expire.
+
+Linked funding allows multiple pending member offers but only one active or paused sponsor per organization and one live offer per donor/organization pair. Each party may pause independently.

@@ -46,6 +46,8 @@ pub mod auth_device;
 pub mod billing;
 pub mod billing_credit_schedules;
 pub mod billing_credits;
+pub mod billing_funding_links;
+pub mod billing_transfers;
 pub(crate) mod body_limit;
 pub mod brand_icons;
 pub mod broker_bindings;
@@ -266,3 +268,5 @@ pub mod platform_models;
 
 pub mod channel_meta;
 pub mod crash_reports;
+
+pub mod zoho_lark_transfer;

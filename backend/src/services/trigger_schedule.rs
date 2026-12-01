@@ -328,6 +328,13 @@ pub async fn set_schedule_job(
 
 pub fn new_run(trigger: &Trigger, at: DateTime<Utc>, deadline: DateTime<Utc>) -> TriggerRun {
     TriggerRun {
+        source: Some(trigger.source),
+        configured_agent_id: match &trigger.delivery {
+            crate::models::trigger::TriggerDelivery::Assistant { agent_id, .. } => {
+                Some(agent_id.clone())
+            }
+            _ => None,
+        },
         org_specialist_owner_id: None,
         member_use: Default::default(),
         coordinator: None,
@@ -1196,6 +1203,11 @@ pub async fn audit(db: &Database, owner: &str, event: &str, metadata: Document) 
     .await;
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_BUDGET_NOW: DateTime<Utc>;
+}
+
 /// Debit one automation admission while committing its owned turn.
 pub(crate) async fn charge_owner_budget_in_session(
     db: &Database,
@@ -1203,6 +1215,8 @@ pub(crate) async fn charge_owner_budget_in_session(
     now: DateTime<Utc>,
     session: &mut ClientSession,
 ) -> AppResult<()> {
+    #[cfg(test)]
+    let now = TEST_BUDGET_NOW.try_with(|at| *at).unwrap_or(now);
     let settings = db
         .collection::<crate::models::assistant_settings::AssistantSettings>(
             crate::models::assistant_settings::COLLECTION_NAME,

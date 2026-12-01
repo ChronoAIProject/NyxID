@@ -33,6 +33,7 @@ import {
 import { useCatalog } from "@/hooks/use-keys";
 import { AvailableBenefits } from "@/components/billing/available-benefits";
 import { BillingMachines } from "@/components/billing/billing-machines";
+import { TransferHistory, FundingLinkPanel } from "@/components/billing/billing-org-funding";
 import { BillingWalletActions } from "@/components/billing/billing-wallet-card";
 import { BillingTopUpHistory } from "@/components/billing/billing-topup-history";
 import { BillingUsageSummary } from "@/components/billing/billing-usage-summary";
@@ -137,6 +138,7 @@ export function BillingPage({
           key={ownerId ?? "personal"}
           presentation={presentation}
           ownerId={ownerId}
+          orgNames={Object.fromEntries((orgs.data ?? []).map((org) => [org.id, org.display_name ?? org.slug]))}
         />
       )}
     </div>
@@ -146,9 +148,11 @@ export function BillingPage({
 function BillingContent({
   presentation,
   ownerId,
+  orgNames,
 }: {
   presentation: "page" | "panel";
   ownerId?: string;
+  orgNames: Readonly<Record<string, string>>;
 }) {
   useUiTranslation();
   const account = useAccountPanel();
@@ -185,6 +189,7 @@ function BillingContent({
     ownerId && wallet && !wallet.lago_subscription_id,
   );
   const billingCapability = usageQuery.data?.billing;
+  const fundingEnabled = Boolean(billingCapability?.org_credit_funding_available);
   // /users/me already checks charging, Lago and personal rollout. An available
   // personal wallet can use that answer while usage history is slow or offline.
   const usageDenied = usageQuery.error instanceof ApiError &&
@@ -313,6 +318,7 @@ function BillingContent({
           ownerId={ownerId}
           actions={
             <BillingWalletActions
+              fundingOrgId={fundingEnabled ? ownerId : undefined}
               wallet={wallet}
               loading={walletQuery.isLoading}
               unavailable={walletUnavailable}
@@ -355,6 +361,7 @@ function BillingContent({
             }
             ownerId={ownerId}
           />
+          {fundingEnabled && <><FundingLinkPanel orgId={ownerId} orgNames={orgNames} /><TransferHistory orgId={ownerId} /></>}
           <BillingTopUpHistory ownerId={ownerId} presentation={presentation} />
         </TabsContent>
         <TabsContent value="usage" className="mt-6 space-y-6">

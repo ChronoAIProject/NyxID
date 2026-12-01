@@ -745,6 +745,22 @@ pub(crate) async fn apply_user_security_state_in_session(
             departure_actor,
         )
         .await?;
+        super::billing::funding_links::revoke_in_session(
+            db,
+            session,
+            doc! {"donor_user_id":user_id},
+            "donor_account_inactive",
+        )
+        .await?;
+        if current.get_str("user_type").ok() == Some("org") {
+            super::billing::funding_links::revoke_in_session(
+                db,
+                session,
+                doc! {"org_id":user_id},
+                "organization_inactive",
+            )
+            .await?;
+        }
     }
     let mut filter = doc! {"_id":&user_id};
     if let Some(expected_active) = expected_active {

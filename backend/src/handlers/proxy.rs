@@ -94,6 +94,7 @@ fn proxy_error_telemetry_fields(err: &AppError) -> (u16, u32) {
         AppError::WsProxyDownstream(_) => (502, 8005),
         AppError::ClientDisconnected => (499, 8012),
         AppError::WorkspaceDestinationsNotActivated => (503, 12300),
+        AppError::LarkTransferUnavailable => (503, 13500),
         AppError::ApiKeyScopeForbidden(_) => (403, 9000),
         AppError::ApiKeyScopeInactive => (403, 9001),
         AppError::ApiKeyScopeNotFound(_) => (404, 9002),
@@ -109,7 +110,10 @@ fn proxy_error_telemetry_fields(err: &AppError) -> (u16, u32) {
 /// Build metadata for admission after all response borrows have ended.
 /// The resolved service slug must never be a route UUID.
 fn proxy_error_event(resolved_slug: &str, err: &AppError) -> Option<TelemetryEvent> {
-    if matches!(err, AppError::WorkspaceDestinationsNotActivated) {
+    if matches!(
+        err,
+        AppError::WorkspaceDestinationsNotActivated | AppError::LarkTransferUnavailable
+    ) {
         return None;
     }
     let (status, error_code) = proxy_error_telemetry_fields(err);
@@ -2592,6 +2596,12 @@ async fn proxy_request_by_selected_member(
     };
     if let Some(mut resolved) = resolved {
         let mut request = request;
+        if let Some(transfer) = request
+            .extensions()
+            .get::<crate::services::zoho_lark_transfer::provider::ExactRequest>(
+        ) {
+            transfer.verify_resolution(&resolved)?;
+        }
         if let Some(exact) = exact {
             let pool_id = exact.selection.pool_id.clone();
             resolved.pool_selection = Some(exact.selection);
@@ -2675,6 +2685,24 @@ async fn proxy_request_by_selected_member(
 
 // Construct and box each dispatch future outside the routing poll frame.
 // This also avoids reserving unused pool/legacy futures during exact selection.
+pub(crate) fn proxy_request_by_slug_boxed<'a>(
+    state: &'a AppState,
+    auth_user: &'a AuthUser,
+    slug: &'a str,
+    path: &'a str,
+    request: Request<Body>,
+    resolved_slug: &'a mut String,
+) -> futures::future::BoxFuture<'a, AppResult<Response>> {
+    Box::pin(proxy_request_by_slug_inner(
+        state,
+        auth_user,
+        slug,
+        path,
+        request,
+        resolved_slug,
+    ))
+}
+
 pub(crate) async fn proxy_request_by_slug_inner(
     state: &AppState,
     auth_user: &AuthUser,
@@ -3267,6 +3295,7 @@ async fn build_pre_resolved_node_route(
     user_id: &str,
     service_id: &str,
     explicit_node_id: Option<&str>,
+    allow_fallback: bool,
 ) -> AppResult<Option<node_routing_service::NodeRoute>> {
     let Some(explicit_node_id) = explicit_node_id else {
         return Ok(None);
@@ -3284,16 +3313,20 @@ async fn build_pre_resolved_node_route(
     )
     .await?;
 
-    let fallback_node_ids: Vec<String> = node_routing_service::list_dispatchable_binding_node_ids(
-        &state.db,
-        user_id,
-        service_id,
-        state.node_ws_manager.as_ref(),
-    )
-    .await?
-    .into_iter()
-    .filter(|node_id| node_id != explicit_node_id)
-    .collect();
+    let fallback_node_ids: Vec<String> = if allow_fallback {
+        node_routing_service::list_dispatchable_binding_node_ids(
+            &state.db,
+            user_id,
+            service_id,
+            state.node_ws_manager.as_ref(),
+        )
+        .await?
+        .into_iter()
+        .filter(|node_id| node_id != explicit_node_id)
+        .collect()
+    } else {
+        Vec::new()
+    };
 
     if !primary_dispatchable && fallback_node_ids.is_empty() {
         primary_dispatchable = crate::services::node_dispatch::NodeHandover::wait_recent_release(
@@ -3750,6 +3783,9 @@ async fn resolve_proxy_execution_inner(
         effective_owner_for_approval = Some(pre.effective_owner_id.clone());
         effective_billing_owner_id = pre.billing_owner_id;
         is_auto_connected_for_approval = pre.is_auto_connected;
+        let transfer = request
+            .extensions()
+            .get::<crate::services::zoho_lark_transfer::provider::ExactRequest>();
         // New UserService path: target already resolved.
         // Use the resolved service's effective owner (the org's user_id
         // for org-routed calls, the actor for personal) when looking up
@@ -3767,9 +3803,13 @@ async fn resolve_proxy_execution_inner(
                 &pre.effective_owner_id,
                 service_id,
                 pre.node_id.as_deref(),
+                transfer.is_none(),
             )
             .await?
         };
+        if let Some(transfer) = transfer {
+            transfer.pin_node_route(node_route.as_mut())?;
+        }
 
         if crate::services::credential_verification::checking() && node_route.is_some() {
             return Err(AppError::Conflict(
@@ -4309,6 +4349,10 @@ async fn execute_resolved_proxy_inner<'a>(
     >,
 ) -> AppResult<ProxyExecutionPhase<'a>> {
     let permission_ingress = request.extensions().get::<PermissionIngress>().cloned();
+    let exact_transfer = request
+        .extensions()
+        .get::<crate::services::zoho_lark_transfer::provider::ExactRequest>()
+        .cloned();
     let invocation_diagnostic_target = request
         .extensions()
         .get::<super::invocation_diagnostics::Target>()
@@ -4424,6 +4468,7 @@ async fn execute_resolved_proxy_inner<'a>(
         crate::services::assistant_service_execution::HttpProjection::for_machine(
             machine_ingress.as_ref(),
         );
+    assistant_projection.archive_leg = exact_transfer.is_some();
     assistant_projection.skill_read = request
         .extensions()
         .get::<super::agent_skills::OrnnSkillRead>()
@@ -4780,6 +4825,14 @@ async fn execute_resolved_proxy_inner<'a>(
             is_ws_candidate,
         ),
     );
+    if let Some(identity) = request
+        .extensions()
+        .get::<crate::models::usage_meter::TurnUsageIdentity>()
+        && billing_ctx.billing_owner_id == auth_user.user_id.to_string()
+    {
+        billing_ctx.turn_usage = Some(Box::new(identity.clone()));
+        billing_ctx = billing_ctx.with_assistant_provenance(false, true, false);
+    }
     // Only the signed gateway handler can install this extension. Ordinary
     // request headers/body cannot author Machine billing identity.
     billing_ctx.machine_usage = request
@@ -4807,7 +4860,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 .await
                 .inspect_err(|error| request_audit.admission_error(error))?
         };
-    let billing_ctx = billing_ctx.with_operation(priced_operation.as_deref());
+    let mut billing_ctx = billing_ctx.with_operation(priced_operation.as_deref());
 
     // === Request Decomposition ===
     // Extract method, query, headers BEFORE body consumption.
@@ -4822,6 +4875,9 @@ async fn execute_resolved_proxy_inner<'a>(
         .query()
         .map(strip_internal_query_params)
         .filter(|q| !q.is_empty());
+    if let Some(transfer) = &exact_transfer {
+        transfer.verify_target(&target, &method, path, query.as_deref())?;
+    }
     let mut all_headers = request.headers().clone();
     let durable_grant_id = single_system_header(
         &all_headers,
@@ -5109,7 +5165,7 @@ async fn execute_resolved_proxy_inner<'a>(
     let mut operation = operation_descriptor::build_http_descriptor(
         &method_str,
         path,
-        if body_bytes.is_empty() {
+        if exact_transfer.is_some() || body_bytes.is_empty() {
             None
         } else {
             Some(body_bytes.as_ref())
@@ -5792,6 +5848,19 @@ async fn execute_resolved_proxy_inner<'a>(
     };
     let caller_bearer = caller_token.filter(|_| forward_bearer);
 
+    if let Some(prepared) = pool_accounting
+        .as_ref()
+        .and_then(|ctx| ctx.prepared_chat.as_ref())
+    {
+        billing_ctx.set_requested_model(prepared.requested_model.as_deref());
+    } else if is_ws {
+        let model = url::form_urlencoded::parse(caller_uri.query().unwrap_or_default().as_bytes())
+            .find(|(name, _)| name == "model")
+            .map(|(_, value)| value);
+        billing_ctx.set_requested_model(model.as_deref());
+    } else {
+        billing_ctx.capture_requested_model(&body_bytes);
+    }
     let body = if body_bytes.is_empty() {
         None
     } else {
@@ -5856,6 +5925,11 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     };
 
+    if exact_transfer.is_some() && !delegated.is_empty() {
+        return Err(AppError::Forbidden(
+            "Attachment transfers require the exact selected connection credentials".into(),
+        ));
+    }
     proxy_service::validate_ifttt_delegation(&target, &delegated)?;
 
     // Build identity headers before the node/direct split so both proxy paths
@@ -6002,7 +6076,8 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     }
 
-    let capture_usage = should_capture_llm_usage(&target.service, platform_metric);
+    let capture_usage =
+        exact_transfer.is_none() && should_capture_llm_usage(&target.service, platform_metric);
     let read_usage = capture_usage || model_request.is_some();
     let mut has_operation_headers = !extra_outbound_headers.is_empty();
     if read_usage && !is_pool_attempt && !is_ws && !shared_connect {
@@ -6452,7 +6527,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     &extra_outbound_headers,
                 )?;
                 // Build base node request (will be cloned for failover retries)
-                let node_request = NodeProxyRequest {
+                let mut node_request = NodeProxyRequest {
                     target_id: target.target_id.clone(),
                     request_id: uuid::Uuid::new_v4().to_string(),
                     service_id: service_id.to_string(),
@@ -6464,6 +6539,9 @@ async fn execute_resolved_proxy_inner<'a>(
                     headers: (prepared.headers),
                     body: body.as_ref().map(|b| b.to_vec()),
                 };
+                if let Some(transfer) = &exact_transfer {
+                    transfer.pin_node_request(&mut node_request)?;
+                }
 
                 // Try primary node, then fallbacks
                 let all_node_ids: Vec<&str> = std::iter::once(node_route.node_id.as_str())
@@ -6527,7 +6605,7 @@ async fn execute_resolved_proxy_inner<'a>(
                         None
                     };
 
-                    if target.target_id.is_some()
+                    if node_request.target_id.is_some()
                         && let Err(error) = state
                             .node_ws_manager
                             .require_http_signature_v2(node_id, signing_secret.is_some())
@@ -6621,7 +6699,7 @@ async fn execute_resolved_proxy_inner<'a>(
                         )
                         .await?;
                     }
-                    if let Some(guard) = HttpEgressGuard::with_skill_read(
+                    let guard = HttpEgressGuard::with_skill_read(
                         HttpEgressGuard::for_proxy(
                             assistant_decision.admission.as_ref(),
                             machine_ingress.as_ref(),
@@ -6646,8 +6724,19 @@ async fn execute_resolved_proxy_inner<'a>(
                             .observed(model_request.as_ref())
                             .projected(&assistant_projection)
                             .routed(Some(node_route))
-                    }) && let Err(error) = guard.revalidate().await
+                    });
+                    let transfer_guard = HttpEgressGuard::with_zoho_lark_transfer(
+                        guard,
+                        exact_transfer.as_ref(),
+                        state,
+                        auth_user,
+                    );
+                    if let Some(guard) = &transfer_guard
+                        && let Err(error) = guard.revalidate().await
                     {
+                        if !had_dispatched_failure && let Some(transfer) = &exact_transfer {
+                            transfer.reject_before_dispatch();
+                        }
                         if let Some(reservation) = durable_reservation.as_ref() {
                             durable_operation_grant_service::mark_send_rejected(
                                 &state.db,
@@ -6665,7 +6754,8 @@ async fn execute_resolved_proxy_inner<'a>(
                             .await?;
                         return Err(error);
                     }
-                    let single_node_dispatch = durable_reservation.is_some()
+                    let single_node_dispatch = exact_transfer.is_some()
+                        || durable_reservation.is_some()
                         || target
                             .execution_permission
                             .as_ref()
@@ -6775,14 +6865,22 @@ async fn execute_resolved_proxy_inner<'a>(
                     } else {
                         state
                             .node_dispatch
-                            .send_proxy_request_classified(
+                            .send_proxy_request_classified_guarded(
                                 node_id,
                                 attempt_request,
                                 signing_secret.as_ref().map(|secret| secret.as_slice()),
                                 billing_egress_permit,
+                                transfer_guard.as_ref(),
                             )
                             .await
                     };
+                    if let Err(failure) = &result
+                        && !failure.dispatched
+                        && !had_dispatched_failure
+                        && let Some(transfer) = &exact_transfer
+                    {
+                        transfer.reject_before_dispatch();
+                    }
                     if let (Some(dispatch), Err(failure)) = (&publication_dispatch, &result)
                         && !failure.dispatched
                         && !had_dispatched_failure
@@ -7281,7 +7379,10 @@ async fn execute_resolved_proxy_inner<'a>(
                                     err
                                 });
                             }
-                            if stream_upload || !should_retry_node_failure(&method, dispatched) {
+                            if exact_transfer.is_some()
+                                || stream_upload
+                                || !should_retry_node_failure(&method, dispatched)
+                            {
                                 emit_preheader_diagnostics(
                                     exchange_started_at,
                                     target_admission_ms,
@@ -7995,6 +8096,12 @@ async fn execute_resolved_proxy_inner<'a>(
                 channel_guest_chat,
                 channel_guest_sheets.as_ref(),
             );
+            let egress_guard = HttpEgressGuard::with_zoho_lark_transfer(
+                egress_guard,
+                exact_transfer.as_ref(),
+                state,
+                auth_user,
+            );
             if shared_connect {
                 require_shared_stream_guard(auth_user, egress_guard.as_ref())?;
             }
@@ -8010,7 +8117,8 @@ async fn execute_resolved_proxy_inner<'a>(
                 &downstream_cancellation,
                 box_proxy_future(|| {
                     proxy_service::forward_request_with_resource_proof(
-                        if publication_dispatch.is_some()
+                        if exact_transfer.is_some()
+                            || publication_dispatch.is_some()
                             || crate::services::credential_verification::checking()
                             || channel_guest_skill.is_some()
                             || is_pool_attempt
@@ -8050,6 +8158,25 @@ async fn execute_resolved_proxy_inner<'a>(
                 }),
             )
             .await;
+            if !had_dispatched_failure
+                && (matches!(
+                    &downstream_result,
+                    Ok(Err(
+                        proxy_service::ForwardRequestError::PreDispatchRejected(_)
+                    ))
+                ) || matches!(
+                    &downstream_result,
+                    Ok(Err(proxy_service::ForwardRequestError::Transport(error))) if error.is_connect()
+                ))
+                && let Some(transfer) = exact_transfer
+                    .as_ref()
+                    .filter(|request| request.is_upload_all())
+            {
+                // Fixed transfers use one fresh client, no redirects/retries
+                // and no pool fallback. Only a first-hop connect failure proves
+                // that this direct request could not have sent its body.
+                transfer.reject_before_dispatch();
+            }
             if let (Some(dispatch), Ok(Err(error))) = (&publication_dispatch, &downstream_result)
                 && !had_dispatched_failure
                 && (matches!(
@@ -8150,6 +8277,14 @@ async fn execute_resolved_proxy_inner<'a>(
                     if is_pool_attempt || nyxagent_admission {
                         return Err(encode_pool_attempt_error(error));
                     }
+                    if !had_dispatched_failure
+                        && exact_transfer
+                            .as_ref()
+                            .is_some_and(|request| request.is_upload_all())
+                        && matches!(&error, proxy_service::ForwardRequestError::Transport(error) if error.is_connect())
+                    {
+                        return Err(AppError::LarkTransferUnavailable);
+                    }
                     return Err(error.into_app_error());
                 }
                 Err(_) => {
@@ -8238,7 +8373,8 @@ async fn execute_resolved_proxy_inner<'a>(
                 .is_some_and(crate::mw::security_headers::is_sse_media_type);
             let bounded_admission_body = nyxagent_admission && matches!(status.as_u16(), 409 | 503);
             let should_stream = !bounded_admission_body
-                && (machine_ingress.is_some()
+                && (exact_transfer.is_some()
+                    || machine_ingress.is_some()
                     || should_stream_response(&downstream_response, status, is_sse));
             let exchange_diagnostics = ProxyExchangeDiagnostics::new(
                 exchange_started_at,
@@ -12195,6 +12331,18 @@ mod tests {
     }
 
     #[test]
+    fn lark_transfer_unavailable_is_excluded_from_internal_proxy_faults() {
+        use crate::errors::AppError;
+
+        let error = AppError::LarkTransferUnavailable;
+        assert_eq!(super::proxy_error_telemetry_fields(&error), (503, 13500));
+        assert!(super::proxy_error_event("api-lark", &error).is_none());
+        assert!(
+            super::proxy_error_event("api-lark", &AppError::Internal("synthetic".into())).is_some()
+        );
+    }
+
+    #[test]
     fn proxy_error_telemetry_fields_node_offline() {
         use super::proxy_error_telemetry_fields;
         use crate::errors::AppError;
@@ -13082,7 +13230,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod proxy_resolution_integration_tests {
+pub(crate) mod proxy_resolution_integration_tests {
     use crate::handlers::credential_record_fixtures::{
         KeySecret, proxy_node_signing_secret, set_catalog_credential,
     };
@@ -13413,7 +13561,7 @@ mod proxy_resolution_integration_tests {
     ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
         let credentials =
             nyxid_node_proxy_test::no_auth_credentials(service_slug, target_url).unwrap();
-        start_node_executor_with_credentials(state, node, credentials, 1).await
+        start_node_executor_with_credentials(state, node, credentials, 1, None).await
     }
 
     async fn connect_test_node_socket(
@@ -13479,11 +13627,15 @@ mod proxy_resolution_integration_tests {
         (socket, ws_server)
     }
 
+    pub(crate) type NodeTestHttpClientBuilder =
+        std::sync::Arc<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>;
+
     async fn start_node_executor_with_credentials(
         state: AppState,
         node: &Node,
         credentials: nyxid_node_proxy_test::CredentialStore,
         request_count: usize,
+        target_client_builder: Option<NodeTestHttpClientBuilder>,
     ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
         let (socket, ws_server) = connect_test_node_socket(state, node).await;
         let signing_secret = proxy_node_signing_secret();
@@ -13507,7 +13659,7 @@ mod proxy_resolution_integration_tests {
                 }
 
                 let (tx, mut rx) = mpsc::channel(8);
-                nyxid_node_proxy_test::proxy_executor::execute_proxy_request(
+                let execute = nyxid_node_proxy_test::proxy_executor::execute_proxy_request(
                     &request,
                     &credentials,
                     Some(&signing_secret),
@@ -13516,8 +13668,14 @@ mod proxy_resolution_integration_tests {
                     &tx,
                     false,
                     &http_client,
-                )
-                .await;
+                );
+                if let Some(builder) = &target_client_builder {
+                    nyxid_node_proxy_test::proxy_executor::TARGET_HTTP_CLIENT_BUILDER
+                        .scope(builder.clone(), execute)
+                        .await;
+                } else {
+                    execute.await;
+                }
                 drop(tx);
 
                 while let Some(response) = rx.recv().await {
@@ -13542,6 +13700,61 @@ mod proxy_resolution_integration_tests {
         });
 
         (executor, ws_server)
+    }
+
+    pub(crate) async fn start_transfer_test_node(
+        state: &AppState,
+        owner: &str,
+        destination: &str,
+        client_builder: NodeTestHttpClientBuilder,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let credentials = nyxid_node_proxy_test::bearer_credentials(
+            "api-lark",
+            destination,
+            "synthetic-node-credential",
+        )
+        .unwrap();
+        start_transfer_test_node_with_credentials(state, owner, credentials, 4, client_builder)
+            .await
+    }
+
+    pub(crate) async fn start_transfer_test_node_with_credentials(
+        state: &AppState,
+        owner: &str,
+        credentials: nyxid_node_proxy_test::CredentialStore,
+        request_count: usize,
+        client_builder: NodeTestHttpClientBuilder,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let node = insert_online_node(
+            state,
+            owner,
+            &format!("Transfer fixture node {}", Uuid::new_v4()),
+        )
+        .await;
+        let (executor, server) = start_node_executor_with_credentials(
+            state.clone(),
+            &node,
+            credentials,
+            request_count,
+            Some(client_builder),
+        )
+        .await;
+        state.node_ws_manager.record_capabilities(
+            &node.id,
+            &crate::services::node_ws_manager::NodeCapabilitiesMsg {
+                http_signature_v2: true,
+                ..Default::default()
+            },
+        );
+        (node.id, executor, server)
     }
 
     fn proxy_request(uri: &str) -> Request<Body> {
@@ -14108,6 +14321,7 @@ mod proxy_resolution_integration_tests {
             &super::resolved_user_service_owner(&access_token_auth(&owner), &owner, &resolved),
             &resolved.target.service.id,
             resolved.node_id.as_deref(),
+            true,
         )
         .await
         .unwrap();
@@ -14206,7 +14420,11 @@ mod proxy_resolution_integration_tests {
         db.drop().await.unwrap();
     }
 
-    async fn insert_online_node(state: &AppState, owner_user_id: &str, name: &str) -> Node {
+    pub(crate) async fn insert_online_node(
+        state: &AppState,
+        owner_user_id: &str,
+        name: &str,
+    ) -> Node {
         let raw_signing_secret = proxy_node_signing_secret();
         let node_id = Uuid::new_v4().to_string();
         let keys = &state.encryption_keys;
@@ -15272,6 +15490,7 @@ mod proxy_resolution_integration_tests {
                 &owner,
                 &service.id,
                 Some(&primary.id),
+                true,
             )
             .await
             .unwrap()

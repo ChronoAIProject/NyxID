@@ -56,42 +56,55 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 }
 
 #[tokio::test]
-async fn revision_six_completed_job_reconciles_browser_sso_and_group_tasks_once() {
-    let (db, owner) = tests::fixture().await;
-    let other = uuid::Uuid::new_v4().to_string();
+async fn revisions_six_and_seven_completed_jobs_reconcile_combined_inventory_once() {
+    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 7);
+    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 8);
+    let (db, first_owner) = tests::fixture().await;
+    let second_owner = uuid::Uuid::new_v4().to_string();
+    db.collection::<User>(USERS)
+        .insert_one(test_user(&second_owner, UserType::Person))
+        .await
+        .unwrap();
+    let owners = [first_owner, second_owner];
     let state = test_app_state(db.clone());
-    let accepted = accept(&db, &owner, &owner, None).await.unwrap();
-    let mut domains = accepted.domains;
-    for domain in &mut domains {
-        domain.status = DomainStatus::Complete;
-        domain.completed_at = Some(accepted.accepted_at);
+    let mut job_ids = Vec::new();
+    for (owner, prior_revision) in owners.iter().zip([6_i32, 7_i32]) {
+        let accepted = accept(&db, owner, owner, None).await.unwrap();
+        let mut domains = accepted.domains;
+        for domain in &mut domains {
+            domain.status = DomainStatus::Complete;
+            domain.completed_at = Some(accepted.accepted_at);
+        }
+        // Completed jobs retain the write-admission tombstone after source
+        // removal. Schedule against MongoDB's clock, including lease expiry.
+        db.collection::<Document>(USERS)
+            .delete_one(doc! {"_id": owner})
+            .await
+            .unwrap();
+        db.collection::<Document>(JOBS)
+            .update_one(
+                doc! {"_id": &accepted.id},
+                vec![doc! {"$set": {
+                    "status": "complete",
+                    "domains": {"$literal": bson::to_bson(&domains).unwrap()},
+                    "completed_at": "$$NOW",
+                    "local_inventory_revision": prior_revision,
+                    "retry_at": "$$NOW",
+                    "lease_token": bson::Bson::Null,
+                    "lease_expires_at": bson::Bson::Null,
+                }}],
+            )
+            .await
+            .unwrap();
+        job_ids.push(accepted.id);
     }
-    // Model a completed job from either revision-6 lineage, with its durable
-    // write-admission tombstone surviving the source account's removal.
-    db.collection::<Document>(USERS)
-        .delete_one(doc! {"_id": &owner})
-        .await
-        .unwrap();
-    db.collection::<Document>(JOBS)
-        .update_one(
-            doc! {"_id": &accepted.id},
-            vec![doc! {"$set": {
-                "status": "complete",
-                "domains": {"$literal": bson::to_bson(&domains).unwrap()},
-                "completed_at": "$$NOW",
-                "local_inventory_revision": 6_i32,
-                "retry_at": "$$NOW",
-                "lease_token": bson::Bson::Null,
-                "lease_expires_at": bson::Bson::Null,
-            }}],
-        )
-        .await
-        .unwrap();
+    let other = uuid::Uuid::new_v4().to_string();
     let collections = [
         "browser_sso_enrollments",
         "browser_sso_codes",
         "browser_sso_grants",
         "assistant_group_tasks",
+        "zoho_lark_transfers",
     ];
     let mut bystanders = Vec::new();
     for collection in collections {
@@ -100,29 +113,36 @@ async fn revision_six_completed_job_reconciles_browser_sso_and_group_tasks_once(
             "user_id": &other,
             "fixture_payload": "preserve the other person's record",
         };
+        let mut rows: Vec<_> = owners
+            .iter()
+            .map(|owner| {
+                doc! {"_id": uuid::Uuid::new_v4().to_string(), "user_id": owner}
+            })
+            .collect();
+        rows.push(bystander.clone());
         db.collection::<Document>(collection)
-            .insert_many([
-                doc! {"_id": uuid::Uuid::new_v4().to_string(), "user_id": &owner},
-                bystander.clone(),
-            ])
+            .insert_many(rows)
             .await
             .unwrap();
         bystanders.push((collection, bystander));
     }
 
-    assert!(
-        super::worker::reconcile_completed_once(&state)
-            .await
-            .unwrap()
-    );
+    // Each claim repairs exactly one historical job through the real worker.
+    for _ in &owners {
+        assert!(
+            super::worker::reconcile_completed_once(&state)
+                .await
+                .unwrap()
+        );
+    }
     for (collection, bystander) in &bystanders {
         let rows = db.collection::<Document>(collection);
-        assert_eq!(
-            rows.count_documents(doc! {"user_id": &owner})
-                .await
-                .unwrap(),
-            0
-        );
+        for owner in &owners {
+            assert_eq!(
+                rows.count_documents(doc! {"user_id": owner}).await.unwrap(),
+                0
+            );
+        }
         assert_eq!(
             rows.find_one(doc! {}).await.unwrap(),
             Some(bystander.clone())
@@ -130,36 +150,38 @@ async fn revision_six_completed_job_reconciles_browser_sso_and_group_tasks_once(
         assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 1);
     }
     let jobs = db.collection::<Document>(JOBS);
-    let repaired = jobs
-        .find_one(doc! {"_id": &accepted.id})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(7));
-    assert_eq!(repaired.get_str("status"), Ok("complete"));
     let admission = db.collection::<Document>(super::super::erasure_admission::COLLECTION);
-    let fence = admission
-        .find_one(doc! {"_id": &owner})
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(fence.get_bool("erasure_accepted"), Ok(true));
+    let mut snapshots = Vec::new();
+    for (job_id, owner) in job_ids.iter().zip(&owners) {
+        let repaired = jobs.find_one(doc! {"_id": job_id}).await.unwrap().unwrap();
+        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(8));
+        assert_eq!(repaired.get_str("status"), Ok("complete"));
+        let fence = admission
+            .find_one(doc! {"_id": owner})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fence.get_bool("erasure_accepted"), Ok(true));
+        snapshots.push((repaired, fence));
+    }
 
-    // An empty second sweep must not even claim the job or run another local
-    // page: both the job and cleanup fence remain byte-for-byte identical.
+    // A second full sweep selects nothing and cannot change either completed
+    // job, admission fence, or the remaining bystander records.
     assert!(
         !super::worker::reconcile_completed_once(&state)
             .await
             .unwrap()
     );
-    assert_eq!(
-        jobs.find_one(doc! {"_id": &accepted.id}).await.unwrap(),
-        Some(repaired)
-    );
-    assert_eq!(
-        admission.find_one(doc! {"_id": &owner}).await.unwrap(),
-        Some(fence)
-    );
+    for ((job_id, owner), (repaired, fence)) in job_ids.iter().zip(&owners).zip(snapshots) {
+        assert_eq!(
+            jobs.find_one(doc! {"_id": job_id}).await.unwrap(),
+            Some(repaired)
+        );
+        assert_eq!(
+            admission.find_one(doc! {"_id": owner}).await.unwrap(),
+            Some(fence)
+        );
+    }
     for (collection, bystander) in bystanders {
         let rows = db.collection::<Document>(collection);
         assert_eq!(rows.find_one(doc! {}).await.unwrap(), Some(bystander));
@@ -1553,7 +1575,7 @@ async fn stuck_source_cleanup_recovers_without_repair_or_replaying_completed_dom
     db.collection::<Document>(JOBS).insert_one(doc! {
         "_id":&id,"user_id":&owner,"requested_by":&owner,"owner_deletion_policy":bson::Bson::Null,
         "status":"pending","inventory_version":INVENTORY_VERSION,"domains":domains,
-        "local_inventory_revision":super::local::LOCAL_INVENTORY_REVISION,
+        "local_inventory_revision":super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION,
         "accepted_at":at,"updated_at":at,"completed_at":bson::Bson::Null,
         "lease_token":bson::Bson::Null,"lease_expires_at":bson::Bson::Null,"retry_at":bson::Bson::Null,
     }).await.unwrap();
@@ -1798,7 +1820,7 @@ async fn in_flight_old_inventory_reconciles_before_source_and_survives_legacy_wr
         assert_eq!(complete.status, ErasureStatus::Complete);
         assert_eq!(
             complete.local_inventory_revision,
-            super::local::LOCAL_INVENTORY_REVISION
+            super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION
         );
         assert_delivery_bystanders_unchanged(&db, &preserved).await;
         assert_eq!(
@@ -2948,6 +2970,30 @@ async fn notification_feed_is_erased_for_exact_person_and_blocks_completion_if_l
             .unwrap()
             .is_some()
     );
+    let retained_transfers =
+        db.collection::<Document>(crate::models::billing_credit_transfer::COLLECTION_NAME);
+    let rows=(0..40).map(|i|doc! {"_id":format!("erase-note-{i}"),"actor_user_id":&owner,"source_owner_id":&owner,
+        "destination_owner_id":"org","note":"personal text","status":"completed","amount":crate::models::credits::Credits::from_whole(1),
+        "idempotency_key":format!("erase-{i}")}).collect::<Vec<_>>();
+    retained_transfers.insert_many(rows).await.unwrap();
+    assert!(!local::source(&db, &job).await.unwrap());
+    assert_eq!(
+        retained_transfers
+            .count_documents(doc! {"source_owner_id":&owner,"note":{"$ne":null}})
+            .await
+            .unwrap(),
+        8
+    );
+    assert!(!local::source(&db, &job).await.unwrap());
+    assert_eq!(
+        retained_transfers
+            .count_documents(doc! {"source_owner_id":&owner,"note":null})
+            .await
+            .unwrap(),
+        40
+    );
+    assert!(local::source(&db, &job).await.unwrap());
+    assert_eq!(retained_transfers.count_documents(doc! {"source_owner_id":&owner,"amount":crate::models::credits::Credits::from_whole(1)}).await.unwrap(),40);
     let leftover = crate::test_utils::seed_notification_purge_probe(&db, &owner, doc! {}).await;
     assert!(!local::source(&db, &job).await.unwrap());
     db.collection::<Document>("assistant_notifications")

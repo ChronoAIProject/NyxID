@@ -115,7 +115,7 @@ async fn fixture_with_free_component(
         900,
     )
     .unwrap();
-    let ctx = BillingRouteContext::new(
+    let mut ctx = BillingRouteContext::new(
         BillingIngress::LlmGateway,
         uuid::Uuid::new_v4().to_string(),
         OWNER.into(),
@@ -132,7 +132,9 @@ async fn fixture_with_free_component(
         false,
     )
     .with_model_tariff(selected)
-    .unwrap();
+    .unwrap()
+    .with_assistant_provenance(false, false, true);
+    ctx.set_requested_model(Some(&tariff.public_model));
     let reservation = reservation::gate_and_reserve(&db, Some(&Entitled), &ctx, false, 900)
         .await
         .unwrap()
@@ -420,6 +422,7 @@ async fn assert_usage_readers(db: &mongodb::Database, t: &ModelTariff) {
             job_id: None,
             period: None,
             bucket: None,
+            ..Default::default()
         }),
     )
     .await

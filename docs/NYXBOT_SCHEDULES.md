@@ -145,6 +145,41 @@ And a new **delivery**:
   dedup claims and payload limits. Event payloads are never persisted beyond
   what the turn transcript naturally stores (existing ADR-013 rules).
 
+#### Context across scheduled runs
+
+Use `new` for a recurring report that reads its sources afresh, such as a daily
+inbox digest. Each occurrence gets its own conversation, transcript, checkpoint
+and live session. Its first request contains the current instructions, agent
+memory notes and this run's input. It contains no previous run's recap.
+A retry or continuation of that same occurrence keeps its assigned thread.
+
+Use `dedicated` when the next run needs to build on the last one. While the
+session binding is valid, NyxID sends the saved conversation ID and the new
+input. NyxAgent resumes the session with earlier exchanges already in context.
+The transcript grows, and the input used for inference can grow with it. NyxID
+sets no schedule-specific compaction threshold or periodic reset. NyxAgent
+manages compaction within the live session.
+
+A lost session, changed stable instructions (including the specialist's role),
+model or credential change, Stop, or a failure that discards the session starts
+a fresh session on the same thread. NyxID supplies current instructions and a
+bounded recap of that thread. For the owner this includes the latest checkpoint
+(goal, action outcomes and output excerpt), earlier owner requests, recent
+messages and attachment references. The checkpoint and recap together use at
+most 16 KiB. Current agent memory notes accompany the first request of each
+owner turn and fresh-session recovery. Editing memory alone keeps an established
+instruction binding. **Reset context** on an idle thread clears the live session
+and checkpoint. The next run skips the recap. Its transcript and agent memory
+notes remain available. [Working context and recovery](chat/08-nyxagent-engine.md#turn-diagnostics-and-context-continuity)
+
+Open **Working context** in the conversation to see how many characters NyxID
+has contributed to the current session through the last settled turn. The count
+includes initial instructions (and any recovery recap) once and the text inputs
+sent on accepted requests. It excludes image data, generated replies, internal
+tool results and the effects of upstream compaction. Billing uses measured
+tokens. An unbound session shows zero. A session whose earlier inputs were
+never counted shows an unavailable length.
+
 ### Notification result delivery
 
 `deliver_to: {"type":"notification"}` selects **mobile push (FCM/APNs)**.
@@ -228,6 +263,23 @@ enabling the flag; old servers reject the additive notification settings.
 - **Run history.** Every run is recorded with scheduled time, started, outcome
   (started, completed, failed, skipped with reason), thread ID and duration. It
   is metadata only, bounded per trigger and TTL-expired (e.g. 90 days).
+
+### Export a week of completed work
+
+`nyxid billing work-export --from 2026-11-16T00:00:00Z` writes a JSON array
+to standard output. An optional `--to` sets an earlier exclusive end. The
+default end is seven days after the start. The first-party account owner reads
+`GET /api/v1/billing/work-export?from=…&to=…` with the same window.
+
+Each row has a terminal date, specialist agent ID when known, source
+(`chat` or `schedule`), work ID and success flag. The export deduplicates
+settled turn copies, omits automation child turns and counts a scheduled run
+once at completion. Skipped and failed runs have `success: false`. A stored
+execution outcome takes precedence over later notification delivery. Only
+retained metadata is available. The endpoint returns 500 rows per page in
+source and ID order. When `has_more` is true, pass the last row's `source` and
+`id` as `after_source` and `after_id`. The CLI reads every page. Message text,
+instructions, tool arguments and delivery content stay out of the export.
 
 ### S5. NyxBot sets it up (a breeze)
 

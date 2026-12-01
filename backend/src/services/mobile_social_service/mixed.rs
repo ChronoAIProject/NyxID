@@ -392,6 +392,10 @@ async fn two_redeemers_during_rewrap_install_one_session_in_either_order() {
         async fn wrap_dek(&self, key: &[u8]) -> AppResult<WrappedKey> {
             self.local.wrap_dek(key).await
         }
+        #[allow(
+            deprecated,
+            reason = "fetch_update supports the pinned Rust 1.98.1 CI toolchain"
+        )]
         async fn unwrap_dek(&self, key: &WrappedKey) -> AppResult<Zeroizing<Vec<u8>>> {
             use std::sync::atomic::Ordering::SeqCst;
             if self

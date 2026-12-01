@@ -139,6 +139,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `account` | `trigger_runs` | `user_id`, `expires_at` |
 | `account` | `trigger_work` | `trigger_id`, `user_id`, `kind`, `at` |
 | `account` | `triggers` | `user_id`, `label`, `status`, `source`, `schedule.kind`, `schedule.expression`, `schedule.timezone`, `schedule.amount`, `schedule.unit`, `schedule.anchor`, `schedule.at`, `schedule.start`, `schedule.end`, `schedule.max_runs`, `schedule.grace_seconds`, `schedule_state`, `overlap`, `delivery.type`, `delivery.url`, `delivery.conversation_id`, `delivery.confirmation_policy`, `delivery.agent_id`, `delivery.thread_policy`, `delivery.instruction`, `delivery.deliver_to`, `created_at`, `updated_at` |
+| `account` | `zoho_lark_transfers` | `user_id`, `state`, `created_at`, `updated_at` |
 | `account_activity` | `assistant_action_receipts` | `user_id`, `action`, `status`, `created_at`, `completed_at` |
 | `account_activity` | `assistant_cma_session_origins` | `user_id`, `conversation_id`, `service_id`, `created_at` |
 | `account_activity` | `assistant_group_agent_access` | `owner_id`, `updated_at` |

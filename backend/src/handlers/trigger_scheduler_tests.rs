@@ -62,11 +62,14 @@ async fn setup_with_discovery(
             let reply = reply.clone();
             async move {
                 let background = body["background"] == true;
+                let session = body["conversation"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("conv_{}", Uuid::new_v4().simple()));
                 sink.lock().await.push(Call {
                     authorization: headers["authorization"].to_str().unwrap().into(),
                     body,
                 });
-                let session = format!("conv_{}", Uuid::new_v4().simple());
                 let response = format!("resp_{}_{}", &session[5..], Uuid::new_v4().simple());
                 let stream = async_stream::stream! {
                     if background {
@@ -250,6 +253,136 @@ async fn completed(state: &AppState, trigger: &Trigger) -> TriggerRun {
     })
     .await
     .unwrap()
+}
+
+async fn completed_context_run(
+    state: &AppState,
+    trigger: &Trigger,
+    calls: &Calls,
+) -> (AssistantConversation, Value, u32) {
+    let run = schedules::enqueue_now(&state.db, trigger).await.unwrap();
+    let job = schedules::claim(&state.db, &run.id, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    Box::pin(run_job_once(state, &job)).await.unwrap();
+    let projected = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Some(trigger) = state
+                .db
+                .collection::<Trigger>(TRIGGERS)
+                .find_one(doc! {"_id": &trigger.id, "schedule_state.last_run._id": &run.id})
+                .await
+                .unwrap()
+            {
+                break trigger.schedule_state.last_run.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        projected.outcome,
+        RunOutcome::Completed,
+        "{:?}",
+        projected.reason
+    );
+    let thread = projected.thread_id.unwrap();
+    let summary = engine::checkpoint_summary(&state.db, OWNER, &thread)
+        .await
+        .unwrap();
+    let row = summary.conversation.clone();
+    let context = crate::handlers::assistant_nyxagent::ContextResponse::from(summary);
+    let mut calls = calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    (
+        row,
+        calls.pop().unwrap().body,
+        context.session_input_chars.unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn schedule_context_new_starts_each_run_without_prior_session_or_recap() {
+    let (state, calls, server) = setup_reply("schedule_ctx_new", "Earlier report result").await;
+    let agent = specialist(&state).await;
+    team::remember(&state.db, OWNER, &agent.id, "Include local dates", None)
+        .await
+        .unwrap();
+    let trigger = automation(&state, &agent.id, Some(ThreadPolicy::New)).await;
+    let (first, _, _) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    let (second, body, chars) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    assert_ne!(first.id, second.id);
+    assert_ne!(first.nyxagent_session_id, second.nyxagent_session_id);
+    assert!(body.get("conversation").is_none());
+    let instructions = body["instructions"].as_str().unwrap();
+    let input = body["input"].as_str().unwrap();
+    assert!(!instructions.contains("Previous context (after reset)"));
+    assert!(
+        !instructions.contains("Earlier report result") && !input.contains("Earlier report result")
+    );
+    assert!(input.contains("Include local dates"));
+    assert_eq!(
+        chars as usize,
+        instructions.chars().count() + input.chars().count()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn schedule_context_dedicated_resumes_then_starts_fresh_after_owner_reset() {
+    let (state, calls, server) =
+        setup_reply("schedule_ctx_dedicated", "Earlier report result").await;
+    let agent = specialist(&state).await;
+    let trigger = automation(&state, &agent.id, None).await;
+    let (first, _, initial_chars) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    team::remember(&state.db, OWNER, &agent.id, "Use local dates", None)
+        .await
+        .unwrap();
+    let (second, resumed, chars) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    assert_eq!(first.id, second.id);
+    assert_eq!(
+        resumed["conversation"].as_str().unwrap(),
+        first.nyxagent_session_id.as_deref().unwrap()
+    );
+    assert!(
+        !resumed["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Previous context (after reset)")
+    );
+    let input = resumed["input"].as_str().unwrap();
+    assert!(input.contains("Use local dates"));
+    assert_eq!(
+        chars as usize,
+        initial_chars as usize + input.chars().count()
+    );
+
+    engine::reset_context(&state.db, OWNER, &first.id)
+        .await
+        .unwrap();
+    let summary = engine::checkpoint_summary(&state.db, OWNER, &first.id)
+        .await
+        .unwrap();
+    assert!(summary.checkpoint.is_none());
+    assert_eq!(
+        crate::handlers::assistant_nyxagent::ContextResponse::from(summary).session_input_chars,
+        Some(0)
+    );
+    let (third, fresh, chars) = Box::pin(completed_context_run(&state, &trigger, &calls)).await;
+    assert_eq!(first.id, third.id);
+    assert!(fresh.get("conversation").is_none());
+    let prompt = fresh["instructions"].as_str().unwrap();
+    let input = fresh["input"].as_str().unwrap();
+    assert!(!prompt.contains("Previous context (after reset)"));
+    assert!(!prompt.contains("Earlier report result") && !input.contains("Earlier report result"));
+    assert!(input.contains("Use local dates"));
+    assert_eq!(
+        chars as usize,
+        prompt.chars().count() + input.chars().count()
+    );
+    server.abort();
 }
 
 #[tokio::test]
@@ -872,6 +1005,7 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
     assert!(key.allowed_platform_service_ids.is_empty());
     let chat = ChatAuthority {
         key_version: 0,
+        turn_usage: None,
         voice_parent_conversation_id: None,
         channel_guest: None,
         platform_model_context: None,
@@ -915,6 +1049,7 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
     assert!(refused);
     let guest = ChatAuthority {
         key_version: 0,
+        turn_usage: None,
         voice_parent_conversation_id: None,
         channel_guest: None,
         platform_model_context: None,
