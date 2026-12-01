@@ -84,7 +84,7 @@ pub(crate) struct TokenDelivery {
 
 #[derive(Serialize, Deserialize)]
 struct PendingDelivery {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "DeliveryPurpose::is_mobile_social")]
     purpose: DeliveryPurpose,
     tokens: TokenDelivery,
     rows: PreparedSessionRows,
@@ -96,6 +96,12 @@ pub(crate) enum DeliveryPurpose {
     #[default]
     MobileSocial,
     Cli,
+}
+
+impl DeliveryPurpose {
+    fn is_mobile_social(&self) -> bool {
+        matches!(self, Self::MobileSocial)
+    }
 }
 
 crate::errors::redacted_debug!(TokenDelivery, PendingDelivery);

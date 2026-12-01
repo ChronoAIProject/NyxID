@@ -209,7 +209,10 @@ The CLI checks the exact callback path and unique code/state, then posts the cod
 and private verifier in the body to `/api/v1/auth/cli-code/redeem`. That route
 shares the native sign-in redemption implementation (S256, expiry, one-time
 transactional claim), with an encrypted purpose discriminator that prevents CLI
-and mobile-social cross-redemption. Legacy deliveries default to mobile-social. Credential-bearing HTTP requests forbid redirects and
+and mobile-social cross-redemption. Mobile-social writers omit the default purpose
+to preserve the existing BSON payload; readers treat an absent purpose as
+mobile-social. CLI writers include the explicit purpose inside the authenticated
+ciphertext. Credential-bearing HTTP requests forbid redirects and
 require HTTPS except literal loopback development targets. The callback reader
 bounds headers to 4 KiB and each connection to five seconds within the overall
 120-second wait. Invalid requests do not finish login.
