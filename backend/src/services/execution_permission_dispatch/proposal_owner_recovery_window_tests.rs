@@ -87,7 +87,17 @@ async fn final_for_window(f: &WindowFixture) -> crate::models::assistant_message
         .filter(|m| m.role == "assistant" && &m.turn_id == turn)
         .collect();
     assert_eq!(replies.len(), 1);
-    replies.into_iter().next().unwrap()
+    let reply = replies.into_iter().next().unwrap();
+    eprintln!(
+        "window terminal: status={} error={:?} stage={:?}",
+        reply.status,
+        reply.error_code,
+        reply
+            .error_detail
+            .as_ref()
+            .map(|detail| detail.stage.as_str())
+    );
+    reply
 }
 
 #[tokio::test]
@@ -256,8 +266,12 @@ async fn retained_background_refusal_keeps_foreground_retry_and_original_authori
         .await
         .unwrap();
         assert!(downgrade.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(foreground.load(std::sync::atomic::Ordering::SeqCst), 2);
         let reply = final_for_window(&f).await;
+        assert_eq!(
+            foreground.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "{refusal}/{retry}"
+        );
         assert_eq!(reply.status, "completed");
         assert_eq!(reply.text, "Retry continuation completed.");
         confirmed_reply(

@@ -815,7 +815,16 @@ async fn acknowledged_not_started_retries_only_its_authenticated_response() {
             if !mismatch {
                 assert_eq!(keys.len(), if retained { 3 } else { 2 });
                 assert_ne!(keys[keys.len() - 2], keys[keys.len() - 1]);
-                assert_eq!(replies[0].status, "completed");
+                assert_eq!(
+                    replies[0].status,
+                    "completed",
+                    "retained={retained}, error={:?}, stage={:?}",
+                    replies[0].error_code,
+                    replies[0]
+                        .error_detail
+                        .as_ref()
+                        .map(|detail| detail.stage.as_str())
+                );
                 assert_eq!(replies[0].text, "Retry continuation completed.");
                 assert_eq!(control.cancels.load(std::sync::atomic::Ordering::SeqCst), 0);
                 if let Some(relay) = &relay {

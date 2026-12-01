@@ -1198,7 +1198,11 @@ async fn owner_permission_resume_rotated_key_drops_stale_decision_and_settles_un
     let drained = engine::begin_turn(&f.state.db, &f.owner, start, &f.state.encryption_keys).await;
     assert!(
         matches!(drained, Err(AppError::Conflict(_))),
-        "stale-key queue result: {drained:?}"
+        "stale-key queue result: {:?}",
+        drained
+            .as_ref()
+            .map(|_| "started")
+            .map_err(|error| error.error_code())
     );
     let current = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
     assert!(current.active_turn.is_none());
