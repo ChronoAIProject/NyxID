@@ -439,7 +439,6 @@
   "Permanent workspace deletion. Review pending work and accounting before continuing.": "Permanent workspace deletion. Review pending work and accounting before continuing.",
   "Persistent workspace": "Persistent workspace",
   "Personal account{{value1}}": "Personal account{{value1}}",
-  "Personal connection": "Personal connection",
   "Personal free slot": "Personal free slot",
   "Personal hosted machines with a fixed workspace and selected capabilities. Resource state, runtime billing and execution authorization are independent.": "Personal hosted machines with a fixed workspace and selected capabilities. Resource state, runtime billing and execution authorization are independent.",
   "Platform configuration:": "Platform configuration:",

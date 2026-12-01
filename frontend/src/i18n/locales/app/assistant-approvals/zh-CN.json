@@ -311,7 +311,6 @@
   "Permission saved · operation running": "权限已保存 · 操作正在执行",
   "Permission saved · preparing operation": "权限已保存 · 正在准备操作",
   "Permission saved · separate review required": "权限已保存 · 仍需单独审阅",
-  "Personal connection": "个人连接",
   "Pick a service and the actions that should wait for you. It takes about a minute.": "选择服务以及需要等待你批准的操作。大约需要一分钟。",
   "Picked keys are asked every time. A remembered approval would also cover your other keys.": "所选密钥每次都会请求批准。记住的批准会同时适用于你的其他密钥。",
   "Policy Status Unavailable": "策略状态不可用",
