@@ -183,7 +183,10 @@ pub async fn finish_model_attempt(
     let card = db.collection::<Document>("assistant_acknowledgements").find_one(doc! {
         "_id":card_id,"user_id":marker.get_str("user_id").ok(),
         "conversation_id":marker.get_str("conversation_id").ok(),"api_key_id":marker.get_str("api_key_id").ok(),
-        "requested_turn_id":marker.get_str("turn_id").ok(),"tool_name":"nyxid.service_execution",
+        "$or":[
+            {"creation_turn_id":marker.get_str("turn_id").ok()},
+            {"creation_turn_id":null,"requested_turn_id":marker.get_str("turn_id").ok()},
+        ],"tool_name":"nyxid.service_execution",
         "status":"pending","expires_at":{"$gt":bson::DateTime::now()},
     }).await?;
     Ok(card.map(|card| {

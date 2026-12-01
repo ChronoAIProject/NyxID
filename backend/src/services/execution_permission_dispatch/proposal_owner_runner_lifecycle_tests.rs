@@ -410,13 +410,16 @@ async fn owner_permission_resume_stream_checkpoint_binds_admitted_events_and_rec
                 ).await.unwrap();
             }
             control.second.add_permits(1);
-            assert_eq!(
-                tokio::time::timeout(std::time::Duration::from_secs(5), attempts.recv())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                !drift
-            );
+            let write = tokio::time::timeout(std::time::Duration::from_secs(5), attempts.recv())
+                .await
+                .unwrap();
+            if drift {
+                // Live publication can refuse the replaced event before it
+                // emits a checkpoint, closing the writer with no attempted write.
+                assert!(write.is_none_or(|written| !written));
+            } else {
+                assert_eq!(write, Some(true));
+            }
             let current = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
             let checkpoint = current
                 .active_turn

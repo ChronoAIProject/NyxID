@@ -984,6 +984,7 @@ async fn pending_model_card(db: &Database, row: &AssistantConversation) -> Strin
     .await
     .unwrap();
     assert_eq!(card.status, "pending");
+    assert_eq!(card.creation_turn_id, chat.turn_id);
     crate::services::assistant_service_execution::observe_legacy_model_refusal_for_test(
         db, &chat, &card,
     )

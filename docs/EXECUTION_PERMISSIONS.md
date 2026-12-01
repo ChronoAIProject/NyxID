@@ -877,6 +877,9 @@ normal durable action card and refusal remain available through authenticated
 owner history and the owner decision route. Automatic card-specific model
 fallback uses only an already correlated compatible marker; the HTTP callback
 contract supplies no producer-generation carrier for a new association.
+The correlated card belongs to the marker's creation turn; its requested turn
+may identify the earlier human input that an event continues. A legacy card
+without a creation turn must identify the marker's turn as its requested turn.
 Authorized authoring, key rotation, downgrade, restart offer and survivor claim
 transfer live marker scope with their own transaction. Inactive markers stay
 consumed. A live historical ordinary marker with the pre-generation layout is
