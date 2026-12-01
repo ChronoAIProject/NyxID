@@ -594,19 +594,19 @@ pub async fn exchange_authorization_code(
                     )
                     .await?;
 
-                return Err(AppError::BadRequest(
+                return Err(AppError::ExternalTokenInvalid(
                     "Authorization code has already been used".to_string(),
                 ));
             }
 
-            return Err(AppError::BadRequest(
+            return Err(AppError::ExternalTokenInvalid(
                 "Invalid authorization code".to_string(),
             ));
         }
     };
 
     if stored.expires_at < Utc::now() {
-        return Err(AppError::BadRequest(
+        return Err(AppError::ExternalTokenInvalid(
             "Authorization code has expired".to_string(),
         ));
     }
@@ -1620,9 +1620,11 @@ mod tests {
             Ok(_) => panic!("used code rejected as replay"),
             Err(err) => err,
         };
+        assert_eq!(err.oauth_error_code(), "invalid_grant");
+        assert_eq!(err.oauth_status(), axum::http::StatusCode::BAD_REQUEST);
         assert!(matches!(
             err,
-            AppError::BadRequest(message) if message == "Authorization code has already been used"
+            AppError::ExternalTokenInvalid(message) if message == "Authorization code has already been used"
         ));
 
         let revoked = db
@@ -1632,5 +1634,66 @@ mod tests {
             .expect("query refresh")
             .expect("refresh token remains");
         assert!(revoked.revoked);
+    }
+
+    #[tokio::test]
+    async fn exchange_authorization_code_unknown_and_expired_are_invalid_grant() {
+        let db = connect_test_database("oauth_invalid_code")
+            .await
+            .expect("local MongoDB required for oauth_service tests");
+        let config = crate::test_utils::test_app_config();
+        let jwt_keys = crate::test_utils::cached_test_jwt_keys();
+        let now = Utc::now();
+        let client_id = "client-invalid-code";
+        db.collection::<AuthorizationCode>(AUTH_CODES)
+            .insert_one(AuthorizationCode {
+                protected_consent: None,
+                incremental_consent: None,
+                id: Uuid::new_v4().to_string(),
+                code_hash: hash_token("expired-code"),
+                client_id: client_id.to_string(),
+                user_id: Uuid::new_v4().to_string(),
+                redirect_uri: "https://app.example/callback".to_string(),
+                scope: "openid".to_string(),
+                code_challenge: None,
+                code_challenge_method: None,
+                nonce: None,
+                external_subject: None,
+                binding_grant_id: None,
+                resource_uris: Vec::new(),
+                allowed_service_ids: Vec::new(),
+                allow_all_services: false,
+                expires_at: now - Duration::seconds(1),
+                used: false,
+                created_at: now - Duration::minutes(10),
+            })
+            .await
+            .expect("insert expired authorization code");
+
+        for code in ["unknown-code", "expired-code"] {
+            let error = match exchange_authorization_code(
+                &db,
+                &config,
+                &jwt_keys,
+                CodeBrokerRequirements::known(false, false),
+                std::future::pending(),
+                code,
+                client_id,
+                "https://app.example/callback",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(_) => panic!("invalid authorization code must not issue tokens"),
+                Err(error) => error,
+            };
+            assert_eq!(error.oauth_error_code(), "invalid_grant");
+            assert_eq!(error.oauth_status(), axum::http::StatusCode::BAD_REQUEST);
+        }
     }
 }
