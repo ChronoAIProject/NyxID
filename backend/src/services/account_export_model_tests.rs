@@ -292,7 +292,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         }
         "assistant_notification_push_budgets" => roundtrip::<PushBudget>(row),
         "assistant_notification_push_sources" => roundtrip::<PushSource>(row),
-        "assistant_notifications" => {
+        "assistant_notifications" | "assistant_guest_approval_notifications" => {
             roundtrip::<crate::models::assistant_notification::AssistantNotification>(row)
         }
         "assistant_onboarding" => {

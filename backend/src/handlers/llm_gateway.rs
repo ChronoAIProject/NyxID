@@ -3093,10 +3093,24 @@ pub(super) async fn check_llm_approval_descriptor(
         service_id,
         approval_outcome,
     );
-    crate::services::agent_operation_scope_service::check_guest_approval(
+    if let Err(error) = crate::services::agent_operation_scope_service::check_guest_approval(
         operation_guest,
         &approval_outcome,
-    )?;
+    ) {
+        if !matches!(approval_outcome, approval_service::ApprovalOutcome::Denied) {
+            Box::pin(crate::services::guest_approval_refusal_service::record(
+                &state.db,
+                auth_user.assistant_chat.as_deref(),
+                connection_id,
+                service_id,
+                service_name,
+                &operation,
+                &approval_outcome,
+            ))
+            .await;
+        }
+        return Err(error);
+    }
     let pending = match approval_outcome {
         approval_service::ApprovalOutcome::Allowed { .. } => return Ok(automatic),
         approval_service::ApprovalOutcome::Denied => {

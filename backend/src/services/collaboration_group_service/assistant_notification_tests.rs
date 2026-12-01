@@ -101,7 +101,7 @@ async fn collaboration_mentions_notify_the_mentioned_person_in_the_post_transact
     assert_eq!(rows.len(), 2);
     assert!(rows[1].unread && rows[1].count == 1);
     // A person who is no longer a participant sees nothing in the summary.
-    let summary = feed::summary(db, &f.member).await.unwrap();
+    let summary = feed::summary(db, &f.member, false).await.unwrap();
     assert_eq!(summary.unread_count, 1);
     db.collection::<bson::Document>(GROUPS)
         .update_one(
@@ -110,7 +110,13 @@ async fn collaboration_mentions_notify_the_mentioned_person_in_the_post_transact
         )
         .await
         .unwrap();
-    assert_eq!(feed::summary(db, &f.member).await.unwrap().unread_count, 0);
+    assert_eq!(
+        feed::summary(db, &f.member, false)
+            .await
+            .unwrap()
+            .unread_count,
+        0
+    );
     assert!(
         feed::list(
             &f.state,
