@@ -315,7 +315,7 @@ it("prevents personal creation at capacity and opens personal NyxBot settings", 
   expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
   await user.click(screen.getByRole("button",{name:"Change limit"}));
   expect(onClose).not.toHaveBeenCalled();
-  expect(openLimitPanel).toHaveBeenCalledWith("nyxbot",{},expect.any(HTMLElement));
+  expect(openLimitPanel).toHaveBeenCalledWith("nyxbot",{panelTab:"tasks"},expect.any(HTMLElement));
   expect(posts).toEqual([]);
 });
 

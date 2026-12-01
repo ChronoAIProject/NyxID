@@ -80,7 +80,7 @@ test("settles rapid settings navigation and live refreshes under CPU and network
   for (const [removed, canonical] of [
     ["permissions/specialists", "permissions"], ["tasks/groups", "tasks"],
     ["automations/budgets", "automations"], ["channels/adapters", "channels"],
-    ["notifications", undefined],
+    ["notifications", undefined], ["tasks/organizations", "tasks"],
   ] as const) {
     await sectionAddress(page, "/assistant", { panel: "nyxbot", panelTab: removed });
     await expect.poll(() => new URL(page.url()).searchParams.get("panelTab")).toBe(canonical ?? null);
