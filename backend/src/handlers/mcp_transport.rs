@@ -8331,7 +8331,9 @@ mod tests {
         use axum::body::to_bytes;
         for error in [
             AppError::Internal("AES decryption failed: CASA_SECRET".into()),
-            AppError::DatabaseError(mongodb::error::Error::custom("CASA_SECRET database detail")),
+            AppError::DatabaseError(mongodb::error::Error::custom(
+                "CASA_SECRET database detail".to_owned(),
+            )),
         ] {
             let response = tool_result(Some(serde_json::json!(1)), &error.public_message(), true);
             let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
