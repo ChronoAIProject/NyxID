@@ -9,6 +9,7 @@ use crate::errors::{AppError, AppResult};
 use crate::models::billing_topup_session::StripePurchase;
 
 const STRIPE_API: &str = "https://api.stripe.com/v1/";
+pub(crate) const PREPAYMENT_RECEIPT: &str = "Prepayment receipt: not a tax invoice. GST, where applicable, is charged when credits are used and shown on the monthly usage tax invoice.";
 const STRIPE_API_VERSION: &str = "2025-05-28.basil";
 
 #[derive(Clone, Deserialize)]
@@ -17,7 +18,7 @@ pub struct StripeSettings {
     pub mode: StripeMode,
     pub account_id: String,
     pub portal_configuration_id: String,
-    pub product_tax_code: String,
+
     pub offer_version: String,
     pub unit_amount_minor: i64,
     pub maximum_subtotal_minor: i64,
@@ -31,17 +32,16 @@ impl StripeSettings {
             settings.account_id.starts_with("acct_")
                 && settings.account_id.len() > 5
                 && settings.portal_configuration_id.starts_with("bpc_")
-                && settings.portal_configuration_id.len() > 4
-                && settings.product_tax_code.starts_with("txcd_")
-                && settings.product_tax_code.len() > 5,
-            "invalid Stripe account, portal configuration, or product tax code"
+                && settings.portal_configuration_id.len() > 4,
+            "invalid Stripe account or portal configuration"
         );
         assert!(
             settings.unit_amount_minor > 0
                 && !settings.offer_version.is_empty()
                 && (1_000..99_999_999).contains(&settings.maximum_subtotal_minor)
                 && settings.maximum_subtotal_minor / settings.unit_amount_minor
-                    >= (999 / settings.unit_amount_minor + 1),
+                    >= super::provisioning::MIN_TOPUP_CREDITS
+                        .max(999 / settings.unit_amount_minor + 1),
             "invalid Stripe purchase offer"
         );
         Some(settings)
@@ -113,7 +113,8 @@ pub(super) struct Checkout {
     pub amount_subtotal: i64,
     pub amount_total: i64,
     pub total_details: TotalDetails,
-    pub automatic_tax: AutomaticTax,
+    #[serde(default)]
+    pub automatic_tax: Option<AutomaticTax>,
     pub payment_intent: Option<String>,
     pub invoice: Option<String>,
 }
@@ -128,7 +129,6 @@ pub(super) struct TotalDetails {
 #[derive(Deserialize)]
 pub(super) struct AutomaticTax {
     enabled: bool,
-    pub status: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -386,13 +386,15 @@ impl Stripe {
                     "expires_at",
                     purchase.checkout_expires_at.timestamp().to_string(),
                 ),
-                ("automatic_tax[enabled]", "true".into()),
                 ("adaptive_pricing[enabled]", "false".into()),
                 ("billing_address_collection", "required".into()),
                 ("customer_update[address]", "auto".into()),
                 ("customer_update[name]", "auto".into()),
-                ("tax_id_collection[enabled]", "true".into()),
                 ("invoice_creation[enabled]", "true".into()),
+                (
+                    "invoice_creation[invoice_data][footer]",
+                    PREPAYMENT_RECEIPT.into(),
+                ),
                 ("line_items[0][quantity]", amount_credits.to_string()),
                 ("line_items[0][price_data][currency]", "usd".into()),
                 (
@@ -400,16 +402,8 @@ impl Stripe {
                     purchase.unit_amount_minor.to_string(),
                 ),
                 (
-                    "line_items[0][price_data][tax_behavior]",
-                    "exclusive".into(),
-                ),
-                (
                     "line_items[0][price_data][product_data][name]",
                     "NyxID credits".into(),
-                ),
-                (
-                    "line_items[0][price_data][product_data][tax_code]",
-                    purchase.product_tax_code.clone(),
                 ),
                 ("metadata[nyxid_purchase_id]", purchase_id.into()),
                 (
@@ -556,8 +550,8 @@ impl Checkout {
             || self.customer != purchase.customer_id
             || self.client_reference_id != purchase_id
             || self.mode != "payment"
-            || !self.automatic_tax.enabled
-            || self.currency != purchase.currency
+            || self.currency != "usd"
+            || purchase.currency != "usd"
             || self.amount_subtotal != purchase.subtotal_minor
         {
             return Err(unavailable());
@@ -568,14 +562,11 @@ impl Checkout {
     pub(super) fn verify_paid(&self) -> AppResult<()> {
         if self.status != "complete"
             || self.payment_status != "paid"
-            || self.automatic_tax.status.as_deref() != Some("complete")
-            || self.total_details.amount_tax < 0
+            || self.automatic_tax.as_ref().is_some_and(|tax| tax.enabled)
+            || self.total_details.amount_tax != 0
             || self.total_details.amount_discount != 0
             || self.total_details.amount_shipping != 0
-            || self
-                .amount_subtotal
-                .checked_add(self.total_details.amount_tax)
-                != Some(self.amount_total)
+            || self.amount_subtotal != self.amount_total
         {
             return Err(unavailable());
         }
@@ -609,6 +600,56 @@ mod tests {
         matchers::{method, path, query_param},
     };
 
+    #[test]
+    fn untaxed_paid_checkout_accepts_absent_automatic_tax_and_rejects_tax_or_unequal_totals() {
+        let value = json!({"id":"cs_test_fixture", "livemode":false,"customer":"cus_fixture", "client_reference_id":"btu_fixture",
+            "mode":"payment","status":"complete","payment_status":"paid","currency":"usd",
+            "amount_subtotal":10000,"amount_total":10000,
+            "total_details":{"amount_tax":0,"amount_discount":0,"amount_shipping":0}});
+        serde_json::from_value::<Checkout>(value.clone())
+            .unwrap()
+            .verify_paid()
+            .unwrap();
+        for (field, changed) in [
+            ("automatic_tax", json!({"enabled":true})),
+            ("amount_total", json!(10900)),
+            (
+                "total_details",
+                json!({"amount_tax":900,"amount_discount":0,"amount_shipping":0}),
+            ),
+        ] {
+            let mut rejected = value.clone();
+            rejected[field] = changed;
+            assert!(
+                serde_json::from_value::<Checkout>(rejected)
+                    .unwrap()
+                    .verify_paid()
+                    .is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn purchase_tax_settings_are_rejected() {
+        let settings = json!({"mode":"test", "account_id":"acct_fixture", "portal_configuration_id":"bpc_fixture",
+            "offer_version":"fixture", "unit_amount_minor":100, "maximum_subtotal_minor":10000});
+        assert!(serde_json::from_value::<StripeSettings>(settings.clone()).is_ok());
+        for field in [
+            "product_tax_code",
+            "automatic_tax",
+            "tax_id_collection",
+            "tax_behavior",
+        ] {
+            let mut obsolete = settings.clone();
+            obsolete[field] = json!("obsolete");
+            assert!(
+                serde_json::from_value::<StripeSettings>(obsolete).is_err(),
+                "{field} must fail closed"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn stripe_refund_list_pages_without_a_livemode_field() {
         let api = MockServer::start().await;
@@ -617,7 +658,7 @@ mod tests {
                 mode: StripeMode::Test,
                 account_id: "acct_fixture".into(),
                 portal_configuration_id: "bpc_fixture".into(),
-                product_tax_code: "txcd_fixture".into(),
+
                 offer_version: "fixture".into(),
                 unit_amount_minor: 100,
                 maximum_subtotal_minor: 10_000,

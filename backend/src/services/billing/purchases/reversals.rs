@@ -244,6 +244,14 @@ pub(in crate::services::billing) async fn resolve(
         if !terminal(target) {
             return Err(AppError::Conflict("Stripe has not confirmed a reversible outcome".into()));
         }
+        if reverse && (purchase.unit_amount_minor <= 0
+            || resolution.credits.checked_mul(purchase.unit_amount_minor)
+                .is_none_or(|amount| amount > target.amount_minor))
+        {
+            return Err(AppError::BadRequest(
+                "Approved credits exceed the refund or dispute at the untaxed offer price".into(),
+            ));
+        }
         let allocated = purchase.reversals.iter().filter_map(|r| r.decision.as_ref())
             .filter(|d| d.state != StripeReversalState::Refused)
             .try_fold(resolution.credits, |sum, d| sum.checked_add(d.credits).ok_or_else(unavailable))?;

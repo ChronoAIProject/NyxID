@@ -72,14 +72,13 @@ pub struct StripePurchase {
     pub subtotal_minor: i64,
     pub unit_amount_minor: i64,
     pub offer_version: String,
-    pub product_tax_code: String,
     pub return_url: String,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub checkout_expires_at: DateTime<Utc>,
     pub checkout_session_id: Option<String>,
     pub payment_intent_id: Option<String>,
     pub stripe_invoice_id: Option<String>,
-    pub tax_minor: Option<i64>,
+
     pub total_minor: Option<i64>,
     #[serde(default)]
     pub expired: bool,

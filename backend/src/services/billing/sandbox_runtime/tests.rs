@@ -711,13 +711,9 @@ mod settings;
 mod rates;
 
 #[tokio::test]
-async fn stripe_sandbox_admission_persists_credit_only_for_each_component() {
-    let f = fixture("stripe_sandbox_credit_only").await;
+async fn stripe_sandbox_admission_persists_usage_tax_for_each_component() {
+    let f = fixture("stripe_sandbox_usage_tax").await;
     let before = wallet(&f).await;
-    f.db.collection::<Document>(crate::models::billing_tax_profile::COLLECTION_NAME)
-        .delete_many(doc! {})
-        .await
-        .unwrap();
     f.db.collection::<Document>(WALLETS).update_one(doc! {"owner_id": &f.owner}, doc! {"$set": {"stripe_enrollment": {
         "stripe_account_id": "acct_fixture", "stripe_customer_id": "cus_fixture", "lago_wallet_id": before.lago_wallet_id,
         "lago_subscription_id": before.lago_subscription_id, "plan_code": "fixture", "livemode": false,
@@ -739,7 +735,7 @@ async fn stripe_sandbox_admission_persists_credit_only_for_each_component() {
             .unwrap()
             .unwrap();
         let funding = usage.funding.unwrap();
-        assert!(!funding.tax_accounting);
-        assert!(funding.applied_tax.is_none());
+        assert!(funding.tax_accounting);
+        assert!(funding.applied_tax.is_some());
     }
 }

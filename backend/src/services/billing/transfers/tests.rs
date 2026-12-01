@@ -384,6 +384,7 @@ impl LagoApi for AtomicLago {
                 transaction_type: "inbound".into(),
                 credit_amount: Credits::from_whole(50),
                 remaining_credit: Some(Credits::from_whole(50)),
+                reversed_purchase_transaction_id: None,
                 name: None,
                 settled_at: Some(settled),
                 created_at: settled,
@@ -496,7 +497,14 @@ async fn wallet_fixture(db: &Database, owner: &str) -> BillingWallet {
 async fn paid_transfer_readback_recovers_without_double_debit_and_preserves_ages() {
     let (db, actor, org, _) = fixture().await;
     let source = wallet_fixture(&db, &actor).await;
-    let now = Utc::now();
+    // External-purchase lots are ordinary purchased inbounds. Their Stripe
+    // receipt stays on the source order while the transferred lot keeps age.
+    db.collection::<Document>(crate::models::billing_topup_session::COLLECTION_NAME)
+        .insert_one(doc! {"_id":"stripe-topup", "owner_id": &actor,
+            "lago_wallet_transaction_id":"old", "stripe_purchase": {"checkout_session_id":"cs_test_external", "subtotal_minor":5000_i64, "total_minor":5000_i64}})
+        .await.unwrap();
+    // Persisted purchased-lot timestamps use BSON millisecond precision.
+    let now = bson::DateTime::now().to_chrono();
     let lago = AtomicLago {
         outcome: ProviderOutcome::CommitThenLoseResponse,
         enabled: true,
@@ -584,6 +592,33 @@ async fn paid_transfer_readback_recovers_without_double_debit_and_preserves_ages
         Credits::from_whole(30)
     );
     assert_eq!(receipt.allocated_lots[0].original_settled_at, lago.old);
+    let topup = db
+        .collection::<Document>(crate::models::billing_topup_session::COLLECTION_NAME)
+        .find_one(doc! {"_id":"stripe-topup"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Credits::from_bson(
+            topup.get("transferred_out_credits").unwrap().clone(),
+            1_000_000_000_000
+        )
+        .unwrap(),
+        Credits::from_whole(30)
+    );
+    assert_eq!(
+        topup
+            .get_document("stripe_purchase")
+            .unwrap()
+            .get_str("checkout_session_id")
+            .unwrap(),
+        "cs_test_external"
+    );
+    let lot = db.collection::<crate::models::billing_transferred_purchase_lot::BillingTransferredPurchaseLot>(crate::models::billing_transferred_purchase_lot::COLLECTION_NAME)
+        .find_one(doc! {"owner_id": &org, "source_lago_purchase_txn_id":"old"}).await.unwrap().unwrap();
+    assert_eq!(lot.original_settled_at, lago.old);
+    assert_eq!(lot.expires_at, lago.old + chrono::Duration::days(365));
+
     let report = super::super::ledger::verify_chain(
         &db,
         &super::super::ledger::TEST_BILLING_LEDGER_HMAC_KEY,
@@ -730,6 +765,7 @@ impl LagoApi for FundingLago {
         Ok(if self.purchases {
             vec![LagoWalletTransaction {
                 id: "funding-purchase".into(),
+                reversed_purchase_transaction_id: None,
                 status: "settled".into(),
                 transaction_status: "purchased".into(),
                 transaction_type: "inbound".into(),

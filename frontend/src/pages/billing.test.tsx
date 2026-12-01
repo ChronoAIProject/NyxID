@@ -64,6 +64,8 @@ vi.mock("@/hooks/use-billing", () => ({
   useProvisionBillingWallet: () => ({ mutateAsync: mocks.provision }),
   useTopUpBilling: () => ({ mutateAsync: mocks.topup }),
   openInvoiceReceipt: mocks.receipt,
+  openStripePurchaseDocument: vi.fn(),
+  createStripePortal: vi.fn(),
 }));
 vi.mock("@/hooks/use-billing-benefits", () => ({
   useBillingBenefits: mocks.benefits,

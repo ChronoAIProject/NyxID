@@ -166,17 +166,12 @@ function TopUpHistory({
   );
   const stripeAmount = (payment: (typeof visible)[number]) => {
     if (!payment.stripe) return payment.invoice_number ?? "—";
-    const { subtotal_minor, tax_minor, total_minor, currency, refunded_minor, reversals } = payment.stripe;
+    const { subtotal_minor, total_minor, currency, refunded_minor, reversals } = payment.stripe;
     const returnedCredits = reversals?.reduce((sum, event) => sum + event.returned_credits, 0) ?? 0;
     const money = new Intl.NumberFormat(getFormattingLocale(), { style: "currency", currency });
     return total_minor === null
       ? money.format(subtotal_minor / 100)
       : <>{money.format(total_minor / 100)}
-          {tax_minor !== null && tax_minor > 0 && (
-            <div className="type-secondary text-muted-foreground">
-              {translateUi("Includes {{tax}} tax", { tax: money.format(tax_minor / 100) })}
-            </div>
-          )}
           {!!refunded_minor && (
             <div className="type-secondary text-muted-foreground">
               {translateUi("Refunded {{amount}}", { amount: money.format(refunded_minor / 100) })}

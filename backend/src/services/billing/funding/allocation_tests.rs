@@ -161,12 +161,13 @@ async fn exact_cap_admission_actual_extras_and_reclaim_conserve_one_identity() {
         revoked.status,
         crate::models::credit_grant::CreditGrantStatus::Revoked
     );
-    assert_eq!(
-        super::super::grants::request_revoke_grant(&db, &id, Some("other"))
-            .await
-            .unwrap(),
-        revoked
-    );
+    // The reclaim-tree contract refuses a terminal tree with no active rows.
+    // A repeated request must leave its original terminal evidence unchanged.
+    assert!(matches!(
+        super::super::grants::request_revoke_grant(&db, &id, Some("other")).await,
+        Err(AppError::BadRequest(_))
+    ));
+    assert_eq!(grant(&db, &id).await, revoked);
     let wallet_now = db
         .collection::<BillingWallet>(WALLETS)
         .find_one(doc! { "_id": &wallet.id })

@@ -95,7 +95,6 @@ pub struct StripeLedgerPayment {
     pub payment_intent_id: String,
     pub currency: String,
     pub subtotal_minor: i64,
-    pub tax_minor: i64,
     pub total_minor: i64,
 }
 

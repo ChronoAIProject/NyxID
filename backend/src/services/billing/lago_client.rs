@@ -700,6 +700,7 @@ impl LagoClient {
         config: Option<external_purchases::CreditPeriodConfig>,
     ) -> Self {
         self.credit_period_config = config;
+        self
     }
 
     pub fn with_wallet_transfers(mut self, enabled: bool) -> Self {

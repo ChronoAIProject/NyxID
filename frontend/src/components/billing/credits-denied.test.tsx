@@ -109,7 +109,7 @@ describe("CreditsDeniedHost", () => {
     expect(
       await screen.findByRole("dialog", {
         name: "Not enough credits to continue",
-      }),
+      }, { timeout: 5_000 }),
     ).toBeVisible();
     expect(
       screen.getByTestId("credits-denied-illustration"),

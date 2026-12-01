@@ -67,6 +67,11 @@ impl LagoPurchaseFixture {
             ));
         }
         let failure = self.reversal_failure.swap(0, Ordering::SeqCst);
+        if failure == 3 {
+            return Err(AppError::Conflict(
+                "fixture lot does not have the approved unused credits yet".into(),
+            ));
+        }
         if failure != 1 {
             let credits = reversals
                 .entry(reversal.decision_id.into())
@@ -93,6 +98,87 @@ impl LagoPurchaseFixture {
 }
 
 const FIXTURE_SECRET: &str = "fixture-webhook-secret";
+
+#[tokio::test]
+async fn stripe_enrollment_accepts_nonzero_lago_usage_gst() {
+    let db = crate::test_utils::connect_transaction_test_database("stripe_enroll_gst").await;
+    let owner = insert_owner(&db).await;
+    let lago = Arc::new(FakeLago {
+        tax_rate: Some("9".into()),
+        wallet_balance: Some(Credits::ZERO),
+        external_purchases: Some(LagoPurchaseFixture::default()),
+        ..Default::default()
+    });
+    let service = billing_service(&db, lago.clone(), 0);
+    service.ensure_wallet(&owner).await.unwrap();
+    let provider = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/account"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"acct_fixture"})))
+        .mount(&provider)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/customers/cus_fixture"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"id":"cus_fixture","livemode":false,"metadata":{"nyxid_owner_id":owner}}),
+        ))
+        .mount(&provider)
+        .await;
+    let stripe = Stripe::with_endpoint(
+        StripeSettings {
+            mode: StripeMode::Test,
+            account_id: "acct_fixture".into(),
+            portal_configuration_id: "bpc_fixture".into(),
+            offer_version: "d6".into(),
+            unit_amount_minor: 100,
+            maximum_subtotal_minor: 10000,
+        },
+        "http://localhost:3000",
+        "sk_test_fixture".into(),
+        FIXTURE_SECRET.into(),
+        "fixture-lago-secret".into(),
+        &format!("{}/", provider.uri()),
+    )
+    .unwrap();
+    let service = service.with_stripe(stripe);
+    let actor = crate::services::audit_service::AuditActor {
+        user_id: owner.clone(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    };
+    service
+        .enroll_stripe_wallet(
+            &owner,
+            "cus_fixture",
+            &actor,
+            crate::services::audit_service::audit_chain_hmac_key().unwrap(),
+        )
+        .await
+        .unwrap();
+    let enrolled = wallet(&db, &owner).await;
+    assert!(
+        enrolled
+            .stripe_enrollment
+            .unwrap()
+            .usage_verified_until
+            .is_some()
+    );
+    let profile = db
+        .collection::<crate::models::billing_tax_profile::BillingTaxProfile>("billing_tax_profiles")
+        .find_one(doc! {"owner_id": &owner})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        crate::services::billing::taxes::snapshot(&profile, "platform_requests")
+            .unwrap()
+            .rate_percent,
+        Credits::from_whole(9)
+    );
+    db.drop().await.unwrap();
+}
 
 #[tokio::test]
 async fn stripe_purchase_through_billing_routes_recovers_paid_credits_and_late_document() {
@@ -196,7 +282,7 @@ async fn exercise_stripe_purchase_route(
             mode: StripeMode::Test,
             account_id: "acct_fixture".into(),
             portal_configuration_id: "bpc_fixture".into(),
-            product_tax_code: "txcd_fixture".into(),
+
             offer_version: "fixture-v1".into(),
             unit_amount_minor: 100,
             maximum_subtotal_minor: 1_000_000,
@@ -208,7 +294,7 @@ async fn exercise_stripe_purchase_route(
         &format!("{}/", provider.uri()),
     )
     .unwrap();
-    let service = (*state.billing).clone().with_stripe(stripe);
+    let service = (*state.billing).clone().with_stripe(stripe.clone());
     let wallet = service.ensure_wallet(&owner).await.unwrap().wallet;
     state.billing = Arc::new(service);
     let token = route_access_token(&state, &owner);
@@ -332,9 +418,24 @@ async fn exercise_stripe_purchase_route(
             let form = url::form_urlencoded::parse(&request.body)
                 .into_owned()
                 .collect::<std::collections::HashMap<_, _>>();
-            assert_eq!(form["automatic_tax[enabled]"], "true");
+            for key in form.keys() {
+                assert!(
+                    ![
+                        "automatic_tax",
+                        "tax_id_collection",
+                        "tax_behavior",
+                        "tax_code"
+                    ]
+                    .iter()
+                    .any(|forbidden| key.contains(forbidden)),
+                    "unexpected purchase tax parameter: {key}"
+                );
+            }
+            assert_eq!(
+                form["invoice_creation[invoice_data][footer]"],
+                crate::services::billing::stripe::PREPAYMENT_RECEIPT
+            );
             assert_eq!(form["invoice_creation[enabled]"], "true");
-            assert_eq!(form["tax_id_collection[enabled]"], "true");
             assert_eq!(form["line_items[0][quantity]"], "100");
             assert_eq!(form["line_items[0][price_data][unit_amount]"], "100");
             assert_eq!(
@@ -394,12 +495,24 @@ async fn exercise_stripe_purchase_route(
         .and(path(format!("/checkout/sessions/cs_test_{order}")))
         .respond_with(move |_: &StripeRequest| {
             let state = mode_for_response.load(Ordering::SeqCst);
-            ResponseTemplate::new(200).set_body_json(checkout(
+            let mut response = checkout(
                 &order_for_response,
                 "complete",
                 if state == 0 { "unpaid" } else { "paid" },
                 state >= 2,
-            ))
+            );
+            match state {
+                10 => response["total_details"]["amount_tax"] = json!(900),
+                11 => response["automatic_tax"]["enabled"] = json!(true),
+                12 => response["amount_total"] = json!(10900),
+                13 => {
+                    response["amount_subtotal"] = json!(9900);
+                    response["amount_total"] = json!(9900);
+                }
+                14 => response["currency"] = json!("sgd"),
+                _ => {}
+            }
+            ResponseTemplate::new(200).set_body_json(response)
         })
         .mount(&provider)
         .await;
@@ -412,7 +525,7 @@ async fn exercise_stripe_purchase_route(
             let data = if stage == 0 { vec![] } else {
                 let mut data = vec![json!({"id": format!("re_{order_for_response}"), "charge": format!("ch_{order_for_response}"),
                     "payment_intent": format!("pi_{order_for_response}"), "currency":"usd",
-                    "status":if stage == 2 || stage >= 4 {"succeeded"} else {"pending"},"amount":2180})];
+                    "status":if stage == 2 || stage >= 4 {"succeeded"} else {"pending"},"amount":2000})];
                 if stage >= 4 {
                     data.push(json!({"id": format!("re_other_{order_for_response}"), "charge": format!("ch_{order_for_response}"),
                         "payment_intent": format!("pi_{order_for_response}"), "currency":"usd","status":"succeeded","amount":120}));
@@ -433,6 +546,7 @@ async fn exercise_stripe_purchase_route(
             };
             ResponseTemplate::new(200).set_body_json(json!({"data": data, "has_more": false}))
         }).mount(&provider).await;
+    let payment_mode = mode.clone();
     let refund_flag = refund_observed.clone();
     let disputed = Arc::new(AtomicUsize::new(0));
     let disputed_flag = disputed.clone();
@@ -440,9 +554,9 @@ async fn exercise_stripe_purchase_route(
     Mock::given(method("GET")).and(path(format!("/payment_intents/pi_{order}")))
         .respond_with(move |_: &StripeRequest| ResponseTemplate::new(200).set_body_json(json!({
             "id":format!("pi_{order_for_response}"), "livemode":false, "customer":"cus_fixture", "status":"succeeded",
-            "currency":"usd", "amount_received":10900, "latest_charge":{"id":format!("ch_{order_for_response}"),
+            "currency":"usd", "amount_received":if payment_mode.load(Ordering::SeqCst) == 15 {9900} else {10000}, "latest_charge":{"id":format!("ch_{order_for_response}"),
                 "amount_refunded": match refund_flag.load(Ordering::SeqCst) {
-                    0 => 0, 3 => 2190, 5 | 7 => 2400, 4.. => 2300, _ => 2180
+                    0 => 0, 3 => 2010, 5 | 7 => 2220, 4.. => 2120, _ => 2000
                 },
                 "disputed": disputed_flag.load(Ordering::SeqCst) != 0}
         }))).mount(&provider).await;
@@ -470,6 +584,75 @@ async fn exercise_stripe_purchase_route(
         StatusCode::NO_CONTENT
     );
     assert_eq!(lago.external_purchases.as_ref().unwrap().balance(), 0);
+    // A separate, never-ready database models cutover before its immutable
+    // readiness latch is published; completed migrations are never rolled back.
+    let pending_db =
+        crate::test_utils::connect_transaction_test_database("stripe_pending_cutover").await;
+    pending_db
+        .collection::<bson::Document>("billing_migrations")
+        .delete_one(doc! {"_id":"exact-v2"})
+        .await
+        .unwrap();
+    let pending_order = db
+        .collection::<bson::Document>("billing_topup_sessions")
+        .find_one(doc! {"_id": &order})
+        .await
+        .unwrap()
+        .unwrap();
+    pending_db
+        .collection::<bson::Document>("billing_topup_sessions")
+        .insert_one(pending_order)
+        .await
+        .unwrap();
+    let mut pending_state = state.clone();
+    pending_state.db = pending_db.clone();
+    pending_state.billing = Arc::new(
+        BillingService::new_with_lago(
+            pending_db.clone(),
+            Arc::new(state.config.clone()),
+            lago.clone(),
+        )
+        .with_stripe(stripe),
+    );
+    let (public, private) = crate::routes::build_router_with_state(pending_state.clone());
+    let pending_app = public.merge(private).with_state(pending_state);
+    mode.store(1, Ordering::SeqCst);
+    assert_eq!(
+        event(&pending_app, &order, "checkout.session.completed", true).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(lago.external_purchases.as_ref().unwrap().balance(), 0);
+    pending_db.drop().await.unwrap();
+    // Every invalid paid shape freezes admission and delivers no credits.
+    for invalid in 10..=15 {
+        mode.store(invalid, Ordering::SeqCst);
+        assert_eq!(
+            event(&app, &order, "checkout.session.completed", true).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(lago.external_purchases.as_ref().unwrap().balance(), 0);
+        assert_eq!(wallet_balance(&db, &owner).await, Credits::ZERO);
+        let held = super::wallet(&db, &owner).await;
+        assert!(
+            held.stripe_enrollment
+                .unwrap()
+                .reversal_holds
+                .contains(&order)
+        );
+        let stored = db
+            .collection::<crate::models::billing_topup_session::BillingTopUpSession>(
+                "billing_topup_sessions",
+            )
+            .find_one(doc! {"_id": &order})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.stripe_purchase.unwrap().reversal_review_required);
+        assert!(stored.lago_wallet_transaction_id.is_none());
+    }
+    assert_eq!(db.collection::<bson::Document>("audit_log").count_documents(doc! {
+        "event_type":"billing_stripe_payment_rejected", "event_data.purchase_id": &order, "seq": {"$type":"long"}
+    }).await.unwrap(), 1);
     mode.store(1, Ordering::SeqCst);
     if real_connector.is_none() {
         // A lost dispute can first be observed while the paid order has no
@@ -505,7 +688,7 @@ async fn exercise_stripe_purchase_route(
             Value::Null,
         )
         .await;
-        assert_eq!(history["topups"][0]["stripe"]["total_minor"], 10900);
+        assert_eq!(history["topups"][0]["stripe"]["total_minor"], 10000);
         assert_eq!(wallet_balance(&db, &owner).await, Credits::ZERO);
         assert_eq!(lago.external_purchases.as_ref().unwrap().balance(), 100);
     }
@@ -568,7 +751,7 @@ async fn exercise_stripe_purchase_route(
         .and(path(format!("/invoices/in_{order}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id":format!("in_{order}"), "livemode":false, "customer":"cus_fixture", "status":"paid",
-            "currency":"usd", "subtotal":10000, "amount_paid":10900,"amount_remaining":0,
+            "currency":"usd", "subtotal":10000, "amount_paid":10000,"amount_remaining":0,
             "hosted_invoice_url":"https://invoice.stripe.com/i/fixture",
         })))
         .expect(1)
@@ -640,7 +823,7 @@ async fn exercise_stripe_purchase_route(
                 Value::Null,
             )
             .await;
-            assert_eq!(history["topups"][0]["stripe"]["refunded_minor"], 2180);
+            assert_eq!(history["topups"][0]["stripe"]["refunded_minor"], 2000);
             assert_eq!(
                 history["topups"][0]["stripe"]["reversals"][0]["returned_credits"],
                 20
@@ -755,7 +938,19 @@ async fn exercise_stripe_purchase_route(
     .await;
     assert_eq!(blocked, StatusCode::CONFLICT);
     let route = format!("/api/v1/admin/billing/stripe/purchases/{order}/reversals/re_{order}");
-    let refused = json!({"decision_id":Uuid::new_v4(), "action":"reverse_credits", "credits":41,"reason":"fixture exceeds lot remainder"});
+    let exceeds_price = json!({"decision_id":Uuid::new_v4(), "action":"reverse_credits", "credits":21,"reason":"more than the USD 20 refund buys"});
+    assert_eq!(
+        call(&app, &admin_token, Method::POST, &route, exceeds_price)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    lago.external_purchases
+        .as_ref()
+        .unwrap()
+        .reversal_failure
+        .store(3, Ordering::SeqCst);
+    let refused = json!({"decision_id":Uuid::new_v4(), "action":"reverse_credits", "credits":20,"reason":"fixture cannot yet prove the lot remainder"});
     assert_eq!(
         call(&app, &admin_token, Method::POST, &route, refused)
             .await
@@ -800,7 +995,7 @@ async fn exercise_stripe_purchase_route(
     )
     .await;
     assert_eq!(history["topups"][0]["status"], "payment_reversed");
-    assert_eq!(history["topups"][0]["stripe"]["refunded_minor"], 2180);
+    assert_eq!(history["topups"][0]["stripe"]["refunded_minor"], 2000);
     let reversal = history["topups"][0]["stripe"]["reversals"]
         .as_array()
         .unwrap()
@@ -994,7 +1189,7 @@ async fn exercise_stripe_purchase_route(
         metric: BillingMetric::Requests,
     };
     let tax_reads = lago.tax_fetches.load(Ordering::SeqCst);
-    let usage = route_context(&case, "stripe-credit-only", &owner);
+    let usage = route_context(&case, "stripe-usage-tax", &owner);
     let meter = state.billing.open(&usage).await.unwrap();
     state.billing.mark_forwarded(&meter).await.unwrap();
     state
@@ -1002,8 +1197,8 @@ async fn exercise_stripe_purchase_route(
         .settle(&meter, PlatformUsage::single_request(0), None, None)
         .await
         .unwrap();
-    let settlement = usage_row(&db, "stripe-credit-only").await.funding.unwrap();
-    assert!(!settlement.tax_accounting);
+    let settlement = usage_row(&db, "stripe-usage-tax").await.funding.unwrap();
+    assert!(settlement.tax_accounting);
     assert_eq!(settlement.wallet_tax_credits, Some(Credits::ZERO));
     assert_eq!(lago.tax_fetches.load(Ordering::SeqCst), tax_reads);
     let balance_before_unpaid_checkouts = fixture.balance();
@@ -1143,7 +1338,7 @@ async fn spend_through_proxy(
     let funding = rows[0].funding.as_ref().unwrap();
     assert_eq!(funding.wallet_charge_credits, Some(Credits::from_whole(10)));
     assert_eq!(funding.wallet_tax_credits, Some(Credits::ZERO));
-    assert!(!funding.tax_accounting);
+    assert!(funding.tax_accounting);
     // The sender gives newly finalized usage a grace period. Use the normal
     // sender and wait for its durable acknowledgement before closing the period.
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
@@ -1184,9 +1379,9 @@ fn checkout(order: &str, status: &str, payment_status: &str, invoice: bool) -> V
         "id":format!("cs_test_{order}"),"url":"https://checkout.stripe.com/c/pay/fixture", "livemode":false,
         "customer":"cus_fixture", "client_reference_id":order, "mode":"payment","status":status,
         "payment_status":payment_status,"currency":"usd","amount_subtotal":10000,
-        "amount_total":if paid {10900} else {10000},
-        "automatic_tax":{"enabled":true,"status":paid.then_some("complete")},
-        "total_details":{"amount_tax":if paid {900} else {0},"amount_discount":0,"amount_shipping":0},
+        "amount_total":10000,
+        "automatic_tax":{"enabled":false},
+        "total_details":{"amount_tax":0,"amount_discount":0,"amount_shipping":0},
         "payment_intent":paid.then(|| format!("pi_{order}")),"invoice":invoice.then(|| format!("in_{order}")),
     })
 }

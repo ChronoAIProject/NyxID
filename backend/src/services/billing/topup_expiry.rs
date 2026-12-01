@@ -1301,6 +1301,42 @@ mod tests {
         assert_eq!(result[1].remaining, Credits::from_micros(5_000_000));
     }
     #[test]
+    fn stripe_lot_reversal_and_traceable_transfer_remainder_are_not_double_counted() {
+        let first = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        let second = first + Duration::days(30);
+        // 100 external credits, 20 refunded and 30 transferred leave 50.
+        // On a traceable provider its remainder already includes both debits.
+        let mut reversal = transaction("refund", 20_000_000, None, second);
+        reversal.transaction_type = "outbound".into();
+        reversal.transaction_status = "voided".into();
+        reversal.reversed_purchase_transaction_id = Some("stripe-lot".into());
+        let mut purchase = transaction("stripe-lot", 100_000_000, Some(50_000_000), first);
+        purchase.name = Some("NyxID external credit purchase".into());
+        let remaining = purchased_remaining(
+            vec![purchase, reversal.clone()],
+            Credits::ZERO,
+            Credits::from_whole(10),
+        )
+        .unwrap();
+        assert_eq!(remaining[0].remaining, Credits::from_whole(40));
+        assert_eq!(remaining[0].settled_at, first);
+        // Nontraceable FIFO subtracts the explicit refund from its source lot
+        // before attributing ordinary use, protecting the newer purchased lot.
+        let remaining = purchased_remaining(
+            vec![
+                transaction("stripe-lot", 100_000_000, None, first),
+                transaction("new-lot", 100_000_000, None, second),
+                reversal,
+            ],
+            Credits::from_whole(130),
+            Credits::from_whole(10),
+        )
+        .unwrap();
+        assert_eq!(remaining[0].remaining, Credits::from_whole(20));
+        assert_eq!(remaining[1].remaining, Credits::from_whole(100));
+    }
+
+    #[test]
     fn legacy_wallet_balance_is_allocated_fifo() {
         let first = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
         let second = Utc.with_ymd_and_hms(2025, 6, 1, 0, 0, 0).unwrap();

@@ -293,7 +293,7 @@ function BillingContent({
     setPortalPending(true);
     try {
       const url = await createStripePortal(ownerId);
-      rememberBillingCheckout(actorId, ownerId, presentation);
+      rememberBillingCheckout(user?.id, ownerId, presentation);
       openExternal(url);
     } catch (error) {
       toast.error(translateErrorMessage(errorMessage(error, "Unable to open Stripe billing settings")));
@@ -376,13 +376,13 @@ function BillingContent({
               {translateUi("Manage billing details")}
             </Button>
           )}
-          {!wallet?.stripe_funded && <BillingBill
+          <BillingBill
             enabled={
               billingReady &&
               (!ownerId || Boolean(wallet?.lago_subscription_id))
             }
             ownerId={ownerId}
-          />}
+          />
           {fundingEnabled && <><FundingLinkPanel orgId={ownerId} orgNames={orgNames} /><TransferHistory orgId={ownerId} /></>}
           <BillingTopUpHistory ownerId={ownerId} presentation={presentation} />
         </TabsContent>

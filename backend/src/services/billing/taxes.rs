@@ -190,19 +190,6 @@ pub fn snapshot(profile: &BillingTaxProfile, metric: &str) -> AppResult<AppliedU
     })
 }
 
-pub(super) fn require_zero_usage_tax(profile: &BillingTaxProfile) -> AppResult<()> {
-    if profile
-        .default_taxes
-        .iter()
-        .chain(profile.metric_taxes.values().flatten())
-        .any(|tax| tax.rate_percent != Credits::ZERO)
-    {
-        return Err(AppError::BillingProviderUnavailable(
-            "Stripe-funded wallets require a Lago period with zero usage tax".into(),
-        ));
-    }
-    Ok(())
-}
 fn fresh(profile: &BillingTaxProfile, wallet: &BillingWallet, ttl: u64) -> bool {
     !profile.fingerprint.is_empty()
         && wallet.lago_subscription_id.as_deref() == Some(profile.subscription_id.as_str())
@@ -429,8 +416,6 @@ pub async fn reserve_gross_in_session(
                 "The Stripe-funded Lago usage period requires verification".into(),
             ));
         }
-        layer.credit_only = true;
-        return Ok(base);
     }
     if base == Credits::ZERO {
         return Ok(base);

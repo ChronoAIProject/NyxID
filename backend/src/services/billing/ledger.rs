@@ -329,7 +329,6 @@ pub(super) async fn record_stripe_purchase(
         payment_intent_id: payment.stripe_payment_intent_id.clone(),
         currency: payment.currency.clone(),
         subtotal_minor: payment.subtotal_minor,
-        tax_minor: payment.tax_minor,
         total_minor: payment.total_minor,
     });
     if !append_and_confirm_dedupe(db, entry).await {
@@ -728,7 +727,6 @@ fn canonical_entry_bytes(entry: &BillingLedgerEntry) -> Vec<u8> {
                 &payment.payment_intent_id,
                 &payment.currency,
                 &payment.subtotal_minor.to_string(),
-                &payment.tax_minor.to_string(),
                 &payment.total_minor.to_string(),
             ] {
                 field(&mut output, value);

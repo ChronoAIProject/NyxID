@@ -3,10 +3,16 @@
 This AGPL-3.0-only extension targets Lago API v1.50.0 at commit
 `32efd35931cca340050c2623d811b14e75d78de9`. It uses Lago's native wallet
 transaction and settlement services. No Premium payment API is required.
-The extension stores actual Stripe subtotal, tax, and gross in a dedicated
+The extension stores the untaxed Stripe prepayment subtotal and total in a dedicated
 receipt, and settles an inbound purchased lot in the same PostgreSQL
 transaction. It creates no Lago purchase invoice, payment job or customer
-document. Stripe owns the customer payment and purchase document.
+document. Stripe owns the customer payment and prepayment receipt, whose footer states that
+it is not a tax invoice. Finance D6 treats credits as multi-purpose vouchers:
+GST is charged on wallet-funded consumption through Lago tax codes and the monthly
+usage invoice is the tax invoice. Purchase-time tax is unsupported.
+
+This extension is not deployed. Its never-released migrations are edited in place
+to remove the purchase-tax column. No deployed-schema compatibility field is kept.
 
 ## Install on a pinned local instance
 
@@ -54,17 +60,24 @@ update leaves a credit invoice receivable and is unsuitable for this flow.
 
 Use a loopback Lago URL and writable replica-set MongoDB. The combined test
 runs mounted NyxID HTTP routes with actual Lago wallet settlement and a Stripe
-HTTP fixture. The fixture represents a USD 100 subtotal, USD 9 tax and USD 109
-total for 100 credits.
+HTTP fixture. The fixture represents a USD 100 untaxed subtotal equal to the total, delivering
+100 credits. A USD 20 refund pairs with a 20-credit reversal at USD 1 per credit.
+The controller requires `subtotal_minor == total_minor`; receipt JSON stores no
+purchase-tax field. Usage protection retains `apply_taxes: true` so refunds cannot
+spend the gross invoice amount. Transferred purchased lots use the separate
+`wallet-transfer-v1` overlay and retain their original expiry.
 
 ```sh
 export NYXID_TEST_LAGO_EXTENSION_URL=http://127.0.0.1:17408
 # Set NYXID_TEST_LAGO_EXTENSION_KEY and NYXID_TEST_LAGO_EXTENSION_SECRET
 # from the local connector configuration without printing them.
-cargo test -p nyxid --bin nyxid-server stripe_purchase_through_billing_routes_with_local_lago -- --ignored
+CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p nyxid --bin nyxid-server stripe_purchase_through_billing_routes_with_local_lago -- --ignored
 ```
 
 The ordinary test `stripe_purchase_through_billing_routes_recovers_paid_credits_and_late_document`
 also injects a lost settlement response and tests delayed payment and invoice
 publication. Use a Stripe test account and real Checkout to verify seller and
-buyer fields, tax registrations, the final PDF and Portal edits.
+buyer details, the untaxed Checkout, signed webhook, prepayment footer in the
+actual PDF, and Portal edits. Separately verify GST on consumption and the monthly
+Lago usage tax invoice. SGD/FX, seller GST number and buyer UEN are Lago configuration
+or separate work outside this extension.

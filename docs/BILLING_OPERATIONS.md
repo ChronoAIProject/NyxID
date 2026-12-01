@@ -1,9 +1,10 @@
 # Billing rollout and merchant taxes
 
-For wallets enrolled in Stripe purchases, Stripe calculates tax at Checkout,
-collects payment and issues the purchase document. Lago manages the purchased
-credits and rates their use. The legacy rollout below applies to wallets using
-Lago tax on redemption. See [Stripe-owned credit purchases](#stripe-owned-credit-purchases).
+NyxID credits are multi-purpose vouchers under Finance's D6 policy. Top-ups,
+including Stripe credit packs, are untaxed prepayments. GST applies to
+wallet-funded usage through Lago tax codes, and the monthly Lago usage invoice
+is the tax invoice. Stripe issues a prepayment receipt for a credit-pack payment.
+See [Stripe-owned credit purchases](#stripe-owned-credit-purchases).
 
 Billing in Studio and the assistant account panel has a **Billing owner**
 selector: Personal and organizations where the signed-in person is an admin.
@@ -569,90 +570,105 @@ no financial format, movement or per-row fence changes in this release.
 
 ## Stripe-owned credit purchases
 
-The separate Stripe purchase path is disabled until it has provider settings
-and a wallet enrollment. Existing wallets and historical reservations retain
-their original billing treatment. Upgrade every billing reader and writer and
-drain their admitted legacy operations before the first enrollment. A binary
-that predates this change can admit redemption-tax charges for an enrolled
-wallet. After the first enrollment, keep a release that understands Stripe
-orders, their holds and in-flight reservations serving that wallet. To pause a
-rollout, stop enrolling owners and keep webhooks and reconciliation running for
-existing payments. Downgrading below the first Stripe-aware release requires a
-separate cutover for enrolled owners. The chained purchase entry includes the
-Stripe payment amounts. An older chain verifier omits those fields and will
-report a false integrity failure on the first such entry.
+Stripe Checkout collects an **untaxed prepayment** at the offer's USD unit price
+multiplied by whole credits. NyxID credits are multi-purpose vouchers: Finance's
+D6 treatment charges GST when credits fund usage. Lago's customer tax codes and
+fresh `billing_tax_profiles` determine the gross wallet reservation and settlement,
+exactly as for other prepaid wallets. Benefits remain untaxed and Lago receives
+only the pre-tax wallet-funded quantity. The monthly Lago usage invoice is the
+**tax invoice** and the wallet pays its gross total.
 
-A fresh enrolled wallet uses a zero-base,
-zero-usage-tax Lago period and a prepaid balance. The captured treatment applies
-to ordinary proxy requests, machine and Sandbox windows, and benefit estimates
-that spill into the wallet. The wallet must lack a Lago payment provider and
-saved methods. Lago still rates usage and applies wallet credits at close. It
-cannot collect a residual from this payer.
+Stripe invoice creation puts this footer on the purchase document:
+“Prepayment receipt: not a tax invoice. GST, where applicable, is charged when
+credits are used and shown on the monthly usage tax invoice.” This document is a
+prepayment receipt. Purchase-time tax is intentionally unsupported; the alternative
+implementation is preserved in git history at `7e2de054` pending any IRAS change.
+There is no purchase-tax mode to enable in production.
 
 Install the pinned [Lago credit purchase extension](../integrations/lago-stripe-purchases/README.md).
-Configure `BILLING_STRIPE_PURCHASES` as JSON with `mode` (`test` or `live`),
-`account_id`, `portal_configuration_id`, `product_tax_code`, `offer_version`,
-`unit_amount_minor` and `maximum_subtotal_minor`. The launch offer uses 100 USD
-minor units per credit. Choose the subtotal ceiling with room for automatic tax
-within Stripe's payment limit. The provider verifies the actual gross amount.
+Configure `BILLING_STRIPE_PURCHASES` with this JSON shape:
+
+```json
+{"mode":"test","account_id":"acct_example","portal_configuration_id":"bpc_example","offer_version":"d6-v1","unit_amount_minor":100,"maximum_subtotal_minor":1000000}
+```
+
+`mode` accepts `test` or `live`. The launch offer charges USD 1 per credit. New
+purchases reuse the D7 limits from #3034: at least 10 credits, at most 10,000,000,
+and an offer subtotal of at least USD 10 within the configured ceiling and Stripe
+payment limit. Web openings select the USD 20 budget and offer USD 20/50/100/500
+presets. An offer converts those budgets to whole credits. Existing order replays
+retain their original quote. Unknown config keys, including `product_tax_code`,
+`automatic_tax`, `tax_behavior` and `tax_id_collection`, fail configuration parsing;
+remove stale purchase-tax settings before starting the server.
+
 Set `BILLING_STRIPE_PURCHASE_KEY`, `BILLING_STRIPE_PURCHASE_WEBHOOK_SECRET` and
-`BILLING_LAGO_EXTERNAL_PURCHASE_SECRET` as secrets. During webhook key rotation,
-put the retiring secret in `BILLING_STRIPE_PURCHASE_PREVIOUS_WEBHOOK_SECRET`
-until Stripe stops signing deliveries with it. Configure reconciliation
-to renew the ten-minute Lago period verification. Admission also attempts a
-bounded, fenced readback for an expired verification. Healthy wallets can
-continue even when the background sweep has a backlog.
+`BILLING_LAGO_EXTERNAL_PURCHASE_SECRET` as secrets. During signing-key rotation,
+put the retiring secret in `BILLING_STRIPE_PURCHASE_PREVIOUS_WEBHOOK_SECRET` until
+Stripe stops signing deliveries with it. Upgrade every billing reader, writer,
+worker and chain verifier before enrolling wallets. Older verifiers do not
+understand the chained Stripe payment fields. To pause rollout, stop enrolling
+owners and keep webhooks and reconciliation serving existing payments.
 
-Before provisioning a new Stripe payer, leave `LAGO_PAYMENT_PROVIDER_CODE`
-unset in the provisioning environment. A configured code automatically links
-a newly created Lago customer to a payment provider, which makes that customer
-ineligible. Check the effective overdraft default in **Admin → Billing** and
-the resulting wallet cap. Enrollment requires a cap of zero.
+Enrollment is explicit and limited to a fresh, empty prepaid wallet with no
+purchase or usage history and zero overdraft. Existing owners require a separate
+cutover for balances, open usage and documents. The Lago subscription must use a
+USD plan with zero base and no fixed charges. Customer usage tax may be nonzero.
+The wallet must have no Lago payment provider or saved payment instrument, so
+Lago cannot directly charge the customer. Leave `LAGO_PAYMENT_PROVIDER_CODE`
+unset while provisioning this payer and inspect the effective overdraft default
+in Admin → Billing.
 
-Provision the new owner's empty prepaid wallet on the verified Lago plan. Create
-a dedicated Stripe Customer with `nyxid_owner_id` set to that NyxID owner ID.
-Enable the appropriate Customer Portal actions in Stripe, including billing
-details and tax identifiers. Apply the Stripe product classification and tax
-registrations approved for that cohort. A platform administrator then calls
-`POST /api/v1/admin/billing/stripe/enroll` with JSON fields `owner_id` and
-`stripe_customer_id`. Enrollment checks both providers and refuses historical
-usage and purchases. The wallet constraint is per owner. Moving an owner who
-has already bought or spent credits requires a separate migration for earlier
-balances, open usage and purchase documents. Enrollment records the provider
-identity and an audit event.
+Create a dedicated Stripe Customer with `nyxid_owner_id` set to the owner ID and
+enable the intended Customer Portal billing-details actions. A platform admin
+calls `POST /api/v1/admin/billing/stripe/enroll` with `owner_id` and
+`stripe_customer_id`. Enrollment verifies both providers and audits the identity.
+The ten-minute `usage_verified_until` gate verifies wallet/subscription identity,
+provider collection settings and plan shape; it does not certify zero tax.
+Reconciliation renews it, and admission can perform bounded fenced readback.
+Normal tax-profile freshness checks still apply independently. Refund/dispute
+holds refuse admission with `WalletPaymentReview`.
 
-Use a NyxID merchant test account for the walkthrough. Enable billing for the
-actual payer of the NyxBot request. An ordinary member using a platform key
-spends from their personal wallet. An authorized organization-channel guest
-can spend from the organization's wallet. Confirm that the owner shown in
-Billing matches the execution payer before buying the test credits.
+Deliver Checkout completion, asynchronous success/failure, expiry, charge refund
+and dispute events to `/api/v1/webhooks/stripe-billing`. NyxID verifies signatures
+and reads authoritative Checkout and PaymentIntent state. Payment/reversal
+delivery waits for the exact-accounting cutover marker; analytics normalization
+does not block it. Credit delivery requires
+USD, automatic tax disabled or absent, zero tax, no discount/shipping, and total
+and subtotal both equal to credits × the snapshotted unit price. Any mismatch
+delivers no credits and atomically records an audited payment-review hold on the
+order and wallet. Inspect Stripe and Integrity; repair the provider observation
+or handle the payment with Finance. A later valid readback goes through the
+ordinary reconciliation transaction. Never manually mark an invalid payment paid.
 
-The November 2026 pricing policy (D6) classifies the existing product as a
-multi-redemption voucher and charges Singapore GST on redemption. The
-purchase-tax walkthrough exercises a different treatment in Stripe test mode.
-Production enrollment requires Finance's applicable product classification
-and its treatment of unused, expired and refunded balances for that cohort.
+The extension atomically records the receipt and purchased lot. Checkout and
+PaymentIntent identities are unique; lost responses recover by readback. Credits
+expire 365 days after the lot settles, using the standard expiry markers and
+claims. Purchased transfers retain their original lot expiry under the separate
+`wallet-transfer-v1` capability; enrollment does not change funding-link behavior.
 
-Send Checkout completion, asynchronous success and failure, and expiry events
-to `/api/v1/webhooks/stripe-billing`. Also deliver charge refund and dispute
-events. NyxID verifies the signature and retrieves authoritative Stripe state
-before recording money or delivering credits. Billing provides the Stripe
-Portal and owner-authorized purchase document links. Verify the document with
-the target seller and buyer configuration. Inspect the finalized purchase PDF
-for the seller GST number, “Tax Invoice” title, customer legal name, address
-and applicable tax and business identifiers (including UEN where required).
-For a USD sale compare subtotal, GST and total against their SGD equivalents
-using Finance's approved MAS exchange-rate convention. Stripe's standard
-filing-currency presentation documents the converted tax. The SGD subtotal,
-SGD gross and FX source need separate evidence from the merchant document.
-Record any missing field for Finance before accepting the document.
-[Stripe invoice presentation](https://docs.stripe.com/tax/invoicing#display-tax-in-the-filing-currency)
+Before merchant acceptance, use the seller's **Stripe test mode** and an intended
+demo payer. Verify an untaxed Checkout, payment and signed webhook, one delivery
+under replay, Portal editing, and the actual receipt PDF with the prepayment
+footer. Assign the appropriate Lago tax code to the actual execution payer;
+verify wallet-funded usage reserves and settles gross and that a finalized
+monthly usage invoice includes GST and wallet credits. Ordinary platform-key
+members bill their personal wallet; the explicit organization-channel guest lane
+can bill the organization. Also exercise a refund/dispute and Finance decision.
+HTTP fixtures establish engineering behavior, not merchant acceptance.
+
+This implements #2608 item 4's prepayment wording. SGD/FX amounts, the seller GST
+number and buyer UEN belong to Lago configuration or separately scoped work.
+Their presence on the monthly tax invoice requires separate acceptance evidence.
 
 ## Resolve a Stripe refund or dispute
 
 Stripe records the money returned and the outcome of a dispute. NyxID holds
 further spending while a refund or dispute needs review. A successful refund
-requires an explicit credit decision. Failed or canceled refunds and won
+requires an explicit credit decision. Refunds use the untaxed offer price: a USD
+20 refund at USD 1 per credit corresponds to 20 credits; USD 100 corresponds to
+100 credits. The approved reversal cannot exceed that untaxed price conversion;
+Finance may reverse fewer unused credits and account for the loss. Finance must
+approve only unused credits proven by the lot history. Failed or canceled refunds and won
 disputes release their hold when every other event on the purchase is resolved.
 
 A platform administrator can inspect the purchase at
@@ -664,7 +680,7 @@ with `/{provider_id}` appended. Supply a UUID `decision_id`, a `reason`, an
 | Action | When to use it |
 | --- | --- |
 | `reverse_credits` | Finance approved removing a positive quantity of unused credits from this purchase. Lago checks the remaining lot and protects accrued usage before recording the void. |
-| `release` | The event requires zero credits to be removed, such as a tax-only refund. Supply `credits: 0`. |
+| `release` | The event requires zero credits to be removed, when Finance verifies no credit reversal is appropriate. Supply `credits: 0`. |
 | `write_off` | Finance accepts the loss on credits that were spent or can no longer be recovered. Supply `credits: 0`. |
 
 For a payment held before credit delivery, `release` and `write_off` authorize

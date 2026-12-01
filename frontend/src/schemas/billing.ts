@@ -269,7 +269,6 @@ export const topUpHistoryEntrySchema = z.object({
     .object({
       currency: z.literal("usd"),
       subtotal_minor: z.number().int().positive(),
-      tax_minor: z.number().int().nonnegative().nullable(),
       total_minor: z.number().int().positive().nullable(),
       document_available: z.boolean(),
       refunded_minor: z.number().int().nonnegative().optional(),

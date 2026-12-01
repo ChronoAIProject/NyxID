@@ -1662,7 +1662,6 @@ async fn admitted_funded_call_settles_frozen_usage_once_after_price_and_credenti
             allowance_reservations: vec![],
             grant_reservations: vec![],
             tax_cache_ttl_secs: 900,
-            credit_only: false,
             applied_tax: Some(crate::services::billing::taxes::zero_snapshot()),
         }],
     };

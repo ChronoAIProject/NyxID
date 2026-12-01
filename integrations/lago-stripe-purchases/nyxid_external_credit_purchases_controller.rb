@@ -121,6 +121,9 @@ module Api
                 prior.credits == credits && prior.amount_minor == amount_minor
               next prior
             end
+            # D6 purchases contain no purchase tax. Credit reversals cannot
+            # exceed the returned money at the immutable prepayment price.
+            raise InvalidPayment unless credits * purchase.subtotal_minor <= amount_minor * purchase.credits
             if cancel_only
               next refunds.create!(stripe_refund_id: refund_id, decision_id:, credits:, amount_minor:)
             end
@@ -273,14 +276,14 @@ module Api
             value.match?(/\A[a-zA-Z0-9_]+\z/) && value.start_with?(prefix)
           [field, value]
         end
-        amounts = %i[credits subtotal_minor tax_minor total_minor].to_h do |field|
+        amounts = %i[credits subtotal_minor total_minor].to_h do |field|
           value = raw[field]
           raise InvalidPayment unless value.is_a?(Integer) && value.between?(0, 999_999_999_999)
           [field, value]
         end
         raise InvalidPayment unless strings[:stripe_account_id] == ENV.fetch("NYXID_CREDIT_PURCHASE_STRIPE_ACCOUNT_ID") &&
           raw[:currency] == "usd" && amounts[:credits].between?(1, 10_000_000) &&
-          amounts[:subtotal_minor] >= 1_000 && amounts[:subtotal_minor] + amounts[:tax_minor] == amounts[:total_minor]
+          amounts[:subtotal_minor] >= 1_000 && amounts[:subtotal_minor] == amounts[:total_minor]
 
         strings.merge(amounts).merge(currency: "usd")
       end
@@ -289,7 +292,7 @@ module Api
         lot = receipt.wallet_transaction.reload
         render json: {purchase: receipt.as_json(only: %i[
           purchase_id wallet_id wallet_transaction_id stripe_account_id stripe_customer_id
-          stripe_checkout_id stripe_payment_intent_id currency credits subtotal_minor tax_minor total_minor
+          stripe_checkout_id stripe_payment_intent_id currency credits subtotal_minor total_minor
         ]).merge(
           status: lot.status,
           transaction_type: lot.transaction_type,

@@ -40,10 +40,11 @@ pub struct PurchaseOffer {
 pub(super) fn offer(stripe: &Stripe) -> PurchaseOffer {
     PurchaseOffer {
         unit_amount_minor: stripe.settings.unit_amount_minor,
-        minimum_credits: 999 / stripe.settings.unit_amount_minor + 1,
+        minimum_credits: provisioning::MIN_TOPUP_CREDITS
+            .max(999 / stripe.settings.unit_amount_minor + 1),
         maximum_credits: (stripe.settings.maximum_subtotal_minor
             / stripe.settings.unit_amount_minor)
-            .min(10_000_000),
+            .min(provisioning::MAX_TOPUP_CREDITS),
     }
 }
 
@@ -117,10 +118,6 @@ async fn verify_wallet_config(
             "Lago Stripe-funded period settings changed".into(),
         ));
     }
-    let profile =
-        super::taxes::resolve_config(&wallet.owner_id, &enrollment.lago_subscription_id, &tax)?;
-    super::taxes::require_zero_usage_tax(&profile)
-        .map_err(|_| AppError::Conflict("Lago Stripe-funded usage has tax configured".into()))?;
     Ok(enrollment.stripe_customer_id.clone())
 }
 
@@ -193,12 +190,6 @@ pub(super) async fn enroll_wallet(
         .and_then(serde_json::Value::as_str)
         .ok_or_else(unavailable)?
         .into();
-    let profile = super::taxes::resolve_config(
-        &wallet.owner_id,
-        &enrollment.lago_subscription_id,
-        &provider_plan,
-    )?;
-    super::taxes::require_zero_usage_tax(&profile)?;
     enrollment.activated_at = Some(now);
     enrollment.usage_verified_until = Some(now + Duration::minutes(10));
     let fields = bson::to_document(&enrollment).map_err(|_| unavailable())?;
@@ -417,11 +408,6 @@ pub(super) async fn create(
         .find_one(doc! {"_id": &id, "owner_id": &wallet.owner_id})
         .await?;
     if existing.is_none() {
-        if !(1..=10_000_000).contains(&amount_credits) {
-            return Err(AppError::BadRequest(
-                "Purchase quantity must be 1 to 10000000 credits".into(),
-            ));
-        }
         quote_subtotal(stripe, amount_credits)?;
     }
     let customer_id = match wallet
@@ -459,13 +445,12 @@ pub(super) async fn create(
                     subtotal_minor: subtotal,
                     unit_amount_minor: stripe.settings.unit_amount_minor,
                     offer_version: stripe.settings.offer_version.clone(),
-                    product_tax_code: stripe.settings.product_tax_code.clone(),
                     return_url: stripe.return_url(&wallet.owner_id),
                     checkout_expires_at: now + Duration::hours(2),
                     checkout_session_id: None,
                     payment_intent_id: None,
                     stripe_invoice_id: None,
-                    tax_minor: None,
+
                     total_minor: None,
                     expired: false,
                     async_failed: false,
@@ -486,6 +471,7 @@ pub(super) async fn create(
                 paid_at: None,
                 credits_expire_at: None,
                 expired_credits: Credits::ZERO,
+                transferred_out_credits: Credits::ZERO,
                 credits_expired_at: None,
                 expiry_void_transaction_id: None,
                 created_at: now,
@@ -585,6 +571,7 @@ async fn recover_checkout(
 }
 
 fn quote_subtotal(stripe: &Stripe, quantity: i64) -> AppResult<i64> {
+    provisioning::validate_new_topup_amount(quantity)?;
     let subtotal = stripe
         .settings
         .unit_amount_minor
@@ -766,6 +753,7 @@ async fn reconcile_order(
     stripe: &Stripe,
     order: &BillingTopUpSession,
 ) -> AppResult<()> {
+    super::exact_migration::require_ready(db).await?;
     let rows = sessions(db);
     let purchase = order.stripe_purchase.as_ref().ok_or_else(unavailable)?;
     let checkout_id = purchase
@@ -780,9 +768,12 @@ async fn reconcile_order(
     let observed_at = bson::DateTime::now();
     stripe.verify_account().await?;
     let checkout = stripe.checkout(checkout_id).await?;
-    checkout.verify_identity(&order.id, purchase)?;
-    if checkout.id != checkout_id {
-        return Err(unavailable());
+    if checkout.verify_identity(&order.id, purchase).is_err()
+        || checkout.id != checkout_id
+        || purchase.unit_amount_minor.checked_mul(order.amount_credits)
+            != Some(purchase.subtotal_minor)
+    {
+        return reject_payment(db, order).await;
     }
     if checkout.status == "expired" {
         rows.update_one(
@@ -797,11 +788,12 @@ async fn reconcile_order(
     if checkout.payment_status != "paid" {
         return Ok(());
     }
-    checkout.verify_paid()?;
-    if checkout.amount_total > MAX_STRIPE_USD_MINOR {
-        return Err(unavailable());
+    if checkout.verify_paid().is_err() || checkout.amount_total > MAX_STRIPE_USD_MINOR {
+        return reject_payment(db, order).await;
     }
-    let intent_id = checkout.payment_intent.as_deref().ok_or_else(unavailable)?;
+    let Some(intent_id) = checkout.payment_intent.as_deref() else {
+        return reject_payment(db, order).await;
+    };
     let payment = stripe.payment(intent_id).await?;
     if payment.id != intent_id
         || payment.livemode != purchase.livemode
@@ -810,17 +802,16 @@ async fn reconcile_order(
         || payment.status != "succeeded"
         || payment.amount_received != checkout.amount_total
     {
-        return Err(unavailable());
+        return reject_payment(db, order).await;
     }
     if !payment.latest_charge.id.starts_with("ch_") {
-        return Err(unavailable());
+        return reject_payment(db, order).await;
     }
     let observations = reversals::observe(stripe, purchase, &payment).await?;
     let totals_agree = observations.totals_agree;
     let mut update = doc! {
         "stripe_purchase.async_failed": false,
         "stripe_purchase.payment_intent_id": intent_id,
-        "stripe_purchase.tax_minor": checkout.total_details.amount_tax,
         "stripe_purchase.total_minor": checkout.amount_total,
         "stripe_purchase.stripe_charge_id": &payment.latest_charge.id,
         "stripe_purchase.refunded_minor": observations.succeeded_minor,
@@ -851,20 +842,28 @@ async fn reconcile_order(
         let hold = !totals_agree || reversals::held(&merged);
         let authorized_reversal = reversals::pending_terminal(&merged);
         let pending_reversal = reversals::pending(&merged);
-        update.insert("stripe_purchase.reversals", bson::to_bson(&merged).map_err(|_| unavailable())?);
+        update.insert(
+            "stripe_purchase.reversals",
+            bson::to_bson(&merged).map_err(|_| unavailable())?,
+        );
         update.insert("stripe_purchase.reversal_review_required", hold);
         update.insert("stripe_purchase.reversal_totals_agree", totals_agree);
         if current.paid_at.is_none() {
             update.insert("paid_at", observed_at);
-            let key = crate::services::audit_service::audit_chain_hmac_key().ok_or_else(unavailable)?;
+            let key =
+                crate::services::audit_service::audit_chain_hmac_key().ok_or_else(unavailable)?;
             crate::services::audit_service::log_system_event_in_session(
-                db, &mut txn, key, "billing_stripe_payment_observed",
+                db,
+                &mut txn,
+                key,
+                "billing_stripe_payment_observed",
                 serde_json::json!({"purchase_id": order.id, "account_id": purchase.account_id,
                     "stripe_payment_intent_id": intent_id, "stripe_checkout_id": checkout_id,
                     "currency": purchase.currency, "subtotal_minor": purchase.subtotal_minor,
-                    "tax_minor": checkout.total_details.amount_tax, "total_minor": checkout.amount_total,
+                    "total_minor": checkout.amount_total,
                     "credits": order.amount_credits, "livemode": purchase.livemode}),
-            ).await?;
+            )
+            .await?;
         }
         rows.update_one(purchase_filter, doc! {"$set": update})
             .session(&mut txn)
@@ -944,7 +943,6 @@ async fn reconcile_order(
         currency: purchase.currency.clone(),
         credits: order.amount_credits,
         subtotal_minor: purchase.subtotal_minor,
-        tax_minor: checkout.total_details.amount_tax,
         total_minor: checkout.amount_total,
     };
     let receipt = lago
@@ -990,6 +988,44 @@ async fn reconcile_order(
         reversals::apply(db, lago, stripe, &current).await?;
     }
     Ok(())
+}
+
+// Use the same audited order/wallet hold as a disputed payment. A later verified
+// provider observation can clear the hold through the normal reconciliation
+// transaction; an unverified payment never reaches the credit-delivery call.
+async fn reject_payment(db: &Database, order: &BillingTopUpSession) -> AppResult<()> {
+    let purchase = order.stripe_purchase.as_ref().ok_or_else(unavailable)?;
+    let mut txn = db.client().start_session().await?;
+    txn.start_transaction().await?;
+    let result: AppResult<()> = async {
+        let changed = sessions(db).update_one(
+            doc! {"_id": &order.id, "stripe_purchase.reversal_review_required": {"$ne": true}},
+            doc! {"$set": {"stripe_purchase.reversal_review_required": true,
+                "stripe_purchase.reversal_totals_agree": false, "updated_at": bson::DateTime::now()}},
+        ).session(&mut txn).await?;
+        db.collection::<BillingWallet>(crate::models::billing_wallet::COLLECTION_NAME)
+            .update_one(
+                doc! {"owner_id": &order.owner_id, "lago_wallet_id": &order.lago_wallet_id,
+                    "stripe_enrollment.stripe_account_id": &purchase.account_id},
+                doc! {"$addToSet": {"stripe_enrollment.reversal_holds": &order.id}},
+            ).session(&mut txn).await?;
+        if changed.modified_count == 1 {
+            let key = crate::services::audit_service::audit_chain_hmac_key().ok_or_else(unavailable)?;
+            crate::services::audit_service::log_system_event_in_session(
+                db, &mut txn, key, "billing_stripe_payment_rejected",
+                serde_json::json!({"purchase_id": order.id, "reason": "prepayment_mismatch"}),
+            ).await?;
+        }
+        Ok(())
+    }.await;
+    match result {
+        Ok(()) => txn.commit_transaction().await?,
+        Err(error) => {
+            txn.abort_transaction().await?;
+            return Err(error);
+        }
+    }
+    Err(AppError::WalletPaymentReview)
 }
 
 pub(super) async fn document(
@@ -1052,7 +1088,7 @@ pub(super) async fn diagnostics(db: &Database) -> AppResult<Vec<super::BillingSt
             technical_details: None,
             summary: "Stripe-funded usage periods need verification".into(),
             detail: format!("{expired_wallets} enrolled wallet(s) have an expired or missing Lago verification."),
-            remediation: "Check the Lago connector, payment provider settings and effective usage tax for the enrolled wallets.".into(),
+            remediation: "Check the Lago connector, wallet/subscription identity and prepaid plan settings for the enrolled wallets.".into(),
             detected_at: now,
         });
     }
@@ -1078,8 +1114,8 @@ pub(super) async fn diagnostics(db: &Database) -> AppResult<Vec<super::BillingSt
             code: "stripe_purchase_reversal_review".into(),
             severity: super::DiagnosticSeverity::Action,
             technical_details: Some(ids),
-            summary: "Stripe payment reversals need review".into(),
-            detail: format!("{pending_reviews} purchase(s) have a refund or unresolved dispute that holds wallet admission."),
+            summary: "Stripe payments need review".into(),
+            detail: format!("{pending_reviews} purchase(s) have a payment mismatch, refund or unresolved dispute that holds wallet admission."),
             remediation: "Review the Stripe payments and approve only independently verified unused-credit refunds.".into(),
             detected_at: now,
         });

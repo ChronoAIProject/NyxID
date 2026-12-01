@@ -259,7 +259,6 @@ pub struct TopUpHistoryEntry {
 pub struct StripePurchaseHistory {
     pub currency: String,
     pub subtotal_minor: i64,
-    pub tax_minor: Option<i64>,
     pub total_minor: Option<i64>,
     pub document_available: bool,
     pub refunded_minor: i64,
@@ -1245,7 +1244,6 @@ pub async fn list_topups(
                     .map(|purchase| StripePurchaseHistory {
                         currency: purchase.currency,
                         subtotal_minor: purchase.subtotal_minor,
-                        tax_minor: purchase.tax_minor,
                     refunded_minor: purchase.refunded_minor,
                     reversals: purchase.reversals.into_iter().map(|event| {
                         let resolution_status = event.decision.as_ref().map(|d| d.state);

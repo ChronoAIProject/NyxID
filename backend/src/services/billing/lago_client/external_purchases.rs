@@ -25,7 +25,6 @@ pub struct ExternalPayment {
     pub currency: String,
     pub credits: i64,
     pub subtotal_minor: i64,
-    pub tax_minor: i64,
     pub total_minor: i64,
 }
 

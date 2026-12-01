@@ -55,7 +55,6 @@ pub struct LayerReservation {
     pub allowance_reservations: Vec<AllowanceReservationAllocation>,
     pub grant_reservations: Vec<GrantReservationAllocation>,
     pub tax_cache_ttl_secs: u64,
-    pub credit_only: bool,
     pub applied_tax: Option<crate::models::billing_tax_profile::AppliedUsageTax>,
 }
 
@@ -124,9 +123,8 @@ pub async fn gate_and_reserve(
     // tax provider outages. Wallet funding checks freshness in the transaction.
     if wallet.stripe_enrollment.is_some() {
         super::purchases::ensure_usage_period(db, lago, &wallet).await?;
-    } else {
-        let _ = super::taxes::ensure_fresh(db, lago, &wallet, rate_cache_ttl_secs).await;
     }
+    let _ = super::taxes::ensure_fresh(db, lago, &wallet, rate_cache_ttl_secs).await;
     let result = if ctx.managed_admission.is_some() {
         crate::services::managed_execution_service::validate_reserved_rates(ctx, &layers)?;
         super::funding::reserve_and_open_managed(db, ctx, &wallet, layers).await
@@ -1121,7 +1119,6 @@ pub(crate) async fn estimate_layer_reservations(
             allowance_reservations: Vec::new(),
             grant_reservations: Vec::new(),
             tax_cache_ttl_secs: rate_cache_ttl_secs,
-            credit_only: false,
             applied_tax: None,
         });
     }

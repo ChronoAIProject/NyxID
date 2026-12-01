@@ -22,8 +22,8 @@ use super::lago_client::{
 // Six client timeouts allow delayed responses/read replicas to settle; the
 // provider's unique active customer/code index also fences a late first POST.
 const WALLET_CREATE_QUIET_SECS: u64 = HTTP_TIMEOUT_SECS * 6;
-const MIN_TOPUP_CREDITS: i64 = 10;
-const MAX_TOPUP_CREDITS: i64 = 10_000_000;
+pub(super) const MIN_TOPUP_CREDITS: i64 = 10;
+pub(super) const MAX_TOPUP_CREDITS: i64 = 10_000_000;
 use crate::services::coordination_service::{LeaseStore, LeaseToken, cluster_lease_runtime};
 
 #[derive(Clone, Copy)]

@@ -14,7 +14,6 @@ class CreateNyxidExternalCreditPurchases < ActiveRecord::Migration[8.0]
       t.string :currency, null: false
       t.bigint :credits, null: false
       t.bigint :subtotal_minor, null: false
-      t.bigint :tax_minor, null: false
       t.bigint :total_minor, null: false
       t.timestamps
     end
