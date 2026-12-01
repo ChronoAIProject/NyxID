@@ -480,7 +480,7 @@ mod skill_run_integration_tests {
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(budget.count, i64::from(team::EVENT_TURNS_PER_HOUR));
+                assert_eq!(budget.count, team::EVENT_TURNS_PER_HOUR as i64);
             } else {
                 let messages = engine::messages(&f.state.db, &f.owner, &id, 100, None)
                     .await
