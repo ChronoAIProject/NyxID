@@ -192,9 +192,10 @@ const authLayout = createRoute({
   getParentRoute: () => rootRoute,
   beforeLoad: ({ location }) => {
     discardUnrelatedSkillSetup(location.pathname, location.searchStr);
+    const params = new URLSearchParams(location.searchStr);
+    if (location.pathname === "/login" && params.get("direct") === "true") return;
     const { isAuthenticated, isLoading, user } = useAuthStore.getState();
     if (isAuthenticated && !isLoading) {
-      const params = new URLSearchParams(location.searchStr);
       const confirmation = params.get("confirm_name");
       if (
         location.pathname === "/register" && user?.social_provider &&

@@ -52,8 +52,31 @@ pub(crate) fn clear_mfa_challenge_cookie(secure: bool, domain: Option<&str>) -> 
     )
 }
 
-fn challenge_cookie(headers: &HeaderMap) -> Option<String> {
-    super::social_auth::extract_cookie_value(headers, MFA_CHALLENGE_COOKIE)
+fn challenge_cookie<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a str> {
+    crate::mw::browser_cookies::read_cookie(
+        headers,
+        MFA_CHALLENGE_COOKIE,
+        state.config.browser_sso.isolated_cookies,
+    )
+}
+
+fn login_challenge_hash(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &MfaLoginVerifyRequest,
+    browser_mode: bool,
+) -> Option<String> {
+    let cookie = challenge_cookie(state, headers);
+    let explicit = body.mfa_token.as_deref().map(String::as_str);
+    let isolated_browser = state.config.browser_sso.isolated_cookies && browser_mode;
+    let token = if isolated_browser {
+        cookie
+    } else if state.config.browser_sso.isolated_cookies {
+        explicit
+    } else {
+        explicit.or(cookie)
+    };
+    token.map(|token| token_service::mfa_challenge_hash(token, isolated_browser))
 }
 
 #[derive(Serialize)]
@@ -234,15 +257,11 @@ pub async fn verify(
     headers: HeaderMap,
     Json(body): Json<MfaLoginVerifyRequest>,
 ) -> AppResult<(HeaderMap, Json<LoginResponse>)> {
-    let cookie_token = challenge_cookie(&headers);
-    let mfa_token = body
-        .mfa_token
-        .as_deref()
-        .map(String::as_str)
-        .or(cookie_token.as_deref())
-        .ok_or_else(|| AppError::AuthenticationFailed("MFA challenge is missing".into()))?;
+    let client_mode = resolve_auth_client_mode(&headers, body.client.as_deref());
+    let browser_mode = client_mode == AuthClientMode::BrowserSession;
     // Validate the MFA pending session via its token hash
-    let token_hash = crate::crypto::token::hash_token(mfa_token);
+    let token_hash = login_challenge_hash(&state, &headers, &body, browser_mode)
+        .ok_or_else(|| AppError::AuthenticationFailed("MFA challenge is missing".into()))?;
 
     let challenge = mfa_service::reserve_pending_challenge(&state.db, &token_hash).await?;
     let user_id = &challenge.session.user_id;
@@ -251,6 +270,17 @@ pub async fn verify(
         .mfa_method
         .clone()
         .unwrap_or_else(|| "password".to_string());
+
+    let mut federation = challenge.session.federation.clone();
+    if let Some(binding) = &mut federation {
+        if !browser_mode {
+            return Err(crate::services::browser_sso_provider::denied());
+        }
+        binding.checked_at =
+            crate::services::browser_sso_rp::assure_grant(&state, user_id, binding, true).await?;
+    } else if challenge_method == crate::services::browser_sso_rp::METHOD {
+        return Err(crate::services::browser_sso_provider::denied());
+    }
 
     // Challenge-phase product analytics is always denied, including failures.
     let tele_mfa = TelemetryContext::pre_auth(&headers);
@@ -304,22 +334,36 @@ pub async fn verify(
     // Issue real session tokens
     let ip = AuditIp::resolve(&headers, Some(peer), &state.config.trusted_proxy_ips).0;
     let ua = extract_user_agent(&headers);
-    let client_mode = resolve_auth_client_mode(&headers, body.client.as_deref());
     let secure = state.config.use_secure_cookies();
     let domain = state.config.cookie_domain();
     let mut response_headers = HeaderMap::new();
 
     match client_mode {
         AuthClientMode::BrowserSession => {
-            let session_result = token_service::create_session_with_transaction_and_assurance(
-                &state.db,
-                user_id,
-                ip.as_deref(),
-                ua.as_deref(),
-                Some(&mut completion.transaction),
-                true,
-            )
-            .await;
+            let session_result = if let Some(binding) = &federation {
+                crate::services::browser_sso_rp::create_session(
+                    &state,
+                    user_id,
+                    ip.as_deref(),
+                    ua.as_deref(),
+                    &mut completion.transaction,
+                    true,
+                    binding,
+                )
+                .await
+            } else {
+                token_service::create_browser_session(
+                    &state.db,
+                    user_id,
+                    ip.as_deref(),
+                    ua.as_deref(),
+                    Some(&mut completion.transaction),
+                    true,
+                    None,
+                    state.config.browser_sso.isolated_cookies,
+                )
+                .await
+            };
             let session = match session_result {
                 Ok(session) => session,
                 Err(error) => {
@@ -476,15 +520,20 @@ pub async fn verify_http(
     Json(body): Json<MfaLoginVerifyRequest>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let cookie_mode = body.mfa_token.is_none();
-    let challenge_hash = body
-        .mfa_token
-        .as_deref()
-        .map(String::as_str)
-        .map(crate::crypto::token::hash_token)
-        .or_else(|| {
-            challenge_cookie(&headers).map(|token| crate::crypto::token::hash_token(&token))
-        });
+    let browser_mode = resolve_auth_client_mode(&headers, body.client.as_deref())
+        == AuthClientMode::BrowserSession;
+    if browser_mode
+        && let Err(error) =
+            crate::mw::browser_cookies::require_frontend(&state.config, &headers, peer.0)
+    {
+        return error.into_response();
+    }
+    let cookie_mode = if state.config.browser_sso.isolated_cookies {
+        browser_mode
+    } else {
+        body.mfa_token.is_none()
+    };
+    let challenge_hash = login_challenge_hash(&state, &headers, &body, browser_mode);
     let result = verify(State(state.clone()), peer, headers, Json(body)).await;
     let clear = if result.is_err() {
         if let Some(hash) = challenge_hash {
@@ -556,8 +605,9 @@ pub async fn cancel(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<(HeaderMap, Json<serde_json::Value>)> {
-    if let Some(token) = challenge_cookie(&headers) {
-        let token_hash = crate::crypto::token::hash_token(&token);
+    if let Some(token) = challenge_cookie(&state, &headers) {
+        let token_hash =
+            token_service::mfa_challenge_hash(token, state.config.browser_sso.isolated_cookies);
         mfa_service::cancel_pending_challenge(&state.db, &token_hash).await?;
     }
     let mut response = HeaderMap::new();

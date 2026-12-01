@@ -464,6 +464,8 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "channel_whatsapp_native" => Some(("channels", "channel_whatsapp_native")),
         "cli_pairings" => Some(("account", "cli_pairings")),
         "connect_links" => Some(("account", "connect_links")),
+        "browser_sso_enrollments" => Some(("account", "browser_sso_enrollments")),
+        "browser_sso_grants" => Some(("security", "browser_sso_grants")),
         "consents" => Some(("account", "consents")),
         "credit_grants" => Some(("billing", "credit_grants")),
         "credit_schedule_recipients" => Some(("billing", "credit_schedule_recipients")),
@@ -1003,6 +1005,14 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "created_at",
             "completed_at",
             "expires_at",
+        ],
+        "browser_sso_enrollments" => &["user_id", "issuer", "subject", "revision"],
+        "browser_sso_grants" => &[
+            "user_id",
+            "client_id",
+            "source_session_id",
+            "expires_at",
+            "revoked",
         ],
         "consents" => &["user_id", "expires_at"],
         "credit_grants" => &[
@@ -2852,6 +2862,27 @@ mod tests {
         assert!(value.get("_id").is_none());
         assert_eq!(value["content"]["nested"][0]["amount"], "12.50");
         assert_eq!(value["content"]["message"], "visible sentinel-free content");
+    }
+
+    #[test]
+    fn browser_sso_export_includes_identity_metadata_without_credentials() {
+        let row = doc! {"_id":"CREDENTIAL_SENTINEL", "user_id":"synthetic-person",
+        "issuer":"https://issuer.example.test", "subject":"synthetic-subject", "revision":"synthetic-revision",
+        "client_id":"synthetic-client", "source_session_id":"synthetic-source", "revoked":false,
+        "userinfo_hash":"CREDENTIAL_SENTINEL", "secret_hash":"CREDENTIAL_SENTINEL",
+        "browser_hash":"CREDENTIAL_SENTINEL", "verifier":"CREDENTIAL_SENTINEL", "nonce":"CREDENTIAL_SENTINEL"};
+        let enrollment = safe_item(&row, fields_for("browser_sso_enrollments").unwrap());
+        assert_eq!(enrollment["subject"], "synthetic-subject");
+        let grant = safe_item(&row, fields_for("browser_sso_grants").unwrap());
+        assert_eq!(grant["client_id"], "synthetic-client");
+        assert_eq!(grant["source_session_id"], "synthetic-source");
+        assert!(
+            !serde_json::to_string(&(enrollment, grant))
+                .unwrap()
+                .contains("CREDENTIAL_SENTINEL")
+        );
+        assert!(export_spec("browser_sso_codes").is_none());
+        assert!(export_spec("browser_sso_transactions").is_none());
     }
 
     #[test]

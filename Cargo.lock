@@ -4304,6 +4304,7 @@ dependencies = [
  "nyxid-permissions",
  "nyxid-service-adapters",
  "open",
+ "openidconnect",
  "p256 0.13.2",
  "proc-macro2",
  "pulldown-cmark",

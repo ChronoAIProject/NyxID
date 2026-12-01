@@ -6,7 +6,7 @@ test("normalizeBaseUrl removes trailing slashes", () => {
     assert.equal(normalizeBaseUrl("https://nyx-api.chrono-ai.fun///"), "https://nyx-api.chrono-ai.fun");
 });
 test("normalizeConfig uses hosted NyxID default base url", () => {
-    assert.equal(normalizeConfig(undefined).baseUrl, "https://nyx-api.chrono-ai.fun");
+    assert.equal(normalizeConfig(undefined).baseUrl, process.env.NYXID_BASE_URL?.trim().replace(/\/+$/, "") || "https://api.nyxid.ai");
 });
 test("buildAuthorizeUrl produces PKCE-friendly NyxID authorize URL", () => {
     const url = buildAuthorizeUrl({
@@ -18,8 +18,8 @@ test("buildAuthorizeUrl produces PKCE-friendly NyxID authorize URL", () => {
         redirectUri: "https://openclaw.local/callback",
         state: "state-1",
         challenge: "challenge-1",
-    });
-    assert.match(url, /^https:\/\/nyx-api\.chrono-ai\.fun\/oauth\/authorize\?response_type=code&client_id=client-123/);
+    }, "https://browser.example.test");
+    assert.match(url, /^https:\/\/browser\.example\.test\/oauth\/authorize\?response_type=code&client_id=client-123/);
     assert.match(url, /code_challenge=challenge-1/);
     assert.match(url, /code_challenge_method=S256/);
 });

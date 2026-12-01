@@ -31,8 +31,8 @@ reuse any existing non-partial index whose first key is the erasure owner
 predicate and add only the audited gaps below. The names are stable, so a rolling deploy
 can run old and new replicas against the same database. These indexes support
 bounded owner scans for account erasure and the pre-job orphan sweep; they do
-not change retention or ownership decisions. The manifest adds 17 indexes, comprising
-14 stream indexes, the group-message author index used for attribution
+not change retention or ownership decisions. The manifest includes 21 owner-index gaps, including the three Browser SSO owner indexes listed below,
+the stream indexes, the group-message author index used for attribution
 redaction, and the two specialist access-list indexes. The reply delivery index on `{user_id:1, inbound_message_id:1}` already covers owner erasure.
 
 Each row below is a real missing prefix on a collection that grows with
@@ -73,6 +73,9 @@ that collection has no such field. An already deployed extra index is left
 untouched.
 
 ```javascript
+db.browser_sso_codes.createIndex({"user_id": 1}, {name: "personal_erasure_owner_browser_sso_codes_user_id"});
+db.browser_sso_enrollments.createIndex({"user_id": 1}, {name: "personal_erasure_owner_browser_sso_enrollments_user_id"});
+db.browser_sso_grants.createIndex({"user_id": 1}, {name: "personal_erasure_owner_browser_sso_grants_user_id"});
 db.assistant_agents.createIndex({"org_maintainer_user_ids": 1}, {name: "personal_erasure_owner_assistant_agents_org_maintainer_user_ids"});
 db.assistant_agents.createIndex({"org_user_ids": 1}, {name: "personal_erasure_owner_assistant_agents_org_user_ids"});
 db.assistant_group_mention_notifications.createIndex({"user_id": 1}, {name: "personal_erasure_owner_assistant_group_mention_notifications_user_id"});
@@ -251,14 +254,15 @@ per-effect reconciliation disclosure.
 An in-flight job whose `local_inventory` checkpoint was completed by an older
 binary re-runs that domain when `local_inventory_revision` is below the
 effective current revision, before continuing to source cleanup. This binary
-stamps the current revision when its local-inventory checkpoint completes; its
-newly completed jobs need no repair scan.
+stamps the effective revision when its local-inventory checkpoint completes;
+its newly completed jobs need no repair scan.
 
-The base local inventory revision is 7 and includes personal group tasks, skill cards and skill runs.
-The effective revision is 8. It adds one to the base revision for
-personal `zoho_lark_transfers` receipts. Completed jobs below that revision
-receive local inventory repair under their surviving admission barrier;
-removal of a receipt leaves the external Drive file with its owner.
+The base local inventory revision is 7 and includes personal group tasks,
+skill cards, skill runs and Browser SSO stores. The effective revision is 8.
+It adds one to the base revision for personal `zoho_lark_transfers` receipts.
+Completed jobs below revision 8, including jobs completed at revisions 6 and 7,
+receive combined local inventory repair under their surviving admission
+barrier; removal of a receipt leaves the external Drive file with its owner.
 
 Each worker scans for old completed jobs immediately on process start. Finding
 a candidate keeps the one-second scan cadence; finding none pauses only this
@@ -940,3 +944,26 @@ days. The census uses them to reconcile updates and deletes at its witnessed
 cut. The personal-data registry classifies them as retained erasure
 bookkeeping and excludes them from personal export. The generation and every
 staged partition share an `expires_at` TTL index.
+
+## Browser SSO data
+
+| Collection | Ownership and erasure | Export and retention |
+| --- | --- | --- |
+| `browser_auth_migrations` | Deployment cutover marker; no personal owner. Retained across erasure and restarts. | Excluded as deployment configuration. |
+| `browser_sso_clients` | Operator registration, callback, credential hash and revision; no personal owner. | Excluded as deployment configuration. |
+| `browser_sso_transactions` | Anonymous state before a person is identified. | Five-minute feature TTL; browser binding, nonce and PKCE verifier are excluded. |
+| `browser_sso_codes` | Exact issuer `user_id`; local inventory removes authorization proofs. | Two-minute TTL; excluded as credential material. |
+| `browser_sso_grants` | Exact issuer `user_id`; local inventory removes issued grants. | Absolute session lifetime plus ten minutes; safe security metadata only, excluding proof and UserInfo hashes. |
+| `browser_sso_enrollments` | Exact local `user_id`; local inventory permanently removes the issuer/subject identity link, including mappings left after a session expires. | Safe account identity metadata only; no TTL. |
+
+The three personal collections have awaited `user_id` prefix indexes through
+`personal_erasure_service::ensure_startup_indexes`. Enrollment creation, code
+issuance, redemption and local session/MFA issuance take the persistent personal
+write-admission fence in the same transaction as their writes. Erasure acceptance
+closes that fence permanently; a held writer cannot recreate rows after cleanup
+or source deletion. Enrollment removal conflicts with local session admission on
+the exact enrollment revision. Unrelated people and adjacent upstream subjects
+are retained. Base local inventory revision 7 covers these stores. The
+[effective revision and repair contract](#upgrade-compatibility-and-repair-cadence)
+reconciles completed revision-6 and revision-7 jobs under the surviving admission
+barrier. The production source scan includes all six collections.

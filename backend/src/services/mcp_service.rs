@@ -3195,7 +3195,8 @@ pub fn generate_tool_definitions(
 pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde_json::Value> {
     let (read_only, destructive, open_world) = match name {
         "nyxid__set_agent_operations" => (false, false, false),
-        "nyxid__get_agent_operations"
+        "nyxid__get_settings"
+        | "nyxid__get_agent_operations"
         | "nyxid__task_status"
         | "nyxid__list_notifications"
         | "nyxid__list_schedules"
@@ -3255,6 +3256,7 @@ pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde
 /// Unknown names return `None`.
 pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
     let fixed = match name {
+        "nyxid__get_settings" => "Read NyxBot settings",
         "nyxid__get_agent_operations" => "List specialist operations by effect",
         "nyxid__set_agent_operations" => "Set specialist operation scope",
         "nyxid__task_status" => "Read task execution status",

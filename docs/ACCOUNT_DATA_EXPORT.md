@@ -111,6 +111,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `account` | `auth_device_codes` | `approved_user_id`, `status`, `created_at`, `expires_at` |
 | `account` | `auth_device_codes_v2` | `approved_user_id`, `status`, `created_at`, `expires_at` |
 | `account` | `authorization_codes` | `user_id`, `created_at`, `expires_at` |
+| `account` | `browser_sso_enrollments` | `user_id`, `issuer`, `subject`, `revision` |
 | `account` | `cli_pairings` | `user_id`, `kind`, `status`, `created_at`, `completed_at`, `expires_at` |
 | `account` | `connect_links` | `user_id`, `service_id`, `service_slug`, `status`, `created_at`, `completed_at`, `expires_at` |
 | `account` | `consents` | `user_id`, `expires_at` |
@@ -258,6 +259,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `machines` | `machine_jobs` | `user_id`, `node_id`, `state`, `created_at`, `expires_at` |
 | `machines` | `machine_orphan_inventory` | `owner_id`, `machine_id`, `state`, `reason`, `created_at`, `last_seen_at` |
 | `machines` | `nodes` | `user_id`, `name`, `status`, `is_active`, `created_at`, `updated_at` |
+| `security` | `browser_sso_grants` | `user_id`, `client_id`, `source_session_id`, `expires_at`, `revoked` |
 | `security` | `device_codes` | `approved_by_user_id`, `status`, `created_at`, `expires_at` |
 | `security` | `login_approvals` | `user_id`, `expires_at` |
 | `security` | `login_codes` | `user_id`, `status`, `created_at`, `expires_at` |

@@ -1013,7 +1013,7 @@ Native team tools use the `nyxid__` prefix. The authoritative registry is
 `backend/src/services/assistant_team_tools.rs`: `TOOL_NAMES` are NyxBot's tools
 (specialists, personal and collaboration groups, channel bots and chats,
 schedules, sharing, operation and skill management, learning, `settings_link`,
-`update_settings`, and setup links and guides such as `channel_bot_setup_link`,
+`get_settings`, `update_settings`, and setup links and guides such as `channel_bot_setup_link`,
 `channel_setup_guide`, `machine_setup_link` and `machine_pair`);
 `AGENT_TOOL_NAMES` are available to every agent (`task_status`, memory,
 `post_to_chat`, machine, operation and skill tools). A name can appear in both:
@@ -3073,3 +3073,37 @@ person's flag is off or the thread is not eligible, 503
 is closed or the run changed, 404 for another person's or an unknown card or
 run, 400 for a malformed `idempotency_key`. Dismiss and Stop need neither the
 flag nor readiness.
+
+### Owner settings tools and live updates
+
+NyxBot alone exposes `nyxid__get_settings`, `nyxid__update_settings` and
+`nyxid__settings_link`; specialists and guests cannot use this owner lane.
+`get_settings` is Read and returns panel settings, numeric server bounds and
+section URLs, without voice preferences or the legacy approval switch. The
+`settings_link` accepts optional `section` for NyxBot settings, Account Settings
+(and its existing category areas), agent details, Billing and Usage. Each area has
+a closed vocabulary drift-tested against the frontend; cross-area and unknown
+sections reject validation. Agent details accepts only `overview`, `grants`,
+`skills`, `memory` and `channels`. Account settings includes `notifications`;
+its editor loads on first visit and bare notifications links retain
+`/approvals/settings`. Omitting section preserves the existing destination.
+Sections add links only: account security, profile, billing and agent overrides
+keep their existing human actions. Pages contain related forms or lists; short
+choices edit inline. Permissions includes specialist requests, Tasks all five
+limits plus the human-only, feature-gated built-in specialist skills preference, and Automations timezone/budgets. Removed section IDs reject tool
+validation; old browser URLs normalize to a surviving ancestor. See the
+[frontend navigation contract](05-frontend-ui.md#account-and-billing-section-navigation).
+
+`update_settings` is a Change under the existing permission classifier. It
+accepts a nonempty partial panel patch, uses REST validation and server bounds,
+and audits actual changes through the shared settings audit service. See the
+[orchestrator contract](09-nyxbot-orchestrator.md#owner-settings-tool-contract)
+for fields, sparse push updates and authority restrictions. Only owner-requested
+changes belong in the prompt. NyxBot can tighten its approval mode or deny
+specialist requests; widening authority returns a stable error and owner page
+URL before any write or confirmation card. Per-agent overrides remain human-only.
+
+The owner live stream watches `assistant_settings` and emits an identifier-free
+`settings` frame only to that row's owner. The frontend invalidates the owner
+settings query, preserving dirty drafts while refreshing pristine fields. This
+also covers a panel opened over a workspace page without an active chat.

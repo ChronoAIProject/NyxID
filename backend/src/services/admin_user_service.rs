@@ -784,12 +784,13 @@ pub(crate) async fn apply_user_security_state_in_session(
             .unwrap_or(bson::Bson::DateTime(now));
         set.insert("deletion_requested_at", requested);
     }
+    let mut generations = doc! {"platform_personal_effect_revision": 1_i64};
+    if !active {
+        generations.insert("browser_sso_generation", 1_i64);
+    }
     let changed = db
         .collection::<bson::Document>(USERS)
-        .update_one(
-            filter,
-            doc! {"$set":set,"$inc":{"platform_personal_effect_revision":1_i64}},
-        )
+        .update_one(filter, doc! {"$set": set, "$inc": generations})
         .session(&mut *session)
         .await?;
     if changed.matched_count != 1 {
@@ -1511,6 +1512,7 @@ mod tests {
             mfa_method: None,
             mfa_assured: Some(false),
             mfa_exemption: None,
+            federation: None,
             id: Uuid::new_v4().to_string(),
             user_id: target_id.clone(),
             token_hash: "hash".to_string(),
@@ -1701,6 +1703,7 @@ mod tests {
             mfa_method: None,
             mfa_assured: Some(false),
             mfa_exemption: None,
+            federation: None,
             id: Uuid::new_v4().to_string(),
             user_id: target_id.clone(),
             token_hash: "hash".to_string(),
@@ -1885,6 +1888,7 @@ mod tests {
             mfa_method: None,
             mfa_assured: Some(false),
             mfa_exemption: None,
+            federation: None,
             id: Uuid::new_v4().to_string(),
             user_id: user_id.clone(),
             token_hash: "hash".to_string(),

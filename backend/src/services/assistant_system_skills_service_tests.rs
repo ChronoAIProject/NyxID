@@ -3087,6 +3087,20 @@ async fn flag_off_settings_omit_mode_from_all_response_surfaces() {
             .get("system_skills_for_specialists")
             .is_none()
     );
+    let (read, error) =
+        assistant_team::execute_tool(&f.state, &f.chat, "nyxid__get_settings", &json!({})).await;
+    assert!(!error, "{read}");
+    assert!(read.get("system_skills_for_specialists").is_none());
+    assert!(
+        read["limits"]
+            .get("system_skills_for_specialists")
+            .is_none()
+    );
+    assert!(
+        super::super::assistant_team_tools::schema("update_settings")["properties"]
+            .get("system_skills_for_specialists")
+            .is_none()
+    );
     let (native, error) = assistant_team::execute_tool(
         &f.state,
         &f.chat,

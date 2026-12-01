@@ -274,6 +274,54 @@ pub static JOINED_CHILD_SPECS: &[JoinedChildSpec] = &[
 
 pub static ENTRIES: &[Entry] = &[
     Entry {
+        collection: "browser_auth_migrations",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("deployment configuration or anonymous pre-identity state"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "browser_auth_migrations: Durable deployment cookie-isolation cutoff, with no person identity.",
+    },
+    Entry {
+        collection: "browser_sso_clients",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("deployment configuration or anonymous pre-identity state"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "browser_sso_clients: Operator-managed restricted client configuration and secret hash, with no person owner.",
+    },
+    Entry {
+        collection: "browser_sso_transactions",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("deployment configuration or anonymous pre-identity state"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "browser_sso_transactions: Anonymous pre-identity browser state, nonce and PKCE verifier; expires after five minutes through the feature TTL index.",
+    },
+    Entry {
+        collection: "browser_sso_codes",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::SecretMaterial),
+        export_selector: ExportSelector::None,
+        why: "browser_sso_codes: Two-minute issuer authorization proofs, removed by user_id after erasure admission; proof hashes, PKCE and nonce are excluded from export.",
+    },
+    Entry {
+        collection: "browser_sso_enrollments",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("account"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "browser_sso_enrollments: Permanent local-person mapping to an upstream issuer and subject; erasure removes the cross-environment identity link, and export includes only identity metadata.",
+    },
+    Entry {
+        collection: "browser_sso_grants",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("security"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "browser_sso_grants: Issuer grants owned by user_id; erasure removes them and export permits only client, source and lifecycle metadata, excluding grant and UserInfo credentials or hashes.",
+    },
+    Entry {
         collection: "client_error_reports",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,
@@ -3530,6 +3578,9 @@ pub(crate) const EXPORT_SELECTOR_INDEX_GAPS: &[(&str, &str)] = &[
 /// blanket "one index per field" loop: existing indexes are reused whenever
 /// their first key covers the predicate.
 pub(crate) const OWNER_INDEX_GAPS: &[(&str, &str)] = &[
+    ("browser_sso_codes", "user_id"),
+    ("browser_sso_enrollments", "user_id"),
+    ("browser_sso_grants", "user_id"),
     ("assistant_agents", "org_maintainer_user_ids"),
     ("service_approval_configs", "approver_user_ids"),
     ("assistant_agents", "org_user_ids"),

@@ -11,7 +11,15 @@ import { installAssistantHttpFixtures } from "@/lib/assistant/assistant-http-fix
 import { NYXAGENT_FIXTURE_NYXBOT_ID, NYXAGENT_FIXTURE_RESEARCHER_ID } from "@/lib/assistant/nyxagent-http-fixtures";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { useAuthStore } from "@/stores/auth-store";
-vi.mock("@/hooks/use-account-panel", () => ({ useAccountPanel: () => ({ open: vi.fn() }) }));
+vi.mock("@/hooks/use-account-panel", async () => {
+  const { useState, useCallback } = await import("react");
+  return { useAccountPanel: () => {
+    const [current, setCurrent] = useState<{ panelTab?: string }>({});
+    const update = useCallback((patch: { panelTab?: string }) => setCurrent(value => ({ ...value, ...patch })), []);
+    return { current, update, open: vi.fn() };
+  } };
+});
+vi.mock("@/hooks/use-section-search-param", () => ({ useSectionSearchParam: () => ({ value: undefined, settled: true }) }));
 vi.mock("@/components/assistant/automation-preferences", () => ({ AutomationPreferences: () => null }));
 vi.mock("@/components/assistant/platform-personal-bindings", () => ({ PlatformPersonalBindings: () => null }));
 vi.mock("@/components/assistant/channel-adapter-bindings", () => ({ ChannelAdapterBindings: () => null }));
@@ -100,6 +108,7 @@ it("renders specialist override mode with locked built-in controls", async () =>
 it("renders and saves the NyxBot specialist mode control with the real settings hook", async () => {
   const user = userEvent.setup();
   show(<NyxBotSettingsContent />);
+  await user.click(await screen.findByRole("button", { name: "Tasks & specialists" }));
   await screen.findByRole("combobox", { name: "Built-in skills for specialists" });
   await user.click(screen.getByRole("combobox", { name: "Built-in skills for specialists" }));
   await user.click(screen.getByRole("option", { name: "Apply NyxBot’s choices to all specialists" }));

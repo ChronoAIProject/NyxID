@@ -231,3 +231,8 @@ it("refreshes only that conversation's history for a skill card or run change", 
   }
   expect(seen.size).toBe(0);
 });
+
+it("refreshes only owner settings for an identifier-only settings event", () => {
+  expect(parseNyxAgentLiveEvent('{"type":"settings"}')).toEqual({ type: "settings" });
+  expect(nyxAgentLiveRefresh("owner", { type: "settings" }, new Map())).toEqual({ now: [["assistant", "nyxagent", "owner", "settings"]], lists: [] });
+});

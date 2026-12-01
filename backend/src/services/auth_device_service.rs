@@ -385,6 +385,7 @@ pub async fn poll_for_browser(
         mfa_method: None,
         mfa_assured: Some(false),
         mfa_exemption: None,
+        federation: None,
         id: Uuid::new_v4().to_string(),
         user_id: delivery.user_id.clone(),
         token_hash: cookie_hash.to_owned(),
@@ -1012,7 +1013,14 @@ fn approve_session_user_agent(approver_user_agent: Option<&str>) -> String {
 }
 
 async fn cleanup_issued_session(db: &Database, session_id: &str) {
-    if let Err(error) = token_service::revoke_session(db, session_id, None).await {
+    if let Err(error) = token_service::revoke_session(
+        db,
+        session_id,
+        token_service::RevocationReason::Security,
+        None,
+    )
+    .await
+    {
         tracing::error!(
             session_id = %session_id,
             error = %error,

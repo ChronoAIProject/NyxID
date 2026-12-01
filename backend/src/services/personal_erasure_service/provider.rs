@@ -2941,7 +2941,9 @@ mod scheduling_tests {
         );
         for _ in 0..240 {
             db.collection::<Document>(JOBS)
-                .update_many(doc! {}, doc! {"$set":{"retry_at":bson::DateTime::now()}})
+                // The worker claims against MongoDB's clock. Host timestamps
+                // can remain ahead of $$NOW on a local replica and starve it.
+                .update_many(doc! {}, vec![doc! {"$set":{"retry_at":"$$NOW"}}])
                 .await
                 .unwrap();
             super::super::process_one(&state).await.unwrap();

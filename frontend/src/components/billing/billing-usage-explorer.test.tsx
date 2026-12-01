@@ -58,7 +58,7 @@ for (const count of [1, 3]) {
         metric: ["tokens", "requests", "bytes"][i]!,
       }),
     );
-    const view = render(<BillingUsageExplorer catalog={[]} rows={rows} />);
+    const view = render(<BillingUsageExplorer view="explorer" catalog={[]} rows={rows} />);
     const countNode = () => view.container.querySelector(".usage-group-count")!;
     for (const dimension of Object.keys(dimensions) as Dimension[]) {
       await act(async () => {
