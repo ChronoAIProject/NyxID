@@ -120,10 +120,10 @@ Every service is accessible at two proxy URL shapes:
 
 ```
 # By service UUID
-POST https://nyx.chrono-ai.fun/api/v1/proxy/{service_id}/{path}
+POST https://api.nyxid.ai/api/v1/proxy/{service_id}/{path}
 
 # By slug (preferred)
-POST https://nyx.chrono-ai.fun/api/v1/proxy/s/{slug}/{path}
+POST https://api.nyxid.ai/api/v1/proxy/s/{slug}/{path}
 ```
 
 The slug is shown on the service detail page. Use the slug form for readability; use the UUID form in automation where stability matters more than readability.
@@ -131,7 +131,7 @@ The slug is shown on the service detail page. Use the slug form for readability;
 Authenticate proxy requests with the Agent Key:
 
 ```bash
-curl https://nyx.chrono-ai.fun/api/v1/proxy/s/llm-openai/v1/chat/completions \
+curl https://api.nyxid.ai/api/v1/proxy/s/llm-openai/v1/chat/completions \
   -H "X-API-Key: nyx_YOUR_AGENT_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hello"}]}'

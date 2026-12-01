@@ -92,7 +92,7 @@ DELETE /api/v1/api-keys/{key_id}/bindings/{id} Remove a binding
 Set per-key rate limits on the **Rate Limits** card in the key's detail page, or via the API:
 
 ```bash
-curl -X PUT https://nyx-api.chrono-ai.fun/api/v1/api-keys/<KEY_ID> \
+curl -X PUT https://api.nyxid.ai/api/v1/api-keys/<KEY_ID> \
   -H "Authorization: Bearer $NYXID_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -118,7 +118,7 @@ To filter the audit log by a specific agent:
 For running multiple agents simultaneously on one machine, use profiles. Each profile has independent token storage:
 
 ```bash
-nyxid login --base-url https://nyx-api.chrono-ai.fun --profile coding-agent
+nyxid login --base-url https://api.nyxid.ai --profile coding-agent
 nyxid proxy request openai /chat/completions --profile coding-agent
 NYXID_PROFILE=coding-agent nyxid service list
 ```
