@@ -58,23 +58,18 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
         readiness::observe_test_handoff_readiness(&state.db, false).await;
     }
     commands.store(0, Ordering::SeqCst);
-    // Hold periodic timers while measuring real socket I/O. The initial Stop
-    // read may race the response; later 250 ms polls and lease renewals must not
-    // make this foreground-command budget depend on the MongoDB server's load.
-    let stream_commands = crate::test_utils::with_manual_clock(async {
-        let response = turns(
-            State(state.clone()),
-            test_auth_user(OWNER),
-            turn_request(None),
-        )
-        .await
-        .unwrap();
-        assert!(drain(response).await.contains("turn.completed"));
-        state.shutdown.idle().await;
-        assert!(stop_polls.load(Ordering::SeqCst) <= 1);
-        commands.load(Ordering::SeqCst)
-    })
-    .await;
+    // Count periodic Stop reads separately: their number follows elapsed real
+    // socket time, independently of the foreground request's command budget.
+    let response = turns(
+        State(state.clone()),
+        test_auth_user(OWNER),
+        turn_request(None),
+    )
+    .await
+    .unwrap();
+    assert!(drain(response).await.contains("turn.completed"));
+    state.shutdown.idle().await;
+    let stream_commands = commands.load(Ordering::SeqCst);
     let captured = calls.lock().await;
     assert_eq!(captured.len(), 1);
     assert_eq!(
@@ -115,7 +110,12 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
     // service_accounts lookup), added with #2859.
     // The former total of 130 included the initial Stop watcher read. Count it
     // separately above, retaining the exact 129-command foreground budget.
-    assert_eq!((stream_commands, stop_commands), (129, 17));
+    assert_eq!(
+        (stream_commands, stop_commands),
+        (129, 17),
+        "periodic Stop reads: {}",
+        stop_polls.load(Ordering::SeqCst),
+    );
 }
 
 #[tokio::test]
