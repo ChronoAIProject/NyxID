@@ -643,6 +643,21 @@ fn skill_run_internal_version_survives_model_roundtrip_but_is_not_exported() {
 }
 
 #[test]
+fn cma_creation_export_excludes_covered_recovery_identity() {
+    const COLLECTION: &str = "assistant_cma_creations";
+    let mut input = inputs()[COLLECTION][0].clone();
+    input.insert("covered_key", "private-covered-key");
+    let stored = stored_fixture(COLLECTION, &input).unwrap();
+    assert_eq!(
+        stored.get_str("covered_key").unwrap(),
+        "private-covered-key"
+    );
+    let exported = safe_item(&stored, fields_for(COLLECTION).unwrap());
+    assert!(!exported.as_object().unwrap().contains_key("covered_key"));
+    assert!(!exported.to_string().contains("private-covered-key"));
+}
+
+#[test]
 fn every_export_path_exists_in_serialized_storage_models() {
     let mut problems = Vec::new();
     let mut specs = personal_data_registry::entries()
