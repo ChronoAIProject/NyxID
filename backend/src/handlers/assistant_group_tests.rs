@@ -3012,16 +3012,15 @@ async fn participant_delete_refuses_before_loading_or_cancelling_member_threads(
     let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
         "casa_group_delete_gate",
         EventHandler::callback(move |event| {
-            if let CommandEvent::Started(event) = event {
-                if event.command.get_str("find").ok()
+            if let CommandEvent::Started(event) = event
+                && event.command.get_str("find").ok()
                     == Some(crate::models::assistant_conversation::COLLECTION_NAME)
-                    && event
-                        .command
-                        .get_document("filter")
-                        .is_ok_and(|filter| filter.contains_key("group_id"))
-                {
-                    observed.fetch_add(1, Ordering::SeqCst);
-                }
+                && event
+                    .command
+                    .get_document("filter")
+                    .is_ok_and(|filter| filter.contains_key("group_id"))
+            {
+                observed.fetch_add(1, Ordering::SeqCst);
             }
         }),
     )
