@@ -1635,7 +1635,7 @@ async fn drive_owner_turn(
         let confirmation = if let Some(target) = &events.inflight {
             cancel_background(&state, egress.as_ref(), &row, &credential, policy, target).await
         } else { None };
-        if result.error.is_some() && !executor_lost(&result) && let Some(mut terminal) = confirmation.and_then(|confirmed| confirmed.terminal) {
+        if result.error.as_ref().is_some_and(|error| !super::assistant_model_observer::is_policy_failure(error.code)) && !executor_lost(&result) && let Some(mut terminal) = confirmation.and_then(|confirmed| confirmed.terminal) {
             if let Some(prepared) = &instruction_context { terminal.text = prepared.redact(&terminal.text); }
             if terminal.error.is_none() || result.text.is_empty() { result = terminal; }
         }

@@ -871,6 +871,9 @@ Saved-result retries preserve the durable failure code and exact recorded stage,
 including stages outside a fixed allowlist. A permission operational failure keeps
 its cause/stage even when the model callback recorded a separate policy refusal;
 that policy fact is retained independently as message metadata.
+Background cleanup of a model-policy refusal preserves that refusal as the
+terminal cause when cancellation confirms a cancelled response. A persisted
+human Stop keeps its own settlement precedence.
 Model callback markers carry a physical generation plus the admitted authority
 and actual request key. Finalization requires the captured generation and
 original/current window proof in the same transaction that deactivates it.

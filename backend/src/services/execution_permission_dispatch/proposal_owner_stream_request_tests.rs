@@ -1693,9 +1693,12 @@ async fn retained_operational_settlement_keeps_independent_model_policy_fact() {
             let seen = seen.clone();
             let failure = inject.clone();
             Box::pin(async move {
-                if at != "before_retained_model_send"
-                    || seen.swap(true, std::sync::atomic::Ordering::SeqCst)
-                {
+                let boundary = if operational {
+                    "before_retained_model_send"
+                } else {
+                    "before_retained_acceptance"
+                };
+                if at != boundary || seen.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
                 let request = crate::services::assistant_model_observer::ModelRequest::capture(
@@ -1721,9 +1724,9 @@ async fn retained_operational_settlement_keeps_independent_model_policy_fact() {
                 }
             })
         });
-        f.control.first.add_permits(1);
-        f.control.second.add_permits(1);
-        f.control.finish.add_permits(1);
+        // Keep the accepted model stream open without text so policy cleanup
+        // must cancel this exact request. Its cancelled response cannot replace
+        // the policy refusal that caused the cleanup.
         let mut driver =
             start_driver(&f.f, f.admitted.clone(), hook, failure.clone(), f.worker).await;
         stop_driver(&mut driver).await;
@@ -1781,9 +1784,7 @@ async fn retained_operational_settlement_keeps_independent_model_policy_fact() {
         if operational {
             assert!(cancelled.is_empty());
         } else {
-            // A finished response needs no cleanup. If policy stops the still
-            // active attempt, cancellation addresses only its actual key.
-            assert!(cancelled.len() <= 1);
+            assert_eq!(cancelled.len(), 1);
             let actual = f.model.keys.lock().unwrap()[1].clone();
             assert!(cancelled.iter().all(|key| key == &actual));
         }
