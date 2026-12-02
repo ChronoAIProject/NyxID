@@ -220,7 +220,7 @@ pub(crate) async fn latest_nyxbot_rows(
         doc! {"$sort": {"channel_bot_id": 1, "created_at": -1, "_id": -1}},
         doc! {"$project": {
             "_id": 1, "user_id": 1, "channel_bot_id": 1, "bot_owner_id": 1, "binding_id": 1,
-            "created_at": 1,
+            "created_at": 1, "gateway_channel_id":1, "agent_api_key_id":1,
             "legacy_route_id": {"$cond":[{"$and":[
                 {"$eq":[{"$ifNull":["$bot_ownership_version",null]},null]},
                 {"$gt":[{"$getField":{"field":"version","input":{"$ifNull":[{"$getField":{"field":"$channel_bot_id","input":{"$literal":&owners}}},{}]}}},0_i64]}
@@ -278,7 +278,7 @@ pub(crate) async fn latest_nyxbot_rows(
     pipeline.extend(select_latest(&owners, bot_ids.len()));
     pipeline.extend([
             doc! {"$project": {
-                "_id": 1, "user_id": 1, "channel_bot_id": 1, "bot_owner_id": 1, "binding_id": 1, "platform": 1, "transport": 1,
+                "_id": 1, "user_id": 1, "channel_bot_id": 1, "bot_owner_id": 1, "binding_id": 1, "gateway_channel_id":1, "agent_api_key_id":1, "platform": 1, "transport": 1,
                 "status": 1, "last_error": 1, "setup_diagnostic": 1, "org_specialist": 1,
                 "agent_id": 1, "org_restore_last_reason": 1,
                 "org_restore_claim_id": 1, "org_restore_next_attempt_at": 1,

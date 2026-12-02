@@ -68,8 +68,9 @@ export const RECOMMENDED_ACTIONS = [
 
 export const channelBotHealthSchema = z.object({
   answer_delivery: z.object({
-    state: z.enum(["prepared", "confirmed", "rejected", "unconfirmed"]),
+    state: z.enum(["prepared", "confirmed", "rejected", "partial", "unconfirmed"]),
     reason: z.string(),
+    settled_at: z.string().optional(),
   }).optional(),
   discord_intake: discordIntakeSchema.optional(),
   id: z.string(),
