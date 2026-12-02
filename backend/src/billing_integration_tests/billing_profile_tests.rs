@@ -193,6 +193,62 @@ async fn profile_lago_payload_tax_invariance_and_clear() {
 }
 
 #[tokio::test]
+async fn profile_unsynced_checkout_creates_no_order_and_does_not_consume_key() {
+    let db = crate::test_utils::connect_transaction_test_database("b2608gate").await;
+    let owner = insert_owner(&db).await;
+    let state = billing_route_state(db.clone(), Arc::new(FakeLago::default()), 0);
+    let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&owner));
+    profile::save(
+        &db,
+        &owner,
+        company(),
+        &actor,
+        state.audit_chain_hmac_key.as_slice(),
+    )
+    .await
+    .unwrap();
+    let error = state
+        .billing
+        .create_topup_checkout(&owner, 20, "same-key")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AppError::BillingProfileSyncPending));
+    assert_eq!(error.status_code(), StatusCode::CONFLICT);
+    assert_eq!(error.error_code(), 11309);
+    assert!(!error.status_code().is_server_error());
+    assert_eq!(
+        db.collection::<Document>(crate::models::billing_topup_session::COLLECTION_NAME)
+            .count_documents(doc! {"owner_id":&owner})
+            .await
+            .unwrap(),
+        0
+    );
+    // Removing optional details is not required for real users: the fixture now
+    // certifies the same version, proving that refusal did not consume the key.
+    db.collection::<Document>(crate::models::billing_profile::COLLECTION_NAME).update_one(doc!{"owner_id":&owner},doc!{"$set":{"lago_sync_status":"synced","lago_synced_version":1_i64,"sync_claim_id":bson::Bson::Null,"sync_claim_until":bson::Bson::Null}}).await.unwrap();
+    let checkout = state
+        .billing
+        .create_topup_checkout(&owner, 20, "same-key")
+        .await
+        .unwrap();
+    assert!(!checkout.reused);
+    db.collection::<Document>(crate::models::billing_profile::COLLECTION_NAME)
+        .update_one(
+            doc! {"owner_id":&owner},
+            doc! {"$set":{"lago_sync_status":"pending_retry","version":2_i64}},
+        )
+        .await
+        .unwrap();
+    let replay = state
+        .billing
+        .create_topup_checkout(&owner, 20, "same-key")
+        .await
+        .unwrap();
+    assert!(replay.reused);
+    assert_eq!(checkout.session.id, replay.session.id);
+}
+
+#[tokio::test]
 async fn profile_tax_guard_blocks_eu_write_and_detects_postwrite_drift() {
     for eu in [false, true] {
         let writes = Arc::new(AtomicUsize::new(0));

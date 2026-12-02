@@ -604,6 +604,25 @@ impl BillingService {
                 "Lago client is not configured".to_string(),
             )
         })?;
+        // Existing checkout replays retain their immutable provider inputs and
+        // bypass the profile gate. Refusals never reserve an idempotency key.
+        let key = provisioning::normalize_idempotency_key(idempotency_key)?;
+        let existing = self
+            .db
+            .collection::<Document>(crate::models::billing_topup_session::COLLECTION_NAME)
+            .find_one(doc! {"owner_id":owner_id,"idempotency_key":&key})
+            .await?;
+        if existing.is_none() && profile::get(&self.db, owner_id).await?.is_some() {
+            let provisioned = self.ensure_wallet(owner_id).await?;
+            profile::checkout_ready(
+                &self.db,
+                lago,
+                self.stripe.as_ref(),
+                owner_id,
+                &provisioned.wallet,
+            )
+            .await?;
+        }
         if let Some(wallet) = self.get_wallet(owner_id).await?
             && wallet.stripe_enrollment.is_some()
         {

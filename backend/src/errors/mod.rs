@@ -907,6 +907,9 @@ pub enum AppError {
     #[error("Insufficient billing credits")]
     InsufficientCredits,
 
+    #[error("Billing profile sync is pending; retry syncing your invoice details")]
+    BillingProfileSyncPending,
+
     #[error("Billing is not configured: {0}")]
     BillingNotConfigured(String),
 
@@ -1211,7 +1214,7 @@ impl AppError {
             | Self::BillingProviderUnavailable(_)
             | Self::PlanEntitlementRequired(_)
             | Self::WalletSuspended => StatusCode::PAYMENT_REQUIRED,
-            Self::WalletPaymentReview => StatusCode::CONFLICT,
+            Self::WalletPaymentReview | Self::BillingProfileSyncPending => StatusCode::CONFLICT,
             Self::AnonymousIncompatibleBilling(_) => StatusCode::BAD_REQUEST,
             Self::PoolAttemptTransport(PoolAttemptTransportKind::ResolutionUnavailable) => {
                 StatusCode::BAD_GATEWAY
@@ -1483,6 +1486,7 @@ impl AppError {
             Self::AnonymousIncompatibleBilling(_) => 11304,
             Self::WalletSuspended => 11307,
             Self::WalletPaymentReview => 11308,
+            Self::BillingProfileSyncPending => 11309,
             Self::GrantCascadeConfirmationRequired(_) => 11500,
         }
     }
@@ -1800,6 +1804,7 @@ impl AppError {
             Self::AnonymousIncompatibleBilling(_) => "anonymous_incompatible_billing",
             Self::WalletSuspended => "wallet_suspended",
             Self::WalletPaymentReview => "wallet_payment_review",
+            Self::BillingProfileSyncPending => "billing_profile_sync_pending",
         }
     }
 }

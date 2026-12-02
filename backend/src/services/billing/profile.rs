@@ -365,3 +365,22 @@ pub(super) async fn sync_customer(
     }
     get(db, owner).await
 }
+
+/// Called only for new checkouts; settlements and replays never enter here.
+pub(crate) async fn checkout_ready(
+    db: &Database,
+    lago: &dyn LagoApi,
+    stripe: Option<&super::stripe::Stripe>,
+    owner: &str,
+    wallet: &BillingWallet,
+) -> AppResult<()> {
+    let p = sync(db, lago, stripe, owner, Some(wallet)).await?;
+    if p.is_some_and(|p| {
+        p.lago_sync_status != BillingProfileSyncStatus::Synced
+            || p.lago_synced_version != p.version
+            || (wallet.stripe_enrollment.is_some() && p.stripe_synced_version != p.version)
+    }) {
+        return Err(AppError::BillingProfileSyncPending);
+    }
+    Ok(())
+}
