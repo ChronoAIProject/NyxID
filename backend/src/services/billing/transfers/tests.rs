@@ -453,6 +453,8 @@ struct AtomicLago {
     enabled: bool,
     calls: AtomicUsize,
     receipts: Mutex<Option<WalletTransferReceipt>>,
+    reads: AtomicUsize,
+    hold_on_eligibility: Mutex<Option<(Database, String)>>,
     old: DateTime<Utc>,
     recent: DateTime<Utc>,
 }
@@ -462,6 +464,11 @@ impl LagoApi for AtomicLago {
         self.enabled
     }
     async fn wallet_transfer_eligible(&self, _: &str) -> AppResult<bool> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let race = self.hold_on_eligibility.lock().unwrap().take();
+        if let Some((db, owner)) = race {
+            set_payment_review(&db, &owner, true).await;
+        }
         Ok(self.enabled)
     }
     async fn ensure_customer(&self, owner: &OwnerProvisionInput) -> AppResult<String> {
@@ -477,6 +484,7 @@ impl LagoApi for AtomicLago {
         unreachable!()
     }
     async fn current_usage(&self, customer: &str, subscription: &str) -> AppResult<LagoUsage> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(LagoUsage {
             customer_id: customer.into(),
             subscription_id: subscription.into(),
@@ -484,12 +492,14 @@ impl LagoApi for AtomicLago {
         })
     }
     async fn wallet_balance(&self, _: &str) -> AppResult<i64> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(100)
     }
     async fn entitlements(&self, _: &str) -> AppResult<Vec<Entitlement>> {
         Ok(vec![])
     }
     async fn wallet_transactions(&self, _: &str) -> AppResult<Vec<LagoWalletTransaction>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         Ok([("old", self.old), ("recent", self.recent)]
             .into_iter()
             .map(|(id, settled)| LagoWalletTransaction {
@@ -499,6 +509,7 @@ impl LagoApi for AtomicLago {
                 transaction_type: "inbound".into(),
                 credit_amount: Credits::from_whole(50),
                 remaining_credit: Some(Credits::from_whole(50)),
+                reversed_purchase_transaction_id: None,
                 name: None,
                 settled_at: Some(settled),
                 created_at: settled,
@@ -607,16 +618,275 @@ async fn wallet_fixture(db: &Database, owner: &str) -> BillingWallet {
         .unwrap()
 }
 
+async fn set_payment_review(db: &Database, owner: &str, held: bool) {
+    let wallet = db
+        .collection::<BillingWallet>(WALLETS)
+        .find_one(doc! {"owner_id": owner})
+        .await
+        .unwrap()
+        .unwrap();
+    let enrollment = crate::models::billing_wallet::StripeWalletEnrollment {
+        stripe_account_id: "acct_test".into(),
+        livemode: false,
+        stripe_customer_id: "cus_test".into(),
+        lago_wallet_id: wallet.lago_wallet_id.unwrap(),
+        lago_subscription_id: wallet.lago_subscription_id.unwrap(),
+        plan_code: "prepaid".into(),
+        usage_verified_until: None,
+        activated_at: None,
+        reversal_holds: if held {
+            vec!["disputed-purchase".into()]
+        } else {
+            vec![]
+        },
+    };
+    db.collection::<Document>(WALLETS)
+        .update_one(
+            doc! {"owner_id":owner},
+            doc! {"$set":{"stripe_enrollment":bson::to_bson(&enrollment).unwrap()}},
+        )
+        .await
+        .unwrap();
+}
+
+fn payment_review_lago() -> AtomicLago {
+    let now = bson::DateTime::now().to_chrono();
+    AtomicLago {
+        outcome: ProviderOutcome::CommitThenLoseResponse,
+        enabled: true,
+        calls: AtomicUsize::new(0),
+        receipts: Mutex::new(None),
+        reads: AtomicUsize::new(0),
+        hold_on_eligibility: Mutex::new(None),
+        old: now - chrono::Duration::days(364),
+        recent: now - chrono::Duration::days(2),
+    }
+}
+
+async fn money_snapshot(db: &Database) -> Vec<Vec<Document>> {
+    let mut snapshot = Vec::new();
+    for collection in [
+        WALLETS,
+        TRANSFERS,
+        crate::models::billing_ledger::COLLECTION_NAME,
+        crate::models::billing_transferred_purchase_lot::COLLECTION_NAME,
+    ] {
+        snapshot.push(
+            db.collection::<Document>(collection)
+                .find(doc! {})
+                .sort(doc! {"_id":1})
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap(),
+        );
+    }
+    snapshot
+}
+
+#[tokio::test]
+async fn payment_review_refuses_source_before_provider_and_clear_retries_same_key() {
+    let (db, actor, org, _) = fixture().await;
+    wallet_fixture(&db, &actor).await;
+    set_payment_review(&db, &actor, true).await;
+    // Receiving value does not release the destination's independent hold.
+    set_payment_review(&db, &org, true).await;
+    let lago = payment_review_lago();
+    let request = TransferInput {
+        destination_org_id: org.clone(),
+        source_kind: CreditTransferSourceKind::Wallet,
+        source_grant_id: None,
+        amount: Credits::from_whole(3),
+        idempotency_key: "payment-review-retry".into(),
+        note: None,
+    };
+    let before = money_snapshot(&db).await;
+    let error = wallet::submit(&db, &lago, &actor, request.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AppError::WalletPaymentReview));
+    assert_eq!(error.error_code(), 11308);
+    assert_eq!(money_snapshot(&db).await, before);
+    assert_eq!(lago.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(lago.reads.load(Ordering::SeqCst), 0);
+    set_payment_review(&db, &actor, false).await;
+    let (row, reused) = wallet::submit(&db, &lago, &actor, request.clone())
+        .await
+        .unwrap();
+    assert!(!reused);
+    // A later hold cannot strand an already-admitted provider operation.
+    set_payment_review(&db, &actor, true).await;
+    assert!(wallet::submit(&db, &lago, &actor, request).await.unwrap().1);
+    wallet::recover(&db, &lago, Utc::now() + chrono::Duration::minutes(3))
+        .await
+        .unwrap();
+    let saved = db
+        .collection::<BillingCreditTransfer>(TRANSFERS)
+        .find_one(doc! {"_id":row.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.status, CreditTransferStatus::Completed);
+    assert_eq!(lago.calls.load(Ordering::SeqCst), 1);
+    let destination = db
+        .collection::<BillingWallet>(WALLETS)
+        .find_one(doc! {"owner_id":org})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(destination.balance_credits, Credits::from_whole(3));
+    assert_eq!(
+        destination.stripe_enrollment.unwrap().reversal_holds,
+        ["disputed-purchase"]
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn payment_review_race_aborts_manual_and_linked_prepare_without_movement() {
+    for linked in [false, true] {
+        let (db, actor, org, _, link) =
+            funding_fixture(vec![CreditTransferSourceKind::Wallet]).await;
+        wallet_fixture(&db, &actor).await;
+        let lago = payment_review_lago();
+        *lago.hold_on_eligibility.lock().unwrap() = Some((db.clone(), actor.clone()));
+        let before = money_snapshot(&db).await;
+        let budget_before = super::super::funding_links::get(&db, &link.id)
+            .await
+            .unwrap();
+        let result = if linked {
+            wallet::submit_linked(&db, &lago, &link, Credits::from_whole(3))
+                .await
+                .map(|_| ())
+        } else {
+            wallet::submit(
+                &db,
+                &lago,
+                &actor,
+                TransferInput {
+                    destination_org_id: org,
+                    source_kind: CreditTransferSourceKind::Wallet,
+                    source_grant_id: None,
+                    amount: Credits::from_whole(3),
+                    idempotency_key: "payment-review-race".into(),
+                    note: None,
+                },
+            )
+            .await
+            .map(|_| ())
+        };
+        assert!(matches!(result, Err(AppError::Conflict(_))));
+        assert_eq!(lago.calls.load(Ordering::SeqCst), 0);
+        // Only the concurrent hold writer changed financial state.
+        db.collection::<Document>(WALLETS)
+            .update_one(
+                doc! {"owner_id":actor},
+                doc! {"$unset":{"stripe_enrollment":""}},
+            )
+            .await
+            .unwrap();
+        assert_eq!(money_snapshot(&db).await, before);
+        assert_eq!(
+            bson::to_document(
+                &super::super::funding_links::get(&db, &link.id)
+                    .await
+                    .unwrap()
+            )
+            .unwrap(),
+            bson::to_document(&budget_before).unwrap()
+        );
+        db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn payment_review_linked_wallet_skips_lago_until_cleared_and_preserves_grant_fallback() {
+    use crate::services::billing::funding_links;
+    for allow_grant in [false, true] {
+        let sources = if allow_grant {
+            vec![
+                CreditTransferSourceKind::Wallet,
+                CreditTransferSourceKind::Grant,
+            ]
+        } else {
+            vec![CreditTransferSourceKind::Wallet]
+        };
+        let (db, donor, _, _, link) = funding_fixture(sources).await;
+        wallet_fixture(&db, &donor).await;
+        set_payment_review(&db, &donor, true).await;
+        let lago = payment_review_lago();
+        let before = money_snapshot(&db).await;
+        assert!(matches!(
+            wallet::submit_linked(&db, &lago, &link, Credits::from_whole(3)).await,
+            Err(AppError::WalletPaymentReview)
+        ));
+        assert_eq!(money_snapshot(&db).await, before);
+        let now = Utc::now();
+        funding_links::reconcile(&db, Some(&lago), now)
+            .await
+            .unwrap();
+        assert_eq!(lago.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(lago.reads.load(Ordering::SeqCst), 0);
+        let live = funding_links::get(&db, &link.id).await.unwrap();
+        assert_eq!(live.total_reserved, Credits::ZERO);
+        assert!(live.active_replenishment_transfer_id.is_none());
+        if allow_grant {
+            let row = db
+                .collection::<BillingCreditTransfer>(TRANSFERS)
+                .find_one(doc! {})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.source_kind, CreditTransferSourceKind::Grant);
+            assert_eq!(row.status, CreditTransferStatus::Completed);
+            assert_eq!(live.total_transferred, Credits::from_whole(3));
+        } else {
+            assert_eq!(money_snapshot(&db).await, before);
+            assert_eq!(live.total_transferred, Credits::ZERO);
+            set_payment_review(&db, &donor, false).await;
+            // Admission rechecks cooldown against real UTC inside its transaction.
+            db.collection::<Document>(crate::models::billing_funding_link::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":&link.id},
+                    doc! {"$set":{"last_attempt_at":bson::DateTime::from_chrono(now - chrono::Duration::minutes(2))}},
+                )
+                .await
+                .unwrap();
+            funding_links::reconcile(&db, Some(&lago), Utc::now())
+                .await
+                .unwrap();
+            wallet::recover(&db, &lago, now + chrono::Duration::minutes(5))
+                .await
+                .unwrap();
+            let live = funding_links::get(&db, &link.id).await.unwrap();
+            assert_eq!(live.total_transferred, Credits::from_whole(3));
+            assert_eq!(live.total_reserved, Credits::ZERO);
+            assert_eq!(lago.calls.load(Ordering::SeqCst), 1);
+        }
+        db.drop().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn paid_transfer_readback_recovers_without_double_debit_and_preserves_ages() {
     let (db, actor, org, _) = fixture().await;
     let source = wallet_fixture(&db, &actor).await;
-    let now = Utc::now();
+    // External-purchase lots are ordinary purchased inbounds. Their Stripe
+    // receipt stays on the source order while the transferred lot keeps age.
+    db.collection::<Document>(crate::models::billing_topup_session::COLLECTION_NAME)
+        .insert_one(doc! {"_id":"stripe-topup", "owner_id": &actor,
+            "lago_wallet_transaction_id":"old", "stripe_purchase": {"checkout_session_id":"cs_test_external", "subtotal_minor":5000_i64, "total_minor":5000_i64}})
+        .await.unwrap();
+    // Persisted purchased-lot timestamps use BSON millisecond precision.
+    let now = bson::DateTime::now().to_chrono();
     let lago = AtomicLago {
         outcome: ProviderOutcome::CommitThenLoseResponse,
         enabled: true,
         calls: AtomicUsize::new(0),
         receipts: Mutex::new(None),
+        reads: AtomicUsize::new(0),
+        hold_on_eligibility: Mutex::new(None),
         old: now - chrono::Duration::days(364),
         recent: now - chrono::Duration::days(2),
     };
@@ -633,6 +903,8 @@ async fn paid_transfer_readback_recovers_without_double_debit_and_preserves_ages
         enabled: false,
         calls: AtomicUsize::new(0),
         receipts: Mutex::new(None),
+        reads: AtomicUsize::new(0),
+        hold_on_eligibility: Mutex::new(None),
         old: lago.old,
         recent: lago.recent,
     };
@@ -699,6 +971,33 @@ async fn paid_transfer_readback_recovers_without_double_debit_and_preserves_ages
         Credits::from_whole(30)
     );
     assert_eq!(receipt.allocated_lots[0].original_settled_at, lago.old);
+    let topup = db
+        .collection::<Document>(crate::models::billing_topup_session::COLLECTION_NAME)
+        .find_one(doc! {"_id":"stripe-topup"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Credits::from_bson(
+            topup.get("transferred_out_credits").unwrap().clone(),
+            1_000_000_000_000
+        )
+        .unwrap(),
+        Credits::from_whole(30)
+    );
+    assert_eq!(
+        topup
+            .get_document("stripe_purchase")
+            .unwrap()
+            .get_str("checkout_session_id")
+            .unwrap(),
+        "cs_test_external"
+    );
+    let lot = db.collection::<crate::models::billing_transferred_purchase_lot::BillingTransferredPurchaseLot>(crate::models::billing_transferred_purchase_lot::COLLECTION_NAME)
+        .find_one(doc! {"owner_id": &org, "source_lago_purchase_txn_id":"old"}).await.unwrap().unwrap();
+    assert_eq!(lot.original_settled_at, lago.old);
+    assert_eq!(lot.expires_at, lago.old + chrono::Duration::days(365));
+
     let report = super::super::ledger::verify_chain(
         &db,
         &super::super::ledger::TEST_BILLING_LEDGER_HMAC_KEY,
@@ -743,6 +1042,8 @@ async fn paid_transfer_recovers_missing_receipt_rejects_subcent_and_releases_def
             enabled: true,
             calls: AtomicUsize::new(0),
             receipts: Mutex::new(None),
+            reads: AtomicUsize::new(0),
+            hold_on_eligibility: Mutex::new(None),
             old: now - chrono::Duration::days(364),
             recent: now - chrono::Duration::days(2),
         };
@@ -845,6 +1146,7 @@ impl LagoApi for FundingLago {
         Ok(if self.purchases {
             vec![LagoWalletTransaction {
                 id: "funding-purchase".into(),
+                reversed_purchase_transaction_id: None,
                 status: "settled".into(),
                 transaction_status: "purchased".into(),
                 transaction_type: "inbound".into(),

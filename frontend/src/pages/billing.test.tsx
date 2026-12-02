@@ -37,6 +37,7 @@ const mocks = vi.hoisted(() => ({
   provision: vi.fn(),
   topup: vi.fn(),
   receipt: vi.fn(),
+  portal: vi.fn(),
   benefits: vi.fn(),
   openExternal: vi.fn(),
 }));
@@ -65,6 +66,8 @@ vi.mock("@/hooks/use-billing", () => ({
   useProvisionBillingWallet: () => ({ mutateAsync: mocks.provision }),
   useTopUpBilling: () => ({ mutateAsync: mocks.topup }),
   openInvoiceReceipt: mocks.receipt,
+  openStripePurchaseDocument: vi.fn(),
+  createStripePortal: mocks.portal,
 }));
 vi.mock("@/hooks/use-billing-benefits", () => ({
   useBillingBenefits: mocks.benefits,
@@ -298,6 +301,38 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     expect(screen.getByRole("alert")).toHaveTextContent("only to its admins");
     expect(mocks.wallet).not.toHaveBeenCalled();
     expect(mocks.usage).not.toHaveBeenCalled();
+  });
+  it("opens personal billing on Stripe's return URL for the signed-in payer", async () => {
+    await renderPage(`/billing?ownerId=${ACTOR}`);
+    expect(screen.getByRole("combobox", { name: "Billing owner" })).toHaveTextContent("Personal");
+    expect(mocks.wallet).toHaveBeenLastCalledWith(undefined);
+    expect(mocks.history).not.toHaveBeenCalled();
+    await visitBilling("billing/topup");
+    expect(mocks.history).toHaveBeenLastCalledWith(1, 10, "30d", undefined);
+  });
+  it("keeps the Stripe offer and owner-linked Portal in the top-up section", async () => {
+    mocks.wallet.mockReturnValue(query({
+      ...billingWallet(),
+      lago_subscription_id: "subscription",
+      stripe_funded: true,
+      stripe_purchase_offer: { unit_amount_minor: 80, minimum_credits: 13, maximum_credits: 500 },
+    }));
+    mocks.portal.mockResolvedValue("https://billing.stripe.com/p/session-fixture");
+    await renderPage(`/billing?ownerId=${ORG}`);
+    expect(screen.queryByRole("button", { name: "Manage billing details" })).not.toBeInTheDocument();
+    await visitBilling("billing/topup");
+    await user.click(screen.getByRole("button", { name: "Add credits" }));
+    expect(screen.getByText("25 credits · Subtotal: USD 20.00")).toBeVisible();
+    expect(screen.queryByText(/Includes .* tax/)).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Manage billing details" }));
+    await waitFor(() => expect(mocks.portal).toHaveBeenCalledWith(ORG));
+    expect(mocks.openExternal).toHaveBeenCalledWith("https://billing.stripe.com/p/session-fixture");
+    expect(consumeBillingCheckoutReturn(ACTOR, {})).toEqual(
+      route === "/assistant"
+        ? { to: "/assistant", search: { panel: "billing", panelOwnerId: ORG } }
+        : { to: "/billing", search: { ownerId: ORG } },
+    );
   });
   it("requires explicit org provisioning and submits the selected owner", async () => {
     mocks.wallet.mockReturnValue(query(null));

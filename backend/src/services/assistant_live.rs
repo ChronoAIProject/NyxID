@@ -36,6 +36,7 @@ const MACHINES: &str = crate::models::node::COLLECTION_NAME;
 const MACHINE_DESKTOPS: &str = crate::models::machine_desktop::COLLECTION_NAME;
 const MACHINE_SETUPS: &str = crate::models::machine_setup::COLLECTION_NAME;
 const CHANNEL_CONNECT_LINKS: &str = crate::models::channel_connect_link::COLLECTION_NAME;
+const GUEST_NOTIFICATIONS: &str = crate::models::guest_approval_refusal::COLLECTION_NAME;
 const NOTIFICATIONS: &str = crate::models::assistant_notification::COLLECTION_NAME;
 const CAPACITY: usize = 1024;
 /// Per-owner buffer for browser streams.
@@ -490,7 +491,7 @@ fn pipeline() -> Vec<Document> {
                 {"ns.coll": MACHINES, "updateDescription.updatedFields.connected_at": {"$exists": true}},
                 {"ns.coll": crate::models::trigger::COLLECTION_NAME, "operationType": "insert", "fullDocument.setup_watch_id": {"$type":"string"}},
                 // Push bookkeeping writes only `push.*` and stays invisible.
-                {"ns.coll": NOTIFICATIONS,
+                {"ns.coll": {"$in": [NOTIFICATIONS, GUEST_NOTIFICATIONS]},
                     "fullDocument.source.conversation_id": super::channel_guest_access::exclude_hosted_conversations(),
                     "fullDocument.source.id": super::channel_guest_access::exclude_hosted_conversations(),
                     "$or": [
@@ -635,7 +636,7 @@ fn decode(change: &ChangeStreamEvent<Document>) -> Option<LiveEvent> {
             user_id,
             active: full.get_bool("is_active").unwrap_or(false),
         },
-        NOTIFICATIONS => LiveEvent::Notification { id: key, user_id },
+        NOTIFICATIONS | GUEST_NOTIFICATIONS => LiveEvent::Notification { id: key, user_id },
         _ => return None,
     })
 }

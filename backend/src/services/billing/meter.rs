@@ -2701,6 +2701,7 @@ mod tests {
             .insert_one(BillingWallet {
                 snapshot_generation: 0,
                 tax_generation: 0,
+                stripe_enrollment: None,
                 tax_guard_token: None,
                 id: format!("wallet-{owner_id}"),
                 owner_id: owner_id.to_string(),

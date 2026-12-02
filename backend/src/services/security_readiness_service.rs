@@ -17,11 +17,18 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct Runtime {
     pub(crate) retirement_cohort: Option<String>,
-    turn_restart_ready_until: Arc<Mutex<[Option<Instant>; 3]>>,
+    admission_readiness: Arc<Mutex<AdmissionReadiness>>,
     pub identity: ReplicaIdentity,
     pub config: RolloutConfig,
     pub platform_policy_required: bool,
     activation_progress: Arc<Mutex<BTreeMap<String, ActivationProgress>>>,
+}
+
+#[derive(Debug, Default)]
+struct AdmissionReadiness {
+    handoffs: [bool; 3],
+    accepted_answers: bool,
+    valid_until: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -38,7 +45,7 @@ impl Runtime {
     ) -> Self {
         Self {
             retirement_cohort: None,
-            turn_restart_ready_until: Default::default(),
+            admission_readiness: Default::default(),
             identity,
             config,
             platform_policy_required,
@@ -109,22 +116,31 @@ pub(crate) const TEAM_HANDOFF: &str = "assistant:turn-handoff-v3";
 pub(crate) const CHAT_HANDOFF: &str = "assistant:turn-handoff-v4";
 
 pub(crate) fn turn_restart_enrollment_ready() -> bool {
-    handoff_ready(0)
+    admission_ready(|snapshot| snapshot.handoffs[0])
 }
 
 pub(crate) fn team_restart_enrollment_ready() -> bool {
-    handoff_ready(1)
+    admission_ready(|snapshot| snapshot.handoffs[1])
 }
 
 pub(crate) fn chat_restart_enrollment_ready() -> bool {
-    handoff_ready(2)
+    admission_ready(|snapshot| snapshot.handoffs[2])
 }
 
-fn handoff_ready(index: usize) -> bool {
+pub(crate) fn accepted_answer_enrollment_ready() -> bool {
+    admission_ready(|snapshot| snapshot.accepted_answers)
+}
+
+fn admission_ready(supports: impl FnOnce(&AdmissionReadiness) -> bool) -> bool {
     RUNTIME
         .get()
-        .and_then(|local| local.turn_restart_ready_until.lock().ok()?[index])
-        .is_some_and(|until| Instant::now() < until)
+        .and_then(|local| local.admission_readiness.lock().ok())
+        .is_some_and(|snapshot| {
+            snapshot
+                .valid_until
+                .is_some_and(|until| Instant::now() < until)
+                && supports(&snapshot)
+        })
 }
 fn runtime() -> AppResult<&'static Runtime> {
     RUNTIME.get().ok_or(AppError::SecurityReadinessUnavailable)
@@ -189,6 +205,7 @@ pub const CAPABILITIES: &[&str] = &[
     "channel:discord-gateway",
     super::nyxbot_gateway_source::READINESS,
     super::nyxbot_response_recovery::RELAY_READINESS,
+    super::nyxbot_response_recovery::primary::READINESS,
     super::nyxbot_dispatch_identity::READINESS,
     super::telegram_media_notice::READINESS,
     super::channel_media_authority::READINESS,
@@ -295,26 +312,34 @@ pub async fn observe_with_automation(
         capabilities.push(super::key_lifecycle::retirement::CAPABILITY);
     }
     let observed = observe_for(db, local, &capabilities).await;
-    let started = Instant::now();
-    let mut deadlines = [None; 3];
-    for (deadline, capability) in
-        deadlines
-            .iter_mut()
-            .zip([TURN_HANDOFF, TEAM_HANDOFF, CHAT_HANDOFF])
-    {
-        if observed.is_err()
-            || !serving_report_for(db, local, capability)
-                .await
-                .is_ok_and(|report| report.activated && report.serving_ready)
+    let mut snapshot = AdmissionReadiness::default();
+    if observed.is_ok() {
+        snapshot.valid_until = Some(Instant::now() + std::time::Duration::from_secs(15));
+        for (ready, capability) in
+            snapshot
+                .handoffs
+                .iter_mut()
+                .zip([TURN_HANDOFF, TEAM_HANDOFF, CHAT_HANDOFF])
         {
-            break;
+            *ready = serving_report_for(db, local, capability)
+                .await
+                .is_ok_and(|report| report.serving_ready);
+            if !*ready {
+                break;
+            }
         }
-        *deadline = Some(started + std::time::Duration::from_secs(15));
+        snapshot.accepted_answers = report_for(
+            db,
+            local,
+            super::nyxbot_response_recovery::primary::READINESS,
+        )
+        .await
+        .is_ok_and(|report| report.serving_ready);
     }
     *local
-        .turn_restart_ready_until
+        .admission_readiness
         .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = deadlines;
+        .unwrap_or_else(|poison| poison.into_inner()) = snapshot;
     observed
 }
 
@@ -1052,6 +1077,13 @@ pub(crate) async fn refresh_test_replica_heartbeat(db: &Database) {
 }
 
 #[cfg(test)]
+pub(crate) async fn observe_test_admission_readiness(db: &Database) {
+    observe_with_automation(db, runtime().unwrap(), false)
+        .await
+        .unwrap();
+}
+
+#[cfg(test)]
 pub(crate) async fn observe_test_handoff_readiness(db: &Database, ready: bool) {
     ready_test_replica(db).await;
     stop_test_replica(db).await;
@@ -1170,7 +1202,7 @@ async fn ready_test_replica_inner(
     stop_test_replica(db).await;
     let local = Runtime {
         retirement_cohort: None,
-        turn_restart_ready_until: Default::default(),
+        admission_readiness: Default::default(),
         identity: ReplicaIdentity {
             instance_name: "test-backend".into(),
             generation_id: "test-process".into(),

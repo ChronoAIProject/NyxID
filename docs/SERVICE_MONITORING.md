@@ -350,33 +350,76 @@ paths, handles and tokens are never written to audit or telemetry.
 
 ## Background worker health
 
-chrono-probe can read `GET /internal/v1/health/jobs` on each NyxID replica's
-private `INTERNAL_BIND_ADDR` listener (loopback by default). Grant the monitor
-network access to this route through private networking or a path-restricted
-authenticated proxy. Keep dispatch credentials inside NyxID. Discover targets
-per replica so a healthy worker on one replica cannot mask a stopped peer.
+The platform collector scrapes `GET /metrics` directly from each NyxID backend
+pod and sends the samples to VictoriaMetrics. vmalert evaluates per-replica
+signals and Alertmanager handles notification. chrono-probe continues its
+public API, readiness and credential-broker checks. MongoDB primary, NyxAgent
+and CMA checks remain independent. See [private worker metrics deployment](DEPLOYMENT.md#private-worker-metrics).
 
-HTTP 200 with JSON and `Cache-Control: no-store` reports `draining` and a
-`jobs` object keyed by `turn_sweep`, `schedules`, `channel_polls`,
-`billing_reconcile`, and `chain_verify`. Each entry contains:
+Each scrape returns Prometheus text format 0.0.4 with `Cache-Control: no-store`.
+The process emits 46 gauge series from startup. The only application labels
+are the worker name (`turn_sweep`, `schedules`, `channel_polls`,
+`billing_reconcile`, `chain_verify`) and the five state values below.
 
-| Field | Meaning |
+| Gauge | Meaning |
 | --- | --- |
-| `status` | `starting` until the first heartbeat, `live` for fresh evidence, `failed` for a failed pass or substep, `stale` after 60 seconds without worker evidence, or `disabled` for a zero configured interval. |
-| `heartbeat_at` | UTC time of the latest worker observation. Scheduled waits pulse every 15 seconds. Active work uses progress checkpoints. An intentional, deadline-bounded delivery wait can pulse until its existing timeout. |
-| `last_success_at` | Latest completed successful pass, including a successful empty scan. Billing lease contention leaves this timestamp alone. |
-| `last_failure_at` | Latest observed failure, retained across recovery so a short failure is visible between scrapes. |
+| `nyxid_job_enabled{job}` | 1 for an enabled worker, 0 for a configured-off worker. Disabled workers still publish every series. |
+| `nyxid_job_state{job,state}` | Exactly one of `starting`, `live`, `failed`, `stale`, `disabled` is 1. The other four are 0. |
+| `nyxid_job_heartbeat_timestamp_seconds{job}` | Unix seconds of the most recent worker observation. |
+| `nyxid_job_last_success_timestamp_seconds{job}` | Unix seconds of the latest successful pass, including a successful empty scan. A billing lease contender can report liveness while leaving this value untouched. |
+| `nyxid_job_last_failure_timestamp_seconds{job}` | Unix seconds of the latest failed pass or substep, retained through recovery. |
+| `nyxid_draining` | 1 while this process intentionally drains, otherwise 0. |
 
-Times are RFC 3339 or null until observed. The server measures staleness with a
-monotonic clock. All five entries live in process memory. Reads perform no I/O
-and never advance a timestamp. A restart starts a new observation history.
-A failure describes the worker or a substep. The response contains no account,
-bot, run, provider error or message details.
+Timestamps include fractional seconds and start at 0 (never observed).
+Enabled workers start in `starting`. A scheduled wait pulses every 15 seconds,
+active work records progress checkpoints, and an intentional bounded provider
+wait can pulse until its existing deadline. A fresh observation gives `live`
+or `failed` according to the worker outcome. At 60 seconds without evidence,
+including 60 seconds after initialization, the monotonic clock gives `stale`.
+A zero interval keeps a disabled worker in `disabled` indefinitely. A process
+restart resets its observation history. Scraping only reads memory. It cannot
+start a job, refresh evidence, access MongoDB or call downstream services.
 
-Scrape every 10 seconds with a three-second timeout. Check the body as well as
-HTTP availability. Page on failed, stale, missing expected signals, or a new
-failure timestamp since the previous scrape. Suppress an intentional drain
-only for the terminating replica. Classify old-version 404s by trusted
-deployment inventory during a rolling upgrade. Continue independent API,
-MongoDB primary, NyxAgent, and CMA checks throughout the rollout. See
-[the public health and readiness contract](HEALTH_READINESS.md).
+For manual diagnosis, `GET /internal/v1/health/jobs` on the private dispatch
+listener returns HTTP 200, `Cache-Control: no-store`, the `draining` boolean and
+a `jobs` object keyed by worker name. Each entry has the same `status` and
+three RFC 3339 or null fields (`heartbeat_at`, `last_success_at`,
+`last_failure_at`). Both endpoints read the same process snapshot.
+
+### Per-replica alerts
+
+These PromQL examples assume a discovery label `service="nyxid-backend"`.
+With the default `honor_labels: false`, the collector keeps its target `job`
+label and stores the application's `job` as `exported_job`. Check the stored
+labels in each environment. Match drain suppression to the exact target.
+
+```promql
+# Current failure or stalled worker, per target and worker.
+(nyxid_job_state{service="nyxid-backend",state=~"failed|stale"} == 1)
+  unless on (cluster,namespace,pod,instance) (nyxid_draining{service="nyxid-backend"} == 1)
+
+# A failure within the last two minutes, even if the worker has recovered.
+(nyxid_job_last_failure_timestamp_seconds{service="nyxid-backend"} > time() - 120)
+  and (nyxid_job_enabled{service="nyxid-backend"} == 1)
+  unless on (cluster,namespace,pod,instance) (nyxid_draining{service="nyxid-backend"} == 1)
+
+# Discovered target whose scrape failed.
+up{service="nyxid-backend"} == 0
+
+# Expected running pod missing from discovery altogether.
+nyxid_expected_backend_pod unless on (cluster,namespace,pod) up{service="nyxid-backend"}
+
+# Successful scrape missing the schedules worker. Evaluate for each fixed name.
+(up{service="nyxid-backend"} == 1) unless on (cluster,namespace,pod,instance)
+  nyxid_job_enabled{service="nyxid-backend",exported_job="schedules"}
+```
+
+`nyxid_expected_backend_pod` denotes a platform recording rule sourced from
+Kubernetes inventory. Select the environment's backend Deployment, its owned
+ReplicaSets and their running pods, excluding pods with a deletion timestamp.
+Build this inventory independently of scrape annotations and application
+metrics. Compare desired replicas with running pods separately to detect a
+Deployment with no pods. Keep old-version pods visible as unsupported
+coverage during rollout. A terminating pod's drain suppresses its own worker
+alarm only. Disabled workers have explicit zero enabled samples, so a missing
+series on an otherwise healthy target still signals incomplete coverage.

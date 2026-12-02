@@ -427,12 +427,23 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
             IndexModel::builder().keys(doc! {"kind":1,"status":1,"until":1}).build(),
         ]).await?;
     db.collection::<Document>(crate::models::nyxbot_channel::EVENTS_COLLECTION_NAME)
-        .create_index(
+        .create_indexes([
             IndexModel::builder()
                 .keys(doc! {"guest_setup_deadline":1})
                 .options(IndexOptions::builder().sparse(true).build())
                 .build(),
-        )
+            IndexModel::builder()
+                .keys(doc! { "accepted_answer.due": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .name("nyxbot_events_accepted_answer_due_v1".to_owned())
+                        .partial_filter_expression(
+                            doc! { "accepted_answer.due": { "$type": "date" } },
+                        )
+                        .build(),
+                )
+                .build(),
+        ])
         .await?;
     db.collection::<Document>("assistant_conversations")
         .create_index(
@@ -3881,6 +3892,29 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         )
         .await?;
 
+    billing_wallet.create_index(
+        IndexModel::builder()
+            .keys(doc! {"stripe_enrollment.stripe_account_id": 1, "stripe_enrollment.last_verification_attempt": 1, "_id": 1})
+            .options(IndexOptions::builder()
+                .partial_filter_expression(doc! {"stripe_enrollment.stripe_account_id": {"$type": "string"}})
+                .build())
+            .build(),
+    ).await?;
+    billing_wallet
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"stripe_enrollment.plan_code": 1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(
+                            doc! {"stripe_enrollment.plan_code": {"$type": "string"}},
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+
     // ── billing_topup_sessions ──
     let billing_topup_sessions = db.collection::<Document>(BILLING_TOPUP_SESSIONS);
     billing_topup_sessions
@@ -3906,6 +3940,40 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         .create_index(
             IndexModel::builder()
                 .keys(doc! { "owner_id": 1, "created_at": -1 })
+                .build(),
+        )
+        .await?;
+
+    for field in [
+        "stripe_purchase.checkout_session_id",
+        "stripe_purchase.payment_intent_id",
+        "stripe_purchase.used_reversal_decision_ids",
+    ] {
+        billing_topup_sessions
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field: 1})
+                    .options(
+                        IndexOptions::builder()
+                            .unique(true)
+                            .partial_filter_expression(doc! {field: {"$type": "string"}})
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+    }
+    billing_topup_sessions
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"stripe_purchase.account_id": 1, "updated_at": 1, "_id": 1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(
+                            doc! {"stripe_purchase.account_id": {"$type": "string"}},
+                        )
+                        .build(),
+                )
                 .build(),
         )
         .await?;

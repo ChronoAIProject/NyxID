@@ -252,6 +252,21 @@ pub(crate) async fn create_bot_linked(
             },
         )
         .await?;
+    // A tracked request can also create an interactions-only bot. Only a NyxBot
+    // chat setup watch requires Gateway intents before the form is completed.
+    if adapter.platform_id() == "discord"
+        && let Some(claim) = link_claim
+        && db.collection::<bson::Document>(crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME)
+            .find_one(doc! {"user_id": actor_id, "kind": "channel_bot", "status": "pending", "platform":"discord",
+                "connect_link_id": &claim.link.id})
+            .projection(doc! {"_id": 1})
+            .await?.is_some()
+        && !super::nyxbot_gateway_source::message_content_enabled(
+            &claim.link.id, &identity.platform_bot_id, &effective_token
+        ).await.map_err(|_| AppError::ChannelPlatformError("Could not verify the Discord application's Message Content Intent. Try again.".into()))?
+    {
+        return Err(AppError::ValidationError(super::nyxbot_gateway_source::MESSAGE_CONTENT_SETUP.into()));
+    }
     let label = match label {
         Some(label) => label.to_string(),
         None => default_label(&identity).ok_or_else(label_error)?,

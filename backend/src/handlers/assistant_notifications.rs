@@ -4,6 +4,7 @@
 use axum::{
     Json,
     extract::{Query, State},
+    http::HeaderMap,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,15 @@ fn parse_rfc3339(value: &str, field: &str) -> AppResult<DateTime<Utc>> {
         .map_err(|_| AppError::BadRequest(format!("{field} must be an RFC 3339 timestamp")))
 }
 
+fn supports_agent_grants(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("x-nyxid-chat-capabilities")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim() == "agent-grants-v1")
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct ListParams {
     pub cursor: Option<String>,
@@ -55,6 +65,7 @@ pub struct ListParams {
 pub async fn list(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
     Query(params): Query<ListParams>,
 ) -> AppResult<Json<ListPage>> {
     let user_id = require_feed(&state, &auth).await?;
@@ -75,6 +86,7 @@ pub async fn list(
         &state,
         &user_id,
         &ListQuery {
+            include_agent_grants: supports_agent_grants(&headers),
             cursor: params.cursor,
             limit,
             unread_only: params.unread_only.unwrap_or(false),
@@ -87,9 +99,15 @@ pub async fn list(
     Ok(Json(page))
 }
 
-pub async fn summary(State(state): State<AppState>, auth: AuthUser) -> AppResult<Json<Summary>> {
+pub async fn summary(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: HeaderMap,
+) -> AppResult<Json<Summary>> {
     let user_id = require_feed(&state, &auth).await?;
-    Ok(Json(notifications::summary(&state.db, &user_id).await?))
+    Ok(Json(
+        notifications::summary(&state.db, &user_id, supports_agent_grants(&headers)).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,6 +140,7 @@ pub struct ReadResponse {
 pub async fn read(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
     Json(body): Json<ReadRequest>,
 ) -> AppResult<Json<ReadResponse>> {
     let user_id = require_feed(&state, &auth).await?;
@@ -170,6 +189,7 @@ pub async fn read(
             .ok_or_else(|| AppError::BadRequest("all requires before".into()))?;
         ReadScope::All {
             before: parse_rfc3339(before, "before")?,
+            include_agent_grants: supports_agent_grants(&headers),
         }
     };
     let audit_all = matches!(scope, ReadScope::All { .. });
@@ -249,6 +269,7 @@ pub async fn list_for_tool(state: &AppState, user_id: &str, args: &Value) -> App
         state,
         user_id,
         &ListQuery {
+            include_agent_grants: true,
             cursor: None,
             limit,
             unread_only,

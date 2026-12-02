@@ -259,6 +259,24 @@ it("forgets a memory note", async () => {
   });
 });
 
+it.each(["person", "admin", "member"])("shows guest approval refusals to the owner and org admins (%s)", async (role) => {
+  agent = agentRow({
+    owner_kind: role === "person" ? "person" : "org",
+    org_role: role === "person" ? null : role,
+    guest_approval_refusals: [{ service_id: "github-key", service_name: "GitHub", method: "POST", path_template: "/issues/{id}", reason: "writes_only", last_refused_at: at }],
+  });
+  renderSheet({ tab: "grants" });
+  await screen.findByRole("form", { name: "Access grants" });
+  if (role === "member") {
+    expect(screen.queryByText("Guest calls refused for approval")).toBeNull();
+  } else {
+    expect(screen.getByText("Guest calls refused for approval")).toBeVisible();
+    expect(screen.getByText("POST /issues/{id} · Writes only")).toBeVisible();
+    expect(screen.getByText(/add an auto-allow rule/)).toBeVisible();
+    expect(document.querySelector(`time[datetime="${at}"]`)).toBeTruthy();
+  }
+});
+
 it("replaces a specialist's grants with a dirty-gated save even when a granted node is offline", async () => {
   const { user } = renderSheet({ tab: "grants" });
   const sheet = await screen.findByRole("dialog", { name: "Agent details" });

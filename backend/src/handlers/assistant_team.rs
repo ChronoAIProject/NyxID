@@ -3748,12 +3748,24 @@ pub struct ChannelLinkResponse {
 
 #[derive(Serialize)]
 pub struct AgentResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    guest_approval_refusals: Vec<GuestApprovalRefusalResponse>,
     guest_readiness: Option<crate::services::assistant_service_execution::GuestReadiness>,
     #[serde(flatten)]
     summary: team::AgentSummary,
     activity: Vec<crate::services::assistant_activity::ThreadActivity>,
     pending_acknowledgements: usize,
     channels: Vec<ChannelLinkResponse>,
+}
+
+#[derive(Serialize)]
+struct GuestApprovalRefusalResponse {
+    service_id: String,
+    service_name: String,
+    method: String,
+    path_template: Option<String>,
+    reason: String,
+    last_refused_at: chrono::DateTime<Utc>,
 }
 
 async fn agent_responses(
@@ -3807,6 +3819,7 @@ async fn agent_responses(
             })
             .collect();
         responses.push(AgentResponse {
+            guest_approval_refusals: Vec::new(),
             guest_readiness: None,
             pending_acknowledgements: summary.pending_requests.len(),
             channels: linked,
@@ -4265,8 +4278,6 @@ pub async fn get_agent(
         .into_iter()
         .find(|row| row.summary.id == agent.id)
         .ok_or_else(|| AppError::NotFound("Agent not found".into()))?;
-    response.summary.can_govern &=
-        super::login_client_context::require_first_party_human(&auth).is_ok();
     let now = Utc::now();
     let threads = if response.summary.can_use {
         team::threads_for(&state.db, &owner, &agent, 100).await?
@@ -4287,6 +4298,28 @@ pub async fn get_agent(
                 "running": state.is_some(), "activity": activity})
         })
         .collect();
+    let human = super::login_client_context::require_first_party_human(&auth).is_ok();
+    response.summary.can_govern &= human;
+    if (response.summary.can_govern || (agent.user_id == owner && human))
+        && agent.destroyed_at.is_none()
+    {
+        response.guest_approval_refusals = agent
+            .guest_approval_refusals
+            .into_iter()
+            .filter(|(id, _)| {
+                agent.grants.service_ids.contains(id)
+                    || agent.grants.platform_service_ids.contains(id)
+            })
+            .map(|(service_id, row)| GuestApprovalRefusalResponse {
+                service_id,
+                service_name: row.service_name,
+                method: row.method,
+                path_template: row.path_template,
+                reason: row.reason,
+                last_refused_at: row.last_refused_at.to_chrono(),
+            })
+            .collect();
+    }
     let can_maintain = response.summary.can_maintain;
     let memory: Vec<MemoryNoteResponse> = agent
         .memory

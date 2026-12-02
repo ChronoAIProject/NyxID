@@ -80,21 +80,20 @@ fn official_base(slug: &str, base: &str) -> bool {
         return false;
     };
     let base = base.trim_end_matches('/');
-    if base == format!("{expected}/open-apis") {
-        return true;
-    }
+    let official = base == format!("{expected}/open-apis");
     #[cfg(test)]
-    if let Ok(url) = reqwest::Url::parse(base) {
-        return url.scheme() == "http"
-            && url.host_str() == Some("127.0.0.1")
-            && url.port().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && url.path() == "/open-apis";
-    }
-    false
+    let official = official
+        || reqwest::Url::parse(base).is_ok_and(|url| {
+            url.scheme() == "http"
+                && url.host_str() == Some("127.0.0.1")
+                && url.port().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.path() == "/open-apis"
+        });
+    official
 }
 
 pub(crate) fn trusted(catalog: Option<&DownstreamService>, endpoint: &McpToolEndpoint) -> bool {

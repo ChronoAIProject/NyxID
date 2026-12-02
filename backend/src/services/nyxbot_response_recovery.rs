@@ -1,4 +1,5 @@
 //! Durable provider responses. Reads never recreate or resubmit model/tool work.
+pub(crate) mod primary;
 pub(crate) mod storage;
 
 use crate::{
@@ -291,6 +292,11 @@ pub async fn finish(
     let mut terminal = doc! {"terminal": true};
     if event.as_ref().is_some_and(|e| e.turn_id.is_some()) && body.has_output() {
         terminal.insert("answer_delivery", "prepared");
+        if let Some(accepted) = event.as_ref().and_then(|e| e.accepted_answer.as_ref())
+            && accepted.answer.response_id == row.response_id
+        {
+            body.mark_primary(&accepted.answer)?;
+        }
     }
     let changed = db
         .collection::<GatewayResponse>(RESPONSES)
@@ -484,6 +490,14 @@ pub async fn observe_answer_output(
     row: &GatewayResponse,
     body: &Payload,
 ) -> AppResult<()> {
+    if let Some(frame) = body
+        .frames
+        .iter()
+        .find(|f| f["item"]["cmaeg_delivery"] == "primary_v1")
+    {
+        let item = frame["item"]["id"].as_str().ok_or_else(unavailable)?;
+        primary::schedule(db, &row.event_key, &row.response_id, item).await?;
+    }
     if row.answer_delivery.as_deref() == Some("prepared") && body.has_output() {
         db.collection::<Document>(RESPONSES)
             .update_one(
