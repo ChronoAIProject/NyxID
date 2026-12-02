@@ -1772,7 +1772,7 @@ async fn retained_skill_stop_fences_settlement_and_preserves_successor_resources
         });
         start.execution_enrollment = true;
         start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
-        let next = engine::begin_turn(&h.state.db, OWNER, start, &h.state.encryption_keys)
+        engine::begin_turn(&h.state.db, OWNER, start, &h.state.encryption_keys)
             .await
             .unwrap();
         if successor_retained {
