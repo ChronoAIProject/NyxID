@@ -472,13 +472,13 @@ async fn fixture_with_rollout(label: &str, enabled: bool) -> Fixture {
         .insert_one(test_user(&owner, UserType::Person))
         .await
         .unwrap();
-    if enabled {
+    {
         use crate::services::feature_flag_service::{self, FlagTarget, REMOTE_MACHINES_FLAG_KEY};
         feature_flag_service::set_platform_override(
             &db,
             REMOTE_MACHINES_FLAG_KEY,
             &FlagTarget::User(owner.clone()),
-            true,
+            enabled,
             &owner,
         )
         .await

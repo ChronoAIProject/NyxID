@@ -463,13 +463,116 @@ impl crate::services::assistant_nyxagent_runtime::OwnerTurnSettledHook for Owner
     }
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static OWNER_AFTER_TURN_FACTS: tokio::sync::mpsc::UnboundedSender<(String,String,Option<(String,String)>)>; }
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static OWNER_AFTER_TURN: tokio::sync::mpsc::UnboundedSender<(String, String, String)>; }
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static AFTER_TURN_ROUTING: tokio::sync::mpsc::UnboundedSender<(String,bool,Vec<(crate::models::assistant_conversation::ChannelOrigin,serde_json::Value)>)>; }
+
+#[cfg(test)]
+fn observe_after_turn_routing(
+    turn: &crate::models::assistant_conversation::ActiveTurn,
+    dedicated: bool,
+    destinations: Vec<crate::models::assistant_conversation::ChannelOrigin>,
+) {
+    if let Ok(witness) = AFTER_TURN_ROUTING.try_with(Clone::clone) {
+        let selected = destinations
+            .into_iter()
+            .map(|origin| {
+                let source = crate::services::channel_supplemental_delivery::ResultSource::capture(
+                    turn, &origin,
+                );
+                (
+                    origin,
+                    serde_json::to_value(source).expect("source metadata"),
+                )
+            })
+            .collect();
+        let _ = witness.send((turn.turn_id.clone(), dedicated, selected));
+    }
+}
+
 pub(crate) fn after_turn_boxed(
     state: AppState,
     row: AssistantConversation,
     text: String,
     error: Option<TurnError>,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-    Box::pin(async move { after_turn(&state, &row, &text, error.as_ref()).await })
+    Box::pin(async move {
+        if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {
+            if let Some(turn) = &row.active_turn {
+                run_pending_completion(&state, &row.user_id, &row.id, &turn.turn_id).await;
+            }
+            return;
+        }
+        after_turn(&state, &row, &text, error.as_ref()).await;
+    })
+}
+
+// The durable receipt supplies canonical output and only the routing view
+// captured by settlement. Retrying the hook uses existing per-source/turn
+// delivery identities; it never reopens provider or model execution.
+async fn run_pending_completion(state: &AppState, owner: &str, conversation: &str, turn: &str) {
+    use crate::services::assistant_completion_handoff as handoff;
+    let pending = match handoff::claim(&state.db, owner, conversation, turn).await {
+        Ok(Some(pending)) => pending,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(error_code = error.error_code(), "Post-turn claim deferred");
+            return;
+        }
+    };
+    #[cfg(test)]
+    crate::services::execution_permission_dispatch::proposals::resume_boundary(
+        &state.db,
+        &pending.row,
+        "after_completion_handoff_claim",
+    )
+    .await;
+    if !matches!(handoff::renew(&state.db, &pending).await, Ok(true)) {
+        return;
+    }
+    let error = handoff::canonical_error(&pending.message);
+    let work = after_turn(state, &pending.row, &pending.message.text, error.as_ref());
+    tokio::pin!(work);
+    let mut renewal = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(20),
+        Duration::from_secs(20),
+    );
+    loop {
+        tokio::select! {
+            biased;
+            _=renewal.tick()=> {
+                if !matches!(handoff::renew(&state.db,&pending).await,Ok(true)) {return;}
+            }
+            ()=&mut work=>break,
+        }
+    }
+    if let Err(error) = handoff::done(&state.db, &pending).await {
+        tracing::warn!(
+            error_code = error.error_code(),
+            "Post-turn receipt acknowledgement deferred"
+        );
+        if let Err(error) = handoff::defer(&state.db, &pending).await {
+            tracing::warn!(
+                error_code = error.error_code(),
+                "Post-turn claim deferral unavailable"
+            );
+        }
+    }
+}
+
+pub(crate) async fn recover_completion_handoffs(state: &AppState) -> AppResult<()> {
+    for (owner, conversation, turn) in
+        crate::services::assistant_completion_handoff::pending(&state.db).await?
+    {
+        run_pending_completion(state, &owner, &conversation, &turn).await;
+        crate::services::job_health::checkpoint(true);
+    }
+    Ok(())
 }
 
 /// Runs after a turn's reply is durable: report NyxBot-assigned specialist
@@ -481,6 +584,24 @@ pub(crate) async fn after_turn(
     text: &str,
     error: Option<&TurnError>,
 ) {
+    #[cfg(test)]
+    if let (Ok(witness), Some(turn)) = (
+        OWNER_AFTER_TURN.try_with(Clone::clone),
+        row.active_turn.as_ref(),
+    ) {
+        let _ = witness.send((row.id.clone(), turn.turn_id.clone(), text.to_owned()));
+    }
+    #[cfg(test)]
+    if let (Ok(witness), Some(turn)) = (
+        OWNER_AFTER_TURN_FACTS.try_with(Clone::clone),
+        row.active_turn.as_ref(),
+    ) {
+        let _ = witness.send((
+            row.id.clone(),
+            turn.turn_id.clone(),
+            error.map(|error| (error.code.to_owned(), error.stage.clone())),
+        ));
+    }
     if row.guest_model_setup {
         return;
     }
@@ -549,6 +670,8 @@ pub(crate) async fn after_turn(
         .and_then(|task| task.channel_source.as_ref())
         .is_some_and(|source| source.original_turn_id != turn.turn_id)
     {
+        #[cfg(test)]
+        observe_after_turn_routing(turn, true, Vec::new());
         // This settled continuation has its own fenced occurrence. Never send
         // it through a mutable home-thread target or the original stream claim.
         if crate::services::execution_permission_channel::deliveries::owns_result(row, turn) {
@@ -628,6 +751,17 @@ async fn deliver_settled_channel_result(
                 attachments: Vec::new(),
                 delegated: Vec::new(),
             });
+    #[cfg(test)]
+    {
+        // Observe the actual destinations consumed below, after reading the
+        // committed receipt, rather than an in-memory routing approximation.
+        let mut destinations = match &primary {
+            engine::PrimaryDestination::ChatUpdate { origins } => origins.clone(),
+            _ => Vec::new(),
+        };
+        destinations.extend(reply.post_turn_deliver_also.iter().cloned());
+        observe_after_turn_routing(turn, false, destinations);
+    }
     // Keep the answer destination in lockstep with the model note and image
     // delivery. Channel turns answer their admitted event; event turns wake
     // their bound chats (or the configured home chat).
@@ -4806,29 +4940,77 @@ fn spawn_orphan_turn_sweep(state: AppState) {
     });
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static ORPHAN_AFTER_TURN: tokio::sync::mpsc::UnboundedSender<String>; }
+
+#[cfg(test)]
+pub(crate) async fn sweep_orphans_for_test(state: &AppState) -> AppResult<()> {
+    sweep_orphan_turns(state).await
+}
+
 async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
-    for row in crate::services::assistant_nyxagent::sweep_orphaned_turn_rows(&state.db).await? {
-        let stopped = row
-            .active_turn
-            .as_ref()
-            .is_some_and(|turn| turn.stop_requested);
-        if stopped {
-            super::assistant_nyxagent::survivor::cancel(state, &row).await;
+    let result = crate::services::assistant_nyxagent::sweep_orphaned_turn_rows_with(
+        &state.db,
+        |settled| async move {
+            let row = settled.row;
+            let stopped = row
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.stop_requested);
+            if stopped {
+                super::assistant_nyxagent::survivor::cancel(state, &row).await;
+            }
+            if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {
+                // Cancellation uses the actual committed snapshot. Only its
+                // pending post-turn hook is delegated to the independent pass.
+                return;
+            }
+            #[cfg(test)]
+            let swept_id = row.id.clone();
+            after_turn_boxed(
+                state.clone(),
+                row,
+                settled.text,
+                settled.error.or_else(|| {
+                    Some(if stopped {
+                        TurnError::internal("cancelled", "stop")
+                    } else {
+                        TurnError::internal("turn_lost", "sweep")
+                    })
+                }),
+            )
+            .await;
+            #[cfg(test)]
+            if let Ok(witness) = ORPHAN_AFTER_TURN.try_with(Clone::clone) {
+                let _ = witness.send(swept_id);
+            }
+            crate::services::job_health::checkpoint(true);
+        },
+    )
+    .await;
+    // Ordinary rows have reached their hooks before the cursor advances.
+    // Retained receipts remain durable for the independent recovery worker.
+    result.map(|_| ())
+}
+
+// Receipt recovery has its own worker so scan failures and slow retained hooks
+// cannot hold the ordinary orphan scheduler or its post-commit hooks.
+fn spawn_completion_handoff_sweep(state: AppState) {
+    state.shutdown.clone().spawn_worker(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(SWEEP_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let Some(_work) = state.shutdown.tick(&mut interval).await else {
+                break;
+            };
+            if let Err(error) = recover_completion_handoffs(&state).await {
+                tracing::warn!(
+                    error_code = error.error_code(),
+                    "Retained handoff recovery deferred"
+                );
+            }
         }
-        after_turn_boxed(
-            state.clone(),
-            row,
-            String::new(),
-            Some(if stopped {
-                TurnError::internal("cancelled", "stop")
-            } else {
-                TurnError::internal("turn_lost", "sweep")
-            }),
-        )
-        .await;
-        crate::services::job_health::checkpoint(true);
-    }
-    Ok(())
+    });
 }
 
 /// Background task: resolve watches (bots created from setup links, finished
@@ -4837,6 +5019,7 @@ async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
 /// is destroyed automatically.
 pub fn spawn_sweeps(state: AppState) {
     spawn_orphan_turn_sweep(state.clone());
+    spawn_completion_handoff_sweep(state.clone());
     super::assistant_nyxagent::survivor::spawn(state.clone());
     crate::services::assistant_cma_reservation_recovery::spawn_worker(state.clone());
     crate::services::assistant_notification_service::spawn_worker(state.clone());

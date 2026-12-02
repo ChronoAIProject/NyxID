@@ -34,6 +34,7 @@ pub mod assistant_cma_reservation_recovery;
 pub mod assistant_cma_reservation_service;
 pub mod assistant_cma_sandbox_service;
 pub(crate) mod assistant_cma_slot_audit;
+pub(crate) mod assistant_completion_handoff;
 pub mod assistant_direct;
 pub mod assistant_engine_policy;
 pub mod assistant_engine_worker;

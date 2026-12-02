@@ -18,7 +18,6 @@ import {
   GroupedInput as Input,
   GroupedList,
   GroupedRow,
-  GroupedFooter,
   GroupedSaveBar,
   GroupedSelectTrigger as SelectTrigger,
 } from "@/components/ui/grouped-list";
@@ -99,12 +98,18 @@ function MachineSetupContent() {
   const guard = useGroupedDraftGuard();
   const search = useSearch({ strict: false }) as {
     setup?: string;
-    where?: "hosted";
+    where?: "hosted" | MachineChoices["where"];
   };
   const navigate = useNavigate();
   const remoteAdmission = useRemoteMachineAdmission();
+  const initialSelfHostedWhere: MachineChoices["where"] | undefined =
+    search.where === "this_computer" ||
+    search.where === "vm" ||
+    search.where === "docker"
+      ? search.where
+      : undefined;
   const [hostedSelected, setHosted] = useState(
-    search.where === "hosted" && !search.setup,
+    !search.setup && !initialSelfHostedWhere,
   );
   const hosted = hostedSelected && remoteAdmission;
   const [id, setId] = useState(search.setup);
@@ -115,19 +120,26 @@ function MachineSetupContent() {
   const [command, setCommand] = useState<string>();
   const [issuing, setIssuing] = useState(false);
   const [error, setError] = useState<string>();
+  const initialDefaults: MachineChoices = {
+    owner_id: null,
+    separation: "automatic",
+    legacy_warning_acknowledged: false,
+    name: "my-machine",
+    where: initialSelfHostedWhere ?? "this_computer",
+    capabilities: [],
+    grant_to: null,
+    automatic_updates: true,
+  };
+  const baseline = useRef<MachineChoices>(initialDefaults);
   const form = useAppForm<MachineChoices>({
     resolver: zodResolver(machineChoicesSchema),
-    defaultValues: {
-      owner_id: null,
-      separation: "automatic",
-      legacy_warning_acknowledged: false,
-      name: "my-machine",
-      where: "this_computer",
-      capabilities: [],
-      grant_to: null,
-      automatic_updates: true,
-    },
+    defaultValues: initialDefaults,
   });
+  useEffect(() => {
+    if (!remoteAdmission && form.formState.isDirty && hostedSelected) {
+      setHosted(false);
+    }
+  }, [remoteAdmission, form.formState.isDirty, hostedSelected]);
   const prefilled = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (
@@ -135,13 +147,15 @@ function MachineSetupContent() {
       prefilled.current !== setup.data.id
     ) {
       prefilled.current = setup.data.id;
-      form.reset({
+      const next: MachineChoices = {
         ...setup.data.choices,
         owner_id: setup.data.choices.owner_id ?? null,
         separation: setup.data.choices.separation ?? "automatic",
         legacy_warning_acknowledged: false,
         automatic_updates: setup.data.choices.automatic_updates ?? true,
-      });
+      };
+      baseline.current = next;
+      form.reset(next);
     }
   }, [setup.data, form]);
   useEffect(() => {
@@ -194,6 +208,7 @@ function MachineSetupContent() {
         ),
       );
       issued.token = "";
+      baseline.current = choices;
       form.reset(choices);
     } catch (cause) {
       setError(
@@ -225,11 +240,38 @@ function MachineSetupContent() {
           )
             return;
           setHosted(value === "hosted");
-          if (value !== "hosted")
-            form.setValue("where", value as MachineChoices["where"]);
+          if (value === "hosted") {
+            const resetBaseline: MachineChoices = {
+              ...baseline.current,
+              where: initialSelfHostedWhere ?? "this_computer",
+            };
+            baseline.current = resetBaseline;
+            form.reset(resetBaseline);
+            setError(undefined);
+          } else {
+            const wasDirty = form.formState.isDirty;
+            const nextBaseline: MachineChoices = {
+              ...baseline.current,
+              where: value as MachineChoices["where"],
+            };
+            baseline.current = nextBaseline;
+            form.reset(nextBaseline, {
+              keepDirtyValues: true,
+              keepDirty: wasDirty,
+              keepErrors: true,
+              keepTouched: true,
+            });
+          }
         }}
       >
         <TabsList aria-label={translateUi("Choose where the machine runs.")}>
+          {remoteAdmission && (
+            <TabsTrigger
+              value="hosted"
+              disabled={locked}
+              className="px-2 sm:px-3"
+            >{translateUi("Managed by NyxID")}</TabsTrigger>
+          )}
           <TabsTrigger
             value="this_computer"
             disabled={locked}
@@ -241,13 +283,6 @@ function MachineSetupContent() {
             disabled={locked}
             className="px-2 sm:px-3"
           >{translateUi("Docker")}</TabsTrigger>
-          {remoteAdmission && (
-            <TabsTrigger
-              value="hosted"
-              disabled={locked}
-              className="px-2 sm:px-3"
-            >{translateUi("Managed by NyxID")}</TabsTrigger>
-          )}
         </TabsList>
       </Tabs>
       <div className="space-y-1">
@@ -453,6 +488,7 @@ function MachineSetupContent() {
             </GroupedList>
             {!locked && (
               <GroupedDialogActions
+                inline
                 intent="create"
                 cancel={() => void navigate({ to: "/assistant/machines" })}
                 label={translateUi("machine setup")}
@@ -461,7 +497,7 @@ function MachineSetupContent() {
                 disabled={!capabilities.length || !form.watch("name")}
                 save={form.handleSubmit(submit)}
                 discard={() => {
-                  form.reset();
+                  form.reset(baseline.current);
                   setError(undefined);
                 }}
                 saveLabel={translateUi("Create my setup command")}
@@ -611,7 +647,10 @@ function MachinePairContent() {
         </div>
       ) : null}
       {details && !decision.data ? (
-        <GroupedSaveBar aria-label={translateUi("Pairing actions")}>
+        <GroupedSaveBar
+          aria-label={translateUi("Pairing actions")}
+          className="static z-auto bg-transparent px-0 pt-4 pb-0"
+        >
           <Button variant="ghost" disabled={decision.isPending} onClick={() => void navigate({ to: "/assistant/machines" })}>{translateUi("Cancel")}</Button>
           <Button
             variant="destructive"
@@ -656,10 +695,10 @@ function SetupSafety({ docker }: { readonly docker: boolean }) {
         </>
       }
     >
-      <GroupedRow title={translateUi("Review machine access")} />
-      <GroupedFooter>
-        <p className="text-warning">{translateUi(MACHINE_SAFETY)}</p>
-      </GroupedFooter>
+      <GroupedRow
+        title={translateUi("Review machine access")}
+        description={<span className="text-warning">{translateUi(MACHINE_SAFETY)}</span>}
+      />
     </GroupedList>
   );
 }

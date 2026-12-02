@@ -169,7 +169,7 @@ fn gap(request: &Request<'_>, reason: Gap) -> Decision {
     }
 }
 
-fn operation_covered(
+pub(crate) fn operation_covered(
     scope: &crate::models::agent_operation_scope::AgentOperationScope,
     request: &Request<'_>,
 ) -> bool {
