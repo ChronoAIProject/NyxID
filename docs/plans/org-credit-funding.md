@@ -305,6 +305,26 @@ Inside ONE majority+journaled MongoDB transaction:
 
 ### 5.3 Purchased Wallet Transfers (`source_kind: "wallet"`) — Local Pinned Lago Extension & NyxID Contract (`wallet-transfer-v1`)
 
+#### Stripe payment-review holds
+
+A source wallet with a non-empty `stripe_enrollment.reversal_holds` cannot send
+purchased credits. Manual and linked wallet-transfer admission returns 11308
+`WalletPaymentReview` before settlement assistance or any Lago request. The source
+prepare filter also requires `stripe_enrollment.reversal_holds.0` to be absent,
+so a hold applied after admission aborts the transaction without a transfer,
+wallet lock, pending debit, ledger entry or reserved link budget. Absent enrollment
+and an empty hold list both permit admission.
+
+Automatic linked funding treats a held donor wallet as having zero transferable
+purchased credits, without querying Lago, and can continue to a consented grant
+source. Grant transfers and grant reclaim do not move the held purchased value.
+The destination can receive credits while held: incoming funds do not release
+its hold or authorize spending. This preserves receipt of already-paid purchases
+and recovery of already-admitted transfers. Clearing the source hold permits a
+fresh attempt with the same request key; no transfer intent exists for a refused
+attempt. Already-admitted provider operations retain their idempotent recovery
+protocol. See [Stripe refund and dispute operations](../BILLING_OPERATIONS.md#resolve-a-stripe-refund-or-dispute).
+
 #### Why Upstream Lago v1.50.0 Public APIs Are Explicitly Prohibited
 Per pinned Lago API v1.50.0 source inspection (`docs/plans/org-credit-funding-provider-contract.md`, commit `32efd35931cca340050c2623d811b14e75d78de9`), NyxID **MUST NOT** implement purchased-wallet transfers via `POST /api/v1/wallet_transactions` (`voided_credits` + `granted_credits`):
 1. **Non-idempotent / double-debit & double-credit hazard:** `WalletTransaction` has no replay key and no unique `name` constraint. A local lease plus lookup-by-name cannot prevent an earlier timed-out HTTP request from committing after a recovery worker checks and retries.

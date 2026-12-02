@@ -74,10 +74,20 @@ impl Install {
 }
 
 async fn output(command: &mut Command) -> Output {
-    tokio::time::timeout(Duration::from_secs(20), command.output())
-        .await
-        .unwrap()
-        .unwrap()
+    // On Linux, a parallel test's fork can hold the freshly copied binary open
+    // for writing until its exec, so the spawn briefly fails with ETXTBSY.
+    for _ in 0..100 {
+        match tokio::time::timeout(Duration::from_secs(20), command.output())
+            .await
+            .unwrap()
+        {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            result => return result.unwrap(),
+        }
+    }
+    panic!("the copied binary stayed busy");
 }
 
 fn stderr(output: &Output) -> String {

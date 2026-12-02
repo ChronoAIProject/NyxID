@@ -890,6 +890,38 @@
       }
     }
   ],
+  "assistant_guest_approval_notifications": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "kind": "agent_update",
+      "source": {
+        "type": "agent_grants",
+        "id": "fixture-value",
+        "agent_id": "agent",
+        "refusal_service_id": "service"
+      },
+      "source_key": "fixture-value",
+      "coalesced": true,
+      "unread": true,
+      "count": 1,
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "updated_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "expires_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
   "assistant_invocation_turns": [
     {
       "_id": "fixture-value",

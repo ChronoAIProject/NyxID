@@ -34,6 +34,7 @@ mod startup_signal_tests;
 mod telemetry;
 mod telemetry_erasure_cli;
 mod turn_trace;
+mod unique_json;
 
 #[cfg(test)]
 mod test_utils;
@@ -2257,6 +2258,12 @@ async fn server_run(cli: Cli) {
         "Internal replica listener started"
     );
 
+    let _metrics = handlers::job_metrics::start(
+        std::env::var_os("METRICS_BIND_ADDR"),
+        shutdown_state.jobs.clone(),
+        shutdown_state.shutdown.clone(),
+    )
+    .await;
     let mut servers = shutdown_servers::Servers::new(
         shutdown_state.shutdown.clone(),
         listener,
@@ -3282,6 +3289,7 @@ mod tests {
                 balance_credits: None,
                 dedupe_key: None,
                 wallet_id: None,
+                stripe_payment: None,
                 created_at: chrono::Utc::now(),
             },
             old.billing_ledger().as_slice(),

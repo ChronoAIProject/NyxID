@@ -34,7 +34,24 @@ async fn fixture(
 }
 #[tokio::test]
 async fn gross_hold_debit_tax_postings_chain_and_refresh_rounding() {
+    gross_hold_debit_tax_postings(false).await;
+}
+
+#[tokio::test]
+async fn stripe_wallet_uses_identical_gross_gst_postings_and_pretax_export() {
+    gross_hold_debit_tax_postings(true).await;
+}
+
+async fn gross_hold_debit_tax_postings(stripe: bool) {
     let (db, owner, _, service) = fixture("tax_gross_settlement", false).await;
+    if stripe {
+        let current = wallet(&db, &owner).await;
+        db.collection::<bson::Document>(BILLING_WALLET).update_one(doc! {"owner_id": &owner}, doc! {"$set": {"stripe_enrollment": {
+            "stripe_account_id":"acct_fixture", "stripe_customer_id":"cus_fixture", "livemode":false,
+            "lago_wallet_id": current.lago_wallet_id, "lago_subscription_id": current.lago_subscription_id,
+            "plan_code":"fixture", "usage_verified_until": bson::DateTime::from_chrono(Utc::now() + Duration::minutes(5))
+        }}}).await.unwrap();
+    }
     let metered = service.open(&request(&owner, "tax-gross")).await.unwrap();
     assert_eq!(
         wallet(&db, &owner).await.reserved_credits,
@@ -47,6 +64,7 @@ async fn gross_hold_debit_tax_postings_chain_and_refresh_rounding() {
         .unwrap();
     let row = usage_row(&db, "tax-gross").await;
     let funding = row.funding.as_ref().unwrap();
+    assert!(funding.tax_accounting);
     assert_eq!(funding.wallet_funded, Some(Credits::from_whole(1)));
     assert_eq!(funding.wallet_tax_credits, Some("0.09".parse().unwrap()));
     assert_eq!(funding.wallet_charge_credits, Some("1.09".parse().unwrap()));

@@ -5505,11 +5505,22 @@ async fn execute_resolved_proxy_inner<'a>(
             &operation,
         );
 
-    crate::services::agent_operation_scope_service::check_guest_approval(
+    if let Err(error) = crate::services::agent_operation_scope_service::check_guest_approval(
         (operation_guest || channel_guest_sheets.is_some()) && channel_guest_skill.is_none(),
         &approval_outcome,
-    )
-    .inspect_err(|_| {
+    ) {
+        if !matches!(approval_outcome, approval_service::ApprovalOutcome::Denied) {
+            Box::pin(crate::services::guest_approval_refusal_service::record(
+                &state.db,
+                auth_user.assistant_chat.as_deref(),
+                resolved_user_service_id.as_deref(),
+                service_id,
+                &target.service.name,
+                &operation,
+                &approval_outcome,
+            ))
+            .await;
+        }
         if org_channel_guest {
             let reason = if matches!(approval_outcome, approval_service::ApprovalOutcome::Denied) {
                 GuestServiceFailure::ApprovalDenied
@@ -5518,7 +5529,8 @@ async fn execute_resolved_proxy_inner<'a>(
             };
             reason.record(Stage::Proxy, Some(403));
         }
-    })?;
+        return Err(error);
+    }
     if scheduled_api_key_id.is_some()
         && matches!(&approval_outcome,approval_service::ApprovalOutcome::NeedsApproval(pending) if pending.resolution.fresh_decision)
     {

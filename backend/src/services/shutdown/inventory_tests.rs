@@ -535,6 +535,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Work (a): finite managed-provider setup progress and terminal result, not an idle subscription.",
     ),
     (
+        "handlers/job_metrics.rs",
+        "start",
+        "tokio::spawn",
+        1,
+        "Server owns an AbortOnDropHandle. The metrics listener reads memory during drain and closes on the runtime stop token. Scrapes hold no execution or cleanup work.",
+    ),
+    (
         "handlers/llm_gateway.rs",
         "build_filtered_response",
         "body_stream",

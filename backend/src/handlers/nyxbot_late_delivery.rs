@@ -1,6 +1,7 @@
 //! Channel answers outlive their provider HTTP stream. The event owns a durable
-//! barrier, while answer text stays exclusively in the ordinary assistant history.
+//! barrier and negotiated Gateway replay retains the committed answer.
 use super::*;
+use crate::services::nyxbot_response_recovery::primary;
 use crate::{
     models::{
         assistant_conversation::AssistantConversation,
@@ -307,19 +308,20 @@ fn provider_stream_inner(
                 {
                     guard.disarm();
                     for frame in message_frames(&response_id, None) { yield frame; }
-                } else if direct_delivery || claim_stream(&state, &event_key, status, hosted_reply.as_ref()).await.unwrap_or(false) {
-                    guard.disarm();
-                    if !direct_delivery
-                        && let Ok(Some(event)) = state.db.collection::<NyxbotEvent>(EVENTS).find_one(doc! {"_id":&event_key}).await
-                    {
-                        if let Some(turn) = &event.turn_id {
-                            crate::turn_trace::milestone(turn, crate::turn_trace::Stage::Channel, None, Some(crate::turn_trace::Outcome::Streamed));
+                } else {
+                    let source = if direct_delivery { None } else {
+                        match state.db.collection::<NyxbotEvent>(EVENTS).find_one(doc! {"_id":&event_key}).await {
+                            Ok(Some(event)) => Some(event),
+                            _ => { for frame in message_frames(&response_id,None) { yield frame; } return; }
                         }
-                        audit(&state, &event.user_id, "nyxbot_channel_answer_delivery", json!({"event_id":event.id,
-                            "conversation_id":event.conversation_id,"turn_id":event.turn_id,"transport":"gateway",
-                            "outcome":"streamed","reason":"platform_delivery_unconfirmed"})).await;
+                    };
+                    let primary = source.as_ref().filter(|event| event.accepted_answer.is_some() && outcome.is_ok());
+                    if primary.is_none() && !direct_delivery
+                        && !claim_stream(&state, &event_key, status, hosted_reply.as_ref()).await.unwrap_or(false) {
+                        for frame in message_frames(&response_id, None) { yield frame; }
+                        return;
                     }
-                    let frames = match outcome {
+                    let mut frames = match outcome {
                         Ok(text) => {
                             let text = if hosted_reply.is_some() {
                                 bounded_reply(&text)
@@ -339,6 +341,26 @@ fn provider_stream_inner(
                             "id": &response_id, "status": "failed",
                             "error": {"code": identifier(error.code), "message": "NyxBot could not finish this turn."}}})],
                     };
+                    if let Some(event) = primary {
+                        if frames.iter().any(|f| f["type"] == "response.output_item.done") {
+                            if created_primary(&state, event, &response_id, &mut frames).await.is_err() {
+                                for frame in message_frames(&response_id,None) { yield frame; }
+                                return;
+                            }
+                        } else if !claim_stream(&state, &event_key, status, hosted_reply.as_ref()).await.unwrap_or(false) {
+                            for frame in message_frames(&response_id,None) { yield frame; }
+                            return;
+                        }
+                    }
+                    guard.disarm();
+                    if let Some(event) = &source {
+                        if let Some(turn) = &event.turn_id {
+                            crate::turn_trace::milestone(turn, crate::turn_trace::Stage::Channel, None, Some(crate::turn_trace::Outcome::Streamed));
+                        }
+                        audit(&state, &event.user_id, "nyxbot_channel_answer_delivery", json!({"event_id":event.id,
+                            "conversation_id":event.conversation_id,"turn_id":event.turn_id,"transport":"gateway",
+                            "outcome":"streamed","reason":"platform_delivery_unconfirmed"})).await;
+                    }
                     // The durable worker still owns the direct custom chat send.
                     if direct_delivery {
                         let wake_state = state.clone();
@@ -355,13 +377,6 @@ fn provider_stream_inner(
                         }
                         yield frame;
                     }
-                } else {
-                    // The deadline/sweeper won: the final answer belongs to the
-                    // asynchronous path, never to both writers.
-                    let _ = delivery::detach(&state.db, &event_key).await;
-                    guard.disarm();
-                    for frame in message_frames(&response_id, None) { yield frame; }
-                    process(&state, &event_key).await;
                 }
             }
             Err(_) => {
@@ -373,6 +388,35 @@ fn provider_stream_inner(
             }
         }
     })
+}
+
+async fn created_primary(
+    state: &AppState,
+    event: &NyxbotEvent,
+    id: &str,
+    frames: &mut Vec<Value>,
+) -> AppResult<()> {
+    let Some(accepted) = &event.accepted_answer else {
+        return Ok(());
+    };
+    if accepted.answer.response_id != id {
+        return Err(preparation::lost());
+    }
+    let channel = load_channel(state, &event.user_id, &event.channel_id).await?;
+    let text = frames[0]["item"]["content"][0]["text"]
+        .as_str()
+        .ok_or_else(preparation::lost)?;
+    let body = primary::committed(
+        &state.db,
+        &state.encryption_keys,
+        &channel,
+        event,
+        accepted,
+        primary::Commit::Live(text),
+    )
+    .await?;
+    *frames = body.frames.into_iter().skip(1).collect();
+    Ok(())
 }
 
 async fn may_detach(state: &AppState, event_key: &str) -> AppResult<bool> {
@@ -396,6 +440,7 @@ async fn may_detach(state: &AppState, event_key: &str) -> AppResult<bool> {
 /// change stream or the team wake-up sweep. Old events have no delivery version
 /// and are deliberately never picked up (old stream writers cannot claim it).
 pub(crate) fn spawn_sweep(state: AppState) {
+    crate::services::accepted_answer_receipt::spawn_sweep(state.clone());
     state.shutdown.clone().spawn_worker(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1184,8 +1229,7 @@ pub(super) async fn dispatch_occurrence(
     event: &NyxbotEvent,
     d: &ChannelTurnDelivery,
     channel: &NyxbotChannel,
-    conversation: &AssistantConversation,
-    text: &str,
+    message: &Value,
     deadline: chrono::DateTime<Utc>,
 ) -> AppResult<crate::models::gateway_reply::Reply> {
     use crate::models::gateway_reply::{Observation, Outcome, Reply};
@@ -1202,24 +1246,6 @@ pub(super) async fn dispatch_occurrence(
     );
     let result: AppResult<crate::models::gateway_reply::Reply> =
         crate::turn_trace::scope(operation.context(), async {
-            if d.origin.thread.is_some() && d.transport == "direct" {
-                thread_follow::send(
-                    state,
-                    &event.user_id,
-                    &d.origin,
-                    &conversation.id,
-                    text,
-                    None,
-                )
-                .await?;
-                return Ok(classified(Outcome::Confirmed));
-            }
-            if d.transport == "direct" {
-                // Route-key auth rechecks the current route; an expired callback token
-                // never extends the sender's authority. The exact inbound preserves topics.
-                direct_reply(state, channel, &event.event_id, text, None).await?;
-                return Ok(classified(Outcome::Confirmed));
-            }
             let Some(key) = decrypt_agent_key(state, channel).await? else {
                 return Ok(classified(Outcome::Rejected));
             };
@@ -1238,13 +1264,23 @@ pub(super) async fn dispatch_occurrence(
                 )
                 .map_err(|_| AppError::Internal("Channel target unavailable".into()))?;
                 (
-                    Zeroizing::new(format!("/reply-targets/{}/messages", urlencode(&reference))),
-                    Some(event.id.as_str()),
+                    Zeroizing::new(format!(
+                        "/reply-targets/{}/{}",
+                        urlencode(&reference),
+                        if event.accepted_answer.is_some() {
+                            "accepted-answer"
+                        } else {
+                            "messages"
+                        }
+                    )),
+                    event.accepted_answer.is_none().then_some(event.id.as_str()),
                 )
             } else {
                 // Compatibility with gateways predating reply targets: the original
                 // short-lived event is safe once, but never replaced by a newer event.
-                if event.created_at + ChronoDuration::minutes(29) <= Utc::now() {
+                if event.accepted_answer.is_some()
+                    || event.created_at + ChronoDuration::minutes(29) <= Utc::now()
+                {
                     return Ok(classified(Outcome::Rejected));
                 }
                 let reference = event_reference(state, event).await?;
@@ -1253,15 +1289,12 @@ pub(super) async fn dispatch_occurrence(
                     None,
                 )
             };
-            let mut message = json!({"text": text});
-            if d.origin.thread.is_some() {
-                message["thread_reply"] = json!(true);
-            }
+
             crate::services::nyxbot_gateway_service::reply_call(
                 state,
                 &path,
                 &key,
-                &message,
+                message,
                 idempotency,
                 d.target_ciphertext.is_some(),
                 deadline,

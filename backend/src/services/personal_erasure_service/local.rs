@@ -242,6 +242,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner},
         ),
         (
+            m::guest_approval_refusal::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
+        (
             m::assistant_notification::COLLECTION_NAME,
             doc! {"user_id":owner},
         ),

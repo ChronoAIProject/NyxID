@@ -1625,6 +1625,7 @@ async fn execution_proposal_personal_policy_coverage_never_satisfies_an_org_or_o
         ApprovalOutcome::NeedsApproval(PendingApproval {
             options: Default::default(),
             resolution: ApprovalResolution {
+                global_mode: None,
                 fresh_decision: false,
                 org_config: None,
                 connection_id: None,
