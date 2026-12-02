@@ -399,6 +399,7 @@ pub(crate) mod channel_source_result;
 pub(crate) mod channel_turn_context;
 pub mod channel_turn_delivery;
 pub mod collaboration_group_service;
+pub mod guest_approval_refusal_service;
 pub mod provider_link_service;
 pub mod retired_service_service;
 pub mod service_history;
@@ -629,6 +630,7 @@ pub mod assistant_feedback_thread;
 #[cfg(test)]
 mod shared_agent_tests;
 
+pub(crate) mod accepted_answer_receipt;
 pub(crate) mod nyxbot_admission_service;
 pub(crate) mod nyxbot_event_record;
 pub(crate) mod nyxbot_gateway_source;

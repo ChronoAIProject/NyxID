@@ -48,6 +48,27 @@ and increments happen in the source transaction. Run and card rows use UUID v5
 identities derived from the source identity, so recovery cannot duplicate them.
 Pause rows reuse the scheduler's pause notice identity.
 
+A specialist guest call stopped by the connection owner's approval policy produces
+an `agent_update` with reason `guest_approval_required` and source type
+`agent_grants`. Its link opens Grants. The specialist owner, or each current
+admin of its active organization, receives the update if their notification
+flag is enabled. List, summary and push preparation recheck the agent, service
+grant and current owner or admin access. Refusals share a ten-minute notification
+window per agent and service. Grants shows the latest refusal even during that
+window or when the feed is disabled.
+
+Clients that understand this source send `X-NyxID-Chat-Capabilities: agent-grants-v1`
+on list, summary and mark-all requests. Without that token, the server excludes
+Grants rows before pagination, unread counts and bulk read updates. A push tap
+can still acknowledge its exact notification id. Push uses the existing
+`agent_update` kind and agent details link.
+
+The signal on the agent holds the service name, method, declared path template,
+policy reason and timestamps. An operation without a matching declared route
+displays “Unlisted route”. Feed rows use `assistant_guest_approval_notifications`
+with the existing read, coalescing, push and 30-day retention rules. Older
+replicas ignore this collection and the additive agent field during rollout.
+
 ## Stored data and retention
 
 `assistant_notifications` stores UUID string ids, the audience, kind, source
@@ -56,7 +77,7 @@ state and push state. It stores no message body, title, summary, preview, device
 token or credential. Date fields use BSON dates, including optional dates.
 
 `source.type` is closed to `conversation`, `group`, `channel_chat`,
-`collaboration_group` and `trigger`. `source.id` identifies the visible source.
+`collaboration_group`, `trigger` and `agent_grants`. `source.id` identifies the visible source.
 A personal channel chat uses its assistant conversation id, with a separate
 `channel_id` for the NyxBot channel connection and `thread_id` for its provider
 chat. Organization channel sources use that public provider chat's thread id.

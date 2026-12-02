@@ -28,7 +28,11 @@ function answerLabel(answer: NonNullable<ChannelBotHealth["answer_delivery"]>): 
   switch (answer.state) {
     case "prepared": return translateUi("Answer prepared");
     case "confirmed": return translateUi("Delivery confirmed");
-    case "rejected": return translateUi("Delivery rejected");
+    case "partial": return translateUi("Partially delivered");
+    case "rejected":
+      if (answer.reason === "refused_before_dispatch") return translateUi("Refused before sending");
+      if (answer.reason === "platform_refused") return translateUi("Refused by the platform");
+      return translateUi("Delivery rejected");
     case "unconfirmed":
       switch (answer.reason) {
         case "gateway_does_not_confirm": return translateUi("Delivery not confirmed by the gateway");
@@ -83,7 +87,7 @@ export function ChannelBotHealthCard({ botId }: { readonly botId: string }) {
   const outbound = errorLine(d.last_outbound_error);
   const webhook = errorLine(d.last_webhook_error);
   const answer = data.answer_delivery;
-  const answerNeedsAttention = answer?.state === "rejected" || (
+  const answerNeedsAttention = answer?.state === "rejected" || answer?.state === "partial" || (
     answer?.state === "unconfirmed"
     && !["gateway_does_not_confirm", "delivery_sending", "gateway_receipt_pending"].includes(answer.reason)
   );
@@ -134,6 +138,7 @@ export function ChannelBotHealthCard({ botId }: { readonly botId: string }) {
         <Row label={translateUi("Intake evidence")} value={`${data.discord_intake.state}${data.discord_intake.code ? ` (${data.discord_intake.code})` : ""}`} />
         <Row label={translateUi("Last confirmed inbound")} value={when(data.discord_intake.last_inbound_at)} />
         {data.discord_intake.handed_over_at && <Row label={translateUi("Handed over")} value={when(data.discord_intake.handed_over_at)} />}
+        {data.discord_intake.last_connection_failure && <Row label={translateUi("Last Discord connection failure")} value={`${when(data.discord_intake.last_connection_failure.at)} (${data.discord_intake.last_connection_failure.code})`} />}
         {data.discord_intake.block_reason && <Row label={translateUi("Intake blocked by")} value={data.discord_intake.block_reason} />}
       </>}
       <Row

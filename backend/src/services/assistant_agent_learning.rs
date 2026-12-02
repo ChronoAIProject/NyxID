@@ -1667,6 +1667,7 @@ pub(crate) mod tests {
             model: "test".into(),
             owner_model_route: None,
             guest_model_notices: Default::default(),
+            guest_approval_refusals: Default::default(),
             access_mode_override: None,
             home_conversation_id: None,
             memory: Vec::new(),

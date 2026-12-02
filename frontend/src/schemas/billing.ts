@@ -1,3 +1,4 @@
+import { billingSections } from "@/lib/billing-sections";
 import { creditsSchema } from "./credits";
 import { BILLING_METRICS } from "./billing-metrics";
 import { z } from "zod";
@@ -17,6 +18,7 @@ const billingServiceKeySchema = z.string().trim().min(1).max(200);
 
 export const billingSearchSchema = z.object({
   ownerId: z.string().uuid().optional().catch(undefined),
+  section: z.unknown().transform(value => billingSections.normalize(value)).optional(),
   tab: z.enum(["billing", "usage"]).optional().catch(undefined),
   period: z.enum(BILLING_USAGE_PERIODS).optional().catch(undefined),
   /** Legacy single-service filter; `services` wins when both are present. */
@@ -43,6 +45,7 @@ export function normalizeBillingSearch(search: Record<string, unknown>) {
   const parsed = billingSearchSchema.parse(search);
   return {
     tab: parsed.tab ?? "billing",
+    section: parsed.section,
     period: parsed.period ?? "30d",
     services:
       parsed.services ??
@@ -194,6 +197,14 @@ export const billingWalletResponseSchema = z.object({
   created_at: z.string().min(1),
   updated_at: z.string().min(1),
   created: z.boolean(),
+  stripe_funded: z.boolean().optional(),
+  stripe_purchase_offer: z
+    .object({
+      unit_amount_minor: z.number().int().positive(),
+      minimum_credits: z.number().int().positive(),
+      maximum_credits: z.number().int().positive(),
+    })
+    .optional(),
 });
 
 export const provisionBillingWalletRequestSchema = z.object({
@@ -246,7 +257,33 @@ export const topUpHistoryEntrySchema = z.object({
   id: z.string().min(1),
   created_at: z.string().min(1),
   amount_credits: z.number().int(),
-  status: z.enum(["paid", "pending", "expired", "failed", "voided"]),
+  status: z.enum([
+    "paid",
+    "pending",
+    "expired",
+    "failed",
+    "voided",
+    "paid_credits_pending",
+    "credits_available",
+    "reversal_review",
+    "payment_reversed",
+  ]),
+  stripe: z
+    .object({
+      currency: z.literal("usd"),
+      subtotal_minor: z.number().int().positive(),
+      total_minor: z.number().int().positive().nullable(),
+      document_available: z.boolean(),
+      refunded_minor: z.number().int().nonnegative().optional(),
+      reversals: z
+        .array(
+          z.object({
+            returned_credits: z.number().int().nonnegative(),
+          }),
+        )
+        .optional(),
+    })
+    .optional(),
   invoice_number: z.string().nullable().optional(),
   lago_invoice_id: z.string().nullable().optional(),
   checkout_url: z.string().nullable().optional(),

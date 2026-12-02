@@ -285,6 +285,7 @@ pub async fn expire_purchased_credits(
                             { "active_topup_expiry": null },
                         ],
                         "pending_topup_expiry_credits": { "$in": [0_i64, null] },
+                        "stripe_enrollment.reversal_holds.0": { "$exists": false },
                         "active_wallet_transfer": null,
                         "pending_transfer_out_credits": { "$in": [0_i64, null] },
                         // Recompute if a concurrent request changed protected funds.
@@ -1013,6 +1014,17 @@ pub(super) fn purchased_remaining(
     wallet_balance: Credits,
     protected_credits: Credits,
 ) -> AppResult<Vec<ExpiringPurchase>> {
+    let mut reversed = HashMap::<String, Credits>::new();
+    for transaction in &transactions {
+        if transaction.status == "settled"
+            && transaction.transaction_type == "outbound"
+            && transaction.transaction_status == "voided"
+            && let Some(id) = &transaction.reversed_purchase_transaction_id
+        {
+            let amount = reversed.entry(id.clone()).or_default();
+            *amount = amount.checked_add(transaction.credit_amount)?;
+        }
+    }
     let mut purchased: Vec<LagoWalletTransaction> = transactions
         .into_iter()
         .filter(is_settled_purchase)
@@ -1023,10 +1035,6 @@ pub(super) fn purchased_remaining(
             .cmp(&right.settled_at.unwrap_or(right.created_at))
             .then_with(|| left.id.cmp(&right.id))
     });
-    let total = purchased
-        .iter()
-        .map(|transaction| transaction.credit_amount)
-        .try_fold(Credits::ZERO, Credits::checked_add)?;
     let traceable = purchased
         .iter()
         .all(|transaction| transaction.remaining_credit.is_some());
@@ -1041,15 +1049,33 @@ pub(super) fn purchased_remaining(
             })
             .collect::<Vec<_>>()
     } else {
+        let nominal = purchased
+            .iter()
+            .map(|transaction| {
+                let adjustment = reversed.remove(&transaction.id).unwrap_or_default();
+                if adjustment < Credits::ZERO || adjustment > transaction.credit_amount {
+                    return Err(crate::errors::AppError::BillingProviderUnavailable(
+                        "Invalid Lago purchase reversal history".into(),
+                    ));
+                }
+                Ok(transaction.credit_amount.checked_sub(adjustment)?)
+            })
+            .collect::<AppResult<Vec<_>>>()?;
+        if !reversed.is_empty() {
+            return Err(crate::errors::AppError::BillingProviderUnavailable(
+                "Lago reversal history references an unknown purchase".into(),
+            ));
+        }
+        let total = Credits::checked_sum(nominal.iter().copied())?;
         let mut consumed = total
             .checked_sub(wallet_balance.max(Credits::ZERO))?
             .max(Credits::ZERO);
-        purchased
-            .iter()
-            .map(|transaction| {
-                let spent = consumed.min(transaction.credit_amount);
+        nominal
+            .into_iter()
+            .map(|amount| {
+                let spent = consumed.min(amount);
                 consumed = consumed.checked_sub(spent)?;
-                transaction.credit_amount.checked_sub(spent)
+                amount.checked_sub(spent)
             })
             .collect::<Result<Vec<_>, _>>()?
     };
@@ -1252,6 +1278,7 @@ mod tests {
             credit_amount: crate::models::credits::Credits::from_micros(credits),
             remaining_credit: remaining.map(crate::models::credits::Credits::from_micros),
             name: None,
+            reversed_purchase_transaction_id: None,
             settled_at: Some(settled_at),
             created_at: settled_at,
         }
@@ -1273,6 +1300,42 @@ mod tests {
         assert_eq!(result[0].remaining, Credits::from_micros(2_000_000));
         assert_eq!(result[1].remaining, Credits::from_micros(5_000_000));
     }
+    #[test]
+    fn stripe_lot_reversal_and_traceable_transfer_remainder_are_not_double_counted() {
+        let first = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        let second = first + Duration::days(30);
+        // 100 external credits, 20 refunded and 30 transferred leave 50.
+        // On a traceable provider its remainder already includes both debits.
+        let mut reversal = transaction("refund", 20_000_000, None, second);
+        reversal.transaction_type = "outbound".into();
+        reversal.transaction_status = "voided".into();
+        reversal.reversed_purchase_transaction_id = Some("stripe-lot".into());
+        let mut purchase = transaction("stripe-lot", 100_000_000, Some(50_000_000), first);
+        purchase.name = Some("NyxID external credit purchase".into());
+        let remaining = purchased_remaining(
+            vec![purchase, reversal.clone()],
+            Credits::ZERO,
+            Credits::from_whole(10),
+        )
+        .unwrap();
+        assert_eq!(remaining[0].remaining, Credits::from_whole(40));
+        assert_eq!(remaining[0].settled_at, first);
+        // Nontraceable FIFO subtracts the explicit refund from its source lot
+        // before attributing ordinary use, protecting the newer purchased lot.
+        let remaining = purchased_remaining(
+            vec![
+                transaction("stripe-lot", 100_000_000, None, first),
+                transaction("new-lot", 100_000_000, None, second),
+                reversal,
+            ],
+            Credits::from_whole(130),
+            Credits::from_whole(10),
+        )
+        .unwrap();
+        assert_eq!(remaining[0].remaining, Credits::from_whole(20));
+        assert_eq!(remaining[1].remaining, Credits::from_whole(100));
+    }
+
     #[test]
     fn legacy_wallet_balance_is_allocated_fifo() {
         let first = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
@@ -1839,6 +1902,7 @@ mod tests {
             .insert_one(BillingWallet {
                 snapshot_generation: 0,
                 tax_generation: 0,
+                stripe_enrollment: None,
                 tax_guard_token: None,
                 id: "wallet-1".to_string(),
                 owner_id: "owner-1".to_string(),
@@ -1870,6 +1934,7 @@ mod tests {
                 owner_id: "owner-1".to_string(),
                 idempotency_key: "topup-key-1".to_string(),
                 amount_credits: 5,
+                stripe_purchase: None,
                 lago_wallet_id: "lago-wallet-1".to_string(),
                 lago_wallet_transaction_id: Some("purchase-1".to_string()),
                 lago_invoice_id: Some("invoice-1".to_string()),
@@ -1980,6 +2045,7 @@ mod tests {
             .insert_one(BillingWallet {
                 snapshot_generation: 0,
                 tax_generation: 0,
+                stripe_enrollment: None,
                 tax_guard_token: None,
                 id: "wallet-recover".to_string(),
                 owner_id: "owner-recover".to_string(),
@@ -2057,6 +2123,7 @@ mod tests {
             .insert_one(BillingWallet {
                 snapshot_generation: 0,
                 tax_generation: 0,
+                stripe_enrollment: None,
                 tax_guard_token: None,
                 id: "wallet-race".to_string(),
                 owner_id: "owner-race".to_string(),

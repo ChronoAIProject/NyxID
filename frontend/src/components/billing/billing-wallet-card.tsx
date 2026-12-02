@@ -1,3 +1,4 @@
+import { BILLING_FIELD_LABELS } from "@/lib/billing-sections";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
@@ -115,7 +116,9 @@ export function BillingWalletActions({
   return (
     <AddCreditsDialog
       fundingOrgId={fundingOrgId}
+      offer={wallet.stripe_purchase_offer}
       billingReady={billingReady}
+      purchaseAvailable={!wallet.stripe_funded || !!wallet.stripe_purchase_offer}
       pending={topUpPending}
       onTopUp={onTopUp}
       open={topUpOpen}
@@ -145,12 +148,12 @@ export function BillingWalletBreakdown({
       <p className="type-secondary text-muted-foreground">{translateUi("Not all of your balance is spendable at any moment — requests in flight hold credits until they finish.")}</p>
       <div className="mt-3 space-y-1.5">
         <BreakdownRow
-          label={translateUi("Balance")}
+          label={translateUi(BILLING_FIELD_LABELS.purchasedCredits)}
           hint={translateUi("Last provider-synced balance")}
           value={formatCredits(wallet.balance ?? wallet.balance_credits)}
         />
         <BreakdownRow
-          label={translateUi("Reserved")}
+          label={translateUi(BILLING_FIELD_LABELS.reserved)}
           hint={translateUi("Held for requests in flight")}
           value={formatCredits(wallet.reserved ?? wallet.reserved_credits)}
         />
@@ -199,6 +202,8 @@ export function BillingWalletBreakdown({
 
 function AddCreditsDialog({
   fundingOrgId,
+  offer,
+  purchaseAvailable,
   billingReady,
   pending,
   onTopUp,
@@ -206,6 +211,8 @@ function AddCreditsDialog({
   onOpenChange,
 }: {
   readonly fundingOrgId?: string;
+  readonly offer?: BillingWalletResponse["stripe_purchase_offer"];
+  readonly purchaseAvailable: boolean;
   readonly billingReady: boolean;
   readonly pending: boolean;
   readonly onTopUp: (amountCredits: number) => Promise<void>;
@@ -225,7 +232,7 @@ function AddCreditsDialog({
     <Button variant="primary" disabled={!billingReady || pending}>
       <ButtonIcon variant="primary">
         <Plus className="h-3 w-3" />
-      </ButtonIcon>{translateUi("Add credits")}</Button>
+      </ButtonIcon>{translateUi(BILLING_FIELD_LABELS.addCredits)}</Button>
   );
 
   if (!billingReady) {
@@ -255,6 +262,8 @@ function AddCreditsDialog({
         {fundingOrgId && mode === "transfer" && <TransferForm orgId={fundingOrgId} onClose={() => setOpen(false)} />}
         {fundingOrgId && mode === "link" && <FundingLinkPanel orgId={fundingOrgId} />}
         {mode === "buy" && <AddCreditsForm
+          offer={offer}
+          purchaseAvailable={purchaseAvailable}
           pending={pending}
           onTopUp={onTopUp}
           onCancel={() => setOpen(false)}
@@ -267,6 +276,8 @@ function AddCreditsDialog({
 // DialogContent mounts the form on each opening, including controlled opens.
 // Submission failures keep it mounted so the amount stays editable.
 function AddCreditsForm({
+  offer,
+  purchaseAvailable,
   pending,
   onTopUp,
   onCancel,
@@ -274,16 +285,25 @@ function AddCreditsForm({
   readonly pending: boolean;
   readonly onTopUp: (amountCredits: number) => Promise<void>;
   readonly onCancel: () => void;
+  readonly purchaseAvailable: boolean;
+  readonly offer?: BillingWalletResponse["stripe_purchase_offer"];
 }) {
   useUiTranslation();
-  const [credits, setCredits] = useState(String(DEFAULT_TOP_UP_CREDITS));
+  const minimum = Math.max(MIN_TOP_UP_CREDITS, offer?.minimum_credits ?? MIN_TOP_UP_CREDITS);
+  const maximum = Math.min(MAX_TOP_UP_CREDITS, offer?.maximum_credits ?? MAX_TOP_UP_CREDITS);
+  const unitMinor = offer?.unit_amount_minor ?? 100;
+  const quantityForBudget = (usd: number) => Math.floor((usd * 100) / unitMinor);
+  const initial = Math.min(maximum, Math.max(minimum, quantityForBudget(DEFAULT_TOP_UP_CREDITS)));
+  const [credits, setCredits] = useState(String(initial));
   const amount = Number(credits);
-  const amountValid = topUpAmountSchema.safeParse(amount).success;
+  const amountValid = topUpAmountSchema.safeParse(amount).success && amount >= minimum && amount <= maximum;
   return (
     <>
       <DialogHeader>
         <DialogTitle>{translateUi("Add credits")}</DialogTitle>
-        <DialogDescription>{translateUi("1 credit = 1 USD. Minimum purchase: {{minimum}} credits. Purchased credits expire one year after payment.", { minimum: formatNumber(MIN_TOP_UP_CREDITS) })}</DialogDescription>
+        <DialogDescription>{offer
+          ? translateUi("Minimum purchase: {{minimum}} credits. Top-ups are untaxed prepayments. GST is charged when credits are used. Purchased credits expire one year after payment.", { minimum: formatNumber(minimum) })
+          : translateUi("1 credit = 1 USD. Minimum purchase: {{minimum}} credits. Purchased credits expire one year after payment.", { minimum: formatNumber(minimum) })}</DialogDescription>
       </DialogHeader>
       <div className="space-y-4">
         <div className="space-y-2">
@@ -292,11 +312,11 @@ function AddCreditsForm({
             {TOP_UP_PRESETS_USD.map((preset) => (
               <Button
                 key={preset}
-                variant={amount === preset ? "secondary" : "outline"}
-                aria-pressed={amount === preset}
+                variant={amount === quantityForBudget(preset) ? "secondary" : "outline"}
+                aria-pressed={amount === quantityForBudget(preset)}
                 size="sm"
-                disabled={pending}
-                onClick={() => setCredits(String(preset))}
+                disabled={pending || quantityForBudget(preset) < minimum || quantityForBudget(preset) > maximum}
+                onClick={() => setCredits(String(quantityForBudget(preset)))}
               >
                 {translateUi("US${{amount}}", { amount: formatNumber(preset) })}
               </Button>
@@ -308,8 +328,8 @@ function AddCreditsForm({
           <Input
             id="topup-credits"
             type="number"
-            min={MIN_TOP_UP_CREDITS}
-            max={MAX_TOP_UP_CREDITS}
+            min={minimum}
+            max={maximum}
             step={1}
             value={credits}
             onChange={(event) => setCredits(event.target.value)}
@@ -322,7 +342,7 @@ function AddCreditsForm({
           >
             {amountValid ? translateUi("{{quantity}} credits · Subtotal: {{amount}}", {
               quantity: formatNumber(amount),
-              amount: formatUsd(amount),
+              amount: formatUsd((amount * unitMinor) / 100),
             }) : "—"}
           </p>
         </div>
@@ -332,7 +352,7 @@ function AddCreditsForm({
         <Button variant="outline" onClick={onCancel}>{translateUi("Cancel")}</Button>
         <Button
           variant="primary"
-          disabled={!amountValid || pending}
+          disabled={!purchaseAvailable || !amountValid || pending}
           isLoading={pending}
           onClick={() => void onTopUp(amount)}
         >
