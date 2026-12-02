@@ -4355,6 +4355,7 @@ impl PreparedProxyCall {
             &mut resolved.target,
             self.method.as_str(),
             &self.path,
+            None,
             self.query.as_deref(),
             self.body.as_deref().unwrap_or_default(),
             &headers,

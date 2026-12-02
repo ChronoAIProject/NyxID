@@ -1134,7 +1134,7 @@ async fn settle_notification_result(
                                 run.capacity_wait_ms,
                             )
                         } else {
-                            engine::TurnError::new(code).message
+                            engine::TurnError::new(code).message.to_string()
                         }
                     });
                     // Leave time to persist the receipt before this claim expires,
@@ -1254,7 +1254,7 @@ async fn settle_chat_result(
         if code == "capacity_exceeded" {
             crate::services::assistant_turn_observability::capacity_message(run.capacity_wait_ms)
         } else {
-            engine::TurnError::new(code).message
+            engine::TurnError::new(code).message.to_string()
         }
     });
     let text = failure.as_deref().unwrap_or(text);

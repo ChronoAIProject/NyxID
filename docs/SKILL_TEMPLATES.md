@@ -389,14 +389,17 @@ not offered.
   acknowledgements and queued task events. A replaced turn is never flagged.
   After commit, best effort and keyed to that turn, Stop first runs machine
   cleanup before requesting settlement, which can immediately end a recovery-enrolled
-  turn. Machine cleanup atomically checks the turn fence: while the bound turn is
-  still active it uses chat Stop's conversation-wide Cancel, including
-  background jobs from earlier turns; otherwise it cancels only jobs issued
-  by that turn. A repeated run Stop re-sends Cancel while its flagged turn
+  turn. Retained owner-continuation turns use the
+  [retained Stop and settlement fences](EXECUTION_PERMISSIONS.md#exact-resume-and-recovery)
+  and exact-turn machine cleanup. For an ordinary turn, machine cleanup requires
+  its durable Stop flag and original worker fence before conversation-wide
+  Cancel can include background jobs from earlier turns; after settlement or
+  replacement it cancels only jobs issued by that turn. A repeated run Stop re-sends Cancel while its flagged turn
   is still active, including after failed delivery left a detached job.
-  Stop then requests settlement and, for a recovery-enrolled turn, spawns the
-  same bounded upstream cancellation as chat Stop using the captured stopped
-  turn's request window and credential, never a later turn. Cancellation is
+  Stop then requests settlement, synchronously for a retained owner continuation,
+  and spawns the
+  same bounded upstream cancellation as chat Stop for retained or recovery-enrolled
+  turns, using the captured stopped turn's request window and credential, never a later turn. Cancellation is
   best effort: an unconfirmed provider result retains the stopped window.
   Finally, it selects that turn's async watches for cancellation, discards its
   pending generated files and drains cancellation work to retire the watches.
@@ -410,11 +413,14 @@ not offered.
   runs even if another fails.
   After the bound turn ends, repeated run Stop answers `already_ended`.
   A turn replaced between the fenced update and node dispatch is the same
-  window chat Stop has (chat Stop itself has no turn fence).
+  dispatch window as ordinary chat Stop; retained Stop keeps its exact-turn scope.
 
   There is no extra stop record or recovery sweep. Runtime cleanup runs only
-  when its execution select ends `cancelled` and the platform/invocation
-  guard permits it (including a snapshot with no active turn). Shutdown
+  for ordinary `cancelled` results when the platform/invocation and automation
+  guards permit it. Its durable authorization and worker fences follow the
+  [execution permission contract](EXECUTION_PERMISSIONS.md#exact-resume-and-recovery);
+  it cannot create Stop authorization, and a settled/replaced turn can clean up
+  only its own issued jobs. Shutdown
   drain, forced settlement, lost-turn reclaim and direct voice-tool turns
   do not invoke runtime cleanup. Durable cancellation does not
   guarantee node delivery or cleanup on every path.

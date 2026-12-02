@@ -678,6 +678,104 @@ async fn fence_turn_operation_in_session(
     Ok(())
 }
 
+/// Driver cleanup is owned by the original turn, never by a stale cancellation
+/// result. The explicit human Stop endpoint retains its broader entry below.
+pub(crate) async fn cancel_owned_conversation(
+    state: &AppState,
+    row: &AssistantConversation,
+) -> AppResult<()> {
+    let mut session = state.db.client().start_session().await?;
+    let nodes = session
+        .start_transaction()
+        .and_run((&state.db, row), |session, (db, row)| {
+            Box::pin(async move {
+                let result: AppResult<Vec<String>> = async {
+                    super::execution_permission_dispatch::proposals::fence_retained_settlement(
+                        db, session, row,
+                    )
+                    .await?;
+                    let mut filter = super::assistant_nyxagent::WorkerFence::capture(row)?.filter();
+                    filter.insert(
+                        "active_turn.worker_instance.id",
+                        row.active_turn
+                            .as_ref()
+                            .and_then(|turn| turn.worker_instance.as_ref())
+                            .map(|worker| worker.id.as_str()),
+                    );
+                    filter.insert("credential_api_key_id", &row.credential_api_key_id);
+                    // Stop authorization is durable. Lease/authority refusal
+                    // cannot mint Stop, and scoped automation cleanup belongs
+                    // to the handler that captured its protected run set.
+                    filter.insert("active_turn.stop_requested", true);
+                    filter.insert("automation_v2", doc! {"$ne": true});
+                    let current = db
+                        .collection::<AssistantConversation>(CONVERSATIONS)
+                        .find_one_and_update(
+                            filter,
+                            doc! {"$inc": {"execution_dispatch_fence": 1_i64}},
+                        )
+                        .return_document(mongodb::options::ReturnDocument::After)
+                        .session(&mut *session)
+                        .await?
+                        .ok_or(AppError::AssistantTurnRequired)?;
+                    let mut cursor = db
+                        .collection::<MachineJob>(JOBS)
+                        .find(doc! {
+                            "conversation_id": &row.id,
+                            "user_id": &row.user_id,
+                            "state": "running",
+                        })
+                        .session(&mut *session)
+                        .await?;
+                    let jobs: Vec<MachineJob> = cursor.stream(&mut *session).try_collect().await?;
+                    let ids: Vec<_> = jobs.iter().map(|job| job.id.as_str()).collect();
+                    db.collection::<MachineJob>(JOBS)
+                        .update_many(
+                            doc! {
+                                "_id": {"$in": ids},
+                                "conversation_id": &row.id,
+                                "user_id": &row.user_id,
+                                "state": "running",
+                            },
+                            doc! {"$set": {
+                                "state": "finished",
+                                "finished_at": bson::DateTime::now(),
+                            }},
+                        )
+                        .session(&mut *session)
+                        .await?;
+                    let mut nodes: std::collections::HashSet<String> =
+                        jobs.into_iter().map(|job| job.node_id).collect();
+                    nodes.extend(
+                        current
+                            .active_turn
+                            .as_ref()
+                            .into_iter()
+                            .flat_map(|turn| turn.machine_node_ids.iter().cloned()),
+                    );
+                    Ok(nodes.into_iter().collect())
+                }
+                .await;
+                super::api_key_mutation_service::transaction_result(result)
+            })
+        })
+        .await
+        .map_err(super::api_key_mutation_service::map_transaction_error)?;
+    let args = json!({
+        "conversation_id": row.id,
+        "turn_id": row.active_turn.as_ref().map(|turn| turn.turn_id.as_str()).unwrap_or_default(),
+    });
+    futures::stream::iter(nodes)
+        .for_each_concurrent(16, |node| {
+            let args = args.clone();
+            async move {
+                send_cancel(state, &node, args).await;
+            }
+        })
+        .await;
+    Ok(())
+}
+
 pub(crate) async fn cancel_conversation(state: &AppState, user: &str, id: &str) -> AppResult<()> {
     let row = state
         .db
@@ -691,10 +789,36 @@ pub(crate) async fn cancel_conversation(state: &AppState, user: &str, id: &str) 
     cancel_conversation_work(state, user, id, row.as_ref()).await
 }
 
-/// Preserve chat Stop's conversation-wide cleanup while the cancelled turn
-/// still holds its fence. If it settled or was replaced, cancel only jobs it
-/// issued. A replacement between the fenced write and node dispatch remains
-/// the same window chat Stop has; chat Stop itself has no turn fence.
+/// Clean up a cancelled runtime only under the original worker's durable Stop
+/// fence. A settled/replaced turn can retire only jobs issued by that turn.
+/// Authority loss or an upstream cancellation never creates Stop authorization.
+pub(crate) async fn cancel_runtime_turn(
+    state: &AppState,
+    row: &AssistantConversation,
+) -> AppResult<()> {
+    if cancel_owned_conversation(state, row).await.is_ok() {
+        return Ok(());
+    }
+    let Some(turn) = row.active_turn.as_ref() else {
+        return Ok(());
+    };
+    #[cfg(test)]
+    super::durable_wake_tests::after("cancelled_machine_after_fence").await;
+    let retired = state
+        .db
+        .collection::<AssistantConversation>(CONVERSATIONS)
+        .find_one(doc! {"_id": &row.id, "user_id": &row.user_id,
+        "active_turn.turn_id": {"$ne": &turn.turn_id}})
+        .await?;
+    if retired.is_some() {
+        cancel_turn(state, &row.user_id, &row.id, turn).await?;
+    }
+    Ok(())
+}
+
+/// Post-commit cleanup for an explicitly authorized skill-run Stop. The durable
+/// flag must already exist; this helper cannot authorize cancellation. Retained
+/// turns and settled/replaced turns use only exact-turn transport cleanup.
 pub(crate) async fn cancel_cancelled_turn(
     state: &AppState,
     user: &str,
@@ -706,18 +830,23 @@ pub(crate) async fn cancel_cancelled_turn(
     let row = state
         .db
         .collection::<AssistantConversation>(CONVERSATIONS)
-        .find_one_and_update(
-            doc! {"_id": id, "user_id": user, "active_turn.turn_id": turn_id},
-            doc! {"$set": {"active_turn.stop_requested": true}},
+        .find_one(
+            doc! {"_id": id, "user_id": user, "active_turn.turn_id": turn_id,
+            "active_turn.stop_requested": true},
         )
-        .return_document(mongodb::options::ReturnDocument::After)
         .await?;
     #[cfg(test)]
     super::durable_wake_tests::after("cancelled_machine_after_fence").await;
-    match row {
-        Some(row) => cancel_conversation_work(state, user, id, Some(&row)).await,
-        None => cancel_turn_nodes(state, user, id, turn_id, &[]).await,
+    if let Some(row) = row {
+        if super::execution_permission_dispatch::proposals::retained_turn(&row) {
+            if let Some(turn) = &row.active_turn {
+                return cancel_turn(state, user, id, turn).await;
+            }
+        } else if cancel_owned_conversation(state, &row).await.is_ok() {
+            return Ok(());
+        }
     }
+    cancel_turn_nodes(state, user, id, turn_id, &[]).await
 }
 
 async fn cancel_conversation_work(

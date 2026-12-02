@@ -777,7 +777,7 @@ pub async fn enqueue(db: &Database, w: &AsyncServiceOperation) -> AppResult<bool
 /// of a turn admitted later are untouched. It also discards that turn's
 /// pending generated files and drops the queued result events of the watches
 /// it cancels. Idempotent; works after the turn settled.
-pub async fn cancel_turn(db: &Database, user: &str, id: &str, turn: &str) -> AppResult<()> {
+pub(crate) async fn cancel_turn(db: &Database, user: &str, id: &str, turn: &str) -> AppResult<()> {
     let context = (db.clone(), user.to_owned(), id.to_owned(), turn.to_owned());
     super::transaction_service::run_db_only(db, &context, |session, (db, user, id, turn)| {
         Box::pin(async move {

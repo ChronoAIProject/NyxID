@@ -140,12 +140,14 @@ export function GroupedFormBar({ dialog = false, viewport = false }: { readonly 
 /** Dialog actions stay visible even when reviewed defaults are already valid. */
 export function GroupedDialogActions({
   intent = "edit",
+  inline = false,
   cancel,
   saveLabel = "Save changes",
   saveVariant = "primary",
   ...entry
 }: GroupedFormEntry & {
   readonly intent?: "create" | "edit";
+  readonly inline?: boolean;
   readonly cancel?: () => void;
   readonly saveLabel?: string;
   readonly saveVariant?: "primary" | "destructive";
@@ -157,7 +159,11 @@ export function GroupedDialogActions({
   return (
     <ChangeReview entries={[entry]} save={entry.save} disabled={entry.disabled || entry.pending}>{(review) => <>
       {intent === "edit" && <ReviewSubmit review={context?.requestReview ?? review} />}
-      {!coordinated && <GroupedSaveBar role="region" aria-label={translateUi("Form actions")}>
+      {!coordinated && <GroupedSaveBar
+        role="region"
+        aria-label={translateUi("Form actions")}
+        className={inline ? "static z-auto bg-transparent px-0 pt-4 pb-0" : undefined}
+      >
       {cancel ? (
         <Button
           type="button"

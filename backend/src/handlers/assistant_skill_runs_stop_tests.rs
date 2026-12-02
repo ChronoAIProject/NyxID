@@ -1067,12 +1067,7 @@ async fn a_late_cancelled_turn_never_stops_the_next_turn() {
     let replacement = std::sync::Arc::new(Mutex::new(None));
     resume_after(
         "cancelled_machine_after_fence",
-        crate::services::machine_service::cancel_cancelled_turn(
-            &h.state,
-            OWNER,
-            &started.id,
-            &first,
-        ),
+        crate::services::machine_service::cancel_runtime_turn(&h.state, &started),
         async {
             let mut message = engine::TurnStart::from(&engine::TurnRequest {
                 acknowledgement_id: None,
@@ -1678,5 +1673,159 @@ async fn stale_link_publishers_after_stop_of_resume_and_retry_cannot_reopen_the_
             );
             h.finish().await;
         }
+    }
+}
+
+#[tokio::test]
+async fn retained_skill_stop_fences_settlement_and_preserves_successor_resources() {
+    use crate::services::execution_permission_dispatch::{phase_b_tests, tasks};
+    const ARTIFACTS: &str = crate::models::generated_artifact::COLLECTION_NAME;
+    for successor_retained in [false, true] {
+        let h = setup(
+            "skill_stop_retained_successor",
+            crate::models::assistant_settings::AccessMode::Nyxmode,
+        )
+        .await;
+        phase_b_tests::enroll(&h.state.db, OWNER).await;
+        let (row, run) = bound_run_enrollment(&h, true).await;
+        h.state
+            .db
+            .collection::<bson::Document>(CONVERSATIONS)
+            .update_one(
+                doc! {"_id": &row.id},
+                doc! {"$set": {"active_turn.execution_permission_resume": true}},
+            )
+            .await
+            .unwrap();
+        let original = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
+        assert!(
+            crate::services::execution_permission_dispatch::proposals::retained_turn(&original)
+        );
+        let turn = turn_of(&original);
+        let task = original
+            .active_turn
+            .as_ref()
+            .unwrap()
+            .execution_task
+            .clone()
+            .unwrap();
+        let old_watch = watch(&h, &original, &turn).await;
+        let old_job = job(&h, &original, &turn).await;
+        let old_artifact = Uuid::new_v4().to_string();
+        h.state.db.collection::<bson::Document>(ARTIFACTS).insert_one(doc! {
+            "_id": &old_artifact,"user_id":OWNER,"conversation_id":&row.id,"turn_id":&turn,"state":"pending"
+        }).await.unwrap();
+        drop_after(
+            "skill_run_stop_committed",
+            stop_run(
+                State(h.state.clone()),
+                test_auth_user(OWNER),
+                Path((row.id.clone(), run.clone())),
+            ),
+        )
+        .await;
+        let stopped = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
+        assert!(stopped.active_turn.as_ref().unwrap().stop_requested);
+        assert!(stopped.execution_dispatch_fence > original.execution_dispatch_fence);
+        let root = h
+            .state
+            .db
+            .collection::<bson::Document>(tasks::collection(&task.task))
+            .find_one(doc! {"_id": &task.task.root_id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            root.get_document("execution_task")
+                .unwrap()
+                .get_bool("cancelled")
+                .unwrap()
+        );
+        // Exact retained settlement uses dev's task/worker/event dispatch fence.
+        engine::stop_exact_turn(&h.state.db, OWNER, &row.id, &turn)
+            .await
+            .unwrap();
+        assert!(
+            engine::get(&h.state.db, OWNER, &row.id)
+                .await
+                .unwrap()
+                .active_turn
+                .is_none()
+        );
+        let mut start = engine::TurnStart::from(&engine::TurnRequest {
+            acknowledgement_id: None,
+            retry_of: None,
+            attachment_ids: vec![],
+            agent_id: None,
+            conversation_id: Some(row.id.clone()),
+            text: "a separate task".into(),
+            model: None,
+            access_mode: None,
+        });
+        start.execution_enrollment = true;
+        start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
+        let next = engine::begin_turn(&h.state.db, OWNER, start, &h.state.encryption_keys)
+            .await
+            .unwrap();
+        if successor_retained {
+            h.state
+                .db
+                .collection::<bson::Document>(CONVERSATIONS)
+                .update_one(
+                    doc! {"_id": &row.id},
+                    doc! {"$set": {"active_turn.execution_permission_resume": true}},
+                )
+                .await
+                .unwrap();
+        }
+        let next = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
+        let next_turn = turn_of(&next);
+        let next_watch = watch(&h, &next, &next_turn).await;
+        let next_job = job(&h, &next, &next_turn).await;
+        let next_artifact = Uuid::new_v4().to_string();
+        h.state.db.collection::<bson::Document>(ARTIFACTS).insert_one(doc! {
+            "_id": &next_artifact,"user_id":OWNER,"conversation_id":&row.id,"turn_id":&next_turn,"state":"pending"
+        }).await.unwrap();
+        let events = vec![
+            json!({"id":old_watch,"kind":crate::services::async_service_operation::EVENT_KIND}),
+            json!({"id":next_watch,"kind":crate::services::async_service_operation::EVENT_KIND}),
+        ];
+        h.state
+            .db
+            .collection::<bson::Document>(CONVERSATIONS)
+            .update_one(
+                doc! {"_id":&row.id},
+                doc! {"$set":{"pending_events":bson::to_bson(&events).unwrap()}},
+            )
+            .await
+            .unwrap();
+        stop_bound_turn(&h.state, OWNER, &row.id, &turn)
+            .await
+            .unwrap();
+        let current = h
+            .state
+            .db
+            .collection::<bson::Document>(CONVERSATIONS)
+            .find_one(doc! {"_id":&row.id})
+            .await
+            .unwrap()
+            .unwrap();
+        let active = current.get_document("active_turn").unwrap();
+        assert_eq!(active.get_str("turn_id").unwrap(), next_turn);
+        assert!(!active.get_bool("stop_requested").unwrap());
+        let pending = current.get_array("pending_events").unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].as_document().unwrap().get_str("id").unwrap(),
+            next_watch
+        );
+        assert_eq!(state_of(&h, WATCHES, &old_watch).await, "cancelled");
+        assert_eq!(state_of(&h, JOBS, &old_job).await, "finished");
+        assert_eq!(state_of(&h, ARTIFACTS, &old_artifact).await, "discarded");
+        assert_eq!(state_of(&h, WATCHES, &next_watch).await, "waiting");
+        assert_eq!(state_of(&h, JOBS, &next_job).await, "running");
+        assert_eq!(state_of(&h, ARTIFACTS, &next_artifact).await, "pending");
+        assert_eq!(run_of(&h, &row.id, &run).await.state, RunState::Cancelled);
+        h.finish().await;
     }
 }

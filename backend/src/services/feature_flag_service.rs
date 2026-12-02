@@ -107,7 +107,7 @@ pub const REMOTE_MACHINES_FLAG_KEY: &str = "experimental:remote-machines";
 const REMOTE_MACHINES_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: REMOTE_MACHINES_FLAG_KEY,
     description: "Enable hosted Remote Machine creation, resume/rekey and administrative runtime-rate writes for the acting person; existing management and accounting continue when off.",
-    default_enabled: false,
+    default_enabled: true,
 };
 
 pub const CRASH_REPORTS_FLAG_KEY: &str = "diagnostics:crash-reports";
@@ -2752,35 +2752,45 @@ mod tests {
     }
 
     #[test]
-    fn remote_machines_defaults_off_and_personal_overrides_stay_actor_scoped() {
+    fn remote_machines_defaults_on_and_personal_overrides_stay_actor_scoped() {
         let flag = find_flag("experimental:remote-machines")
             .expect("Remote Machines flag is registered in test builds");
-        assert!(!flag.default_enabled);
+        assert!(flag.default_enabled);
         assert!(
-            !resolve_personal_from_overrides(&[], &[], &[], "owner")
+            resolve_personal_from_overrides(&[], &[], &[], "owner")
                 .iter()
                 .any(|key| key == flag.key)
         );
-        let personal = [override_row(
+        let personal_off = [override_row(
             None,
             flag.key,
             FlagTargetKind::User,
             Some("owner"),
-            true,
+            false,
         )];
-        for (actor, expected) in [("owner", true), ("other-owner", false)] {
+        for (actor, expected) in [("owner", false), ("other-owner", true)] {
             assert_eq!(
-                resolve_personal_from_overrides(&personal, &[], &[], actor)
+                resolve_personal_from_overrides(&personal_off, &[], &[], actor)
                     .iter()
                     .any(|key| key == flag.key),
                 expected,
                 "personal flag must resolve for the authenticated actor"
             );
         }
-        let global = override_row(None, flag.key, FlagTargetKind::Global, None, true);
-        let personal_off = override_row(None, flag.key, FlagTargetKind::User, Some("owner"), false);
+        let global_off = override_row(None, flag.key, FlagTargetKind::Global, None, false);
+        let personal_on = override_row(None, flag.key, FlagTargetKind::User, Some("owner"), true);
         assert!(
-            !resolve_personal_from_overrides(&[global, personal_off], &[], &[], "owner")
+            resolve_personal_from_overrides(
+                std::slice::from_ref(&global_off),
+                &[],
+                &[],
+                "other-owner"
+            )
+            .iter()
+            .all(|key| key != flag.key)
+        );
+        assert!(
+            resolve_personal_from_overrides(&[global_off, personal_on], &[], &[], "owner")
                 .iter()
                 .any(|key| key == flag.key),
             "the existing personal override must retain precedence over global rollout"

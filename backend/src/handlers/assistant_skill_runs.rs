@@ -623,10 +623,11 @@ pub(crate) async fn stop_bound_turn(
             .await;
     let flagged = engine::stop_exact_turn(&state.db, owner, conversation, turn).await;
     if let Ok(Some(row)) = flagged.as_ref()
-        && row
-            .active_turn
-            .as_ref()
-            .is_some_and(|turn| turn.restart_admission.is_some())
+        && (crate::services::execution_permission_dispatch::proposals::retained_turn(row)
+            || row
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.restart_admission.is_some()))
     {
         let state = state.clone();
         let row = row.clone();

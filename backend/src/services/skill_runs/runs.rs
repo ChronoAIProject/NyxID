@@ -330,6 +330,9 @@ pub async fn stop(
                         .find_one_and_update(doc! {"_id": &conversation, "user_id": &owner, "active_turn.turn_id": turn},
                             doc! {"$set": {"active_turn.stop_requested": true}})
                         .session(&mut *session).await? {
+                        super::super::execution_permission_dispatch::proposals::fence_retained_settlement(
+                            &db_tx, &mut *session, &row,
+                        ).await?;
                         super::super::execution_permission_dispatch::tasks::stop_in_session(
                             &db_tx, &mut *session, &row,
                         ).await?;

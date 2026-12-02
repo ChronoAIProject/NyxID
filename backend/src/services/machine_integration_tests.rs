@@ -1757,6 +1757,16 @@ async fn cancelled_machine_cleanup_preserves_main_and_fences_replacements() {
                     |turn| turn.platform_origin.is_none() && turn.invocation_id.is_none()
                 )
             );
+            // This helper is reachable only after the explicit Stop writer.
+            f.state
+                .db
+                .collection::<bson::Document>(super::assistant_nyxagent::CONVERSATIONS)
+                .update_one(
+                    doc! {"_id": &row.id, "active_turn.turn_id": &turn},
+                    doc! {"$set": {"active_turn.stop_requested": true}},
+                )
+                .await
+                .unwrap();
             machines::cancel_cancelled_turn(&f.state, &f.owner, &row.id, &turn)
                 .await
                 .unwrap();
