@@ -1122,9 +1122,10 @@ async fn first_and_repaired_meta_connect_return_their_committed_owner_code() {
             id
         };
         let snapshot = std::sync::Mutex::new(None);
+        // Keep both connection journeys off the pause helper's inline stack.
         crate::services::durable_wake_tests::resume_after(
             "meta_new_connect_after_commit",
-            async {
+            Box::pin(async {
                 let (assigned, code, expires) = if customer {
                     let (status, result) =
                         action(&router, &token, &bot_id, &first.id, "assign").await;
@@ -1168,8 +1169,8 @@ async fn first_and_repaired_meta_connect_return_their_committed_owner_code() {
                 let current = load_channel(&state, OWNER, &committed.id).await.unwrap();
                 assert_eq!(current.agent_id.as_deref(), Some(second.id.as_str()));
                 assert_ne!(current.link_code_hash, committed.link_code_hash);
-            },
-            async {
+            }),
+            Box::pin(async {
                 let current = state
                     .db
                     .collection::<NyxbotChannel>(CHANNELS)
@@ -1189,7 +1190,7 @@ async fn first_and_repaired_meta_connect_return_their_committed_owner_code() {
                 .await
                 .unwrap();
                 assert_eq!(response["channel_agent"]["agent_id"], second.id);
-            },
+            }),
         )
         .await;
     }
