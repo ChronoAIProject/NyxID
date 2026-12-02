@@ -298,6 +298,19 @@ async fn rest_router_double_encoded_paths_never_borrow_literal_permission_or_cre
         // The assistant authoring lane must also use the legacy path, never
         // capture Axum's leftover %HH as a newly encoded prepared effect.
         let (f, row) = assistant("rest_double_encoded_retention").await;
+        let channel =
+            crate::services::notification_service::get_or_create_channel(&f.state.db, &f.owner)
+                .await
+                .unwrap();
+        f.state
+            .db
+            .collection::<Document>("notification_channels")
+            .update_one(
+                doc! {"_id":channel.id},
+                doc! {"$set":{"approval_timeout_secs":1_i32}},
+            )
+            .await
+            .unwrap();
         let result = f.call(&format!("/proxy/{}/{wire}", f.catalog)).await;
         assert_ne!(result.0, StatusCode::OK, "{}", result.1);
         assert_eq!(
@@ -312,6 +325,32 @@ async fn rest_router_double_encoded_paths_never_borrow_literal_permission_or_cre
         assert!(f.server.received_requests().await.unwrap().is_empty());
         finish(&f, &row, "Legacy review required").await;
         f.cleanup().await;
+    }
+}
+
+struct AssertRetainedEgress(Arc<dyn crate::services::platform_manager_contract::NyxAgentEgress>);
+
+#[async_trait::async_trait]
+impl crate::services::platform_manager_contract::NyxAgentEgress for AssertRetainedEgress {
+    async fn resume_execution(
+        &self,
+        row: &AssistantConversation,
+        resume: proposals::Resume,
+    ) -> AppResult<axum::response::Response> {
+        Ok(self
+            .0
+            .resume_execution(row, resume)
+            .await
+            .expect("exact typed replay admission"))
+    }
+
+    async fn request(
+        &self,
+        authority: &crate::services::platform_manager_contract::NyxAgentExecutionContext,
+        credential: &crate::services::platform_manager_contract::RuntimeCredential,
+        request: crate::services::platform_manager_contract::NyxAgentRequest,
+    ) -> AppResult<axum::response::Response> {
+        self.0.request(authority, credential, request).await
     }
 }
 
@@ -418,15 +457,61 @@ async fn reviewed_typed_replay_keeps_argument_colons_for_assistant_operation_sco
             }],
         },
     )]);
+    finish(&f, &row, "Use the scoped specialist").await;
+    use crate::services::assistant_team_service as team;
+    let (agent, home) = team::create_specialist(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        team::CreateRequest {
+            name: "path-review-worker".into(),
+            description: "Typed operation replay fixture".into(),
+            display_name: None,
+            persona: None,
+            voice_instructions: None,
+            targets: team::GrantTargets {
+                service_ids: vec![f.connection.clone()],
+                ..Default::default()
+            },
+            account_read: false,
+            specialty: None,
+            created_by: "user",
+            machines: None,
+            logins: None,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // Turn admission derives the key's scopes from its specialist, including
+    // on resume. Editing only a NyxBot key would correctly invalidate authority.
     f.state
         .db
-        .collection::<Document>("api_keys")
+        .collection::<Document>("assistant_agents")
         .update_one(
-            doc! {"_id":&f.key},
-            doc! {"$set":{"assistant_operation_scopes":bson::to_bson(&scopes).unwrap()}},
+            doc! {"_id":&agent.id},
+            doc! {"$set":{"operation_scopes":bson::to_bson(&scopes).unwrap()}},
         )
         .await
         .unwrap();
+    let request = engine::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: Some(agent.id),
+        conversation_id: Some(home.id),
+        text: "Run the scoped typed operation".into(),
+        model: None,
+        access_mode: None,
+    };
+    let mut start: engine::TurnStart = (&request).into();
+    start.execution_enrollment = true;
+    let row = engine::begin_turn(&f.state.db, &f.owner, start, &f.state.encryption_keys)
+        .await
+        .unwrap();
+    f.key = row.credential_api_key_id.clone();
+    f.raw = load_credential(&f, &row).await.raw_key.to_string();
+    assert_eq!(f.auth().await.assistant_operation_scopes, scopes);
     let echo = Echo::start().await;
     proxy_service::TARGET_HTTP_CLIENT_BUILDER.scope(echo.client_builder.clone(), async {
         let first = typed_request_for_book(&f,"api-google-sheets","sheets_update_values","Acceptance!A1:B1","event:42").await;
@@ -436,7 +521,17 @@ async fn reviewed_typed_replay_keeps_argument_colons_for_assistant_operation_sco
         proposals::decide(&f.state,&f.owner,&request.id,&decision(&request,"operation")).await.unwrap();
         finish(&f,&row,"Review the scoped operation").await;
         let resumed=event_turn(&f,&row).await;
-        let receipt=resume(&f,&resumed).await;
+        assert_eq!(f.auth().await.assistant_operation_scopes, scopes);
+        let egress = AssertRetainedEgress(crate::handlers::assistant_nyxagent::http_egress(
+            f.state.clone(), test_utils::test_auth_user(&f.owner),
+        ));
+        let credential = load_credential(&f, &resumed).await;
+        let outcome = proposals::resume_turn(&f.state, &egress, &resumed, &credential)
+            .await.unwrap().unwrap();
+        if let proposals::ResumeOutcome::Continue(continuation) = &outcome {
+            assert!(continuation.release(&f.state, &resumed, &credential).await.unwrap());
+        }
+        let receipt = outcome.into_text();
         assert!(receipt.contains("HTTP 200"),"{receipt}");
         assert_eq!(echo.calls.lock().unwrap().len(),1);
         assert_eq!(echo.calls.lock().unwrap()[0]["request"],"PUT /v4/spreadsheets/event%3A42/values/Acceptance%21A1%3AB1?valueInputOption=RAW HTTP/1.1");
