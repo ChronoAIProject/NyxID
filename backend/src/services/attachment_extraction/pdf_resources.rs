@@ -28,6 +28,11 @@ pub(super) fn normalize(
         .values()
         .map(|&page| (page, nearest(document, page, &mut ancestors)))
         .collect();
+    // A loaded document's declared xref size can understate its stored object
+    // numbers. Never let lopdf's unchecked max_id + 1 replace an existing node.
+    let mut last_id = document
+        .max_id
+        .max(document.objects.keys().next_back().map_or(0, |id| id.0));
     let mut hoisted = HashMap::new();
     let mut unread = HashSet::new();
     for (page, result) in resolved {
@@ -35,15 +40,24 @@ pub(super) fn normalize(
             Ok(Resources::Own) => continue,
             Ok(Resources::InheritedInline(owner)) => {
                 let id = *hoisted.entry(owner).or_insert_with(|| {
-                    // Resolution verified this inline dictionary. Moving it
-                    // preserves its allocation even for a 200-page document.
+                    let number = last_id.checked_add(1)?;
+                    // Move each dictionary once, after reserving a fresh ID.
+                    // Exhaustion or a failed mutation affects only its pages.
                     let resources = document
                         .get_dictionary_mut(owner)
-                        .expect("resolved resource owner")
-                        .remove(b"Resources")
-                        .expect("resolved inline resources");
-                    document.add_object(resources)
+                        .ok()?
+                        .remove(b"Resources")?;
+                    resources.as_dict().ok()?;
+                    let id = (number, 0);
+                    document.objects.insert(id, resources);
+                    document.max_id = number;
+                    last_id = number;
+                    Some(id)
                 });
+                let Some(id) = id else {
+                    unread.insert(page);
+                    continue;
+                };
                 Object::Reference(id)
             }
             Ok(Resources::Indirect(id)) => Object::Reference(id),
@@ -53,19 +67,20 @@ pub(super) fn normalize(
                 continue;
             }
         };
-        document
-            .get_dictionary_mut(page)
-            .expect("resolved page dictionary")
-            .set("Resources", resources);
+        match document.get_dictionary_mut(page) {
+            Ok(dictionary) => dictionary.set("Resources", resources),
+            Err(_) => {
+                unread.insert(page);
+            }
+        }
     }
     // lopdf unions ancestor resources, including when the leaf has its own
     // dictionary. Erase only visited /Pages resources after resolving all leaves
     // so the standard-font, Unicode, marked-content and Form paths agree.
     for ancestor in ancestors {
-        document
-            .get_dictionary_mut(ancestor)
-            .expect("resolved Pages ancestor")
-            .remove(b"Resources");
+        if let Ok(dictionary) = document.get_dictionary_mut(ancestor) {
+            dictionary.remove(b"Resources");
+        }
     }
     unread
 }
@@ -89,19 +104,21 @@ fn nearest(
             .as_dict()
             .map_err(|_| pdf_unread())?;
         if depth != 0 {
-            if dictionary.get(b"Type").and_then(Object::as_name).ok() != Some(b"Pages") {
-                return Err(pdf_unread());
+            match dictionary.get(b"Type") {
+                Err(_) | Ok(Object::Null) => {}
+                Ok(Object::Name(name)) if name == b"Pages" => {}
+                _ => return Err(pdf_unread()),
             }
             ancestors.insert(current);
         }
         if nearest.is_none()
-            && let Ok(value) = dictionary.get(b"Resources")
+            && let Ok(resource) = dictionary.get(b"Resources")
         {
             // A null dictionary entry is absent, even through a reference.
-            let value = dereference(document, value)?;
+            let value = dereference(document, resource)?;
             if !matches!(value, Object::Null) {
                 value.as_dict().map_err(|_| pdf_unread())?;
-                nearest = Some(match dictionary.get(b"Resources").unwrap() {
+                nearest = Some(match resource {
                     Object::Reference(id) => Resources::Indirect(*id),
                     _ if depth == 0 => Resources::Own,
                     _ => Resources::InheritedInline(current),

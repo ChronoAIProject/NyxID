@@ -639,7 +639,8 @@ it with that dependency when the pins converge. PDF pages and DOCX paragraphs
 provide section offsets.
 
 PDF page resources use the nearest non-null `/Resources` dictionary on the page
-or its `/Type /Pages` ancestors, including inline and indirect dictionaries.
+or its page-tree ancestors, including inline and indirect dictionaries.
+An absent ancestor type is allowed; an explicit type must be `/Pages`.
 The nearest dictionary supplies the whole resource scope; missing names do not
 fall through to older ancestors. Inherited inline dictionaries share one
 in-memory resource object across pages. Parent and resource-reference lookups

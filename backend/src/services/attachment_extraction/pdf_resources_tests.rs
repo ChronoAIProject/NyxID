@@ -573,3 +573,153 @@ fn page_owned_resources_keep_existing_extraction_and_ignore_older_malformed_valu
         );
     }
 }
+
+// B deliberately precedes A so a stale max_id = B - 1 makes the old first
+// hoist overwrite B before its own page is normalized.
+fn two_inline_resource_owners() -> (Document, ObjectId, ObjectId) {
+    let mut document = text_document(3, false);
+    let pages = document.get_pages();
+    let root = root(&document);
+    let first_resources = document
+        .get_dictionary_mut(pages[&1])
+        .unwrap()
+        .remove(b"Resources")
+        .unwrap();
+    let second_resources = document
+        .get_dictionary_mut(pages[&2])
+        .unwrap()
+        .remove(b"Resources")
+        .unwrap();
+    let second = document.add_object(dictionary! {"Type"=>"Pages", "Parent"=>root, "Kids"=>vec![pages[&2].into()], "Count"=>1, "Resources"=>second_resources});
+    let first = document.add_object(dictionary! {"Type"=>"Pages", "Parent"=>root, "Kids"=>vec![pages[&1].into()], "Count"=>1, "Resources"=>first_resources});
+    document
+        .get_dictionary_mut(pages[&1])
+        .unwrap()
+        .set("Parent", first);
+    document
+        .get_dictionary_mut(pages[&2])
+        .unwrap()
+        .set("Parent", second);
+    document.get_dictionary_mut(root).unwrap().set(
+        "Kids",
+        vec![
+            Object::Reference(first),
+            Object::Reference(second),
+            Object::Reference(pages[&3]),
+        ],
+    );
+    (document, first, second)
+}
+
+#[test]
+fn hoisting_uses_actual_object_numbers_without_overwriting_either_inline_owner() {
+    let (mut document, first, second) = two_inline_resource_owners();
+    document.max_id = second.0 - 1;
+    let original = document.objects.clone();
+    let largest = original.keys().next_back().unwrap().0;
+    let pages = document.get_pages();
+    assert!(pdf_resources::normalize(&mut document, &pages).is_empty());
+    assert_eq!(document.objects.len(), original.len() + 2);
+    assert_eq!(document.max_id, largest + 2);
+    for owner in [first, second] {
+        let mut expected = original[&owner].clone();
+        expected.as_dict_mut().unwrap().remove(b"Resources");
+        assert_eq!(document.objects[&owner], expected);
+    }
+    for (id, object) in original {
+        if id != first && id != second && !pages.values().any(|page| *page == id) {
+            assert_eq!(document.objects[&id], object);
+        }
+    }
+    for (page, id) in pages {
+        assert_eq!(
+            pdf_text::page_text(&document, page, id).unwrap().trim(),
+            format!("valid-page-{page}")
+        );
+        if page <= 2 {
+            assert!(
+                document
+                    .get_dictionary(id)
+                    .unwrap()
+                    .get(b"Resources")
+                    .unwrap()
+                    .as_reference()
+                    .unwrap()
+                    .0
+                    > largest
+            );
+        }
+    }
+}
+
+#[test]
+fn exhausted_hoist_ids_affect_only_inheriting_pages_without_wrapping() {
+    for declared_max in [u32::MAX - 1, u32::MAX] {
+        let (mut document, _, _) = two_inline_resource_owners();
+        document.max_id = declared_max;
+        let count = document.objects.len();
+        let pages = document.get_pages();
+        let unread = pdf_resources::normalize(&mut document, &pages);
+        let expected = if declared_max == u32::MAX {
+            vec![pages[&1], pages[&2]]
+        } else {
+            vec![pages[&2]]
+        };
+        assert_eq!(unread, expected.into_iter().collect());
+        assert_eq!(
+            document.objects.len(),
+            count + usize::from(declared_max < u32::MAX)
+        );
+        assert_eq!(document.max_id, u32::MAX);
+        assert!(!document.objects.contains_key(&(0, 0)));
+        if declared_max < u32::MAX {
+            assert_eq!(
+                pdf_text::page_text(&document, 1, pages[&1]).unwrap().trim(),
+                "valid-page-1"
+            );
+        }
+        assert_eq!(
+            pdf_text::page_text(&document, 3, pages[&3]).unwrap().trim(),
+            "valid-page-3"
+        );
+    }
+
+    let (mut document, _, second) = two_inline_resource_owners();
+    document.max_id = second.0 - 1;
+    let sentinel = Object::string_literal("existing highest-number object");
+    document.objects.insert((u32::MAX, 0), sentinel.clone());
+    let count = document.objects.len();
+    let pages = document.get_pages();
+    assert_eq!(
+        pdf_resources::normalize(&mut document, &pages),
+        [pages[&1], pages[&2]].into_iter().collect()
+    );
+    assert_eq!(document.objects.len(), count);
+    assert_eq!(document.objects[&(u32::MAX, 0)], sentinel);
+    assert_eq!(
+        pdf_text::page_text(&document, 3, pages[&3]).unwrap().trim(),
+        "valid-page-3"
+    );
+}
+
+#[test]
+fn missing_root_type_preserves_page_owned_resources_and_text() {
+    for null in [false, true] {
+        let mut document = text_document(1, false);
+        let root = root(&document);
+        document.get_dictionary_mut(root).unwrap().remove(b"Type");
+        if null {
+            document
+                .get_dictionary_mut(root)
+                .unwrap()
+                .set("Type", Object::Null);
+        }
+        let page = document.get_pages()[&1];
+        let expected = pdf_text::page_text(&document, 1, page).unwrap();
+        let parsed = parse(&save(&mut document), "pdf").unwrap();
+        assert_eq!(parsed.text.trim(), expected.trim());
+        assert_eq!(parsed.text.trim(), "valid-page-1");
+        assert_eq!(parsed.pdf.as_ref().unwrap().text_pages, vec![1]);
+        assert!(parsed.pdf.as_ref().unwrap().unread_pages.is_empty());
+    }
+}
