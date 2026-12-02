@@ -6,6 +6,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/lib/api-client";
+import { useAuthStore } from "@/stores/auth-store";
 import type { ProviderConfig } from "@/types/api";
 import { ProviderEditPage } from "./provider-edit";
 
@@ -52,13 +53,15 @@ function renderEditor(
   credentialMode: ProviderConfig["credential_mode"] = "both",
   authorizationNonceRequired?: boolean,
   clientAuth: string = "client_secret_basic",
+  hasClient = true,
 ) {
   vi.spyOn(api, "get").mockResolvedValue({
     ...provider,
     credential_mode: credentialMode,
     authorization_nonce_required: authorizationNonceRequired,
     token_endpoint_auth_method: clientAuth,
-    has_client_secret: clientAuth !== "none",
+    has_client_id: hasClient,
+    has_client_secret: hasClient && clientAuth !== "none",
   });
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -71,7 +74,50 @@ function renderEditor(
 }
 
 describe("ProviderEditPage", () => {
-  beforeEach(() => vi.restoreAllMocks());
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    useAuthStore.setState({ user: null });
+  });
+
+  function signInAdmin() {
+    useAuthStore.setState({ user: {
+      id: "admin", email: "admin@example.com", display_name: null,
+      avatar_url: null, email_verified: true, mfa_enabled: false,
+      is_admin: true, is_active: true, created_at: "2026-09-01T00:00:00Z",
+    } });
+  }
+
+  it("reviews an Admin's explicit client clear without sending typed credentials", async () => {
+    signInAdmin();
+    const put = vi.spyOn(api, "put").mockResolvedValue(provider);
+    const user = userEvent.setup();
+    renderEditor();
+    await user.type(await screen.findByLabelText(/^Client ID/), "unsaved-id");
+    await user.click(screen.getByRole("button", { name: "Clear OAuth client" }));
+    expect(put).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Review changes" })).toHaveTextContent("Connections may stop refreshing");
+    await user.click(screen.getByRole("button", { name: "Confirm changes" }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith("/providers/twitter-provider", {
+      clear_client_credentials: true,
+    }));
+  });
+
+  it("clears an unsaved secret when an Admin selects a public PKCE client", async () => {
+    signInAdmin();
+    const put = vi.spyOn(api, "put").mockResolvedValue(provider);
+    const user = userEvent.setup();
+    renderEditor("admin", undefined, "client_secret_basic", false);
+    await user.type(await screen.findByLabelText(/^Client Secret/), "discard-this-secret");
+    await user.click(screen.getByLabelText("Token endpoint authentication:"));
+    await user.click(screen.getByRole("option", { name: "Public client (PKCE, no secret)" }));
+    expect(screen.queryByLabelText(/^Client Secret/)).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText(/^Client ID/), "public-id");
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    await user.click(await screen.findByRole("button", { name: "Confirm changes" }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith("/providers/twitter-provider", {
+      client_id: "public-id", token_endpoint_auth_method: "none",
+    }));
+  });
 
   it("saves only the client ID for a managed public PKCE app", async () => {
     const put = vi.spyOn(api, "put").mockResolvedValue(provider);

@@ -41,19 +41,21 @@ An administrator can configure a public OAuth2 application with
 without a client secret. Authorization requests use S256 PKCE; code exchange
 and refresh send `client_id` without a secret or HTTP Basic authentication.
 Confidential clients retain the ID-and-secret requirement. Public client
-configuration is Admin-only. Clear existing platform credentials before
-switching between public and confidential authentication, configure the new application, and
-reconnect existing accounts. Deploy all backend replicas and the frontend
+configuration is Admin-only. Use the provider editor's **Clear OAuth client**
+action and confirm its change review before switching between public and
+confidential authentication, then configure the new application and reconnect
+existing accounts. Deploy all backend replicas and the frontend
 before opting a provider into public-client authentication; older replicas
 refuse new managed connections without a secret.
 
-Managed-only entries display the NyxID brand in the connection's routing
-step. A missing shared application is shown as not configured, and the
-Connect action is unavailable until the managed client is configured. IFTTT's
+Managed-only entries display the NyxID brand when Direct routing is selected.
+A missing shared application is shown as not configured, and hosted Connect
+is unavailable until the managed client is configured. The node route keeps
+its separate node-owned credential setup. IFTTT's
 dedicated MCP route registers its managed client on first connection and
 remains available before that registration.
 
-NyxID's managed-app scope allowlist covers only selected seeded providers. Add
+NyxID's managed-app scope allowlist covers selected providers. Add
 reviewed entries for these providers before exposing a shared app, and keep
 the scope picker aligned with the scopes registered upstream.
 

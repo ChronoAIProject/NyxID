@@ -3068,6 +3068,7 @@ Update a provider configuration. Only the provided fields are updated (partial u
 | `default_scopes`    | string[] | No       | Default OAuth2 scopes                                |
 | `client_id`         | string   | No       | OAuth2 client ID (encrypted at rest)                 |
 | `client_secret`     | string   | No       | OAuth2 client secret (encrypted at rest)             |
+| `clear_client_credentials` | boolean | No | Explicitly clear the stored platform client ID and secret. Public clients and clearing another creator’s provider require Admin authority; cannot be combined with `client_id` or `client_secret`. |
 | `supports_pkce`     | boolean  | No       | PKCE support flag                                    |
 | `authorization_nonce_required` | boolean | No | Set or clear the hosted OAuth2 authorization nonce capability. Omission preserves the stored setting. |
 | `token_endpoint_auth_method` | string | No | `client_secret_post`, `client_secret_basic`, or public PKCE `none`; see [managed OAuth connectors](MANAGED_OAUTH_CONNECTORS.md#connecting) |

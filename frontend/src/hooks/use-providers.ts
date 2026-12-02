@@ -468,6 +468,7 @@ export function useUpdateProvider(providerId: string) {
       readonly default_scopes?: readonly string[];
       readonly client_id?: string;
       readonly client_secret?: string;
+      readonly clear_client_credentials?: boolean;
       readonly supports_pkce?: boolean;
       readonly authorization_nonce_required?: boolean;
       readonly device_code_url?: string;

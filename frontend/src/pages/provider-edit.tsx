@@ -430,6 +430,24 @@ function ProviderEditForm({ source }: { readonly source: ProviderConfig }) {
                   )}
                 />}
 
+                {isAdmin && (provider.has_client_id || provider.has_client_secret) && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={updateMutation.isPending || stale}
+                    onClick={() => review.review(
+                      { providerId, data: { clear_client_credentials: true } },
+                      [{
+                        field: translateUi("OAuth application credentials"),
+                        before: translateUi("Configured"),
+                        after: translateUi("Clear the shared client ID and secret. Connections may stop refreshing until a new app is configured."),
+                      }],
+                    )}
+                  >
+                    {translateUi("Clear OAuth client")}
+                  </Button>
+                )}
+
                 <FormField
                   control={form.control}
                   name="supports_pkce"
@@ -693,7 +711,10 @@ function ProviderEditForm({ source }: { readonly source: ProviderConfig }) {
                       </FormLabel>
                       <Select
                         value={field.value ?? "client_secret_post"}
-                        onValueChange={field.onChange}
+                        onValueChange={(value) => {
+                          field.onChange(value);
+                          if (value === "none") form.setValue("client_secret", "");
+                        }}
                       >
                         <FormControl>
                           <SelectTrigger>
