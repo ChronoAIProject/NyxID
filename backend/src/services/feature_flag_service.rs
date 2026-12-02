@@ -1373,12 +1373,55 @@ pub async fn oauth_refresh_client_auth_enforced(db: &mongodb::Database) -> AppRe
     global_flag_enabled(db, &OAUTH_REFRESH_CLIENT_AUTH_FLAG).await
 }
 
+/// Global feature flags returned on `GET /api/v1/public/config`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicConfigFlags {
+    pub invite_code_required: bool,
+    pub mobile_new_domains: bool,
+}
+
+/// Read global flags surfaced on `GET /api/v1/public/config` in one indexed
+/// query to avoid sequential database round-trips on the unauthenticated path.
+pub async fn public_config_flags(db: &mongodb::Database) -> AppResult<PublicConfigFlags> {
+    #[derive(serde::Deserialize)]
+    struct GlobalFlagProjection {
+        flag_key: String,
+        enabled: bool,
+    }
+
+    let rows: Vec<GlobalFlagProjection> = db
+        .collection::<GlobalFlagProjection>(COLLECTION_NAME)
+        .find(doc! {
+            "org_user_id": bson::Bson::Null,
+            "flag_key": { "$in": [INVITATION_CODE_FLAG.key, MOBILE_NEW_DOMAINS_FLAG.key] },
+            "definition_id": null,
+            "target_kind": FlagTargetKind::Global.as_str(),
+            "target_key": bson::Bson::Null,
+        })
+        .projection(doc! { "_id": 0, "flag_key": 1, "enabled": 1 })
+        .limit(2)
+        .await?
+        .try_collect()
+        .await?;
+    let enabled_for = |flag: &FeatureFlagDef| {
+        rows.iter()
+            .find(|row| row.flag_key == flag.key)
+            .map(|row| row.enabled)
+            .unwrap_or(flag.default_enabled)
+    };
+    Ok(PublicConfigFlags {
+        invite_code_required: enabled_for(&INVITATION_CODE_FLAG),
+        mobile_new_domains: enabled_for(&MOBILE_NEW_DOMAINS_FLAG),
+    })
+}
+
 /// Signup has no user or organization yet, so only the global override applies.
 pub async fn invitation_code_required(db: &mongodb::Database) -> AppResult<bool> {
     global_flag_enabled(db, &INVITATION_CODE_FLAG).await
 }
 
 /// Read by unauthenticated mobile launches, so only the global override applies.
+#[cfg(test)]
 pub async fn mobile_new_domains_enabled(db: &mongodb::Database) -> AppResult<bool> {
     global_flag_enabled(db, &MOBILE_NEW_DOMAINS_FLAG).await
 }
@@ -2887,6 +2930,118 @@ mod tests {
         .await
         .expect("disable");
         assert!(!mobile_new_domains_enabled(&db).await.expect("disabled"));
+    }
+
+    #[tokio::test]
+    async fn public_config_flags_matches_individual_global_reads_in_single_query() {
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        use std::sync::{Arc, Mutex};
+
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let seen = commands.clone();
+        let Some(db) = crate::test_utils::connect_test_database_with_command_handler(
+            "public_config_flags_batch",
+            EventHandler::callback(move |event| {
+                if let CommandEvent::Started(event) = event {
+                    seen.lock().unwrap().push(event.command);
+                }
+            }),
+        )
+        .await
+        else {
+            eprintln!("skipping public_config_flags test: no local MongoDB available");
+            return;
+        };
+
+        let check_parity = |label: &'static str, expected: PublicConfigFlags| {
+            let db = db.clone();
+            let commands = commands.clone();
+            async move {
+                commands.lock().unwrap().clear();
+                let batched = public_config_flags(&db).await.expect(label);
+                let issued = commands.lock().unwrap().clone();
+                assert_eq!(
+                    issued.len(),
+                    1,
+                    "{label}: expected single MongoDB find command, got: {issued:?}"
+                );
+                assert_eq!(issued[0].get_str("find").unwrap(), COLLECTION_NAME);
+                assert_eq!(batched, expected, "{label}");
+                assert_eq!(
+                    batched.invite_code_required,
+                    invitation_code_required(&db).await.expect("invite parity"),
+                    "{label}: invite parity"
+                );
+                assert_eq!(
+                    batched.mobile_new_domains,
+                    mobile_new_domains_enabled(&db)
+                        .await
+                        .expect("mobile parity"),
+                    "{label}: mobile parity"
+                );
+            }
+        };
+
+        // Defaults: invite_code_required = true, mobile_new_domains = false.
+        check_parity(
+            "defaults",
+            PublicConfigFlags {
+                invite_code_required: true,
+                mobile_new_domains: false,
+            },
+        )
+        .await;
+
+        // Flip only mobile_new_domains on.
+        set_platform_override(
+            &db,
+            MOBILE_NEW_DOMAINS_FLAG_KEY,
+            &FlagTarget::Global,
+            true,
+            "actor",
+        )
+        .await
+        .expect("enable mobile");
+        check_parity(
+            "both enabled",
+            PublicConfigFlags {
+                invite_code_required: true,
+                mobile_new_domains: true,
+            },
+        )
+        .await;
+
+        // Flip invitation_code off while mobile_new_domains remains on.
+        set_platform_override(
+            &db,
+            INVITATION_CODE_FLAG_KEY,
+            &FlagTarget::Global,
+            false,
+            "actor",
+        )
+        .await
+        .expect("disable invite");
+        check_parity(
+            "invite disabled, mobile enabled",
+            PublicConfigFlags {
+                invite_code_required: false,
+                mobile_new_domains: true,
+            },
+        )
+        .await;
+
+        // Clear mobile override back to default (false) while invite stays disabled.
+        clear_platform_override(&db, MOBILE_NEW_DOMAINS_FLAG_KEY, &FlagTarget::Global)
+            .await
+            .expect("clear mobile");
+        check_parity(
+            "both disabled",
+            PublicConfigFlags {
+                invite_code_required: false,
+                mobile_new_domains: false,
+            },
+        )
+        .await;
     }
 
     #[test]
