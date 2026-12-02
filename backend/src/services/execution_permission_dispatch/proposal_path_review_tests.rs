@@ -609,7 +609,7 @@ async fn rest_policy_forwarded_workspace_and_sheets_review_replay_repeat_and_ref
         proxy_service::TARGET_HTTP_CLIENT_BUILDER.scope(echo.client_builder.clone(), async {
             let route = format!("/proxy/s/{slug}/v4/spreadsheets/book/values/Acceptance%21A1%3AB1?valueInputOption=RAW");
             let initial = rest_json(&f,"PUT",&route).await;
-            assert_eq!(initial.0, StatusCode::CONFLICT, "{}", initial.1);
+            assert_eq!(initial.0, StatusCode::FORBIDDEN, "{}", initial.1);
             let request = proposal(&f).await;
             let p = proposals::proposal(&request).unwrap();
             assert_eq!(p.review.operation,"PUT /v4/spreadsheets/book/values/Acceptance%21A1%3AB1");
@@ -676,7 +676,7 @@ async fn rest_scoped_forwarding_keeps_decoded_timestamp_identity_for_review_repl
     let row = scoped_specialist(&mut f, &row, &scopes).await;
     let route = format!("/proxy/{}/events/2026-12-01T10%3A00%3A00Z", f.catalog);
     let initial = rest_json(&f, "POST", &route).await;
-    assert_eq!(initial.0, StatusCode::CONFLICT, "{}", initial.1);
+    assert_eq!(initial.0, StatusCode::FORBIDDEN, "{}", initial.1);
     let request = proposal(&f).await;
     assert!(f.server.received_requests().await.unwrap().is_empty());
     proposals::decide(
@@ -716,7 +716,7 @@ async fn rest_scoped_forwarding_keeps_decoded_timestamp_identity_for_review_repl
 async fn rest_residual_percent_channel_gap_refuses_before_any_legacy_review() {
     for mode in [
         crate::models::assistant_settings::AccessMode::AskEveryTime,
-        crate::models::assistant_settings::AccessMode::Autopilot,
+        crate::models::assistant_settings::AccessMode::Nyxmode,
     ] {
         let (f, _row, _) = channel_turn("rest_residual_channel_gap", false).await;
         crate::services::assistant_settings_service::update(
@@ -893,7 +893,7 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for RefuseMismat
 #[tokio::test]
 async fn rest_resume_mismatched_paths_with_and_without_percent_refuse_without_consuming_original() {
     let (f, row) = assistant("rest_resume_path_mismatch").await;
-    assert_eq!(write_call(&f).await.0, StatusCode::CONFLICT);
+    assert_eq!(write_call(&f).await.0, StatusCode::FORBIDDEN);
     let request = proposal(&f).await;
     proposals::decide(
         &f.state,
@@ -939,7 +939,7 @@ async fn rest_residual_percent_keeps_external_idempotency_conflict_detection() {
     f.enroll(true).await;
     let id = Uuid::new_v4().to_string();
     for (path, expected) in [
-        ("status", StatusCode::CONFLICT),
+        ("status", StatusCode::FORBIDDEN),
         ("status%2521", StatusCode::CONFLICT),
     ] {
         let response = f
