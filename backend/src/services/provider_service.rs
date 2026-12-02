@@ -7554,6 +7554,31 @@ pub async fn create_provider_with_revocation(
         token_request_encoding.as_deref(),
         Some(&oauth_request_headers),
     )?;
+    super::oauth_flow::validate_client_authentication(
+        provider_type,
+        token_endpoint_auth_method,
+        oauth_config
+            .as_ref()
+            .is_some_and(|oauth| oauth.supports_pkce),
+        oauth_config
+            .as_ref()
+            .is_some_and(|oauth| oauth.client_secret.is_some()),
+    )?;
+    if token_endpoint_auth_method == "none" && credential_mode != "admin" {
+        return Err(AppError::ValidationError(
+            "Public OAuth clients require admin credential mode".into(),
+        ));
+    }
+    if token_endpoint_auth_method == "none"
+        && !oauth_config
+            .as_ref()
+            .and_then(|oauth| oauth.client_id.as_ref())
+            .is_some_and(|id| !id.trim().is_empty())
+    {
+        return Err(AppError::ValidationError(
+            "Public OAuth clients require a nonempty client ID".into(),
+        ));
+    }
     let valid_types = ["oauth2", "api_key", "device_code", "telegram_widget"];
     if !valid_types.contains(&provider_type) {
         return Err(AppError::ValidationError(format!(
@@ -7962,8 +7987,44 @@ pub async fn update_provider_if_unchanged(
             "client_secret must not be empty; use clear_client_credentials to remove platform credentials".to_string(),
         ));
     }
+    let effective_auth_method = updates
+        .token_endpoint_auth_method
+        .as_deref()
+        .unwrap_or(&existing.token_endpoint_auth_method);
+    let effective_pkce = updates.supports_pkce.unwrap_or(existing.supports_pkce);
+    if effective_auth_method == "none"
+        && updates
+            .credential_mode
+            .as_deref()
+            .unwrap_or(&existing.credential_mode)
+            != "admin"
+    {
+        return Err(AppError::ValidationError(
+            "Public OAuth clients require admin credential mode".into(),
+        ));
+    }
+    if effective_auth_method != existing.token_endpoint_auth_method
+        && existing.client_id_encrypted.is_some()
+        && !clearing_credentials
+    {
+        return Err(AppError::ValidationError(
+            "Clear the existing OAuth client before changing its authentication method, then configure the new client and reconnect".into(),
+        ));
+    }
+    let effective_secret = !clearing_credentials
+        && (updates.client_secret.is_some() || existing.client_secret_encrypted.is_some());
+    super::oauth_flow::validate_client_authentication(
+        &existing.provider_type,
+        effective_auth_method,
+        effective_pkce,
+        effective_secret,
+    )?;
     if existing.provider_type == "oauth2"
-        && (updates.client_id.is_some() || updates.client_secret.is_some())
+        && effective_auth_method != "none"
+        && !clearing_credentials
+        && (updates.client_id.is_some()
+            || updates.client_secret.is_some()
+            || updates.token_endpoint_auth_method.is_some())
     {
         let cid_present = updates.client_id.is_some() || existing.client_id_encrypted.is_some();
         let sec_present =
@@ -8154,7 +8215,7 @@ pub async fn update_provider_if_unchanged(
     }
 
     if let Some(ref method) = updates.token_endpoint_auth_method {
-        let valid_methods: [&str; 2] = ["client_secret_post", "client_secret_basic"];
+        let valid_methods = ["client_secret_post", "client_secret_basic", "none"];
         if !valid_methods.contains(&method.as_str()) {
             return Err(AppError::ValidationError(format!(
                 "token_endpoint_auth_method must be one of: {}",
@@ -12733,6 +12794,149 @@ mod tests {
             ),
             "cleared provider must not report platform credentials"
         );
+    }
+
+    #[tokio::test]
+    async fn public_oauth_create_update_and_manager_boundaries() {
+        let db = connect_test_database("public_oauth_lifecycle")
+            .await
+            .expect("MongoDB required");
+        let enc = test_encryption_keys();
+        let create =
+            |mode: &'static str, pkce, id: Option<&'static str>, secret: Option<&'static str>| {
+                super::create_provider(
+                    &db,
+                    &enc,
+                    "Public PKCE",
+                    "public-pkce",
+                    "oauth2",
+                    mode,
+                    "none",
+                    Some(super::OAuthProviderInput {
+                        authorization_url: "https://example.com/authorize".into(),
+                        token_url: "https://example.com/token".into(),
+                        revocation_url: None,
+                        default_scopes: None,
+                        client_id: id.map(Into::into),
+                        client_secret: secret.map(Into::into),
+                        supports_pkce: pkce,
+                    }),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "manager",
+                    None,
+                    None,
+                    None,
+                )
+            };
+        for (mode, pkce, id, secret) in [
+            ("admin", false, Some("public-id"), None),
+            ("admin", true, Some("public-id"), Some("secret")),
+            ("both", true, Some("public-id"), None),
+            ("user", true, Some("public-id"), None),
+            ("admin", true, None, None),
+        ] {
+            assert!(matches!(
+                create(mode, pkce, id, secret).await,
+                Err(AppError::ValidationError(_))
+            ));
+        }
+        let public = create("admin", true, Some("public-id"), None)
+            .await
+            .unwrap();
+        assert!(
+            crate::services::user_credentials_service::provider_has_admin_oauth_credentials(
+                &public
+            )
+        );
+        assert!(public.client_id_encrypted.is_some());
+        assert!(public.client_secret_encrypted.is_none());
+        for update in [
+            super::ProviderUpdateInput {
+                supports_pkce: Some(false),
+                ..Default::default()
+            },
+            super::ProviderUpdateInput {
+                credential_mode: Some("both".into()),
+                ..Default::default()
+            },
+            super::ProviderUpdateInput {
+                client_secret: Some("secret".into()),
+                ..Default::default()
+            },
+            super::ProviderUpdateInput {
+                token_endpoint_auth_method: Some("client_secret_basic".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                super::update_provider(&db, &enc, &public.id, update).await,
+                Err(AppError::ValidationError(_))
+            ));
+        }
+
+        // Catalog Managers cannot create a public client or edit even their own.
+        let request = serde_json::from_value(serde_json::json!({
+            "name": "Public", "slug": "public", "provider_type": "oauth2",
+            "token_endpoint_auth_method": "none", "supports_pkce": true,
+        }))
+        .unwrap();
+        assert!(matches!(
+            crate::handlers::catalog_authority::check_provider_create(&request),
+            Err(AppError::Forbidden(_))
+        ));
+        let state = crate::test_utils::test_app_state(db.clone());
+        let request = serde_json::from_value(serde_json::json!({"name":"Metadata"})).unwrap();
+        assert!(matches!(
+            crate::handlers::catalog_authority::check_provider_update(
+                &state, "manager", &public, &request
+            )
+            .await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        super::update_provider(
+            &db,
+            &enc,
+            &public.id,
+            super::ProviderUpdateInput {
+                clear_client_credentials: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let confidential = super::update_provider(
+            &db,
+            &enc,
+            &public.id,
+            super::ProviderUpdateInput {
+                token_endpoint_auth_method: Some("client_secret_basic".into()),
+                client_id: Some("confidential-id".into()),
+                client_secret: Some("real-secret".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(confidential.client_secret_encrypted.is_some());
+        assert!(matches!(
+            super::update_provider(
+                &db,
+                &enc,
+                &public.id,
+                super::ProviderUpdateInput {
+                    token_endpoint_auth_method: Some("none".into()),
+                    ..Default::default()
+                }
+            )
+            .await,
+            Err(AppError::ValidationError(_))
+        ));
     }
 
     // ── seed_default_services idempotency ──────────────────────────

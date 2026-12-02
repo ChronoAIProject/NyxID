@@ -2919,10 +2919,10 @@ Register a new provider configuration. OAuth2 providers require additional field
 | `revocation_url`    | string   | No       | Deprecated RFC 7009 alias; mapped to `revocation` when the structured field is omitted |
 | `default_scopes`    | string[] | No       | Default OAuth2 scopes to request                                     |
 | `client_id`         | string   | OAuth2   | OAuth2 client ID (required for `oauth2` type, encrypted at rest)     |
-| `client_secret`     | string   | OAuth2   | OAuth2 client secret (required for `oauth2` type, encrypted at rest) |
+| `client_secret`     | string   | OAuth2   | Confidential OAuth2 client secret (encrypted at rest); omitted for explicit public PKCE clients |
 | `supports_pkce`     | boolean  | No       | Whether the provider supports PKCE (default: `false`)                |
 | `authorization_nonce_required` | boolean | No | Default `false`; generate a fresh nonce for each hosted OAuth2 authorization-code attempt. See the hosted nonce contract below. |
-| `token_endpoint_auth_method` | string | No | `client_secret_post` (default) or `client_secret_basic`             |
+| `token_endpoint_auth_method` | string | No | `client_secret_post` (default), `client_secret_basic`, or public PKCE `none`; see [managed OAuth connectors](MANAGED_OAUTH_CONNECTORS.md#connecting) |
 | `extra_auth_params` | object   | No       | Extra authorization URL parameters (e.g., `{"access_type": "offline"}`) |
 | `device_code_url`   | string   | device_code | Device authorization endpoint (required for `device_code` type)   |
 | `device_token_url`  | string   | device_code | Device token polling endpoint (required for `device_code` type)   |
@@ -3070,7 +3070,7 @@ Update a provider configuration. Only the provided fields are updated (partial u
 | `client_secret`     | string   | No       | OAuth2 client secret (encrypted at rest)             |
 | `supports_pkce`     | boolean  | No       | PKCE support flag                                    |
 | `authorization_nonce_required` | boolean | No | Set or clear the hosted OAuth2 authorization nonce capability. Omission preserves the stored setting. |
-| `token_endpoint_auth_method` | string | No | `client_secret_post` or `client_secret_basic`       |
+| `token_endpoint_auth_method` | string | No | `client_secret_post`, `client_secret_basic`, or public PKCE `none`; see [managed OAuth connectors](MANAGED_OAUTH_CONNECTORS.md#connecting) |
 | `extra_auth_params` | object   | No       | Extra authorization URL parameters                   |
 | `device_code_url`   | string   | No       | Device authorization endpoint                        |
 | `device_token_url`  | string   | No       | Device token polling endpoint                        |

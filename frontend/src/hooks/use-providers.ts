@@ -460,6 +460,7 @@ export function useUpdateProvider(providerId: string) {
       readonly description?: string;
       readonly is_active?: boolean;
       readonly credential_mode?: string;
+      readonly token_endpoint_auth_method?: string;
       readonly authorization_url?: string;
       readonly token_url?: string;
       revocation_url?: string;

@@ -105,6 +105,7 @@ function ProviderEditForm({ source }: { readonly source: ProviderConfig }) {
     control: form.control,
     name: "provider_type",
   });
+  const watchedClientAuth = useWatch({ control: form.control, name: "token_endpoint_auth_method" });
 
   function onSubmit(data: UpdateProviderFormData) {
     const before = providerFormPayload(providerFormValues(provider));
@@ -403,7 +404,7 @@ function ProviderEditForm({ source }: { readonly source: ProviderConfig }) {
                   )}
                 />
 
-                <FormField
+                {watchedClientAuth !== "none" && <FormField
                   control={form.control}
                   name="client_secret"
                   render={({ field }) => (
@@ -427,7 +428,7 @@ function ProviderEditForm({ source }: { readonly source: ProviderConfig }) {
                       <FormMessage />
                     </FormItem>
                   )}
-                />
+                />}
 
                 <FormField
                   control={form.control}
@@ -682,9 +683,39 @@ function ProviderEditForm({ source }: { readonly source: ProviderConfig }) {
 
             {(isOAuth || isDeviceCode) && (
               <div className="space-y-2 rounded-md border border-border p-3 text-13">
-                <p>{translateUi("Token endpoint authentication:")}{" "}
-                  {provider.token_endpoint_auth_method}
-                </p>
+                <FormField
+                  control={form.control}
+                  name="token_endpoint_auth_method"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>
+                        {translateUi("Token endpoint authentication:")}
+                      </FormLabel>
+                      <Select
+                        value={field.value ?? "client_secret_post"}
+                        onValueChange={field.onChange}
+                      >
+                        <FormControl>
+                          <SelectTrigger>
+                            <SelectValue />
+                          </SelectTrigger>
+                        </FormControl>
+                        <SelectContent>
+                          <SelectItem value="client_secret_post">
+                            {translateUi("client_secret_post")}
+                          </SelectItem>
+                          <SelectItem value="client_secret_basic">
+                            {translateUi("client_secret_basic")}
+                          </SelectItem>
+                          {isOAuth && isAdmin && (
+                            <SelectItem value="none">{translateUi("Public client (PKCE, no secret)")}</SelectItem>
+                          )}
+                        </SelectContent>
+                      </Select>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
                 {isDeviceCode && (
                   <p>{translateUi("Device code format: ")}{provider.device_code_format}</p>
                 )}

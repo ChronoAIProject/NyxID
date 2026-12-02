@@ -209,6 +209,15 @@ just before sending. OAuth-client requests require HTTPS or exact loopback,
 disable redirects, and redact error bodies while retaining HTTP status and
 NyxID numeric error code. Device-code providers can use an ID without a secret
 when their vendor permits it.
+
+Public OAuth2 applications use `token_endpoint_auth_method: none`, require
+PKCE and `credential_mode: admin`, and accept a client ID without a secret.
+Only Admins can configure them. The provider form hides the secret for this
+method; the CLI's `set-credentials`, provider wizard and catalog manifests
+require only the client ID. Existing confidential methods still require both
+values. Clear an existing application's credentials before changing its
+authentication method; a public application cannot disable PKCE or store a
+secret. See [managed OAuth connectors](MANAGED_OAUTH_CONNECTORS.md).
 - `nyxid admin provider update <provider> --file f.yaml --with-client` sends
   the OAuth client with the change (prompted, or `--client-id-env` /
   `--client-secret-env`). A Catalog Manager needs it to change client-bound

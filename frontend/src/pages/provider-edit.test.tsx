@@ -51,11 +51,14 @@ const provider: ProviderConfig = {
 function renderEditor(
   credentialMode: ProviderConfig["credential_mode"] = "both",
   authorizationNonceRequired?: boolean,
+  clientAuth: string = "client_secret_basic",
 ) {
   vi.spyOn(api, "get").mockResolvedValue({
     ...provider,
     credential_mode: credentialMode,
     authorization_nonce_required: authorizationNonceRequired,
+    token_endpoint_auth_method: clientAuth,
+    has_client_secret: clientAuth !== "none",
   });
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -69,6 +72,20 @@ function renderEditor(
 
 describe("ProviderEditPage", () => {
   beforeEach(() => vi.restoreAllMocks());
+
+  it("saves only the client ID for a managed public PKCE app", async () => {
+    const put = vi.spyOn(api, "put").mockResolvedValue(provider);
+    const user = userEvent.setup();
+    renderEditor("admin", undefined, "none");
+    const clientId = await screen.findByLabelText(/^Client ID/);
+    expect(screen.queryByLabelText(/^Client Secret/)).not.toBeInTheDocument();
+    await user.type(clientId, "public-client-id");
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    await user.click(await screen.findByRole("button", { name: "Confirm changes" }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith("/providers/twitter-provider", {
+      client_id: "public-client-id",
+    }));
+  });
 
   it("submits OAuth app credentials without retyping the configured URLs", async () => {
     const put = vi.spyOn(api, "put").mockResolvedValue(provider);
