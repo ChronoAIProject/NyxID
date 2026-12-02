@@ -627,9 +627,12 @@ async fn fx_rederive_prevalidates_batch_and_rolls_back_late_conflicts() {
         .unwrap()
         .unwrap();
     assert_eq!(first.applied_sg_tax_codes, vec!["sg_gst_9"]);
-    let mut second = first.clone();
-    second.id = Uuid::new_v4().to_string();
-    second.lago_invoice_id = "second".into();
+    let mut second = db
+        .collection::<BillingInvoiceFxSnapshot>(SNAPSHOTS)
+        .find_one(doc! {"lago_invoice_id":"second"})
+        .await
+        .unwrap()
+        .unwrap();
     second.history = vec![second.current.clone(); 100];
     db.collection::<BillingInvoiceFxSnapshot>(SNAPSHOTS)
         .replace_one(doc! {"lago_invoice_id":"second"}, second)
