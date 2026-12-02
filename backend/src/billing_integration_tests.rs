@@ -1,6 +1,7 @@
 mod billing_profile_tests;
 mod bills;
 pub(crate) mod hold_release;
+mod invoice_fx_pdf_tests;
 mod operations;
 mod org_wallet;
 mod stripe_purchases;
@@ -344,6 +345,15 @@ impl LagoApi for FakeLago {
             .invoice_data
             .clone()
             .unwrap_or(serde_json::json!({"invoices":[], "meta":{"total_count":0}})))
+    }
+    async fn invoice_detail(&self, id: &str) -> AppResult<Option<serde_json::Value>> {
+        Ok(self
+            .invoice_data
+            .as_ref()
+            .and_then(|v| v.get("invoices"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|rows| rows.iter().find(|i| i["lago_id"].as_str() == Some(id)))
+            .cloned())
     }
     async fn invoice_summary(
         &self,

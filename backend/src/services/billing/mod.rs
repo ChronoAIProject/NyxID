@@ -9,6 +9,7 @@ pub mod funding;
 pub mod funding_links;
 pub mod grants;
 mod hold_conservation;
+pub mod invoice_fx;
 pub mod lago_client;
 pub mod ledger;
 pub mod machine_runtime;

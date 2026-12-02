@@ -317,6 +317,11 @@ pub trait LagoApi: Send + Sync {
     async fn credit_invoices(&self, _external_customer_id: &str) -> AppResult<Vec<InvoiceSummary>> {
         Ok(Vec::new())
     }
+    async fn invoice_detail(&self, _lago_invoice_id: &str) -> AppResult<Option<Value>> {
+        Err(AppError::BillingProviderUnavailable(
+            "Lago invoice detail unavailable".into(),
+        ))
+    }
     /// A single invoice, or None when it does not exist.
     async fn invoice_summary(&self, _lago_invoice_id: &str) -> AppResult<Option<InvoiceSummary>> {
         Ok(None)
@@ -1726,6 +1731,21 @@ impl LagoApi for LagoClient {
         )
         .await
         .map_err(lago_error_to_app)
+    }
+
+    async fn invoice_detail(&self, id: &str) -> AppResult<Option<Value>> {
+        match self
+            .json_request(
+                reqwest::Method::GET,
+                &format!("invoices/{}", urlencoding::encode(id)),
+                None,
+            )
+            .await
+        {
+            Ok(raw) => Ok(raw.get("invoice").cloned()),
+            Err(e) if e.status == Some(StatusCode::NOT_FOUND) => Ok(None),
+            Err(e) => Err(lago_error_to_app(e)),
+        }
     }
 
     async fn credit_invoices(&self, external_customer_id: &str) -> AppResult<Vec<InvoiceSummary>> {

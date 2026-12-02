@@ -1207,6 +1207,22 @@ pub static ENTRIES: &[Entry] = &[
         ),
     },
     Entry {
+        collection: "billing_fx_rates",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("operator exchange rates without customer identity"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "billing_fx_rates stores public numeric exchange rates and source/date policy; no buyer or creator personal identity.",
+    },
+    Entry {
+        collection: "billing_invoice_fx_snapshots",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Section("billing"),
+        export_selector: ExportSelector::Person("owner_id"),
+        why: "billing_invoice_fx_snapshots retains invoice identity and exact numeric USD/SGD presentation and correction history; no mutable buyer or seller details.",
+    },
+    Entry {
         collection: "billing_profiles",
         owner: OwnerSelector::Fields(&["owner_id"]),
         erasure: Erasure::LocalInventory,

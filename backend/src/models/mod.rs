@@ -16,6 +16,7 @@ pub mod auth_device_code;
 pub mod authorization_code;
 pub mod billing_credit_transfer;
 pub mod billing_funding_link;
+pub mod billing_fx;
 pub mod billing_ledger;
 pub mod billing_plan_sync;
 pub mod billing_profile;

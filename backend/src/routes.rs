@@ -1613,6 +1613,19 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/billing/config",
             get(handlers::admin_billing::get_config).put(handlers::admin_billing::put_config),
         )
+        .route(
+            "/billing/fx-rates",
+            get(handlers::admin_billing::list_fx_rates)
+                .post(handlers::admin_billing::create_fx_rate),
+        )
+        .route(
+            "/billing/fx-rates/{id}/supersede",
+            post(handlers::admin_billing::supersede_fx_rate),
+        )
+        .route(
+            "/billing/fx-snapshots/rederive",
+            post(handlers::admin_billing::rederive_fx),
+        )
         .route("/billing/rates", get(handlers::admin_billing::get_rates))
         .route(
             "/billing/stripe/enroll",

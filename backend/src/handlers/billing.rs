@@ -1441,7 +1441,41 @@ pub struct CurrentBillResponse {
     pub total: Credits,
 }
 #[derive(Debug, Serialize, ToSchema)]
+pub struct SgdInvoiceEquivalentResponse {
+    pub currency: String,
+    pub fx_rate_id: String,
+    pub fx_rate: String,
+    pub fx_effective_date: String,
+    pub fx_source: String,
+    pub rounding_mode: String,
+    pub subtotal_cents: String,
+    pub tax_cents: String,
+    pub rounding_adjustment_cents: String,
+    pub total_cents: String,
+    pub prepaid_credits_applied_cents: String,
+    pub amount_due_cents: String,
+}
+impl From<crate::models::billing_fx::SgdInvoiceEquivalent> for SgdInvoiceEquivalentResponse {
+    fn from(s: crate::models::billing_fx::SgdInvoiceEquivalent) -> Self {
+        Self {
+            currency: s.currency,
+            fx_rate_id: s.fx_rate_id,
+            fx_rate: s.fx_rate,
+            fx_effective_date: s.fx_effective_date,
+            fx_source: s.fx_source,
+            rounding_mode: s.rounding_mode,
+            subtotal_cents: s.subtotal_cents.to_string(),
+            tax_cents: s.tax_cents.to_string(),
+            rounding_adjustment_cents: s.rounding_adjustment_cents.to_string(),
+            total_cents: s.total_cents.to_string(),
+            prepaid_credits_applied_cents: s.prepaid_credits_applied_cents.to_string(),
+            amount_due_cents: s.amount_due_cents.to_string(),
+        }
+    }
+}
+#[derive(Debug, Serialize, ToSchema)]
 pub struct UsageInvoiceResponse {
+    pub sgd_equivalent: Option<SgdInvoiceEquivalentResponse>,
     pub id: String,
     pub number: String,
     pub issuing_date: String,
@@ -1549,6 +1583,19 @@ pub async fn list_invoices(
         .ok_or_else(|| AppError::BillingNotConfigured("Lago client is not configured".into()))?;
     let result =
         crate::services::billing::bill::past(lago.as_ref(), &wallet, page, per_page).await?;
+    let mut summaries = std::collections::HashMap::new();
+    for invoice in &result.invoices {
+        if let Some(snapshot) = crate::services::billing::invoice_fx::snapshot(
+            &state.db,
+            &owner.owner_id,
+            invoice,
+            &state.config,
+        )
+        .await?
+        {
+            summaries.insert(invoice.id.clone(), snapshot.current.sgd);
+        }
+    }
     Ok(Json(UsageInvoicesResponse {
         owner_id: owner.owner_id,
         page,
@@ -1558,6 +1605,7 @@ pub async fn list_invoices(
             .invoices
             .into_iter()
             .map(|i| UsageInvoiceResponse {
+                sgd_equivalent: summaries.remove(&i.id).map(Into::into),
                 id: i.id,
                 number: i.number,
                 issuing_date: i.issuing_date,
