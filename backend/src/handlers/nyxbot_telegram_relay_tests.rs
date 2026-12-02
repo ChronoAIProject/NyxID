@@ -277,6 +277,27 @@ async fn quoted_files_stay_out_of_gateway_payload_but_reach_the_owner_turn() {
         assert!(body_text(response).await.contains("Here is your answer"));
         let captured = calls.lock().await;
         assert_eq!(captured.len(), if own { 2 } else { 1 });
+        let contexts = super::turn_context_tests::contexts(captured.last().unwrap());
+        assert_eq!(
+            contexts[0]["source_message"],
+            json!({
+                "platform_message_id":message_id.to_string(),"platform_chat_id":"7"
+            })
+        );
+        let listing = captured.last().unwrap()["input"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("Message attachments ("))
+            .unwrap()
+            .split_once("): ")
+            .unwrap()
+            .1;
+        let listed: Vec<Value> = serde_json::from_str(listing).unwrap();
+        assert_eq!(listed.len(), usize::from(own) + 1);
+        for item in listed {
+            assert_eq!(item["source_event_id"], contexts[0]["source_event_id"]);
+        }
         let model_input = captured.last().unwrap().to_string();
         assert!(model_input.contains("quoted.txt"));
         assert!(model_input.contains("Destination: Telegram."));

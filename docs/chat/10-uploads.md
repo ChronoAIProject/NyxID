@@ -395,6 +395,19 @@ per-item outcomes. A retry reads that receipt first, so it cannot bind twice,
 reset retention dates or change a committed result. Bound images use the same
 upstream capability negotiation and explicit fallback as browser images.
 
+The specialist-facing current-turn attachment listing adds `source_event_id`
+for each channel upload whose exact source remains in the turn's validated
+channel context. The consuming message's successful `media_bound` outcomes join
+each `upload_id` to its accepted event, independently for coalesced messages;
+the upload's media selector key is not an event ID. Earlier-bound Telegram
+owner uploads retain their exact upload UUIDs privately on their admitted source
+context (at most ten), intersected with the consuming message's bound attachments.
+The identifier joins the listing to the structured source reference described in
+[Callback acknowledgment](../CHANNEL_BOT_RELAY.md#callback-acknowledgment).
+It confers no access. Browser listing bytes, stored attachment origins, public
+attachment DTOs and attachment/history tool contracts retain their existing
+shape. Guest turns retain their separate current-message input and tool limits.
+
 Discord uses its pinned CDN hosts; Slack uses its authenticated file endpoints;
 WhatsApp resolves the stored numeric media ID through Graph before a validated
 CDN download; X uses its live OAuth connection and pinned media hosts. No

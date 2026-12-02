@@ -2149,11 +2149,10 @@ async fn execute_turn_inner(
     decisions.push_str(&turn_notes(state, row, agent.as_ref(), previous).await);
     // Authenticated channel provenance is required, including every retained
     // queued source. Never run with a partially rendered or omitted identity.
-    decisions.push_str(
-        &super::channel_turn_context::turn_notes(&state.db, row)
-            .await
-            .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?,
-    );
+    let channel_notes = super::channel_turn_context::validated_turn_notes(&state.db, row)
+        .await
+        .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
+    decisions.push_str(&channel_notes.text);
     decisions.push_str(
         &crate::services::async_service_operation::input_context(state, row)
             .await
@@ -2343,14 +2342,16 @@ async fn execute_turn_inner(
         .session_instructions(recap, &saved_recap, load_recap)
         .await
         .map_err(|_| TurnError::new("assistant_unavailable"))?;
-    let mut attachments = crate::services::assistant_upload_service::turn_attachments(
-        &state.db,
-        &row.user_id,
-        &row.id,
-        turn_id,
-    )
-    .await
-    .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
+    let (mut attachments, attachment_sources) =
+        crate::services::assistant_upload_service::turn_attachment_inputs(
+            &state.db,
+            &row.user_id,
+            &row.id,
+            turn_id,
+            &channel_notes,
+        )
+        .await
+        .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
     // Preserve posted metadata for explicit withheld/expired notices, while
     // only live, authorized attachments proceed to the shared modality gate.
     let listed_attachments = attachments.clone();
@@ -2408,7 +2409,11 @@ async fn execute_turn_inner(
         // Never suggest attachment or machine tools to a channel guest.
         String::new()
     } else {
-        crate::services::assistant_upload_service::listing(&listed_attachments, model_text_only)
+        crate::services::assistant_upload_service::listing_with_sources(
+            &listed_attachments,
+            model_text_only,
+            &attachment_sources,
+        )
     };
     listing.push_str(&availability_notice);
     let capabilities = if has_images && !model_text_only {
