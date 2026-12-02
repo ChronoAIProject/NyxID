@@ -148,7 +148,8 @@ without changing it. No wallet returns `not_provisioned` without a write.
 Provisioning attempts sync after creating the Lago customer; sync failure leaves
 `pending_retry` while provisioning completes. A bounded claim serializes provider
 writes. Acknowledgements match the exact claimed version, so an older response
-cannot certify a newer edit. Uncertain provider requests retain a quiet claim
+cannot certify a newer edit. Provider sync has an eight-second deadline. Uncertain provider requests retain
+a 120-second quiet claim from claim acquisition
 before retry; saved details remain available for editing. Audits contain owner,
 version and field names, never buyer values. Personal erasure deletes the local
 profile; organization deletion deletes its profile. Provider financial documents
@@ -168,7 +169,13 @@ present JSON nulls, accepted by the pinned Lago v1.50 controller and assigned by
 its upsert service. Tax assignments, currency, timezone, billing configuration,
 entity and custom sections are omitted. Sync refuses EU automatic tax management
 and compares customer tax codes before and after the write; drift holds sync and
-appears on Integrity without attempting to repair taxes.
+appears on Integrity without attempting to repair taxes. After Finance verifies
+the entity and customer tax assignments, a first-party human admin can use
+`POST /api/v1/admin/billing/profiles/{owner_id}/release-tax-guard` with a required
+reason. The chained-audited action releases an inactive hold to `pending_retry`,
+without changing profile version or taxes. The next explicit sync checks the EU
+flag and pre/post codes again; a still-unsafe entity is held again. Ordinary
+charged admission never reads or retries the buyer profile.
 
 Flow A: Stripe customer receives legal name and address; UEN/GST ID appear on
 Lago-issued credit and usage documents. Stock Lago does not map these identifiers
@@ -196,7 +203,13 @@ These are technical timing/staleness rules, without a legal validity claim.
 
 `POST /api/v1/admin/billing/fx-rates/{id}/supersede` requires an exact replacement
 rate and reason, preserves the old rate and lists affected snapshot invoice IDs.
-Automatic selection retains the original rate eligibility; replacements are
+The affected ID list covers existing snapshots only. Unsnapshotted invoices
+continue selecting the original eligible rate on first view. To find them,
+inspect issuing dates from the original rate's effective date through the day
+before the next automatic rate, capped at effective date plus the configured
+maximum age; the created-before-cutoff rule also applies. Explicitly name each
+invoice requiring correction. Automatic selection retains the original rate
+eligibility; replacements are
 explicit corrections only. `POST /api/v1/admin/billing/fx-snapshots/rederive`
 requires one to twenty named invoice IDs, a named rate ID and reason. Each
 correction commits its chained audit and snapshot history atomically. Prior

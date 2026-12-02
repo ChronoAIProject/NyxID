@@ -600,3 +600,23 @@ pub async fn rederive_fx(
         .await?,
     ))
 }
+
+#[utoipa::path(post,path="/api/v1/admin/billing/profiles/{owner_id}/release-tax-guard",tag="Admin",params(("owner_id"=String,Path)),request_body=crate::services::billing::profile::ReleaseTaxGuard,responses((status=204,description="Hold released for guarded retry")),security(("bearer_auth"=[])))]
+pub async fn release_profile_tax_guard(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(owner): Path<String>,
+    Json(body): Json<crate::services::billing::profile::ReleaseTaxGuard>,
+) -> AppResult<StatusCode> {
+    crate::handlers::login_client_context::require_first_party_human(&auth)?;
+    require_admin(&state, &auth).await?;
+    crate::services::billing::profile::release_tax_guard(
+        &state.db,
+        &owner,
+        body,
+        &crate::services::audit_service::AuditActor::from_auth_user(&auth),
+        state.audit_chain_hmac_key.as_slice(),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}

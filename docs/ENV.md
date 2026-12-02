@@ -1098,7 +1098,8 @@ Linked funding allows multiple pending member offers but only one active or paus
 ### Invoice SGD presentation
 
 - `BILLING_FX_MAX_AGE_DAYS` (default `90`): technical maximum age in days of an
-  eligible USD/SGD rate relative to the invoice UTC issuing date. Automatic
+  eligible USD/SGD rate relative to the invoice UTC issuing date. Invalid values
+  fail startup configuration parsing. Automatic
   snapshots wait until issuing date + one day + the constant three-day
   `FX_SNAPSHOT_GRACE_DAYS`; rates created at or after that cutoff are excluded.
 - `BILLING_SG_GST_TAX_CODES` (default `sg_gst_9`): comma-separated applied invoice

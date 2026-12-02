@@ -1626,6 +1626,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/billing/fx-snapshots/rederive",
             post(handlers::admin_billing::rederive_fx),
         )
+        .route(
+            "/billing/profiles/{owner_id}/release-tax-guard",
+            post(handlers::admin_billing::release_profile_tax_guard),
+        )
         .route("/billing/rates", get(handlers::admin_billing::get_rates))
         .route(
             "/billing/stripe/enroll",

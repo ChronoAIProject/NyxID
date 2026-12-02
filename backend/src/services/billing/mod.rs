@@ -97,7 +97,7 @@ pub async fn startup_diagnostics(
     while let Some(p) = profiles.try_next().await? {
         items.push(BillingStartupDiagnostic{code:format!("billing_profile_tax_guard:{}",p.id),severity:DiagnosticSeverity::Action,technical_details:None,
             summary:"Billing profile sync is held by the tax guard".into(),detail:"Automatic tax management is enabled or the customer tax codes changed during profile sync".into(),
-            remediation:"Verify the billing entity and customer taxes with Finance; never repair tax codes through profile sync".into(),detected_at:p.updated_at});
+            remediation:"Verify the billing entity and customer taxes with Finance, then use the audited release-tax-guard admin action; never repair taxes through profile sync".into(),detected_at:p.updated_at});
     }
 
     let migration = db
@@ -534,14 +534,6 @@ impl BillingService {
         // exact-accounting cutover fence that `ensure_owner_wallet` applies.
         exact_migration::require_ready(&self.db).await?;
         if let Some(wallet) = provisioning::get_wallet(&self.db, owner_id).await? {
-            let _ = profile::sync(
-                &self.db,
-                lago,
-                self.stripe.as_ref(),
-                owner_id,
-                Some(&wallet),
-            )
-            .await;
             return Ok(provisioning::ProvisionedWallet {
                 wallet,
                 created: false,
@@ -612,7 +604,7 @@ impl BillingService {
         let existing = self
             .db
             .collection::<Document>(crate::models::billing_topup_session::COLLECTION_NAME)
-            .find_one(doc! {"owner_id":owner_id,"idempotency_key":&key})
+            .find_one(doc! {"_id":provisioning::deterministic_topup_session_id(owner_id,&key),"owner_id":owner_id})
             .await?;
         if existing.is_none() && profile::get(&self.db, owner_id).await?.is_some() {
             let provisioned = self.ensure_wallet(owner_id).await?;

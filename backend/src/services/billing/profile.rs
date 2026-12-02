@@ -384,3 +384,35 @@ pub(crate) async fn checkout_ready(
     }
     Ok(())
 }
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseTaxGuard {
+    pub reason: String,
+}
+pub async fn release_tax_guard(
+    db: &Database,
+    owner: &str,
+    input: ReleaseTaxGuard,
+    actor: &AuditActor,
+    key: &[u8],
+) -> AppResult<()> {
+    if Uuid::parse_str(owner).is_err()
+        || input.reason.trim().is_empty()
+        || input.reason.len() > 500
+        || input.reason.chars().any(char::is_control)
+    {
+        return Err(AppError::ValidationError(
+            "A valid owner and bounded release reason are required".into(),
+        ));
+    }
+    let ctx = (db, owner, input, actor, key);
+    transaction_service::run_db_only(db,&ctx,|tx,c|Box::pin(async move {
+        let (db,owner,input,actor,key)=c;
+        let changed=db.collection::<Document>(COLLECTION_NAME).find_one_and_update(
+            doc!{"owner_id":*owner,"lago_sync_status":"held_tax_guard","$or":[{"sync_claim_until":Bson::Null},{"$expr":{"$lte":["$sync_claim_until","$$NOW"]}}]},
+            doc!{"$set":{"lago_sync_status":"pending_retry","lago_sync_error":Bson::Null,"sync_claim_id":Bson::Null,"sync_claim_until":Bson::Null,"sync_retry_count":0_i64,"sync_next_retry_at":Bson::Null}})
+            .session(&mut *tx).await?.ok_or_else(||AppError::Conflict("Profile is not held or its sync is still active".into()))?;
+        audit_service::log_actor_event_in_session(db,tx,key,actor,"billing_profile_tax_guard_released",serde_json::json!({"owner_id":owner,"version":changed.get_i64("version").ok(),"reason":input.reason})).await?;Ok(())
+    })).await
+}

@@ -1585,15 +1585,22 @@ pub async fn list_invoices(
         crate::services::billing::bill::past(lago.as_ref(), &wallet, page, per_page).await?;
     let mut summaries = std::collections::HashMap::new();
     for invoice in &result.invoices {
-        if let Some(snapshot) = crate::services::billing::invoice_fx::snapshot(
+        match crate::services::billing::invoice_fx::snapshot(
             &state.db,
             &owner.owner_id,
             invoice,
             &state.config,
         )
-        .await?
+        .await
         {
-            summaries.insert(invoice.id.clone(), snapshot.current.sgd);
+            Ok(Some(snapshot)) => {
+                summaries.insert(invoice.id.clone(), snapshot.current.sgd);
+            }
+            Ok(None) => {}
+            Err(AppError::BillingProviderUnavailable(_)) => {
+                tracing::warn!(invoice_id=%invoice.id,"Invoice SGD summary unavailable; retaining original amounts");
+            }
+            Err(error) => return Err(error),
         }
     }
     Ok(Json(UsageInvoicesResponse {
