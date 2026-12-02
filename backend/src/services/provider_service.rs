@@ -8004,11 +8004,12 @@ pub async fn update_provider_if_unchanged(
         ));
     }
     if effective_auth_method != existing.token_endpoint_auth_method
+        && (effective_auth_method == "none" || existing.token_endpoint_auth_method == "none")
         && existing.client_id_encrypted.is_some()
         && !clearing_credentials
     {
         return Err(AppError::ValidationError(
-            "Clear the existing OAuth client before changing its authentication method, then configure the new client and reconnect".into(),
+            "Clear the existing OAuth client before switching between public and confidential authentication, then configure the new client and reconnect".into(),
         ));
     }
     let effective_secret = !clearing_credentials
@@ -12924,6 +12925,23 @@ mod tests {
         .await
         .unwrap();
         assert!(confidential.client_secret_encrypted.is_some());
+        // Existing confidential clients can still switch Basic/Post in place.
+        let post = super::update_provider(
+            &db,
+            &enc,
+            &public.id,
+            super::ProviderUpdateInput {
+                token_endpoint_auth_method: Some("client_secret_post".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(post.client_id_encrypted, confidential.client_id_encrypted);
+        assert_eq!(
+            post.client_secret_encrypted,
+            confidential.client_secret_encrypted
+        );
         assert!(matches!(
             super::update_provider(
                 &db,

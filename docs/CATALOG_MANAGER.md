@@ -215,8 +215,8 @@ PKCE and `credential_mode: admin`, and accept a client ID without a secret.
 Only Admins can configure them. The provider form hides the secret for this
 method; the CLI's `set-credentials`, provider wizard and catalog manifests
 require only the client ID. Existing confidential methods still require both
-values. Clear an existing application's credentials before changing its
-authentication method; a public application cannot disable PKCE or store a
+values. Clear an existing application's credentials before switching between
+public and confidential authentication; a public application cannot disable PKCE or store a
 secret. See [managed OAuth connectors](MANAGED_OAUTH_CONNECTORS.md).
 - `nyxid admin provider update <provider> --file f.yaml --with-client` sends
   the OAuth client with the change (prompted, or `--client-id-env` /

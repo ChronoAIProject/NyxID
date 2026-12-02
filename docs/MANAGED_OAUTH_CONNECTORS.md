@@ -42,7 +42,7 @@ without a client secret. Authorization requests use S256 PKCE; code exchange
 and refresh send `client_id` without a secret or HTTP Basic authentication.
 Confidential clients retain the ID-and-secret requirement. Public client
 configuration is Admin-only. Clear existing platform credentials before
-changing their authentication method, configure the new application, and
+switching between public and confidential authentication, configure the new application, and
 reconnect existing accounts. Deploy all backend replicas and the frontend
 before opting a provider into public-client authentication; older replicas
 refuse new managed connections without a secret.

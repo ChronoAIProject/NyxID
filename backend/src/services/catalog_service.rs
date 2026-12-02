@@ -1070,7 +1070,7 @@ mod tests {
         }).unwrap();
         assert!(
             super::build_catalog_entry(
-                &svc,
+                svc.clone(),
                 Some(&provider),
                 None,
                 Some("public-id".into()),
@@ -1079,13 +1079,13 @@ mod tests {
             .has_platform_oauth_credentials
         );
         assert!(
-            !super::build_catalog_entry(&svc, Some(&provider), None, None, false)
+            !super::build_catalog_entry(svc.clone(), Some(&provider), None, None, false)
                 .has_platform_oauth_credentials
         );
         provider.supports_pkce = false;
         assert!(
             !super::build_catalog_entry(
-                &svc,
+                svc.clone(),
                 Some(&provider),
                 None,
                 Some("public-id".into()),
@@ -1097,7 +1097,7 @@ mod tests {
         provider.client_secret_encrypted = Some(vec![1]);
         assert!(
             !super::build_catalog_entry(
-                &svc,
+                svc.clone(),
                 Some(&provider),
                 None,
                 Some("public-id".into()),
