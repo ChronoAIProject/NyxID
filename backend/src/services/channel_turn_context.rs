@@ -55,7 +55,7 @@ pub(crate) async fn relay_source_message(
             "conversation_id":route,"agent_api_key_id":&channel.route_api_key_id,
             "platform_conversation_id":chat,"sender_platform_id":sender,"thread_id":thread,
         })
-        .projection(doc! {"platform":1,"platform_message_id":1,"platform_conversation_id":1})
+        .projection(doc! {"platform":1,"platform_message_id":1,"platform_conversation_id":1,"thread_context":1})
         .await
         .ok()??;
     if super::channel_platform::canonical_platform(stored.get_str("platform").ok()?)
@@ -66,8 +66,39 @@ pub(crate) async fn relay_source_message(
     source_message(
         stored.get_str("platform_message_id").ok(),
         stored.get_str("platform_conversation_id").ok(),
-        thread,
+        verified_native_thread(&stored).as_deref(),
     )
+}
+
+/// The raw routing key can be a reply root or an interaction credential.
+/// Only token-free facts tied to this exact stored message identify a thread.
+fn verified_native_thread(stored: &bson::Document) -> Option<String> {
+    use crate::models::channel_thread::{ChannelThreadFacts, TelegramTopic, ThreadKind};
+    let facts: ChannelThreadFacts =
+        bson::from_document(stored.get_document("thread_context").ok()?.clone()).ok()?;
+    if facts.version != 1
+        || Some(facts.chat_id.as_str()) != stored.get_str("platform_conversation_id").ok()
+        || Some(facts.message_id.as_str()) != stored.get_str("platform_message_id").ok()
+        || !matches!(
+            facts.kind,
+            ThreadKind::Native | ThreadKind::Topic | ThreadKind::Email
+        )
+    {
+        return None;
+    }
+    if super::channel_platform::canonical_platform(stored.get_str("platform").ok()?) == "telegram" {
+        // A forum's General-topic reply can still have a native_thread_id in
+        // legacy follow facts. topic_of evidence distinguishes it from a topic.
+        return match facts.telegram_topic {
+            Some(TelegramTopic::Topic { id })
+                if facts.native_thread_id.as_deref() == Some(id.as_str()) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        };
+    }
+    facts.native_thread_id
 }
 
 /// Follow admission already holds the exact authenticated row and resolved
@@ -105,13 +136,14 @@ fn rendered_source(source: &ChannelSourceMessage, platform: &str) -> Option<Valu
     let mut value = json!(&source);
     let decimal = |id: &str| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit());
     if super::channel_platform::canonical_platform(platform) == "telegram"
-        && let Some(chat) = source.platform_chat_id.strip_prefix("-100")
-        && decimal(chat)
+        && let Ok(chat) = source.platform_chat_id.parse::<i64>()
+        && (-1_997_852_516_352..=-1_000_000_000_001).contains(&chat)
         && decimal(&source.platform_message_id)
         && source.platform_message_id.bytes().any(|c| c != b'0')
     {
         value["link"] = json!(format!(
-            "https://t.me/c/{chat}/{}",
+            "https://t.me/c/{}/{}",
+            -chat - 1_000_000_000_000,
             source.platform_message_id
         ));
     }
@@ -413,17 +445,48 @@ mod tests {
         for (platform, chat, message, link) in [
             (
                 "telegram",
-                "-100123456",
+                "-1001234567890",
+                "42",
+                Some("https://t.me/c/1234567890/42"),
+            ),
+            (
+                "telegram-new",
+                "-1000000000009",
+                "1",
+                Some("https://t.me/c/9/1"),
+            ),
+            (
+                "telegram",
+                "-1000000000001",
+                "42",
+                Some("https://t.me/c/1/42"),
+            ),
+            (
+                "telegram",
+                "-1997852516352",
+                "42",
+                Some("https://t.me/c/997852516352/42"),
+            ),
+            (
+                "telegram",
+                "-1000000123456",
                 "42",
                 Some("https://t.me/c/123456/42"),
             ),
-            ("telegram-new", "-1009", "1", Some("https://t.me/c/9/1")),
+            ("telegram", "-100123456", "42", None),
+            ("telegram", "-1001234567", "42", None),
+            ("telegram", "-1009", "42", None),
+            ("telegram", "-1000000000000", "42", None),
+            ("telegram", "-2000000000000", "42", None),
+            ("telegram", "-1997852516353", "42", None),
+            ("telegram", "-4000000000000", "42", None),
+            ("telegram", "-9223372036854775809", "42", None),
             ("telegram", "123456", "42", None),
             ("telegram", "-123456", "42", None),
             ("telegram", "-100", "42", None),
             ("telegram", "-100oops", "42", None),
-            ("telegram", "-100123456", "0", None),
-            ("telegram", "-100123456", "om_42", None),
+            ("telegram", "-1001234567890", "0", None),
+            ("telegram", "-1001234567890", "om_42", None),
             ("lark", "oc_chat", "om_message", None),
             ("feishu", "oc_chat", "om_message", None),
             ("discord", "-100123456", "42", None),
@@ -460,6 +523,72 @@ mod tests {
         assert!(source.platform_thread_id.is_none());
         assert_eq!(format!("{source:?}"), "ChannelSourceMessage([REDACTED])");
         assert!(source_message(Some(&"x".repeat(256)), Some("oc_chat"), None).is_some());
+    }
+
+    #[test]
+    fn source_reference_2346_native_thread_requires_matching_verified_facts() {
+        use crate::models::channel_thread::{ChannelThreadFacts, TelegramTopic, ThreadKind};
+        let mut stored = doc! {"platform":"telegram","platform_message_id":"42",
+        "platform_conversation_id":"-1001234567890","thread_id":"9"};
+        assert!(verified_native_thread(&stored).is_none());
+        for (platform, kind, topic, expected) in [
+            (
+                "telegram",
+                ThreadKind::ReplyChain,
+                Some(TelegramTopic::Chat),
+                None,
+            ),
+            // Legacy follow facts can classify General-topic replies as Topic;
+            // the exact stored topic_of proof is still required here.
+            (
+                "telegram",
+                ThreadKind::Topic,
+                Some(TelegramTopic::Chat),
+                None,
+            ),
+            (
+                "telegram",
+                ThreadKind::Topic,
+                Some(TelegramTopic::Topic { id: "9".into() }),
+                Some("9"),
+            ),
+            ("lark", ThreadKind::Native, None, Some("9")),
+            ("feishu", ThreadKind::Native, None, Some("9")),
+            ("slack", ThreadKind::Native, None, Some("9")),
+            ("discord", ThreadKind::Native, None, Some("9")),
+            ("discord", ThreadKind::ReplyChain, None, None),
+        ] {
+            stored.insert("platform", platform);
+            let facts = ChannelThreadFacts {
+                version: 1,
+                kind,
+                telegram_topic: topic,
+                chat_id: "-1001234567890".into(),
+                message_id: "42".into(),
+                native_thread_id: Some("9".into()),
+                ..Default::default()
+            };
+            stored.insert("thread_context", bson::to_bson(&facts).unwrap());
+            assert_eq!(
+                verified_native_thread(&stored).as_deref(),
+                expected,
+                "{platform}"
+            );
+            for wrong in ["chat_id", "message_id"] {
+                let mut mismatched = stored.clone();
+                mismatched
+                    .get_document_mut("thread_context")
+                    .unwrap()
+                    .insert(wrong, "other");
+                assert!(verified_native_thread(&mismatched).is_none());
+            }
+            let mut unknown = stored.clone();
+            unknown
+                .get_document_mut("thread_context")
+                .unwrap()
+                .insert("version", 2);
+            assert!(verified_native_thread(&unknown).is_none());
+        }
     }
 
     #[test]

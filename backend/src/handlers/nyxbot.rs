@@ -4225,6 +4225,8 @@ async fn start_chat_turn(
                 sender.truncated_original_bytes.is_some(),
             );
             let mut source_context = source_context;
+            // Earlier-prepared uploads were dropped with the failed turn start.
+            source_context.source_attachment_ids.clear();
             source_context.text_completeness = Some(completeness);
             let mut event = queued_channel_message(&body, original_bytes);
             event.question_key = question_key;

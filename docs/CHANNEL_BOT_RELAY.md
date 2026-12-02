@@ -1679,9 +1679,16 @@ gateway-supplied locators. Only complete nonempty identifiers through 256 bytes
 without whitespace or control characters are retained. Missing, invalid or
 unavailable reference metadata is omitted without changing admission or required
 source revalidation. Legacy contexts render without the field. Telegram
-supergroup/channel chat IDs `-100<digits>` additionally supply
-`link=https://t.me/c/<digits>/<positive-message-id>`; topics keep this same link.
-Private chats, basic groups, Lark/Feishu and other platforms supply no link.
+supergroup/channel chat IDs in the inclusive Bot API range
+`-1997852516352 ..= -1000000000001` additionally supply
+`link=https://t.me/c/<channel-id>/<positive-message-id>`, where `channel-id` is
+`-chat_id - 1000000000000`, rendered without zero padding; topics keep this same
+link. Private chats, all basic groups, other Telegram ID ranges, Lark/Feishu and
+other platforms supply no link. For ordinary relay and relay-through-gateway
+input, the optional thread/topic comes only from the exact stored message's
+verified native facts; raw reply-chain routing keys do not identify a topic.
+Telegram requires the stored `is_topic_message` evidence, including for chats
+marked as forums. Followed children retain their resolved native thread facts.
 Reference data is for traceability only, grants no authority, and the turn
 guidance forbids constructing or guessing message links.
 

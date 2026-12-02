@@ -404,6 +404,10 @@ owner uploads retain their exact upload UUIDs privately on their admitted source
 context (at most ten), intersected with the consuming message's bound attachments.
 The identifier joins the listing to the structured source reference described in
 [Callback acknowledgment](../CHANNEL_BOT_RELAY.md#callback-acknowledgment).
+`source_event_id` identifies the turn source message that delivers the upload.
+For Telegram quoted or external-reply files this is the replying message,
+rather than the message where the file is first posted. A busy queued Telegram
+context omits prepared-upload IDs because those unbound uploads are discarded.
 It confers no access. Browser listing bytes, stored attachment origins, public
 attachment DTOs and attachment/history tool contracts retain their existing
 shape. Guest turns retain their separate current-message input and tool limits.

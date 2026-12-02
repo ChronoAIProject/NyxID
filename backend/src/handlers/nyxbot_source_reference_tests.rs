@@ -139,78 +139,197 @@ async fn source_reference_2346_lark_feishu_direct_and_gateway_use_stored_ids() {
 
 #[tokio::test]
 async fn source_reference_2346_telegram_private_group_and_topic_gateway_input() {
-    for (chat, kind, topic, link) in [
-        ("7", "private", None, None),
-        ("-12345", "group", None, None),
-        (
-            "-10012345",
-            "group",
-            Some("9"),
-            Some("https://t.me/c/12345/42"),
-        ),
-        (
-            "-10012345",
-            "channel",
-            None,
-            Some("https://t.me/c/12345/42"),
-        ),
-    ] {
-        let (state, calls, server) = setup("reference_telegram").await;
-        let (row, key) = channel(&state, "gateway").await;
-        state
-            .db
-            .collection::<bson::Document>(CHANNELS)
-            .update_one(
-                doc! {"_id":&row.id},
-                doc! {"$set":{"owner_sender_ids":["7"]}},
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            put_binding(
-                State(state.clone()),
-                Path("bnd_chats".into()),
-                bearer(&key),
-                Json(binding_body(&key, OWNER))
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
-        ensure_partition(&state, &key, PARTITION).await;
-        let id = Uuid::new_v4().to_string();
-        store(&state, &row, &id, "42", chat, "7").await;
-        if let Some(topic) = topic {
+    use crate::services::channel_platform::PlatformAdapter;
+    for transport in ["direct", "gateway"] {
+        for (chat, kind, thread, forum, topic, link) in [
+            ("7", "private", None, false, false, None),
+            ("-12345", "group", None, false, false, None),
+            ("-100123456", "group", None, false, false, None),
+            ("-1001234567", "group", None, false, false, None),
+            ("-1009", "group", None, false, false, None),
+            ("-1000000000000", "group", None, false, false, None),
+            ("-2000000000000", "group", None, false, false, None),
+            (
+                "-1000000000001",
+                "group",
+                None,
+                false,
+                false,
+                Some("https://t.me/c/1/42"),
+            ),
+            (
+                "-1997852516352",
+                "channel",
+                None,
+                false,
+                false,
+                Some("https://t.me/c/997852516352/42"),
+            ),
+            (
+                "-1001234567890",
+                "group",
+                Some(9),
+                false,
+                false,
+                Some("https://t.me/c/1234567890/42"),
+            ),
+            (
+                "-1001234567890",
+                "group",
+                Some(9),
+                true,
+                false,
+                Some("https://t.me/c/1234567890/42"),
+            ),
+            (
+                "-1001234567890",
+                "group",
+                Some(9),
+                true,
+                true,
+                Some("https://t.me/c/1234567890/42"),
+            ),
+        ] {
+            let (state, calls, server) = setup("reference_telegram").await;
+            let (mut row, key) = channel(&state, transport).await;
+            row.platform = "telegram".into();
+            row.owner_sender_ids = vec!["7".into()];
             state
                 .db
-                .collection::<bson::Document>(crate::models::channel_message::COLLECTION_NAME)
-                .update_one(doc! {"_id":&id}, doc! {"$set":{"thread_id":topic}})
+                .collection::<NyxbotChannel>(CHANNELS)
+                .replace_one(doc! {"_id":&row.id}, &row)
                 .await
                 .unwrap();
-        }
-        let mut body = event("Original source question", "7", &id);
-        let activity = &mut body["event_context"]["activity"];
-        activity["source"]["route_id"] = json!(row.route_id);
-        activity["conversation"] = json!({"id":chat,"kind":kind});
-        if let Some(topic) = topic {
-            activity["conversation"]["thread_id"] = json!(topic);
-        }
-        activity["kind"]["mentions_bot"] = json!(true);
-        assert!(
-            body_text(respond(&state, &key, &body, &id).await)
+            state
+                .db
+                .collection::<bson::Document>("channel_bots")
+                .update_one(
+                    doc! {"_id":&row.channel_bot_id},
+                    doc! {"$set":{"platform":"telegram"}},
+                )
                 .await
-                .contains("Here is your answer")
-        );
-        let cs = turn_context_tests::contexts(&calls.lock().await[0]);
-        let mut expected = json!({"platform_message_id":"42","platform_chat_id":chat});
-        if let Some(topic) = topic {
-            expected["platform_thread_id"] = json!(topic);
+                .unwrap();
+            let bot = channel_bot_service::get_bot(&state.db, &row.channel_bot_id)
+                .await
+                .unwrap();
+            let adapter = crate::services::channel_adapters::telegram::TelegramAdapter::new();
+            let mut update = json!({"update_id":42,"message":{
+                "message_id":42,"chat":{"id":chat.parse::<i64>().unwrap(),"type":if kind=="group" {"supergroup"} else {kind},"is_forum":forum},
+                "from":{"id":7,"is_bot":false},"text":"Original source question @helper_bot",
+                "entities":[{"type":"mention","offset":25,"length":11}]
+            }});
+            if let Some(thread) = thread {
+                update["message"]["message_thread_id"] = json!(thread);
+            }
+            if topic {
+                update["message"]["is_topic_message"] = json!(true);
+            }
+            let inbound = adapter
+                .parse_inbound(&serde_json::to_vec(&update).unwrap())
+                .await
+                .unwrap()
+                .remove(0);
+            let id = Uuid::new_v4().to_string();
+            let mut source = crate::services::channel_relay_service::inbound_metadata(
+                &row.channel_bot_id,
+                row.route_id.as_deref().unwrap(),
+                OWNER,
+                "telegram",
+                &inbound,
+                &row.route_api_key_id,
+                &id,
+            );
+            // Model the existing authenticated ingress projection, including its
+            // topic_of evidence. Provider/activity declarations never supply it.
+            source.thread_context = adapter.thread_facts(&inbound, &bot, None);
+            state
+                .db
+                .collection::<crate::models::channel_message::ChannelMessage>(
+                    crate::models::channel_message::COLLECTION_NAME,
+                )
+                .insert_one(&source)
+                .await
+                .unwrap();
+            if transport == "gateway" {
+                assert_eq!(
+                    put_binding(
+                        State(state.clone()),
+                        Path("bnd_chats".into()),
+                        bearer(&key),
+                        Json(binding_body(&key, OWNER))
+                    )
+                    .await
+                    .status(),
+                    StatusCode::OK
+                );
+                ensure_partition(&state, &key, PARTITION).await;
+                let mut body = event("Original source question @helper_bot", "7", &id);
+                let activity = &mut body["event_context"]["activity"];
+                activity["source"]["route_id"] = json!(row.route_id);
+                activity["conversation"] = json!({"id":chat,"kind":kind});
+                if let Some(thread) = thread {
+                    activity["conversation"]["thread_id"] = json!(thread.to_string());
+                }
+                activity["kind"]["mentions_bot"] = json!(true);
+                // Even a caller claiming a topic cannot turn a stored reply root
+                // into a verified topic.
+                activity["thread"] = json!({"version":1,"kind":"topic","native_thread_id":"9"});
+                assert!(
+                    body_text(respond(&state, &key, &body, &id).await)
+                        .await
+                        .contains("Here is your answer")
+                );
+            } else {
+                let body = json!({"message_id":id,"correlation_id":format!("jti-{id}"),"platform":"telegram",
+                    "conversation":{"id":row.route_id,"platform_id":chat,"type":kind},
+                    "sender":{"platform_id":"7"},"thread_id":thread.map(|thread|thread.to_string()),
+                    "content":{"type":"text","text":"Original source question @helper_bot"},"raw_platform_data":update});
+                let bytes = serde_json::to_vec(&body).unwrap();
+                let token = crate::crypto::jwt::generate_relay_callback_token(
+                    &state.jwt_keys,
+                    &state.config,
+                    &format!("jti-{id}"),
+                    &row.route_api_key_id,
+                    &id,
+                    "telegram",
+                    &sha256_hex(&bytes),
+                )
+                .unwrap();
+                let mut headers = HeaderMap::new();
+                headers.insert("x-nyxid-callback-token", token.parse().unwrap());
+                let (_watch, done) = watch_relay_callback(&row.id, &id);
+                assert_eq!(
+                    relay_callback(
+                        State(state.clone()),
+                        Path(row.id.clone()),
+                        headers,
+                        Bytes::from(bytes)
+                    )
+                    .await
+                    .status(),
+                    StatusCode::ACCEPTED
+                );
+                tokio::time::timeout(Duration::from_secs(30), done)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            let observed = calls.lock().await;
+            assert_eq!(observed.len(), 1, "{transport} {chat} topic={topic}");
+            let contexts = turn_context_tests::contexts(&observed[0]);
+            let mut expected = json!({"platform_message_id":"42","platform_chat_id":chat});
+            if topic {
+                expected["platform_thread_id"] = json!("9");
+            }
+            if let Some(link) = link {
+                expected["link"] = json!(link);
+            }
+            assert_eq!(
+                contexts[0]["source_message"], expected,
+                "{transport} {chat} forum={forum} topic={topic}"
+            );
+            server.abort();
         }
-        if let Some(link) = link {
-            expected["link"] = json!(link);
-        }
-        assert_eq!(cs[0]["source_message"], expected);
-        server.abort();
     }
 }
 
