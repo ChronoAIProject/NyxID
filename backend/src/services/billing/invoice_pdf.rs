@@ -12,7 +12,15 @@ use lopdf::{
 use url::Url;
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 fn unavailable() -> AppError {
-    AppError::BillingProviderUnavailable("Invoice PDF is unavailable; retry shortly".into())
+    AppError::InvoicePdfUnavailable
+}
+/// Convert only provider/validation errors; database and other infrastructure
+/// errors retain their own identity and never acquire a manual-fallback contract.
+pub(crate) fn provider_error(error: AppError) -> AppError {
+    match error {
+        AppError::BillingProviderUnavailable(_) | AppError::ValidationError(_) => unavailable(),
+        other => other,
+    }
 }
 pub fn allowed_url(raw: &str, c: &AppConfig) -> AppResult<Url> {
     let url = Url::parse(raw).map_err(|_| unavailable())?;
@@ -37,36 +45,78 @@ pub fn allowed_url(raw: &str, c: &AppConfig) -> AppResult<Url> {
     Ok(url)
 }
 pub async fn fetch(raw: &str, c: &AppConfig) -> AppResult<Vec<u8>> {
-    let url = allowed_url(raw, c)?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|_| unavailable())?;
-    let mut response = client.get(url).send().await.map_err(|_| unavailable())?;
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|n| n > MAX_BYTES as u64)
-    {
-        return Err(unavailable());
-    }
-    let mut bytes = vec![];
-    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
-        if bytes
-            .len()
-            .checked_add(chunk.len())
-            .is_none_or(|n| n > MAX_BYTES)
-        {
-            return Err(unavailable());
+    let operation = async {
+        let mut url = allowed_url(raw, c)?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| unavailable())?;
+        for hop in 0..=3 {
+            // Dedicated unauthenticated client: no caller/provider credentials or cookies.
+            let mut response = client
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(|_| unavailable())?;
+            if response.status().is_redirection() {
+                if hop == 3 || !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                    return Err(unavailable());
+                }
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(unavailable)?;
+                let next = url.join(location).map_err(|_| unavailable())?;
+                url = allowed_url(next.as_str(), c)?;
+                // Drop the body without reading it (zero redirect body bytes retained).
+                // Signed URLs, Locations and query strings are never logged.
+                continue;
+            }
+            if !response.status().is_success()
+                || response
+                    .content_length()
+                    .is_some_and(|n| n > MAX_BYTES as u64)
+            {
+                return Err(unavailable());
+            }
+            let mut bytes = vec![];
+            while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+                if bytes
+                    .len()
+                    .checked_add(chunk.len())
+                    .is_none_or(|n| n > MAX_BYTES)
+                {
+                    return Err(unavailable());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if !bytes.starts_with(b"%PDF-") {
+                return Err(unavailable());
+            }
+            return Ok(bytes);
         }
-        bytes.extend_from_slice(&chunk);
-    }
-    if !bytes.starts_with(b"%PDF-") {
-        return Err(unavailable());
-    }
-    Ok(bytes)
+        Err(unavailable())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(15), operation)
+        .await
+        .map_err(|_| unavailable())?
 }
+
+// Three explicit objects plus the writer's xref stream and its trailer Size.
+// All arithmetic in lopdf's unchecked allocator/writer is covered before use.
+fn allocation_high_water(original: &Document) -> AppResult<u32> {
+    let high = original
+        .objects
+        .keys()
+        .map(|id| id.0)
+        .max()
+        .unwrap_or(0)
+        .max(original.max_id);
+    high.checked_add(5).ok_or_else(unavailable)?;
+    Ok(high)
+}
+
 fn ascii(value: &str) -> String {
     value
         .chars()
@@ -111,7 +161,9 @@ pub fn append(bytes: Vec<u8>, snapshot: &BillingInvoiceFxSnapshot) -> AppResult<
         .and_then(|d| d.get(b"Pages"))
         .and_then(Object::as_reference)
         .map_err(|_| unavailable())?;
+    let high_water = allocation_high_water(&original)?;
     let mut update = IncrementalDocument::create_from(bytes, original);
+    update.new_document.max_id = high_water;
     update
         .opt_clone_object_to_new_document(pages)
         .map_err(|_| unavailable())?;
@@ -332,6 +384,19 @@ pub async fn render(bytes: Vec<u8>, snapshot: BillingInvoiceFxSnapshot) -> AppRe
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checked_high_water_covers_loaded_ids_and_writer_objects() {
+        let mut doc = lopdf::Document::new();
+        doc.max_id = 1;
+        doc.objects.insert((50, 0), lopdf::Object::Null);
+        assert_eq!(super::allocation_high_water(&doc).unwrap(), 50);
+        for high in [u32::MAX, u32::MAX - 1, u32::MAX - 4] {
+            doc.max_id = high;
+            assert!(super::allocation_high_water(&doc).is_err());
+        }
+        doc.max_id = u32::MAX - 5;
+        assert!(super::allocation_high_water(&doc).is_ok());
+    }
     #[test]
     #[ignore]
     fn invoice_pdf_worker() {

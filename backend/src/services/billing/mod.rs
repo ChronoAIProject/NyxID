@@ -97,7 +97,7 @@ pub async fn startup_diagnostics(
     while let Some(p) = profiles.try_next().await? {
         items.push(BillingStartupDiagnostic{code:format!("billing_profile_tax_guard:{}",p.id),severity:DiagnosticSeverity::Action,technical_details:None,
             summary:"Billing profile sync is held by the tax guard".into(),detail:"Automatic tax management is enabled or the customer tax codes changed during profile sync".into(),
-            remediation:"Verify the billing entity and customer taxes with Finance, then use the audited release-tax-guard admin action; never repair taxes through profile sync".into(),detected_at:p.updated_at});
+            remediation:"Verify the hold kind: eu_auto_tax is refused before writes; post_write_tax_drift requires verifying/correcting customer taxes in Lago before release. Audited release-tax-guard accepts the current tax baseline; the next sync only compares its own pre/post codes. Profile sync and release never write taxes".into(),detected_at:p.updated_at});
     }
 
     let migration = db
@@ -551,14 +551,6 @@ impl BillingService {
             },
         )
         .await?;
-        let _ = profile::sync(
-            &self.db,
-            lago,
-            self.stripe.as_ref(),
-            owner_id,
-            Some(&provisioned.wallet),
-        )
-        .await;
         Ok(provisioned)
     }
 
@@ -614,6 +606,7 @@ impl BillingService {
                 self.stripe.as_ref(),
                 owner_id,
                 &provisioned.wallet,
+                !provisioned.created,
             )
             .await?;
         }

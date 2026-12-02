@@ -1109,6 +1109,10 @@ Linked funding allows multiple pending member offers but only one active or paus
   `billing_entity_code` allowlist. Empty skips entity-code narrowing.
 - `LAGO_FILE_ORIGIN_ALLOWLIST` (default empty): additional trusted PDF origins
   as absolute HTTP(S) URLs. Exact scheme/host/port comparison also allows the
-  `LAGO_API_URL` origin; redirects are never followed. URLs carry no credentials.
+  `LAGO_API_URL` origin. Explicitly list the storage origin for Lago ActiveStorage
+  redirects to S3/GCS; no storage origin is discovered automatically. At most
+  three manual redirects validate each exact origin (including scheme) before
+  contact, sharing one 15-second deadline. Requests send no credentials/cookies;
+  URLs, Locations and query strings are never logged.
 
 See [the governing FX and PDF policy](BILLING_OPERATIONS.md#sgd-equivalent-summary-and-exchange-rates).

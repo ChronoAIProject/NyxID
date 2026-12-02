@@ -213,6 +213,9 @@ const COVERAGE_CASES: &[CoverageCase] = &[
 #[derive(Default)]
 pub(crate) struct FakeLago {
     profile_safe: Option<bool>,
+    pdf_test_url: Option<Option<String>>,
+    pdf_test_detail_failure: bool,
+    pdf_test_download_failure: bool,
     profile_test_provider_balance: Option<i64>,
     profile_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     profile_names: std::sync::Mutex<Vec<String>>,
@@ -257,13 +260,20 @@ impl LagoApi for FakeLago {
         &self,
         _: &str,
         input: &crate::services::billing::lago_client::LagoCustomerProfileSync,
-    ) -> AppResult<bool> {
+    ) -> AppResult<crate::services::billing::lago_client::LagoProfileSyncOutcome> {
         self.profile_names.lock().unwrap().push(input.name.clone());
         if let Some((entered, resume)) = &self.profile_gate {
             entered.notify_one();
             resume.notified().await;
         }
         self.profile_safe
+            .map(|safe| {
+                if safe {
+                    crate::services::billing::lago_client::LagoProfileSyncOutcome::Synced
+                } else {
+                    crate::services::billing::lago_client::LagoProfileSyncOutcome::HeldEuAutoTax
+                }
+            })
             .ok_or_else(|| AppError::BillingProviderUnavailable("synthetic profile outage".into()))
     }
 
@@ -348,6 +358,11 @@ impl LagoApi for FakeLago {
             .unwrap_or(serde_json::json!({"invoices":[], "meta":{"total_count":0}})))
     }
     async fn invoice_detail(&self, id: &str) -> AppResult<Option<serde_json::Value>> {
+        if self.pdf_test_detail_failure {
+            return Err(AppError::BillingProviderUnavailable(
+                "synthetic detail failure".into(),
+            ));
+        }
         Ok(self
             .invoice_data
             .as_ref()
@@ -363,7 +378,15 @@ impl LagoApi for FakeLago {
         Ok(self.invoice.clone().filter(|i| i.lago_id == id))
     }
     async fn invoice_download_url(&self, _: &str) -> AppResult<Option<String>> {
-        Ok(Some("https://example.test/invoice.pdf".into()))
+        if self.pdf_test_download_failure {
+            return Err(AppError::BillingProviderUnavailable(
+                "synthetic download failure".into(),
+            ));
+        }
+        Ok(self
+            .pdf_test_url
+            .clone()
+            .unwrap_or_else(|| Some("https://example.test/invoice.pdf".into())))
     }
     async fn ensure_customer(&self, owner: &OwnerProvisionInput) -> AppResult<String> {
         Ok(owner.external_customer_id.clone())

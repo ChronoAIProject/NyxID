@@ -907,6 +907,27 @@ async fn read_usage_rows(
 }
 
 #[derive(Serialize, ToSchema)]
+pub struct BillingAddressResponse {
+    pub line1: Option<String>,
+    pub line2: Option<String>,
+    pub city: Option<String>,
+    pub state: Option<String>,
+    pub postal_code: Option<String>,
+    pub country: String,
+}
+impl From<crate::models::billing_profile::BillingAddress> for BillingAddressResponse {
+    fn from(a: crate::models::billing_profile::BillingAddress) -> Self {
+        Self {
+            line1: a.line1,
+            line2: a.line2,
+            city: a.city,
+            state: a.state,
+            postal_code: a.postal_code,
+            country: a.country,
+        }
+    }
+}
+#[derive(Serialize, ToSchema)]
 pub struct BillingProfileResponse {
     pub owner_id: String,
     pub version: i64,
@@ -914,7 +935,7 @@ pub struct BillingProfileResponse {
     pub legal_name: Option<String>,
     pub registration_number: Option<String>,
     pub tax_id: Option<String>,
-    pub address: Option<crate::models::billing_profile::BillingAddress>,
+    pub address: Option<BillingAddressResponse>,
     pub updated_at: Option<DateTime<Utc>>,
     pub source: String,
     pub lago_sync_status: crate::models::billing_profile::BillingProfileSyncStatus,
@@ -934,7 +955,7 @@ impl BillingProfileResponse {
                 legal_name: p.legal_name,
                 registration_number: p.registration_number,
                 tax_id: p.tax_id,
-                address: p.address,
+                address: p.address.map(Into::into),
                 updated_at: Some(p.updated_at),
                 source: p.source,
                 lago_sync_status: p.lago_sync_status,
@@ -1597,7 +1618,7 @@ pub async fn list_invoices(
                 summaries.insert(invoice.id.clone(), snapshot.current.sgd);
             }
             Ok(None) => {}
-            Err(AppError::BillingProviderUnavailable(_)) => {
+            Err(AppError::BillingProviderUnavailable(_) | AppError::ValidationError(_)) => {
                 tracing::warn!(invoice_id=%invoice.id,"Invoice SGD summary unavailable; retaining original amounts");
             }
             Err(error) => return Err(error),
@@ -2381,13 +2402,14 @@ tokio::task_local! {
     pub(crate) static TEST_USAGE_READ_PAUSE: std::cell::RefCell<Option<(std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>)>>;
 }
 
-#[utoipa::path(get,path="/api/v1/billing/invoices/{invoice_id}/pdf",tag="Billing",params(("invoice_id"=String,Path),("owner_id"=Option<String>,Query)),responses((status=200,description="Invoice PDF with eligible SGD summary",content_type="application/pdf")),security(("bearer_auth"=[])))]
+#[utoipa::path(get,path="/api/v1/billing/invoices/{invoice_id}/pdf",tag="Billing",params(("invoice_id"=String,Path),("owner_id"=Option<String>,Query)),responses((status=200,description="Invoice PDF with eligible SGD summary",content_type="application/pdf"),(status=503,description="invoice_pdf_unavailable (11310): retry or explicitly download original without SGD summary",body=crate::errors::ErrorResponse)),security(("bearer_auth"=[])))]
 pub async fn invoice_pdf(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(invoice_id): Path<String>,
     Query(query): Query<BillQuery>,
 ) -> AppResult<axum::response::Response> {
+    use crate::services::billing::invoice_pdf::provider_error;
     use axum::response::IntoResponse;
     let actor = auth.user_id.to_string();
     let owner = state
@@ -2402,7 +2424,8 @@ pub async fn invoice_pdf(
         .ok_or_else(|| AppError::BillingNotConfigured("Lago unavailable".into()))?;
     let raw = lago
         .invoice_detail(&invoice_id)
-        .await?
+        .await
+        .map_err(provider_error)?
         .filter(|i| {
             i.pointer("/customer/external_id")
                 .and_then(serde_json::Value::as_str)
@@ -2413,7 +2436,8 @@ pub async fn invoice_pdf(
     let projected = crate::services::billing::bill::project_invoices(
         &serde_json::json!({"invoices":[raw],"meta":{"total_count":1}}),
         &owner.owner_id,
-    )?;
+    )
+    .map_err(provider_error)?;
     let snapshot = if let Some(invoice) = projected.invoices.first() {
         crate::services::billing::invoice_fx::snapshot(
             &state.db,
@@ -2421,16 +2445,16 @@ pub async fn invoice_pdf(
             invoice,
             &state.config,
         )
-        .await?
+        .await
+        .map_err(provider_error)?
     } else {
         None
     };
     let url = lago
         .invoice_download_url(&invoice_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::BillingProviderUnavailable("Invoice PDF is still being generated".into())
-        })?;
+        .await
+        .map_err(provider_error)?
+        .ok_or(AppError::InvoicePdfUnavailable)?;
     let bytes = crate::services::billing::invoice_pdf::fetch(&url, &state.config).await?;
     let bytes = if let Some(snapshot) = snapshot {
         crate::services::billing::invoice_pdf::render(bytes, snapshot).await?

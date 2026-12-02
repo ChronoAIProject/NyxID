@@ -169,11 +169,18 @@ present JSON nulls, accepted by the pinned Lago v1.50 controller and assigned by
 its upsert service. Tax assignments, currency, timezone, billing configuration,
 entity and custom sections are omitted. Sync refuses EU automatic tax management
 and compares customer tax codes before and after the write; drift holds sync and
-appears on Integrity without attempting to repair taxes. After Finance verifies
-the entity and customer tax assignments, a first-party human admin can use
+appears on Integrity without attempting to repair taxes. Hold metadata distinguishes
+`eu_auto_tax` (refused before a write) from `post_write_tax_drift` (codes changed
+during the write). Before releasing a drift hold, an operator verifies and, if
+needed, corrects that customer's tax assignments in Lago. Release accepts the
+current Lago taxes as the next sync's baseline: pre/post checks cannot detect
+already-existing drift. A first-party human platform admin can use
 `POST /api/v1/admin/billing/profiles/{owner_id}/release-tax-guard` with a required
-reason. The chained-audited action releases an inactive hold to `pending_retry`,
-without changing profile version or taxes. The next explicit sync checks the EU
+reason. The chained audit records owner, version, hold kind and reason only.
+The action releases an inactive hold to `pending_retry` without changing profile
+version or taxes. An unexpired 120-second provider claim returns conflict;
+missing, deleting or erasing owners are refused. A repeated release of a
+non-held profile returns conflict without another mutation or audit. The next explicit sync checks the EU
 flag and pre/post codes again; a still-unsafe entity is held again. Ordinary
 charged admission never reads or retries the buyer profile.
 
@@ -211,9 +218,17 @@ maximum age; the created-before-cutoff rule also applies. Explicitly name each
 invoice requiring correction. Automatic selection retains the original rate
 eligibility; replacements are
 explicit corrections only. `POST /api/v1/admin/billing/fx-snapshots/rederive`
-requires one to twenty named invoice IDs, a named rate ID and reason. Each
-correction commits its chained audit and snapshot history atomically. Prior
+requires one to twenty unique, bounded invoice IDs, a named rate ID and reason.
+The entire batch is fetched and validated before any write. All snapshots,
+histories, diagnostic resolutions and chained audits commit in one bounded local
+transaction; any failure rolls back the whole batch. Success returns every
+completed invoice ID, and errors leave no partial corrections. Prior
 numeric facts remain in history; nothing silently rewrites other invoices.
+
+Invoice listings degrade an individual invalid SGD derivation (amount, date,
+rate or arithmetic) to null while retaining original invoice amounts. MongoDB
+errors propagate as infrastructure errors. The PDF path fails closed for that
+invoice's derivation errors.
 
 Amounts use the authoritative Lago subtotal, tax, total, prepaid credits applied
 and amount due. Negative or inconsistent inputs and integer overflow fail closed.
@@ -230,12 +245,25 @@ they contain no mutable buyer or seller identity.
 `GET /api/v1/billing/invoices/{id}/pdf` checks wallet-management authority and
 invoice ownership, returning identical 404s for unknown or foreign invoices.
 PDF retrieval accepts only the configured Lago API origin or
-`LAGO_FILE_ORIGIN_ALLOWLIST`, never follows redirects, limits the response to
-10 MiB and 15 seconds, and verifies PDF magic. An eligible summary is an ASCII
+`LAGO_FILE_ORIGIN_ALLOWLIST`. It follows at most three manual 301/302/303/307/308
+redirects with valid `Location`, resolving relative targets and checking each
+exact origin before contact. Operators explicitly list the S3/GCS storage origin
+when it differs from Lago; Disk-service redirects on the Lago origin are allowed.
+Scheme is part of the origin, including HTTPS-to-HTTP changes. No credentials or
+cookies are sent; no redirect body is read and no URL, Location or query string
+is logged. Retrieval has one overall 15-second deadline, a streamed 10 MiB limit
+and PDF magic validation. An eligible summary is an ASCII
 "SGD Equivalent Summary" page appended through an incremental PDF update; the
-original Lago bytes are preserved as an exact prefix. It identifies the invoice
+original Lago bytes are preserved as an exact prefix. Checked allocations start
+above both declared and loaded object-ID maxima and reserve writer xref/trailer
+space. Only the page-tree root is replaced; other original object definitions
+retain their numbers and contents. It identifies the invoice
 number/date and USD/SGD/rate facts only. Original `/download` and Lago email PDFs
-lack the summary; a fallback must be labelled "without SGD summary". Finance
+lack the summary. Provider-side PDF/detail/decode/FX/fetch/render failures return
+HTTP503 `invoice_pdf_unavailable` (11310), with a fixed safe message. A fallback
+is separately clicked and labelled "Download original invoice (without SGD
+summary)" only for404 or this precise503 key, with no automatic navigation or
+funding UI. Auth failures and MongoDB errors keep their existing responses. Finance
 acceptance of the labels, summary and canonical delivered document remains a
 separate launch gate. It creates no adviser-letter prerequisite.
 

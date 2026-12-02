@@ -83,7 +83,11 @@ pub fn derive(invoice: &UsageInvoice, rate: &BillingFxRate) -> AppResult<Invoice
     ]
     .into_iter()
     .any(|a| a < Credits::ZERO)
-        || invoice.subtotal.checked_add(invoice.tax_total)? != invoice.total
+        || invoice
+            .subtotal
+            .checked_add(invoice.tax_total)
+            .map_err(|_| invalid())?
+            != invoice.total
         || invoice.prepaid_credits_applied > invoice.total
         || invoice.amount_due > invoice.total
         || rate.rate <= Credits::ZERO
@@ -384,8 +388,15 @@ pub async fn rederive(
         .find_one(doc! {"_id":&input.fx_rate_id})
         .await?
         .ok_or_else(|| AppError::NotFound("FX rate not found".into()))?;
-    let mut updated = vec![];
+    let mut batch = Vec::new();
+    let mut unique = std::collections::HashSet::new();
     for id in &input.lago_invoice_ids {
+        if id.len() > 200 || id.is_empty() || id.chars().any(char::is_control) || !unique.insert(id)
+        {
+            return Err(AppError::ValidationError(
+                "Invoice IDs must be unique and bounded".into(),
+            ));
+        }
         let raw = lago
             .invoice_detail(id)
             .await?
@@ -396,47 +407,62 @@ pub async fn rederive(
         let owner = raw
             .pointer("/customer/external_id")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(invalid)?;
-        let projected = super::bill::project_invoices(
+            .ok_or_else(invalid)?
+            .to_owned();
+        let mut projected = super::bill::project_invoices(
             &serde_json::json!({"invoices":[raw],"meta":{"total_count":1}}),
-            owner,
+            &owner,
         )?;
-        let invoice = projected.invoices.first().ok_or_else(invalid)?;
-        if !applicable(invoice, c) {
+        let invoice = projected.invoices.pop().ok_or_else(invalid)?;
+        if !applicable(&invoice, c) {
             return Err(AppError::ValidationError(
                 "Invoice is not eligible for an SGD summary".into(),
             ));
         }
-        let mut facts = match derive(invoice, &rate) {
-            Ok(f) => f,
-            Err(e) => {
-                missing(db, id, true).await?;
-                return Err(e);
-            }
-        };
+        date(&invoice.issuing_date)?;
+        let mut facts = derive(&invoice, &rate)?;
         facts.correction_reason = Some(input.reason.clone());
-        let ctx = (
-            db,
-            owner.to_owned(),
-            invoice,
-            facts,
-            actor,
-            key,
-            input.reason.clone(),
-        );
-        transaction_service::run_db_only(db,&ctx,|tx,c|Box::pin(async move {
-            let (db,owner,invoice,facts,actor,key,reason)=c;
-            let rows=db.collection::<BillingInvoiceFxSnapshot>(SNAPSHOTS);
-            let previous=rows.find_one(doc!{"lago_invoice_id":&invoice.id,"owner_id":owner}).session(&mut *tx).await?;
-            let snapshot=if let Some(mut p)=previous {
-                p.history.push(p.current);p.current=facts.clone();p.revision=p.revision.checked_add(1).ok_or_else(invalid)?;p
-            } else {BillingInvoiceFxSnapshot{id:Uuid::new_v4().to_string(),lago_invoice_id:invoice.id.clone(),owner_id:owner.clone(),invoice_number:invoice.number.clone(),issuing_date:invoice.issuing_date.clone(),applied_sg_tax_codes:invoice.taxes.iter().filter(|t|t.amount>Credits::ZERO).map(|t|t.code.clone()).collect(),current:facts.clone(),history:vec![],revision:1}};
-            if snapshot.history.len()>100 {return Err(AppError::Conflict("Invoice correction history limit reached".into()));}
-            rows.replace_one(doc!{"lago_invoice_id":&invoice.id},&snapshot).upsert(true).session(&mut *tx).await?;
-            audit_service::log_actor_event_in_session(db,tx,key,actor,"billing_invoice_fx_rederived",serde_json::json!({"lago_invoice_id":invoice.id,"fx_rate_id":facts.fx_rate_id,"revision":snapshot.revision,"reason":reason})).await?;Ok(())
-        })).await?;
-        missing(db, id, false).await?;
-        updated.push(id.clone());
+        batch.push((owner, invoice, facts));
     }
-    Ok(updated)
+    // Fetch/eligibility/arithmetic prevalidation precedes every write. The bounded
+    // batch, histories, diagnostics and audits then commit in one local transaction.
+    let ctx = (
+        db,
+        batch,
+        actor,
+        key,
+        input.reason,
+        &c.billing_sg_gst_tax_codes,
+    );
+    transaction_service::run_db_only(db, &ctx, |tx, ctx| Box::pin(async move {
+        let (db, batch, actor, key, reason, sg_codes) = ctx;
+        let rows = db.collection::<BillingInvoiceFxSnapshot>(SNAPSHOTS);
+        for (owner, invoice, facts) in batch {
+            let previous = rows.find_one(doc!{"lago_invoice_id":&invoice.id})
+                .session(&mut *tx).await?;
+            let snapshot = if let Some(mut p) = previous {
+                if p.owner_id != *owner { return Err(AppError::Conflict("Invoice owner changed".into())); }
+                p.history.push(p.current);
+                p.current = facts.clone();
+                p.revision = p.revision.checked_add(1).ok_or_else(invalid)?;
+                p
+            } else {
+                BillingInvoiceFxSnapshot {
+                    id: Uuid::new_v4().to_string(), lago_invoice_id: invoice.id.clone(), owner_id: owner.clone(),
+                    invoice_number: invoice.number.clone(), issuing_date: invoice.issuing_date.clone(),
+                    applied_sg_tax_codes: invoice.taxes.iter().filter(|t|t.amount > Credits::ZERO && sg_codes.contains(&t.code)).map(|t|t.code.clone()).collect(),
+                    current: facts.clone(), history: vec![], revision: 1,
+                }
+            };
+            if snapshot.history.len() > 100 { return Err(AppError::Conflict("Invoice correction history limit reached".into())); }
+            rows.replace_one(doc!{"lago_invoice_id":&invoice.id}, &snapshot).upsert(true).session(&mut *tx).await?;
+            audit_service::log_actor_event_in_session(db, tx, key, actor, "billing_invoice_fx_rederived",
+                serde_json::json!({"lago_invoice_id":invoice.id,"fx_rate_id":facts.fx_rate_id,"revision":snapshot.revision,"reason":reason})).await?;
+            db.collection::<Document>(crate::models::startup_diagnostic::COLLECTION_NAME)
+                .update_one(doc!{"_id":format!("billing_invoice_fx_missing:{}",invoice.id)},
+                    doc!{"$set":{"active":false,"resolved_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}})
+                .session(&mut *tx).await?;
+        }
+        Ok(batch.iter().map(|(_, i, _)|i.id.clone()).collect())
+    })).await
 }

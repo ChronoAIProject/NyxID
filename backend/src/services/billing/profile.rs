@@ -1,5 +1,5 @@
 //! One canonical profile and a bounded, version-fenced outbound writer.
-use super::lago_client::{LagoApi, LagoCustomerProfileSync};
+use super::lago_client::{LagoApi, LagoCustomerProfileSync, LagoProfileSyncOutcome};
 use crate::{
     errors::{AppError, AppResult},
     models::{
@@ -177,6 +177,9 @@ pub async fn save(
                     } else {
                         BillingProfileSyncStatus::NotProvisioned
                     };
+                if old.lago_sync_status == BillingProfileSyncStatus::HeldTaxGuard {
+                    next.lago_sync_error = old.lago_sync_error.clone();
+                }
                 if coll
                     .replace_one(doc! {"_id":&old.id,"version":old.version}, &next)
                     .session(&mut *tx)
@@ -262,6 +265,7 @@ pub(super) async fn sync_customer(
     let stripe_needed = enrollment.is_some();
     if p.lago_sync_status == BillingProfileSyncStatus::HeldTaxGuard
         || (p.lago_synced_version == p.version
+            && p.lago_sync_status == BillingProfileSyncStatus::Synced
             && (!stripe_needed || p.stripe_synced_version == p.version))
     {
         return Ok(Some(p));
@@ -300,9 +304,9 @@ pub(super) async fn sync_customer(
             tax_identification_number: p.tax_id.clone(),
             address: p.address.clone(),
         };
-        let safe = lago.sync_customer_profile(customer_id, &input).await?;
-        if !safe {
-            return Ok(false);
+        let outcome = lago.sync_customer_profile(customer_id, &input).await?;
+        if outcome != LagoProfileSyncOutcome::Synced {
+            return Ok(outcome);
         }
         if let Some(enrollment) = enrollment {
             let stripe = stripe.ok_or_else(|| {
@@ -319,12 +323,17 @@ pub(super) async fn sync_customer(
                 .update_customer_profile(owner, &enrollment.stripe_customer_id, &input)
                 .await?;
         }
-        Ok(true)
+        Ok(LagoProfileSyncOutcome::Synced)
     })
     .await;
     let (status, error, uncertain) = match result {
-        Ok(Ok(true)) => ("synced", None, false),
-        Ok(Ok(false)) => ("held_tax_guard", Some("tax_guard"), false),
+        Ok(Ok(LagoProfileSyncOutcome::Synced)) => ("synced", None, false),
+        Ok(Ok(LagoProfileSyncOutcome::HeldEuAutoTax)) => {
+            ("held_tax_guard", Some("eu_auto_tax"), false)
+        }
+        Ok(Ok(LagoProfileSyncOutcome::HeldPostWriteTaxDrift)) => {
+            ("held_tax_guard", Some("post_write_tax_drift"), false)
+        }
         Ok(Err(_)) => ("pending_retry", Some("provider_retry"), true),
         Err(_) => ("pending_retry", Some("provider_timeout"), true),
     };
@@ -352,7 +361,7 @@ pub(super) async fn sync_customer(
         // superseded the request. Never lose the alarm on a stale version.
         coll.update_one(
             doc! {"_id":&p.id,"sync_claim_id":&claim},
-            doc! {"$set":{"lago_sync_status":"held_tax_guard","lago_sync_error":"tax_guard"}},
+            doc! {"$set":{"lago_sync_status":"held_tax_guard","lago_sync_error":error}},
         )
         .await?;
     }
@@ -373,8 +382,14 @@ pub(crate) async fn checkout_ready(
     stripe: Option<&super::stripe::Stripe>,
     owner: &str,
     wallet: &BillingWallet,
+    sync_needed: bool,
 ) -> AppResult<()> {
-    let p = sync(db, lago, stripe, owner, Some(wallet)).await?;
+    // Cold provisioning has already made this request's sole provider attempt.
+    let p = if sync_needed {
+        sync(db, lago, stripe, owner, Some(wallet)).await?
+    } else {
+        get(db, owner).await?
+    };
     if p.is_some_and(|p| {
         p.lago_sync_status != BillingProfileSyncStatus::Synced
             || p.lago_synced_version != p.version
@@ -409,10 +424,15 @@ pub async fn release_tax_guard(
     let ctx = (db, owner, input, actor, key);
     transaction_service::run_db_only(db,&ctx,|tx,c|Box::pin(async move {
         let (db,owner,input,actor,key)=c;
+        crate::services::erasure_admission::fence_in_session(db, owner, tx).await?;
+        let live = db.collection::<Document>(USERS).update_one(
+            doc!{"_id":*owner,"credit_funding_deleting":{"$ne":true}},
+            doc!{"$inc":{"billing_profile_fence":1_i64}}).session(&mut *tx).await?;
+        if live.matched_count != 1 { return Err(AppError::NotFound("Billing owner unavailable".into())); }
         let changed=db.collection::<Document>(COLLECTION_NAME).find_one_and_update(
             doc!{"owner_id":*owner,"lago_sync_status":"held_tax_guard","$or":[{"sync_claim_until":Bson::Null},{"$expr":{"$lte":["$sync_claim_until","$$NOW"]}}]},
             doc!{"$set":{"lago_sync_status":"pending_retry","lago_sync_error":Bson::Null,"sync_claim_id":Bson::Null,"sync_claim_until":Bson::Null,"sync_retry_count":0_i64,"sync_next_retry_at":Bson::Null}})
             .session(&mut *tx).await?.ok_or_else(||AppError::Conflict("Profile is not held or its sync is still active".into()))?;
-        audit_service::log_actor_event_in_session(db,tx,key,actor,"billing_profile_tax_guard_released",serde_json::json!({"owner_id":owner,"version":changed.get_i64("version").ok(),"reason":input.reason})).await?;Ok(())
+        audit_service::log_actor_event_in_session(db,tx,key,actor,"billing_profile_tax_guard_released",serde_json::json!({"owner_id":owner,"version":changed.get_i64("version").ok(),"hold_kind":changed.get_str("lago_sync_error").unwrap_or("legacy_unspecified"),"reason":input.reason})).await?;Ok(())
     })).await
 }

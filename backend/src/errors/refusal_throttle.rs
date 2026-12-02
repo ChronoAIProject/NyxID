@@ -264,7 +264,8 @@ impl AppError {
             | Self::PlanEntitlementRequired(_)
             | Self::WalletSuspended
             | Self::WalletPaymentReview
-            | Self::BillingProfileSyncPending => false,
+            | Self::BillingProfileSyncPending
+            | Self::InvoicePdfUnavailable => false,
         };
         counted
             && self.status_code().is_client_error()

@@ -129,6 +129,14 @@ fn profile_tax_codes(customer: &Value) -> AppResult<std::collections::BTreeSet<S
         .collect()
 }
 
+/// Metadata-only outcome: sync never changes tax assignments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LagoProfileSyncOutcome {
+    Synced,
+    HeldEuAutoTax,
+    HeldPostWriteTaxDrift,
+}
+
 #[async_trait]
 pub trait LagoApi: Send + Sync {
     fn credit_period_config(&self) -> Option<&external_purchases::CreditPeriodConfig> {
@@ -208,12 +216,12 @@ pub trait LagoApi: Send + Sync {
             "Lago tax configuration is unavailable".into(),
         ))
     }
-    /// Returns false for a tax guard hold; never writes tax assignments.
+    /// Returns a distinct tax-guard outcome; never writes tax assignments.
     async fn sync_customer_profile(
         &self,
         _external_id: &str,
         _input: &LagoCustomerProfileSync,
-    ) -> AppResult<bool> {
+    ) -> AppResult<LagoProfileSyncOutcome> {
         Err(AppError::BillingProviderUnavailable(
             "Customer profile sync unsupported".into(),
         ))
@@ -1007,7 +1015,7 @@ impl LagoApi for LagoClient {
         &self,
         external_id: &str,
         input: &LagoCustomerProfileSync,
-    ) -> AppResult<bool> {
+    ) -> AppResult<LagoProfileSyncOutcome> {
         let customer = self
             .get_one_by_external_id("customers", "customer", external_id)
             .await?
@@ -1035,7 +1043,7 @@ impl LagoApi for LagoClient {
             .and_then(Value::as_bool)
         {
             Some(false) => {}
-            Some(true) => return Ok(false),
+            Some(true) => return Ok(LagoProfileSyncOutcome::HeldEuAutoTax),
             None => {
                 return Err(AppError::BillingProviderUnavailable(
                     "Lago tax management state unavailable".into(),
@@ -1057,7 +1065,11 @@ impl LagoApi for LagoClient {
                 "Lago customer mismatch".into(),
             ));
         }
-        Ok(taxes == profile_tax_codes(after)?)
+        Ok(if taxes == profile_tax_codes(after)? {
+            LagoProfileSyncOutcome::Synced
+        } else {
+            LagoProfileSyncOutcome::HeldPostWriteTaxDrift
+        })
     }
 
     async fn ensure_customer(&self, owner: &OwnerProvisionInput) -> AppResult<String> {

@@ -910,6 +910,9 @@ pub enum AppError {
     #[error("Billing profile sync is pending; retry syncing your invoice details")]
     BillingProfileSyncPending,
 
+    #[error("Invoice PDF is temporarily unavailable. Retry or download the original invoice.")]
+    InvoicePdfUnavailable,
+
     #[error("Billing is not configured: {0}")]
     BillingNotConfigured(String),
 
@@ -1008,7 +1011,9 @@ impl AppError {
             Self::AssistantModelAuthorityChanged => StatusCode::FORBIDDEN,
             Self::OrgAgentAccessAuthoringUnavailable => StatusCode::FORBIDDEN,
             Self::AssistantAttachmentExpired => StatusCode::GONE,
-            Self::AttachmentExtractionUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::AttachmentExtractionUnavailable | Self::InvoicePdfUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::ServiceConcurrencyLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::RateLimited | Self::RateLimitedWithRetry { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::MfaRequired { .. } | Self::MfaStepUpRequired => StatusCode::FORBIDDEN,
@@ -1487,6 +1492,7 @@ impl AppError {
             Self::WalletSuspended => 11307,
             Self::WalletPaymentReview => 11308,
             Self::BillingProfileSyncPending => 11309,
+            Self::InvoicePdfUnavailable => 11310,
             Self::GrantCascadeConfirmationRequired(_) => 11500,
         }
     }
@@ -1805,6 +1811,7 @@ impl AppError {
             Self::WalletSuspended => "wallet_suspended",
             Self::WalletPaymentReview => "wallet_payment_review",
             Self::BillingProfileSyncPending => "billing_profile_sync_pending",
+            Self::InvoicePdfUnavailable => "invoice_pdf_unavailable",
         }
     }
 }

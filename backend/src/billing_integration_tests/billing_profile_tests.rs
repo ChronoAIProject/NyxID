@@ -3,7 +3,7 @@ use crate::handlers::billing::{self, ProvisionWalletRequest};
 use crate::models::billing_profile::{BillingCustomerType, BillingProfileSyncStatus};
 use crate::services::audit_service::AuditActor;
 use crate::services::billing::{
-    lago_client::{LagoClient, LagoCustomerProfileSync},
+    lago_client::{LagoClient, LagoCustomerProfileSync, LagoProfileSyncOutcome},
     profile::{self, ProfileUpdate},
 };
 use axum::extract::{Query, State};
@@ -149,7 +149,10 @@ async fn profile_lago_payload_tax_invariance_and_clear() {
         tax_identification_number: p.tax_id,
         address: p.address,
     };
-    assert!(lago.sync_customer_profile("owner", &input).await.unwrap());
+    assert_eq!(
+        lago.sync_customer_profile("owner", &input).await.unwrap(),
+        LagoProfileSyncOutcome::Synced
+    );
     let clear = LagoCustomerProfileSync {
         name: "Owner Display".into(),
         customer_type: BillingCustomerType::Individual,
@@ -158,7 +161,10 @@ async fn profile_lago_payload_tax_invariance_and_clear() {
         tax_identification_number: None,
         address: None,
     };
-    assert!(lago.sync_customer_profile("owner", &clear).await.unwrap());
+    assert_eq!(
+        lago.sync_customer_profile("owner", &clear).await.unwrap(),
+        LagoProfileSyncOutcome::Synced
+    );
     let rows = seen.lock().unwrap();
     let b = &rows[1]["customer"];
     for k in [
@@ -196,7 +202,11 @@ async fn profile_lago_payload_tax_invariance_and_clear() {
 async fn profile_unsynced_checkout_creates_no_order_and_does_not_consume_key() {
     let db = crate::test_utils::connect_transaction_test_database("b2608gate").await;
     let owner = insert_owner(&db).await;
-    let state = billing_route_state(db.clone(), Arc::new(FakeLago::default()), 0);
+    let lago = Arc::new(FakeLago {
+        profile_safe: Some(false),
+        ..Default::default()
+    });
+    let state = billing_route_state(db.clone(), lago.clone(), 0);
     let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&owner));
     profile::save(
         &db,
@@ -213,6 +223,11 @@ async fn profile_unsynced_checkout_creates_no_order_and_does_not_consume_key() {
         .await
         .unwrap_err();
     assert!(matches!(error, AppError::BillingProfileSyncPending));
+    assert_eq!(
+        lago.profile_names.lock().unwrap().len(),
+        1,
+        "cold refused checkout makes exactly one provider profile attempt"
+    );
     assert_eq!(error.status_code(), StatusCode::CONFLICT);
     assert_eq!(error.error_code(), 11309);
     assert!(!error.status_code().is_server_error());
@@ -268,7 +283,14 @@ async fn profile_tax_guard_blocks_eu_write_and_detects_postwrite_drift() {
             tax_identification_number: None,
             address: None,
         };
-        assert!(!lago.sync_customer_profile("owner", &input).await.unwrap());
+        assert_eq!(
+            lago.sync_customer_profile("owner", &input).await.unwrap(),
+            if eu {
+                LagoProfileSyncOutcome::HeldEuAutoTax
+            } else {
+                LagoProfileSyncOutcome::HeldPostWriteTaxDrift
+            }
+        );
         assert_eq!(writes.load(Ordering::SeqCst), usize::from(!eu));
         task.abort();
     }
@@ -493,4 +515,266 @@ async fn profile_slow_sync_cannot_certify_new_edit_and_retry_restores_owner_name
         user.display_name.unwrap_or(user.email)
     );
     assert_eq!(slow.profile_names.lock().unwrap()[0], "Example Pte Ltd");
+}
+
+#[tokio::test]
+async fn profile_pending_warm_charged_admission_performs_no_profile_work() {
+    let db = crate::test_utils::connect_transaction_test_database("b2608warm").await;
+    create_usage_index(&db).await;
+    insert_fresh_rates(&db).await;
+    let owner = insert_owner(&db).await;
+    let lago = Arc::new(FakeLago::default());
+    let state = billing_route_state(db.clone(), lago.clone(), 7);
+    state.billing.ensure_wallet(&owner).await.unwrap();
+    let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&owner));
+    profile::save(
+        &db,
+        &owner,
+        company(),
+        &actor,
+        state.audit_chain_hmac_key.as_slice(),
+    )
+    .await
+    .unwrap();
+    let before = bson::to_document(&profile::get(&db, &owner).await.unwrap().unwrap()).unwrap();
+    assert_eq!(before.get_str("lago_sync_status").unwrap(), "pending_retry");
+    assert_eq!(lago.profile_names.lock().unwrap().len(), 0);
+    let ctx = route_context(&COVERAGE_CASES[0], &Uuid::new_v4().to_string(), &owner);
+    let metered = state.billing.open(&ctx).await.unwrap();
+    assert!(metered.is_enabled());
+    assert_eq!(
+        lago.profile_names.lock().unwrap().len(),
+        0,
+        "no Lago profile call (and therefore no downstream Stripe profile call)"
+    );
+    assert_eq!(
+        before,
+        bson::to_document(&profile::get(&db, &owner).await.unwrap().unwrap()).unwrap()
+    );
+    state
+        .billing
+        .settle(&metered, usage_for(&COVERAGE_CASES[0]).0, None, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn profile_tax_hold_release_fences_audit_and_revalidation() {
+    let db = crate::test_utils::connect_transaction_test_database("b2608release").await;
+    let owner = insert_owner(&db).await;
+    let state = billing_route_state(db.clone(), Arc::new(FakeLago::default()), 0);
+    let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&owner));
+    let wallet = state.billing.ensure_wallet(&owner).await.unwrap().wallet;
+    profile::save(
+        &db,
+        &owner,
+        company(),
+        &actor,
+        state.audit_chain_hmac_key.as_slice(),
+    )
+    .await
+    .unwrap();
+    let rows = db.collection::<Document>(crate::models::billing_profile::COLLECTION_NAME);
+    let hold = || doc! {"$set":{"lago_sync_status":"held_tax_guard","lago_sync_error":"post_write_tax_drift","lago_synced_version":1_i64,"sync_claim_id":"active","sync_claim_until":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::seconds(120))}};
+    rows.update_one(doc! {"owner_id":&owner}, hold())
+        .await
+        .unwrap();
+    let release = || profile::ReleaseTaxGuard {
+        reason: "Verified current customer taxes in Lago".into(),
+    };
+    assert!(matches!(
+        profile::release_tax_guard(
+            &db,
+            &owner,
+            release(),
+            &actor,
+            state.audit_chain_hmac_key.as_slice()
+        )
+        .await,
+        Err(AppError::Conflict(_))
+    ));
+    rows.update_one(doc!{"owner_id":&owner},doc!{"$set":{"sync_claim_until":bson::DateTime::from_chrono(Utc::now()-chrono::Duration::seconds(1))}}).await.unwrap();
+    profile::release_tax_guard(
+        &db,
+        &owner,
+        release(),
+        &actor,
+        state.audit_chain_hmac_key.as_slice(),
+    )
+    .await
+    .unwrap();
+    let released = profile::get(&db, &owner).await.unwrap().unwrap();
+    assert_eq!(released.version, 1);
+    assert_eq!(released.lago_synced_version, 1);
+    assert_eq!(
+        released.lago_sync_status,
+        BillingProfileSyncStatus::PendingRetry
+    );
+    assert!(matches!(
+        profile::release_tax_guard(
+            &db,
+            &owner,
+            release(),
+            &actor,
+            state.audit_chain_hmac_key.as_slice()
+        )
+        .await,
+        Err(AppError::Conflict(_))
+    ));
+    let events: Vec<Document> = db
+        .collection::<Document>(AUDIT_LOG)
+        .find(doc! {"event_type":"billing_profile_tax_guard_released"})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(format!("{events:?}").contains("post_write_tax_drift"));
+    assert!(!format!("{events:?}").contains("Example Pte Ltd"));
+    let safe = FakeLago {
+        profile_safe: Some(true),
+        ..Default::default()
+    };
+    let synced = profile::sync(&db, &safe, None, &owner, Some(&wallet))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(synced.lago_sync_status, BillingProfileSyncStatus::Synced);
+    assert_eq!(
+        safe.profile_names.lock().unwrap().len(),
+        1,
+        "matching old counters must still revalidate after release"
+    );
+    rows.update_one(
+        doc! {"owner_id":&owner},
+        doc! {"$set":{"lago_sync_status":"held_tax_guard","lago_sync_error":"eu_auto_tax"}},
+    )
+    .await
+    .unwrap();
+    profile::release_tax_guard(
+        &db,
+        &owner,
+        release(),
+        &actor,
+        state.audit_chain_hmac_key.as_slice(),
+    )
+    .await
+    .unwrap();
+    let unsafe_lago = FakeLago {
+        profile_safe: Some(false),
+        ..Default::default()
+    };
+    let held = profile::sync(&db, &unsafe_lago, None, &owner, Some(&wallet))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        held.lago_sync_status,
+        BillingProfileSyncStatus::HeldTaxGuard
+    );
+    assert_eq!(held.lago_sync_error.as_deref(), Some("eu_auto_tax"));
+    assert_eq!(held.version, 1);
+    crate::services::role_service::seed_system_roles(&db)
+        .await
+        .unwrap();
+    // Non-admin and non-first-party identities fail before the release service.
+    use axum::extract::Path;
+    let auth = crate::test_utils::test_auth_user(&owner);
+    assert!(matches!(
+        crate::handlers::admin_billing::release_profile_tax_guard(
+            State(state.clone()),
+            auth.clone(),
+            Path(owner.clone()),
+            Json(release())
+        )
+        .await,
+        Err(AppError::Forbidden(_))
+    ));
+    let mut nonfirst = auth;
+    nonfirst.auth_method = crate::mw::auth::AuthMethod::ApiKey;
+    assert!(
+        crate::handlers::admin_billing::release_profile_tax_guard(
+            State(state.clone()),
+            nonfirst,
+            Path(owner.clone()),
+            Json(release())
+        )
+        .await
+        .is_err()
+    );
+    let admin = crate::services::role_service::get_platform_role_ids(&db)
+        .await
+        .unwrap()
+        .admin;
+    db.collection::<Document>(USERS)
+        .update_one(doc! {"_id":&owner}, doc! {"$set":{"role_ids":[admin]}})
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::handlers::admin_billing::release_profile_tax_guard(
+            State(state.clone()),
+            crate::test_utils::test_auth_user(&owner),
+            Path(owner.clone()),
+            Json(release())
+        )
+        .await
+        .unwrap(),
+        StatusCode::NO_CONTENT
+    );
+    // Restore the hold to verify erasure/deletion fences without provider writes.
+    rows.update_one(
+        doc! {"owner_id":&owner},
+        doc! {"$set":{"lago_sync_status":"held_tax_guard","lago_sync_error":"eu_auto_tax"}},
+    )
+    .await
+    .unwrap();
+    db.collection::<Document>(USERS)
+        .update_one(
+            doc! {"_id":&owner},
+            doc! {"$set":{"credit_funding_deleting":true}},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        profile::release_tax_guard(
+            &db,
+            &owner,
+            release(),
+            &actor,
+            state.audit_chain_hmac_key.as_slice()
+        )
+        .await,
+        Err(AppError::NotFound(_))
+    ));
+    db.collection::<Document>(USERS)
+        .update_one(
+            doc! {"_id":&owner},
+            doc! {"$unset":{"credit_funding_deleting":""}},
+        )
+        .await
+        .unwrap();
+    db.collection::<Document>(crate::services::erasure_admission::COLLECTION)
+        .update_one(doc! {"_id":&owner}, doc! {"$set":{"erasure_accepted":true}})
+        .await
+        .unwrap();
+    assert!(
+        profile::release_tax_guard(
+            &db,
+            &owner,
+            release(),
+            &actor,
+            state.audit_chain_hmac_key.as_slice()
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        profile::get(&db, &owner)
+            .await
+            .unwrap()
+            .unwrap()
+            .lago_sync_status,
+        BillingProfileSyncStatus::HeldTaxGuard
+    );
 }
