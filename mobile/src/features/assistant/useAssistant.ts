@@ -689,35 +689,67 @@ export function useAssistant(
     ).catch((cause) => setError(() => (errorMessage(cause))));
   }, [active, restricted, conversationId, history, sending, loadingOlder, send]);
 
+  async function refreshAfterDecision(id: string, current: () => boolean) {
+    try {
+      await refreshHistory(id, undefined, true);
+      if (current()) await refreshIndex();
+    } catch (cause) {
+      // The decision has committed. A failed read must not offer a retry of
+      // that write or replace the accepted decision with the pending card.
+      if (current()) setError(() => (errorMessage(cause)));
+    }
+  }
+
   async function decide(acknowledgementId: string, choice: "allow" | "deny") {
     const id = selected.current;
-    if (!id || decisionLock.current) return;
+    const generation = epoch.current;
+    if (decisionLock.current)
+      throw localizedError("Please wait a moment before deciding again.");
+    if (
+      !id ||
+      !mounted.current ||
+      !activeRef.current ||
+      accountEpoch.current !== getAuthEpoch()
+    )
+      throw localizedError("Reconnect to decide this request.");
     if (Date.now() - lastDecision.current < 750)
       throw localizedError("Please wait a moment before deciding again.");
     lastDecision.current = Date.now();
     decisionLock.current = true;
     setDeciding(acknowledgementId);
     setError(undefined);
+    const current = () =>
+      mounted.current &&
+      selected.current === id &&
+      epoch.current === generation &&
+      accountEpoch.current === getAuthEpoch();
     try {
       const row = await assistantApi.decide(id, acknowledgementId, choice);
-      if (!mounted.current || selected.current !== id) return;
+      if (!current()) return;
+      cancelHistory();
+      const snapshot = latestHistory.current;
+      if (snapshot?.conversation.id === id)
+        updateHistory({
+          ...snapshot,
+          acknowledgements: snapshot.acknowledgements.map((item) =>
+            item.id === row.id ? row : item,
+          ),
+        });
       if (choice === "allow" && needsClientContinuation(row)) {
         continuations.current.set(id, [
           ...(continuations.current.get(id) ?? []),
           row,
         ]);
       }
-      await refreshHistory(id, undefined, true);
-      await refreshIndex();
     } catch (cause) {
-      if (mounted.current && selected.current === id)
-        setError(() => (errorMessage(cause)));
+      if (current()) setError(() => (errorMessage(cause)));
       // Modal confirmations also need the failure inside their own visible UI.
       throw cause;
     } finally {
       decisionLock.current = false;
-      if (mounted.current) setDeciding(undefined);
+      if (current()) setDeciding(undefined);
     }
+    if (current()) await refreshAfterDecision(id, current);
   }
 
   async function decideApproval(approvalId: string, approved: boolean) {
@@ -726,7 +758,8 @@ export function useAssistant(
     const row = latestHistory.current?.approvals.find(
       (item) => item.id === approvalId,
     );
-    if (decisionLock.current) return;
+    if (decisionLock.current)
+      throw localizedError("Please wait a moment before deciding again.");
     if (
       !id ||
       !mounted.current ||
@@ -767,8 +800,13 @@ export function useAssistant(
         approvalKeys.current.get(key)!,
       );
       if (!current()) return;
-      await refreshHistory(id, undefined, true);
-      if (current()) await refreshIndex();
+      cancelHistory();
+      const snapshot = latestHistory.current;
+      if (snapshot?.conversation.id === id)
+        updateHistory({
+          ...snapshot,
+          approvals: snapshot.approvals.filter((item) => item.id !== approvalId),
+        });
     } catch (cause) {
       if (current()) setError(() => (errorMessage(cause)));
       throw cause;
@@ -776,6 +814,7 @@ export function useAssistant(
       decisionLock.current = false;
       if (current()) setDeciding(undefined);
     }
+    if (current()) await refreshAfterDecision(id, current);
   }
 
   async function checkRecovery(messageId: string) {

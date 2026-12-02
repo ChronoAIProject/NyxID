@@ -1548,9 +1548,7 @@ export function AssistantScreen({
           !!assistant.deciding || !assistant.online || assistant.loadingOlder
         }
         deciding={assistant.deciding === row.id}
-        onDecision={(choice) =>
-          void perform(() => assistant.decide(row.id, choice))
-        }
+        onDecision={(choice) => assistant.decide(row.id, choice)}
         authoredReview={
           row.authored_skill ? renderAuthoredReview(row) : undefined
         }

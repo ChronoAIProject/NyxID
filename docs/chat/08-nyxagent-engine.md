@@ -842,6 +842,15 @@ exists) becomes a 30-second backstop, and without it the two-second poll
 applies. The index refreshes at settlement/count changes, mutations and live
 events; it does not poll every two seconds.
 
+Native chat cards show a busy state for the selected decision and display a
+failed decision beside its buttons so the owner can retry. A successful decision
+response immediately updates the native acknowledgement or removes the proxy
+request from the pending cards. History and index refresh separately; their
+failure does not undo the accepted decision, report its write as failed, or keep
+other cards locked. Pre-decision history reads are invalidated before applying
+the response, and late responses cannot update a different conversation or
+account. Allow records permission; it does not report the action as completed.
+
 The refusal tells the model to retry after approval, and NyxAgent cannot wait for
 the decision inside its own turn, so the turn that requested the card ends before
 the decision. A subagent's request is resumed by NyxID: the decision (by the
