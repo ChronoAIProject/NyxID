@@ -293,7 +293,13 @@ async fn profile_pending_payment_webhook_credits_once() {
     )
     .await
     .unwrap();
-    let paid = FakeLago::with_wallet_balance(crate::models::credits::Credits::from_whole(20));
+    // ensure_wallet's balance fixture is independent of the provider readback.
+    // This explicitly supplies the authoritative paid balance for both replayed
+    // webhooks, retaining the exact twenty-credit and single-posting assertions.
+    let paid = FakeLago {
+        profile_test_provider_balance: Some(20),
+        ..Default::default()
+    };
     let payload = serde_json::json!({"invoice":{"lago_id":"invoice-paid-2608"},"customer":{"external_id":owner}});
     for _ in 0..2 {
         crate::services::billing::webhook::handle_lago_webhook_event(

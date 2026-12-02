@@ -213,6 +213,7 @@ const COVERAGE_CASES: &[CoverageCase] = &[
 #[derive(Default)]
 pub(crate) struct FakeLago {
     profile_safe: Option<bool>,
+    profile_test_provider_balance: Option<i64>,
     profile_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     profile_names: std::sync::Mutex<Vec<String>>,
     pub(crate) recorded_events: AtomicUsize,
@@ -432,6 +433,9 @@ impl LagoApi for FakeLago {
     }
 
     async fn wallet_balance(&self, _customer_id: &str) -> AppResult<i64> {
+        if let Some(balance) = self.profile_test_provider_balance {
+            return Ok(balance);
+        }
         if let Some(fixture) = &self.external_purchases {
             return Ok(fixture.balance());
         }
