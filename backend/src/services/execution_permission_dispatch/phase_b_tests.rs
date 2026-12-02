@@ -160,7 +160,7 @@ pub(crate) async fn grant(
             connection,
             owner: &service.user_id,
             method,
-            path: &CanonicalPath::from_mcp_built(path).unwrap(),
+            path: Some(&CanonicalPath::from_mcp_built(path).unwrap()),
         },
     )
     .await

@@ -527,6 +527,8 @@ pub(crate) struct Effect<'a> {
     pub target: &'a proxy_service::ProxyTarget,
     pub method: &'a str,
     pub path: &'a str,
+    /// Original router-decoded REST capture, before policy/scope forwarding.
+    pub rest_path: Option<&'a str>,
     pub query: Option<&'a str>,
     pub body: &'a [u8],
     pub content_type: Option<&'a str>,
@@ -644,18 +646,31 @@ pub(crate) fn effect_path(
     path: &str,
     endpoint: Option<&str>,
     context: Option<&RequestContext>,
-) -> AppResult<CanonicalPath> {
-    let retained = context
-        .and_then(|context| context.resume())
-        .filter(|resume| resume.effect.path == path);
+    rest_path: Option<&str>,
+) -> AppResult<Option<CanonicalPath>> {
+    let retained = context.and_then(|context| context.resume());
+    if retained.is_some_and(|resume| resume.effect.path != path) {
+        return Err(refused());
+    }
     let endpoint =
         endpoint.or_else(|| retained.and_then(|resume| resume.effect.endpoint.as_deref()));
     if endpoint.is_some_and(|id| id != super::mcp_service::GENERIC_PROXY_ENDPOINT_ID) {
-        CanonicalPath::from_typed_endpoint(path)
+        CanonicalPath::from_typed_endpoint(path).map(Some)
     } else if retained.is_some() {
-        CanonicalPath::from_mcp_built(path)
+        CanonicalPath::from_mcp_built(path).map(Some)
     } else {
-        CanonicalPath::from_rest_decoded(path)
+        let capture = rest_path.unwrap_or(path);
+        if capture.contains('%') {
+            // No canonical permission identity exists for residual encoding.
+            // Admission still runs its ordinary non-retainable-effect fences.
+            Ok(None)
+        } else {
+            let canonical = CanonicalPath::from_rest_decoded(capture)?;
+            if capture != path && CanonicalPath::from_mcp_built(path)? != canonical {
+                return Err(refused());
+            }
+            Ok(Some(canonical))
+        }
     }
 }
 
@@ -663,7 +678,7 @@ struct BindingRequest<'a> {
     connection: &'a str,
     owner: &'a str,
     method: &'a str,
-    path: &'a CanonicalPath,
+    path: Option<&'a CanonicalPath>,
 }
 
 async fn binding(
@@ -699,8 +714,9 @@ async fn binding(
     )
     .await?
     .ok_or_else(refused)?;
-    if resolved.target.service.proxy_operation_policy.is_some()
-        || !resolved.target.service.destination_targets.is_empty()
+    if let Some(path) = path
+        && (resolved.target.service.proxy_operation_policy.is_some()
+            || !resolved.target.service.destination_targets.is_empty())
     {
         super::destination_routing::resolve_target(&mut resolved.target, method, path, None)?;
     }
@@ -757,6 +773,12 @@ pub(crate) fn prepare<'a>(
         if let Some(native) = &context.native {
             native.require_effect(&effect)?;
         }
+        let path = effect_path(
+            effect.path,
+            effect.endpoint,
+            Some(context),
+            effect.rest_path,
+        )?;
         if let Some(result) = context.decision.get() {
             return match result {
                 Resolution::Gap => Ok(None),
@@ -772,20 +794,12 @@ pub(crate) fn prepare<'a>(
                 _ => Err(refused()),
             };
         }
-        // Axum already decoded REST captures. Retaining or covering a second
-        // layer would give the evaluator a different identity from forwarding.
-        if effect.endpoint.is_none()
-            && !context.retains_path(effect.path)
-            && effect.path.contains('%')
-        {
+        if path.is_none() {
             tracing::info!(
                 reason = "path_not_retainable",
-                "Execution permission uses legacy prompts"
+                "Execution permission path is not retainable"
             );
-            let _ = context.decision.set(Resolution::Gap);
-            return Ok(None);
         }
-        let path = effect_path(effect.path, effect.endpoint, Some(context))?;
         context.observation.stage(diagnostics::Stage::Authority);
         let rows = context.candidates(db, effect.connection).await?;
         if let Some(task) = chat.and_then(|c| c.execution_task.as_ref()) {
@@ -807,7 +821,7 @@ pub(crate) fn prepare<'a>(
                 connection: effect.connection,
                 owner: effect.owner,
                 method: effect.method,
-                path: &path,
+                path: path.as_ref(),
             },
         )
         .await?;
@@ -926,13 +940,16 @@ pub(crate) fn prepare<'a>(
         });
         context.observation.stage(diagnostics::Stage::Coverage);
         let mut prohibited = None;
-        let mut gap = candidates.is_empty();
+        let mut gap = path.is_none() || candidates.is_empty();
         let mut gaps = Vec::new();
-        if candidates.is_empty() {
+        if gap {
             gaps.push(contract::Gap::MissingPermission);
         }
         let mut failure = None;
         for grant in candidates {
+            let Some(path) = path.as_ref() else {
+                break;
+            };
             if let Some(resume) = context.resume() {
                 if grant.id != resume.grant_id {
                     continue;
@@ -985,7 +1002,7 @@ pub(crate) fn prepare<'a>(
                     catalog_service_id: Some(&effect.target.service.id),
                     endpoint_id: effect.endpoint,
                     method: effect.method,
-                    path: &path,
+                    path,
                     query: effect.query,
                     body: effect.body,
                     content_type: effect.content_type,
@@ -1112,7 +1129,8 @@ pub(crate) fn prepare<'a>(
             c.approval_options()
         })
         .require_request_support()?;
-        if context.authoring_allowed()
+        if path.is_some()
+            && context.authoring_allowed()
             && context.descendant.is_none()
             && context.native.is_none()
             && let Some(chat) = chat
@@ -1156,10 +1174,12 @@ pub(crate) fn prepare<'a>(
                 "This channel operation cannot be reviewed safely; use the NyxID web thread".into(),
             ));
         }
-        if let Some(request) = proposals::v2::create(
-            state, context, chat, &effect, subject, binding, audience, digest, &authority, &gaps,
-        )
-        .await?
+        if path.is_some()
+            && let Some(request) = proposals::v2::create(
+                state, context, chat, &effect, subject, binding, audience, digest, &authority,
+                &gaps,
+            )
+            .await?
         {
             if let Some(chat) = chat {
                 super::assistant_activity_decision::bind(
@@ -1277,7 +1297,7 @@ impl Permit {
                     connection: &self.binding.connection_id,
                     owner: &self.binding.owner_user_id,
                     method: &self.method,
-                    path: &self.canonical_path,
+                    path: Some(&self.canonical_path),
                 },
             )
             .await?;
@@ -1803,6 +1823,7 @@ pub(crate) fn admit_http<'a>(
     target: &'a mut proxy_service::ProxyTarget,
     method: &'a str,
     path: &'a str,
+    rest_path: Option<&'a str>,
     query: Option<&'a str>,
     body: &'a [u8],
     headers: &'a axum::http::HeaderMap,
@@ -2078,6 +2099,7 @@ pub(crate) fn admit_http<'a>(
                 target,
                 method,
                 path,
+                rest_path,
                 query,
                 body,
                 content_type: headers

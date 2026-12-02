@@ -457,7 +457,41 @@ async fn reviewed_typed_replay_keeps_argument_colons_for_assistant_operation_sco
             }],
         },
     )]);
-    finish(&f, &row, "Use the scoped specialist").await;
+    let row = scoped_specialist(&mut f, &row, &scopes).await;
+    let echo = Echo::start().await;
+    proxy_service::TARGET_HTTP_CLIENT_BUILDER.scope(echo.client_builder.clone(), async {
+        let first = typed_request_for_book(&f,"api-google-sheets","sheets_update_values","Acceptance!A1:B1","event:42").await;
+        assert!(!first.0,"{}",first.1);
+        assert_eq!(count(&f, "approval_requests").await, 1, "{}", first.1);
+        let request=proposal(&f).await;
+        proposals::decide(&f.state,&f.owner,&request.id,&decision(&request,"operation")).await.unwrap();
+        finish(&f,&row,"Review the scoped operation").await;
+        let resumed=event_turn(&f,&row).await;
+        assert_eq!(f.auth().await.assistant_operation_scopes, scopes);
+        let egress = AssertRetainedEgress(crate::handlers::assistant_nyxagent::http_egress(
+            f.state.clone(), test_utils::test_auth_user(&f.owner),
+        ));
+        let credential = load_credential(&f, &resumed).await;
+        let outcome = proposals::resume_turn(&f.state, &egress, &resumed, &credential)
+            .await.unwrap().unwrap();
+        if let proposals::ResumeOutcome::Continue(continuation) = &outcome {
+            assert!(continuation.release(&f.state, &resumed, &credential).await.unwrap());
+        }
+        let receipt = outcome.into_text();
+        assert!(receipt.contains("HTTP 200"),"{receipt}");
+        assert_eq!(echo.calls.lock().unwrap().len(),1);
+        assert_eq!(echo.calls.lock().unwrap()[0]["request"],"PUT /v4/spreadsheets/event%3A42/values/Acceptance%21A1%3AB1?valueInputOption=RAW HTTP/1.1");
+        finish(&f,&resumed,&receipt).await;
+    }).await;
+    f.cleanup().await;
+}
+
+async fn scoped_specialist(
+    f: &mut Fixture,
+    row: &AssistantConversation,
+    scopes: &crate::models::agent_operation_scope::OperationScopes,
+) -> AssistantConversation {
+    finish(f, row, "Use the scoped specialist").await;
     use crate::services::assistant_team_service as team;
     let (agent, home) = team::create_specialist(
         &f.state.db,
@@ -510,32 +544,424 @@ async fn reviewed_typed_replay_keeps_argument_colons_for_assistant_operation_sco
         .await
         .unwrap();
     f.key = row.credential_api_key_id.clone();
-    f.raw = load_credential(&f, &row).await.raw_key.to_string();
+    f.raw = load_credential(f, &row).await.raw_key.to_string();
+    assert_eq!(&f.auth().await.assistant_operation_scopes, scopes);
+    row
+}
+
+async fn rest_json(f: &Fixture, method: &str, route: &str) -> (StatusCode, String) {
+    let response = f
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(route)
+                .header("x-api-key", &f.raw)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"values":[["reviewed","value"]]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+async fn repeat_rest_turn(f: &Fixture, row: &AssistantConversation) -> AssistantConversation {
+    let request = engine::TurnRequest {
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: Vec::new(),
+        agent_id: row.agent_id.clone(),
+        conversation_id: Some(row.id.clone()),
+        text: "Repeat the exact reviewed REST operation".into(),
+        model: None,
+        access_mode: None,
+    };
+    let mut start: engine::TurnStart = (&request).into();
+    start.execution_enrollment = true;
+    engine::begin_turn(&f.state.db, &f.owner, start, &f.state.encryption_keys)
+        .await
+        .unwrap()
+}
+
+async fn prompt_counts(f: &Fixture) -> (u64, u64, u64) {
+    (
+        count(f, "approval_requests").await,
+        count(f, "assistant_acknowledgements").await,
+        count(f, "assistant_agent_consents").await,
+    )
+}
+
+#[tokio::test]
+async fn rest_policy_forwarded_workspace_and_sheets_review_replay_repeat_and_refuse_residual_percent()
+ {
+    for (slug, product) in [
+        ("api-google-workspace", GoogleProduct::Workspace),
+        ("api-google-sheets", GoogleProduct::Sheets),
+    ] {
+        let (mut f, row) = assistant("rest_policy_forwarded_paths").await;
+        configure(&mut f, slug, product).await;
+        let echo = Echo::start().await;
+        proxy_service::TARGET_HTTP_CLIENT_BUILDER.scope(echo.client_builder.clone(), async {
+            let route = format!("/proxy/s/{slug}/v4/spreadsheets/book/values/Acceptance%21A1%3AB1?valueInputOption=RAW");
+            let initial = rest_json(&f,"PUT",&route).await;
+            assert_eq!(initial.0, StatusCode::CONFLICT, "{}", initial.1);
+            let request = proposal(&f).await;
+            let p = proposals::proposal(&request).unwrap();
+            assert_eq!(p.review.operation,"PUT /v4/spreadsheets/book/values/Acceptance%21A1%3AB1");
+            assert!(echo.calls.lock().unwrap().is_empty());
+            proposals::decide(&f.state,&f.owner,&request.id,&decision(&request,"persistent")).await.unwrap();
+            finish(&f,&row,"Review the exact REST operation").await;
+            let resumed=event_turn(&f,&row).await;
+            let receipt=resume(&f,&resumed).await;
+            assert!(receipt.contains("HTTP 200"),"{receipt}");
+            let expected="PUT /v4/spreadsheets/book/values/Acceptance%21A1%3AB1?valueInputOption=RAW HTTP/1.1";
+            assert_eq!(echo.calls.lock().unwrap().len(),1);
+            assert_eq!(echo.calls.lock().unwrap()[0]["request"],expected);
+            assert_eq!(resume(&f,&resumed).await,receipt);
+            assert_eq!(echo.calls.lock().unwrap().len(),1);
+            finish(&f,&resumed,&receipt).await;
+            let repeated=repeat_rest_turn(&f,&row).await;
+            let baseline=prompt_counts(&f).await;
+            let repeat=rest_json(&f,"PUT",&route).await;
+            assert_eq!(repeat.0,StatusCode::OK,"{}",repeat.1);
+            assert_eq!(echo.calls.lock().unwrap().len(),2);
+            assert_eq!(echo.calls.lock().unwrap()[1]["request"],expected);
+            assert_eq!(prompt_counts(&f).await,baseline);
+            let residual=rest_json(&f,"PUT",&route.replace("%21","%2521")).await;
+            // Existing catalog policy rejects a router-leftover percent before
+            // admission. It cannot borrow the saved permission or create a review.
+            assert_eq!(residual.0,StatusCode::BAD_REQUEST,"{}",residual.1);
+            assert_eq!(prompt_counts(&f).await,baseline);
+            assert_eq!(echo.calls.lock().unwrap().len(),2);
+            let sibling=rest_json(&f,"PUT",&route.replace("A1%3AB1","C1%3AD1")).await;
+            assert_ne!(sibling.0,StatusCode::OK,"{}",sibling.1);
+            assert_eq!(echo.calls.lock().unwrap().len(),2);
+            finish(&f,&repeated,"Other ranges need their own review").await;
+        }).await;
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn rest_scoped_forwarding_keeps_decoded_timestamp_identity_for_review_replay_and_repeat() {
+    use crate::models::{
+        agent_operation_scope::{AgentOperationScope, ScopedOperation},
+        downstream_service::{ProxyOperationRule, ProxyPathConstraint},
+    };
+    let (mut f, row) = assistant("rest_scoped_forwarded_timestamp").await;
+    let scopes = std::collections::BTreeMap::from([(
+        f.connection.clone(),
+        AgentOperationScope {
+            revision: 1,
+            catalog_service_id: Some(f.catalog.clone()),
+            operations: vec![ScopedOperation {
+                rule: ProxyOperationRule {
+                    method: "POST".into(),
+                    path_template: "/events/{id}".into(),
+                    path_parameter_constraints: std::collections::BTreeMap::from([(
+                        "id".into(),
+                        ProxyPathConstraint::MultiSegment,
+                    )]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+        },
+    )]);
+    let row = scoped_specialist(&mut f, &row, &scopes).await;
+    let route = format!("/proxy/{}/events/2026-12-01T10%3A00%3A00Z", f.catalog);
+    let initial = rest_json(&f, "POST", &route).await;
+    assert_eq!(initial.0, StatusCode::CONFLICT, "{}", initial.1);
+    let request = proposal(&f).await;
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    proposals::decide(
+        &f.state,
+        &f.owner,
+        &request.id,
+        &decision(&request, "persistent"),
+    )
+    .await
+    .unwrap();
+    finish(&f, &row, "Review the scoped REST operation").await;
+    let resumed = event_turn(&f, &row).await;
     assert_eq!(f.auth().await.assistant_operation_scopes, scopes);
-    let echo = Echo::start().await;
-    proxy_service::TARGET_HTTP_CLIENT_BUILDER.scope(echo.client_builder.clone(), async {
-        let first = typed_request_for_book(&f,"api-google-sheets","sheets_update_values","Acceptance!A1:B1","event:42").await;
-        assert!(!first.0,"{}",first.1);
-        assert_eq!(count(&f, "approval_requests").await, 1, "{}", first.1);
-        let request=proposal(&f).await;
-        proposals::decide(&f.state,&f.owner,&request.id,&decision(&request,"operation")).await.unwrap();
-        finish(&f,&row,"Review the scoped operation").await;
-        let resumed=event_turn(&f,&row).await;
-        assert_eq!(f.auth().await.assistant_operation_scopes, scopes);
-        let egress = AssertRetainedEgress(crate::handlers::assistant_nyxagent::http_egress(
-            f.state.clone(), test_utils::test_auth_user(&f.owner),
-        ));
-        let credential = load_credential(&f, &resumed).await;
-        let outcome = proposals::resume_turn(&f.state, &egress, &resumed, &credential)
-            .await.unwrap().unwrap();
-        if let proposals::ResumeOutcome::Continue(continuation) = &outcome {
-            assert!(continuation.release(&f.state, &resumed, &credential).await.unwrap());
+    let receipt = resume(&f, &resumed).await;
+    assert!(receipt.contains("HTTP 200"), "{receipt}");
+    let requests = f.server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/events/2026-12-01T10%3A00%3A00Z");
+    finish(&f, &resumed, &receipt).await;
+    let repeated = repeat_rest_turn(&f, &row).await;
+    let baseline = prompt_counts(&f).await;
+    let repeat = rest_json(&f, "POST", &route).await;
+    assert_eq!(repeat.0, StatusCode::OK, "{}", repeat.1);
+    assert_eq!(prompt_counts(&f).await, baseline);
+    let requests = f.server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].url.path(), requests[0].url.path());
+    let residual = rest_json(&f, "POST", &route.replace("%3A", "%253A")).await;
+    assert_eq!(residual.0, StatusCode::BAD_REQUEST, "{}", residual.1);
+    assert_eq!(prompt_counts(&f).await, baseline);
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 2);
+    finish(&f, &repeated, "Exact scoped replay completed").await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn rest_residual_percent_channel_gap_refuses_before_any_legacy_review() {
+    for mode in [
+        crate::models::assistant_settings::AccessMode::AskEveryTime,
+        crate::models::assistant_settings::AccessMode::Autopilot,
+    ] {
+        let (f, _row, _) = channel_turn("rest_residual_channel_gap", false).await;
+        crate::services::assistant_settings_service::update(
+            &f.state.db,
+            &f.owner,
+            crate::services::assistant_settings_service::Update {
+                access_mode: Some(mode),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let response = rest_json(&f, "POST", "/proxy/s/execution-fixture/status%2521").await;
+        assert_eq!(response.0, StatusCode::FORBIDDEN, "{}", response.1);
+        assert!(
+            response.1.contains("use the NyxID web thread"),
+            "{}",
+            response.1
+        );
+        assert_eq!(prompt_counts(&f).await, (0, 0, 0));
+        assert!(f.server.received_requests().await.unwrap().is_empty());
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn rest_residual_percent_preserves_task_collaboration_audience_and_voice_checks() {
+    let (f, row) = assistant("rest_residual_common_fences").await;
+    let auth = f.auth().await;
+    let target = f.target().await;
+    for case in [
+        "task",
+        "collaboration",
+        "audience",
+        "voice_floor",
+        "voice_no_floor",
+    ] {
+        let mut chat = auth.assistant_chat.as_deref().unwrap().clone();
+        match case {
+            "task" => {
+                chat.execution_task.as_mut().unwrap().hard_deadline =
+                    Utc::now() - chrono::Duration::seconds(1)
+            }
+            "collaboration" => {
+                chat.collaboration_thread = true;
+                chat.execution_task = None;
+            }
+            "audience" => {
+                chat.execution_task.as_mut().unwrap().audience = Audience::Private {
+                    user_id: Uuid::new_v4().to_string(),
+                }
+            }
+            _ => chat.execution_voice_task = true,
         }
-        let receipt = outcome.into_text();
-        assert!(receipt.contains("HTTP 200"),"{receipt}");
-        assert_eq!(echo.calls.lock().unwrap().len(),1);
-        assert_eq!(echo.calls.lock().unwrap()[0]["request"],"PUT /v4/spreadsheets/event%3A42/values/Acceptance%21A1%3AB1?valueInputOption=RAW HTTP/1.1");
-        finish(&f,&resumed,&receipt).await;
-    }).await;
+        let context = RequestContext::enrolled(Some(1), &f.owner, &f.key, Some(&chat)).unwrap();
+        let floors = if case == "voice_no_floor" {
+            &[][..]
+        } else {
+            &[ExecutionFloor::PersonalServiceApproval][..]
+        };
+        let result = prepare(
+            &f.state,
+            Some(&context),
+            Some(&chat),
+            &f.key,
+            Effect {
+                connection: &f.connection,
+                owner: &f.owner,
+                target: &target,
+                method: "GET",
+                path: "status%21",
+                rest_path: Some("status%21"),
+                query: None,
+                body: b"",
+                content_type: None,
+                headers: &[],
+                endpoint: None,
+                floors,
+            },
+        )
+        .await;
+        if case == "voice_no_floor" {
+            assert!(matches!(result, Ok(None)), "{case}");
+        } else {
+            assert!(result.is_err(), "{case} must refuse before fallback");
+        }
+        assert!(context.permit().is_none());
+        assert_eq!(prompt_counts(&f).await, (0, 0, 0));
+    }
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    finish(&f, &row, "Non-retainable request fences checked").await;
+    f.cleanup().await;
+}
+
+struct RefuseMismatchedPath {
+    state: crate::AppState,
+    inner: Arc<dyn crate::services::platform_manager_contract::NyxAgentEgress>,
+}
+
+#[async_trait::async_trait]
+impl crate::services::platform_manager_contract::NyxAgentEgress for RefuseMismatchedPath {
+    async fn resume_execution(
+        &self,
+        row: &AssistantConversation,
+        resume: proposals::Resume,
+    ) -> AppResult<axum::response::Response> {
+        let key = self
+            .state
+            .db
+            .collection::<crate::models::api_key::ApiKey>("api_keys")
+            .find_one(doc! {"_id":&row.credential_api_key_id})
+            .await?
+            .unwrap();
+        let mut auth =
+            crate::mw::auth::api_key_auth_user(&self.state.db, &key, None, None, None).await?;
+        RequestContext::for_resume(&mut auth, resume.clone())?;
+        let target = proxy_service::read_proxy_authority_snapshot_by_user_service_id(
+            &self.state.db,
+            &self.state.encryption_keys,
+            &row.user_id,
+            &resume.effect.connection,
+            None,
+        )
+        .await?
+        .unwrap()
+        .target;
+        for suffix in ["-other", "-other%21"] {
+            let path = format!("{}{suffix}", resume.effect.path);
+            let result = prepare(
+                &self.state,
+                auth.execution_permission.as_ref(),
+                auth.assistant_chat.as_deref(),
+                &key.id,
+                Effect {
+                    connection: &resume.effect.connection,
+                    owner: &row.user_id,
+                    target: &target,
+                    method: &resume.effect.method,
+                    path: &path,
+                    rest_path: Some(&path),
+                    query: None,
+                    body: b"{}",
+                    content_type: Some("application/json"),
+                    headers: &[],
+                    endpoint: None,
+                    floors: &[ExecutionFloor::AccessModeRisk],
+                },
+            )
+            .await;
+            assert!(
+                matches!(result, Err(AppError::Forbidden(_))),
+                "mismatched retained path must refuse"
+            );
+            assert!(
+                auth.execution_permission
+                    .as_ref()
+                    .unwrap()
+                    .permit()
+                    .is_none()
+            );
+        }
+        self.inner.resume_execution(row, resume).await
+    }
+    async fn request(
+        &self,
+        authority: &crate::services::platform_manager_contract::NyxAgentExecutionContext,
+        credential: &crate::services::platform_manager_contract::RuntimeCredential,
+        request: crate::services::platform_manager_contract::NyxAgentRequest,
+    ) -> AppResult<axum::response::Response> {
+        self.inner.request(authority, credential, request).await
+    }
+}
+
+#[tokio::test]
+async fn rest_resume_mismatched_paths_with_and_without_percent_refuse_without_consuming_original() {
+    let (f, row) = assistant("rest_resume_path_mismatch").await;
+    assert_eq!(write_call(&f).await.0, StatusCode::CONFLICT);
+    let request = proposal(&f).await;
+    proposals::decide(
+        &f.state,
+        &f.owner,
+        &request.id,
+        &decision(&request, "operation"),
+    )
+    .await
+    .unwrap();
+    finish(&f, &row, "Review the original effect").await;
+    let resumed = event_turn(&f, &row).await;
+    let egress = RefuseMismatchedPath {
+        state: f.state.clone(),
+        inner: crate::handlers::assistant_nyxagent::http_egress(
+            f.state.clone(),
+            test_utils::test_auth_user(&f.owner),
+        ),
+    };
+    let credential = load_credential(&f, &resumed).await;
+    let outcome = proposals::resume_turn(&f.state, &egress, &resumed, &credential)
+        .await
+        .unwrap()
+        .unwrap();
+    if let proposals::ResumeOutcome::Continue(continuation) = &outcome {
+        assert!(
+            continuation
+                .release(&f.state, &resumed, &credential)
+                .await
+                .unwrap()
+        );
+    }
+    let receipt = outcome.into_text();
+    assert!(receipt.contains("HTTP 200"), "{receipt}");
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(count(&f, "approval_requests").await, 1);
+    finish(&f, &resumed, &receipt).await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn rest_residual_percent_keeps_external_idempotency_conflict_detection() {
+    let f = Fixture::new("rest_residual_idempotency").await;
+    f.enroll(true).await;
+    let id = Uuid::new_v4().to_string();
+    for (path, expected) in [
+        ("status", StatusCode::CONFLICT),
+        ("status%2521", StatusCode::CONFLICT),
+    ] {
+        let response = f
+            .router()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/proxy/s/execution-fixture/{path}"))
+                    .header("x-api-key", &f.raw)
+                    .header("X-NyxID-Approval-Mode", "async")
+                    .header("Idempotency-Key", &id)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(count(&f, "approval_requests").await, 1);
+    }
+    assert!(f.server.received_requests().await.unwrap().is_empty());
     f.cleanup().await;
 }

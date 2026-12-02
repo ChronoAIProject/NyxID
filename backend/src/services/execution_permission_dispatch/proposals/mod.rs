@@ -143,7 +143,14 @@ fn retain(effect: &Effect<'_>, context: &RequestContext) -> Result<PreparedEffec
     if effect.target.service.slug == "llm-openai-codex" {
         return Err("destination_not_retainable");
     }
-    if effect.endpoint.is_none() && !context.retains_path(effect.path) && effect.path.contains('%')
+    if super::effect_path(
+        effect.path,
+        effect.endpoint,
+        Some(context),
+        effect.rest_path,
+    )
+    .map_err(|_| "path_not_retainable")?
+    .is_none()
     {
         return Err("path_not_retainable");
     }
@@ -217,7 +224,13 @@ fn scope(
     use crate::models::agent_operation_scope::{AgentOperationScope, ScopedOperation};
     use crate::models::downstream_service::{ProxyOperationRule, ProxyPathConstraint};
     use crate::services::proxy_authorization;
-    let path = super::effect_path(effect.path, effect.endpoint, Some(context))?;
+    let path = super::effect_path(
+        effect.path,
+        effect.endpoint,
+        Some(context),
+        effect.rest_path,
+    )?
+    .ok_or_else(conflict)?;
     let rule = if let Some(endpoint) = endpoint {
         let endpoint: crate::models::service_endpoint::ServiceEndpoint =
             bson::from_document(endpoint.clone()).map_err(encoding)?;
@@ -324,7 +337,13 @@ fn scope_covers(
     effect: &Effect<'_>,
     compiled: &ExecutionContract,
 ) -> AppResult<bool> {
-    let path = super::effect_path(effect.path, effect.endpoint, Some(context))?;
+    let path = super::effect_path(
+        effect.path,
+        effect.endpoint,
+        Some(context),
+        effect.rest_path,
+    )?
+    .ok_or_else(conflict)?;
     Ok(contract::operation_covered(
         &compiled.operations,
         &contract::Request {

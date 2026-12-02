@@ -170,7 +170,7 @@ impl Fixture {
                 connection: &self.connection,
                 owner: &self.owner,
                 method: "GET",
-                path: &CanonicalPath::from_rest_decoded("/status").unwrap(),
+                path: Some(&CanonicalPath::from_rest_decoded("/status").unwrap()),
             },
         )
         .await
@@ -315,6 +315,7 @@ impl Fixture {
             None,
             &self.key,
             Effect {
+                rest_path: None,
                 connection: &self.connection,
                 owner: &self.owner,
                 target,
@@ -827,6 +828,7 @@ async fn unmarked_coordinator_adds_zero_database_commands() {
         "GET",
         "status",
         None,
+        None,
         b"",
         &Default::default(),
         None,
@@ -844,6 +846,7 @@ async fn unmarked_coordinator_adds_zero_database_commands() {
             None,
             &key.id,
             Effect {
+                rest_path: None,
                 connection: &f.connection,
                 owner: &f.owner,
                 target: &target,
@@ -890,6 +893,7 @@ async fn unmarked_coordinator_adds_zero_database_commands() {
         &mut target,
         "GET",
         "status",
+        None,
         None,
         b"",
         &Default::default(),
@@ -1073,7 +1077,7 @@ pub(crate) async fn seed_for_chat(
             connection,
             owner: &chat.user_id,
             method,
-            path: &CanonicalPath::from_mcp_built(path).unwrap(),
+            path: Some(&CanonicalPath::from_mcp_built(path).unwrap()),
         },
     )
     .await
@@ -1617,6 +1621,7 @@ async fn narrowing_key_after_authentication_cannot_establish_coverage() {
             "GET",
             "status",
             None,
+            None,
             b"",
             &Default::default(),
             None,
@@ -1655,6 +1660,7 @@ async fn enrollment_disable_fences_even_an_admitted_legacy_gap() {
         &mut target,
         "GET",
         "status",
+        None,
         None,
         b"raw payload",
         &headers,
@@ -1817,6 +1823,7 @@ async fn covered_risk_keeps_webhook_policy_delegation_and_org_instruction_floors
         Some(chat),
         &key.id,
         Effect {
+            rest_path: None,
             connection: &connection,
             owner: &f.owner,
             target: &target,
@@ -2516,6 +2523,7 @@ async fn policy_change_during_admission_cannot_become_the_coverage_baseline() {
         None,
         &f.key,
         Effect {
+            rest_path: None,
             connection: &f.connection,
             owner: &f.owner,
             target: &target,
@@ -2633,6 +2641,7 @@ async fn specialized_model_transport_claims_once_and_binds_the_actual_request() 
     );
     let context = RequestContext::enrolled(Some(1), &f.owner, &f.key, None).unwrap();
     let effect = || Effect {
+        rest_path: None,
         connection: &f.connection,
         owner: &f.owner,
         target: &target,

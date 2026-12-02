@@ -3697,6 +3697,7 @@ async fn execution_permission_group_roots_bind_requester_audience_and_cancel_at_
         Some(chat),
         &key.id,
         dispatch::Effect {
+            rest_path: None,
             connection: &connection,
             owner: &f.member,
             target: &target,

@@ -59,7 +59,9 @@ fn execution_proxy_path(
         path,
         None,
         auth.execution_permission.as_deref(),
+        Some(path),
     )
+    .and_then(|path| path.ok_or_else(|| AppError::BadRequest("Ambiguous proxy path".into())))
 }
 
 #[path = "proxy_shared_connect.rs"]
@@ -5302,6 +5304,7 @@ async fn execute_resolved_proxy_inner<'a>(
         )
         .unwrap_or_default();
         let mut permission_path = path.to_owned();
+        let mut permission_rest_path = Some(requested_path);
         let mut permission_method = method_str.as_str();
         let mut permission_headers = all_headers.clone();
         if target.service.slug == "llm-openai-codex"
@@ -5316,6 +5319,7 @@ async fn execute_resolved_proxy_inner<'a>(
             let translated =
                 chatgpt_translator::ChatgptTranslator.translate_request(path, &body)?;
             permission_path = translated.path;
+            permission_rest_path = None;
             permission_method = "POST";
             permission_body = serde_json::to_vec(&translated.body)
                 .map_err(|_| AppError::BadRequest("Invalid model request".into()))?
@@ -5330,6 +5334,7 @@ async fn execute_resolved_proxy_inner<'a>(
             &mut target,
             permission_method,
             &permission_path,
+            permission_rest_path,
             query.as_deref(),
             &permission_body,
             &permission_headers,

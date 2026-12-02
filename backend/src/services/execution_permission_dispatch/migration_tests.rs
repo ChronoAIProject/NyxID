@@ -390,6 +390,7 @@ async fn migration_seeded_same_audience_permission_covers_only_explicit_new_conv
     let auth = f.auth().await;
     let target = f.target().await;
     let effect = || Effect {
+        rest_path: None,
         connection: &f.connection,
         owner: &f.owner,
         target: &target,
@@ -448,6 +449,7 @@ async fn migration_diagnostics_aggregate_candidates_and_prepared_reentry_without
                 None,
                 &f.key,
                 Effect {
+                    rest_path: None,
                     connection: &f.connection,
                     owner: &f.owner,
                     target: &target,
@@ -558,6 +560,7 @@ async fn migration_unavailable_authority_is_operational_without_review_or_effect
         None,
         &f.key,
         Effect {
+            rest_path: None,
             connection: &f.connection,
             owner: &f.owner,
             target: &target,
@@ -778,6 +781,7 @@ async fn migration_delegated_task_uses_child_permission_and_keeps_report_target(
         auth.assistant_chat.as_deref(),
         &f.key,
         Effect {
+            rest_path: None,
             connection: &f.connection,
             owner: &f.owner,
             target: &target,

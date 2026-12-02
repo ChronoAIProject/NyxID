@@ -337,9 +337,13 @@ The encrypted retained prepared HTTP effect, including encryption overhead, is
 capped at **256 KiB**. Raw/multipart, oversized, credential-bearing headers,
 non-ASCII or ambiguous paths, or unreconstructable destinations use the legacy chain with a metadata-only reason
 code, before any proposal is written. Fresh REST wildcard captures have already
-been decoded by the router: a remaining `%` uses legacy approval and cannot
-match an execution permission or enter a retained proposal. Only typed MCP
-paths and an exact retained replay accept one well-formed `%HH` layer. Whitespace, controls, malformed/nested encodings,
+been decoded by the router: a remaining `%` cannot match an execution permission
+or enter a retained proposal. Task, audience, resume, idempotency and review-source
+checks still apply before legacy fallback; a channel-task gap with required floors
+refuses instead of creating a legacy review. Policy or scope forwarding may encode
+a clean capture: admission uses the original decoded identity and verifies it
+agrees with the canonical outbound path. Typed MCP paths and an exact retained
+replay accept one well-formed `%HH` layer. Whitespace, controls, malformed/nested encodings,
 encoded slash/backslash and literal or decoded dot segments are refused with
 `path_not_retainable`. The exact dispatched path bytes enter the effect digest
 and encrypted payload and are replayed verbatim. Policy and permission matching
