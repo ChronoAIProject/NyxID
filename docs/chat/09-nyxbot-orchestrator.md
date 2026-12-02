@@ -1747,8 +1747,14 @@ Replica restarts recover leases, and stale workers cannot publish results after
 another claim or Stop.
 
 Limits are 32 active watches per owner, 8 per conversation, and 2 hours of service
-work. Reservations serialize per owner and conversation across replicas. Status
-and result reads are capped at 16 KiB. Successful results and upstream failure
+work. Reservations serialize per owner and conversation across replicas. Ordinary
+status and result reads are capped at 16 KiB. Compiled CMA Response GETs use a
+2 MiB wire budget because they include tool history. Results above 16 KiB are
+bound to the tracked Response and Agent and projected to lifecycle fields within
+the 16 KiB retained-result limit; tool history is omitted and the receipt marks
+`output_omitted` and `full_result_requires_read`. The resumed turn reads the
+exact Response or its project files under live authority to retrieve task output.
+Wire overflow still produces `result_too_large`. Successful results and upstream failure
 details are untrusted, JSON-quoted data in per-turn input context, never stable
 instructions. Retained payloads use envelope encryption, are erased on settlement
 or cancellation, and expire after 4 hours even if delivery is deferred. An expired
