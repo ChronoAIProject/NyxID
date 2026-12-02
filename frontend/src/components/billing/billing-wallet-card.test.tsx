@@ -320,3 +320,19 @@ it("does not treat a failed profile read after submitted unsynced details as unt
   expect(screen.getByLabelText("Legal / company name")).toHaveValue("Saved company");
   expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
 });
+
+
+it("preserves the 11308 payment-review server refusal as the single inline error", async () => {
+  const onTopUp = vi.fn().mockRejectedValue(new ApiError(409, {
+    error: "wallet_payment_review", error_code: 11308,
+    message: "Your wallet is on hold while a payment is reviewed. Contact support before trying again.",
+  }));
+  render(actions({ topUpOpen: true, onTopUp }));
+  await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
+  expect(screen.getByRole("alert")).toHaveTextContent("Your wallet is on hold while a payment is reviewed. Contact support before trying again.");
+  expect(screen.queryByText("Failed to create top-up checkout")).not.toBeInTheDocument();
+  expect(onTopUp).toHaveBeenCalledExactlyOnceWith(20);
+  expect(profileMocks.refetch).not.toHaveBeenCalled();
+  expect(screen.getByRole("spinbutton")).toBeEnabled();
+});

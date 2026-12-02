@@ -4,6 +4,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { formatRelativeTime } from "@/lib/utils";
+import { translateErrorMessage } from "@/lib/error-messages";
 import { ApiError } from "@/lib/api-client";
 import { Label } from "@/components/ui/label";
 import { formatExactCredits, legacyCredits, hasCredits } from "@/lib/credits";
@@ -310,7 +311,7 @@ function AddCreditsForm({
         if (error instanceof ApiError && error.errorResponse.error === "billing_profile_sync_pending") {
           setCheckoutError(PROFILE_SYNC_PENDING);
           void editor.query.refetch();
-        } else setCheckoutError("Failed to create top-up checkout");
+        } else setCheckoutError(translateErrorMessage(errorMessage(error, "Failed to create top-up checkout")));
       }
     }
   }
@@ -378,7 +379,7 @@ function AddCreditsForm({
           {!editor.query.isLoading && <BillingProfileFields form={editor.form} disabled={busy} />}
         </details>
         <BillingProfileFeedback editor={editor} />
-        {checkoutError && <p role="alert" className="type-secondary text-destructive">{translateUi(checkoutError)}</p>}
+        {checkoutError && <p role="alert" className="type-secondary text-destructive">{checkoutError === PROFILE_SYNC_PENDING ? translateUi(PROFILE_SYNC_PENDING) : checkoutError}</p>}
         <p className="type-secondary text-muted-foreground">{translateUi("We'll hand you to Stripe to pay, then bring you back here. Credits land once the payment clears.")}</p>
       </div>
       <DialogFooter>
