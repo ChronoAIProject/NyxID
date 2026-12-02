@@ -162,6 +162,7 @@ pub mod user_service;
 pub mod user_service_connection;
 pub mod ws_frame_injection;
 
+pub mod accepted_answer;
 pub mod assistant_acknowledgement;
 pub mod assistant_agent;
 pub mod assistant_agent_credential;
@@ -190,6 +191,7 @@ pub mod assistant_wake;
 pub mod catalog_skill_revision;
 pub mod channel_delivery;
 pub mod channel_email;
+pub mod guest_approval_refusal;
 pub mod image_preparation;
 pub mod nyxbot_channel;
 pub mod nyxbot_event_binding;

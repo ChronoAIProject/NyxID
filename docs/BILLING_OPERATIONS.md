@@ -1,8 +1,12 @@
 # Billing rollout and merchant taxes
 
-This runbook covers the manual v0 merchant rollout. NyxID owns admission and
-exact wallet accounting; Lago owns tax configuration, invoices and prepaid
-credits. Billing in Studio and the assistant account panel has a **Billing owner**
+NyxID credits are multi-purpose vouchers under Finance's D6 policy. Top-ups,
+including Stripe credit packs, are untaxed prepayments. GST applies to
+wallet-funded usage through Lago tax codes, and the monthly Lago usage invoice
+is the tax invoice. Stripe issues a prepayment receipt for a credit-pack payment.
+See [Stripe-owned credit purchases](#stripe-owned-credit-purchases).
+
+Billing in Studio and the assistant account panel has a **Billing owner**
 selector: Personal and organizations where the signed-in person is an admin.
 Balance, setup, top-ups/history, usage, grants/allowances, current bill and finalized
 usage invoices follow that selection. Organization wallet management and views
@@ -563,3 +567,151 @@ write can overwrite a new result. The new writer detects a changed starting
 snapshot, including an old replacement without a revision, but cannot fence an
 old writer's subsequent write. These are the pre-existing mixed-fleet races;
 no financial format, movement or per-row fence changes in this release.
+
+## Stripe-owned credit purchases
+
+Stripe Checkout collects an **untaxed prepayment** at the offer's USD unit price
+multiplied by whole credits. NyxID credits are multi-purpose vouchers: Finance's
+D6 treatment charges GST when credits fund usage. Lago's customer tax codes and
+fresh `billing_tax_profiles` determine the gross wallet reservation and settlement,
+exactly as for other prepaid wallets. Benefits remain untaxed and Lago receives
+only the pre-tax wallet-funded quantity. The monthly Lago usage invoice is the
+**tax invoice** and the wallet pays its gross total.
+
+Stripe invoice creation puts this footer on the purchase document:
+“Prepayment receipt: not a tax invoice. GST, where applicable, is charged when
+credits are used and shown on the monthly usage tax invoice.” This document is a
+prepayment receipt. Purchase-time tax is intentionally unsupported; the alternative
+implementation is preserved in git history at `7e2de054` pending any IRAS change.
+There is no purchase-tax mode to enable in production.
+
+Install the pinned [Lago credit purchase extension](../integrations/lago-stripe-purchases/README.md).
+Configure `BILLING_STRIPE_PURCHASES` with this JSON shape:
+
+```json
+{"mode":"test","account_id":"acct_example","portal_configuration_id":"bpc_example","offer_version":"d6-v1","unit_amount_minor":100,"maximum_subtotal_minor":1000000}
+```
+
+`mode` accepts `test` or `live`. The launch offer charges USD 1 per credit. New
+purchases reuse the D7 limits from #3034: at least 10 credits, at most 10,000,000,
+and an offer subtotal of at least USD 10 within the configured ceiling and Stripe
+payment limit. Web openings select the USD 20 budget and offer USD 20/50/100/500
+presets. An offer converts those budgets to whole credits. Existing order replays
+retain their original quote. Unknown config keys, including `product_tax_code`,
+`automatic_tax`, `tax_behavior` and `tax_id_collection`, fail configuration parsing;
+remove stale purchase-tax settings before starting the server.
+
+Set `BILLING_STRIPE_PURCHASE_KEY`, `BILLING_STRIPE_PURCHASE_WEBHOOK_SECRET` and
+`BILLING_LAGO_EXTERNAL_PURCHASE_SECRET` as secrets. During signing-key rotation,
+put the retiring secret in `BILLING_STRIPE_PURCHASE_PREVIOUS_WEBHOOK_SECRET` until
+Stripe stops signing deliveries with it. Upgrade every billing reader, writer,
+worker and chain verifier before enrolling wallets. Older verifiers do not
+understand the chained Stripe payment fields. To pause rollout, stop enrolling
+owners and keep webhooks and reconciliation serving existing payments.
+
+Enrollment is explicit and limited to a fresh, empty prepaid wallet with no
+purchase or usage history and zero overdraft. Existing owners require a separate
+cutover for balances, open usage and documents. The Lago subscription must use a
+USD plan with zero base and no fixed charges. Customer usage tax may be nonzero.
+The wallet must have no Lago payment provider or saved payment instrument, so
+Lago cannot directly charge the customer. Leave `LAGO_PAYMENT_PROVIDER_CODE`
+unset while provisioning this payer and inspect the effective overdraft default
+in Admin → Billing.
+
+Create a dedicated Stripe Customer with `nyxid_owner_id` set to the owner ID and
+enable the intended Customer Portal billing-details actions. A platform admin
+calls `POST /api/v1/admin/billing/stripe/enroll` with `owner_id` and
+`stripe_customer_id`. Enrollment verifies both providers and audits the identity.
+The ten-minute `usage_verified_until` gate verifies wallet/subscription identity,
+provider collection settings and plan shape; it does not certify zero tax.
+Reconciliation renews it, and admission can perform bounded fenced readback.
+Normal tax-profile freshness checks still apply independently. Refund/dispute
+holds refuse admission with `WalletPaymentReview`.
+
+Deliver Checkout completion, asynchronous success/failure, expiry, charge refund
+and dispute events to `/api/v1/webhooks/stripe-billing`. NyxID verifies signatures
+and reads authoritative Checkout and PaymentIntent state. Both billing webhook
+parsers enforce the public server's 1 MiB body budget before signature processing
+and JSON deserialization, returning HTTP 413 for oversized input. Payment/reversal
+delivery waits for the exact-accounting cutover marker; analytics normalization
+does not block it. Credit delivery requires
+USD, automatic tax disabled or absent, zero tax, no discount/shipping, and total
+and subtotal both equal to credits × the snapshotted unit price. Any mismatch
+delivers no credits and atomically records an audited payment-review hold on the
+order and wallet. Inspect Stripe and Integrity; repair the provider observation
+or handle the payment with Finance. A later valid readback goes through the
+ordinary reconciliation transaction. Never manually mark an invalid payment paid.
+
+The extension atomically records the receipt and purchased lot. Checkout and
+PaymentIntent identities are unique; lost responses recover by readback. Credits
+expire 365 days after the lot settles, using the standard expiry markers and
+claims. Purchased transfers retain their original lot expiry under the separate
+`wallet-transfer-v1` capability; enrollment does not change funding-link behavior.
+
+Before merchant acceptance, use the seller's **Stripe test mode** and an intended
+demo payer. Verify an untaxed Checkout, payment and signed webhook, one delivery
+under replay, Portal editing, and the actual receipt PDF with the prepayment
+footer. Assign the appropriate Lago tax code to the actual execution payer;
+verify wallet-funded usage reserves and settles gross and that a finalized
+monthly usage invoice includes GST and wallet credits. Ordinary platform-key
+members bill their personal wallet; the explicit organization-channel guest lane
+can bill the organization. Also exercise a refund/dispute and Finance decision.
+HTTP fixtures establish engineering behavior, not merchant acceptance.
+
+This implements #2608 item 4's prepayment wording. SGD/FX amounts, the seller GST
+number and buyer UEN belong to Lago configuration or separately scoped work.
+Their presence on the monthly tax invoice requires separate acceptance evidence.
+
+## Resolve a Stripe refund or dispute
+
+Stripe records the money returned and the outcome of a dispute. NyxID holds
+further spending while a refund or dispute needs review. The hold also blocks
+outgoing purchased-credit transfers and wallet-backed linked funding,
+as specified in the [transfer payment-review contract](plans/org-credit-funding.md#stripe-payment-review-holds).
+Incoming transfers retain the destination's hold. A successful refund
+requires an explicit credit decision. Refunds use the untaxed offer price: a USD
+20 refund at USD 1 per credit corresponds to 20 credits; USD 100 corresponds to
+100 credits. The approved reversal cannot exceed that untaxed price conversion;
+Finance may reverse fewer unused credits and account for the loss. Finance must
+approve only unused credits proven by the lot history. Failed or canceled refunds and won
+disputes release their hold when every other event on the purchase is resolved.
+
+A platform administrator can inspect the purchase at
+`GET /api/v1/admin/billing/stripe/purchases/{purchase_id}/reversals`. For a
+confirmed refund or a closed dispute requiring action, POST to the same path
+with `/{provider_id}` appended. Supply a UUID `decision_id`, a `reason`, an
+`action` and a whole `credits` quantity.
+
+| Action | When to use it |
+| --- | --- |
+| `reverse_credits` | Finance approved removing a positive quantity of unused credits from this purchase. Lago checks the remaining lot and protects accrued usage before recording the void. |
+| `release` | The event requires zero credits to be removed, when Finance verifies no credit reversal is appropriate. Supply `credits: 0`. |
+| `write_off` | Finance accepts the loss on credits that were spent or can no longer be recovered. Supply `credits: 0`. |
+
+For a payment held before credit delivery, `release` and `write_off` authorize
+delivery of the full original credit quantity. Use `reverse_credits` to remove
+the approved quantity, including the full lot when appropriate. An unresolved
+hold prevents spending between delivery and the approved void.
+
+Retry an ambiguous response with the same decision ID and payload. Read back
+the decision state. A pending decision is retried by reconciliation. If Lago
+refuses the requested quantity, submit a corrected decision with a new UUID
+and a reason. Each decision, replacement and applied credit void is auditable.
+If Stripe subsequently reports that an already-applied refund failed, compare
+the Stripe refund with the recorded Lago void and escalate the discrepancy to
+Finance for a corrective credit. Integrity lists the purchase and reversal IDs
+under `stripe_purchase_finance_correction`. After Finance records the correction,
+read the existing Lago void ID from the admin reversal list. A platform admin
+can then PUT to
+`/api/v1/admin/billing/stripe/purchases/{purchase_id}/reversals/{provider_id}/finance-correction`
+with `lago_void_transaction_id` and the accounting `reference`. An exact replay
+uses the original acknowledgment. The operation records the reference and actor
+in the audit chain. The manual correction is a separate accounting step.
+
+For a persistently pending reversal, repair provider authorization or connectivity
+and replay the existing decision with its original decision ID, action, and
+approved quantity. The connector uses that identity to recover either a
+committed void or a refusal. A draft or otherwise unfinished Lago subscription
+invoice, including its grace period, can delay reversal. The same decision
+remains pending through period close and reconciliation retries it after Lago
+can verify the unused balance.

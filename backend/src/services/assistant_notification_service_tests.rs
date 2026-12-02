@@ -258,7 +258,7 @@ async fn hosted_guest_notifications_are_hidden_from_owner_feeds() {
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, ordinary.id);
     assert!(page.next_cursor.is_none());
-    let summary = summary(&f.state.db, &f.owner).await.unwrap();
+    let summary = summary(&f.state.db, &f.owner, false).await.unwrap();
     assert_eq!(summary.unread_count, 1);
     assert_eq!(summary.by_source[0].id, ordinary_id);
     assert!(
@@ -435,7 +435,7 @@ async fn background_turns_coalesce_until_read_while_user_turns_and_flag_off_prod
         listed.items[0].preview,
         preview_text(&TurnError::new("assistant_unavailable").message)
     );
-    let summary = summary(db, &f.owner).await.unwrap();
+    let summary = summary(db, &f.owner, false).await.unwrap();
     assert_eq!(summary.unread_count, 1);
     assert_eq!(summary.needs_decision_count, 0);
     assert_eq!(summary.by_source.len(), 1);
@@ -694,7 +694,7 @@ async fn channel_guest_turns_notify_the_owner_and_unlink_or_chat_removal_fence_l
                 .items
                 .is_empty()
         );
-        assert_eq!(summary(db, &f.owner).await.unwrap().unread_count, 0);
+        assert_eq!(summary(db, &f.owner, false).await.unwrap().unread_count, 0);
         assert_eq!(rows_of(&f, &f.owner).await.len(), 1);
     }
     // Repaired: the retained row is back.
@@ -705,7 +705,7 @@ async fn channel_guest_turns_notify_the_owner_and_unlink_or_chat_removal_fence_l
     let repaired = list(&f.state, &f.owner, &page(10)).await.unwrap();
     assert_eq!(repaired.items.len(), 1);
     assert_eq!(repaired.items[0].title, "Support bot · Alice");
-    assert_eq!(summary(db, &f.owner).await.unwrap().unread_count, 1);
+    assert_eq!(summary(db, &f.owner, false).await.unwrap().unread_count, 1);
     // Chat removal is final: a settlement without a live thread records
     // nothing and the retained row is purged at the next read.
     db.collection::<Document>(CHANNEL_THREADS)
@@ -835,7 +835,7 @@ async fn org_guest_lane_notifies_the_route_admin_from_the_public_transcript_only
     assert!(!listed.items[0].preview.contains("private"));
     assert!(listed.items[0].url.contains("details=channels"));
     assert!(listed.items[0].url.contains(&researcher.id));
-    assert_eq!(summary(db, &admin).await.unwrap().unread_count, 1);
+    assert_eq!(summary(db, &admin, false).await.unwrap().unread_count, 1);
     // The admin lost the organization: hidden everywhere, nothing purged.
     db.collection::<Document>(MEMBERSHIPS)
         .update_many(
@@ -844,7 +844,7 @@ async fn org_guest_lane_notifies_the_route_admin_from_the_public_transcript_only
         )
         .await
         .unwrap();
-    assert_eq!(summary(db, &admin).await.unwrap().unread_count, 0);
+    assert_eq!(summary(db, &admin, false).await.unwrap().unread_count, 0);
     assert!(
         list(&f.state, &admin, &page(10))
             .await
@@ -890,7 +890,7 @@ async fn org_guest_lane_notifies_the_route_admin_from_the_public_transcript_only
     );
     assert_eq!(listed.items[0].platform.as_deref(), Some("telegram"));
     assert_eq!(listed.items[0].preview, "public reply");
-    let counts = summary(db, &f.owner).await.unwrap();
+    let counts = summary(db, &f.owner, false).await.unwrap();
     assert_eq!(counts.by_kind["chat_update"], 1);
     db.collection::<Document>(MEMBERSHIPS)
         .update_many(
@@ -907,7 +907,7 @@ async fn org_guest_lane_notifies_the_route_admin_from_the_public_transcript_only
             .is_empty()
     );
     assert_eq!(
-        summary(db, &f.owner).await.unwrap().by_kind["chat_update"],
+        summary(db, &f.owner, false).await.unwrap().by_kind["chat_update"],
         0
     );
 }
@@ -1020,7 +1020,7 @@ async fn linked_platform_chat_replies_notify_the_owner_while_the_binding_is_live
     assert_eq!(listed.items[0].preview, "Here you go");
     assert_eq!(listed.items[0].source.source_type, "channel_chat");
     assert!(listed.items[0].url.contains(&format!("c={}", home.id)));
-    let counts = summary(db, &f.owner).await.unwrap();
+    let counts = summary(db, &f.owner, false).await.unwrap();
     assert_eq!(counts.unread_count, 1);
     assert_eq!(counts.by_source[0].source_type, "channel_chat");
     assert_eq!(counts.by_source[0].id, home.id);
@@ -1039,7 +1039,7 @@ async fn linked_platform_chat_replies_notify_the_owner_while_the_binding_is_live
             .items
             .is_empty()
     );
-    assert_eq!(summary(db, &f.owner).await.unwrap().unread_count, 0);
+    assert_eq!(summary(db, &f.owner, false).await.unwrap().unread_count, 0);
     assert_eq!(rows_of(&f, &f.owner).await.len(), 1);
     db.collection::<Document>(CONVERSATIONS)
         .update_one(
@@ -1453,7 +1453,13 @@ async fn trigger_turn_cards_resolve_the_deferred_flag_when_the_card_is_raised() 
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].kind, NotificationKind::NeedsDecision);
     assert_eq!(rows[0].source.card_id.as_deref(), Some(card.id.as_str()));
-    assert_eq!(summary(db, &f.owner).await.unwrap().needs_decision_count, 1);
+    assert_eq!(
+        summary(db, &f.owner, false)
+            .await
+            .unwrap()
+            .needs_decision_count,
+        1
+    );
 }
 
 #[tokio::test]
@@ -1501,13 +1507,13 @@ async fn pending_cards_create_decision_rows_that_resolve_on_decide_expire_sweep_
     assert_eq!(listed.items.len(), 1);
     assert_eq!(listed.items[0].preview, "Delete service x?");
     assert!(listed.items[0].url.contains(&format!("card={}", card.id)));
-    let before = summary(db, &f.owner).await.unwrap();
+    let before = summary(db, &f.owner, false).await.unwrap();
     assert_eq!((before.unread_count, before.needs_decision_count), (1, 1));
     // Seeing the card reads it; it stays pending until decided.
     mark_read(db, &f.owner, ReadScope::Ids(vec![pending.id.clone()]))
         .await
         .unwrap();
-    let seen = summary(db, &f.owner).await.unwrap();
+    let seen = summary(db, &f.owner, false).await.unwrap();
     assert_eq!((seen.unread_count, seen.needs_decision_count), (0, 0));
     let still_pending = list(
         &f.state,
@@ -1564,7 +1570,13 @@ async fn pending_cards_create_decision_rows_that_resolve_on_decide_expire_sweep_
         )
         .await
         .unwrap();
-    assert_eq!(summary(db, &f.owner).await.unwrap().needs_decision_count, 0);
+    assert_eq!(
+        summary(db, &f.owner, false)
+            .await
+            .unwrap()
+            .needs_decision_count,
+        0
+    );
     acks::expire(db, &f.owner, &home.id).await.unwrap();
     let expired = rows_of(&f, &f.owner)
         .await
@@ -1677,7 +1689,7 @@ async fn collaboration_cards_render_for_the_requester_and_ownership_mismatches_h
     assert_eq!(listed.items.len(), 1);
     assert_eq!(listed.items[0].preview, "Export the sheet?");
     assert!(!listed.items[0].resolved);
-    let counts = summary(db, &requester).await.unwrap();
+    let counts = summary(db, &requester, false).await.unwrap();
     assert_eq!((counts.unread_count, counts.needs_decision_count), (1, 1));
     assert_eq!(rows_of(&f, &requester).await.len(), 1);
     // A card that belongs to another thread is hidden, never deleted.
@@ -1751,7 +1763,10 @@ async fn collaboration_cards_render_for_the_requester_and_ownership_mismatches_h
             .len(),
         1
     );
-    assert_eq!(summary(db, &requester).await.unwrap().unread_count, 1);
+    assert_eq!(
+        summary(db, &requester, false).await.unwrap().unread_count,
+        1
+    );
     assert_eq!(rows_of(&f, &requester).await.len(), 3);
     // Only a genuinely missing card deletes its row.
     db.collection::<Document>(ACKS)
@@ -1826,7 +1841,7 @@ async fn group_cards_mark_the_visible_group_and_opening_it_reads_them_without_re
         Some(row.id.as_str())
     );
     assert_eq!(pending.source.card_id.as_deref(), Some(card.id.as_str()));
-    let before = summary(db, &f.owner).await.unwrap();
+    let before = summary(db, &f.owner, false).await.unwrap();
     assert_eq!((before.unread_count, before.needs_decision_count), (1, 1));
     assert_eq!(before.by_source.len(), 1);
     assert_eq!(before.by_source[0].source_type, "group");
@@ -1855,7 +1870,7 @@ async fn group_cards_mark_the_visible_group_and_opening_it_reads_them_without_re
         .unwrap(),
         1
     );
-    let seen = summary(db, &f.owner).await.unwrap();
+    let seen = summary(db, &f.owner, false).await.unwrap();
     assert_eq!((seen.unread_count, seen.needs_decision_count), (0, 0));
     assert!(seen.by_source.is_empty());
     let still_pending = list(
@@ -1983,7 +1998,7 @@ async fn group_notices_coalesce_and_outside_posts_do_not_notify_and_group_reads_
         .unwrap(),
         1
     );
-    assert_eq!(summary(db, &f.owner).await.unwrap().unread_count, 0);
+    assert_eq!(summary(db, &f.owner, false).await.unwrap().unread_count, 0);
     // Deleting the group purges its rows in the delete transaction.
     groups::append(
         db,
@@ -2139,6 +2154,141 @@ async fn concurrent_producers_on_one_source_yield_one_unread_row_with_the_full_c
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn released_clients_page_count_and_mark_only_supported_sources() {
+    use crate::{handlers::assistant_notifications as api, test_utils::test_auth_user};
+    use axum::{
+        Json,
+        extract::{Query, State},
+        http::HeaderMap,
+    };
+
+    let f = fixture("notif_client_sources").await;
+    set_flag(&f, true).await;
+    flags::set_platform_override(
+        &f.state.db,
+        flags::NYXAGENT_ENGINE_FLAG_KEY,
+        &FlagTarget::Global,
+        true,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+    let thread = seed_conversation(&f, &f.owner, "Ordinary update").await;
+    let ordinary = seeded(
+        &f.owner,
+        NotificationKind::AgentUpdate,
+        conversation_source(&thread),
+    );
+    insert_row(&f, &ordinary).await;
+    let agent = specialist(&f, "tester").await;
+    f.state.db.collection::<Document>(AGENTS).update_one(doc! {"_id": &agent.id}, doc! {"$set": {
+        "grants.service_ids": ["service"],
+        "guest_approval_refusals.service": {"service_name": "Sheets", "method":"POST", "path_template":"/sheets/{id}"}
+    }}).await.unwrap();
+    let mut grant = seeded(
+        &f.owner,
+        NotificationKind::AgentUpdate,
+        NotificationSource {
+            source_type: SourceType::AgentGrants,
+            id: "agent-service".into(),
+            agent_id: Some(agent.id),
+            refusal_service_id: Some("service".into()),
+            ..Default::default()
+        },
+    );
+    grant.updated_at = ordinary.updated_at + Duration::milliseconds(1);
+    f.state
+        .db
+        .collection::<AssistantNotification>(GUEST_NOTIFICATIONS)
+        .insert_one(&grant)
+        .await
+        .unwrap();
+
+    let state = || State(f.state.clone());
+    let auth = || test_auth_user(&f.owner);
+    let first_page = || {
+        Query(api::ListParams {
+            limit: Some(1),
+            ..Default::default()
+        })
+    };
+    let legacy = HeaderMap::new();
+    let mut web = HeaderMap::new();
+    web.insert(
+        "x-nyxid-chat-capabilities",
+        "nyxbot-handoff-v1, agent-grants-v1".parse().unwrap(),
+    );
+
+    let Json(page) = Box::pin(api::list(state(), auth(), legacy.clone(), first_page()))
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, ordinary.id);
+    assert!(page.next_cursor.is_none());
+    let Json(page) = Box::pin(api::list(state(), auth(), web.clone(), first_page()))
+        .await
+        .unwrap();
+    assert_eq!(page.items[0].source.source_type, "agent_grants");
+    assert!(page.next_cursor.is_some());
+
+    let Json(legacy_counts) = api::summary(state(), auth(), legacy.clone()).await.unwrap();
+    assert_eq!(legacy_counts.unread_count, 1);
+    assert_eq!(legacy_counts.by_kind["agent_update"], 1);
+    assert_eq!(legacy_counts.by_source.len(), 1);
+    assert_eq!(legacy_counts.by_source[0].source_type, "conversation");
+    let Json(web_counts) = api::summary(state(), auth(), web.clone()).await.unwrap();
+    assert_eq!(web_counts.unread_count, 2);
+    assert_eq!(web_counts.by_kind["agent_update"], 2);
+    assert!(
+        web_counts
+            .by_source
+            .iter()
+            .any(|s| s.source_type == "agent_grants")
+    );
+
+    let all = || {
+        Json(api::ReadRequest {
+            ids: None,
+            source: None,
+            all: Some(true),
+            before: Some(page.as_of.clone()),
+        })
+    };
+    assert_eq!(
+        api::read(state(), auth(), legacy.clone(), all())
+            .await
+            .unwrap()
+            .0
+            .updated,
+        1
+    );
+    assert_eq!(
+        api::summary(state(), auth(), legacy)
+            .await
+            .unwrap()
+            .0
+            .unread_count,
+        0
+    );
+    assert_eq!(
+        api::summary(state(), auth(), web.clone())
+            .await
+            .unwrap()
+            .0
+            .unread_count,
+        1
+    );
+    assert_eq!(
+        api::read(state(), auth(), web, all())
+            .await
+            .unwrap()
+            .0
+            .updated,
+        1
+    );
+}
+
+#[tokio::test]
 async fn read_scopes_paging_pending_filter_and_summary_are_idempotent_and_fenced() {
     let f = fixture("notif_reads").await;
     let db = &f.state.db;
@@ -2222,15 +2372,29 @@ async fn read_scopes_paging_pending_filter_and_summary_are_idempotent_and_fenced
     );
     insert_row(&f, &late).await;
     assert_eq!(
-        mark_read(db, &f.owner, ReadScope::All { before: as_of })
-            .await
-            .unwrap(),
+        mark_read(
+            db,
+            &f.owner,
+            ReadScope::All {
+                before: as_of,
+                include_agent_grants: false
+            }
+        )
+        .await
+        .unwrap(),
         2
     );
     assert_eq!(
-        mark_read(db, &f.owner, ReadScope::All { before: as_of })
-            .await
-            .unwrap(),
+        mark_read(
+            db,
+            &f.owner,
+            ReadScope::All {
+                before: as_of,
+                include_agent_grants: false
+            }
+        )
+        .await
+        .unwrap(),
         0
     );
     let rows = rows_of(&f, &f.owner).await;
@@ -2433,14 +2597,16 @@ async fn organization_access_is_batched_and_revocation_hides_rows_before_anythin
             .iter()
             .all(|item| item.source.id != unknown_group)
     );
-    // One row query plus at most one batched read per referenced collection.
+    // Both feed collections share a single page query.
+    assert_eq!(aggregates.swap(0, Ordering::SeqCst), 1);
+    // At most one batched read per referenced collection.
     assert!(
         finds.load(Ordering::SeqCst) <= 12,
         "{}",
         finds.load(Ordering::SeqCst)
     );
     finds.store(0, Ordering::SeqCst);
-    let before = summary(db, &f.owner).await.unwrap();
+    let before = summary(db, &f.owner, false).await.unwrap();
     assert_eq!(before.unread_count, 7);
     assert_eq!(before.needs_decision_count, 1);
     assert_eq!(aggregates.load(Ordering::SeqCst), 1);
@@ -2454,7 +2620,7 @@ async fn organization_access_is_batched_and_revocation_hides_rows_before_anythin
         )
         .await
         .unwrap();
-    let after = summary(db, &f.owner).await.unwrap();
+    let after = summary(db, &f.owner, false).await.unwrap();
     assert_eq!(after.unread_count, 5);
     assert_eq!(rows_of(&f, &f.owner).await.len(), 8);
     let listed = list(&f.state, &f.owner, &page(50)).await.unwrap();
@@ -2465,7 +2631,7 @@ async fn organization_access_is_batched_and_revocation_hides_rows_before_anythin
         .update_one(doc! {"_id": &orgs[1]}, doc! {"$set": {"is_active": false}})
         .await
         .unwrap();
-    assert_eq!(summary(db, &f.owner).await.unwrap().unread_count, 4);
+    assert_eq!(summary(db, &f.owner, false).await.unwrap().unread_count, 4);
     // A deleted source is purged on read.
     db.collection::<Document>(CONVERSATIONS)
         .delete_one(doc! {"_id": &personal})
@@ -2485,7 +2651,7 @@ type Sent = Arc<std::sync::Mutex<Vec<(String, String, String, HashMap<String, St
 async fn try_sweep_capturing(
     f: &Fixture,
     sent: &Sent,
-    outcome: impl Fn() -> Result<automation::Outcome, &'static str> + Clone,
+    outcome: impl Fn() -> Result<automation::Outcome, &'static str> + Clone + Send + Sync,
 ) -> AppResult<()> {
     let sent = sent.clone();
     sweep_with(&f.state, move |user, title, body, data| {
@@ -2502,7 +2668,7 @@ async fn try_sweep_capturing(
 async fn sweep_capturing(
     f: &Fixture,
     sent: &Sent,
-    outcome: impl Fn() -> Result<automation::Outcome, &'static str> + Clone,
+    outcome: impl Fn() -> Result<automation::Outcome, &'static str> + Clone + Send + Sync,
 ) {
     try_sweep_capturing(f, sent, outcome).await.unwrap();
 }
@@ -4057,7 +4223,7 @@ async fn notification_identities_use_live_agents_and_bound_crew_avatars() {
         Some("visor")
     );
     assert!(crew.participants[1].avatar.is_none());
-    let counts = summary(db, &f.owner).await.unwrap();
+    let counts = summary(db, &f.owner, false).await.unwrap();
     assert_eq!(counts.by_kind.len(), 6);
     assert_eq!(counts.by_kind["agent_update"], 2);
     assert_eq!(counts.by_kind.values().sum::<i64>(), counts.unread_count);
@@ -4100,7 +4266,7 @@ async fn notification_identities_use_live_agents_and_bound_crew_avatars() {
         .unwrap();
     assert_eq!(mention.actor.actor_type, "person");
     assert_eq!(mention.actor.name, "Morgan");
-    let counts = summary(db, &f.owner).await.unwrap();
+    let counts = summary(db, &f.owner, false).await.unwrap();
     assert_eq!(counts.by_kind["group_mention"], 1);
     assert_eq!(counts.by_kind["agent_update"], 1);
 }

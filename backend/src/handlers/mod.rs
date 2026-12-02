@@ -85,6 +85,7 @@ pub mod endpoints;
 pub mod exact_service_approvals;
 pub mod health;
 pub mod invite_codes;
+pub(crate) mod job_metrics;
 #[cfg(test)]
 mod key_authority_audit_tests;
 pub mod key_updates;

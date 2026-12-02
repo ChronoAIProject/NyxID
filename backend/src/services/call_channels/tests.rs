@@ -1612,6 +1612,7 @@ async fn admitted_funded_call_settles_frozen_usage_once_after_price_and_credenti
     let wallet = BillingWallet {
         snapshot_generation: 0,
         tax_generation: 0,
+        stripe_enrollment: None,
         tax_guard_token: None,
         id: Uuid::new_v4().to_string(),
         owner_id: owner.clone(),
@@ -2424,6 +2425,7 @@ async fn fund_sms(f: &mut Fixture) {
         .insert_one(BillingWallet {
             snapshot_generation: 0,
             tax_generation: 0,
+            stripe_enrollment: None,
             tax_guard_token: None,
             id: Uuid::new_v4().to_string(),
             owner_id: f.b.user_id.clone(),

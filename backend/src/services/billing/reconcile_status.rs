@@ -30,6 +30,8 @@ const STEPS: &[&str] = &[
     "org_funding",
     "wallet_transfer_recovery",
     "settlement_recovery",
+    "stripe_usage_periods",
+    "stripe_purchases",
     "topup_expiry",
     "service_prices",
     "model_prices",

@@ -161,12 +161,14 @@ async fn exact_cap_admission_actual_extras_and_reclaim_conserve_one_identity() {
         revoked.status,
         crate::models::credit_grant::CreditGrantStatus::Revoked
     );
+    // A repeated non-immediate reclaim preserves the terminal evidence.
     assert_eq!(
         super::super::grants::request_revoke_grant(&db, &id, Some("other"))
             .await
             .unwrap(),
         revoked
     );
+    assert_eq!(grant(&db, &id).await, revoked);
     let wallet_now = db
         .collection::<BillingWallet>(WALLETS)
         .find_one(doc! { "_id": &wallet.id })

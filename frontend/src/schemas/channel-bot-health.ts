@@ -13,6 +13,7 @@ export const discordIntakeSchema = z.object({
   state: z.string(),
   code: z.string().nullable(),
   block_reason: z.string().nullable(),
+  last_connection_failure: z.object({ code: z.string(), at: z.string() }).optional(),
   handed_over_at: z.string().nullable(),
   last_inbound_at: z.string().nullable(),
 });
@@ -67,8 +68,9 @@ export const RECOMMENDED_ACTIONS = [
 
 export const channelBotHealthSchema = z.object({
   answer_delivery: z.object({
-    state: z.enum(["prepared", "confirmed", "rejected", "unconfirmed"]),
+    state: z.enum(["prepared", "confirmed", "rejected", "partial", "unconfirmed"]),
     reason: z.string(),
+    settled_at: z.string().optional(),
   }).optional(),
   discord_intake: discordIntakeSchema.optional(),
   id: z.string(),

@@ -812,6 +812,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "assistant_notification_worker is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
     },
     Entry {
+        collection: "assistant_guest_approval_notifications",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "assistant_guest_approval_notifications stores feed metadata for each recipient. The user_id fence covers creation and local erasure removes the recipient’s rows.",
+    },
+    Entry {
         collection: "assistant_notifications",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,

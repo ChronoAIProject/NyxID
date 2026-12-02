@@ -745,6 +745,67 @@ test("top-up and receipt buttons use the billing API", async ({
   expect(checkouts[0]!.idempotency_key).toMatch(/^[\da-f-]{36}$/);
 });
 
+test("Stripe purchases display credits, payment totals, and the hosted document independently", async ({
+  page,
+  context,
+}) => {
+  await billingApi(page);
+  await page.route("**/api/v1/billing/wallet", (route) => route.fulfill({
+    json: {
+      ...billingWallet(),
+      stripe_funded: true,
+      stripe_purchase_offer: { unit_amount_minor: 80, minimum_credits: 13, maximum_credits: 500 },
+    },
+  }));
+  await page.route("**/api/v1/billing/topups?**", (route) => route.fulfill({
+    json: {
+      owner_id: "test-user", total: 2, page: 1, per_page: 10,
+      topups: [{
+        id: "stripe-purchase", amount_credits: 100, status: "credits_available",
+        created_at: "2026-09-25T00:00:00Z", receipt_available: false,
+        stripe: { currency: "usd", subtotal_minor: 10000,
+          total_minor: 10000, document_available: true },
+      }, {
+        id: "adjusted-purchase", amount_credits: 100, status: "payment_reversed",
+        created_at: "2026-09-24T00:00:00Z", receipt_available: false,
+        stripe: { currency: "usd", subtotal_minor: 10000,
+          total_minor: 10000, refunded_minor: 1000, document_available: true,
+          reversals: [{ kind: "refund", provider_status: "succeeded", resolution_status: "applied",
+            amount_minor: 1000, returned_credits: 10 }] },
+      }],
+    },
+  }));
+  await page.route("**/api/v1/billing/topups/stripe-purchase/document", (route) =>
+    route.fulfill({ json: { file_url: "https://invoice.stripe.com/i/purchase-fixture" } }),
+  );
+  await context.route("https://invoice.stripe.com/**", (route) => route.fulfill({ body: "Fixture document" }));
+  await page.goto("/billing");
+  await billingSection(page, "billing/topup");
+  await expect(page.getByRole("button", { name: "Manage billing details" })).toBeVisible();
+  const purchase = page.getByRole("row").filter({ hasText: "Credits available" });
+  await expect(purchase.getByRole("cell", { name: "100", exact: true })).toBeVisible();
+  await expect(purchase.getByRole("cell", { name: "$100.00", exact: true })).toBeVisible();
+  await expect(purchase.getByText(/Includes .* tax/)).toHaveCount(0);
+  const adjusted = page.getByRole("row").filter({ hasText: "Payment adjustment" });
+  await expect(adjusted.getByText("Refunded $10.00")).toBeVisible();
+  await expect(adjusted.getByText("Credits reversed: 10")).toBeVisible();
+
+  await page.getByRole("button", { name: "Add credits" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add credits" });
+  await expect(dialog.getByRole("spinbutton")).toHaveValue("25");
+  await expect(dialog.getByText("25 credits · Subtotal: USD 20.00", { exact: true })).toBeVisible();
+  await expect(dialog.getByText(/Purchased credits expire one year after payment/)).toBeVisible();
+  await dialog.getByRole("button", { name: "US$50", exact: true }).click();
+  await expect(dialog.getByText("62 credits · Subtotal: USD 49.60", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  const popup = page.waitForEvent("popup");
+  await purchase.getByRole("button", { name: "View purchase document" }).click();
+  const document = await popup;
+  await expect(document).toHaveURL("https://invoice.stripe.com/i/purchase-fixture");
+  await document.close();
+});
+
 test("top-up history pages on the server and resumes a pending payment", async ({
   page,
 }) => {
