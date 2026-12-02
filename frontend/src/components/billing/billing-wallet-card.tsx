@@ -375,7 +375,7 @@ function AddCreditsForm({
           <summary className="type-button cursor-pointer">{translateUi("Company / invoice details (optional)")}</summary>
           {editor.query.data && <BillingProfileStatus profile={editor.query.data} />}
           {editor.query.isLoading && <Skeleton className="h-20 w-full" />}
-          {editor.query.data && <BillingProfileFields form={editor.form} disabled={busy} />}
+          {!editor.query.isLoading && <BillingProfileFields form={editor.form} disabled={busy} />}
         </details>
         <BillingProfileFeedback editor={editor} />
         {checkoutError && <p role="alert" className="type-secondary text-destructive">{translateUi(checkoutError)}</p>}
@@ -385,7 +385,7 @@ function AddCreditsForm({
         <Button variant="outline" onClick={onCancel}>{translateUi("Cancel")}</Button>
         <Button
           variant="primary"
-          disabled={!purchaseAvailable || !amountValid || busy || editor.query.isLoading || editor.query.isError}
+          disabled={!purchaseAvailable || !amountValid || busy || editor.query.isLoading}
           isLoading={busy}
           onClick={() => void submit()}
         >

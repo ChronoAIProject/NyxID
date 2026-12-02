@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import type { PropsWithChildren } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -337,4 +337,28 @@ it("does not regress a newer cached profile on a late save acknowledgment", asyn
   await result.current.update.mutateAsync({ customer_type: "individual", legal_name: "Old submitted name", registration_number: null, tax_id: null, address: null });
   expect(result.current.query.data?.version).toBe(3);
   expect(result.current.query.data?.legal_name).toBe("New saved name");
+});
+
+
+it("resets the editor from a newer cached profile after a stale save acknowledgment", async () => {
+  const { useBillingProfileEditor } = await import("@/components/billing/billing-profile-fields");
+  const profile = { owner_id: "11111111-1111-4111-8111-111111111111", version: 1, customer_type: "individual", legal_name: "Initial name", registration_number: null, tax_id: null, address: null, source: "user_profile", updated_at: null, lago_sync_status: "synced", lago_synced_version: 1, lago_synced_at: null };
+  mockGet.mockResolvedValue(profile);
+  let acknowledge: (value: unknown) => void = () => {};
+  mockPut.mockReturnValue(new Promise(resolve => { acknowledge = resolve; }));
+  const { result } = renderHook(() => useBillingProfileEditor(), { wrapper: wrapperFactory() });
+  await waitFor(() => expect(result.current.form.getValues("legal_name")).toBe("Initial name"));
+  act(() => result.current.form.setValue("legal_name", "Submitted name"));
+  let saving: ReturnType<typeof result.current.save>;
+  await act(async () => { saving = result.current.save(); await Promise.resolve(); });
+  mockGet.mockResolvedValue({ ...profile, version: 3, lago_synced_version: 3, legal_name: "Newer saved name" });
+  await act(async () => { await result.current.query.refetch(); });
+  expect(result.current.form.getValues("legal_name")).toBe("Submitted name");
+  await act(async () => {
+    acknowledge({ ...profile, version: 2, lago_synced_version: 2, legal_name: "Stale acknowledgment" });
+    await saving!;
+  });
+  expect(result.current.query.data?.version).toBe(3);
+  expect(result.current.form.getValues("legal_name")).toBe("Newer saved name");
+  expect(result.current.form.formState.isDirty).toBe(false);
 });

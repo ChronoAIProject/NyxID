@@ -84,9 +84,15 @@ export function useUpdateBillingProfile(ownerId?: string) {
   const userId = useAuthStore((state) => state.user?.id);
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (body: BillingProfileUpdate): Promise<BillingProfile> => checkedOwner(
-      billingProfileSchema.parse(await api.put<unknown>(billingOwnerPath("/billing/profile", ownerId), billingProfileUpdateSchema.parse(body))), ownerId,
-    ),
+    mutationFn: async (body: BillingProfileUpdate): Promise<BillingProfile> => {
+      const profile = checkedOwner(billingProfileSchema.parse(
+        await api.put<unknown>(billingOwnerPath("/billing/profile", ownerId), billingProfileUpdateSchema.parse(body)),
+      ), ownerId);
+      // Return the retained winner too, so callers never reset an editor from
+      // an older acknowledgment after another editor has advanced the cache.
+      return queryClient.setQueryData<BillingProfile>(ownerKey([...BILLING_PROFILE_KEY, userId], ownerId), previous =>
+        previous && previous.version > profile.version ? previous : profile)!;
+    },
     onSuccess: (profile) => queryClient.setQueryData<BillingProfile>(ownerKey([...BILLING_PROFILE_KEY, userId], ownerId), previous =>
       previous && previous.version > profile.version ? previous : profile),
   });

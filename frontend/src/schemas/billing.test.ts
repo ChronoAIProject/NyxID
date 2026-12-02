@@ -344,3 +344,11 @@ it("requires bounded canonical integer strings for every SGD monetary field", as
   expect(sgdInvoiceEquivalentSchema.parse({ ...equivalent, total_cents: "9223372036854775807" }).total_cents).toBe("9223372036854775807");
   expect(sgdInvoiceEquivalentSchema.safeParse({ ...equivalent, total_cents: "9223372036854775808" }).success).toBe(false);
 });
+
+
+it("requires a positive exact FX rate with no more than twelve fractional digits", async () => {
+  const { sgdInvoiceEquivalentSchema } = await import("./billing");
+  const equivalent = { currency: "SGD", fx_rate_id: "rate-1", fx_rate: "1.345", fx_effective_date: "2026-09-30", fx_source: "MAS", rounding_mode: "half_up_per_line", subtotal_cents: "1345", tax_cents: "122", rounding_adjustment_cents: "-1", total_cents: "1466", prepaid_credits_applied_cents: "1000", amount_due_cents: "466" };
+  for (const fx_rate of ["1.345", "0.000000000001", "1.123456789012"]) expect(sgdInvoiceEquivalentSchema.parse({ ...equivalent, fx_rate }).fx_rate).toBe(fx_rate);
+  for (const fx_rate of ["0", "0.000000000000", "-1", "-0.1", "1.1234567890123", 1.345]) expect(sgdInvoiceEquivalentSchema.safeParse({ ...equivalent, fx_rate }).success, String(fx_rate)).toBe(false);
+});

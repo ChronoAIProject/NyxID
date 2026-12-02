@@ -60,6 +60,8 @@ function fields(profile?: BillingProfile): ProfileFields {
     country: profile?.address?.country ?? "",
   };
 }
+const PROFILE_READ_ERROR = "Billing details could not be loaded. Retry to add or update invoice details.";
+const PROFILE_REVIEW_REQUIRED = "Your billing details need review. Contact support before continuing to payment.";
 const optional = (value: string) => value.trim() || null;
 
 // Shared form owner for checkout and the persistent details editor.
@@ -71,6 +73,7 @@ export function useBillingProfileEditor(ownerId?: string) {
   const provision = useProvisionBillingWallet();
   const form = useAppForm<ProfileFields>({ defaultValues: emptyFields });
   const alive = useRef(true);
+  const submittedDetails = useRef(false);
   useEffect(() => {
     alive.current = true;
     return () => {
@@ -86,7 +89,7 @@ export function useBillingProfileEditor(ownerId?: string) {
   async function save(): Promise<BillingProfile> {
     if (!query.data)
       throw new Error(
-        "Billing details could not be loaded. Retry before continuing.",
+        PROFILE_READ_ERROR,
       );
     if (!form.formState.isDirty) return query.data;
     const value = form.getValues();
@@ -129,6 +132,7 @@ export function useBillingProfileEditor(ownerId?: string) {
       }
       throw new Error("Check the billing details and try again.");
     }
+    submittedDetails.current = true;
     const result = await update.mutateAsync(parsed.data);
     form.reset(fields(result));
     return result;
@@ -156,11 +160,14 @@ export function useBillingProfileEditor(ownerId?: string) {
   async function retry() {
     return run(async () => {
       const profile = await sync.mutateAsync();
-      if (!billingProfileIsSynced(profile)) setError(PROFILE_SYNC_PENDING);
+      if (!billingProfileIsSynced(profile)) setError(profile.lago_sync_status === "held_tax_guard" ? PROFILE_REVIEW_REQUIRED : PROFILE_SYNC_PENDING);
       return profile;
     });
   }
   async function prepare(): Promise<boolean> {
+    // Optional details must not make an untouched checkout depend on this GET.
+    // The authoritative top-up endpoint still refuses an unsynced saved profile.
+    if (query.isError && !form.formState.isDirty && !submittedDetails.current) return true;
     const ready = await run(async () => {
       const actor = useAuthStore.getState().user?.id;
       const current = () =>
@@ -204,7 +211,7 @@ export function useBillingProfileEditor(ownerId?: string) {
         !billingProfileIsSynced(profile) ||
         profile.version < submittedVersion
       ) {
-        setError(PROFILE_SYNC_PENDING);
+        setError(profile.lago_sync_status === "held_tax_guard" ? PROFILE_REVIEW_REQUIRED : PROFILE_SYNC_PENDING);
         return false;
       }
       return true;
@@ -363,16 +370,14 @@ export function BillingProfileFeedback({
   useUiTranslation();
   return (
     <>
-      {editor.error && (
+      {editor.error && !editor.query.isError && (
         <p role="alert" className="type-secondary text-destructive">
           {translateUi(editor.error)}
         </p>
       )}
       {editor.query.isError && (
         <p role="alert" className="type-secondary text-destructive">
-          {translateUi(
-            "Billing details could not be loaded. Retry before continuing.",
-          )}{" "}
+          {translateUi(PROFILE_READ_ERROR)}{" "}
           <Button
             type="button"
             variant="outline"
@@ -383,7 +388,9 @@ export function BillingProfileFeedback({
           </Button>
         </p>
       )}
+      {editor.query.data?.lago_sync_status === "held_tax_guard" && !editor.error && <p role="alert" className="type-secondary text-muted-foreground">{translateUi(PROFILE_REVIEW_REQUIRED)}</p>}
       {editor.query.data &&
+        editor.query.data.lago_sync_status !== "held_tax_guard" &&
         editor.query.data.version > 0 &&
         !billingProfileIsSynced(editor.query.data) && (
           <Button

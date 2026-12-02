@@ -254,7 +254,7 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
                     <SgdAmount label={translateUi("Amount due")} cents={invoice.sgd_equivalent.amount_due_cents} />
                   </dl>
                   <p className="type-secondary text-muted-foreground">{translateUi("1 USD = {{rate}} SGD · Effective {{date}} · Source: {{source}}", { rate: invoice.sgd_equivalent.fx_rate, date: date(invoice.sgd_equivalent.fx_effective_date), source: invoice.sgd_equivalent.fx_source })}</p>
-                  <p className="type-secondary text-muted-foreground">{translateUi("Each amount is rounded half up to SGD cents. Any difference is shown as a rounding adjustment. Lago emails and original invoices do not include this summary.")}</p>
+                  <p className="type-secondary text-muted-foreground">{translateUi("Each amount is rounded half up to SGD cents. Any difference is shown as a rounding adjustment. Invoice emails and the original invoice download do not include this summary.")}</p>
                 </section>}
               </article>
             ))

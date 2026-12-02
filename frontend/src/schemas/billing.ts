@@ -393,7 +393,7 @@ const signedSgdCentsSchema = z.string().max(20).regex(/^(0|-?[1-9][0-9]*)$/)
 export const sgdInvoiceEquivalentSchema = z.object({
   currency: z.literal("SGD"),
   fx_rate_id: z.string().min(1),
-  fx_rate: creditsSchema,
+  fx_rate: creditsSchema.refine(value => !value.startsWith("-") && /[1-9]/.test(value)),
   fx_effective_date: z.string(),
   fx_source: z.string(),
   rounding_mode: z.literal("half_up_per_line"),

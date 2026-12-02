@@ -2,6 +2,7 @@ import "@/i18n";
 import { act, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "@/lib/api-client";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { billingWallet } from "@/test/billing-fixture";
 import { useBillingProfileEditor } from "./billing-profile-fields";
@@ -166,7 +167,7 @@ describe("billing profile checkout gate", () => {
     expect(profileMocks.provision.mock.invocationCallOrder[0]).toBeLessThan(profileMocks.refetch.mock.invocationCallOrder[0]!);
     expect(profileMocks.refetch.mock.invocationCallOrder[0]).toBeLessThan(onTopUp.mock.invocationCallOrder[0]!);
   });
-  it.each(["pending_retry", "held_tax_guard"])("blocks %s details and exposes a version-preserving Retry", async status => {
+  it.each(["pending_retry", "held_tax_guard"])("blocks %s details and exposes Retry or support guidance", async status => {
     const onTopUp = vi.fn();
     const profile = { ...companyProfile, lago_sync_status: status };
     profileMocks.query.mockReturnValue({ data: profile, isLoading: false, refetch: profileMocks.refetch });
@@ -174,10 +175,15 @@ describe("billing profile checkout gate", () => {
     render(actions({ topUpOpen: true, onTopUp }));
     await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
     expect(onTopUp).not.toHaveBeenCalled();
-    expect(screen.getByRole("alert")).toHaveTextContent("Retry syncing before continuing");
+    expect(screen.getByRole("alert")).toHaveTextContent(status === "held_tax_guard" ? "Contact support before continuing" : "Retry syncing before continuing");
     expect(screen.queryByText(/proceed anyway/i)).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Retry syncing billing details" }));
-    expect(profileMocks.sync).toHaveBeenCalledWith();
+    if (status === "pending_retry") {
+      await userEvent.click(screen.getByRole("button", { name: "Retry syncing billing details" }));
+      expect(profileMocks.sync).toHaveBeenCalledWith();
+    } else {
+      expect(screen.queryByRole("button", { name: "Retry syncing billing details" })).not.toBeInTheDocument();
+      expect(profileMocks.sync).not.toHaveBeenCalled();
+    }
     expect(profileMocks.update).not.toHaveBeenCalled();
   });
   it("retains inputs and blocks checkout on save failure", async () => {
@@ -246,4 +252,71 @@ it("refuses stale synced profile data older than the submitted version", async (
   await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
   expect(onTopUp).not.toHaveBeenCalled();
   expect(screen.getByRole("alert")).toHaveTextContent("Retry syncing before continuing");
+});
+
+
+describe("profile read failures and authoritative checkout refusal", () => {
+  it.each([404, 500])("keeps untouched checkout available after profile GET %s", async status => {
+    const onTopUp = vi.fn().mockResolvedValue(undefined);
+    profileMocks.query.mockReturnValue({ data: undefined, isLoading: false, isError: true, error: new ApiError(status, { error: "unavailable", error_code: -1, message: "Unavailable" }), refetch: profileMocks.refetch });
+    render(actions({ topUpOpen: true, onTopUp }));
+    const submit = screen.getByRole("button", { name: "Continue to payment" });
+    expect(submit).toBeEnabled();
+    await userEvent.click(submit);
+    expect(onTopUp).toHaveBeenCalledExactlyOnceWith(20);
+    expect(profileMocks.update).not.toHaveBeenCalled();
+    expect(profileMocks.provision).not.toHaveBeenCalled();
+  });
+  it.each([404, 500])("keeps edited, unsavable details blocked after profile GET %s", async status => {
+    const onTopUp = vi.fn();
+    profileMocks.query.mockReturnValue({ data: undefined, isLoading: false, isError: true, error: new ApiError(status, { error: "unavailable", error_code: -1, message: "Unavailable" }), refetch: profileMocks.refetch });
+    render(actions({ topUpOpen: true, onTopUp }));
+    await userEvent.click(screen.getByText("Company / invoice details (optional)"));
+    await userEvent.type(screen.getByLabelText("Legal / company name"), "Unsaved company");
+    await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
+    expect(onTopUp).not.toHaveBeenCalled();
+    expect(profileMocks.update).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Legal / company name")).toHaveValue("Unsaved company");
+    expect(screen.getByLabelText("Legal / company name")).toBeEnabled();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(profileMocks.refetch).toHaveBeenCalledOnce();
+  });
+  it("shows a 409 sync refusal inline, refetches, and keeps the details editable", async () => {
+    const navigate = vi.fn();
+    const onTopUp = vi.fn(async () => {
+      await Promise.reject(new ApiError(409, { error: "billing_profile_sync_pending", error_code: 11309, message: "Sync pending" }));
+      navigate();
+    });
+    render(actions({ topUpOpen: true, onTopUp }));
+    await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
+    expect(onTopUp).toHaveBeenCalledExactlyOnceWith(20);
+    expect(screen.getByRole("alert")).toHaveTextContent("Retry syncing before continuing");
+    expect(profileMocks.refetch).toHaveBeenCalledOnce();
+    await userEvent.click(screen.getByText("Company / invoice details (optional)"));
+    expect(screen.getByLabelText("Legal / company name")).toBeEnabled();
+    await userEvent.type(screen.getByLabelText("Legal / company name"), "Still editable");
+    expect(screen.getByLabelText("Legal / company name")).toHaveValue("Still editable");
+    expect(navigate).not.toHaveBeenCalled();
+  });
+});
+
+
+it("does not treat a failed profile read after submitted unsynced details as untouched checkout", async () => {
+  const pending = { ...emptyProfile, version: 1, customer_type: "company", legal_name: "Saved company", lago_sync_status: "pending_retry" };
+  profileMocks.update.mockImplementation(async () => {
+    profileMocks.query.mockReturnValue({ data: pending, isLoading: false, isError: false, refetch: profileMocks.refetch });
+    return pending;
+  });
+  const onTopUp = vi.fn();
+  const view = render(actions({ topUpOpen: true, onTopUp }));
+  await userEvent.click(screen.getByText("Company / invoice details (optional)"));
+  await userEvent.selectOptions(screen.getByLabelText("Customer type"), "company");
+  await userEvent.type(screen.getByLabelText("Legal / company name"), "Saved company");
+  await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
+  profileMocks.query.mockReturnValue({ data: undefined, isLoading: false, isError: true, refetch: profileMocks.refetch });
+  view.rerender(actions({ topUpOpen: true, onTopUp }));
+  await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
+  expect(onTopUp).not.toHaveBeenCalled();
+  expect(screen.getByLabelText("Legal / company name")).toHaveValue("Saved company");
+  expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
 });
