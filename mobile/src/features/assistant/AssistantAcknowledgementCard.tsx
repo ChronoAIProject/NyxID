@@ -1,7 +1,8 @@
 import { useAppLanguage } from "../../i18n/LanguageProvider";
 import { translateApp, appLocale } from "../../i18n/appTranslation";
+import { useLocalizedState } from "../../i18n/useLocalizedState";
 import { ServiceIcon } from "../../components/ServiceIcon";
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { StyleSheet, View } from "react-native";
 import {
   Card,
@@ -83,13 +84,59 @@ export function AssistantAcknowledgementCard({
   selected: boolean;
   disabled: boolean;
   deciding: boolean;
-  onDecision: (choice: "allow" | "deny") => void;
+  onDecision: (choice: "allow" | "deny") => Promise<void> | void;
   authoredReview?: ReactNode;
 }) {
   useAppLanguage();
   const { colors } = useTheme();
+  const [submitting, setSubmitting] = useState<"allow" | "deny">();
+  const [submitted, setSubmitted] = useState<"allow" | "deny">();
+  const [error, setError] = useLocalizedState<string>();
+  const lock = useRef(false);
+  const alive = useRef(true);
+  const latest = useRef({ row, disabled, deciding, onDecision });
+  latest.current = { row, disabled, deciding, onDecision };
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  async function decide(choice: "allow" | "deny") {
+    const current = latest.current;
+    const expiresAt = Date.parse(current.row.expires_at);
+    if (
+      lock.current ||
+      !alive.current ||
+      submitted ||
+      current.disabled ||
+      current.deciding ||
+      current.row.status !== "pending" ||
+      !Number.isFinite(expiresAt) ||
+      expiresAt <= Date.now()
+    )
+      return;
+    lock.current = true;
+    setSubmitting(choice);
+    setError(undefined);
+    try {
+      await current.onDecision(choice);
+      if (alive.current) setSubmitted(choice);
+    } catch (cause) {
+      lock.current = false;
+      if (alive.current)
+        setError(() =>
+          cause instanceof Error
+            ? cause.message
+            : translateApp("Could not send your decision. Try again."),
+        );
+    } finally {
+      if (alive.current) setSubmitting(undefined);
+    }
+  }
   if (row.status !== "pending") return null;
-  const expired = Date.parse(row.expires_at) <= Date.now();
+  const expiresAt = Date.parse(row.expires_at);
+  const expired = !Number.isFinite(expiresAt) || expiresAt <= Date.now();
   return (
     <View accessibilityLabel={acknowledgementCardTitle(row)}>
       <Card style={selected ? { borderColor: colors.primary } : undefined}>
@@ -128,20 +175,35 @@ export function AssistantAcknowledgementCard({
                 )}
               </Label>
             ) : null}
-            <View style={styles.row}>
-              <ActionButton
-                label={translateApp("Deny")}
-                variant="secondary"
-                disabled={disabled || expired}
-                onPress={() => onDecision("deny")}
-              />
-              <ActionButton
-                label={translateApp("Allow")}
-                loading={deciding}
-                disabled={disabled || expired}
-                onPress={() => onDecision("allow")}
-              />
-            </View>
+            {submitted ? (
+              <Label accessibilityLiveRegion="polite">
+                {translateApp(submitted === "allow" ? "Allowed" : "Denied")}
+              </Label>
+            ) : (
+              <View style={styles.row}>
+                <ActionButton
+                  label={translateApp("Deny")}
+                  variant="secondary"
+                  loading={submitting === "deny"}
+                  disabled={disabled || expired || deciding || !!submitting}
+                  onPress={() => void decide("deny")}
+                />
+                <ActionButton
+                  label={translateApp("Allow")}
+                  loading={
+                    submitting === "allow" ||
+                    (deciding && submitting !== "deny")
+                  }
+                  disabled={disabled || expired || deciding || !!submitting}
+                  onPress={() => void decide("allow")}
+                />
+              </View>
+            )}
+            {error ? (
+              <Label accessibilityRole="alert" style={{ color: colors.danger }}>
+                {error}
+              </Label>
+            ) : null}
           </>
         )}
       </Card>
