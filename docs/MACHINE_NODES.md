@@ -462,9 +462,9 @@ model knows when to use them. Names:
   On first start it registers with `NYXID_NODE_TOKEN` and persists its identity
   in a volume. `nyxid node docker … --machine` uses it.
 - **Web (Assistant → Machines page):**
-  - An "Add a machine" flow with tabs for this computer, a remote VM and Docker.
-    It mints a registration token through the existing register-token API and
-    shows the exact commands.
+  - An "Add a machine" flow with tabs for Managed by NyxID (default when hosted creation is enabled), this computer, a remote VM and Docker.
+    Self-hosted tabs mint a registration token through the existing register-token API and
+    show the exact commands.
   - A plain safety note: use a VM or container, not your personal computer.
     Agents act with that user's full access, and prompt injection is possible.
     On a non-separated machine, commands can read the node token, signing

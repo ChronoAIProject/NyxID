@@ -89,7 +89,7 @@ type Props = {
   readonly initialFreeSlot?: boolean;
 };
 
-/** The single hosted creation form, mounted by the fourth machine setup option. */
+/** The single hosted creation form, mounted by the Managed by NyxID setup option. */
 export function RemoteMachineCreate(props: Props) {
   useUiTranslation();
   const ownerId = useAuthStore((state) => state.user?.id);

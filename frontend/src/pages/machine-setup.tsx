@@ -120,18 +120,20 @@ function MachineSetupContent() {
   const [command, setCommand] = useState<string>();
   const [issuing, setIssuing] = useState(false);
   const [error, setError] = useState<string>();
+  const initialDefaults: MachineChoices = {
+    owner_id: null,
+    separation: "automatic",
+    legacy_warning_acknowledged: false,
+    name: "my-machine",
+    where: initialSelfHostedWhere ?? "this_computer",
+    capabilities: [],
+    grant_to: null,
+    automatic_updates: true,
+  };
+  const baseline = useRef<MachineChoices>(initialDefaults);
   const form = useAppForm<MachineChoices>({
     resolver: zodResolver(machineChoicesSchema),
-    defaultValues: {
-      owner_id: null,
-      separation: "automatic",
-      legacy_warning_acknowledged: false,
-      name: "my-machine",
-      where: initialSelfHostedWhere ?? "this_computer",
-      capabilities: [],
-      grant_to: null,
-      automatic_updates: true,
-    },
+    defaultValues: initialDefaults,
   });
   useEffect(() => {
     if (!remoteAdmission && form.formState.isDirty && hostedSelected) {
@@ -145,13 +147,15 @@ function MachineSetupContent() {
       prefilled.current !== setup.data.id
     ) {
       prefilled.current = setup.data.id;
-      form.reset({
+      const next: MachineChoices = {
         ...setup.data.choices,
         owner_id: setup.data.choices.owner_id ?? null,
         separation: setup.data.choices.separation ?? "automatic",
         legacy_warning_acknowledged: false,
         automatic_updates: setup.data.choices.automatic_updates ?? true,
-      });
+      };
+      baseline.current = next;
+      form.reset(next);
     }
   }, [setup.data, form]);
   useEffect(() => {
@@ -204,6 +208,7 @@ function MachineSetupContent() {
         ),
       );
       issued.token = "";
+      baseline.current = choices;
       form.reset(choices);
     } catch (cause) {
       setError(
@@ -236,13 +241,26 @@ function MachineSetupContent() {
             return;
           setHosted(value === "hosted");
           if (value === "hosted") {
-            form.reset();
+            const resetBaseline: MachineChoices = {
+              ...baseline.current,
+              where: initialSelfHostedWhere ?? "this_computer",
+            };
+            baseline.current = resetBaseline;
+            form.reset(resetBaseline);
             setError(undefined);
           } else {
-            form.reset(
-              { ...form.getValues(), where: value as MachineChoices["where"] },
-              { keepDirtyValues: true, keepErrors: true, keepTouched: true },
-            );
+            const wasDirty = form.formState.isDirty;
+            const nextBaseline: MachineChoices = {
+              ...baseline.current,
+              where: value as MachineChoices["where"],
+            };
+            baseline.current = nextBaseline;
+            form.reset(nextBaseline, {
+              keepDirtyValues: true,
+              keepDirty: wasDirty,
+              keepErrors: true,
+              keepTouched: true,
+            });
           }
         }}
       >
@@ -479,7 +497,7 @@ function MachineSetupContent() {
                 disabled={!capabilities.length || !form.watch("name")}
                 save={form.handleSubmit(submit)}
                 discard={() => {
-                  form.reset();
+                  form.reset(baseline.current);
                   setError(undefined);
                 }}
                 saveLabel={translateUi("Create my setup command")}

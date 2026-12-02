@@ -47,7 +47,7 @@ cluster acceptance remain deferred; this is not whole-MVP release acceptance.
 
 ## Personal Remote Machine rollout admission (2026-10-15)
 
-The sole rollout key is `experimental:remote-machines`, default **true** for personal actors. Resolve it through the existing Feature Flag framework for the authenticated personal actor (`auth.user_id`), preserving existing override precedence (personal, organization/role, global, then default). It grants no role, ownership, billing entitlement, or execution authority.
+The sole rollout key is `experimental:remote-machines`, default **true** for personal actors. Resolve it through the existing Feature Flag framework for the authenticated personal actor (`auth.user_id`), preserving existing override precedence (personal, organization/role, global, then default). Deployments that do not configure the Remote Machine runtime set a global **false** override so setup opens directly on self-hosted options. It grants no role, ownership, billing entitlement, or execution authority.
 
 | Operation | Flag requirement | Existing authority and safety |
 |---|---|---|
@@ -667,7 +667,7 @@ P2 内部按依赖推进：先定义 `ExternalPrincipalRef`、grant/索引和授
 
 | 编号 | 功能 | 需要增加的功能说明 | 最小验收结果 |
 |---|---|---|---|
-| A1 | 统一 hosted 创建与准入预检 | 按 H1–H3 在既有第四入口展示并保留名称/能力/specialist，免费付费复用单一表单；网页创建流程应先展示账号资格、免费名额状态、固定规格、工作盘额度、报价有效期、账户可用资金与无每实例上限说明、暂停存储政策和删除政策；付费实例在提交前检查钱包、计费 provider、价格同步和 exact 迁移状态。创建按钮只能产生一个幂等 operation，不能在预检失败时静默创建或把付费实例当成免费实例。 | 并发点击、刷新和网络重试最多产生一个 Machine；用户能看到失败原因、是否可重试以及需要补充的付款或授权动作。 |
+| A1 | 统一 hosted 创建与准入预检 | 按 H1–H3 在准入开启时作为首项默认入口（Managed by NyxID）展示并保留名称/能力/specialist，免费付费复用单一表单；网页创建流程应先展示账号资格、免费名额状态、固定规格、工作盘额度、报价有效期、账户可用资金与无每实例上限说明、暂停存储政策和删除政策；付费实例在提交前检查钱包、计费 provider、价格同步和 exact 迁移状态。创建按钮只能产生一个幂等 operation，不能在预检失败时静默创建或把付费实例当成免费实例。 | 并发点击、刷新和网络重试最多产生一个 Machine；用户能看到失败原因、是否可重试以及需要补充的付款或授权动作。 |
 | A2 | Machine 详情与健康状态 | 详情页增加资源状态、Node 注册/WSS 状态、Sandbox/Pod/PVC 观测、当前 `runtime_generation`、最近心跳、工作盘用量、当前 operation、计费状态和调用者授权状态。三类状态必须分开显示，不能用一个 `ready` 覆盖授权失效、账务待结算或物理停机未知。 | Pod 已 Ready 但 Node 未注册、Node 在线但授权已撤销、停止证据未知、磁盘接近上限等状态均显示为可理解的不同状态，并提供安全的下一步操作。 |
 | A3 | 复用认证页面与配置指引 | 按第 4.4 节复用 OAuth consent、Agent Key、Login credentials 和 NyxBot Agent assignment 页面；Machine 页面回指真实授权来源，区分撤销 Machine 权限、consent、父 Key 与单次登录。Codex/Claude Code 只提供不同配置示例，不新增三套注册或连接状态机。最近使用/连接测试为可选诊断信息。 | 三条实际路径完成认证、重连和授权恢复；共享同一主体时显示共同 grant；独立主体撤权互不影响，child 可单独退出。无需用测试按钮或“在线”指示证明授权。 |
 | A4 | Machine 授权管理矩阵 | 按 Agent 或 user+OAuth Client / user+父 Key 显示 Machine、shell/files、canonical roots、services、有效期、确认策略和 revision；支持缩权、撤销和明确重授权。复用 policy/capability 类型，补齐授权限制。资源管理、执行、job 元数据/输出与取消分别检查。 | 可查明真实主体有权使用哪些机器、目录和服务；授权变化的影响范围可预览；仅撤销 Machine grant 不注销其他服务登录。 |

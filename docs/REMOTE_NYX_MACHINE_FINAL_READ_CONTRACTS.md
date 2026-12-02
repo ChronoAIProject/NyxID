@@ -47,7 +47,7 @@ cluster acceptance remain deferred; this is not whole-MVP release acceptance.
 
 ## Personal Remote Machine rollout admission (2026-10-15)
 
-The sole rollout key is `experimental:remote-machines`, default **true** for personal actors. Resolve it through the existing Feature Flag framework for the authenticated personal actor (`auth.user_id`), preserving existing override precedence (personal, organization/role, global, then default). It grants no role, ownership, billing entitlement, or execution authority.
+The sole rollout key is `experimental:remote-machines`, default **true** for personal actors. Resolve it through the existing Feature Flag framework for the authenticated personal actor (`auth.user_id`), preserving existing override precedence (personal, organization/role, global, then default). Deployments that do not configure the Remote Machine runtime set a global **false** override so setup opens directly on self-hosted options. It grants no role, ownership, billing entitlement, or execution authority.
 
 | Operation | Flag requirement | Existing authority and safety |
 |---|---|---|
@@ -190,7 +190,7 @@ The UI displays telemetry source, timestamps, components, missing reasons and in
 
 ## Hosted creation and full-image read contract (revision5)
 
-The single hosted form lives under `/assistant/machines/new`, the fourth option after This computer, Remote VM and Docker. Personal ownership is derived from the authenticated current person. Name uses existing Machine validation and is display metadata, independent of stable Node/Machine UUID and technical Sandbox name. A fresh web form selects Browser only. The owner can enable Commands, Files or Computer during creation. At least one capability is required, and Computer requires Browser. Optional specialist defaults to none. Name, normalized capabilities and specialist selection survive free/paid quote and retry and are bound into creation idempotency.
+The single hosted form lives under `/assistant/machines/new`, presented as the first and default option (`Managed by NyxID`) ahead of This computer, Remote VM and Docker when hosted admission is active. Personal ownership is derived from the authenticated current person. Name uses existing Machine validation and is display metadata, independent of stable Node/Machine UUID and technical Sandbox name. A fresh web form selects Browser only. The owner can enable Commands, Files or Computer during creation. At least one capability is required, and Computer requires Browser. Optional specialist defaults to none. Name, normalized capabilities and specialist selection survive free/paid quote and retry and are bound into creation idempotency.
 
 The `remote-machine` profile describes the full Machine resource contract, not a capability grant. The separate immutable `capabilities` array drives bootstrap, Node configuration and exact live capability matching, including Browser-only and Browser/Computer configurations.
 
