@@ -7,13 +7,15 @@ const mocks = vi.hoisted(() => ({
   bill: vi.fn(),
   history: vi.fn(),
   receipt: vi.fn(),
+  original: vi.fn(),
   retry: vi.fn(),
 }));
 vi.mock("@/hooks/use-billing", () => ({
   BILLING_INVOICES_PAGE_SIZE: 10,
   useCurrentBill: mocks.bill,
   useBillingInvoices: mocks.history,
-  openInvoiceReceipt: mocks.receipt,
+  downloadUsageInvoice: mocks.receipt,
+  originalInvoiceReceiptUrl: mocks.original,
 }));
 const query = (data: unknown) => ({
   data,
@@ -151,4 +153,34 @@ describe("BillingBill", () => {
     expect(mocks.bill).toHaveBeenCalledWith(false, undefined);
     expect(mocks.history).toHaveBeenCalledWith(1, false, undefined);
   });
+});
+
+it("shows authoritative SGD equivalents, signed rounding and an explicitly labelled original fallback", async () => {
+  mocks.history.mockReturnValue(query({ ...usageInvoices, invoices: [{ ...usageInvoices.invoices[0], sgd_equivalent: { currency: "SGD", fx_rate_id: "rate-1", fx_rate: "1.345", fx_effective_date: "2026-09-30", fx_source: "MAS", rounding_mode: "half_up_per_line", subtotal_cents: "1345", tax_cents: "122", rounding_adjustment_cents: "-1", total_cents: "1466", prepaid_credits_applied_cents: "1000", amount_due_cents: "466" } }] }));
+  mocks.receipt.mockResolvedValue("original");
+  mocks.original.mockResolvedValue("https://files.example.com/original.pdf");
+  render(<BillingBill enabled ownerId="org" />);
+  expect(screen.getByRole("region", { name: "SGD Equivalent Summary" })).toHaveTextContent("Rounding adjustment");
+  expect(screen.getByText(/1 USD = 1.345 SGD/)).toHaveTextContent("Source: MAS");
+  expect(screen.getByText(/Each amount is rounded half up/)).toBeInTheDocument();
+  expect(screen.getByRole("region", { name: "SGD Equivalent Summary" })).toHaveTextContent("4.66");
+  expect(screen.getByRole("region", { name: "SGD Equivalent Summary" })).toHaveTextContent("10.00");
+  await userEvent.click(screen.getByRole("button", { name: "Download receipt" }));
+  const fallback = await screen.findByRole("link", { name: "Download original invoice (without SGD summary)" });
+  expect(fallback).toHaveAttribute("href", "https://files.example.com/original.pdf");
+  expect(mocks.original).toHaveBeenCalledWith("invoice-1", "org");
+});
+
+it.each(["0", "-1"])("shows exact large SGD values and rounding visibility for %s cents", adjustment => {
+  mocks.history.mockReturnValue(query({ ...usageInvoices, invoices: [{ ...usageInvoices.invoices[0], sgd_equivalent: { currency: "SGD", fx_rate_id: "rate-1", fx_rate: "1.345678901234", fx_effective_date: "2026-09-30", fx_source: "MAS", rounding_mode: "half_up_per_line", subtotal_cents: "9007199254740991", tax_cents: "0", rounding_adjustment_cents: adjustment, total_cents: "9223372036854775807", prepaid_credits_applied_cents: "0", amount_due_cents: "0" } }] }));
+  render(<BillingBill enabled />);
+  const summary = screen.getByRole("region", { name: "SGD Equivalent Summary" });
+  expect(summary).toHaveTextContent("90,071,992,547,409.91");
+  expect(summary).toHaveTextContent("92,233,720,368,547,758.07");
+  expect(summary).toHaveTextContent("1.345678901234");
+  if (adjustment === "0") expect(screen.queryByText("Rounding adjustment")).not.toBeInTheDocument();
+  else {
+    expect(screen.getByText("Rounding adjustment")).toBeInTheDocument();
+    expect(summary).toHaveTextContent("-SGD 0.01");
+  }
 });

@@ -1,3 +1,4 @@
+import { formatSgdCents } from "@/lib/billing-sgd";
 import { useCappedItems } from "@/hooks/use-capped-items";
 import { BILLING_FIELD_LABELS } from "@/lib/billing-sections";
 import { getFormattingLocale } from "@/lib/formatting-locale";
@@ -22,7 +23,8 @@ import {
   BILLING_INVOICES_PAGE_SIZE,
   useCurrentBill,
   useBillingInvoices,
-  openInvoiceReceipt,
+  downloadUsageInvoice,
+  originalInvoiceReceiptUrl,
 } from "@/hooks/use-billing";
 import { decimalCredits, parseCredits } from "@/lib/credits";
 import type { UsageInvoice } from "@/schemas/billing";
@@ -53,12 +55,17 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
   const currentBill = bill.data;
   const charges = useCappedItems(currentBill?.charges ?? []);
   const history = useBillingInvoices(page, enabled, ownerId);
+  const [originals, setOriginals] = useState<Record<string, string>>({});
   const [downloading, setDownloading] = useState<string | null>(null);
   if (!enabled) return null;
   async function receipt(invoice: UsageInvoice) {
     setDownloading(invoice.id);
     try {
-      await openInvoiceReceipt(invoice.id, ownerId);
+      const result = await downloadUsageInvoice(invoice.id, ownerId);
+      if (result === "original") {
+        const url = await originalInvoiceReceiptUrl(invoice.id, ownerId);
+        setOriginals(previous => ({ ...previous, [invoice.id]: url }));
+      }
     } catch (error) {
       toast.error(
         translateErrorMessage(error instanceof Error
@@ -199,6 +206,7 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
                     onClick={() => void receipt(invoice)}
                   >{translateUi(BILLING_FIELD_LABELS.downloadReceipt)}</Button>
                 </div>
+                {originals[invoice.id] && <a className="type-button underline" href={originals[invoice.id]} target="_blank" rel="noopener noreferrer">{translateUi("Download original invoice (without SGD summary)")}</a>}
                 <dl className="mt-3 space-y-2">
                   <Amount
                     label={translateUi(BILLING_FIELD_LABELS.subtotal)}
@@ -235,6 +243,19 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
                     currency={invoice.currency}
                   />
                 </dl>
+                {invoice.sgd_equivalent && <section className="mt-4 space-y-3 border-t border-border pt-3" aria-label={translateUi("SGD Equivalent Summary")}>
+                  <h3 className="type-card-title">{translateUi("SGD Equivalent Summary")}</h3>
+                  <dl className="space-y-2">
+                    <SgdAmount label={translateUi("Subtotal excl. GST")} cents={invoice.sgd_equivalent.subtotal_cents} />
+                    <SgdAmount label={translateUi("GST")} cents={invoice.sgd_equivalent.tax_cents} />
+                    {BigInt(invoice.sgd_equivalent.rounding_adjustment_cents) !== 0n && <SgdAmount label={translateUi("Rounding adjustment")} cents={invoice.sgd_equivalent.rounding_adjustment_cents} />}
+                    <SgdAmount label={translateUi("Total incl. GST")} cents={invoice.sgd_equivalent.total_cents} strong />
+                    <SgdAmount label={translateUi("Prepaid credits applied")} cents={invoice.sgd_equivalent.prepaid_credits_applied_cents} />
+                    <SgdAmount label={translateUi("Amount due")} cents={invoice.sgd_equivalent.amount_due_cents} />
+                  </dl>
+                  <p className="type-secondary text-muted-foreground">{translateUi("1 USD = {{rate}} SGD · Effective {{date}} · Source: {{source}}", { rate: invoice.sgd_equivalent.fx_rate, date: date(invoice.sgd_equivalent.fx_effective_date), source: invoice.sgd_equivalent.fx_source })}</p>
+                  <p className="type-secondary text-muted-foreground">{translateUi("Each amount is rounded half up to SGD cents. Any difference is shown as a rounding adjustment. Lago emails and original invoices do not include this summary.")}</p>
+                </section>}
               </article>
             ))
           )}
@@ -285,4 +306,11 @@ function Amount({
       <dd className="font-mono tabular-nums">{money(amount, currency)}</dd>
     </div>
   );
+}
+
+function SgdAmount({ label, cents, strong = false }: { label: string; cents: string; strong?: boolean }) {
+  return <div className={`flex flex-wrap justify-between gap-x-4 gap-y-1 ${strong ? "border-t border-border pt-2 type-body-strong" : ""}`}>
+    <dt className="text-muted-foreground">{label}</dt>
+    <dd className="break-all font-mono tabular-nums">{formatSgdCents(cents)}</dd>
+  </div>;
 }

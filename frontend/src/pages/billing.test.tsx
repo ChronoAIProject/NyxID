@@ -26,6 +26,9 @@ import {
 import { BillingPage } from "./billing";
 
 const mocks = vi.hoisted(() => ({
+  profile: vi.fn(),
+  updateProfile: vi.fn(),
+  syncProfile: vi.fn(),
   orgs: vi.fn(),
   wallet: vi.fn(),
   usage: vi.fn(),
@@ -54,6 +57,9 @@ vi.mock("@/stores/auth-store", () => ({
 }));
 vi.mock("@/hooks/use-billing", () => ({
   BILLING_INVOICES_PAGE_SIZE: 10,
+  useBillingProfile: mocks.profile,
+  useUpdateBillingProfile: () => ({ mutateAsync: mocks.updateProfile }),
+  useSyncBillingProfile: () => ({ mutateAsync: mocks.syncProfile }),
   useCurrentBill: () => ({ isLoading: false, isError: false, data: undefined }),
   useBillingInvoices: () => ({
     isLoading: false,
@@ -66,6 +72,7 @@ vi.mock("@/hooks/use-billing", () => ({
   useProvisionBillingWallet: () => ({ mutateAsync: mocks.provision }),
   useTopUpBilling: () => ({ mutateAsync: mocks.topup }),
   openInvoiceReceipt: mocks.receipt,
+  downloadUsageInvoice: mocks.receipt,
   openStripePurchaseDocument: vi.fn(),
   createStripePortal: mocks.portal,
 }));
@@ -204,6 +211,7 @@ beforeEach(() => {
       per_page: 50,
     }),
   );
+  mocks.profile.mockReturnValue(query({ owner_id: ACTOR, version: 0, customer_type: "individual", legal_name: null, registration_number: null, tax_id: null, address: null, source: "user_profile", updated_at: null, lago_sync_status: "not_provisioned", lago_synced_version: 0, lago_synced_at: null }));
   sessionStorage.clear();
   mocks.orgs.mockReturnValue(
     query([

@@ -12,13 +12,17 @@ import {
   useTopUpBilling,
 } from "./use-billing";
 
-const { mockGet, mockPost } = vi.hoisted(() => ({
+const { mockGet, mockPost, mockPut, mockFetch } = vi.hoisted(() => ({
   mockGet: vi.fn(),
   mockPost: vi.fn(),
+  mockPut: vi.fn(),
+  mockFetch: vi.fn(),
 }));
 
-vi.mock("@/lib/api-client", () => ({
-  api: { get: mockGet, post: mockPost },
+vi.mock("@/lib/api-client", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/api-client")>(),
+  api: { get: mockGet, post: mockPost, put: mockPut },
+  apiFetch: mockFetch,
 }));
 
 function wrapperFactory() {
@@ -260,4 +264,77 @@ describe("bill queries", () => {
     );
     expect(mockGet).not.toHaveBeenCalled();
   });
+});
+
+describe("profile transport", () => {
+  const owner = "11111111-1111-4111-8111-111111111111";
+  const profile = { owner_id: owner, version: 1, customer_type: "company", legal_name: "Acme", registration_number: "UEN", tax_id: null, address: null, source: "user_profile", updated_at: "2026-12-02T00:00:00Z", lago_sync_status: "pending_retry", lago_synced_version: 0, lago_synced_at: null };
+  it("scopes GET, replacement PUT and bodyless sync Retry to the owner and updates only its cache", async () => {
+    const { useBillingProfile, useUpdateBillingProfile, useSyncBillingProfile } = await import("./use-billing");
+    mockGet.mockImplementation((path: string) => Promise.resolve({ ...profile, owner_id: path.includes("owner_id=") ? owner : "22222222-2222-4222-8222-222222222222" }));
+    mockPut.mockResolvedValue(profile);
+    mockPost.mockResolvedValue({ ...profile, lago_sync_status: "synced", lago_synced_version: 1 });
+    const { result } = renderHook(() => ({ selected: useBillingProfile(owner), personal: useBillingProfile(), update: useUpdateBillingProfile(owner), sync: useSyncBillingProfile(owner) }), { wrapper: wrapperFactory() });
+    await waitFor(() => expect(result.current.selected.isSuccess && result.current.personal.isSuccess).toBe(true));
+    const body = { customer_type: "company" as const, legal_name: "Acme", registration_number: "UEN", tax_id: null, address: null };
+    await result.current.update.mutateAsync(body);
+    await result.current.sync.mutateAsync();
+    await waitFor(() => expect(result.current.selected.data?.lago_sync_status).toBe("synced"));
+    expect(result.current.personal.data?.lago_sync_status).toBe("pending_retry");
+    expect(mockPut).toHaveBeenCalledWith(`/billing/profile?owner_id=${owner}`, body);
+    expect(mockPost).toHaveBeenCalledWith(`/billing/profile/sync?owner_id=${owner}`);
+    expect(mockPost.mock.calls[0]).toHaveLength(1);
+    expect(result.current.selected.data?.version).toBe(1);
+  });
+  it("refuses another owner's profile and does not expose cached details when switching owners", async () => {
+    const { useBillingProfile } = await import("./use-billing");
+    mockGet.mockResolvedValue(profile);
+    const { result, rerender } = renderHook(({ id }) => useBillingProfile(id), { initialProps: { id: owner }, wrapper: wrapperFactory() });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    rerender({ id: "33333333-3333-4333-8333-333333333333" });
+    expect(result.current.data).toBeUndefined();
+    await waitFor(() => expect(result.current.isError).toBe(true));
+  });
+});
+
+describe("invoice PDF download", () => {
+  it("downloads authenticated bytes with an anchor instead of opening an async popup", async () => {
+    const { downloadUsageInvoice } = await import("./use-billing");
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
+    const open = vi.spyOn(window, "open");
+    mockFetch.mockResolvedValue(new Response("%PDF-1.7", { headers: { "Content-Type": "application/pdf" } }));
+    expect(await downloadUsageInvoice("invoice/id", "org")).toBe("pdf");
+    expect(mockFetch).toHaveBeenCalledWith("/billing/invoices/invoice%2Fid/pdf?owner_id=org");
+    expect(click).toHaveBeenCalledOnce();
+    expect(create).toHaveBeenCalledOnce();
+    expect(open).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
+  it("offers an explicit original link on 404 and never silently falls back on auth/server errors", async () => {
+    const { downloadUsageInvoice } = await import("./use-billing");
+    const { ApiError } = await import("@/lib/api-client");
+    const failure = (status: number) => new ApiError(status, { error: "not_found", error_code: 1, message: "Unavailable" });
+    mockFetch.mockRejectedValue(failure(404));
+    expect(await downloadUsageInvoice("invoice")).toBe("original");
+    expect(mockGet).not.toHaveBeenCalled();
+    for (const status of [401, 403, 500]) {
+      mockFetch.mockRejectedValue(failure(status));
+      await expect(downloadUsageInvoice("invoice")).rejects.toMatchObject({ status });
+    }
+  });
+});
+
+
+it("does not regress a newer cached profile on a late save acknowledgment", async () => {
+  const { useBillingProfile, useUpdateBillingProfile } = await import("./use-billing");
+  const owner = "11111111-1111-4111-8111-111111111111";
+  const profile = { owner_id: owner, version: 3, customer_type: "individual", legal_name: "New saved name", registration_number: null, tax_id: null, address: null, source: "user_profile", updated_at: null, lago_sync_status: "synced", lago_synced_version: 3, lago_synced_at: null };
+  mockGet.mockResolvedValue(profile);
+  mockPut.mockResolvedValue({ ...profile, version: 2, lago_synced_version: 2, legal_name: "Stale response" });
+  const { result } = renderHook(() => ({ query: useBillingProfile(owner), update: useUpdateBillingProfile(owner) }), { wrapper: wrapperFactory() });
+  await waitFor(() => expect(result.current.query.isSuccess).toBe(true));
+  await result.current.update.mutateAsync({ customer_type: "individual", legal_name: "Old submitted name", registration_number: null, tax_id: null, address: null });
+  expect(result.current.query.data?.version).toBe(3);
+  expect(result.current.query.data?.legal_name).toBe("New saved name");
 });

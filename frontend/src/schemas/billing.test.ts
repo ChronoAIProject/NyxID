@@ -306,3 +306,41 @@ describe("bill contracts", () => {
     ).toBe(false);
   });
 });
+
+describe("billing profile and SGD contracts", () => {
+  it("accepts a non-GST company and nullable clears, refusing tax-control fields", async () => {
+    const { billingProfileUpdateSchema } = await import("./billing");
+    const company = { customer_type: "company", legal_name: "Acme", registration_number: "202412345A", tax_id: null, address: null };
+    expect(billingProfileUpdateSchema.parse(company)).toEqual(company);
+    expect(billingProfileUpdateSchema.safeParse({ ...company, legal_name: " " }).success).toBe(false);
+    expect(billingProfileUpdateSchema.safeParse({ ...company, tax_codes: ["overseas_zero"] }).success).toBe(false);
+    expect(billingProfileUpdateSchema.safeParse({ ...company, address: { line1: null, line2: null, city: null, state: null, postal_code: null, country: "sg" } }).success).toBe(false);
+  });
+  it("parses the single empty profile status and preserves version names", async () => {
+    const { billingProfileSchema, billingProfileIsSynced } = await import("./billing");
+    const profile = { owner_id: "11111111-1111-4111-8111-111111111111", version: 0, customer_type: "individual", legal_name: null, registration_number: null, tax_id: null, address: null, source: "user_profile", updated_at: null, lago_sync_status: "not_provisioned", lago_synced_version: 0, lago_synced_at: null };
+    expect(billingProfileSchema.parse(profile)).toEqual(profile);
+    expect(billingProfileIsSynced(billingProfileSchema.parse({ ...profile, version: 2, lago_sync_status: "synced", lago_synced_version: 1 }))).toBe(false);
+    expect(billingProfileSchema.safeParse({ ...profile, lago_sync_status: "not_saved" }).success).toBe(false);
+  });
+  it("keeps historical invoices compatible and parses signed SGD rounding adjustments", async () => {
+    const { usageInvoiceSchema } = await import("./billing");
+    const { usageInvoices } = await import("@/test/billing-bill-fixture");
+    expect(usageInvoiceSchema.parse(usageInvoices.invoices[0]).sgd_equivalent).toBeUndefined();
+    const equivalent = { currency: "SGD", fx_rate_id: "rate-1", fx_rate: "1.345", fx_effective_date: "2026-09-30", fx_source: "MAS", rounding_mode: "half_up_per_line", subtotal_cents: "1345", tax_cents: "122", rounding_adjustment_cents: "-1", total_cents: "1466", prepaid_credits_applied_cents: "1000", amount_due_cents: "466" };
+    expect(usageInvoiceSchema.parse({ ...usageInvoices.invoices[0], sgd_equivalent: equivalent }).sgd_equivalent).toEqual(equivalent);
+  });
+});
+
+it("requires bounded canonical integer strings for every SGD monetary field", async () => {
+  const { sgdInvoiceEquivalentSchema } = await import("./billing");
+  const equivalent = { currency: "SGD", fx_rate_id: "rate-1", fx_rate: "1.345", fx_effective_date: "2026-09-30", fx_source: "MAS", rounding_mode: "half_up_per_line", subtotal_cents: "1345", tax_cents: "122", rounding_adjustment_cents: "-1", total_cents: "1466", prepaid_credits_applied_cents: "1000", amount_due_cents: "466" };
+  for (const key of ["subtotal_cents", "tax_cents", "total_cents", "prepaid_credits_applied_cents", "amount_due_cents", "rounding_adjustment_cents"] as const) {
+    for (const invalid of [1345, "01", "-0", "+1", "1e3", "1.0", " 1", "1 ", "", "99999999999999999999"]) {
+      expect(sgdInvoiceEquivalentSchema.safeParse({ ...equivalent, [key]: invalid }).success, `${key}: ${invalid}`).toBe(false);
+    }
+    if (key !== "rounding_adjustment_cents") expect(sgdInvoiceEquivalentSchema.safeParse({ ...equivalent, [key]: "-1" }).success).toBe(false);
+  }
+  expect(sgdInvoiceEquivalentSchema.parse({ ...equivalent, total_cents: "9223372036854775807" }).total_cents).toBe("9223372036854775807");
+  expect(sgdInvoiceEquivalentSchema.safeParse({ ...equivalent, total_cents: "9223372036854775808" }).success).toBe(false);
+});

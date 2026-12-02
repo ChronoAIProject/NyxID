@@ -1,10 +1,27 @@
 import "@/i18n";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { billingWallet } from "@/test/billing-fixture";
+import { useBillingProfileEditor } from "./billing-profile-fields";
 import { BillingWalletActions } from "./billing-wallet-card";
+
+const profileMocks = vi.hoisted(() => ({ query: vi.fn(), update: vi.fn(), sync: vi.fn(), provision: vi.fn(), refetch: vi.fn() }));
+vi.mock("@/hooks/use-billing", () => ({
+  useBillingProfile: profileMocks.query,
+  useUpdateBillingProfile: () => ({ mutateAsync: profileMocks.update }),
+  useSyncBillingProfile: () => ({ mutateAsync: profileMocks.sync }),
+  useProvisionBillingWallet: () => ({ mutateAsync: profileMocks.provision }),
+}));
+const emptyProfile = {
+  owner_id: "11111111-1111-4111-8111-111111111111", version: 0, customer_type: "individual", legal_name: null, registration_number: null, tax_id: null, address: null,
+  source: "user_profile", updated_at: null, lago_sync_status: "not_provisioned", lago_synced_version: 0, lago_synced_at: null,
+};
+beforeEach(() => {
+  vi.clearAllMocks();
+  profileMocks.query.mockReturnValue({ data: emptyProfile, isLoading: false, isError: false, refetch: profileMocks.refetch });
+});
 
 function actions(overrides: Partial<React.ComponentProps<typeof BillingWalletActions>> = {}) {
   return (
@@ -113,4 +130,120 @@ describe("Add credits for the USD 1 whole-credit wallet", () => {
     view.rerender(actions({ topUpOpen: true }));
     expect(screen.getByRole("spinbutton")).toHaveValue(20);
   });
+});
+
+
+describe("billing profile checkout gate", () => {
+  async function company() {
+    await userEvent.click(screen.getByText("Company / invoice details (optional)"));
+    await userEvent.selectOptions(screen.getByLabelText("Customer type"), "company");
+    await userEvent.type(screen.getByLabelText("Legal / company name"), "Acme Pte Ltd");
+    await userEvent.type(screen.getByLabelText("Company registration / UEN (optional)"), "202412345A");
+  }
+  const companyProfile = { ...emptyProfile, version: 1, customer_type: "company", legal_name: "Acme Pte Ltd", registration_number: "202412345A" };
+  it("saves a non-GST company before payment with GST ID independently null", async () => {
+    const onTopUp = vi.fn().mockResolvedValue(undefined);
+    profileMocks.update.mockResolvedValue({ ...companyProfile, lago_sync_status: "synced", lago_synced_version: 1 });
+    render(actions({ topUpOpen: true, onTopUp }));
+    await company();
+    await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
+    expect(profileMocks.update).toHaveBeenCalledWith({ customer_type: "company", legal_name: "Acme Pte Ltd", registration_number: "202412345A", tax_id: null, address: null });
+    expect(onTopUp).toHaveBeenCalledWith(20);
+    expect(profileMocks.update.mock.invocationCallOrder[0]).toBeLessThan(onTopUp.mock.invocationCallOrder[0]!);
+  });
+  it("provisions first-time details and only tops up after read-only profile polling is synced", async () => {
+    const onTopUp = vi.fn().mockResolvedValue(undefined);
+    profileMocks.update.mockResolvedValue(companyProfile);
+    profileMocks.provision.mockResolvedValue({});
+    profileMocks.refetch.mockResolvedValue({ data: { ...companyProfile, lago_sync_status: "synced", lago_synced_version: 1 } });
+    render(actions({ topUpOpen: true, ownerId: "org", onTopUp }));
+    await company();
+    await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
+    expect(profileMocks.provision).toHaveBeenCalledWith({ owner_id: "org" });
+    expect(profileMocks.refetch).toHaveBeenCalledOnce();
+    expect(profileMocks.sync).not.toHaveBeenCalled();
+    expect(onTopUp).toHaveBeenCalledWith(20);
+    expect(profileMocks.provision.mock.invocationCallOrder[0]).toBeLessThan(profileMocks.refetch.mock.invocationCallOrder[0]!);
+    expect(profileMocks.refetch.mock.invocationCallOrder[0]).toBeLessThan(onTopUp.mock.invocationCallOrder[0]!);
+  });
+  it.each(["pending_retry", "held_tax_guard"])("blocks %s details and exposes a version-preserving Retry", async status => {
+    const onTopUp = vi.fn();
+    const profile = { ...companyProfile, lago_sync_status: status };
+    profileMocks.query.mockReturnValue({ data: profile, isLoading: false, refetch: profileMocks.refetch });
+    profileMocks.sync.mockResolvedValue(profile);
+    render(actions({ topUpOpen: true, onTopUp }));
+    await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
+    expect(onTopUp).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent("Retry syncing before continuing");
+    expect(screen.queryByText(/proceed anyway/i)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Retry syncing billing details" }));
+    expect(profileMocks.sync).toHaveBeenCalledWith();
+    expect(profileMocks.update).not.toHaveBeenCalled();
+  });
+  it("retains inputs and blocks checkout on save failure", async () => {
+    profileMocks.update.mockRejectedValue(new Error("unavailable"));
+    const onTopUp = vi.fn();
+    render(actions({ topUpOpen: true, onTopUp }));
+    await company();
+    await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
+    expect(onTopUp).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Legal / company name")).toHaveValue("Acme Pte Ltd");
+    expect(screen.getByRole("alert")).toHaveTextContent("Your inputs are kept");
+  });
+  it("requires a company name but accepts individuals without company details", async () => {
+    render(actions({ topUpOpen: true }));
+    await userEvent.click(screen.getByText("Company / invoice details (optional)"));
+    await userEvent.selectOptions(screen.getByLabelText("Customer type"), "company");
+    await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
+    expect(profileMocks.update).not.toHaveBeenCalled();
+    expect(screen.getByText("Enter the company legal name.")).toBeVisible();
+  });
+});
+
+
+it("bounds read-only first-time polling to five attempts and keeps payment blocked", async () => {
+  vi.useFakeTimers();
+  const profile = { ...emptyProfile, version: 1, legal_name: "Acme", customer_type: "company" };
+  profileMocks.query.mockReturnValue({ data: profile, refetch: profileMocks.refetch });
+  profileMocks.provision.mockResolvedValue({});
+  profileMocks.refetch.mockResolvedValue({ data: profile });
+  const { result } = renderHook(() => useBillingProfileEditor());
+  let preparing: Promise<boolean>;
+  try {
+    await act(async () => { preparing = result.current.prepare(); await Promise.resolve(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(await preparing!).toBe(false);
+    expect(profileMocks.refetch).toHaveBeenCalledTimes(5);
+    expect(profileMocks.sync).not.toHaveBeenCalled();
+    expect(profileMocks.update).not.toHaveBeenCalled();
+    expect(result.current.error).toContain("Retry syncing before continuing");
+  } finally { vi.useRealTimers(); }
+});
+
+it("never launches checkout after closing while first-time provisioning is in flight", async () => {
+  let finish: () => void = () => {};
+  profileMocks.query.mockReturnValue({ data: { ...emptyProfile, version: 1 }, refetch: profileMocks.refetch });
+  profileMocks.provision.mockReturnValue(new Promise<void>(resolve => { finish = resolve; }));
+  const onTopUp = vi.fn();
+  const view = render(actions({ topUpOpen: true, onTopUp }));
+  await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
+  view.unmount();
+  await act(async () => { finish(); await Promise.resolve(); });
+  expect(onTopUp).not.toHaveBeenCalled();
+  expect(profileMocks.refetch).not.toHaveBeenCalled();
+});
+
+
+it("refuses stale synced profile data older than the submitted version", async () => {
+  profileMocks.update.mockResolvedValue({ ...emptyProfile, version: 2, customer_type: "company", legal_name: "Acme" });
+  profileMocks.provision.mockResolvedValue({});
+  profileMocks.refetch.mockResolvedValue({ data: { ...emptyProfile, version: 1, lago_sync_status: "synced", lago_synced_version: 1 } });
+  const onTopUp = vi.fn();
+  render(actions({ topUpOpen: true, onTopUp }));
+  await userEvent.click(screen.getByText("Company / invoice details (optional)"));
+  await userEvent.selectOptions(screen.getByLabelText("Customer type"), "company");
+  await userEvent.type(screen.getByLabelText("Legal / company name"), "Acme");
+  await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
+  expect(onTopUp).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert")).toHaveTextContent("Retry syncing before continuing");
 });
