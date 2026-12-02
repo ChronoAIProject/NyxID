@@ -350,7 +350,7 @@ async fn pdf_fetch_redirects_validate_every_origin_bound_hops_and_send_no_creden
 }
 
 #[test]
-fn pdf_understated_size_preserves_original_objects_and_exhaustion_is_refused() {
+fn pdf_understated_xref_high_water_preserves_original_objects() {
     for modern in [false, true] {
         let original = pdf(modern);
         let mut loaded = Pdf::load_mem(&original).unwrap();
@@ -383,12 +383,21 @@ fn pdf_understated_size_preserves_original_objects_and_exhaustion_is_refused() {
     }
     // An xref entry points to a higher header-parsed ID than its own number.
     // The font reference follows the header; all replacements preserve byte offsets.
-    let bytes = pdf(false);
-    let text = String::from_utf8_lossy(&bytes);
-    let understated = text
-        .replace("2 0 obj", "9 0 obj")
-        .replace("/F1 2 0 R", "/F1 9 0 R")
-        .into_bytes();
+    let mut understated = pdf(false);
+    for (from, to) in [
+        (b"2 0 obj".as_slice(), b"9 0 obj".as_slice()),
+        (b"/F1 2 0 R".as_slice(), b"/F1 9 0 R".as_slice()),
+    ] {
+        let positions: Vec<_> = understated
+            .windows(from.len())
+            .enumerate()
+            .filter_map(|(i, w)| (w == from).then_some(i))
+            .collect();
+        assert!(!positions.is_empty());
+        for i in positions {
+            understated[i..i + from.len()].copy_from_slice(to);
+        }
+    }
     let parsed = Pdf::load_mem(&understated).unwrap();
     assert!(parsed.objects.keys().any(|id| id.0 > parsed.max_id));
     let out = invoice_pdf::append(understated.clone(), &snapshot()).unwrap();
