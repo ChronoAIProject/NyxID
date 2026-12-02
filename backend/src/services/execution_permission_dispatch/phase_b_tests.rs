@@ -156,8 +156,12 @@ pub(crate) async fn grant(
         context,
         auth.assistant_chat.as_deref(),
         key,
-        connection,
-        &service.user_id,
+        BindingRequest {
+            connection,
+            owner: &service.user_id,
+            method,
+            path: Some(&CanonicalPath::from_mcp_built(path).unwrap()),
+        },
     )
     .await
     .unwrap();

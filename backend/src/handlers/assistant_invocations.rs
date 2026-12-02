@@ -274,6 +274,7 @@ pub async fn create(
                 Some(super::assistant_nyxagent::SERVER_TURN_POLICY),
                 permit,
                 crate::services::assistant_nyxagent_runtime::Events {
+                    inflight: None,
                     checkpoint: None,
                     sender,
                     cursor: 0,

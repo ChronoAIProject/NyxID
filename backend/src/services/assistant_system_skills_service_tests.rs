@@ -2378,6 +2378,7 @@ async fn flag_lookup_failure_preserves_runtime_availability_without_guidance() {
     assert!(guidance_flags(db, &f.owner, false).await.is_err());
     let (sender, _) = tokio::sync::broadcast::channel(32);
     let mut events = runtime::Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -2457,6 +2458,7 @@ async fn malformed_platform_configuration_fails_runtime_preparation_before_egres
     .unwrap();
     let (sender, _) = tokio::sync::broadcast::channel(32);
     let mut events = runtime::Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
