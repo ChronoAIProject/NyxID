@@ -570,6 +570,10 @@ async fn load_prepared_hmac_keyset(
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--invoice-pdf-worker") {
+        services::billing::invoice_pdf::worker();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--attachment-worker") {
         services::attachment_extraction::worker();
         return;

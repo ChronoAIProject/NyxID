@@ -2341,6 +2341,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/bill", get(handlers::billing::get_bill))
         .route("/invoices", get(handlers::billing::list_invoices))
+        .route(
+            "/invoices/{invoice_id}/pdf",
+            get(handlers::billing::invoice_pdf),
+        )
         .route("/benefits", get(handlers::billing_benefits::get))
         .route("/grants", get(handlers::billing_credits::user_list_grants))
         .route(

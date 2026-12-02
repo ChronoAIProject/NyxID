@@ -2373,3 +2373,75 @@ tokio::task_local! {
     pub(crate) static TEST_USAGE_SNAPSHOT_EXPIRED: bool;
     pub(crate) static TEST_USAGE_READ_PAUSE: std::cell::RefCell<Option<(std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>)>>;
 }
+
+#[utoipa::path(get,path="/api/v1/billing/invoices/{invoice_id}/pdf",tag="Billing",params(("invoice_id"=String,Path),("owner_id"=Option<String>,Query)),responses((status=200,description="Invoice PDF with eligible SGD summary",content_type="application/pdf")),security(("bearer_auth"=[])))]
+pub async fn invoice_pdf(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(invoice_id): Path<String>,
+    Query(query): Query<BillQuery>,
+) -> AppResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let actor = auth.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
+    let lago = state
+        .billing
+        .lago_client()
+        .ok_or_else(|| AppError::BillingNotConfigured("Lago unavailable".into()))?;
+    let raw = lago
+        .invoice_detail(&invoice_id)
+        .await?
+        .filter(|i| {
+            i.pointer("/customer/external_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(owner.owner_id.as_str())
+                && i["lago_id"].as_str() == Some(invoice_id.as_str())
+        })
+        .ok_or_else(|| AppError::NotFound("Invoice not found".into()))?;
+    let projected = crate::services::billing::bill::project_invoices(
+        &serde_json::json!({"invoices":[raw],"meta":{"total_count":1}}),
+        &owner.owner_id,
+    )?;
+    let snapshot = if let Some(invoice) = projected.invoices.first() {
+        crate::services::billing::invoice_fx::snapshot(
+            &state.db,
+            &owner.owner_id,
+            invoice,
+            &state.config,
+        )
+        .await?
+    } else {
+        None
+    };
+    let url = lago
+        .invoice_download_url(&invoice_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::BillingProviderUnavailable("Invoice PDF is still being generated".into())
+        })?;
+    let bytes = crate::services::billing::invoice_pdf::fetch(&url, &state.config).await?;
+    let bytes = if let Some(snapshot) = snapshot {
+        crate::services::billing::invoice_pdf::render(bytes, snapshot).await?
+    } else {
+        bytes
+    };
+    let mut response = bytes.into_response();
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/pdf"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        axum::http::HeaderValue::from_static("attachment; filename=invoice.pdf"),
+    );
+    Ok(response)
+}

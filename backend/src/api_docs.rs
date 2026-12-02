@@ -182,6 +182,7 @@
         crate::handlers::billing_funding_links::resume,
         crate::handlers::billing_funding_links::disconnect,
         crate::handlers::billing::list_topups,
+        crate::handlers::billing::invoice_pdf,
         crate::handlers::billing::download_invoice,
         crate::handlers::billing::get_bill,
         crate::handlers::billing::list_invoices,

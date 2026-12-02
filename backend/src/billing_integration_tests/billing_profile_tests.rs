@@ -334,6 +334,82 @@ async fn profile_pending_payment_webhook_credits_once() {
 }
 
 #[tokio::test]
+async fn profile_and_pdf_require_org_admin_and_pdf_hides_foreign_invoice() {
+    use crate::models::org_membership::{COLLECTION_NAME as MEMBERSHIPS, OrgMembership, OrgRole};
+    let db = crate::test_utils::connect_transaction_test_database("b2608acl").await;
+    let admin = insert_owner(&db).await;
+    let member = insert_owner(&db).await;
+    let org = insert_owner(&db).await;
+    db.collection::<User>(USERS)
+        .update_one(doc! {"_id":&org}, doc! {"$set":{"user_type":"org"}})
+        .await
+        .unwrap();
+    for (user, role) in [(&admin, OrgRole::Admin), (&member, OrgRole::Member)] {
+        db.collection::<OrgMembership>(MEMBERSHIPS)
+            .insert_one(crate::test_utils::test_membership(&org, user, role, None))
+            .await
+            .unwrap();
+    }
+    let state = billing_route_state(db.clone(), Arc::new(FakeLago::default()), 0);
+    let query = || {
+        Query(ProvisionWalletRequest {
+            owner_id: Some(org.clone()),
+        })
+    };
+    assert!(
+        billing::get_profile(
+            State(state.clone()),
+            crate::test_utils::test_auth_user(&admin),
+            query()
+        )
+        .await
+        .is_ok()
+    );
+    assert!(matches!(
+        billing::get_profile(
+            State(state.clone()),
+            crate::test_utils::test_auth_user(&member),
+            query()
+        )
+        .await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert!(matches!(
+        billing::put_profile(
+            State(state.clone()),
+            crate::test_utils::test_auth_user(&member),
+            query(),
+            Json(company())
+        )
+        .await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert!(matches!(
+        billing::invoice_pdf(
+            State(state.clone()),
+            crate::test_utils::test_auth_user(&member),
+            axum::extract::Path("foreign".into()),
+            Query(billing::BillQuery {
+                owner_id: Some(org),
+                ..Default::default()
+            })
+        )
+        .await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert!(matches!(
+        billing::invoice_pdf(
+            State(state.clone()),
+            crate::test_utils::test_auth_user(&admin),
+            axum::extract::Path("foreign".into()),
+            Query(billing::BillQuery::default())
+        )
+        .await,
+        Err(AppError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
 async fn profile_slow_sync_cannot_certify_new_edit_and_retry_restores_owner_name() {
     let db = crate::test_utils::connect_transaction_test_database("b2608cas").await;
     let owner = insert_owner(&db).await;

@@ -4,9 +4,10 @@ use crate::{
         billing_fx::*,
         credits::{Credits, SCALE},
     },
-    services::billing::{bill, invoice_fx},
+    services::billing::{bill, invoice_fx, invoice_pdf},
 };
 use bson::Document;
+use lopdf::{Document as Pdf, Object, Stream, dictionary};
 fn invoice(owner: &str) -> bill::UsageInvoice {
     bill::project_invoices(&serde_json::json!({"invoices":[{"lago_id":"invoice-2608","number":"INV-2608","issuing_date":"2026-11-01","currency":"USD","payment_status":"succeeded","invoice_type":"subscription","status":"finalized","customer":{"external_id":owner},"sub_total_excluding_taxes_amount_cents":1000,"taxes_amount_cents":90,"sub_total_including_taxes_amount_cents":1090,"prepaid_credit_amount_cents":1000,"total_due_amount_cents":0,"applied_taxes":[{"tax_code":"sg_gst_9","tax_name":"GST","tax_rate":"9","amount_cents":90}]}],"meta":{"total_count":1}}),owner).unwrap().invoices.remove(0)
 }
@@ -25,6 +26,20 @@ fn rate() -> BillingFxRate {
         created_at: chrono::DateTime::parse_from_rfc3339("2026-11-02T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc),
+    }
+}
+fn snapshot() -> BillingInvoiceFxSnapshot {
+    let i = invoice("owner");
+    BillingInvoiceFxSnapshot {
+        id: Uuid::new_v4().to_string(),
+        lago_invoice_id: i.id.clone(),
+        owner_id: "owner".into(),
+        invoice_number: i.number.clone(),
+        issuing_date: i.issuing_date.clone(),
+        applied_sg_tax_codes: vec!["sg_gst_9".into()],
+        current: invoice_fx::derive(&i, &rate()).unwrap(),
+        history: vec![],
+        revision: 1,
     }
 }
 #[test]
@@ -170,6 +185,99 @@ async fn fx_snapshot_cutoff_backfill_stability_and_explicit_history() {
         .unwrap();
     assert_eq!(again.current.sgd, first.current.sgd);
 }
+fn pdf(object_stream: bool) -> Vec<u8> {
+    let mut doc = Pdf::with_version(if object_stream { "1.5" } else { "1.4" });
+    let pages = doc.new_object_id();
+    let font =
+        doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica"});
+    let content = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 12 Tf 50 750 Td (Original invoice preserved) Tj ET".to_vec(),
+    ));
+    let page=doc.add_object(dictionary!{"Type"=>"Page","Parent"=>pages,"MediaBox"=>vec![0.into(),0.into(),595.into(),842.into()],"Resources"=>dictionary!{"Font"=>dictionary!{"F1"=>font}},"Contents"=>content});
+    doc.objects.insert(
+        pages,
+        dictionary! {"Type"=>"Pages","Kids"=>vec![Object::Reference(page)],"Count"=>1}.into(),
+    );
+    let root = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    doc.trailer.set("Root", root);
+    let mut bytes = vec![];
+    if object_stream {
+        doc.save_with_options(
+            &mut bytes,
+            lopdf::SaveOptions {
+                use_object_streams: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    } else {
+        doc.save_to(&mut bytes).unwrap();
+    }
+    bytes
+}
+#[test]
+fn pdf_incremental_preserves_prefix_classic_and_object_streams_and_text() {
+    for modern in [false, true] {
+        let original = pdf(modern);
+        let out = invoice_pdf::append(original.clone(), &snapshot()).unwrap();
+        assert!(out.starts_with(&original));
+        let loaded = Pdf::load_mem(&out).unwrap();
+        assert_eq!(loaded.get_pages().len(), 2);
+        let text = loaded.extract_text(&[1, 2]).unwrap();
+        assert!(text.contains("Original invoice preserved"));
+        assert!(text.contains("SGD Equivalent Summary"));
+        assert!(text.contains("13.45"));
+        assert!(text.contains("Amount due: USD 0 | SGD 0.00"));
+        assert!(!text.contains("Buyer"));
+    }
+}
+#[tokio::test]
+async fn pdf_fetch_exact_origin_no_redirect_magic_and_bound() {
+    let redirect = Arc::new(AtomicUsize::new(0));
+    let seen = redirect.clone();
+    let router = Router::new()
+        .route("/ok", get(|| async { pdf(false) }))
+        .route(
+            "/redirect",
+            get(|| async { axum::response::Redirect::temporary("/forbidden") }),
+        )
+        .route(
+            "/forbidden",
+            get(move || {
+                let x = seen.clone();
+                async move {
+                    x.fetch_add(1, Ordering::SeqCst);
+                    pdf(false)
+                }
+            }),
+        )
+        .route("/bad", get(|| async { "not a PDF" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut c = test_app_config();
+    c.lago_api_url = Some(format!("http://{addr}/api/v1"));
+    assert!(
+        invoice_pdf::fetch(&format!("http://{addr}/ok"), &c)
+            .await
+            .is_ok()
+    );
+    assert!(
+        invoice_pdf::fetch(&format!("http://{addr}/redirect"), &c)
+            .await
+            .is_err()
+    );
+    assert_eq!(redirect.load(Ordering::SeqCst), 0);
+    assert!(
+        invoice_pdf::fetch(&format!("http://{addr}/bad"), &c)
+            .await
+            .is_err()
+    );
+    assert!(invoice_pdf::allowed_url("http://evil.example/a.pdf", &c).is_err());
+    task.abort();
+}
+
 #[tokio::test]
 async fn fx_audited_supersede_rederive_preserves_history_and_original_lazy_policy() {
     let db = crate::test_utils::connect_transaction_test_database("b2608corr").await;
@@ -255,5 +363,20 @@ async fn fx_audited_supersede_rederive_preserves_history_and_original_lazy_polic
             .await
             .unwrap(),
         1
+    );
+}
+
+#[tokio::test]
+async fn pdf_worker_protocol_preserves_original_and_bounds_parse_failure() {
+    let original = pdf(true);
+    let rendered = invoice_pdf::render(original.clone(), snapshot())
+        .await
+        .unwrap();
+    assert!(rendered.starts_with(&original));
+    assert_eq!(Pdf::load_mem(&rendered).unwrap().get_pages().len(), 2);
+    assert!(
+        invoice_pdf::render(b"%PDF-broken".to_vec(), snapshot())
+            .await
+            .is_err()
     );
 }
