@@ -1044,7 +1044,7 @@ export default function NyxHomePage() {
         <div className="close-art" aria-hidden="true">
           <canvas data-nyx="/landing/nyx/art/moreau-nyx.jpg" />
         </div>{" "}
-        <div className="wrap close-in" data-close="">
+        <div className="wrap close-in">
           {" "}
           <p className="big" id="closing-title" data-split="" data-hud-align="">
             {t("Give NyxBot ")}

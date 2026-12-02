@@ -320,11 +320,14 @@ export function startNyxHome(page) {
     let y = st ? st.start : target.getBoundingClientRect().top + scrollY;
     /* position bars: a section can name the element its bar points at (data-hud-align). The closing section's
        headline sits at the bottom of a full screen, so landing on the section's top left the words well below the
-       "06 Start" bar. Instead, land with that element's middle level with the bar that was clicked. */
+       "06 Start" bar. Instead, land with that element's middle level with the bar that was clicked, but stop short
+       of the footer: its divider line (the top border of .public-footer-grid) stays LINE_GAP px below the screen, so
+       the landing view ends in the painting and not on a stray line. */
     const align = a.closest('[data-hud]') && $('[data-hud-align]', target);
     if (align) {
       const bar = ($('i', a) || a).getBoundingClientRect(), box = align.getBoundingClientRect();
-      const max = document.documentElement.scrollHeight - innerHeight;
+      const line = $('.public-footer-grid'), LINE_GAP = 2;
+      const max = Math.min(document.documentElement.scrollHeight - innerHeight, line ? line.getBoundingClientRect().top + scrollY - innerHeight - LINE_GAP : Infinity);
       y = clamp(box.top + box.height / 2 + scrollY - (bar.top + bar.height / 2), 0, max);
     }
     scrollToY(y);
@@ -804,11 +807,14 @@ void main(){
   }, { passive: true });
 
   /* ---------- 8. closing line ---------- */
+  /* it plays once, when the headline's top is 88% down the screen: the moment its first line comes into view.
+     (It watched the top of the words' block before; on a phone that block also holds the painting's height above
+     the headline, so the lines had finished rising while the headline was still 300px below the screen.) */
   if (hasGsap && !reduce) {
-    const when = { trigger: $('[data-close]'), start: 'top 62%', once: true };
+    const when = { trigger: $('.big'), start: 'top 88%', once: true };
     if (Split) {
       SplitText.create($('.big'), { type: 'lines', mask: 'lines', linesClass: 'ln', autoSplit: true,
-        onSplit: (self) => gsap.from(self.lines, { yPercent: 108, duration: 1.1, ease: 'power4.out', stagger: 0.12, scrollTrigger: when }) });
+        onSplit: (self) => gsap.from(self.lines, { yPercent: 108, duration: 1.1, ease: 'power4.out', stagger: 0.07, scrollTrigger: when }) });
     } else {
       gsap.from($('.big'), { y: 30, opacity: 0, duration: 1, ease: 'power4.out', scrollTrigger: when });
     }
@@ -1306,14 +1312,21 @@ void main(){
       painter.load();
       setReveal(want);
     }
-    function paintReveal() {
+    /* each frame the reveal closes part of its gap to the scroll position. The part follows the time since the last
+       frame (about 17% of the gap per 60Hz frame, 9% per 120Hz frame), so it eases the same on every screen.
+       revealAt is the last frame's time, 0 while the reveal is at rest; a pause longer than 100ms counts as 100ms. */
+    let revealAt = 0;
+    function paintReveal(now) {
       revealRaf = 0;
-      if (!ready) return;
+      if (!ready) { revealAt = 0; return; }
+      const dt = revealAt ? Math.min(100, now - revealAt) : 1000 / 60;
+      revealAt = now;
       const d = target - want;
-      want = Math.abs(d) < 0.002 ? target : want + d * 0.16;
+      want = Math.abs(d) < 0.002 ? target : want + d * (1 - Math.exp(-dt / 90));
       setReveal(want);
       painter.reveal();
       if (want !== target) revealRaf = requestAnimationFrame(paintReveal);
+      else revealAt = 0;
     }
     const reveal = (e) => { target = Math.min(END, Math.max(0, e)); if (!revealRaf) revealRaf = requestAnimationFrame(paintReveal); wake(); };
     /* the drift: while the section is on screen (and the tab is in front, and something of the picture is showing),
