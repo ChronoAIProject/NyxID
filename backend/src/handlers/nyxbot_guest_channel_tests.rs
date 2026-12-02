@@ -298,6 +298,25 @@ async fn connection(
     (catalog.id, id)
 }
 
+// Poll the HTTP request separately from the large channel fixture, as the
+// server does. Aborting the fixture's request still cancels its handler.
+async fn channel_response(
+    state: &AppState,
+    agent_key: &str,
+    body: &Value,
+    idempotency: &str,
+) -> Response {
+    let state = state.clone();
+    let agent_key = agent_key.to_owned();
+    let body = body.clone();
+    let idempotency = idempotency.to_owned();
+    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        respond(&state, &agent_key, &body, &idempotency).await
+    }))
+    .await
+    .expect("channel request task failed")
+}
+
 async fn channel_model_turns(
     platform: &'static str,
     transport: &str,
@@ -900,7 +919,7 @@ async fn channel_model_turns_for(
                         .remove("telegram_input");
                 }
                 if matches!(scenario, Scenario::RecoveredQueue) {
-                    let mut request = Box::pin(respond(state, gateway_key, &body, &id));
+                    let mut request = Box::pin(channel_response(state, gateway_key, &body, &id));
                     let pending = async {
                         loop {
                             if let Some(row)=state.db.collection::<bson::Document>(EVENTS).find_one(doc!{"channel_id":&channel.id,"event_id":&id,"status":"queued","guest_setup_payload":{"$exists":true}}).await.unwrap() {break row;}
@@ -958,7 +977,7 @@ async fn channel_model_turns_for(
                     );
                     delivered
                 } else {
-                    let response = respond(state, gateway_key, &body, &id).await;
+                    let response = channel_response(state, gateway_key, &body, &id).await;
                     assert_eq!(
                         response.status(),
                         StatusCode::OK,
