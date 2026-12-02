@@ -1760,7 +1760,9 @@ async fn cancelled_machine_cleanup_preserves_main_and_fences_replacements() {
             // This helper is reachable only after the explicit Stop writer.
             f.state
                 .db
-                .collection::<bson::Document>(super::assistant_nyxagent::CONVERSATIONS)
+                .collection::<bson::Document>(
+                    crate::models::assistant_conversation::COLLECTION_NAME,
+                )
                 .update_one(
                     doc! {"_id": &row.id, "active_turn.turn_id": &turn},
                     doc! {"$set": {"active_turn.stop_requested": true}},

@@ -2154,6 +2154,7 @@ async fn turn_commands(name: &str, flag: bool, eligible: bool) -> Vec<(String, S
     let (sender, _) = tokio::sync::broadcast::channel(32);
     let mut events = crate::services::assistant_nyxagent_runtime::Events {
         checkpoint: None,
+        inflight: None,
         sender,
         cursor: 0,
         reset_notified: false,

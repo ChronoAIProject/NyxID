@@ -188,6 +188,7 @@ async fn bound(h: &Harness, recovery: bool) -> Bound {
             chrono::Utc::now() + chrono::Duration::seconds(30),
             None,
             None,
+            None,
         )
         .await
         .unwrap();

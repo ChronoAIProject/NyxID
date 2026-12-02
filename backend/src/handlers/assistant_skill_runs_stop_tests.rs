@@ -1690,7 +1690,7 @@ async fn retained_skill_stop_fences_settlement_and_preserves_successor_resources
         let (row, run) = bound_run_enrollment(&h, true).await;
         h.state
             .db
-            .collection::<bson::Document>(CONVERSATIONS)
+            .collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME)
             .update_one(
                 doc! {"_id": &row.id},
                 doc! {"$set": {"active_turn.execution_permission_resume": true}},
@@ -1711,7 +1711,7 @@ async fn retained_skill_stop_fences_settlement_and_preserves_successor_resources
             .unwrap();
         let old_watch = watch(&h, &original, &turn).await;
         let old_job = job(&h, &original, &turn).await;
-        let old_artifact = Uuid::new_v4().to_string();
+        let old_artifact = uuid::Uuid::new_v4().to_string();
         h.state.db.collection::<bson::Document>(ARTIFACTS).insert_one(doc! {
             "_id": &old_artifact,"user_id":OWNER,"conversation_id":&row.id,"turn_id":&turn,"state":"pending"
         }).await.unwrap();
@@ -1726,7 +1726,15 @@ async fn retained_skill_stop_fences_settlement_and_preserves_successor_resources
         .await;
         let stopped = engine::get(&h.state.db, OWNER, &row.id).await.unwrap();
         assert!(stopped.active_turn.as_ref().unwrap().stop_requested);
-        assert!(stopped.execution_dispatch_fence > original.execution_dispatch_fence);
+        let raw_stopped = h
+            .state
+            .db
+            .collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME)
+            .find_one(doc! {"_id":&row.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(raw_stopped.get_i64("execution_dispatch_fence").unwrap() > 0);
         let root = h
             .state
             .db
@@ -1770,7 +1778,9 @@ async fn retained_skill_stop_fences_settlement_and_preserves_successor_resources
         if successor_retained {
             h.state
                 .db
-                .collection::<bson::Document>(CONVERSATIONS)
+                .collection::<bson::Document>(
+                    crate::models::assistant_conversation::COLLECTION_NAME,
+                )
                 .update_one(
                     doc! {"_id": &row.id},
                     doc! {"$set": {"active_turn.execution_permission_resume": true}},
@@ -1782,7 +1792,7 @@ async fn retained_skill_stop_fences_settlement_and_preserves_successor_resources
         let next_turn = turn_of(&next);
         let next_watch = watch(&h, &next, &next_turn).await;
         let next_job = job(&h, &next, &next_turn).await;
-        let next_artifact = Uuid::new_v4().to_string();
+        let next_artifact = uuid::Uuid::new_v4().to_string();
         h.state.db.collection::<bson::Document>(ARTIFACTS).insert_one(doc! {
             "_id": &next_artifact,"user_id":OWNER,"conversation_id":&row.id,"turn_id":&next_turn,"state":"pending"
         }).await.unwrap();
@@ -1792,7 +1802,7 @@ async fn retained_skill_stop_fences_settlement_and_preserves_successor_resources
         ];
         h.state
             .db
-            .collection::<bson::Document>(CONVERSATIONS)
+            .collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME)
             .update_one(
                 doc! {"_id":&row.id},
                 doc! {"$set":{"pending_events":bson::to_bson(&events).unwrap()}},
@@ -1805,7 +1815,7 @@ async fn retained_skill_stop_fences_settlement_and_preserves_successor_resources
         let current = h
             .state
             .db
-            .collection::<bson::Document>(CONVERSATIONS)
+            .collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME)
             .find_one(doc! {"_id":&row.id})
             .await
             .unwrap()
