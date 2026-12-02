@@ -1046,7 +1046,7 @@ export default function NyxHomePage() {
         </div>{" "}
         <div className="wrap close-in" data-close="">
           {" "}
-          <p className="big" id="closing-title" data-split="">
+          <p className="big" id="closing-title" data-split="" data-hud-align="">
             {t("Give NyxBot ")}
             <em>{t("one task")}</em>
             {t(" today.")}

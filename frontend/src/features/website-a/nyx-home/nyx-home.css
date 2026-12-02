@@ -366,7 +366,16 @@ html.lenis,html.lenis body{height:auto}
 
 /* desktop: the box also starts at the very top of the section (--art-top is the lead-in's height), so the picture can
    carry on upward and blend into the section above */
-@media (min-width:901px){.nyx-home .close{--art-top:var(--fade)}}
+/* desktop: the picture fades on into the footer (--art-extra, a plain px value: the script reads it as a number).
+   The section reaches that far down behind the footer's top (padding), and pulls the footer back up over it by the
+   same amount (negative margin), so the footer does not move. The footer's top is see-through for that stretch, so
+   her last dots and this section's floor show through it, under the footer's divider line; the footer's logo and
+   links start lower than that, so nothing is drawn behind them. The script keeps her size and place as they were
+   (it leaves --art-extra out of both) and uses the stretch only for her bottom fade. */
+@media (min-width:901px){
+  .nyx-home .close{--art-top:var(--fade);--art-extra:56px;padding-bottom:var(--art-extra);margin-bottom:calc(-1 * var(--art-extra))}
+  .nyx-home .public-footer{background:linear-gradient(to bottom,transparent 0,var(--site-footer) 56px)}
+}
 .nyx-home .close-art{position:absolute;left:0;right:0;top:calc(var(--fade) - var(--art-top,0px));bottom:calc(var(--foot-space) - var(--art-extra,0px));pointer-events:none;
   /* faded at the top as well as the bottom: the larger painting and its halo reach past the box, and a hard cut there would show as a line */
   -webkit-mask-image:linear-gradient(transparent 0,#000 9%,#000 94%,transparent 100%);mask-image:linear-gradient(transparent 0,#000 9%,#000 94%,transparent 100%)}
@@ -376,7 +385,9 @@ html.lenis,html.lenis body{height:auto}
    its end. The fade runs over exactly those two stretches (--top-fade): nothing at the section's very top, everything
    at the line where the top of the screen sits at the end of the page. So while you scroll in, the picture rises out
    of the section above over a long soft edge, and at the end of the page it is whole right up to the top of the screen. */
-@media (min-width:901px){.nyx-home .close-art{--top-fade:calc(var(--art-top,0px) + var(--art-extra,0px));
+/* (desktop: the box ends at the section's own bottom, which already includes the stretch behind the footer; the top
+   fade stays the lead-in's height alone, as it was before that stretch was added) */
+@media (min-width:901px){.nyx-home .close-art{bottom:var(--foot-space);--top-fade:var(--art-top,0px);
   -webkit-mask-image:linear-gradient(to bottom,transparent 0,rgb(0 0 0 / .1) calc(var(--top-fade)*.25),rgb(0 0 0 / .5) calc(var(--top-fade)*.5),rgb(0 0 0 / .9) calc(var(--top-fade)*.75),#000 var(--top-fade),#000 calc(100% - 64px),transparent 100%);
   mask-image:linear-gradient(to bottom,transparent 0,rgb(0 0 0 / .1) calc(var(--top-fade)*.25),rgb(0 0 0 / .5) calc(var(--top-fade)*.5),rgb(0 0 0 / .9) calc(var(--top-fade)*.75),#000 var(--top-fade),#000 calc(100% - 64px),transparent 100%)}}
 /* the halo: a soft band of the painting's own edge colour behind the canvas, clear in the oval's middle, strongest just

@@ -317,7 +317,17 @@ export function startNyxHome(page) {
     if (!target) return;
     e.preventDefault();
     const st = hasGsap && ScrollTrigger.getAll().find((s) => s.trigger === target && s.pin);
-    scrollToY(st ? st.start : target.getBoundingClientRect().top + scrollY);
+    let y = st ? st.start : target.getBoundingClientRect().top + scrollY;
+    /* position bars: a section can name the element its bar points at (data-hud-align). The closing section's
+       headline sits at the bottom of a full screen, so landing on the section's top left the words well below the
+       "06 Start" bar. Instead, land with that element's middle level with the bar that was clicked. */
+    const align = a.closest('[data-hud]') && $('[data-hud-align]', target);
+    if (align) {
+      const bar = ($('i', a) || a).getBoundingClientRect(), box = align.getBoundingClientRect();
+      const max = document.documentElement.scrollHeight - innerHeight;
+      y = clamp(box.top + box.height / 2 + scrollY - (bar.top + bar.height / 2), 0, max);
+    }
+    scrollToY(y);
   }));
 
   /* ---------- 1. hero: the chrome N, the falling requests, the done ---------- */
@@ -1016,7 +1026,13 @@ void main(){
          blends out. (The top works the same way, upward into the lead-in above the picture; see .close-art.) */
       /* (the night ground's fade is more than twice as wide as the dots' and carries on behind the start of the words:
          it is only a faint tint, and the longer it takes to go, the less there is a place where the page seems to split) */
-      for (const [k, val] of [['--fs', fillEnd - BLEND * 1.1], ['--fw', BLEND * 2], ['--bs', topX + Hg - 84], ['--be', H - 2]]) {
+      /* the bottom fade starts at her feet and ends at H: on a desktop that is --art-extra below the footer's
+         divider line, behind the footer's see-through top (see .close in the stylesheet), so she dissolves into the
+         footer with no plain strip before it. FEET is where her toes are, as a share of the oval's height (measured
+         on the drawn picture). The fade always keeps at least MIN_FADE px to happen in. */
+      const FEET = 0.86, MIN_FADE = 48;
+      const feetY = (oy + dh * FEET) * CELL;
+      for (const [k, val] of [['--fs', fillEnd - BLEND * 1.1], ['--fw', BLEND * 2], ['--bs', Math.min(feetY, H - MIN_FADE)], ['--be', H]]) {
         if (wideArt) artBox.style.setProperty(k, `${val.toFixed(1)}px`); else artBox.style.removeProperty(k);
       }
       const n = cols * rows;
