@@ -104,6 +104,7 @@ pub async fn user_approval_mode(
 
 /// Notification delivery never authorizes an otherwise gated effect. The
 /// unset preference allows reads and requires approval for writes/destruction.
+#[cfg(test)]
 pub async fn user_requires_approval(
     db: &Database,
     user_id: &str,
@@ -138,6 +139,8 @@ pub async fn user_requires_approval(
 /// the owner has not configured one.
 #[derive(Debug, Clone)]
 pub struct ApprovalResolution {
+    /// The selected global mode when no service rule applied.
+    pub global_mode: Option<approval_policy::GlobalApprovalMode>,
     pub fresh_decision: bool,
     pub org_config: Option<Box<ServiceApprovalConfig>>,
     pub connection_id: Option<String>,
@@ -248,6 +251,7 @@ async fn resolve_policy(
             },
         );
         return Ok(ApprovalResolution {
+            global_mode: None,
             fresh_decision: false,
             required: decision.effect == ApprovalEffect::RequireApproval,
             mode: decision.mode,
@@ -269,6 +273,7 @@ async fn resolve_policy(
     let actor_decision = actor_config
         .as_ref()
         .and_then(|cfg| approval_policy::evaluate(cfg, descriptor, api_key_id));
+    let mut global_mode = None;
     let (required, mode, effect, grant_scope) = if let Some(decision) = actor_decision {
         (
             decision.effect == ApprovalEffect::RequireApproval,
@@ -285,7 +290,9 @@ async fn resolve_policy(
         let required = if suppress_global_fallback {
             false
         } else {
-            user_requires_approval(db, actor_user_id, &descriptor.verb).await?
+            let mode = user_approval_mode(db, actor_user_id).await?;
+            global_mode = Some(mode);
+            mode.requires(&descriptor.verb)
         };
         (
             required,
@@ -300,6 +307,7 @@ async fn resolve_policy(
     };
 
     Ok(ApprovalResolution {
+        global_mode,
         fresh_decision: actor_config.as_ref().is_some_and(|cfg| {
             approval_policy::key_requires_fresh_decision(cfg, descriptor, api_key_id)
         }),

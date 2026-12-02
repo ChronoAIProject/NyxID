@@ -182,6 +182,7 @@ impl BillingService {
             .lago
             .as_deref()
             .ok_or_else(|| unavailable("billing provider is not configured"))?;
+        super::purchases::ensure_usage_period(&self.db, lago, &wallet).await?;
         let subscription = lago
             .runtime_subscription(wallet.lago_subscription_id.as_deref().unwrap())
             .await

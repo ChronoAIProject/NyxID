@@ -9,7 +9,7 @@ use wiremock::{
 const SIDE: &str = "/events/opaque-native-ref/side-messages";
 const REPLIES: &str = "/events/opaque-native-ref/replies";
 
-async fn register_gateway(state: &AppState, base: String) {
+pub(super) async fn register_gateway(state: &AppState, base: String) {
     let mut service = crate::models::downstream_service::test_helpers::dummy_service();
     service.id = Uuid::new_v4().to_string();
     service.slug = GATEWAY_SLUG.into();
@@ -434,7 +434,18 @@ async fn side_messages_before_primary(failed: bool) {
         Box::pin(setup_with_engine(db, Value::Null, Some(upstream))).await;
     let (channel, key) = native_channel(&state).await;
     let gateway = MockServer::start().await;
+    relay_responses::clear_capabilities(&gateway.uri());
     register_gateway(&state, gateway.uri()).await;
+    Mock::given(method("GET"))
+        .and(path("/channel-capabilities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "source_features":["accepted_answer_delivery_receipts_v1"]
+        })))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+    crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+    crate::services::security_readiness_service::observe_test_admission_readiness(&state.db).await;
     Mock::given(method("GET"))
         .and(path(SIDE))
         .respond_with(capability(true))
@@ -517,8 +528,23 @@ async fn side_messages_before_primary(failed: bool) {
     let checking = crate::services::assistant_checking_notice::TEXT;
     gateway.verify().await;
     let requests = gateway.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 10);
-    assert!(requests.iter().all(|request| request.url.path() == SIDE));
+    assert_eq!(requests.len(), 11);
+    assert_eq!(requests[0].url.path(), "/channel-capabilities");
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|request| request.url.path() == SIDE)
+    );
+    let source = state
+        .db
+        .collection::<bson::Document>(EVENTS)
+        .find_one(doc! {"_id":&event.id})
+        .await
+        .unwrap()
+        .unwrap();
+    let answer = source.get_document("accepted_answer").unwrap();
+    assert!(!answer.contains_key("started"));
+    assert!(!answer.contains_key("result"));
     {
         let state = effects.lock().unwrap();
         assert_eq!(state.side_receipts.len(), 3);

@@ -188,6 +188,7 @@ async fn fixture(label: &str) -> Fixture {
     let config = Arc::new(AppConfig {
         billing_enabled: true,
         billing_allocations_enabled: false,
+        billing_stripe_purchases: None,
         lago_api_url: None,
         lago_wallet_transfer_v1: false,
         lago_api_key: None,

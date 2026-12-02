@@ -1781,7 +1781,13 @@ async fn real_shared_agent_settlement_notifies_only_the_requester_from_its_publi
     assert_eq!(listed.items.len(), 1);
     assert_eq!(listed.items[0].preview, result.text);
     assert!(listed.items[0].url.contains(&format!("c={}", group.id)));
-    assert_eq!(feed::summary(db, &f.admin).await.unwrap().unread_count, 0);
+    assert_eq!(
+        feed::summary(db, &f.admin, false)
+            .await
+            .unwrap()
+            .unread_count,
+        0
+    );
     assert!(
         svc::assistant_nyxagent::finish_turn(
             db,

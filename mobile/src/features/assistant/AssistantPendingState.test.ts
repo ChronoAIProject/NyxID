@@ -431,7 +431,10 @@ test("real hook fences duplicate, expired, offline, account and thread approval 
   network({ isConnected: true });
   await h.settle();
   const promise = h.value().decideApproval(approval.id, true);
-  await h.value().decideApproval(approval.id, true);
+  await assert.rejects(
+    h.value().decideApproval(approval.id, true),
+    /Please wait/,
+  );
   assert.equal(calls, 1);
   h.value().openConversation(B);
   await h.settle();

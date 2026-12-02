@@ -401,6 +401,9 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "assistant_notification_push_sources" => {
             Some(("account", "assistant_notification_push_sources"))
         }
+        "assistant_guest_approval_notifications" => {
+            Some(("assistant", "assistant_guest_approval_notifications"))
+        }
         "assistant_notifications" => Some(("assistant", "assistant_notifications")),
         "assistant_onboarding" => Some(("assistant", "assistant_onboarding")),
         "assistant_resources" => Some(("assistant", "assistant_resources")),
@@ -807,7 +810,9 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
         "assistant_messages" => &["user_id", "conversation_id", "role", "text", "created_at"],
         "assistant_notification_push_budgets" => &["reservations.at"],
         "assistant_notification_push_sources" => &["user_id", "sent_at"],
-        "assistant_notifications" => &["user_id", "kind", "created_at", "updated_at", "expires_at"],
+        "assistant_notifications" | "assistant_guest_approval_notifications" => {
+            &["user_id", "kind", "created_at", "updated_at", "expires_at"]
+        }
         "assistant_onboarding" => &[
             "intro_version",
             "outcome",

@@ -272,6 +272,8 @@ pub(super) const GENERIC_CREATION_REPLAY_HOURS: i64 = 23;
 // Admission-only selector from the human recovery gateway; never forwarded.
 // It narrows ordinary admission to an existing submission and grants no authority.
 pub(super) const RECOVERY_SUBMISSION_HEADER: &str = "x-nyxid-cma-recovery-submission";
+const CREATE_ATTEMPT_HEADER: &str = "cma-create-attempt";
+const CREATE_ATTEMPT_NOT_ADMITTED: &str = "not-admitted-v1";
 pub(super) fn recovery_submission(creation: &AssistantCmaCreation) -> String {
     format!(
         "{}:{}:{}",
@@ -674,6 +676,11 @@ async fn change_creation(
                 return Ok(current);
             }
             let parent = fence_parent(db, &current, tx).await?;
+            if matches!(change, CreationChange::Refused { evidence: RefusalEvidence::ThisAttempt, .. })
+                && parent.operation_id.is_some()
+            {
+                return Err(drift());
+            }
             let mut next = current.clone();
             let mut next_parent = parent.clone();
             apply_creation_change(&mut next, &mut next_parent, change)?;
@@ -1234,10 +1241,27 @@ fn creation_refusal_confirms_no_resource(path: &str, status: u16, value: &Value)
 fn creation_refusal(
     creation: &AssistantCmaCreation,
     status: u16,
-    value: &Value,
+    response_headers: &http::HeaderMap,
+    body: &[u8],
 ) -> Option<CreationChange> {
+    // Covered keys otherwise settle only from CMA's durable outcome lookup.
+    let value = if status == 503 {
+        let mut markers = response_headers.get_all(CREATE_ATTEMPT_HEADER).iter();
+        if markers.next()?.as_bytes() != CREATE_ATTEMPT_NOT_ADMITTED.as_bytes()
+            || markers.next().is_some()
+            || creation.method != "POST"
+        {
+            return None;
+        }
+        crate::unique_json::from_slice(body).ok()?
+    } else {
+        if creation.covered_key.is_some() {
+            return None;
+        }
+        serde_json::from_slice(body).ok()?
+    };
     let path = creation.path.as_str();
-    if creation_refusal_confirms_no_resource(path, status, value) {
+    if creation_refusal_confirms_no_resource(path, status, &value) {
         return Some(CreationChange::NoResource);
     }
     if !creation.creates_sandbox
@@ -1256,6 +1280,7 @@ fn creation_refusal(
     let code = value.get("code")?.as_str()?;
     let sandbox = path == "/api/v1/sandboxes";
     let evidence = match (status, kind, code) {
+        (503, "store-failed", "store_failed") => RefusalEvidence::ThisAttempt,
         (415, "json_content_type_required", "json_content_type_required")
         | (422, "invalid_json", "invalid_json")
             if sandbox =>
@@ -1281,6 +1306,12 @@ fn creation_refusal(
 
 #[async_trait::async_trait]
 impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
+    fn requires_single_attempt(&self) -> bool {
+        self.creation
+            .as_ref()
+            .is_some_and(|row| row.creates_sandbox)
+    }
+
     /// Called after all header/body rewriting, directly before network dispatch.
     async fn before_send(&self, request: &reqwest::Request) -> AppResult<()> {
         self.gateway
@@ -1356,6 +1387,7 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
         }
         let status = response.status();
         let headers = response.headers().clone();
+        let same_destination = response.url() == &self.wire_url;
         let version = response.version();
         let mut response = response;
         let mut bytes = Vec::new();
@@ -1370,65 +1402,56 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
         })
         .await
         .map_err(|_| AppError::Conflict("cma_creation_result_unknown".into()))??;
-        let parsed = serde_json::from_slice::<Value>(&bytes);
-        // Keep dispatched creations uncertain when a successful receipt cannot be decoded.
-        if self.creation.is_some() && status.is_success() && parsed.is_err() {
-            return Err(AppError::Conflict("cma_creation_result_unknown".into()));
-        }
-        if let Ok(value) = parsed {
-            if let Some(creation) = &self.creation {
-                if status.is_success() {
-                    let receipt = receipt_for(&self.operation, &value)?;
-                    let creation = change_creation(
-                        &self.db,
-                        creation,
-                        CreationChange::Receipt(receipt.clone()),
-                    )
-                    .await?;
-                    let observed = match receipt {
-                        CreationReceipt::Lifecycle(operation) => {
-                            record_creation_observation(
-                                &self.db,
-                                &self.gateway,
-                                &self.owner,
-                                &self.target.id,
-                                &operation,
-                                &value,
-                            )
-                            .await
-                        }
-                        CreationReceipt::Sandbox(id) => {
-                            finish_sandbox(&self.db, &self.gateway, &creation, &id).await
-                        }
-                        CreationReceipt::Agent(id) => {
-                            finish_agent(&self.db, &self.gateway, &creation, &id).await
-                        }
-                    };
-                    if let Err(error) = observed
-                        && !observation_unavailable(&error)
-                    {
-                        return Err(error);
+        if let Some(creation) = &self.creation {
+            if status.is_success() {
+                let value = serde_json::from_slice(&bytes)
+                    .map_err(|_| AppError::Conflict("cma_creation_result_unknown".into()))?;
+                let receipt = receipt_for(&self.operation, &value)?;
+                let creation =
+                    change_creation(&self.db, creation, CreationChange::Receipt(receipt.clone()))
+                        .await?;
+                let observed = match receipt {
+                    CreationReceipt::Lifecycle(operation) => {
+                        record_creation_observation(
+                            &self.db,
+                            &self.gateway,
+                            &self.owner,
+                            &self.target.id,
+                            &operation,
+                            &value,
+                        )
+                        .await
                     }
-                // Covered writes settle from the exact CMA outcome. In
-                // particular, a pre-ledger refusal cannot close a covered key.
-                } else if creation.covered_key.is_none()
-                    && let Some(change) = creation_refusal(creation, status.as_u16(), &value)
+                    CreationReceipt::Sandbox(id) => {
+                        finish_sandbox(&self.db, &self.gateway, &creation, &id).await
+                    }
+                    CreationReceipt::Agent(id) => {
+                        finish_agent(&self.db, &self.gateway, &creation, &id).await
+                    }
+                };
+                if let Err(error) = observed
+                    && !observation_unavailable(&error)
                 {
-                    change_creation(&self.db, creation, change).await?;
+                    return Err(error);
                 }
-            } else if status.is_success()
-                && let Some(operation) = self.path.strip_prefix("/api/v1/agent-lifecycle/")
+            } else if (status != http::StatusCode::SERVICE_UNAVAILABLE || same_destination)
+                && let Some(change) = creation_refusal(creation, status.as_u16(), &headers, &bytes)
             {
-                record_creation_observation(
-                    &self.db,
-                    &self.gateway,
-                    &self.owner,
-                    &self.target.id,
-                    operation,
-                    &value,
-                )
-                .await?;
+                change_creation(&self.db, creation, change).await?;
             }
+        } else if status.is_success()
+            && let Some(operation) = self.path.strip_prefix("/api/v1/agent-lifecycle/")
+            && let Ok(value) = serde_json::from_slice(&bytes)
+        {
+            record_creation_observation(
+                &self.db,
+                &self.gateway,
+                &self.owner,
+                &self.target.id,
+                operation,
+                &value,
+            )
+            .await?;
         }
         let mut rebuilt = http::Response::builder()
             .status(status)

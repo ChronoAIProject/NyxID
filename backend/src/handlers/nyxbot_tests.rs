@@ -482,6 +482,7 @@ async fn channel(state: &AppState, transport: &str) -> (NyxbotChannel, String) {
         gateway_native_delivery: None,
         gateway_intake: None,
         gateway_discord_connection: None,
+        gateway_discord_attempt: None,
         gateway_bot_mentions: Default::default(),
         gateway_threads: Default::default(),
         follow_capacity_revision: 0,
@@ -1886,6 +1887,7 @@ async fn inbound_of(
 
 fn admission(channel_id: &str, event_id: &str) -> NyxbotEvent {
     NyxbotEvent {
+        accepted_answer: None,
         dispatch_identity: None,
         trace_request_id: None,
         media: None,
@@ -2041,6 +2043,7 @@ async fn lost_chat_app_messages_are_reported_to_the_agent_once() {
     // Once a message reaches the agent again, the channel is healthy.
     let arrived = inbound(&state, &route_id, "7", "delivered", None, 0).await;
     let admitted = NyxbotEvent {
+        accepted_answer: None,
         dispatch_identity: None,
         trace_request_id: None,
         media: None,
@@ -3675,6 +3678,7 @@ fn telegram_mentions_and_replies_to_the_bot_are_recognised() {
             gateway_native_delivery: None,
             gateway_intake: None,
             gateway_discord_connection: None,
+            gateway_discord_attempt: None,
             gateway_bot_mentions: Default::default(),
             gateway_threads: Default::default(),
             follow_capacity_revision: 0,

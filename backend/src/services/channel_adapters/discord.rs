@@ -469,7 +469,10 @@ impl PlatformAdapter for DiscordAdapter {
                 "Assign an agent in NyxID, then send a DM or @mention the bot in a server channel or thread. Group chats default to mentions; followed threads also need NyxID thread follow enabled. Check Health for Gateway connection or intent/token errors.",
             ],
             fields: &[
-                BOT_TOKEN_FIELD,
+                RegistrationField {
+                    hint: Some(crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_SETUP),
+                    ..BOT_TOKEN_FIELD
+                },
                 RegistrationField {
                     name: "public_key",
                     label: "Public Key",
@@ -914,6 +917,18 @@ mod tests {
                 expected
             );
         }
+        let token_field = adapter
+            .registration()
+            .fields
+            .iter()
+            .find(|field| field.name == "bot_token")
+            .unwrap();
+        assert!(
+            token_field
+                .hint
+                .unwrap()
+                .contains("Privileged Gateway Intents")
+        );
         let instructions = adapter.registration().setup_instructions.join(" ");
         for required in [
             "optional and only needed for slash commands/components",
