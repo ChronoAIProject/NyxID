@@ -1,4 +1,5 @@
-import { Link, Outlet, useRouterState, useSearch } from "@tanstack/react-router";
+import { useEffect } from "react";
+import { Link, Outlet, useRouter, useRouterState, useSearch } from "@tanstack/react-router";
 import { ArrowRight, BookOpenCheck, ClipboardCheck, Megaphone, PieChart } from "lucide-react";
 import { NyxidLogo } from "@/components/brand/nyxid-logo";
 import { Button } from "@/components/ui/button";
@@ -11,7 +12,13 @@ export function TestingPage() {
   const { t } = useUiTranslation();
   useApplyTheme();
   const { skill, code } = useSearch({ from: "/testing" });
+  const router = useRouter();
   const showingPreview = useRouterState({ select: (state) => state.location.pathname === "/testing/welcome" });
+  const returnFocus = useRouterState({ select: (state) => state.location.state.skillTemplateReturnFocus });
+  useEffect(() => {
+    const target = findSkillTemplate(returnFocus);
+    if (!showingPreview && target) document.querySelector<HTMLElement>(`[data-try-template="${target.slug}"]`)?.focus();
+  }, [returnFocus, showingPreview]);
   const selected = findSkillTemplate(skill);
   const templates = selected
     ? [selected, ...SKILL_TEMPLATES.filter((template) => template !== selected)]
@@ -64,7 +71,12 @@ export function TestingPage() {
                     <p className="mt-2 max-w-xl text-15 text-muted-foreground">{template.description()}</p>
                   </div>
                   <Button asChild variant={index === 0 ? "primary" : "default"}>
-                    <Link to="/testing/welcome" search={{ ...search, code }} state={{ skillTemplateGalleryOrigin: true }} data-try-template={template.slug} aria-label={actionName}>
+                    <Link to="/testing/welcome" search={{ ...search, code }} state={{ skillTemplateGalleryOrigin: true }} data-try-template={template.slug} aria-label={actionName}
+                      onClick={() => {
+                        router.history.replace(router.state.location.href, { ...router.state.location.state, skillTemplateReturnFocus: template.slug });
+                        // Persist the opener on this entry before Link pushes the preview.
+                        router.history.flush();
+                      }}>
                       {t("Try this")} <ArrowRight aria-hidden="true" />
                     </Link>
                   </Button>

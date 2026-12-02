@@ -1,7 +1,7 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useRef } from "react";
-import { Link, Outlet } from "@tanstack/react-router";
+import { Link, Outlet, useLocation } from "@tanstack/react-router";
 import { GitHubButton } from "@/components/shared/github-button";
 
 import { useLogoHref } from "@/hooks/use-logo-href";
@@ -20,17 +20,21 @@ import "@/features/website-a/public-reading.css";
  * the app's own theme preference.
  */
 export function AuthLayout() {
+  const search = useLocation({ select: (location) => location.searchStr });
+  const setup = skillSetupReturn(new URLSearchParams(search).get("return_to") ?? undefined);
+  const template = findSkillTemplate(setup?.skill);
+  return template
+    ? <SkillTemplateAuthLayout template={template}><Outlet /></SkillTemplateAuthLayout>
+    : <StandardAuthLayout />;
+}
+
+function StandardAuthLayout() {
   const { i18n } = useUiTranslation();
   useApplyTheme();
   const scope = useRef<HTMLDivElement>(null);
   usePublicThemeElement(scope);
   const logoHref = useLogoHref();
   const language = i18n.resolvedLanguage?.startsWith("zh") ? "zh" : "en";
-  const setup = skillSetupReturn(new URLSearchParams(window.location.search).get("return_to") ?? undefined);
-  const template = findSkillTemplate(setup?.skill);
-
-  if (template) return <SkillTemplateAuthLayout template={template}><Outlet /></SkillTemplateAuthLayout>;
-
   return (
     <div ref={scope} className="nyx-public public-reading public-auth flex h-dvh overflow-hidden">
       {/* Left — form column */}

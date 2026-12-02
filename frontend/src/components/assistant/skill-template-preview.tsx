@@ -12,6 +12,7 @@ import { SKILL_TEMPLATES, type SkillTemplate } from "@/lib/assistant/skill-templ
 declare module "@tanstack/react-router" {
   interface HistoryState {
     skillTemplateGalleryOrigin?: true;
+    skillTemplateReturnFocus?: string;
   }
 }
 
@@ -67,12 +68,9 @@ export function SkillTemplateAuthLayout({ template, children }: {
     clearPendingSkillSetup();
     if (fromGallery.current) {
       router.history.back();
-      requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-try-template="${template.slug}"]`)?.focus());
       return;
     }
-    void navigate({ to: "/testing", search: { skill: template.slug, code }, replace: true }).then(() => {
-      document.querySelector<HTMLElement>(`[data-try-template="${template.slug}"]`)?.focus();
-    });
+    void navigate({ to: "/testing", search: { skill: template.slug, code }, state: { skillTemplateReturnFocus: template.slug }, replace: true });
   }
 
   return (
@@ -81,9 +79,6 @@ export function SkillTemplateAuthLayout({ template, children }: {
       <Dialog open onOpenChange={(open) => { if (!open) close(); }}>
         <DialogContent className="inset-auto left-1/2 top-1/2 w-[calc(100%-2rem)] max-h-[calc(100dvh-2rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl border border-border p-5 md:w-[calc(100%-2rem)] md:max-w-md [&>div]:min-h-0 [&>div]:px-0 [&>div]:pt-0" onCloseAutoFocus={(event) => {
           event.preventDefault();
-          requestAnimationFrame(() => {
-            if (router.state.location.pathname === "/testing") document.querySelector<HTMLElement>(`[data-try-template="${template.slug}"]`)?.focus();
-          });
         }}>
           <DialogHeader className="pr-8">
             <DialogTitle>{t("Log in or create an account")}</DialogTitle>

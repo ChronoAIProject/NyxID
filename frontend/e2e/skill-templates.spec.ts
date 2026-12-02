@@ -283,6 +283,29 @@ test("an unavailable session check offers retry without treating the visitor as 
   expect(state.launches).toHaveLength(1);
 });
 
+test("returning to ordinary login in the app restores its layout and theme", async ({ page }) => {
+  await fixture(page, { signedIn: false });
+  await page.goto("/testing");
+  await openWelcome(page);
+  const selectedAuth = new URL(page.url());
+  await page.evaluate(async () => {
+    const app = (window as unknown as { __nyxApp: { router: { navigate: (options: { to: string; search: object }) => Promise<void> } } }).__nyxApp;
+    await app.router.navigate({ to: "/login", search: {} });
+  });
+  await expect(page).toHaveURL(/\/login$/);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.locator(".public-auth")).toBeVisible();
+  await expect(page.locator("html")).toHaveClass(/theme-(?:light|dark)/);
+  await expect(page.locator("html")).not.toHaveClass(/assistant-display/);
+  await page.evaluate(async (search) => {
+    const app = (window as unknown as { __nyxApp: { router: { navigate: (options: { to: string; search: object }) => Promise<void> } } }).__nyxApp;
+    await app.router.navigate({ to: "/login", search });
+  }, Object.fromEntries(selectedAuth.searchParams));
+  await expect(page.getByRole("dialog", { name: "Log in or create an account" })).toBeVisible();
+  await expect(page.locator("html")).toHaveClass(/assistant-display/);
+  await expect(page.locator("html")).toHaveClass(/theme-(?:light|dark)/);
+});
+
 test("a signed-out template opens real authentication over NyxBot without any private work", async ({ page }, testInfo) => {
   const state = await fixture(page, { signedIn: false });
   await page.goto("/testing");
