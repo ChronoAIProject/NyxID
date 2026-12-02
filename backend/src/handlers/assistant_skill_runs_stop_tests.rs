@@ -1797,8 +1797,10 @@ async fn retained_skill_stop_fences_settlement_and_preserves_successor_resources
             "_id": &next_artifact,"user_id":OWNER,"conversation_id":&row.id,"turn_id":&next_turn,"state":"pending"
         }).await.unwrap();
         let events = vec![
-            json!({"id":old_watch,"kind":crate::services::async_service_operation::EVENT_KIND}),
-            json!({"id":next_watch,"kind":crate::services::async_service_operation::EVENT_KIND}),
+            doc! {"id": &old_watch,"kind":crate::services::async_service_operation::EVENT_KIND,
+                "text":"old result", "created_at":bson::DateTime::now()},
+            doc! {"id": &next_watch,"kind":crate::services::async_service_operation::EVENT_KIND,
+                "text":"successor result", "created_at":bson::DateTime::now()},
         ];
         h.state
             .db
