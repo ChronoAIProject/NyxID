@@ -716,7 +716,7 @@ async fn profile_tax_hold_release_fences_audit_and_revalidation() {
         crate::mw::auth::AuthMethod::AccessToken,
     ] {
         let mut admin_identity = crate::test_utils::test_auth_user(&owner);
-        admin_identity.auth_method = method;
+        admin_identity.auth_method = method.clone();
         if method == crate::mw::auth::AuthMethod::AccessToken {
             admin_identity.oauth_client_id = Some("synthetic-third-party-client".into());
         }
