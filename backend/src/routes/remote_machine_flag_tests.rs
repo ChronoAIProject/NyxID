@@ -323,14 +323,24 @@ async fn current(f: &Fixture, id: &str) -> ManagedMachine {
 }
 
 #[tokio::test]
-async fn flag_absent_and_explicit_off_block_all_mounted_admission_before_effects_for_users_and_admins()
+async fn flag_global_and_personal_off_block_all_mounted_admission_before_effects_for_users_and_admins()
  {
     let f = fixture("flag_mounted_denial").await;
     for role in ["user", "admin"] {
-        let (owner, token) = actor(&f, role).await;
-        for enabled in [None, Some(false)] {
-            if let Some(enabled) = enabled {
-                set_enabled(&f.db, &owner, enabled).await;
+        for scope in ["global", "personal"] {
+            let (owner, token) = actor(&f, role).await;
+            if scope == "global" {
+                feature_flag_service::set_platform_override(
+                    &f.db,
+                    FLAG,
+                    &FlagTarget::Global,
+                    false,
+                    &owner,
+                )
+                .await
+                .unwrap();
+            } else {
+                set_enabled(&f.db, &owner, false).await;
             }
             let before = durable(&f).await;
             let calls = f.lago.calls.load(Ordering::SeqCst);
@@ -379,13 +389,18 @@ async fn flag_absent_and_explicit_off_block_all_mounted_admission_before_effects
             assert_eq!(
                 durable(&f).await,
                 before,
-                "{role}/{enabled:?} denial mutated admission/funding state"
+                "{role}/{scope} denial mutated admission/funding state"
             );
             assert_eq!(
                 f.lago.calls.load(Ordering::SeqCst),
                 calls,
                 "flag denial reached provider"
             );
+            if scope == "global" {
+                feature_flag_service::clear_platform_override(&f.db, FLAG, &FlagTarget::Global)
+                    .await
+                    .unwrap();
+            }
         }
     }
     f.db.drop().await.unwrap();
@@ -421,8 +436,28 @@ async fn flag_on_personal_users_and_admins_accept_free_paid_create_resume_and_cu
         for free in [true, false] {
             let (owner, token) = actor(&f, role).await;
             let (_, other_token) = actor(&f, "user").await;
+            // Default rollout is enabled for personal actors without any override row.
+            let (default_status, _) = request(
+                &f,
+                "POST",
+                "/api/v1/remote-machine-quotes",
+                &token,
+                json!({"free_slot":true}),
+                "default-on-check",
+            )
+            .await;
+            assert_eq!(default_status, StatusCode::OK);
+            // Under a global kill switch, an enabled person does not opt another account in.
+            feature_flag_service::set_platform_override(
+                &f.db,
+                FLAG,
+                &FlagTarget::Global,
+                false,
+                &owner,
+            )
+            .await
+            .unwrap();
             set_enabled(&f.db, &owner, true).await;
-            // An enabled person does not opt another authenticated account in.
             assert_flag_denied(
                 request(
                     &f,
@@ -434,6 +469,9 @@ async fn flag_on_personal_users_and_admins_accept_free_paid_create_resume_and_cu
                 )
                 .await,
             );
+            feature_flag_service::clear_platform_override(&f.db, FLAG, &FlagTarget::Global)
+                .await
+                .unwrap();
             let (status, quote) = request(
                 &f,
                 "POST",
@@ -646,9 +684,19 @@ async fn flag_runtime_rate_writes_require_human_admin_and_personal_enable_while_
         format!("/api/v1/admin/billing/runtime/rates/{}/resync", f.rate),
         format!("/api/v1/admin/billing/runtime/rates/{}/retire", f.rate),
     ];
-    for enabled in [None, Some(false)] {
-        if let Some(enabled) = enabled {
-            set_enabled(&f.db, &admin, enabled).await;
+    for scope in ["global", "personal"] {
+        if scope == "global" {
+            feature_flag_service::set_platform_override(
+                &f.db,
+                FLAG,
+                &FlagTarget::Global,
+                false,
+                &admin,
+            )
+            .await
+            .unwrap();
+        } else {
+            set_enabled(&f.db, &admin, false).await;
         }
         let before = durable(&f).await;
         let calls = f.lago.calls.load(Ordering::SeqCst);
@@ -673,6 +721,11 @@ async fn flag_runtime_rate_writes_require_human_admin_and_personal_enable_while_
             .await;
             assert_eq!(status, StatusCode::OK, "{view}");
             assert_eq!(view["rates"].as_array().unwrap().len(), 1);
+        }
+        if scope == "global" {
+            feature_flag_service::clear_platform_override(&f.db, FLAG, &FlagTarget::Global)
+                .await
+                .unwrap();
         }
     }
     for person in [&admin, &operator, &user] {

@@ -47,11 +47,11 @@ cluster acceptance remain deferred; this is not whole-MVP release acceptance.
 
 ## Personal Remote Machine rollout admission (2026-10-15)
 
-The sole rollout key is `experimental:remote-machines`, default **false** in production and tests. Resolve it through the existing Feature Flag framework for the authenticated personal actor (`auth.user_id`), preserving existing override precedence. It grants no role, ownership, billing entitlement, or execution authority.
+The sole rollout key is `experimental:remote-machines`, default **true** for personal actors. Resolve it through the existing Feature Flag framework for the authenticated personal actor (`auth.user_id`), preserving existing override precedence (personal, organization/role, global, then default). It grants no role, ownership, billing entitlement, or execution authority.
 
 | Operation | Flag requirement | Existing authority and safety |
 |---|---|---|
-| Managed by NyxID option in Add a machine and direct hosted form | Current authenticated person's flag ON; absent/loading/OFF fail closed | Keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
+| Managed by NyxID first/default option in Add a machine and direct hosted form | Current authenticated person's flag ON; absent/loading/OFF fail closed | Keep This computer, Remote VM and Docker available; account switches cannot reuse another person's flag or intent |
 | `POST /api/v1/remote-machine-quotes`, `POST /api/v1/remote-machines` | Personal actor ON before quote/funding/resource effects, including retries | First-party human, personal-owner and existing profile/consent/idempotency checks remain |
 | User Resume or Rekey, dedicated and generic action routes | Personal actor ON before platform, replay, funding or outbox effects | Rekey can restore a paused runtime, so it shares this admission gate; re-enabling preserves exact replay |
 | Runtime-rate stage/resync/retire writes | Personal actor ON after first-party human and platform-admin checks | Ordinary users, operators, external/delegated callers and API keys gain no write permission |
@@ -63,7 +63,7 @@ Flag denial uses the existing `forbidden` error (HTTP 403, numeric code 1002), w
 
 Admission is checked narrowly at HTTP boundaries using one service helper. Do not gate the whole Remote Machine router, shared owner eligibility, or background services. Open create/resume dialogs must close or become ineligible when the flag, authenticated actor or auth readiness changes; quote/create/resume/rekey dispatch checks current eligibility and the actor against the captured intent owner. There is no hosted rekey button today; the existing rekey mutation hook enforces this gate.
 
-Local acceptance requires real mounted API tests with signed authentication, persisted flags and a new disposable transaction-capable MongoDB 8 replica set. Positive fixtures explicitly opt in; no registry test-default-on and no generic 4xx substitute for exact denial/profile validation. Cover absent/OFF/ON ordinary/admin users, personal isolation, rate-write role/auth boundaries, zero effects/provider calls on denial, successful free/paid admission, and OFF-after-establishment ongoing safety. Frontend component/hook and browser tests use disclosed HTTP doubles and do not establish backend enforcement. Local validation coverage and pending environment acceptance are summarized in the [MVP acceptance checklist](REMOTE_NYX_MACHINE_MVP_PLAN.md#本地验证与环境验收).
+Local acceptance requires real mounted API tests with signed authentication, persisted flags and a new disposable transaction-capable MongoDB 8 replica set. Cover default-ON personal/admin admission, explicit global/personal OFF before effects, personal isolation under global OFF, rate-write role/auth boundaries, zero effects/provider calls on denial, successful free/paid admission, and OFF-after-establishment ongoing safety. Frontend component/hook and browser tests use disclosed HTTP doubles and do not establish backend enforcement. Local validation coverage and pending environment acceptance are summarized in the [MVP acceptance checklist](REMOTE_NYX_MACHINE_MVP_PLAN.md#本地验证与环境验收).
 
 ## Pending create recovery
 

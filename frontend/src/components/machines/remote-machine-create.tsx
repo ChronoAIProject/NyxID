@@ -607,6 +607,7 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
           </GroupedRow>
         </GroupedList>
         <GroupedDialogActions
+          inline
           intent="create"
           cancel={onCancel ?? (() => window.location.assign("/assistant/machines"))}
           label={translateUi("hosted machine configuration")}

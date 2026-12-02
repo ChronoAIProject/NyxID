@@ -46,10 +46,10 @@ it("validates workspace queries without propagating unrelated fields", () => {
   ).toEqual({ tab: undefined });
 });
 
-it("allows the hosted setup shortcut without propagating an arbitrary mode", () => {
-  expect(parseMachineSetupSearch({ where: "hosted" })).toMatchObject({
-    where: "hosted",
-  });
+it("allows known setup modes without propagating an arbitrary mode", () => {
+  for (const where of ["hosted", "this_computer", "vm", "docker"] as const) {
+    expect(parseMachineSetupSearch({ where })).toMatchObject({ where });
+  }
   expect(parseMachineSetupSearch({ where: "unknown" })).not.toHaveProperty(
     "where",
     "unknown",
