@@ -147,5 +147,15 @@
   "Denied.": "已拒绝。",
   " NyxBot sent nothing to Harbour Fish Co. The draft is still there if you change your mind.": "NyxBot 没有向 Harbour Fish Co. 发送任何内容。如果你改变主意，草稿仍保留着。",
   "1 thing": "1 件事",
-  "nothing now": "暂无待办"
+  "nothing now": "暂无待办",
+  "Try a NyxBot template.": "试试 NyxBot 任务模板。",
+  "Choose a task. Sign in to start it with NyxBot.": "选择一项任务，登录后交给 NyxBot。",
+  "Try this": "试一试",
+  "Strengthen a research paper": "完善研究论文",
+  "Audit research claims": "核查研究论断",
+  "Announce a research result": "发布研究成果",
+  "Review copy before publishing": "发布前审查文案",
+  "Explain weekly budget changes": "分析每周预算变化",
+  "Review software license usage": "检查软件许可使用情况",
+  "Assess release readiness": "评估发布就绪情况"
 }

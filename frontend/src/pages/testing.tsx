@@ -1,4 +1,4 @@
-import { Link, Outlet, useSearch } from "@tanstack/react-router";
+import { Link, Outlet, useRouterState, useSearch } from "@tanstack/react-router";
 import { ArrowRight, BookOpenCheck, ClipboardCheck, Megaphone, PieChart } from "lucide-react";
 import { NyxidLogo } from "@/components/brand/nyxid-logo";
 import { Button } from "@/components/ui/button";
@@ -11,6 +11,7 @@ export function TestingPage() {
   const { t } = useUiTranslation();
   useApplyTheme();
   const { skill, code } = useSearch({ from: "/testing" });
+  const showingPreview = useRouterState({ select: (state) => state.location.pathname === "/testing/welcome" });
   const selected = findSkillTemplate(skill);
   const templates = selected
     ? [selected, ...SKILL_TEMPLATES.filter((template) => template !== selected)]
@@ -21,6 +22,8 @@ export function TestingPage() {
     operations: { label: t("Operations"), icon: PieChart },
     engineering: { label: t("Engineering"), icon: ClipboardCheck },
   };
+
+  if (showingPreview) return <Outlet />;
 
   return (
     <div className="min-h-dvh bg-background text-foreground">

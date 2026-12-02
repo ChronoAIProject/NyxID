@@ -8,6 +8,9 @@ import { useLogoHref } from "@/hooks/use-logo-href";
 import { useApplyTheme } from "@/hooks/use-theme";
 import { PublicBrand, PublicThemeToggle } from "@/features/public-site/public-chrome";
 import { usePublicThemeElement } from "@/features/public-site/public-theme";
+import { skillSetupReturn } from "@/lib/assistant/skill-template-handoff";
+import { findSkillTemplate } from "@/lib/assistant/skill-templates";
+import { SkillTemplateAuthLayout } from "@/components/assistant/skill-template-preview";
 import "@/features/website-a/public-reading.css";
 
 /**
@@ -23,6 +26,10 @@ export function AuthLayout() {
   usePublicThemeElement(scope);
   const logoHref = useLogoHref();
   const language = i18n.resolvedLanguage?.startsWith("zh") ? "zh" : "en";
+  const setup = skillSetupReturn(new URLSearchParams(window.location.search).get("return_to") ?? undefined);
+  const template = findSkillTemplate(setup?.skill);
+
+  if (template) return <SkillTemplateAuthLayout template={template}><Outlet /></SkillTemplateAuthLayout>;
 
   return (
     <div ref={scope} className="nyx-public public-reading public-auth flex h-dvh overflow-hidden">

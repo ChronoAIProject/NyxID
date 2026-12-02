@@ -212,16 +212,32 @@ checklist components and shows the card in the Find skills preview.
 
 ## Public gallery
 
-`/testing` lists curated Ornn skills. A title links to
-`/testing?skill=<template-slug>`, which shows that template first. **Try
-this** opens a setup dialog over the gallery at
-`/testing/welcome?skill=<template-slug>`. The dialog shows the selected
-skill and the three setup steps. Guests can choose **Log in** or **Create
-an account**. Signed-in visitors choose **Open NyxBot**. An optional
-`code` from the gallery is carried to the existing registration flow.
+The public landing page lists the curated templates. Selecting one opens
+`https://staging.nyxid.ai/testing/welcome?skill=<template-slug>`. Staging
+checks its own session; the landing page transfers only the selected slug
+and an optional bounded invitation `code`, never account state or credentials.
 
-Continuing records the visitor's intent to start the skill and builds a
-same-origin return URL at `/assistant?skill=<template-slug>&skillSetup=<id>`.
+`/testing` also lists these skills. A title links to
+`/testing?skill=<template-slug>`, which shows that template first. **Try
+this** opens the same welcome route on that gallery's origin.
+
+The welcome route displays a generic NyxBot workspace with the curated
+templates available as public metadata while the session is checked.
+Signed-out visitors see the existing login/register forms in a modal over
+that workspace. The selected template remains visible through login,
+registration, MFA and social display-name confirmation. Closing the modal
+clears the pending launch and returns to the gallery. Ordinary login and
+registration retain their existing layout. An unavailable session check
+offers a retry instead of treating the visitor as signed out.
+
+Selecting a template records intent to start that exact skill. A signed-in
+visitor continues into personal NyxBot; a signed-out visitor continues after
+authentication. No private catalog request, skill attachment, conversation
+creation or turn occurs in the public preview. The actual package is read
+and its pin verified under the authenticated owner at launch.
+
+The handoff builds a same-origin return URL at
+`/assistant?skill=<template-slug>&skillSetup=<id>`.
 A host-only cookie and a same-tab session record must agree. Both expire
 after 30 minutes and are cleared before launch. A plain SSO landing on
 `/`, `/zh`, or `/assistant` can recover the same-tab selection after the visitor
