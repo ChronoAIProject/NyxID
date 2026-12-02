@@ -184,7 +184,7 @@ for (const [label, path, callbackPath] of [
   test(`a guest can ${label.toLowerCase()} and open the private chat via ${callbackPath ?? "the explicit return"}`, async ({ page }) => {
     const state = await fixture(page, { signedIn: false, callbackPath });
     await page.goto(`/testing?skill=${research.slug}&code=TEST-1234`);
-    await expect(page.getByRole("link", { name: /Try this ·/ })).toHaveCount(7);
+    await expect(page.getByRole("link", { name: /Try this ·/ })).toHaveCount(15);
     await openWelcome(page);
     await expect(page.locator("[data-template-preview] section > div")).toHaveCount(7);
     expect(state.launches).toEqual([]);
