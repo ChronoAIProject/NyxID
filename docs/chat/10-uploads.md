@@ -632,11 +632,19 @@ tab-stop settings do not add text. ZIP detection checks the four-byte local-file
 empty-archive and spanned-archive signatures, so ordinary UTF-8 text beginning
 with `PK` remains eligible for text validation. UTF-8 text, CSV and JSON receive
 bounded structural validation. Pin compatible
-versions in Cargo.lock. `lopdf` 0.38 is a compatible release in this workspace:
-newer releases require `rand_core` 0.10 stable, which conflicts with the existing
-`russh` prerelease pin. The parser runs only behind the worker limits; upgrade
-it with that dependency when the pins converge. PDF pages and DOCX paragraphs
-provide section offsets.
+versions in Cargo.lock. The workspace pins `lopdf` 0.42; the parser runs only
+behind the worker limits. PDF pages and DOCX paragraphs provide section offsets.
+
+PDF page resources use the nearest non-null `/Resources` dictionary on the page
+or its `/Type /Pages` ancestors, including inline and indirect dictionaries.
+The nearest dictionary supplies the whole resource scope; missing names do not
+fall through to older ancestors. Inherited inline dictionaries share one
+in-memory resource object across pages. Parent and resource-reference lookups
+permit at most 64 links and reject cycles, dangling references and malformed
+nearest dictionaries. These failures mark only the affected page unread and
+preserve valid pages; requesting that page through record-bound extraction
+retains the malformed-document refusal. A tree with no resources has an empty
+resource scope. Other inherited page attributes retain their existing behavior.
 
 On PDF pages with explicit ToUnicode maps, text extraction gives those maps
 precedence over glyph encodings and honors marked-content `ActualText`, including
