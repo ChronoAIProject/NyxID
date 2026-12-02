@@ -93,6 +93,42 @@ impl<T> ProviderDispatch<T> {
     }
 }
 
+/// Full-state buyer-only update. Nulls are retained intentionally: Rails
+/// strong scalar parameters permit nil and Lago v1.50 assigns present keys.
+#[derive(Clone)]
+pub struct LagoCustomerProfileSync {
+    pub name: String,
+    pub customer_type: crate::models::billing_profile::BillingCustomerType,
+    pub legal_name: Option<String>,
+    pub legal_number: Option<String>,
+    pub tax_identification_number: Option<String>,
+    pub address: Option<crate::models::billing_profile::BillingAddress>,
+}
+impl LagoCustomerProfileSync {
+    pub fn payload(&self, external_id: &str) -> Value {
+        let a = self.address.as_ref();
+        json!({"customer":{"external_id":external_id,"name":self.name,"customer_type":self.customer_type,
+            "legal_name":self.legal_name,"legal_number":self.legal_number,"tax_identification_number":self.tax_identification_number,
+            "address_line1":a.and_then(|a|a.line1.as_deref()),"address_line2":a.and_then(|a|a.line2.as_deref()),
+            "city":a.and_then(|a|a.city.as_deref()),"state":a.and_then(|a|a.state.as_deref()),
+            "zipcode":a.and_then(|a|a.postal_code.as_deref()),"country":a.map(|a|a.country.as_str())}})
+    }
+}
+fn profile_tax_codes(customer: &Value) -> AppResult<std::collections::BTreeSet<String>> {
+    customer["taxes"]
+        .as_array()
+        .ok_or_else(|| {
+            AppError::BillingProviderUnavailable("Lago customer taxes unavailable".into())
+        })?
+        .iter()
+        .map(|t| {
+            t["code"].as_str().map(str::to_owned).ok_or_else(|| {
+                AppError::BillingProviderUnavailable("Lago customer tax code unavailable".into())
+            })
+        })
+        .collect()
+}
+
 #[async_trait]
 pub trait LagoApi: Send + Sync {
     fn credit_period_config(&self) -> Option<&external_purchases::CreditPeriodConfig> {
@@ -170,6 +206,16 @@ pub trait LagoApi: Send + Sync {
     ) -> AppResult<LagoTaxConfig> {
         Err(AppError::BillingProviderUnavailable(
             "Lago tax configuration is unavailable".into(),
+        ))
+    }
+    /// Returns false for a tax guard hold; never writes tax assignments.
+    async fn sync_customer_profile(
+        &self,
+        _external_id: &str,
+        _input: &LagoCustomerProfileSync,
+    ) -> AppResult<bool> {
+        Err(AppError::BillingProviderUnavailable(
+            "Customer profile sync unsupported".into(),
         ))
     }
     async fn ensure_customer(&self, owner: &OwnerProvisionInput) -> AppResult<String>;
@@ -950,6 +996,63 @@ impl LagoApi for LagoClient {
                 "Provider transfer receipt is unavailable".into(),
             )),
         }
+    }
+
+    async fn sync_customer_profile(
+        &self,
+        external_id: &str,
+        input: &LagoCustomerProfileSync,
+    ) -> AppResult<bool> {
+        let customer = self
+            .get_one_by_external_id("customers", "customer", external_id)
+            .await?
+            .ok_or_else(|| {
+                AppError::BillingProviderUnavailable("Lago customer unavailable".into())
+            })?;
+        if customer["external_id"].as_str() != Some(external_id) {
+            return Err(AppError::BillingProviderUnavailable(
+                "Lago customer mismatch".into(),
+            ));
+        }
+        let entity = customer["billing_entity_code"].as_str().ok_or_else(|| {
+            AppError::BillingProviderUnavailable("Lago billing entity unavailable".into())
+        })?;
+        let entity = self
+            .json_request(
+                reqwest::Method::GET,
+                &format!("billing_entities/{}", urlencoding::encode(entity)),
+                None,
+            )
+            .await
+            .map_err(lago_error_to_app)?;
+        match entity
+            .pointer("/billing_entity/eu_tax_management")
+            .and_then(Value::as_bool)
+        {
+            Some(false) => {}
+            Some(true) => return Ok(false),
+            None => {
+                return Err(AppError::BillingProviderUnavailable(
+                    "Lago tax management state unavailable".into(),
+                ));
+            }
+        }
+        let taxes = profile_tax_codes(&customer)?;
+        let response = self
+            .json_request(
+                reqwest::Method::POST,
+                "customers",
+                Some(input.payload(external_id)),
+            )
+            .await
+            .map_err(lago_error_to_app)?;
+        let after = &response["customer"];
+        if after["external_id"].as_str() != Some(external_id) {
+            return Err(AppError::BillingProviderUnavailable(
+                "Lago customer mismatch".into(),
+            ));
+        }
+        Ok(taxes == profile_tax_codes(after)?)
     }
 
     async fn ensure_customer(&self, owner: &OwnerProvisionInput) -> AppResult<String> {

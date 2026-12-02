@@ -906,6 +906,121 @@ async fn read_usage_rows(
     Ok((rows, use_rollups, since))
 }
 
+#[derive(Serialize, ToSchema)]
+pub struct BillingProfileResponse {
+    pub owner_id: String,
+    pub version: i64,
+    pub customer_type: crate::models::billing_profile::BillingCustomerType,
+    pub legal_name: Option<String>,
+    pub registration_number: Option<String>,
+    pub tax_id: Option<String>,
+    pub address: Option<crate::models::billing_profile::BillingAddress>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub source: String,
+    pub lago_sync_status: crate::models::billing_profile::BillingProfileSyncStatus,
+    pub lago_synced_version: i64,
+    pub lago_synced_at: Option<DateTime<Utc>>,
+}
+impl BillingProfileResponse {
+    fn project(
+        owner_id: String,
+        p: Option<crate::models::billing_profile::BillingProfile>,
+    ) -> Self {
+        if let Some(p) = p {
+            Self {
+                owner_id,
+                version: p.version,
+                customer_type: p.customer_type,
+                legal_name: p.legal_name,
+                registration_number: p.registration_number,
+                tax_id: p.tax_id,
+                address: p.address,
+                updated_at: Some(p.updated_at),
+                source: p.source,
+                lago_sync_status: p.lago_sync_status,
+                lago_synced_version: p.lago_synced_version,
+                lago_synced_at: p.lago_synced_at,
+            }
+        } else {
+            Self {
+                owner_id,
+                version: 0,
+                customer_type: Default::default(),
+                legal_name: None,
+                registration_number: None,
+                tax_id: None,
+                address: None,
+                updated_at: None,
+                source: "user_profile".into(),
+                lago_sync_status:
+                    crate::models::billing_profile::BillingProfileSyncStatus::NotProvisioned,
+                lago_synced_version: 0,
+                lago_synced_at: None,
+            }
+        }
+    }
+}
+#[utoipa::path(get, path="/api/v1/billing/profile", tag="Billing", params(("owner_id"=Option<String>, Query)), responses((status=200,body=BillingProfileResponse)), security(("bearer_auth"=[])))]
+pub async fn get_profile(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ProvisionWalletRequest>,
+) -> AppResult<Json<BillingProfileResponse>> {
+    let actor = auth.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
+    let p = crate::services::billing::profile::get(&state.db, &owner.owner_id).await?;
+    Ok(Json(BillingProfileResponse::project(owner.owner_id, p)))
+}
+#[utoipa::path(put, path="/api/v1/billing/profile", tag="Billing", params(("owner_id"=Option<String>, Query)), request_body=crate::services::billing::profile::ProfileUpdate, responses((status=200,body=BillingProfileResponse)), security(("bearer_auth"=[])))]
+pub async fn put_profile(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ProvisionWalletRequest>,
+    Json(body): Json<crate::services::billing::profile::ProfileUpdate>,
+) -> AppResult<Json<BillingProfileResponse>> {
+    let actor = auth.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
+    crate::services::billing::profile::save(
+        &state.db,
+        &owner.owner_id,
+        body,
+        &crate::services::audit_service::AuditActor::from_auth_user(&auth),
+        state.audit_chain_hmac_key.as_slice(),
+    )
+    .await?;
+    let p = state.billing.sync_profile(&owner.owner_id).await?;
+    Ok(Json(BillingProfileResponse::project(owner.owner_id, p)))
+}
+#[utoipa::path(post, path="/api/v1/billing/profile/sync", tag="Billing", params(("owner_id"=Option<String>, Query)), responses((status=200,body=BillingProfileResponse)), security(("bearer_auth"=[])))]
+pub async fn sync_profile(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ProvisionWalletRequest>,
+) -> AppResult<Json<BillingProfileResponse>> {
+    let actor = auth.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
+    let p = state.billing.sync_profile(&owner.owner_id).await?;
+    if state.billing.get_wallet(&owner.owner_id).await?.is_some() {
+        crate::services::audit_service::log_actor_event(state.db.clone(),&crate::services::audit_service::AuditActor::from_auth_user(&auth),"billing_profile_sync_requested",Some(serde_json::json!({"owner_id":owner.owner_id,"version":p.as_ref().map_or(0,|p|p.version)}))).await?;
+    }
+    Ok(Json(BillingProfileResponse::project(owner.owner_id, p)))
+}
+
 /// Reject wallet surfaces for owners outside the staged billing rollout.
 pub(crate) async fn ensure_billing_rollout(
     state: &AppState,

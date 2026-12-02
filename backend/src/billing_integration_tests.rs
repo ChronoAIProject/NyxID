@@ -1,3 +1,4 @@
+mod billing_profile_tests;
 mod bills;
 pub(crate) mod hold_release;
 mod operations;
@@ -210,6 +211,9 @@ const COVERAGE_CASES: &[CoverageCase] = &[
 
 #[derive(Default)]
 pub(crate) struct FakeLago {
+    profile_safe: Option<bool>,
+    profile_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    profile_names: std::sync::Mutex<Vec<String>>,
     pub(crate) recorded_events: AtomicUsize,
     tax_rate: Option<String>,
     tax_unavailable: bool,
@@ -247,6 +251,20 @@ impl FakeLago {
 
 #[async_trait]
 impl LagoApi for FakeLago {
+    async fn sync_customer_profile(
+        &self,
+        _: &str,
+        input: &crate::services::billing::lago_client::LagoCustomerProfileSync,
+    ) -> AppResult<bool> {
+        self.profile_names.lock().unwrap().push(input.name.clone());
+        if let Some((entered, resume)) = &self.profile_gate {
+            entered.notify_one();
+            resume.notified().await;
+        }
+        self.profile_safe
+            .ok_or_else(|| AppError::BillingProviderUnavailable("synthetic profile outage".into()))
+    }
+
     async fn record_external_credit_refund(
         &self,
         _wallet: &BillingWallet,

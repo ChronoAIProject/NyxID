@@ -18,6 +18,7 @@ pub mod billing_credit_transfer;
 pub mod billing_funding_link;
 pub mod billing_ledger;
 pub mod billing_plan_sync;
+pub mod billing_profile;
 pub mod billing_rate_cache;
 pub mod billing_rate_epoch;
 pub mod billing_target;

@@ -22,6 +22,7 @@ pub mod periods;
 mod plan_sync;
 pub mod pool_attempt;
 pub mod pricing;
+pub mod profile;
 pub mod provisioning;
 pub mod purchases;
 pub(crate) mod rate_cache;
@@ -84,6 +85,19 @@ pub async fn startup_diagnostics(
     db: &mongodb::Database,
 ) -> AppResult<Vec<BillingStartupDiagnostic>> {
     let mut items = crate::services::platform_model_execution::diagnostics(db).await?;
+    let mut profiles = db
+        .collection::<crate::models::billing_profile::BillingProfile>(
+            crate::models::billing_profile::COLLECTION_NAME,
+        )
+        .find(doc! {"lago_sync_status":"held_tax_guard"})
+        .limit(50)
+        .await?;
+    while let Some(p) = profiles.try_next().await? {
+        items.push(BillingStartupDiagnostic{code:format!("billing_profile_tax_guard:{}",p.id),severity:DiagnosticSeverity::Action,technical_details:None,
+            summary:"Billing profile sync is held by the tax guard".into(),detail:"Automatic tax management is enabled or the customer tax codes changed during profile sync".into(),
+            remediation:"Verify the billing entity and customer taxes with Finance; never repair tax codes through profile sync".into(),detected_at:p.updated_at});
+    }
+
     let migration = db
         .collection::<Document>("billing_migrations")
         .find_one(doc! {
@@ -483,6 +497,24 @@ impl BillingService {
         .0)
     }
 
+    pub async fn sync_profile(
+        &self,
+        owner_id: &str,
+    ) -> AppResult<Option<crate::models::billing_profile::BillingProfile>> {
+        let wallet = self.get_wallet(owner_id).await?;
+        let Some(lago) = self.lago.as_deref() else {
+            return profile::get(&self.db, owner_id).await;
+        };
+        profile::sync(
+            &self.db,
+            lago,
+            self.stripe.as_ref(),
+            owner_id,
+            wallet.as_ref(),
+        )
+        .await
+    }
+
     pub async fn get_wallet(&self, owner_id: &str) -> AppResult<Option<BillingWallet>> {
         provisioning::get_wallet(&self.db, owner_id).await
     }
@@ -500,13 +532,21 @@ impl BillingService {
         // exact-accounting cutover fence that `ensure_owner_wallet` applies.
         exact_migration::require_ready(&self.db).await?;
         if let Some(wallet) = provisioning::get_wallet(&self.db, owner_id).await? {
+            let _ = profile::sync(
+                &self.db,
+                lago,
+                self.stripe.as_ref(),
+                owner_id,
+                Some(&wallet),
+            )
+            .await;
             return Ok(provisioning::ProvisionedWallet {
                 wallet,
                 created: false,
             });
         }
         let cap = self.default_overdraft_cap().await?;
-        provisioning::ensure_owner_wallet(
+        let provisioned = provisioning::ensure_owner_wallet(
             &self.db,
             lago,
             owner_id,
@@ -516,7 +556,16 @@ impl BillingService {
                 tax_cache_ttl_secs: self.config.billing_rate_cache_ttl_secs,
             },
         )
-        .await
+        .await?;
+        let _ = profile::sync(
+            &self.db,
+            lago,
+            self.stripe.as_ref(),
+            owner_id,
+            Some(&provisioned.wallet),
+        )
+        .await;
+        Ok(provisioned)
     }
 
     /// Explicit organization wallet setup may repair a legacy missing

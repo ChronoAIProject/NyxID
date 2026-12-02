@@ -1207,6 +1207,14 @@ pub static ENTRIES: &[Entry] = &[
         ),
     },
     Entry {
+        collection: "billing_profiles",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("billing"),
+        export_selector: ExportSelector::Person("owner_id"),
+        why: "billing_profiles stores editable buyer details, deleted for a personal owner and through organization deletion; provider financial documents keep their existing retention.",
+    },
+    Entry {
         collection: "billing_wallet",
         owner: OwnerSelector::Fields(&["owner_id"]),
         erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
