@@ -1072,6 +1072,15 @@ async fn create_key_inner(
         } else {
             None
         };
+        if let Some(provider) = provider.as_ref().filter(|p| p.apex_profile.is_some()) {
+            super::apex_oauth_service::validate_catalog(provider, &svc)?;
+            if node_id.is_some() || !credential.is_empty() || endpoint_url.is_some() || byo_supplied
+            {
+                return Err(AppError::BadRequest(
+                    "Managed APEX requires its canonical server OAuth connection".into(),
+                ));
+            }
+        }
         let provider_type = provider.as_ref().map(|p| p.provider_type.as_str());
         let provider_supports_byo = provider
             .as_ref()
@@ -4535,6 +4544,9 @@ async fn resolve_revocation_material(
     Option<Zeroizing<String>>,
     bool,
 ) {
+    if provider.apex_profile.is_some() {
+        return (None, None, None, false);
+    }
     match source {
         RemoteCredentialSource::Key(key) => {
             let credentials = user_credentials_service::decrypt_claimed_key_oauth_credentials(
@@ -4737,6 +4749,9 @@ pub(crate) async fn prepare_erasure_revocation(
     let provider = provider.ok_or_else(|| {
         AppError::Conflict("Provider configuration is required for credential revocation".into())
     })?;
+    if provider.apex_profile.is_some() {
+        return Ok(None);
+    }
     let source = if let Some(key) = source_key.as_ref() {
         RemoteCredentialSource::Key(key)
     } else {
@@ -7632,6 +7647,9 @@ mod tests {
     /// `api_key` → legacy reuse path).
     fn multi_conn_provider(provider_type: &str) -> ProviderConfig {
         ProviderConfig {
+            apex_profile: None,
+            apex_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             slug: format!("prov-{}", uuid::Uuid::new_v4()),
@@ -9687,6 +9705,9 @@ mod tests {
         let service = sample_service("bearer");
         let now = Utc::now();
         let provider = ProviderConfig {
+            apex_profile: None,
+            apex_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "p1".to_string(),
             slug: "test".to_string(),

@@ -51,6 +51,51 @@ Linking never silently changes an
 unrelated requirement. Requirement mutations and linking serialize through the
 service row to prevent conflicting concurrent writes.
 
+## Managed APEX OAuth applications
+
+APEX is an optional managed OAuth profile on the existing provider. Platform
+Admins configure `apex_profile`, a write-only `apex_api_key`, and
+`rotate_apex_signing_key` through the provider update API. The server generates
+an independent EC P-256 key; its private key and application API key use the
+provider record's contextual encryption and version map. `private_key_jwt`
+requires OAuth2, admin credentials and PKCE. Unknown authentication methods
+fail closed. Code exchange, refresh and inherited revocation share the typed
+client authentication builder. Refresh and revocation require explicit profile
+support. Refresh defaults to unsupported; remote APEX revocation is unavailable
+in the prototype and `revocation_supported=true` is rejected. Local disable and
+delete perform no APEX revocation call.
+
+The profile pins the government environment, assertion audience, a resource
+origin and per-catalog rules: canonical service ID, exact harmless sandbox GET
+paths, default scopes and allowed scopes. Defaults must fit the allowed set.
+Each catalog has an independent scope ceiling. A bootstrap profile permits
+`resources=[]` with no audience, origin or token lifetime and publishes only
+JWKS; OAuth readiness and assertion construction stay closed. Complete OAuth
+configuration can use empty GET paths for auth-only connections. No real harmless
+CPF/IRAS GET is established by this prototype. If a token response omits expiry,
+an optional reviewed bounded fallback lifetime is required. No government endpoints or credentials are
+seeded. Production resource dispatch is disabled independently of catalog policy.
+Managed APEX connections refuse BYO clients, platform credential bindings,
+node/WS/streaming transports and custom routes. Existing org and agent admission
+checks apply before credential materialization. The selected app API key is
+bound to the token's issuing client/provider/environment and replaces every
+`x-apex-apikey` value after ordinary header merges. Catalog and connection
+defaults cannot configure that header for APEX.
+
+Managed APEX configuration requires a compatible API/worker fleet. All connection
+readers enforce the profile before credentials are configured; older binaries
+that ignore these additive fields are drained and remain out of service while
+managed APEX credentials exist.
+
+Public keys are served at `/.well-known/apex/{provider_id}/jwks.json`, separately
+from login keys. `kid` is an RFC 7638 thumbprint. Rotation retains previous public
+keys until `retire_apex_previous_keys` explicitly removes them. Private material
+is never returned. Pending OAuth states bind the application revision; the existing token-install
+transaction conditionally writes that active provider revision and the active
+canonical connection alongside the token and erasure receipt. Tokens bind their
+canonical catalog and issuing client identity separately so same-client signing/API-key rotation
+preserves consent. A changed client or environment requires reconnect.
+
 ## PostHog regional connections
 
 The Add Service dialog presents one PostHog card when the visible catalog has

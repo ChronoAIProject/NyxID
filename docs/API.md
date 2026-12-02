@@ -2898,6 +2898,17 @@ curl http://localhost:3001/api/v1/providers \
 
 ---
 
+#### GET /.well-known/apex/{provider_id}/jwks.json
+
+Public managed APEX client JWKS, independent of NyxID login/OIDC JWKS. Returns
+only public EC P-256/ES256 keys with RFC 7638 thumbprint `kid`; no private fields.
+Returns 404 for inactive providers, absent managed profiles or missing backing
+signing material. Provider UUID is the stable registration identity across key
+rotation. No authentication is required. Creating an empty OAuth2 provider in
+`credential_mode=user` and then applying an Admin managed profile publishes a
+key before the portal has issued a client ID or application API key. Such an
+incomplete application cannot start OAuth. See the [local prototype guide](APEX_CONNECTOR_PROTOTYPE.md).
+
 #### POST /api/v1/providers
 
 Register a new provider configuration. OAuth2 providers require additional fields for the OAuth flow.
@@ -3070,7 +3081,11 @@ Update a provider configuration. Only the provided fields are updated (partial u
 | `client_secret`     | string   | No       | OAuth2 client secret (encrypted at rest)             |
 | `supports_pkce`     | boolean  | No       | PKCE support flag                                    |
 | `authorization_nonce_required` | boolean | No | Set or clear the hosted OAuth2 authorization nonce capability. Omission preserves the stored setting. |
-| `token_endpoint_auth_method` | string | No | `client_secret_post` or `client_secret_basic`       |
+| `token_endpoint_auth_method` | string | No | `client_secret_post`, `client_secret_basic`, or managed APEX `private_key_jwt` |
+| `apex_profile` | object | No | Platform Admin only; managed application environment, audience, origin and per-catalog resource/scope contract. Public keys/revision are server-owned. |
+| `apex_api_key` | string | No | Write-only platform Admin application API key; contextually encrypted. |
+| `rotate_apex_signing_key` | boolean | No | Generate a separate P-256 key server-side; retain prior public keys. |
+| `retire_apex_previous_keys` | boolean | No | Explicitly remove retained public keys other than the active signing key. |
 | `extra_auth_params` | object   | No       | Extra authorization URL parameters                   |
 | `device_code_url`   | string   | No       | Device authorization endpoint                        |
 | `device_token_url`  | string   | No       | Device token polling endpoint                        |

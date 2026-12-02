@@ -295,6 +295,7 @@ pub async fn delete_user_credentials(
 
 /// Resolved OAuth client credentials (decrypted).
 pub struct ResolvedOAuthCredentials {
+    pub signing_key: Option<Zeroizing<String>>,
     pub app_source: super::oauth_app_source::OAuthAppSource,
     pub client_id: Zeroizing<String>,
     pub client_secret: Option<Zeroizing<String>>,
@@ -319,10 +320,24 @@ impl std::fmt::Debug for ResolvedOAuthCredentials {
 
 pub fn provider_has_admin_oauth_credentials(provider: &ProviderConfig) -> bool {
     match provider.provider_type.as_str() {
-        "oauth2" => {
-            // OAuth2 requires both client_id and client_secret for admin credentials
-            provider.client_id_encrypted.is_some() && provider.client_secret_encrypted.is_some()
-        }
+        "oauth2" => match super::oauth_client_auth::ClientAuthMethod::parse(
+            &provider.token_endpoint_auth_method,
+        ) {
+            Ok(super::oauth_client_auth::ClientAuthMethod::PrivateKeyJwt) => {
+                super::apex_oauth_service::validate_method(provider).is_ok()
+                    && provider.client_id_encrypted.is_some()
+                    && provider.apex_signing_key_encrypted.is_some()
+                    && provider.apex_api_key_encrypted.is_some()
+                    && provider
+                        .apex_profile
+                        .as_ref()
+                        .is_some_and(|p| p.assertion_audience.is_some() && !p.resources.is_empty())
+            }
+            Ok(_) => {
+                provider.client_id_encrypted.is_some() && provider.client_secret_encrypted.is_some()
+            }
+            Err(_) => false,
+        },
         "device_code" => {
             // Device code flow uses public clients -- only client_id is required
             // (no client_secret needed per RFC 8628 section 3.1)
@@ -450,7 +465,16 @@ pub(crate) async fn decrypt_provider_credentials(
         None => None,
     };
 
+    let signing_key = match provider.apex_signing_key_encrypted.as_deref() {
+        Some(value) if provider.apex_profile.is_some() => Some(
+            super::credential_record_service::CredentialRecord::provider(provider)
+                .text(encryption_keys, "apex_signing_key_encrypted", value)
+                .await?,
+        ),
+        _ => None,
+    };
     Ok(ResolvedOAuthCredentials {
+        signing_key,
         app_source: super::oauth_app_source::OAuthAppSource::Platform,
         client_id,
         client_secret: client_secret.filter(|secret| !secret.is_empty()),
@@ -487,6 +511,7 @@ pub async fn decrypt_claimed_key_oauth_credentials(
     };
 
     Ok(ResolvedOAuthCredentials {
+        signing_key: None,
         app_source: super::oauth_app_source::OAuthAppSource::Byo,
         client_id,
         client_secret: client_secret.filter(|secret| !secret.is_empty()),
@@ -520,6 +545,7 @@ async fn decrypt_user_credentials(
     };
 
     Ok(ResolvedOAuthCredentials {
+        signing_key: None,
         app_source: super::oauth_app_source::OAuthAppSource::Byo,
         client_id,
         client_secret: client_secret.filter(|secret| !secret.is_empty()),
@@ -611,6 +637,7 @@ pub async fn resolve_connection_oauth_credentials(
     };
 
     Ok(Some(ResolvedOAuthCredentials {
+        signing_key: None,
         app_source: super::oauth_app_source::OAuthAppSource::Byo,
         client_id,
         client_secret: client_secret.filter(|secret| !secret.is_empty()),
@@ -633,6 +660,7 @@ mod tests {
     #[test]
     fn resolved_oauth_credentials_debug_redacts_client_material() {
         let credentials = super::ResolvedOAuthCredentials {
+            signing_key: None,
             app_source: super::super::oauth_app_source::OAuthAppSource::Byo,
             client_id: "distinctive-resolved-client-id".to_owned().into(),
             client_secret: Some("distinctive-resolved-client-secret".to_owned().into()),
@@ -776,6 +804,9 @@ mod tests {
     ) -> crate::models::provider_config::ProviderConfig {
         let now = Utc::now();
         crate::models::provider_config::ProviderConfig {
+            apex_profile: None,
+            apex_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             slug: "test-provider".to_string(),

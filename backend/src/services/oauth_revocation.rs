@@ -69,6 +69,13 @@ pub struct RevocationOutcome {
 }
 
 pub fn effective_revocation(provider: &ProviderConfig) -> Option<RevocationConfig> {
+    if provider
+        .apex_profile
+        .as_ref()
+        .is_some_and(|p| !p.revocation_supported)
+    {
+        return None;
+    }
     provider.revocation.clone().or_else(|| {
         provider
             .revocation_url
@@ -209,6 +216,7 @@ enum Rfc7009Auth {
     ClientId,
     Basic,
     Post,
+    Inherited(super::oauth_client_auth::ClientAuthMethod),
 }
 
 async fn revoke_rfc7009_token(
@@ -220,10 +228,21 @@ async fn revoke_rfc7009_token(
 ) -> Option<TokenOutcome> {
     let token = token?;
     let auth = match config.auth.as_str() {
-        "inherit" => match provider.token_endpoint_auth_method.as_str() {
-            "client_secret_basic" => Rfc7009Auth::Basic,
-            _ => Rfc7009Auth::Post,
-        },
+        "inherit" => {
+            if provider
+                .apex_profile
+                .as_ref()
+                .is_some_and(|p| !p.revocation_supported)
+            {
+                return Some(TokenOutcome::Skipped("unsupported_grant"));
+            }
+            let Ok(method) = super::oauth_client_auth::ClientAuthMethod::parse(
+                &provider.token_endpoint_auth_method,
+            ) else {
+                return Some(TokenOutcome::Skipped("unsupported_auth"));
+            };
+            Rfc7009Auth::Inherited(method)
+        }
         "none" => Rfc7009Auth::None,
         "client_id" => Rfc7009Auth::ClientId,
         "basic" => Rfc7009Auth::Basic,
@@ -249,6 +268,25 @@ async fn revoke_rfc7009_token(
     let mut request = REVOCATION_CLIENT.post(&config.url);
 
     match (auth, creds) {
+        (Rfc7009Auth::Inherited(method), Some(creds)) => {
+            if method.append(provider, creds, &mut params).is_err() {
+                return Some(TokenOutcome::Skipped("unsupported_auth"));
+            }
+            request = match method.apply(provider, creds, request) {
+                Ok(request) => request,
+                Err(_) => return Some(TokenOutcome::Skipped("unsupported_auth")),
+            };
+        }
+        (
+            Rfc7009Auth::Inherited(
+                super::oauth_client_auth::ClientAuthMethod::SecretPost
+                | super::oauth_client_auth::ClientAuthMethod::SecretBasic,
+            ),
+            None,
+        ) if provider.apex_profile.is_none() => {
+            // Legacy RFC 7009 token-only requests remain supported for ordinary providers.
+        }
+        (Rfc7009Auth::Inherited(_), None) => return Some(TokenOutcome::Skipped("no_credentials")),
         (Rfc7009Auth::Basic, Some(creds)) => {
             request = request.basic_auth(
                 creds.client_id.as_str(),
@@ -594,6 +632,9 @@ mod tests {
 
     fn provider(style: &str, url: String, auth: &str, revokes_grant: bool) -> ProviderConfig {
         ProviderConfig {
+            apex_profile: None,
+            apex_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "provider-id".to_string(),
             slug: "test-provider".to_string(),
@@ -649,6 +690,7 @@ mod tests {
 
     fn credentials() -> ResolvedOAuthCredentials {
         ResolvedOAuthCredentials {
+            signing_key: None,
             app_source: crate::services::oauth_app_source::OAuthAppSource::Platform,
             client_id: "client-id".to_string().into(),
             client_secret: Some("client-secret".to_string().into()),

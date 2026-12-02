@@ -232,6 +232,30 @@ pub async fn check_provider_update(
     provider: &ProviderConfig,
     body: &UpdateProviderRequest,
 ) -> AppResult<()> {
+    if body.apex_profile.is_some()
+        || body.apex_api_key.is_some()
+        || body.rotate_apex_signing_key.is_some()
+        || body.retire_apex_previous_keys.is_some()
+    {
+        return Err(AppError::Forbidden(
+            "Managed APEX application configuration requires a platform Admin".into(),
+        ));
+    }
+    if provider.apex_profile.is_some() {
+        let fields = provider_update_fields(body);
+        if !fields.admin_only.is_empty()
+            || !fields.client_bound.is_empty()
+            || body.client_id.is_some()
+            || body.client_secret.is_some()
+            || body.default_scopes.is_some()
+            || body.supports_oauth_scopes.is_some()
+        {
+            return Err(AppError::Forbidden(
+                "Managed APEX authentication configuration requires a platform Admin".into(),
+            ));
+        }
+        return Ok(());
+    }
     if provider.created_by == caller_id {
         return Ok(());
     }
@@ -350,6 +374,10 @@ struct ProviderUpdateFields {
 
 fn provider_update_fields(body: &UpdateProviderRequest) -> ProviderUpdateFields {
     let UpdateProviderRequest {
+        apex_profile,
+        apex_api_key,
+        rotate_apex_signing_key,
+        retire_apex_previous_keys,
         name: _,
         description: _,
         is_active,
@@ -381,6 +409,10 @@ fn provider_update_fields(body: &UpdateProviderRequest) -> ProviderUpdateFields 
         clear_client_credentials,
     } = body;
     let admin_only = [
+        apex_profile.as_ref().map(|_| "apex_profile"),
+        apex_api_key.as_ref().map(|_| "apex_api_key"),
+        rotate_apex_signing_key.map(|_| "rotate_apex_signing_key"),
+        retire_apex_previous_keys.map(|_| "retire_apex_previous_keys"),
         is_active.map(|_| "is_active"),
         clear_client_credentials.map(|_| "clear_client_credentials"),
     ]

@@ -298,8 +298,6 @@ pub async fn refresh_oauth_token(
         token.credential_user_id.as_deref(),
     )
     .await?;
-    let client_id = &resolved.client_id;
-    let client_secret = &resolved.client_secret;
 
     let refresh_token = records::CredentialRecord::token(token)
         .text(
@@ -312,37 +310,25 @@ pub async fn refresh_oauth_token(
         )
         .await?;
 
-    let use_basic_auth = provider.token_endpoint_auth_method == "client_secret_basic";
+    let method =
+        super::oauth_client_auth::ClientAuthMethod::parse(&provider.token_endpoint_auth_method)?;
+    if provider.apex_profile.is_some() {
+        return Err(super::apex_oauth_service::reconnect());
+    }
     let mut params = zeroize::Zeroizing::new(vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("refresh_token".to_string(), refresh_token.to_string()),
     ]);
-    if use_basic_auth {
-        // Credentials go in Authorization header, not body
-    } else {
-        params.push(client_id_form_field(&provider, client_id));
-        if let Some(secret) = client_secret {
-            params.push(("client_secret".to_string(), secret.to_string()));
-        }
-    }
-
-    // This store always refreshed with form encoding before the explicit field
-    // existed, including Lark-like providers. Only an operator opt-in changes it.
+    method.append(&provider, &resolved, &mut params)?;
+    // Legacy refresh preserves its historic form default.
     apply_token_resource(&provider, &mut params);
-    let mut request = encode_oauth_request(
+    let request = encode_oauth_request(
         expect_json_response(token_exchange_client().post(token_url)),
         &provider,
         provider.token_request_encoding.as_deref().unwrap_or("form"),
         &params,
     )?;
-    if use_basic_auth {
-        let (username, password) = token_basic_auth_credentials(
-            &provider,
-            client_id,
-            client_secret.as_ref().map(|secret| secret.as_str()),
-        )?;
-        request = request.basic_auth(username, password);
-    }
+    let request = method.apply(&provider, &resolved, request)?;
     let lifecycle_owner = super::erasure_admission::credential_owner(db, &token.user_id).await?;
     let attempt = super::personal_erasure_service::issuance::begin(
         db,
@@ -547,6 +533,9 @@ mod tests {
 
     fn test_provider() -> ProviderConfig {
         ProviderConfig {
+            apex_profile: None,
+            apex_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "provider-id".to_string(),
             slug: "provider".to_string(),

@@ -3654,6 +3654,7 @@ mod tests {
         let mut service = crate::models::downstream_service::test_helpers::dummy_service();
         service.requires_user_credential = true;
         let target = crate::services::proxy_service::ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,

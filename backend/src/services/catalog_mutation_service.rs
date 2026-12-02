@@ -261,6 +261,28 @@ pub(crate) async fn validate_update_fields(
     admin: bool,
     audit_key: Option<&[u8]>,
 ) -> AppResult<()> {
+    if let Some(provider_id) = &live.provider_config_id {
+        let provider = super::provider_service::get_provider(db, provider_id).await?;
+        if provider.apex_profile.is_some() {
+            let mut desired = bson::to_document(live)
+                .map_err(|_| AppError::Internal("Invalid catalog".into()))?;
+            desired.extend(fields.clone());
+            let desired = bson::from_document(desired)
+                .map_err(|_| AppError::ValidationError("Invalid managed APEX catalog".into()))?;
+            super::apex_oauth_service::validate_catalog(&provider, &desired)?;
+            if !admin
+                && (fields.contains_key("provider_config_id")
+                    || fields.contains_key("base_url")
+                    || fields.contains_key("destination_targets")
+                    || fields.contains_key("default_request_headers")
+                    || fields.contains_key("platform_key"))
+            {
+                return Err(AppError::Forbidden(
+                    "Managed APEX destinations require a platform Admin".into(),
+                ));
+            }
+        }
+    }
     if let Ok(approved) = fields.get_str("approved_private_base_url")
         && (!admin
             || !authority.first_party_human

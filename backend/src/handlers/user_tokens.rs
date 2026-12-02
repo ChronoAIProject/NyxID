@@ -2295,6 +2295,9 @@ mod tests {
     fn test_provider_config(provider_id: &str) -> ProviderConfig {
         let now = Utc::now();
         ProviderConfig {
+            apex_profile: None,
+            apex_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: provider_id.to_string(),
             slug: "github".to_string(),
@@ -2387,6 +2390,8 @@ mod tests {
     fn test_oauth_state(state_id: &str, user_id: &str, provider_id: &str) -> OAuthState {
         let now = Utc::now();
         OAuthState {
+            apex_issuing_app: None,
+            apex_revision: None,
             launch_proof_hash: Some(crate::crypto::token::hash_token("test-launch-proof")),
             pending_callback: None,
             history_context: crate::services::service_history::context::current(),

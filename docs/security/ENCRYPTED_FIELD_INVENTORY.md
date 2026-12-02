@@ -25,7 +25,7 @@ A collection may use separate adapters for different fields.
 | `user_provider_tokens` | `access_token_encrypted`, `refresh_token_encrypted`, `api_key_encrypted` | [credential_record_service.rs](../../backend/src/services/credential_record_service.rs) | Implemented |
 | `user_api_keys` | `credential_encrypted`, `access_token_encrypted`, `refresh_token_encrypted`, `user_oauth_client_id_encrypted`, `user_oauth_client_secret_encrypted` | [credential_record_service.rs](../../backend/src/services/credential_record_service.rs) | Implemented |
 | `user_provider_credentials` | `client_id_encrypted`, `client_secret_encrypted` | [credential_record_service.rs](../../backend/src/services/credential_record_service.rs) | Implemented |
-| `provider_configs` | `client_id_encrypted`, `client_secret_encrypted` | [credential_record_service.rs](../../backend/src/services/credential_record_service.rs) | Implemented |
+| `provider_configs` | `client_id_encrypted`, `client_secret_encrypted`, `apex_signing_key_encrypted`, `apex_api_key_encrypted` | [credential_record_service.rs](../../backend/src/services/credential_record_service.rs) | Implemented |
 | `platform_credentials` | `secrets` | [platform_credential_service.rs](../../backend/src/services/platform_credential_service.rs) | Implemented |
 | `nodes` | `signing_secret_encrypted` | [node_service.rs](../../backend/src/services/node_service.rs) | Implemented |
 | `mfa_factors` | `secret_encrypted` | [mfa_service.rs](../../backend/src/services/mfa_service.rs) | Implemented |

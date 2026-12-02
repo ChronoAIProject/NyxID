@@ -116,7 +116,12 @@ const REGISTRY: &[Entry] = &[
     Entry {
         collection: "provider_configs",
         adapter: Adapter::Credential,
-        fields: &["client_id_encrypted", "client_secret_encrypted"],
+        fields: &[
+            "client_id_encrypted",
+            "client_secret_encrypted",
+            "apex_signing_key_encrypted",
+            "apex_api_key_encrypted",
+        ],
     },
     Entry {
         collection: "platform_credentials",

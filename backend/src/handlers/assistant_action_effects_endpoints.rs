@@ -980,6 +980,9 @@ mod tests {
 
     fn grant_provider() -> ProviderConfig {
         ProviderConfig {
+            apex_profile: None,
+            apex_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: "github".to_string(),

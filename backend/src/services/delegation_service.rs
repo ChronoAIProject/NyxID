@@ -621,6 +621,9 @@ mod tests {
         let service_id = uuid::Uuid::new_v4().to_string();
 
         let provider = ProviderConfig {
+            apex_profile: None,
+            apex_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: provider_id.clone(),
             slug: "github".to_string(),

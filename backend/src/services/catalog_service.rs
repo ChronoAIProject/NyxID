@@ -144,10 +144,30 @@ fn build_catalog_entry(
     let google_product = provider
         .filter(|p| p.slug == "google")
         .and_then(|_| super::google_workspace::GoogleProduct::from_slug(&svc.slug));
-    let default_scopes = google_product
-        .map(|p| p.default_scopes())
-        .or_else(|| provider.and_then(|p| p.default_scopes.clone()));
+    let apex_resource = provider
+        .and_then(|p| p.apex_profile.as_ref())
+        .and_then(|p| p.resources.iter().find(|r| r.catalog_service_id == svc.id));
+    let default_scopes = apex_resource.map(|r| r.default_scopes.clone()).or_else(|| {
+        google_product
+            .map(|p| p.default_scopes())
+            .or_else(|| provider.and_then(|p| p.default_scopes.clone()))
+    });
     let mut scope_catalog = provider.and_then(|p| super::scope_catalog::for_provider(&p.slug));
+    if let Some(resource) = apex_resource {
+        scope_catalog = Some(
+            resource
+                .allowed_scopes
+                .iter()
+                .map(|scope| super::scope_catalog::ScopeCatalogEntry {
+                    scope: scope.clone(),
+                    label: scope.clone(),
+                    description: "Approved managed APEX application scope".into(),
+                    sensitive: false,
+                    required: resource.default_scopes.contains(scope),
+                })
+                .collect(),
+        );
+    }
     if let (Some(product), Some(catalog)) = (google_product, scope_catalog.as_mut()) {
         let allowed = product.allowed_scopes();
         catalog.retain(|entry| allowed.contains(&entry.scope));
@@ -269,14 +289,14 @@ fn build_catalog_entry(
                 // client_id (public client). `user` mode never shows the card.
                 && (p.provider_type != "oauth2"
                     || p.credential_mode == "user"
-                    || (platform_client_id_present && platform_secret_present))
+                    || (platform_client_id_present && (platform_secret_present || p.apex_profile.is_some())))
         }),
-        platform_scope_allowlist: google_product.map(|p| p.allowed_scopes()).or_else(|| {
+        platform_scope_allowlist: apex_resource.map(|r|r.allowed_scopes.clone()).or_else(||google_product.map(|p| p.allowed_scopes()).or_else(|| {
             provider.and_then(|p| {
                 crate::services::scope_catalog::platform_scope_allowlist(&p.slug)
                     .map(|scopes| scopes.iter().map(|s| (*s).to_string()).collect())
             })
-        }),
+        })),
         requires_credential,
         openapi_spec_url: svc.openapi_spec_url,
         asyncapi_spec_url: svc.asyncapi_spec_url,

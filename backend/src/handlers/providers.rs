@@ -71,6 +71,10 @@ impl std::fmt::Debug for CreateProviderRequest {
 
 #[derive(Deserialize)]
 pub struct UpdateProviderRequest {
+    pub apex_profile: Option<crate::models::provider_config::ApexProfile>,
+    pub apex_api_key: Option<zeroize::Zeroizing<String>>,
+    pub rotate_apex_signing_key: Option<bool>,
+    pub retire_apex_previous_keys: Option<bool>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub is_active: Option<bool>,
@@ -173,6 +177,9 @@ fn validate_slug(slug: &str) -> AppResult<()> {
 
 #[derive(Debug, Serialize)]
 pub struct ProviderResponse {
+    pub apex_profile: Option<crate::models::provider_config::ApexProfile>,
+    pub has_apex_signing_key: bool,
+    pub has_apex_api_key: bool,
     pub id: String,
     pub slug: String,
     pub name: String,
@@ -235,6 +242,9 @@ fn provider_to_response(p: crate::models::provider_config::ProviderConfig) -> Pr
     let revocation = crate::services::oauth_revocation::effective_revocation(&p);
 
     ProviderResponse {
+        apex_profile: p.apex_profile.clone(),
+        has_apex_signing_key: p.apex_signing_key_encrypted.is_some(),
+        has_apex_api_key: p.apex_api_key_encrypted.is_some(),
         id: p.id,
         slug: p.slug,
         name: p.name,
@@ -732,7 +742,18 @@ pub async fn update_provider(
         body.api_key_url.as_deref(),
     )?;
 
+    if body.apex_profile.is_some()
+        || body.apex_api_key.is_some()
+        || body.rotate_apex_signing_key.is_some()
+        || body.retire_apex_previous_keys.is_some()
+    {
+        require_admin(&state, &auth_user).await?;
+    }
     let updates = provider_service::ProviderUpdateInput {
+        apex_profile: body.apex_profile,
+        apex_api_key: body.apex_api_key,
+        rotate_apex_signing_key: body.rotate_apex_signing_key,
+        retire_apex_previous_keys: body.retire_apex_previous_keys,
         name: body.name,
         description: body.description,
         is_active: body.is_active,
@@ -939,6 +960,9 @@ mod tests {
 
     fn make_provider(provider_type: &str) -> ProviderConfig {
         ProviderConfig {
+            apex_profile: None,
+            apex_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "provider-1".to_string(),
             slug: "provider-1".to_string(),
@@ -1221,4 +1245,23 @@ mod tests {
             }))
         );
     }
+}
+
+/// APEX client keys are a separate trust domain from NyxID login/OIDC keys.
+pub async fn apex_jwks(
+    State(state): State<AppState>,
+    Path(provider_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let provider = provider_service::get_provider(&state.db, &provider_id).await?;
+    let profile = provider
+        .apex_profile
+        .filter(|p| {
+            provider.is_active
+                && provider.token_endpoint_auth_method == "private_key_jwt"
+                && provider.apex_signing_key_encrypted.is_some()
+                && !p.public_jwks.is_empty()
+        })
+        .ok_or_else(|| AppError::NotFound("APEX client JWKS not found".into()))?;
+    let keys: Vec<_> = profile.public_jwks.into_iter().map(|j| serde_json::json!({"kty":j["kty"],"crv":j["crv"],"x":j["x"],"y":j["y"],"kid":j["kid"],"use":"sig","alg":"ES256"})).collect();
+    Ok(Json(serde_json::json!({"keys":keys})))
 }

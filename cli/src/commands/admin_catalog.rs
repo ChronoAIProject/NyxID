@@ -30,7 +30,14 @@ const TEMPLATES: &[(&str, &str)] = &[
 ];
 
 /// Fields that would put an OAuth client secret into a file.
-const PROVIDER_SECRET_FIELDS: &[&str] = &["client_id", "client_secret", "clear_client_credentials"];
+const PROVIDER_SECRET_FIELDS: &[&str] = &[
+    "apex_api_key",
+    "apex_signing_key_encrypted",
+    "apex_api_key_encrypted",
+    "client_id",
+    "client_secret",
+    "clear_client_credentials",
+];
 
 /// Service fields the update route cannot change.
 const SERVICE_CREATE_ONLY: &[&str] = &["service_type", "auth_method", "auth_key_name"];
@@ -222,6 +229,63 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
                 client_secret_env.as_deref(),
             )
             .await?;
+            print_provider(&updated, &auth)?;
+            Ok(())
+        }
+        AdminProviderCommands::SetApex {
+            provider,
+            profile_file,
+            client_id_env,
+            api_key_env,
+            rotate_signing_key,
+            retire_previous_keys,
+            auth,
+        } => {
+            let mut api = ApiClient::from_auth_with_credential_transport(&auth)?;
+            let current = find_provider(&mut api, &provider)
+                .await?
+                .ok_or_else(|| anyhow!("Provider not found: {provider}"))?;
+            let id = current["id"]
+                .as_str()
+                .ok_or_else(|| anyhow!("Provider has no ID"))?;
+            let mut body = nyxid_service_adapters::secret_json::SecretJson(json!({}));
+            if let Some(path) = profile_file {
+                let profile = read_document(&path)?;
+                reject_fields(
+                    &profile,
+                    &[
+                        "apex_api_key",
+                        "apex_signing_key_encrypted",
+                        "apex_api_key_encrypted",
+                        "client_secret",
+                        "private_key",
+                        "d",
+                    ],
+                    "APEX profile",
+                )?;
+                body["apex_profile"] = profile;
+                body["credential_mode"] = json!("admin");
+                body["supports_pkce"] = json!(true);
+                body["token_endpoint_auth_method"] = json!("private_key_jwt");
+            }
+            if let Some(name) = client_id_env {
+                body["client_id"] = json!(env_secret(&name)?.as_str());
+            }
+            if let Some(name) = api_key_env {
+                body["apex_api_key"] = json!(env_secret(&name)?.as_str());
+            }
+            if rotate_signing_key {
+                body["rotate_apex_signing_key"] = json!(true);
+            }
+            if retire_previous_keys {
+                body["retire_apex_previous_keys"] = json!(true);
+            }
+            if body.as_object().is_none_or(|o| o.is_empty()) {
+                bail!(
+                    "Supply an APEX profile, credential environment variable, or signing-key action"
+                );
+            }
+            let updated: Value = api.put(&format!("/providers/{id}"), &body.0).await?;
             print_provider(&updated, &auth)?;
             Ok(())
         }
@@ -2344,6 +2408,18 @@ fn print_provider(provider: &Value, auth: &AuthArgs) -> Result<()> {
                 yes_no(provider["has_oauth_config"].as_bool())
             );
             eprintln!("Redirect URI:  {}", redirect_uri(auth)?);
+            if let Some(profile) = provider.get("apex_profile").filter(|p| !p.is_null()) {
+                eprintln!("APEX signing kid: {}", text(profile, "signing_kid"));
+                eprintln!(
+                    "APEX JWKS: {}/.well-known/apex/{}/jwks.json",
+                    auth.resolved_base_url()?.trim_end_matches('/'),
+                    text(provider, "id")
+                );
+                eprintln!(
+                    "APEX public keys: {}",
+                    serde_json::to_string(&profile["public_jwks"])?
+                );
+            }
         }
     }
     Ok(())

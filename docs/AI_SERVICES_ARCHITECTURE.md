@@ -115,6 +115,19 @@ an old observation. It batch-loads legacy provider-token records to match owner,
 provider, token association and identical copied ciphertext. Ciphertext is never
 decrypted or exposed. Missing or ambiguous evidence remains unknown; connection
 IDs, retained developer apps and token expiry are not provenance evidence.
+Managed APEX observations additionally bind provider UUID, a domain-separated
+client-ID fingerprint, government environment and canonical catalog UUID.
+Their configuration revision fences installation atomically with the active
+provider and connection in the existing token-installation transaction. Execution
+checks client/provider/environment/catalog identity independently of signing/API
+key rotation, so rotating keys for the same client preserves consent. Missing or
+mismatched provenance requires reconnect before token/API-key materialization.
+An APEX token with no known usable lifetime, or an expired token without supported
+refresh, returns `CredentialUnavailable` and never takes the generic stale-token
+fallback. APEX reauthorization clears omitted old refresh/scopes; other providers
+retain their existing optional-field compatibility. The managed profile and
+resource transport contract are defined in [Service configuration](SERVICE_CONFIGURATION.md#managed-apex-oauth-applications).
+
 Observation writes never alter execution's credential source or pricing lane.
 Explicit platform binding wins over a retained user key. A legacy OAuth execution
 class of `user_owned` does not prove BYOK.

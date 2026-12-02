@@ -2099,6 +2099,33 @@ pub async fn validate_update_inputs(
     // and over-length values before provisioning a credential downstream
     // of a header-only update that would otherwise fail.
     if let Some(Some(list)) = default_request_headers {
+        if list.iter().any(|h| {
+            h.name
+                .eq_ignore_ascii_case(super::apex_oauth_service::API_KEY_HEADER)
+        }) {
+            if let Some(catalog_id) = &current.catalog_service_id {
+                if let Some(catalog) = db
+                    .collection::<crate::models::downstream_service::DownstreamService>(
+                        crate::models::downstream_service::COLLECTION_NAME,
+                    )
+                    .find_one(doc! {"_id":catalog_id})
+                    .await?
+                {
+                    if let Some(provider_id) = &catalog.provider_config_id {
+                        if super::provider_service::get_provider(db, provider_id)
+                            .await?
+                            .apex_profile
+                            .is_some()
+                        {
+                            return Err(AppError::ValidationError(
+                                "The APEX application key is managed by the OAuth application"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         super::default_header_service::validate_edit(
             list.clone(),
             current.default_request_headers.as_deref(),

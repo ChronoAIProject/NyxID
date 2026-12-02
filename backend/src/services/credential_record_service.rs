@@ -19,6 +19,8 @@ type DecryptFuture<'a> =
 pub(crate) const VERSIONS: &str = "secret_context_versions";
 pub(crate) const PLATFORM_OWNER: &str = "platform";
 pub(crate) struct CredentialRecord<'a> {
+    apex_protected: bool,
+    apex_admitted: bool,
     collection: &'static str,
     id: &'a str,
     owner: &'a str,
@@ -29,8 +31,13 @@ fn invalid() -> AppError {
 }
 fn fields(collection: &str) -> AppResult<&'static [&'static str]> {
     match collection {
-        crate::models::provider_config::COLLECTION_NAME
-        | crate::models::user_provider_credentials::COLLECTION_NAME => {
+        crate::models::provider_config::COLLECTION_NAME => Ok(&[
+            "client_id_encrypted",
+            "client_secret_encrypted",
+            "apex_signing_key_encrypted",
+            "apex_api_key_encrypted",
+        ]),
+        crate::models::user_provider_credentials::COLLECTION_NAME => {
             Ok(&["client_id_encrypted", "client_secret_encrypted"])
         }
         crate::models::user_provider_token::COLLECTION_NAME => Ok(&[
@@ -57,6 +64,8 @@ impl<'a> CredentialRecord<'a> {
         versions: &'a BTreeMap<String, u8>,
     ) -> Self {
         Self {
+            apex_protected: false,
+            apex_admitted: false,
             collection: crate::models::user_api_key::COLLECTION_NAME,
             id,
             owner,
@@ -66,6 +75,8 @@ impl<'a> CredentialRecord<'a> {
 
     pub(crate) fn provider(row: &'a ProviderConfig) -> Self {
         Self {
+            apex_protected: false,
+            apex_admitted: false,
             collection: crate::models::provider_config::COLLECTION_NAME,
             id: &row.id,
             owner: PLATFORM_OWNER,
@@ -74,6 +85,8 @@ impl<'a> CredentialRecord<'a> {
     }
     pub(crate) fn user_credentials(row: &'a UserProviderCredentials) -> Self {
         Self {
+            apex_protected: false,
+            apex_admitted: false,
             collection: crate::models::user_provider_credentials::COLLECTION_NAME,
             id: &row.id,
             owner: &row.user_id,
@@ -82,14 +95,28 @@ impl<'a> CredentialRecord<'a> {
     }
     pub(crate) fn key(row: &'a UserApiKey) -> Self {
         Self {
+            apex_protected: row
+                .oauth_app_observation
+                .as_ref()
+                .and_then(|o| o.issuing_app.as_ref())
+                .is_some(),
+            apex_admitted: false,
             collection: crate::models::user_api_key::COLLECTION_NAME,
             id: &row.id,
             owner: &row.user_id,
             versions: &row.secret_context_versions,
         }
     }
+    /// Only after the managed provider, issuing app, canonical catalog, owner and destination checks.
+    pub(crate) fn key_with_apex_admission(row: &'a UserApiKey) -> Self {
+        let mut record = Self::key(row);
+        record.apex_admitted = true;
+        record
+    }
     pub(crate) fn token(row: &'a UserProviderToken) -> Self {
         Self {
+            apex_protected: false,
+            apex_admitted: false,
             collection: crate::models::user_provider_token::COLLECTION_NAME,
             id: &row.id,
             owner: &row.user_id,
@@ -103,6 +130,12 @@ impl<'a> CredentialRecord<'a> {
         ciphertext: &'b [u8],
     ) -> DecryptFuture<'b> {
         Box::pin(async move {
+            if self.apex_protected
+                && !self.apex_admitted
+                && matches!(field, "access_token_encrypted" | "refresh_token_encrypted")
+            {
+                return Err(super::apex_oauth_service::reconnect());
+            }
             if !fields(self.collection)?.contains(&field) {
                 return Err(invalid());
             }
@@ -291,6 +324,9 @@ pub(crate) async fn decrypt_stored_field(
         Some(value) => bson::from_bson(value.clone()).map_err(|_| invalid())?,
     };
     CredentialRecord {
+        // Trusted operator census/migration reads are not resource credential supply.
+        apex_protected: false,
+        apex_admitted: false,
         collection,
         id,
         owner,

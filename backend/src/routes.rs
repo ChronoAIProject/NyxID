@@ -4165,6 +4165,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/jwks.json", get(handlers::oidc_discovery::jwks))
         .route(
+            "/apex/{provider_id}/jwks.json",
+            get(handlers::providers::apex_jwks),
+        )
+        .route(
             "/oauth-protected-resource",
             get(handlers::oidc_discovery::oauth_protected_resource),
         )
