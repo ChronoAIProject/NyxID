@@ -210,6 +210,21 @@ async fn rest_router_double_encoded_paths_never_borrow_literal_permission_or_cre
         for by_slug in [false, true] {
             let f = Fixture::new("rest_double_encoded_coverage").await;
             f.enroll(true).await;
+            // Exercise the connected legacy refusal with a bounded fixture wait.
+            // Async opt-in does not make a non-retainable request asynchronous.
+            let channel =
+                crate::services::notification_service::get_or_create_channel(&f.state.db, &f.owner)
+                    .await
+                    .unwrap();
+            f.state
+                .db
+                .collection::<Document>("notification_channels")
+                .update_one(
+                    doc! {"_id":channel.id},
+                    doc! {"$set":{"approval_timeout_secs":1_i32}},
+                )
+                .await
+                .unwrap();
             let mut grant = f.grant().await;
             grant
                 .execution
@@ -260,6 +275,7 @@ async fn rest_router_double_encoded_paths_never_borrow_literal_permission_or_cre
                 .delete_many(doc! {})
                 .await
                 .unwrap();
+            test_utils::set_test_approval_preference(&f.state.db, &f.owner, false).await;
             let allowed = f.call(&route(wire)).await;
             assert_eq!(allowed.0, StatusCode::OK, "{}", allowed.1);
             let requests = f.server.received_requests().await.unwrap();
@@ -371,6 +387,17 @@ async fn reviewed_rest_concrete_colons_and_parentheses_replay_or_fall_back_befor
 async fn reviewed_typed_replay_keeps_argument_colons_for_assistant_operation_scopes() {
     let (mut f, row) = assistant("reviewed_typed_colon_scope").await;
     configure(&mut f, "api-google-sheets", GoogleProduct::Sheets).await;
+    // This case targets an unconstrained typed argument. The independent Sheets
+    // catalog policy rejects ':' in spreadsheet IDs before permission admission.
+    f.state
+        .db
+        .collection::<Document>("downstream_services")
+        .update_one(
+            doc! {"_id":&f.catalog},
+            doc! {"$unset":{"proxy_operation_policy":""}},
+        )
+        .await
+        .unwrap();
     let endpoint = f.state.db.collection::<crate::models::service_endpoint::ServiceEndpoint>("service_endpoints")
         .find_one(doc! {"service_id":&f.catalog,"method":"PUT","path":"/v4/spreadsheets/{spreadsheetId}/values/{range}"})
         .await.unwrap().unwrap();
@@ -404,6 +431,7 @@ async fn reviewed_typed_replay_keeps_argument_colons_for_assistant_operation_sco
     proxy_service::TARGET_HTTP_CLIENT_BUILDER.scope(echo.client_builder.clone(), async {
         let first = typed_request_for_book(&f,"api-google-sheets","sheets_update_values","Acceptance!A1:B1","event:42").await;
         assert!(!first.0,"{}",first.1);
+        assert_eq!(count(&f, "approval_requests").await, 1, "{}", first.1);
         let request=proposal(&f).await;
         proposals::decide(&f.state,&f.owner,&request.id,&decision(&request,"operation")).await.unwrap();
         finish(&f,&row,"Review the scoped operation").await;
