@@ -6,7 +6,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { useState } from "react";
-import { toast } from "sonner";
+import { ApiError } from "@/lib/api-client";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -55,27 +55,35 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
   const currentBill = bill.data;
   const charges = useCappedItems(currentBill?.charges ?? []);
   const history = useBillingInvoices(page, enabled, ownerId);
+  const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
   const [originals, setOriginals] = useState<Record<string, string>>({});
   const [downloading, setDownloading] = useState<string | null>(null);
   if (!enabled) return null;
   async function receipt(invoice: UsageInvoice) {
     setDownloading(invoice.id);
+    setDownloadErrors(previous => ({ ...previous, [invoice.id]: "" }));
+    setOriginals(previous => ({ ...previous, [invoice.id]: "" }));
     try {
-      const result = await downloadUsageInvoice(invoice.id, ownerId);
-      if (result === "original") {
-        const url = await originalInvoiceReceiptUrl(invoice.id, ownerId);
-        setOriginals(previous => ({ ...previous, [invoice.id]: url }));
-      }
+      await downloadUsageInvoice(invoice.id, ownerId);
     } catch (error) {
-      toast.error(
-        translateErrorMessage(error instanceof Error
-          ? error.message
-          : "The receipt could not be downloaded. Try again shortly."),
-      );
+      setDownloadErrors(previous => ({ ...previous, [invoice.id]: error instanceof Error
+        ? error.message : "The receipt could not be downloaded. Try again shortly." }));
+      const fallbackAvailable = error instanceof ApiError && (error.status === 404 || (
+        error.status === 503 && error.errorResponse.error === "invoice_pdf_unavailable"
+      ));
+      if (fallbackAvailable) {
+        try {
+          const url = await originalInvoiceReceiptUrl(invoice.id, ownerId);
+          setOriginals(previous => ({ ...previous, [invoice.id]: url }));
+        } catch {
+          // Keep the PDF error visible; the same download action can retry.
+        }
+      }
     } finally {
       setDownloading(null);
     }
   }
+
   return (
     <>
       <Card>
@@ -206,6 +214,7 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
                     onClick={() => void receipt(invoice)}
                   >{translateUi(BILLING_FIELD_LABELS.downloadReceipt)}</Button>
                 </div>
+                {downloadErrors[invoice.id] && <p role="alert" className="mt-3 type-secondary text-destructive">{translateErrorMessage(downloadErrors[invoice.id])}</p>}
                 {originals[invoice.id] && <a className="type-button underline" href={originals[invoice.id]} target="_blank" rel="noopener noreferrer">{translateUi("Download original invoice (without SGD summary)")}</a>}
                 <dl className="mt-3 space-y-2">
                   <Amount

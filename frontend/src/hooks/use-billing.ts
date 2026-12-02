@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/stores/auth-store";
-import { api, apiFetch, ApiError } from "@/lib/api-client";
+import { api, apiFetch } from "@/lib/api-client";
 import {
   type BillingWalletResponse,
   type BillingProfile,
@@ -180,27 +180,21 @@ export function useTopUpHistory(page = 1, perPage = 10, period = "all", ownerId?
 }
 
 /** Authenticated blob download avoids opening a popup after asynchronous work. */
-export async function downloadUsageInvoice(lagoInvoiceId: string, ownerId?: string): Promise<"pdf" | "original"> {
+export async function downloadUsageInvoice(lagoInvoiceId: string, ownerId?: string): Promise<void> {
   const path = `/billing/invoices/${encodeURIComponent(lagoInvoiceId)}`;
-  try {
-    const response = await apiFetch(billingOwnerPath(`${path}/pdf`, ownerId));
-    const blob = await response.blob();
-    if (!response.headers.get("Content-Type")?.toLowerCase().startsWith("application/pdf"))
-      throw new Error("The receipt could not be downloaded. Try again shortly.");
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `invoice-${lagoInvoiceId}.pdf`;
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    return "pdf";
-  } catch (error) {
-    if (!(error instanceof ApiError) || error.status !== 404) throw error;
-    // The caller displays an explicit fallback link labelled without SGD summary.
-    return "original";
-  }
+  // This read never opts into creditsDenial: every PDF error is inline only.
+  const response = await apiFetch(billingOwnerPath(`${path}/pdf`, ownerId));
+  const blob = await response.blob();
+  if (!response.headers.get("Content-Type")?.toLowerCase().startsWith("application/pdf"))
+    throw new Error("The receipt could not be downloaded. Try again shortly.");
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `invoice-${lagoInvoiceId}.pdf`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 /** Credit/top-up invoices keep their existing original-document endpoint. */
 export async function openInvoiceReceipt(lagoInvoiceId: string, ownerId?: string): Promise<void> {

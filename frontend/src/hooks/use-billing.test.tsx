@@ -304,23 +304,36 @@ describe("invoice PDF download", () => {
     const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
     const open = vi.spyOn(window, "open");
     mockFetch.mockResolvedValue(new Response("%PDF-1.7", { headers: { "Content-Type": "application/pdf" } }));
-    expect(await downloadUsageInvoice("invoice/id", "org")).toBe("pdf");
+    expect(await downloadUsageInvoice("invoice/id", "org")).toBeUndefined();
     expect(mockFetch).toHaveBeenCalledWith("/billing/invoices/invoice%2Fid/pdf?owner_id=org");
     expect(click).toHaveBeenCalledOnce();
     expect(create).toHaveBeenCalledOnce();
     expect(open).not.toHaveBeenCalled();
     vi.restoreAllMocks();
   });
-  it("offers an explicit original link on 404 and never silently falls back on auth/server errors", async () => {
+  it("propagates every PDF failure for inline handling without opting into funding prompts", async () => {
     const { downloadUsageInvoice } = await import("./use-billing");
-    const { ApiError } = await import("@/lib/api-client");
-    const failure = (status: number) => new ApiError(status, { error: "not_found", error_code: 1, message: "Unavailable" });
-    mockFetch.mockRejectedValue(failure(404));
-    expect(await downloadUsageInvoice("invoice")).toBe("original");
-    expect(mockGet).not.toHaveBeenCalled();
-    for (const status of [401, 403, 500]) {
-      mockFetch.mockRejectedValue(failure(status));
-      await expect(downloadUsageInvoice("invoice")).rejects.toMatchObject({ status });
+    const { ApiError, apiFetch } = await vi.importActual<typeof import("@/lib/api-client")>("@/lib/api-client");
+    const { useCreditsDenialStore } = await import("@/stores/credits-denial-store");
+    const notify = vi.spyOn(useCreditsDenialStore.getState(), "notify");
+    // Exercise the authenticated transport too, including its ordinary 401
+    // identity confirmation. PDF requests must not supply creditsDenial.
+    mockFetch.mockImplementation(apiFetch);
+    try {
+      for (const [status, error] of [[404, "not_found"], [503, "invoice_pdf_unavailable"], [503, "oauth_authority_unavailable"], [500, "internal"], [401, "unauthorized"], [403, "forbidden"], [402, "billing_not_configured"], [402, "insufficient_credits"]] as const) {
+        vi.stubGlobal("fetch", vi.fn(async (url: string) => url.includes("/users/me")
+          ? new Response("{}", { status: 200 })
+          : new Response(JSON.stringify({ error, error_code: error === "invoice_pdf_unavailable" ? 11310 : 11300, message: "PDF read failed" }), { status, headers: { "Content-Type": "application/json" } })));
+        await expect(downloadUsageInvoice("invoice", "org")).rejects.toBeInstanceOf(ApiError);
+        expect(mockFetch).toHaveBeenLastCalledWith("/billing/invoices/invoice/pdf?owner_id=org");
+      }
+      expect(mockGet).not.toHaveBeenCalled();
+      expect(mockPost).not.toHaveBeenCalled();
+      expect(notify).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      mockFetch.mockReset();
     }
   });
 });
