@@ -12,6 +12,8 @@ use tokio_tungstenite::{
 };
 use zeroize::Zeroize;
 
+use crate::crypto::secret_json::{SecretJson, to_secret_string};
+
 pub(super) const INTENTS: u64 = 1 | (1 << 9) | (1 << 12) | (1 << 15);
 const MAX_PENDING: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -92,6 +94,22 @@ fn close_failure(code: u16) -> Failure {
     }
 }
 
+fn authentication_payload(token: &str, resume: &Resume) -> SecretJson {
+    SecretJson(if resume.session_id.is_empty() {
+        json!({"op":2,"d":{"token":token,"intents":INTENTS,"properties":{"os":std::env::consts::OS,"browser":"NyxID","device":"NyxID"}}})
+    } else {
+        json!({"op":6,"d":{"token":token,"session_id":resume.session_id,"seq":resume.sequence}})
+    })
+}
+
+fn authentication_message(payload: &SecretJson) -> Result<Message, Failure> {
+    let text = to_secret_string(payload).map_err(|_| Failure::Protocol)?;
+    let text = bytes::Bytes::from_owner(text)
+        .try_into()
+        .map_err(|_| Failure::Protocol)?;
+    Ok(Message::Text(text))
+}
+
 /// One connection, with a bounded serial dispatch queue. Heartbeats/read/ACK
 /// continue while shared ingress awaits a callback. Resume advances only after
 /// ordered dispatch completes (including its fenced checkpoint write).
@@ -154,19 +172,12 @@ where
     else {
         return Failure::Protocol;
     };
-    let mut identify = if resume.session_id.is_empty() {
-        json!({"op":2,"d":{"token":token,"intents":INTENTS,"properties":{"os":std::env::consts::OS,"browser":"NyxID","device":"NyxID"}}})
-    } else {
-        json!({"op":6,"d":{"token":token,"session_id":resume.session_id,"seq":resume.sequence}})
+    let mut identify = authentication_payload(token, resume);
+    let message = match authentication_message(&identify) {
+        Ok(message) => message,
+        Err(failure) => return failure,
     };
-    let sent = matches!(
-        timeout(
-            IO_TIMEOUT,
-            ws.send(Message::Text(identify.to_string().into()))
-        )
-        .await,
-        Ok(Ok(()))
-    );
+    let sent = matches!(timeout(IO_TIMEOUT, ws.send(message)).await, Ok(Ok(())));
     if let Some(Value::String(secret)) = identify.pointer_mut("/d/token") {
         secret.zeroize();
     }
