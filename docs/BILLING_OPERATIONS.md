@@ -260,9 +260,9 @@ space. Only the page-tree root is replaced; other original object definitions
 retain their numbers and contents. It identifies the invoice
 number/date and USD/SGD/rate facts only. Original `/download` and Lago email PDFs
 lack the summary. Provider-side PDF/detail/decode/FX/fetch/render failures return
-HTTP503 `invoice_pdf_unavailable` (11310), with a fixed safe message. A fallback
+HTTP 503 `invoice_pdf_unavailable` (11310), with a fixed safe message. A fallback
 is separately clicked and labelled "Download original invoice (without SGD
-summary)" only for404 or this precise503 key, with no automatic navigation or
+summary)" only for 404 or this precise 503 key, with no automatic navigation or
 funding UI. Auth failures and MongoDB errors keep their existing responses. Finance
 acceptance of the labels, summary and canonical delivered document remains a
 separate launch gate. It creates no adviser-letter prerequisite.

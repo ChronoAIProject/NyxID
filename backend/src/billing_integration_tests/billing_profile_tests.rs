@@ -711,6 +711,29 @@ async fn profile_tax_hold_release_fences_audit_and_revalidation() {
         .update_one(doc! {"_id":&owner}, doc! {"$set":{"role_ids":[admin]}})
         .await
         .unwrap();
+    for method in [
+        crate::mw::auth::AuthMethod::ApiKey,
+        crate::mw::auth::AuthMethod::AccessToken,
+    ] {
+        let mut admin_identity = crate::test_utils::test_auth_user(&owner);
+        admin_identity.auth_method = method;
+        if method == crate::mw::auth::AuthMethod::AccessToken {
+            admin_identity.oauth_client_id = Some("synthetic-third-party-client".into());
+        }
+        let denied = crate::handlers::admin_billing::release_profile_tax_guard(
+            State(state.clone()),
+            admin_identity,
+            Path(owner.clone()),
+            Json(release()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            denied.status_code(),
+            StatusCode::FORBIDDEN,
+            "an admin still requires first-party human authority"
+        );
+    }
     assert_eq!(
         crate::handlers::admin_billing::release_profile_tax_guard(
             State(state.clone()),

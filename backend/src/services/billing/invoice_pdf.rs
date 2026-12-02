@@ -44,63 +44,79 @@ pub fn allowed_url(raw: &str, c: &AppConfig) -> AppResult<Url> {
     }
     Ok(url)
 }
+fn fetch_refusal(code: &'static str, hop: usize) -> AppError {
+    tracing::warn!(code, hop, "Invoice PDF retrieval unavailable");
+    unavailable()
+}
 pub async fn fetch(raw: &str, c: &AppConfig) -> AppResult<Vec<u8>> {
     let operation = async {
-        let mut url = allowed_url(raw, c)?;
+        let mut url = allowed_url(raw, c).map_err(|_| fetch_refusal("origin_not_allowed", 0))?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|_| unavailable())?;
+            .map_err(|_| fetch_refusal("client_unavailable", 0))?;
         for hop in 0..=3 {
             // Dedicated unauthenticated client: no caller/provider credentials or cookies.
             let mut response = client
                 .get(url.clone())
                 .send()
                 .await
-                .map_err(|_| unavailable())?;
+                .map_err(|_| fetch_refusal("transport", hop))?;
             if response.status().is_redirection() {
-                if hop == 3 || !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-                    return Err(unavailable());
+                if hop == 3 {
+                    return Err(fetch_refusal("too_many_redirects", hop));
+                }
+                if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                    return Err(fetch_refusal("redirect_status", hop));
                 }
                 let location = response
                     .headers()
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
-                    .ok_or_else(unavailable)?;
-                let next = url.join(location).map_err(|_| unavailable())?;
-                url = allowed_url(next.as_str(), c)?;
+                    .ok_or_else(|| fetch_refusal("invalid_location", hop))?;
+                let next = url
+                    .join(location)
+                    .map_err(|_| fetch_refusal("invalid_location", hop))?;
+                url = allowed_url(next.as_str(), c)
+                    .map_err(|_| fetch_refusal("origin_not_allowed", hop + 1))?;
                 // Drop the body without reading it (zero redirect body bytes retained).
                 // Signed URLs, Locations and query strings are never logged.
                 continue;
             }
-            if !response.status().is_success()
-                || response
-                    .content_length()
-                    .is_some_and(|n| n > MAX_BYTES as u64)
+            if !response.status().is_success() {
+                return Err(fetch_refusal("http_status", hop));
+            }
+            if response
+                .content_length()
+                .is_some_and(|n| n > MAX_BYTES as u64)
             {
-                return Err(unavailable());
+                return Err(fetch_refusal("too_large", hop));
             }
             let mut bytes = vec![];
-            while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| fetch_refusal("transport", hop))?
+            {
                 if bytes
                     .len()
                     .checked_add(chunk.len())
                     .is_none_or(|n| n > MAX_BYTES)
                 {
-                    return Err(unavailable());
+                    return Err(fetch_refusal("too_large", hop));
                 }
                 bytes.extend_from_slice(&chunk);
             }
             if !bytes.starts_with(b"%PDF-") {
-                return Err(unavailable());
+                return Err(fetch_refusal("not_pdf", hop));
             }
             return Ok(bytes);
         }
-        Err(unavailable())
+        Err(fetch_refusal("too_many_redirects", 3))
     };
     tokio::time::timeout(std::time::Duration::from_secs(15), operation)
         .await
-        .map_err(|_| unavailable())?
+        .map_err(|_| fetch_refusal("timeout", 0))?
 }
 
 // Three explicit objects plus the writer's xref stream and its trailer Size.
