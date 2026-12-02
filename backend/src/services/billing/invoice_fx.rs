@@ -196,10 +196,10 @@ pub async fn snapshot(
         )
         .upsert(true)
         .await;
-    if let Err(e) = result {
-        if !super::provisioning::is_duplicate_key_error(&e) {
-            return Err(e.into());
-        }
+    if let Err(e) = result
+        && !super::provisioning::is_duplicate_key_error(&e)
+    {
+        return Err(e.into());
     }
     missing(db, &invoice.id, false).await?;
     Ok(rows
