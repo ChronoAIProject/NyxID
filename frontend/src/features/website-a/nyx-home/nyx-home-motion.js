@@ -851,6 +851,9 @@ void main(){
     const SPAN = 0.2, SCATTER = 0.2, GROW = 0.6, END = SPAN + SCATTER + GROW;
     /* the dot size follows the painting's height, so Nyx gets about the same number of dots on a laptop as on a big monitor */
     let CELL = 4, W = 0, H = 0, dpr = 1, cols = 0, rows = 0, paper = false;
+    /* picEnd: on a phone or tablet, how far below the box's top the picture ends (the box runs on behind the words);
+       0 on a desktop. The reveal finishes when that line reaches the bottom of the screen. */
+    let picEnd = 0;
     /* one entry per dot: rad its full radius in px (0 = no dot), rgba its colour, turn its random place in the scatter */
     let rad = null, rgba = null, turn = null, pic = null; /* pic: 255 for a dot of the picture, 0 for a dot of the faint field around it */
     /* the desktop panel's right-hand fade, for the WebGL painter, which draws it live so it can drift (see the shader):
@@ -874,9 +877,15 @@ void main(){
       /* topX: on a desktop the box also starts higher, at the very top of the section, covering the empty lead-in
          above the old box (the section's top padding). That is room for the picture to carry on upward and blend into
          the section above. It is measured, not read from the stylesheet: how far the box's top is above where the
-         padding ends. On a phone it is 0. As with `extra`, her size and place ignore it (Hg is the box without both). */
-      const topX = Math.max(0, Math.min(H * 0.4, (parseFloat(getComputedStyle(host).paddingTop) || 0) - artBox.offsetTop));
-      const Hg = H - extra - topX;
+         padding ends. As with `extra`, her size and place ignore it (Hg is the box without both). */
+      /* phoneH: on a phone or tablet the box is the whole section, words included (see .close-art in the stylesheet).
+         The picture fills the part above the words: from the box's top to 20px above the headline. Her size, her place
+         and the dot size are worked out from that height (Hg); the rest of the box runs on behind the words. */
+      const headEl = host.querySelector('.big');
+      const phoneH = W <= 900 && headEl ? Math.max(0, headEl.getBoundingClientRect().top - canvas.getBoundingClientRect().top - 20) : 0;
+      const topX = phoneH ? 0 : Math.max(0, Math.min(H * 0.4, (parseFloat(getComputedStyle(host).paddingTop) || 0) - artBox.offsetTop));
+      const Hg = phoneH || H - extra - topX;
+      picEnd = phoneH;
       CELL = Math.round(Math.max(2.3, Math.min(4, Hg / 375)) * dpr * 2) / 2 / dpr;
       cols = Math.ceil(W / CELL); rows = Math.ceil(H / CELL);
       const rowsG = Math.ceil(Hg / CELL);
@@ -902,10 +911,10 @@ void main(){
          On a desktop the painting is drawn 30% larger than that, growing rightward from the column's left line, with two limits:
          - at most a fifth taller than the screen, or the star crown and the feet are both cut off;
          - it shrinks back until its visible edge clears the closing headline by 16px.
-         On a phone or tablet it keeps the base size: the column is the whole screen there, so anything larger would run
-         into the screen edges and into the headline below it. */
+         On a phone or tablet she fills the height above the headline (2% over it), so she is wider than a phone and her
+         sky runs off both sides; without a measured headline she keeps the base size. */
       const base = Math.min(boxW / sw, (rowsG * 1.06) / sh);
-      let sc = wideArt ? Math.min(base * 1.3, (rowsG * 1.2) / sh) : base;
+      let sc = wideArt ? Math.min(base * 1.3, (rowsG * 1.2) / sh) : phoneH ? (rowsG * 1.02) / sh : base;
       /* SLIDE: how far the oval is slid left on a desktop, as a share of its own width. EDGE: the room, in px, its box keeps from the screen's left edge. */
       const SLIDE = 0.24, EDGE = 0;
       /* guardX: the x, in px, that no dot of the painting may pass on a desktop (16px short of the words) */
@@ -944,7 +953,7 @@ void main(){
          further left again, so the arm now sits to the left of the logo. The slide stops where the oval's box would
          pass the screen's left edge (EDGE px inside it), so the oval is never cut off. */
       const slide = wideArt ? Math.min(dw * SLIDE, Math.max(0, boxX - EDGE / CELL)) : 0;
-      const ox = wideArt ? boxX - slide : (W / CELL - dw) / 2, oy = topX / CELL + (rowsG - dh) / 2 + rowsG * 0.03;
+      const ox = wideArt ? boxX - slide : (W / CELL - dw) / 2, oy = phoneH ? (rowsG - dh) / 2 : topX / CELL + (rowsG - dh) / 2 + rowsG * 0.03;
       /* --- the painting's pixels, and its extension past the oval ---
          The source only has paint inside the oval; outside it is the gilt frame. To let the picture run on past the
          oval, the area outside is filled with the painting's own edge, mirrored: a point a little outside the rim takes
@@ -996,30 +1005,13 @@ void main(){
         const s = (at((v + 0.5) * ah, ah) * aw + at((u + 0.5) * aw, aw)) * 4;
         for (let k = 0; k < 3; k++) { const near = A[s + k] + (soft[s + k] - A[s + k]) * w; data[i * 4 + k] = near + (amb[s + k] - near) * w2; }
       }
-      /* the extension's outline: a smooth random field (three layers of value noise, the same on every load, so day and
-         night and every resize draw the same shape). It decides, direction by direction, how far past the oval the
-         picture reaches, which makes the outline an uneven cloud and not a second, larger oval. */
-      const hash = (x, y) => { let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263)) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); return ((h ^ (h >>> 16)) >>> 0) / 4294967295; };
-      const vnoise = (x, y) => {
-        const xi = Math.floor(x), yi = Math.floor(y), fx = x - xi, fy = y - yi, ex = fx * fx * (3 - 2 * fx), ey = fy * fy * (3 - 2 * fy);
-        const a = hash(xi, yi), b = hash(xi + 1, yi), c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1);
-        return a + (b - a) * ex + (c - a) * ey + (a - b - c + d) * ex * ey;
-      };
-      const cloud = (x, y) => (vnoise(x, y) + 0.5 * vnoise(x * 2.1 + 11.5, y * 2.1 + 4.2) + 0.25 * vnoise(x * 4.3 + 3.1, y * 4.3 + 8.7)) / 1.75;
       /* desktop panel: fillEnd is where its right-hand fade has reached nothing (16px short of the words, or 55% of the
          screen if the words cannot be measured); BLEND is how wide that fade is */
-      const tall = dh / dw, fillEnd = isFinite(guardX) ? guardX : W * 0.55, BLEND = clamp(W * 0.15, 130, 260);
+      const fillEnd = isFinite(guardX) ? guardX : W * 0.55, BLEND = clamp(W * 0.15, 130, 260);
       /* with WebGL the fade is drawn live and its end drifts by up to DRIFT either way (never past fillEnd); the plain
          canvas cannot redraw every frame, so there the fade is worked into the dots once and stands still */
       const bakeFade = !painter || painter.soft, DRIFT = reduce ? 0 : BLEND * 0.18;
       fade.end = fillEnd - DRIFT; fade.width = wideArt && !bakeFade ? BLEND : 0; fade.drift = DRIFT;
-      /* tell the stylesheet where the oval is, for the night halo behind it (a background, see .close-art canvas):
-         its centre, and 1.3 times its half-width and half-height. Written on the painting's box, so a replaced canvas still reads it. */
-      artBox.style.setProperty('--hx', `${((ox + dw / 2) * CELL).toFixed(1)}px`);
-      artBox.style.setProperty('--hy', `${((oy + dh / 2) * CELL).toFixed(1)}px`);
-      /* a desktop has the filled panel and no oval halo (its size is set to nothing); a phone has the halo and no panel */
-      artBox.style.setProperty('--hw', wideArt ? '0px' : `${((dw / 2) * CELL * 1.3).toFixed(1)}px`);
-      artBox.style.setProperty('--hh', wideArt ? '0px' : `${((dh / 2) * CELL * 1.3).toFixed(1)}px`);
       /* the panel's two straight edges, for the stylesheet (see .close-art canvas): the right-hand fade starts at --fs
          and is --fw wide; the bottom fade runs from --bs (the top of the footer) to --be (the bottom of
          the page). The picture itself is not faded: it carries on down through the footer, and the footer is where it
@@ -1055,14 +1047,11 @@ void main(){
       const field = paper ? [86, 80, 54] : [196, 182, 252];
       const tiny = 0.1 * CELL; /* a dot smaller than this is too small to see and is left out */
       for (let i = 0; i < n; i++) {
-        const c = i % cols, r = Math.floor(i / cols);
-        const u = (c + 0.5 - ox) / dw - 0.5, v = (r + 0.5 - oy) / dh - 0.5;
-        const e = (u * u + v * v) * 4; /* 1 on the oval's edge */
-        /* the painting, fading into the field over a wide band: dots shrink and dim toward the oval's edge */
+        const c = i % cols;
         const R = data[i * 4], G = data[i * 4 + 1], B = data[i * 4 + 2];
         const lum = (0.299 * R + 0.587 * G + 0.114 * B) / 255;
         /* how much of the picture's ink this dot carries (s): 1 = all of it, 0 = none. */
-        const re = Math.sqrt(e), xpx = (c + 0.5) * CELL, ypx = (r + 0.5) * CELL;
+        const xpx = (c + 0.5) * CELL;
         let s = 0, seeThrough = 1;
         if (wideArt) {
           /* desktop: a filled panel. The picture is solid from the screen's left edge, top to bottom: inside the oval
@@ -1073,14 +1062,11 @@ void main(){
           s = xpx < fillEnd ? 1 : 0;
           /* without WebGL the right-hand fade is worked into each dot's transparency here, once (seeThrough) */
           if (bakeFade && s) { const f = clamp((fillEnd - xpx) / BLEND, 0, 1); seeThrough = f * f * f * (f * (f * 6 - 15) + 10); if (seeThrough <= 0) s = 0; }
-        } else if (re <= 0.6) s = 1;
-        else if (re < 1.72) {
-          /* phone and tablet: the picture sits above the words and fades outward in every direction. It is all there
-             out to about three quarters of the oval's radius, then falls in one even slope through the rim and on to
-             `reach` (about 1.3 to 1.6 of the radius, as the cloud field says for this direction); at the screen's
-             side edges the fade just runs off the screen. */
-          const reach = 1.15 + 0.55 * cloud(u * 3.1 + 7.3, v * 3.1 * tall + 2.9);
-          if (re < reach) s = Math.min(1, 1.25 * (reach - re) / Math.max(0.05, reach - 0.6));
+        } else {
+          /* phone and tablet: every dot carries the whole picture; around the oval it carries the painting's own
+             blurred colours (see `data` above), so there is no oval edge. The stylesheet does all the fading: the box's
+             mask veils the top and a wash of the section's colour lies over the bottom, behind the words. */
+          s = 1;
         }
         /* the slope is eased at both ends (s*s*(3-2s)): it leaves full strength gradually, and it arrives at nothing
            gradually. Without the easing the fade stopped while its dots were still a visible size, and that last step
@@ -1364,7 +1350,10 @@ void main(){
       /* (the box now also covers the footer, so "the painting fills the screen" is that much before the box's own
          bottom reaches the bottom of the screen: the end is moved up by the footer's share, --art-extra) */
       const footShare = () => parseFloat(getComputedStyle(host).getPropertyValue('--art-extra')) || 0;
-      env.ctx.add(() => ScrollTrigger.create({ trigger: artBox, start: 'top 90%', end: () => `bottom bottom+=${footShare()}`, invalidateOnRefresh: true, onUpdate: (st) => reveal(st.progress * END), onRefresh: (st) => reveal(st.progress * END) }));
+      /* (on a phone or tablet the box also covers the words, so the end is where the picture ends instead: picEnd.
+         It also starts sooner there, while the box's top is still 40px below the screen: the veil (see .close-art in the
+         stylesheet) hides nearly all of its first 40px, so the picture is already developing when its first dots come into view.) */
+      env.ctx.add(() => ScrollTrigger.create({ trigger: artBox, start: () => (picEnd ? 'top bottom+=40' : 'top 90%'), end: () => (picEnd ? `top+=${picEnd} bottom` : `bottom bottom+=${footShare()}`), invalidateOnRefresh: true, onUpdate: (st) => reveal(st.progress * END), onRefresh: (st) => reveal(st.progress * END) }));
     });
     img.src = canvas.dataset.nyx;
     /* switching day and night redraws the dots for the new ground */
