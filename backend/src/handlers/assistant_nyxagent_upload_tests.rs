@@ -265,6 +265,7 @@ async fn check_turn(
             .unwrap();
     let (sender, _receiver) = broadcast::channel(256);
     let mut events = Events {
+        inflight: None,
         checkpoint: None,
         sender,
         cursor: 0,
@@ -704,6 +705,7 @@ async fn scanned_pdf_runtime_delivers_parent_pages_through_real_thread_image_rou
                 .unwrap();
         let (sender, _receiver) = broadcast::channel(256);
         let mut events = Events {
+            inflight: None,
             checkpoint: None,
             sender,
             cursor: 0,

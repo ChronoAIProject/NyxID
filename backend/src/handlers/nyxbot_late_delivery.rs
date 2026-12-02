@@ -23,7 +23,9 @@ const INCOMPLETE: &str = "\n\n[Incomplete — I could not finish this turn.]";
 pub(super) fn answer(text: &str, failed: bool) -> String {
     if failed {
         if text.trim().is_empty() {
-            engine::TurnError::new("outcome_unknown").message
+            engine::TurnError::new("outcome_unknown")
+                .message
+                .to_string()
         } else {
             format!("{text}{INCOMPLETE}")
         }
@@ -294,7 +296,7 @@ fn provider_stream_inner(
                     } else if error.code == "assistant_start_unavailable" {
                         error.message = Notice::DependencyUnavailable.text(language).into();
                     } else if error.code == "capacity_exceeded" {
-                        error.message = crate::services::channel_notices::capacity(language,error.capacity_wait_ms());
+                        error.message = crate::services::channel_notices::capacity(language,error.capacity_wait_ms()).into();
                     }
                     error
                 });
@@ -1345,6 +1347,7 @@ fn settled_answer(message: &AssistantMessage, d: &ChannelTurnDelivery) -> String
                         .map(|route| route.reason.as_str()),
                 )
                 .message
+                .to_string()
         };
         if message.text.trim().is_empty() {
             failure

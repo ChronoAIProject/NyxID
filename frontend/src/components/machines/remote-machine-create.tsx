@@ -89,7 +89,7 @@ type Props = {
   readonly initialFreeSlot?: boolean;
 };
 
-/** The single hosted creation form, mounted by the fourth machine setup option. */
+/** The single hosted creation form, mounted by the Managed by NyxID setup option. */
 export function RemoteMachineCreate(props: Props) {
   useUiTranslation();
   const ownerId = useAuthStore((state) => state.user?.id);
@@ -607,6 +607,7 @@ function HostedCreateForm({ onCreated, onCancel, initialFreeSlot = true }: Props
           </GroupedRow>
         </GroupedList>
         <GroupedDialogActions
+          inline
           intent="create"
           cancel={onCancel ?? (() => window.location.assign("/assistant/machines"))}
           label={translateUi("hosted machine configuration")}

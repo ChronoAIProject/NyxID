@@ -9,7 +9,76 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::models::assistant_conversation::{COLLECTION_NAME, StreamReply};
+use crate::errors::AppResult;
+use crate::models::assistant_conversation::{
+    ActiveTurn, AssistantConversation, COLLECTION_NAME, StreamReply,
+};
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static CHECKPOINT_WRITES: tokio::sync::mpsc::UnboundedSender<bool>;
+    pub(crate) static BEFORE_CHECKPOINT_WRITE: std::sync::Arc<dyn Fn(StreamReply)->futures::future::BoxFuture<'static,()>+Send+Sync>;
+}
+
+/// Validate the complete saved snapshot, including ordinary/retained proof
+/// compatibility. Callers withhold the whole reply, including replay cursors.
+pub(crate) fn matches_snapshot(
+    row: &AssistantConversation,
+    turn: &ActiveTurn,
+    reply: &StreamReply,
+) -> bool {
+    window_matches_snapshot(row, turn)
+        && (!super::execution_permission_dispatch::proposals::retained_turn(row) || {
+            let key = turn
+                .restart_admission
+                .as_ref()
+                .and_then(|source| source.window.as_ref())
+                .map(|window| window.key.as_str());
+            let producing_key = reply.window_key.as_deref().or_else(|| {
+                reply
+                    .upstream
+                    .as_ref()
+                    .map(|cursor| cursor.window_key.as_str())
+            });
+            producing_key == key
+                && reply.upstream.as_ref().is_none_or(|cursor| {
+                    Some(cursor.window_key.as_str()) == key
+                        && turn.running_response.as_ref().is_none_or(|response| {
+                            response.response_id == cursor.response_id
+                                && response.credential_api_key_id == row.credential_api_key_id
+                        })
+                })
+        })
+        && super::execution_permission_dispatch::proposals::checkpoint_identity(row, turn)
+            .is_ok_and(|expected| expected == reply.retained_authority)
+}
+
+pub(crate) fn window_matches_snapshot(row: &AssistantConversation, turn: &ActiveTurn) -> bool {
+    turn.restart_admission
+        .as_ref()
+        .is_none_or(|admission| !admission.retained_recovery_unavailable)
+        && turn
+            .restart_admission
+            .as_ref()
+            .and_then(|admission| admission.window.as_ref())
+            .is_none_or(|window| {
+                super::execution_permission_dispatch::proposals::window_identity(
+                    row,
+                    turn,
+                    &window.key,
+                )
+                .is_ok_and(|expected| expected == window.retained_authority)
+            })
+}
+
+pub(crate) fn reply_for_snapshot<'a>(
+    row: &AssistantConversation,
+    turn: &'a ActiveTurn,
+) -> Option<&'a StreamReply> {
+    turn.reply
+        .as_ref()
+        .filter(|reply| matches_snapshot(row, turn, reply))
+}
 
 pub(crate) fn observe(reply: &mut StreamReply, event: &Value) {
     let cursor = event["cursor"].as_i64().unwrap_or(0);
@@ -32,13 +101,55 @@ pub(crate) fn observe(reply: &mut StreamReply, event: &Value) {
     reply.cursor = cursor;
 }
 
+#[cfg(test)]
 pub(crate) fn start(
     db: Database,
     worker_filter: bson::Document,
     message_id: String,
     block_id: String,
 ) -> (watch::Sender<StreamReply>, AbortOnDropHandle<()>) {
+    start_inner(db, worker_filter, message_id, block_id, None, None)
+}
+
+pub(crate) fn start_owned(
+    db: Database,
+    row: &AssistantConversation,
+    message_id: String,
+    block_id: String,
+) -> AppResult<(watch::Sender<StreamReply>, AbortOnDropHandle<()>)> {
+    let identity = super::execution_permission_dispatch::proposals::checkpoint_identity(
+        row,
+        row.active_turn
+            .as_ref()
+            .ok_or(crate::errors::AppError::AssistantTurnRequired)?,
+    )?;
+    let filter = super::assistant_nyxagent::WorkerFence::capture(row)?.filter();
+    let retained = identity.as_ref().map(|_| row.clone());
+    Ok(start_inner(
+        db, filter, message_id, block_id, retained, identity,
+    ))
+}
+
+fn start_inner(
+    db: Database,
+    worker_filter: bson::Document,
+    message_id: String,
+    block_id: String,
+    retained: Option<AssistantConversation>,
+    identity: Option<String>,
+) -> (watch::Sender<StreamReply>, AbortOnDropHandle<()>) {
+    #[cfg(test)]
+    let writes = CHECKPOINT_WRITES.try_with(Clone::clone).ok();
+    #[cfg(test)]
+    let before_write = BEFORE_CHECKPOINT_WRITE.try_with(Clone::clone).ok();
     let (sender, mut receiver) = watch::channel(StreamReply {
+        window_key: retained
+            .as_ref()
+            .and_then(|row| row.active_turn.as_ref())
+            .and_then(|turn| turn.restart_admission.as_ref())
+            .and_then(|source| source.window.as_ref())
+            .map(|window| window.key.clone()),
+        retained_authority: identity,
         upstream: None,
         message_id,
         block_id,
@@ -57,31 +168,80 @@ pub(crate) fn start(
                 if reply.cursor <= saved_cursor {
                     continue;
                 }
+                if retained.is_some() && reply.upstream.as_ref().is_some_and(|cursor| {
+                    reply.window_key.as_deref().is_some_and(|key| key != cursor.window_key)
+                }) {
+                    saved_cursor = reply.cursor;
+                    continue;
+                }
                 let Ok(value) = bson::to_bson(&reply) else {
                     continue;
                 };
+                #[cfg(test)]
+                if let Some(before_write)=&before_write {before_write(reply.clone()).await;}
                 let mut filter = worker_filter.clone();
                 filter.extend(doc! {"active_turn.stop_requested": false,
                 "$or": [
                     {"active_turn.reply.cursor": {"$exists": false}},
                     {"active_turn.reply.cursor": {"$lt": reply.cursor}}
                 ]});
-                let write =
-                    collection.update_one(filter, doc! {"$set": {"active_turn.reply": value}});
-                match tokio::time::timeout(
-                    Duration::from_secs(2),
-                    std::future::IntoFuture::into_future(write),
-                )
-                .await
-                {
+                if retained.is_some() || reply.window_key.is_some() {
+                    let producing_key = reply.window_key.as_deref().or_else(|| reply.upstream.as_ref().map(|cursor| cursor.window_key.as_str()));
+                    if let Some(key) = producing_key {
+                        filter.insert("active_turn.restart_admission.window.key", key);
+                    } else {
+                        filter.insert("active_turn.restart_admission.window", bson::Bson::Null);
+                    }
+                    if let Some(cursor) = &reply.upstream {
+                        filter.insert("$and", vec![doc! {"$or": [
+                            {"active_turn.running_response": null},
+                            {"active_turn.running_response.response_id": &cursor.response_id},
+                        ]}]);
+                    }
+                }
+                let write = async {
+                    if let Some(row) = &retained {
+                        let context = (&db, row, &filter, &value);
+                        super::transaction_service::run_db_only(
+                            &db,
+                            &context,
+                            |session, (db, row, filter, value)| {
+                                Box::pin(async move {
+                                    super::execution_permission_dispatch::proposals::fence_checkpoint(
+                                        db, session, row,
+                                    )
+                                    .await?;
+                                    Ok(db.collection::<bson::Document>(COLLECTION_NAME)
+                                        .update_one(
+                                            (*filter).clone(),
+                                            doc! {"$set": {"active_turn.reply": (*value).clone()}},
+                                        )
+                                        .session(session)
+                                        .await?)
+                                })
+                            },
+                        )
+                        .await
+                    } else {
+                        Ok(collection.update_one(filter, doc! {"$set": {"active_turn.reply": value}}).await?)
+                    }
+                };
+                let result: Result<AppResult<mongodb::results::UpdateResult>, _> =
+                    tokio::time::timeout(Duration::from_secs(2), write).await;
+                #[cfg(test)]
+                if let Some(writes) = &writes {
+                    let _ = writes.send(matches!(&result, Ok(Ok(result)) if result.matched_count == 1));
+                }
+                match result {
                     Ok(Ok(result)) if result.matched_count == 0 => {
-                        if reply.upstream.is_some() && saved_cursor == 0 {
+                        if retained.is_some() || reply.window_key.is_some() || reply.upstream.is_some() && saved_cursor == 0 {
                             saved_cursor = reply.cursor;
                         } else {
                             break;
                         }
                     }
                     Ok(Ok(_)) => saved_cursor = reply.cursor,
+                    Ok(Err(error)) if error.is_forbidden() || matches!(error, crate::errors::AppError::NotFound(_)) => break,
                     // Keep the latest text and retry; checkpoint outages cannot stall tokens.
                     _ => {}
                 }
@@ -99,6 +259,8 @@ mod tests {
     #[test]
     fn checkpoints_recover_unicode_and_authoritative_text_without_duplicate_deltas() {
         let mut reply = StreamReply {
+            window_key: None,
+            retained_authority: None,
             upstream: None,
             message_id: "message".into(),
             block_id: "block".into(),
