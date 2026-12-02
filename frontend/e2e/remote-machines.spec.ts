@@ -407,11 +407,51 @@ for (const width of [1440, 390]) {
       .getByRole("button", { name: "Add a machine", exact: true })
       .click();
     await expect(page).toHaveURL(/\/assistant\/machines\/new$/);
-    await page.getByRole("tab", { name: "Managed by NyxID" }).click();
     await expect(page.getByRole("tab")).toHaveCount(4);
+    await expect(page.getByRole("tab").first()).toHaveAccessibleName(
+      "Managed by NyxID",
+    );
     await expect(
       page.getByRole("tab", { name: "Managed by NyxID" }),
     ).toHaveAttribute("aria-selected", "true");
+    await page.getByRole("tab", { name: "Remote VM" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Personal connection", exact: true }),
+    ).toBeVisible();
+    expect(
+      await page.evaluate(() => {
+        const scroller = document.querySelector(".shell-page-content")!;
+        scroller.scrollTop = 120;
+        const bar = document.querySelector("[data-grouped-save-bar]")!;
+        const barRect = bar.getBoundingClientRect();
+        const sections = [...document.querySelectorAll("form section")];
+        return {
+          position: getComputedStyle(bar).position,
+          overlapsSection: sections.some((section) => {
+            const rect = section.getBoundingClientRect();
+            return rect.bottom > barRect.top + 1;
+          }),
+        };
+      }),
+    ).toEqual({ position: "static", overlapsSection: false });
+    await page.getByRole("tab", { name: "Managed by NyxID" }).click();
+    await expect(
+      page.getByRole("tab", { name: "Managed by NyxID" }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(
+      await page.evaluate(() => {
+        const bar = document.querySelector("[data-grouped-save-bar]")!;
+        const barRect = bar.getBoundingClientRect();
+        const sections = [...document.querySelectorAll("form section")];
+        return {
+          position: getComputedStyle(bar).position,
+          overlapsSection: sections.some((section) => {
+            const rect = section.getBoundingClientRect();
+            return rect.bottom > barRect.top + 1;
+          }),
+        };
+      }),
+    ).toEqual({ position: "static", overlapsSection: false });
     expect(
       await page.getByRole("tablist").evaluate((list) => {
         const bounds = list.getBoundingClientRect();
