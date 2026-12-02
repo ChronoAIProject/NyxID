@@ -210,6 +210,33 @@ Later parts of #2331 add skill cards in chat (suggest or start a skill) and a
 live step checklist under the same flag; this part ships the card and the
 checklist components and shows the card in the Find skills preview.
 
+## Signed-in Learn
+
+`/assistant/learn` is available from the authenticated NyxBot sidebar,
+mobile drawer and workspace search. It features the weekly-budget template,
+links to the existing [workspace tour](NYXBOT_FIRST_RUN.md) and usage guides,
+and groups the same curated templates as the [public gallery](#public-gallery)
+under Research, Communications, Operations and Engineering. Each template
+shows its required inputs and expected result, including with
+`assistant:skill-runs` off.
+
+**Try this** opens a cancellable starter preview. Browsing and cancelling
+perform no skill attachment or turn. **Open NyxBot** verifies the selected
+catalog GUID, version and SHA-256 using the signed-in person's access, then
+loads that exact enabled pin onto personal NyxBot through the existing
+revision-checked Skills API. It reuses an existing matching root and dependency
+closure, refuses a disabled or different pin, and offers Skills management
+when the 16-skill limit is reached. A denied or revoked catalog grant, changed
+package, revision conflict or unavailable engine cannot report a successful
+attachment. Account changes invalidate pending confirmation work.
+
+Successful confirmation opens a separate, editable starter. It preserves the
+Home draft and requires an explicit **Send** before a conversation turn starts.
+The skill remains in NyxBot's Skills list even if the person leaves the starter.
+Learn and the public gallery use the same catalog and personal skill authority;
+the gallery's explicit launch continues through its opening event, while Learn
+leaves the starter ready for the person to edit and send.
+
 ## Public gallery
 
 The public landing page lists the curated templates. Selecting one opens
