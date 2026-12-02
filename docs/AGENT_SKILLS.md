@@ -79,6 +79,57 @@ Catalog availability and transport failures use `service_unavailable`,
 organization connections use `owner_connection_unavailable`.
 No package or message content is recorded.
 
+## Attached skillsets
+
+`AssistantAgent.skillsets` stores at most eight Ornn `SkillsetReference` entries,
+independent of the sixteen-skill limit. Each retains source, skillset GUID, name,
+literal version, digest, instruction SHA-256, sorted direct member GUIDs and the
+complete verified closure of exact `SkillPin`s. Missing fields default to an
+empty list. The persisted reference accepts future additive fields; HTTP request
+DTOs remain closed. `skillset_metadata` stores only a description up to 200
+characters and direct/closure counts. No master prompt or member prose is stored.
+Both lists share the `skills_revision` CAS fence with skill writes.
+
+Only [template Start](SKILL_TEMPLATES.md#skillset-templates) adds a skillset.
+`GET /agents/{id}/skills` adds `skillsets` and `skillset_metadata` to the existing
+response. `PUT /agents/{id}/skillsets {expected_revision, skillsets}` accepts only
+an exact subset of the current references, allowing removal without an Ornn read.
+It cannot add or re-pin. The Skills panel shows Attached skillsets with name,
+revision, member counts and Remove. `set_agent_skills` retains its skill-only
+contract. Skillset writes require [fleet readiness](SECURITY_ROLLOUT_READINESS.md#skillset-template-readers-and-writers).
+The metadata-only `assistant_skillsets_updated` event appears in Skill History;
+launch adds `assistant_gallery_skillset_launched`. Neither audit contains prose.
+
+Owner turns with an attached skillset receive `nyxid__skillset_read
+{skillset, member?, path?, offset?, source_fingerprint?}` through the asynchronous
+tool listing. Guests, collaboration, shared-agent and organization-guest lanes
+never receive or execute it. With no skillsets, the tool list and stable
+instructions remain byte-identical. A compact untrusted-guidance block lists
+attached identities only when they exist.
+
+Without `member`, the reader requests the exact skillset closure with exactly
+`version=<pinned version>`, checks the master SHA-256 and pinned closure, and pages
+the master. With `member`, a GUID or unambiguous name selects a pin in that
+closure; the reader verifies its archive and reads `SKILL.md` by default or lists
+files with `path: "/"`. Paging uses the existing UTF-8 response budget and
+`source_fingerprint` restart contract across master, member and file reads.
+Every result is `untrusted_guidance`. Master or member text never changes grants,
+operation scopes, approvals, access mode or model authority.
+
+The bound reader's narrow service-grant exception permits only GET of
+`api/v1/skillsets/{id}/closure` with the exact version query, or a closure member's
+exact `api/v1/skills/{id}/versions/{version}/download` with no query. Bodies,
+pools, detail routes, extra query parameters and unpinned downloads are refused.
+Ordinary bound single-skill reads continue to require no query. Admission,
+credential materialization and the final egress guard revalidate the actual query,
+live attachment, calling agent, thread/key/turn and owner connection. Removal and
+revocation take effect on the next read. Opening reads also recheck the launch's
+frozen reference; existing single-skill launches use the retained catalog
+`legacySkill` pin. Catalog preview reads may use read-only GET detail, versions
+and closure routes for skillsets through the same signed-person Ornn adapter.
+Ornn `skillset_not_found`, `skillset_version_not_found` and `invalid_skillset`
+remain fixed adapter codes; provider prose is not exposed.
+
 ## Packages and disclosure
 
 Search uses Ornn's mixed-visibility keyword search. Version discovery and exact

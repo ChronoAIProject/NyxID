@@ -1,7 +1,8 @@
 # NYX skill template
 
-Status: Part 1 of #2331. Off by default behind the per-person feature flag
-`assistant:skill-runs`.
+Single-skill outlines use the per-person feature flag `assistant:skill-runs`.
+[Skillset templates](#skillset-templates) use fleet readiness and work independently
+of that flag.
 
 The NYX skill template gives every skill a short, plain-language outline that
 NyxBot can show to a person before doing the work, and later track while the
@@ -194,9 +195,90 @@ in Ornn by the **NyxBot Skills** platform account rather than kept in this
 repository: capability skills such as `sms-send-twilio`, `records-notion` and
 `voice-agent-telnyx`, behaviour and workflow skills such as
 `caller-details-readback` and `booking-with-availability`, and the
-`phone-front-desk-sg` skillset. NyxBot pins skills only today; presenting a
-skillset as one skill (its master prompt as `SKILL.md`, its members as the
-dependencies) is proposed for a later part of #2331.
+`phone-front-desk-sg` skillset. NyxBot supports native
+[attached skillsets](AGENT_SKILLS.md#attached-skillsets): the master prompt and
+members retain their own exact identities.
+
+## Skillset templates
+
+The shared catalog `shared/nyxbot-skill-templates.json` supports `kind: "skill"`
+(the default when omitted) and `kind: "skillset"`. Skillset entries pin
+`skillsetId`, literal `version`, `digest` and `instructionsSha256`. They retain
+`legacySkill {skillId, version, sha256}` so existing `gallery_skill` threads,
+including queued opening turns, keep verifying. Slugs, titles, categories,
+positions and public URLs remain stable.
+
+A skillset is a real Ornn skillset with a versioned author-written master prompt
+and at least two direct member skills. NyxID reads its detail and closure using
+the authenticated person's own Ornn visibility. Detail GUID/version must echo
+the request, and detail and closure instructions must match exactly. Instructions
+contain 1–8,000 Unicode characters. Every closure item has a GUID, literal version
+and lowercase 64-hex `skillHash`; conflicting duplicate GUIDs and closures above
+64 items are refused. Direct members are the unique depth-zero items.
+
+The digest is lowercase SHA-256 over compact UTF-8 JSON of this array:
+
+```text
+["nyxid:ornn-skillset:v1", skillset_id, version, instructions_sha256,
+ sorted_direct_member_ids, sorted_closure_tuples]
+```
+
+Each closure tuple is `[skill_id, version, sha256]`, sorted lexicographically.
+The instruction hash covers the exact master bytes. Names and descriptions do
+not affect this identity. Any catalog pin mismatch refuses with
+`pinned_version_mismatch`; there is no latest-version substitution.
+
+`GET /api/v1/assistant/nyxagent/skill-templates/{slug}/overview` is a human-only,
+engine-enabled read with a server deadline. It returns the template identity,
+mapped publisher (never an email), full instructions, structured `outline`,
+`details`, all direct `members`, `transitive_count`, and `attachment`
+(`not_attached`, `attached`, `different_pin` or `capacity_full`). It downloads no
+archives. Optional descriptions enrich at most 16 direct members, with four
+concurrent reads and a four-second sub-budget. Missing descriptions never refuse
+the verified overview.
+
+`Uses:` resolves against direct member names or GUIDs. The single-skill outline
+limits apply unchanged; all content after Needs and produces, including Details
+and later sections, is retained. If parsing fails the screen displays the complete
+verified instructions as safe plain text. Author prose is never replaced by a
+static template or generated starter.
+
+The optional `setup=<32 lowercase hex>` query reads the authenticated owner's
+deterministic launch. `launch` includes its conversation ID and `queued`,
+`running`, `settled`, `cancelled` or `unavailable` state. `conversation=<id>` binds
+the overview to that owner's persisted launch pin, including when the catalog
+changes. A `gallery_skill` thread returns `kind: "skill"` with its original pin;
+a `gallery_skillset` thread returns its original skillset identity. A missing or
+unverifiable launch never silently opens as usable work.
+
+`POST …/{slug}/start {setup_id}` verifies detail, closure, digest and every
+closure archive under one 20-second server deadline, with four archive reads at
+most in flight. It uses the ordinary bounded ZIP verifier. One transaction
+attaches the exact skillset (or reuses the identical attachment), creates one
+private personal NyxBot thread and queues one `gallery_skill_started` opening
+event. The event uses regular turn capacity and billing and is exempt from the
+autonomous event quota. The same account, slug and setup ID always recover the
+same thread, including after a lost response, concurrent Start or cancellation.
+
+Conflicts return HTTP 409 with fixed `details.reason`: `skillset_different_pin`,
+`skillset_capacity_full` or `skills_revision_conflict`. The screen offers Skills
+management or a fresh read as appropriate. Readiness refusal uses the existing
+503 `security_readiness_unavailable`, a retryable temporary-unavailability state.
+All reads and Start have client timeouts, staged loading labels, Cancel and Retry.
+Cancel stops waiting; it cannot claim to undo a dispatched mutation. After Cancel
+or a timeout during Start, the screen reads `overview?setup=…` to report whether
+that launch finished or remains pending.
+
+The thread retains a collapsible, launch-bound overview above its transcript and
+truthful workflow status derived from queued events, live activities and settled
+messages: queued, working, waiting for your reply, cancelled or failed with a
+reason. This is workflow progress; it does not create a single-skill run card for
+the skillset. The opening note tells NyxBot to read `nyxid__skillset_read`, ask for
+missing inputs and deliver in the transcript. Reload restores the same thread,
+inputs and output. Start and master text grant no permissions, consume no action
+approval and change no access mode. See [attached skillsets](AGENT_SKILLS.md#attached-skillsets)
+for runtime authority and management, and [rollout readiness](SECURITY_ROLLOUT_READINESS.md#skillset-template-readers-and-writers)
+for deployment requirements.
 
 ## Rollout
 
@@ -215,27 +297,17 @@ checklist components and shows the card in the Find skills preview.
 `/assistant/learn` is available from the authenticated NyxBot sidebar,
 mobile drawer and workspace search. It features the weekly-budget template,
 links to the existing [workspace tour](NYXBOT_FIRST_RUN.md) and usage guides,
-and groups the same curated templates as the [public gallery](#public-gallery)
-under Research, Communications, Operations and Engineering. Each template
-shows its required inputs and expected result, including with
-`assistant:skill-runs` off.
+and groups the same seven curated templates as the [public gallery](#public-gallery)
+under Research, Communications, Operations and Engineering. Each card explains
+its inputs and expected result, including with `assistant:skill-runs` off.
 
-**Try this** opens a cancellable starter preview. Browsing and cancelling
-perform no skill attachment or turn. **Open NyxBot** verifies the selected
-catalog GUID, version and SHA-256 using the signed-in person's access, then
-loads that exact enabled pin onto personal NyxBot through the existing
-revision-checked Skills API. It reuses an existing matching root and dependency
-closure, refuses a disabled or different pin, and offers Skills management
-when the 16-skill limit is reached. A denied or revoked catalog grant, changed
-package, revision conflict or unavailable engine cannot report a successful
-attachment. Account changes invalidate pending confirmation work.
-
-Successful confirmation opens a separate, editable starter. It preserves the
-Home draft and requires an explicit **Send** before a conversation turn starts.
-The skill remains in NyxBot's Skills list even if the person leaves the starter.
-Learn and the public gallery use the same catalog and personal skill authority;
-the gallery's explicit launch continues through its opening event, while Learn
-leaves the starter ready for the person to edit and send.
+**Try this** opens the selected template's overview inside the NyxBot workspace
+at `/assistant?skill=<slug>&from=learn`. The screen displays verified,
+author-written content, including Details and members. Browsing, Back and Cancel
+before Start make no attachment, conversation or turn. **Start** follows the
+[skillset template launch](#skillset-templates) contract. The new thread's
+composer starts empty and the Home draft stays intact. Account changes invalidate
+pending reads and starts.
 
 ## Public gallery
 
@@ -257,16 +329,19 @@ clears the pending launch and returns to the gallery. Ordinary login and
 registration retain their existing layout. An unavailable session check
 offers a retry instead of treating the visitor as signed out.
 
-Selecting a template records intent to start that exact skill. A signed-in
-visitor continues into personal NyxBot; a signed-out visitor continues after
-authentication. No private catalog request, skill attachment, conversation
+Selecting a template preserves its exact slug. A signed-in visitor continues
+into personal NyxBot; a signed-out visitor continues after authentication.
+Skillset entries stop on the same in-workspace overview as Learn and require
+an explicit **Start** there. Single-skill entries retain their opening-event
+launch behavior. No private catalog request, skill attachment, conversation
 creation or turn occurs in the public preview. The actual package is read
 and its pin verified under the authenticated owner at launch.
 
 The handoff builds a same-origin return URL at
 `/assistant?skill=<template-slug>&skillSetup=<id>`.
 A host-only cookie and a same-tab session record must agree. Both expire
-after 30 minutes and are cleared before launch. A plain SSO landing on
+after 30 minutes and are cleared when claimed. The claimed setup ID remains
+bound to the signed-in account for explicit Start and its readback. A plain SSO landing on
 `/`, `/zh`, or `/assistant` can recover the same-tab selection after the visitor
 starts a provider from the NyxID sign-in form. Other return destinations
 retain precedence. A shared deep link opens the preview with an explicit
@@ -274,8 +349,9 @@ retain precedence. A shared deep link opens the preview with an explicit
 
 The browser sends a structured launch to
 `POST /api/v1/assistant/nyxagent/skill-templates/{slug}/start`. NyxID
-verifies the Ornn GUID, version, SHA-256, and dependency closure. It
-attaches the exact enabled pin, creates a private thread, and queues one
+dispatches on the catalog kind. For a skill it verifies the Ornn GUID, version,
+SHA-256, and dependency closure, attaches the exact enabled pin and creates a
+private thread. For a skillset it follows the native contract below. Both queue one
 `gallery_skill_started` event in the same transaction. This explicit
 start uses regular turn capacity and billing. It has its own opening turn
 outside the hourly quota for autonomous background events. An account-bound setup ID lets
@@ -307,5 +383,7 @@ Open `http://nyxbot-preview.localhost:4739/testing`, select **Try this**,
 then choose **Log in** or **Create an account**. Choose a provider and open
 its sign-in tab. The provider returns to NyxID’s hosted device verification
 page. Matching the displayed code and approving the browser delivers a
-session to the original local tab. The selected skill starts in a private NyxBot chat. The preview uses
+session to the original local tab. The selected skillset opens its NyxBot
+overview; Start opens its private thread. Single-skill entries retain their
+opening-event launch. The preview uses
 the signed-in person’s live skills and chat account.
