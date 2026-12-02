@@ -417,8 +417,7 @@ not offered.
   guard permits it (including a snapshot with no active turn). Shutdown
   drain, forced settlement, lost-turn reclaim and direct voice-tool turns
   do not invoke runtime cleanup. Durable cancellation does not
-  guarantee node delivery or cleanup on every path. A test explicitly calling
-  the helper after a commit proves that helper, not crash recovery.
+  guarantee node delivery or cleanup on every path.
 - **Nothing resumes by itself.** Every path that cancels a run (run Stop,
   chat Stop of its bound turn, agent destroyed, pin gone at admission)
   retires its connect-link watches and queued `watch:{id}:...` events in

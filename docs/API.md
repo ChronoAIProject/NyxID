@@ -9988,32 +9988,9 @@ cannot take the action; 503 `security_readiness_unavailable` until every
 replica supports skill runs. Dismiss and Stop need neither the flag nor
 readiness.
 
-Run Stop commits cancellation, the exact bound turn's stop flag and, for
-an enrolled turn, execution-task revocation in one transaction. Post-commit
-machine cleanup, forced settlement, and that turn's async-watch and
-pending-generated-file cleanup are best effort; async operations from
-earlier turns survive. Watch selection, pending-file cleanup and local watch
-retirement work after settlement. Provider cancellation and local watch retirement follow the
-[Stop contract](SKILL_TEMPLATES.md#stop-resume-and-retry).
-Machine cleanup fences on the bound turn: if still active, chat Stop's
-conversation-wide Cancel also reaches earlier background jobs; otherwise only
-jobs issued by the bound turn are cancelled. Repeated Stop re-sends cleanup
-while that flagged turn is active; after it ends the answer is `already_ended`.
-Replacement between the fenced update and node dispatch remains the same
-window chat Stop has. Shutdown drain, forced settlement, lost-turn reclaim
-and direct voice-tool turns do not run runtime machine cleanup; cancellation does not promise delivery to all nodes on every path.
-
-A connect-link watch is born with its `skill_run_id` from the bound turn's
-markers. Run cancellation retires watches by that ownership and removes their
-queued wakes in the same transaction, even before wait registration. Both
-legacy and durable publication check the owned run transactionally; a cancelled
-run retires a late-inserted watch without queuing a wake. Open, done, failed or
-resumed runs publish normally. Watches without a run owner keep the existing
-path. A helper invoked explicitly by a test does not prove crash recovery.
-
-Clients retain `{key, revision}` together after a network failure. A new press
-can legitimately answer `changed` when a visible write occurs after the
-client's read; the answer contains the latest record and a second press works.
+Run Stop's transactional cancellation, cleanup and connect-link watch ownership
+follow [Stop, Resume and Retry](SKILL_TEMPLATES.md#stop-resume-and-retry). Client
+action receipts and retries follow [Starting a skill](SKILL_TEMPLATES.md#starting-a-skill).
 
 `GET /api/v1/assistant/nyxagent/conversations/{id}` adds `skill_cards` and
 `skill_runs` for threads with skill activity, and messages that carried a
