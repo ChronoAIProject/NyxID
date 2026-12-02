@@ -2,6 +2,25 @@
 use super::*;
 use crate::services::nyxbot_response_read as read;
 
+async fn primary_allowed(state: &AppState, event: &NyxbotEvent) -> AppResult<bool> {
+    let (Some(delivery), Some(id), Some(answer)) = (
+        &event.delivery,
+        &event.conversation_id,
+        &event.accepted_answer,
+    ) else {
+        return Ok(false);
+    };
+    let history = engine::get(
+        &state.db,
+        crate::services::org_channel_service::event_actor(event),
+        id,
+    )
+    .await?;
+    Ok(late_delivery::eligible(state, event, delivery, &history)
+        .await?
+        .is_some_and(|(channel, _)| answer.matches_channel(&channel)))
+}
+
 pub(super) async fn load(
     state: &AppState,
     row: &NyxbotChannel,
@@ -11,6 +30,11 @@ pub(super) async fn load(
         return Ok(None);
     };
     if !view.admitted {
+        return Ok(None);
+    }
+    if let Some(event) = &view.primary_event
+        && !primary_allowed(state, event).await?
+    {
         return Ok(None);
     }
     if let Some((event_id, reply)) = view.reply.take() {
@@ -139,7 +163,7 @@ pub(super) fn stream(
     let frames = async_stream::stream! {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(570);
         let mut next = after.map_or(0, |n| n + 1);
-        loop {
+        'observe: loop {
             let live = provider_channel_classified(&state, &headers, false).await;
             let view = match live {
                 Ok((live, _)) if live.id == row.id && live.binding_id == row.binding_id =>
@@ -151,6 +175,12 @@ pub(super) fn stream(
             match view {
                 Ok(Some(view)) => {
                     for frame in view.payload.frames.into_iter().skip(next as usize) {
+                        if let Some(event) = &view.primary_event
+                            && late_delivery::frame_has_answer(&frame)
+                            && !primary_allowed(&state,event).await.unwrap_or(false) {
+                            yield json!({"type":"error","code":"provider_unavailable"});
+                            break 'observe;
+                        }
                         next = frame["sequence_number"].as_u64().expect("lifecycle sequence") + 1;
                         yield frame;
                     }

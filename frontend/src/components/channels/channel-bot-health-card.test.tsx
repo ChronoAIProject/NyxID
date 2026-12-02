@@ -372,6 +372,9 @@ it.each([
 it.each([
   ["prepared", "answer_prepared", "none", "Answer prepared", "Healthy"],
   ["confirmed", "platform_delivery_confirmed", "none", "Delivery confirmed", "Healthy"],
+  ["partial", "partial_delivery", "verify", "Partially delivered", "Needs attention"],
+  ["rejected", "refused_before_dispatch", "reconnect", "Refused before sending", "Needs attention"],
+  ["rejected", "platform_refused", "reconnect", "Refused by the platform", "Needs attention"],
   ["unconfirmed", "gateway_does_not_confirm", "none", "Delivery not confirmed by the gateway", "Healthy"],
   ["unconfirmed", "delivery_sending", "none", "Sending answer", "Healthy"],
   ["unconfirmed", "gateway_receipt_pending", "none", "Awaiting delivery confirmation", "Healthy"],

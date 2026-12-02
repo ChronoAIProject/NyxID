@@ -107,6 +107,274 @@ fn frames(wire: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn accepted_answer_discovery_shares_gateway_probe_after_local_readiness() {
+    use crate::services::{durable_wake_tests, security_readiness_service as readiness};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    let (mut state, _, _model) = Box::pin(setup("answer_receipt_readiness")).await;
+    let (first, _) = native_channel(&state).await;
+    let gateway = MockServer::start().await;
+    side_message_tests::register_gateway(&state, gateway.uri()).await;
+    relay_responses::clear_capabilities(&gateway.uri());
+    Mock::given(path("/channel-capabilities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "source_features": ["accepted_answer_delivery_receipts_v1"]
+        })))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+
+    readiness::ready_test_replica(&state.db).await;
+    let legacy = readiness::overlapping_test_replica(&state.db).await;
+    readiness::remove_test_replica_capability(&state.db, &legacy, recovery::primary::READINESS)
+        .await;
+    readiness::observe_test_admission_readiness(&state.db).await;
+    let (monitored, counts) = durable_wake_tests::monitored(&state.db).await;
+    state.db = monitored;
+    let request = native_event(&first, "500", "test");
+    assert!(
+        relay_responses::accepted_answer(
+            &state,
+            &first,
+            &request,
+            "r",
+            "discord:100:500",
+            Utc::now()
+        )
+        .await
+        .is_none()
+    );
+    assert!(durable_wake_tests::take(&counts).is_empty());
+    assert!(gateway.received_requests().await.unwrap().is_empty());
+
+    state
+        .db
+        .collection::<bson::Document>(crate::models::security_replica::COLLECTION_NAME)
+        .delete_one(doc! {"_id": legacy.id})
+        .await
+        .unwrap();
+    readiness::observe_test_admission_readiness(&state.db).await;
+    durable_wake_tests::take(&counts);
+    let mut second = first.clone();
+    second.id = Uuid::new_v4().to_string();
+    second.gateway_channel_id = Some("cmaeg1.ch.second".into());
+    second.binding_id = Some("second-binding".into());
+    for channel in [first, second] {
+        let request = native_event(&channel, "500", "test");
+        let accepted = relay_responses::accepted_answer(
+            &state,
+            &channel,
+            &request,
+            "r",
+            "discord:100:500",
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(Some(accepted.answer.channel_id), channel.gateway_channel_id);
+        assert_eq!(Some(accepted.answer.binding_id), channel.binding_id);
+    }
+    let commands = durable_wake_tests::take(&counts);
+    assert!(
+        commands
+            .keys()
+            .all(|key| key == &format!("find:{SERVICES}")),
+        "{commands:?}"
+    );
+    gateway.verify().await;
+}
+
+#[tokio::test]
+async fn accepted_answer_native_receipts_reconcile_without_another_delivery() {
+    use crate::services::accepted_answer_receipt::reconcile;
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let (state, calls, _model) = Box::pin(setup("native_primary_receipts")).await;
+    let (row, key) = native_channel(&state).await;
+    crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+    crate::services::security_readiness_service::observe_test_admission_readiness(&state.db).await;
+    let gateway = MockServer::start().await;
+    let mut service = crate::models::downstream_service::test_helpers::dummy_service();
+    service.id = Uuid::new_v4().to_string();
+    service.slug = GATEWAY_SLUG.into();
+    service.base_url = gateway.uri();
+    state
+        .db
+        .collection::<DownstreamService>(SERVICES)
+        .insert_one(service)
+        .await
+        .unwrap();
+    relay_responses::clear_capabilities(&gateway.uri());
+    Mock::given(path("/channel-capabilities"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"source_features":["accepted_answer_delivery_receipts_v1"]})),
+        )
+        .mount(&gateway)
+        .await;
+    let events = state.db.collection::<bson::Document>(EVENTS);
+    let bot = channel_bot_service::get_bot(&state.db, &row.channel_bot_id)
+        .await
+        .unwrap();
+    for (index, (dispatch, outcome, reason, expected_state)) in [
+        ("attempted", "confirmed", "platform_confirmed", "confirmed"),
+        (
+            "not_dispatched",
+            "rejected",
+            "refused_before_dispatch",
+            "rejected",
+        ),
+        ("attempted", "rejected", "platform_refused", "rejected"),
+        ("attempted", "unknown", "partial_delivery", "partial"),
+        (
+            "indeterminate",
+            "unknown",
+            "delivery_unconfirmed",
+            "unconfirmed",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let native_id = (500 + index).to_string();
+        let request = native_event(&row, &native_id, "test");
+        let response = Box::pin(respond(&state, &key, &request, &native_id)).await;
+        let live = frames(&body_text(response).await);
+        let id = live[0]["response"]["id"].as_str().unwrap();
+        let item = live
+            .iter()
+            .find(|f| f["item"]["cmaeg_delivery"] == "primary_v1")
+            .unwrap();
+        let stored = recovery::load(&state.db, &row, id).await.unwrap().unwrap();
+        let tuple = json!({"channel_id":row.gateway_channel_id,"binding_id":row.binding_id,
+            "event_id":request["metadata"]["cmaeg.event"],"response_id":id,"item_id":item["item"]["id"]});
+        let lookup = || {
+            Mock::given(method("POST"))
+                .and(path("/accepted-answer-receipts/lookup"))
+                .and(header("authorization", format!("Bearer {key}")))
+                .and(body_json(&tuple))
+        };
+        if index == 0 {
+            lookup()
+                .respond_with(
+                    ResponseTemplate::new(404)
+                        .set_body_json(json!({"detail":"answer_receipt_absent"})),
+                )
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&gateway)
+                .await;
+            reconcile(&state, &stored.event_key).await.unwrap();
+            let health = Box::pin(crate::handlers::channel_bots::health_loaded(
+                &state, &bot, true, true,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(health).unwrap()["answer_delivery"]["state"],
+                "unconfirmed"
+            );
+            let retry = events
+                .find_one(doc! {"_id":&stored.event_key})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                retry
+                    .get_document("accepted_answer")
+                    .unwrap()
+                    .get_datetime("due")
+                    .unwrap()
+                    .to_chrono()
+                    > Utc::now()
+            );
+            events
+                .update_one(
+                    doc! {"_id":&stored.event_key},
+                    doc! {"$set":{"accepted_answer.due":bson::DateTime::from_millis(0)}},
+                )
+                .await
+                .unwrap();
+        }
+        let body = json!({"answer":tuple,"result":{"delivery_id":"private-delivery","settled_at":Utc::now().timestamp(),
+            "dispatch":dispatch,"outcome":outcome,"reason":reason}});
+        lookup()
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&gateway)
+            .await;
+        reconcile(&state, &stored.event_key).await.unwrap();
+        let health = Box::pin(crate::handlers::channel_bots::health_loaded(
+            &state, &bot, true, true,
+        ))
+        .await
+        .unwrap();
+        let health = serde_json::to_value(health).unwrap();
+        assert_eq!(health["answer_delivery"]["reason"], reason);
+        assert_eq!(health["answer_delivery"]["state"], expected_state);
+        let again = Box::pin(respond(&state, &key, &request, &native_id)).await;
+        assert_eq!(frames(&body_text(again).await), live);
+        reconcile(&state, &stored.event_key).await.unwrap();
+    }
+    let request = native_event(&row, "900", "observe authority");
+    let response = Box::pin(respond(&state, &key, &request, "900")).await;
+    let live = frames(&body_text(response).await);
+    let id = live[0]["response"]["id"].as_str().unwrap();
+    let stored = recovery::load(&state.db, &row, id).await.unwrap().unwrap();
+    let tuple = json!({"channel_id":row.gateway_channel_id,"binding_id":row.binding_id,
+        "event_id":request["metadata"]["cmaeg.event"],"response_id":id,"item_id":format!("msg_{id}")});
+    Mock::given(method("POST")).and(path("/accepted-answer-receipts/lookup")).and(body_json(&tuple))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"answer":tuple,"result":{
+            "dispatch":"attempted","outcome":"confirmed","reason":"platform_confirmed","settled_at":1,"delivery_id":"one"}})))
+        .expect(2).mount(&gateway).await;
+    crate::services::durable_wake_tests::drop_after(
+        "accepted_answer_observed",
+        reconcile(&state, &stored.event_key),
+    )
+    .await;
+    // Let the abandoned worker's lease expire. A replacement reads the same
+    // receipt, then loses binding authority before it can publish.
+    events
+        .update_one(
+            doc! {"_id":&stored.event_key},
+            doc! {"$set":{"accepted_answer.due":bson::DateTime::from_millis(0)}},
+        )
+        .await
+        .unwrap();
+    crate::services::durable_wake_tests::resume_after(
+        "accepted_answer_observed",
+        reconcile(&state, &stored.event_key),
+        async {
+            state
+                .db
+                .collection::<bson::Document>(CHANNELS)
+                .update_one(doc! {"_id":&row.id}, doc! {"$set":{"binding_id":"changed"}})
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    let raw = events
+        .find_one(doc! {"_id":&stored.event_key})
+        .await
+        .unwrap()
+        .unwrap();
+    let a = raw.get_document("accepted_answer").unwrap();
+    assert!(!a.contains_key("result"));
+    assert!(!a.contains_key("due"));
+    assert_eq!(calls.lock().await.len(), 6);
+    assert!(
+        gateway
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method.as_str() == "GET"
+                || r.url.path() == "/accepted-answer-receipts/lookup")
+    );
+}
+
+#[tokio::test]
 async fn native_response_replays_after_restart_with_cursor_and_current_binding() {
     let (state, calls, server) = setup("native_response_replay").await;
     let (row, key) = native_channel(&state).await;

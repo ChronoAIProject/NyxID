@@ -490,6 +490,8 @@ impl std::fmt::Debug for EventMedia {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NyxbotEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_answer: Option<super::accepted_answer::AcceptedAnswer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_identity: Option<DispatchIdentity>,
     /// Server-issued ingress association, piggybacked on the source insert.
     /// Retained across queue/replay; never execution authority or a caller ID.

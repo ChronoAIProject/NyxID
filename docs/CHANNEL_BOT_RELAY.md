@@ -3086,9 +3086,16 @@ entry or gateway rejection audit. Only a received status proves gateway refusal.
 
 Owner and admin Health expose optional `answer_delivery` for the latest retained
 turn answer on the selected NyxBot channel. Its `state` is `prepared`,
-`confirmed`, `rejected` or `unconfirmed`, with a closed `reason`. A stream claim
-or a stored answer exposed to the gateway has reason `gateway_does_not_confirm` and
-action `none`: this gateway contract has no primary-answer delivery receipt.
+`confirmed`, `rejected`, `partial` or `unconfirmed`, with a bounded `reason`.
+A Gateway advertising `accepted_answer_delivery_receipts_v1` confirms complete
+platform acceptance (`platform_confirmed`). A definitive refusal distinguishes
+`refused_before_dispatch` from `platform_refused`. A partially accepted multipart
+answer shows `partial / partial_delivery`. An indeterminate effect shows
+`unconfirmed / delivery_unconfirmed`. A terminal receipt includes its settlement
+time. Until receipt lookup succeeds, exposed output remains unconfirmed.
+On older Gateways a streamed answer shows `gateway_does_not_confirm` and action
+`none`. Health selects by original answer time, so a late receipt for a prior
+answer updates only that answer's history.
 A send or pending receipt stays neutral through ten minutes from the event's
 `created_at`. An older wait is `delivery_stalled`. A terminal unknown outcome
 and a refused target need attention immediately. Owners can check the original
