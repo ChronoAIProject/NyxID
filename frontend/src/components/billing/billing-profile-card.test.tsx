@@ -1,5 +1,5 @@
 import "@/i18n";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BillingProfileCard } from "./billing-profile-card";
@@ -116,4 +116,30 @@ describe("persistent billing details", () => {
       "Other saved name",
     );
   });
+});
+
+
+it("keeps a saved supplementary-character name intact when editing and saving details", async () => {
+  const legalName = "\u{1F680}".repeat(150);
+  mocks.profile.mockReturnValue({ data: { ...profile, legal_name: legalName }, isLoading: false, refetch: vi.fn() });
+  render(<BillingProfileCard />);
+  const name = screen.getByLabelText("Legal / company name");
+  expect(name).toHaveValue(legalName);
+  expect(name).toHaveAttribute("maxlength", "400");
+  expect(screen.getByLabelText("Company registration / UEN (optional)")).toHaveAttribute("maxlength", "128");
+  expect(screen.getByLabelText("City")).toHaveAttribute("maxlength", "200");
+  expect(screen.getByLabelText("Postal code")).toHaveAttribute("maxlength", "64");
+  expect(screen.getByLabelText("Country code")).toHaveAttribute("maxlength", "2");
+  await userEvent.clear(screen.getByLabelText("GST / tax ID (optional)"));
+  await userEvent.click(screen.getByRole("button", { name: "Save billing details" }));
+  expect(mocks.update).toHaveBeenCalledWith({ customer_type: "company", legal_name: legalName, registration_number: "UEN", tax_id: null, address: profile.address });
+  expect(name).toHaveValue(legalName);
+});
+
+it("validates the scalar cap when the native UTF-16 ceiling permits more BMP text", async () => {
+  render(<BillingProfileCard />);
+  fireEvent.change(screen.getByLabelText("Legal / company name"), { target: { value: "A".repeat(201) } });
+  await userEvent.click(screen.getByRole("button", { name: "Save billing details" }));
+  expect(mocks.update).not.toHaveBeenCalled();
+  expect(screen.getByLabelText("Legal / company name")).toHaveAttribute("aria-invalid", "true");
 });

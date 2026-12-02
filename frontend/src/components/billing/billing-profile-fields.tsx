@@ -309,7 +309,9 @@ export function BillingProfileFields({
             </Label>
             <Input
               id={`${id}-${item.name}`}
-              maxLength={item.max}
+              // Native maxLength counts UTF-16 units. Allow two per scalar;
+              // the shared profile schema enforces the actual character cap.
+              maxLength={item.name === "country" ? item.max : item.max * 2}
               autoComplete={item.autocomplete}
               {...form.register(item.name)}
               aria-invalid={Boolean(form.formState.errors[item.name])}

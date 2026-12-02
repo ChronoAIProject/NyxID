@@ -352,3 +352,37 @@ it("requires a positive exact FX rate with no more than twelve fractional digits
   for (const fx_rate of ["1.345", "0.000000000001", "1.123456789012"]) expect(sgdInvoiceEquivalentSchema.parse({ ...equivalent, fx_rate }).fx_rate).toBe(fx_rate);
   for (const fx_rate of ["0", "0.000000000000", "-1", "-0.1", "1.1234567890123", 1.345]) expect(sgdInvoiceEquivalentSchema.safeParse({ ...equivalent, fx_rate }).success, String(fx_rate)).toBe(false);
 });
+
+
+describe("billing profile Unicode scalar limits", () => {
+  const company = { customer_type: "company", legal_name: "Acme", registration_number: null, tax_id: null, address: { line1: null, line2: null, city: null, state: null, postal_code: null, country: "SG" } };
+  const metadata = { owner_id: "11111111-1111-4111-8111-111111111111", version: 1, source: "user_profile", updated_at: null, lago_sync_status: "synced", lago_synced_version: 1, lago_synced_at: null };
+  it.each([
+    ["legal_name", 200], ["registration_number", 64], ["tax_id", 64],
+    ["line1", 200], ["line2", 200], ["city", 100], ["state", 100], ["postal_code", 32],
+  ] as const)("accepts %s at %s scalars and refuses an extra scalar on both wire directions", async (field, maximum) => {
+    const { billingProfileUpdateSchema, billingProfileSchema } = await import("./billing");
+    const payload = (text: string) => ["legal_name", "registration_number", "tax_id"].includes(field)
+      ? { ...company, [field]: text }
+      : { ...company, address: { ...company.address, [field]: text } };
+    for (const value of ["\u{1F680}".repeat(maximum), "A".repeat(maximum - 1) + "\u{1F680}"]) {
+      expect(Array.from(value)).toHaveLength(maximum);
+      expect(billingProfileUpdateSchema.parse(payload(value))).toEqual(payload(value));
+      expect(billingProfileSchema.parse({ ...payload(value), ...metadata })).toEqual({ ...payload(value), ...metadata });
+    }
+    for (const value of ["\u{1F680}".repeat(maximum + 1), "A".repeat(maximum + 1)]) {
+      expect(billingProfileUpdateSchema.safeParse(payload(value)).success).toBe(false);
+      expect(billingProfileSchema.safeParse({ ...payload(value), ...metadata }).success).toBe(false);
+    }
+  });
+  it("round-trips the reported 150 supplementary-character legal name through JSON and profile DTOs", async () => {
+    const { billingProfileUpdateSchema, billingProfileSchema } = await import("./billing");
+    const legal_name = "\u{1F680}".repeat(150);
+    expect(legal_name.length).toBe(300);
+    const update = billingProfileUpdateSchema.parse({ ...company, legal_name });
+    const readback = billingProfileSchema.parse(JSON.parse(JSON.stringify({ ...update, ...metadata })));
+    const { customer_type, registration_number, tax_id, address } = readback;
+    expect(billingProfileUpdateSchema.parse({ customer_type, legal_name: readback.legal_name, registration_number, tax_id, address })).toEqual(update);
+    expect(billingProfileUpdateSchema.safeParse({ ...update, address: { ...company.address, country: "\u{1F680}" } }).success).toBe(false);
+  });
+});

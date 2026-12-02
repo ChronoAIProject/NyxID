@@ -168,7 +168,9 @@ export const billingUsageResponseSchema = z.object({
   billing: billingReadOnlyBlockSchema,
 });
 
-const nullableProfileText = (maximum: number) => z.string().trim().max(maximum).nullable();
+// Match the backend's chars().count(): supplementary characters count once.
+const nullableProfileText = (maximum: number) => z.string().trim()
+  .refine(value => Array.from(value).length <= maximum).nullable();
 export const billingAddressSchema = z.object({
   line1: nullableProfileText(200),
   line2: nullableProfileText(200),
