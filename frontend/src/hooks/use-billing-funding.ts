@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api-client";
 import { ApiError } from "@/lib/api-error";
-import { useBillingAuthRevision } from "./use-wallet-readiness";
+import { useBillingIdentityRevision } from "./use-wallet-readiness";
 import { useAuthStore } from "@/stores/auth-store";
 import {
   fundingLinkListSchema,
@@ -14,7 +14,7 @@ import {
 const root = ["billing", "organization-funding"] as const;
 export function useTransferSources(orgId: string, enabled: boolean) {
   const actor = useAuthStore(s => s.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   return useQuery({
     queryKey: [...root, actor, revision, "sources", orgId],
     queryFn: async () =>
@@ -30,7 +30,7 @@ export function useTransferSources(orgId: string, enabled: boolean) {
 }
 export function useTransferHistory(orgId?: string, mineOnly = false, page = 1) {
   const actor = useAuthStore(s => s.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   const query = orgId
     ? mineOnly
       ? "destination_org_id=" + encodeURIComponent(orgId) + "&mine_only=true"
@@ -55,7 +55,7 @@ export function useTransferHistory(orgId?: string, mineOnly = false, page = 1) {
 }
 export function useTransferReceipt(id?: string) {
   const actor = useAuthStore(s => s.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   return useQuery({
     queryKey: [...root, actor, revision, "receipt", id],
     queryFn: async () =>
@@ -104,7 +104,7 @@ export function useSubmitTransfer() {
 }
 export function useFundingLinks(orgId?: string) {
   const actor = useAuthStore(s => s.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   return useQuery({
     queryKey: [...root, actor, revision, "links", orgId],
     queryFn: async () =>

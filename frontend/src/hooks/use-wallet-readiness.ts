@@ -6,7 +6,10 @@ import { billingWalletReadinessSchema, type BillingWalletReadiness } from "@/sch
 import { getAssistantIdentityRevision, subscribeAssistantIdentity } from "@/lib/assistant/identity";
 
 export const BILLING_WALLET_KEY = ["billing", "wallet"] as const;
-export function useBillingAuthRevision() {
+// Reuse the existing account-transition revision for cache ownership. The
+// general auth revision also advances on same-account profile refreshes; those
+// must preserve setup budgets and payment drafts. apiFetch retains that auth fence.
+export function useBillingIdentityRevision() {
   return useSyncExternalStore(subscribeAssistantIdentity, getAssistantIdentityRevision, getAssistantIdentityRevision);
 }
 const WINDOW_MS = 120_000;
@@ -88,7 +91,7 @@ async function readObservation(signal: AbortSignal, authorityGuard: () => void, 
 export function useWalletReadiness(userId: string | undefined, enabled: boolean) {
   const client = useQueryClient();
   // AuthStore advances this established revision on transitions, including A → B → A.
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   const queryKey = [...BILLING_WALLET_KEY, userId, "readiness", revision] as const;
   const observation = useQuery({
     queryKey,

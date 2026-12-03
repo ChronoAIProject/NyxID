@@ -21,7 +21,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { rememberBillingCheckout } from "@/lib/billing-checkout-return";
-import { useBillingAuthRevision } from "@/hooks/use-wallet-readiness";
+import { useBillingIdentityRevision } from "@/hooks/use-wallet-readiness";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
 import { isBillingAvailable } from "@/types/api";
@@ -87,7 +87,7 @@ export function BillingPage({
     (org) => org.your_role === "admin" || org.your_role === "owner",
   );
   const actorId = useAuthStore((state) => state.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   const ownerId = search.ownerId === actorId ? undefined : search.ownerId;
   const selected = admins.find((org) => org.id === ownerId);
   const allowed = !ownerId || Boolean(selected);
@@ -188,7 +188,7 @@ function BillingContent({
   const [topUpOpen, setTopUpOpen] = useState(false);
   const walletQuery = useBillingWallet(ownerId);
   const user = useAuthStore((state) => state.user);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;

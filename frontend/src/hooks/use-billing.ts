@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/stores/auth-store";
 import { api, apiFetch } from "@/lib/api-client";
-import { BILLING_WALLET_KEY, retryableWalletRead, useWalletReadiness, useBillingAuthRevision } from "./use-wallet-readiness";
+import { BILLING_WALLET_KEY, retryableWalletRead, useWalletReadiness, useBillingIdentityRevision } from "./use-wallet-readiness";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import {
   type BillingWalletResponse,
@@ -56,7 +56,7 @@ export function billingUsagePath(
 
 export function useBillingWallet(ownerId?: string) {
   const userId = useAuthStore((state) => state.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   const personal = useWalletReadiness(userId, !ownerId);
   const organization = useQuery({
     queryKey: ownerKey([...BILLING_WALLET_KEY, userId, revision], ownerId),
@@ -86,7 +86,7 @@ function billingActorGuard(userId?: string) {
 export const BILLING_PROFILE_KEY = ["billing", "profile"] as const;
 export function useBillingProfile(ownerId?: string, enabled = true) {
   const userId = useAuthStore((state) => state.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   return useQuery({
     queryKey: ownerKey([...BILLING_PROFILE_KEY, userId, revision], ownerId),
     queryFn: async () => checkedOwner(billingProfileSchema.parse(
@@ -98,7 +98,7 @@ export function useBillingProfile(ownerId?: string, enabled = true) {
 }
 export function useUpdateBillingProfile(ownerId?: string) {
   const userId = useAuthStore((state) => state.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (body: BillingProfileUpdate): Promise<BillingProfile> => {
@@ -114,7 +114,7 @@ export function useUpdateBillingProfile(ownerId?: string) {
 }
 export function useSyncBillingProfile(ownerId?: string) {
   const userId = useAuthStore((state) => state.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   const queryClient = useQueryClient();
   return useMutation({
     onMutate: () => ({ actor: userId, revision }),
@@ -128,7 +128,7 @@ export function useSyncBillingProfile(ownerId?: string) {
 
 export function useProvisionBillingWallet() {
   const userId = useAuthStore((state) => state.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   const queryClient = useQueryClient();
   return useMutation({
     onMutate: () => ({ actor: userId, revision }),
@@ -170,7 +170,7 @@ export function useTopUpBilling() {
 
 export function useBillingUsage(period?: BillingUsagePeriod, bucket?: "day", ownerId?: string) {
   const userId = useAuthStore((state) => state.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   return useQuery({
     queryKey: ownerKey(period
       ? [...BILLING_USAGE_KEY, userId, revision, period, ...(bucket ? [bucket] : [])]
@@ -187,7 +187,7 @@ export const BILLING_TOPUPS_KEY = ["billing", "topups"] as const;
 
 export function useTopUpHistory(page = 1, perPage = 10, period = "all", ownerId?: string) {
   const userId = useAuthStore((state) => state.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   return useQuery({
     queryKey: ownerKey([...BILLING_TOPUPS_KEY, userId, revision, page, perPage, period], ownerId),
     queryFn: async (): Promise<TopUpHistoryResponse> => {
@@ -252,7 +252,7 @@ export async function openStripePurchaseDocument(orderId: string, ownerId?: stri
 
 export function useCurrentBill(enabled = true, ownerId?: string) {
   const userId = useAuthStore((state) => state.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   return useQuery({
     queryKey: ownerKey([...BILLING_BILL_KEY, userId, revision], ownerId),
     queryFn: async () =>
@@ -263,7 +263,7 @@ export function useCurrentBill(enabled = true, ownerId?: string) {
 }
 export function useBillingInvoices(page = 1, enabled = true, ownerId?: string) {
   const userId = useAuthStore((state) => state.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   return useQuery({
     queryKey: ownerKey([...BILLING_INVOICES_KEY, userId, revision, page], ownerId),
     queryFn: async () => {

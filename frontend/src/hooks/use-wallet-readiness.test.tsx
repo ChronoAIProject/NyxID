@@ -7,6 +7,7 @@ import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
 import { ApiError } from "@/lib/api-client";
 import { billingReadiness, billingWallet, billingUsage } from "@/test/billing-fixture";
+import { getAuthRevision } from "@/lib/auth-revision";
 
 const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
 vi.mock("@/lib/api-client", async original => ({
@@ -83,6 +84,35 @@ it("exhausts a finite setup window across observers and keeps manual recovery", 
   await advance();
   expect(result.current.first.data?.available).toBe("0");
   expect(result.current.first.automaticRefreshPaused).toBe(false);
+});
+
+it("preserves the setup deadline across same-account profile refreshes that advance the general auth revision", async () => {
+  get.mockResolvedValue(pending());
+  const { result } = renderHook(() => useBillingWallet(), { wrapper });
+  await advance(60_000);
+  const authRevision = getAuthRevision();
+  act(() => actor("actor-a"));
+  expect(getAuthRevision()).toBeGreaterThan(authRevision);
+  await advance(65_000);
+  expect(result.current.automaticRefreshPaused).toBe(true);
+  const calls = get.mock.calls.length;
+  expect(calls).toBeLessThan(10);
+  await advance(120_000);
+  expect(get).toHaveBeenCalledTimes(calls);
+});
+
+it("keeps the ready balance cached across an ordinary same-account profile refresh", async () => {
+  get.mockResolvedValue(ready());
+  const { result } = renderHook(() => useBillingWallet(), { wrapper });
+  await advance();
+  const wallet = result.current.data;
+  const authRevision = getAuthRevision();
+  act(() => actor("actor-a"));
+  expect(getAuthRevision()).toBeGreaterThan(authRevision);
+  await advance();
+  expect(result.current.data).toBe(wallet);
+  expect(result.current.isLoading).toBe(false);
+  expect(get).toHaveBeenCalledTimes(1);
 });
 
 it("pauses while hidden/offline and begins bounded recovery on focus and reconnect", async () => {

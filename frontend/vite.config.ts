@@ -12,6 +12,7 @@ import { multilingualPreview } from "./dev/multilingual-preview"
 import { templateSignInPreview } from "./dev/template-sign-in-preview"
 import { machineSeccomp } from "./scripts/machine-seccomp"
 import { buildVersion } from "./scripts/build-version"
+import { appEntryHint } from "./scripts/app-entry-hint"
 import { buildLegalMarkdown, buildRobots, getPublicOrigin } from "./scripts/public-origin.mjs"
 
 const backendUrl = process.env.BACKEND_URL || "http://localhost:3001"
@@ -257,6 +258,7 @@ const APP_VERSION = JSON.parse(fs.readFileSync(path.resolve(__dirname, "package.
 
 export default defineConfig({
   plugins: [
+    appEntryHint(__dirname),
     ...(process.env.NYXID_TEMPLATE_PREVIEW === "1" ? [templateSignInPreview()] : []),
     ...(process.env.NYXID_MULTILINGUAL_PREVIEW === "1" ? [multilingualPreview()] : []),
     ...(process.env.NYXID_ROUTING_PREVIEW === "1" ? [routingPreview(backendUrl, expectedOrigin)] : []),

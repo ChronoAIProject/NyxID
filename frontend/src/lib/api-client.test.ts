@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { apiClient, ApiError, api } from "./api-client";
+import { advanceAuthRevision } from "./auth-revision";
 
 const mockFetch = vi.fn();
 const { mockSetUser } = vi.hoisted(() => ({
@@ -48,6 +49,22 @@ describe("apiClient", () => {
       "/api/v1/admin/audit-log",
       expect.objectContaining({ signal: controller.signal }),
     );
+  });
+  it("supports GET cancellation together with caller-owned session refusal handling", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ error: "unauthorized", error_code: 2000, message: "Unauthorized" }, 401));
+    const controller = new AbortController();
+    const authorityGuard = vi.fn();
+    await expect(api.get("/billing/wallet/readiness", {
+      signal: controller.signal,
+      preserveSessionOn401: true,
+      authorityGuard,
+    })).rejects.toThrow(ApiError);
+    expect(mockFetch).toHaveBeenCalledExactlyOnceWith(
+      "/api/v1/billing/wallet/readiness",
+      expect.objectContaining({ method: "GET", signal: controller.signal }),
+    );
+    expect(authorityGuard).toHaveBeenCalled();
+    expect(mockSetUser).not.toHaveBeenCalled();
   });
   it("makes a GET request by default", async () => {
     mockFetch.mockResolvedValueOnce(jsonResponse({ id: "1" }));
@@ -179,6 +196,18 @@ describe("apiClient", () => {
 });
 
 describe("401 auth state handling", () => {
+  it("does not let a delayed profile 401 clear a newly confirmed session", async () => {
+    let release!: (response: Response) => void;
+    mockFetch.mockReturnValueOnce(new Promise<Response>(resolve => { release = resolve; }));
+    const pending = apiClient("/users/me");
+    const assertion = expect(pending).rejects.toThrow(ApiError);
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledOnce());
+    advanceAuthRevision();
+    release(jsonResponse({ error: "unauthorized", error_code: 1001, message: "Old session" }, 401));
+    await assertion;
+    expect(mockSetUser).not.toHaveBeenCalled();
+  });
+
   function errorResponse(
     status: number,
     errorCode: number,

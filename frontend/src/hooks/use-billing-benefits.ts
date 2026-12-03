@@ -1,4 +1,4 @@
-import { useBillingAuthRevision } from "./use-wallet-readiness";
+import { useBillingIdentityRevision } from "./use-wallet-readiness";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useQuery } from "@tanstack/react-query";
 import { billingOwnerPath } from "@/hooks/use-billing";
@@ -8,7 +8,7 @@ import { billingBenefitsSchema } from "@/schemas/billing-credits";
 
 export function useBillingBenefits(page: number, ownerId?: string) {
   const userId = useAuthStore((s) => s.user?.id);
-  const revision = useBillingAuthRevision();
+  const revision = useBillingIdentityRevision();
   return useQuery({
     queryKey: ["billing", "credits", "benefits", userId, ownerId, page, revision],
     queryFn: async ({ signal }) => {
