@@ -44,7 +44,11 @@ export function SkillInstructions({
               "Read-only instructions from the pinned version. Viewing files does not create a draft.",
             )}
           </p>
-          {result.isFetching ? (
+          {result.isPaused ? (
+            <p role="status">
+              {translateUi("Waiting for a connection to verify these instructions.")}
+            </p>
+          ) : result.isFetching ? (
             <p role="status">{translateUi("Loading instructions…")}</p>
           ) : result.error ? (
             <p role="alert" className="text-destructive">

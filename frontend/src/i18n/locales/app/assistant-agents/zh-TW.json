@@ -739,6 +739,7 @@
   "Voice instructions": "語音指令",
   "Voice preview": "語音預覽",
   "Waiting": "等待中",
+  "Waiting for a connection to verify these instructions.": "正在等待網路連線以驗證這些指令。",
   "Waiting for deliveries": "等待交付",
   "Waiting for the proposed creator to accept management.": "正在等待被提名的建立者接受管理權。",
   "Waiting for {{value1}}": "正在等待 {{value1}}",

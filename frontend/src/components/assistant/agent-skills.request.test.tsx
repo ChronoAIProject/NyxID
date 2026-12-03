@@ -1,9 +1,9 @@
 import { confirmChanges } from "@/test-helpers/confirm-changes";
 import { GroupedFormScope, GroupedFormBar } from "@/components/ui/grouped-form";
 import type { ComponentProps } from "react";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AgentSkills } from "./agent-skills";
 import { useAuthStore } from "@/stores/auth-store";
@@ -44,6 +44,7 @@ function signIn(features: string[]) {
 }
 
 beforeEach(() => {
+  onlineManager.setOnline(true);
   globalThis.__nyxidAssistantHttpMock = undefined;
   signIn([FEATURE_FLAG.AGENT_LEARNING]);
   replies = {};
@@ -69,6 +70,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  onlineManager.setOnline(true);
   vi.unstubAllGlobals();
   useAuthStore.setState({ user: null });
 });
@@ -156,6 +158,28 @@ it("rechecks permission after Back before displaying a retained instruction view
   await user.click(screen.getByRole("button", { name: "Back to Skills" }));
   expect(screen.queryByText("Private instructions")).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: /^research/ }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Access was revoked");
+  expect(screen.queryByText("Private instructions")).not.toBeInTheDocument();
+  expect(calls("GET", `${api}/skills/skill-id/files`)).toHaveLength(2);
+  expect(proposals).toEqual([]);
+});
+
+it.each(["Hide", "Back"])("withholds cached instructions while an offline %s reopening waits to revalidate", async (navigation) => {
+  replies[`GET ${api}/skills/skill-id/files`] = [
+    { status: 200, body: { reference: pin, author: null, files: [{ path: "SKILL.md", size_bytes: 20, content: "Private instructions" }] } },
+    failure(403, "forbidden", "Access was revoked"),
+  ];
+  const user = userEvent.setup();
+  await show();
+  await user.click(screen.getByRole("button", { name: "View instructions" }));
+  expect(await screen.findByText("Private instructions")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: navigation === "Hide" ? "Hide instructions" : "Back to Skills" }));
+  act(() => onlineManager.setOnline(false));
+  await user.click(screen.getByRole("button", { name: navigation === "Hide" ? "View instructions" : /^research/ }));
+  expect(await screen.findByRole("status")).toHaveTextContent("Waiting for a connection to verify these instructions.");
+  expect(screen.queryByText("Private instructions")).not.toBeInTheDocument();
+  expect(calls("GET", `${api}/skills/skill-id/files`)).toHaveLength(1);
+  act(() => onlineManager.setOnline(true));
   expect(await screen.findByRole("alert")).toHaveTextContent("Access was revoked");
   expect(screen.queryByText("Private instructions")).not.toBeInTheDocument();
   expect(calls("GET", `${api}/skills/skill-id/files`)).toHaveLength(2);

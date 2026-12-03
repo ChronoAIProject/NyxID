@@ -1683,8 +1683,10 @@ closure. It returns the unchanged reference, publisher identity, and a bounded
 file inventory (`path`, `size_bytes`, nullable UTF-8 `content`). Binary files
 are listed without a text preview. The viewer displays untrusted plain text;
 opening, switching files, closing or going back creates no proposal, owner
-card, publication or pin change. Disabled pins remain inspectable through
-ordinary authorized reads, without the enabled-binding download exception.
+card, publication or pin change. Reopening rechecks access; cached text stays
+hidden while verification is fetching or paused offline and after a refusal.
+Disabled pins remain inspectable through ordinary authorized reads, without
+the enabled-binding download exception.
 **Create improvement draft** explicitly starts the separate authoring lifecycle.
 Review rows label reserved targets **Proposed version** and use **Published
 version** only for `pinned` or `published_unpinned` proposals.
