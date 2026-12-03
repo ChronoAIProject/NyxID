@@ -293,7 +293,6 @@
   "Eligible conversations before analysis": "分析前需累計的符合條件對話數",
   "Enable automatic learning": "啟用自動學習",
   "Enable sharing": "啟用共用",
-  "Enter a limit from 0 to {{limit}}, then save your changes.": "輸入 0 至 {{limit}} 之間的上限，然後儲存變更。",
   "Enter a whole number from 1 to 50. The saved threshold has been restored.": "請輸入 1 到 50 之間的整數。已還原儲存的門檻值。",
   "Environment identity pending": "環境識別碼待定",
   "Environment name": "環境名稱",

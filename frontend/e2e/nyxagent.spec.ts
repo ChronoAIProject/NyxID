@@ -60,7 +60,7 @@ test("organization limit deep links focus the group and retain an at-cap creatio
   await expect(review).toContainText("ChronoAI");
   await review.getByRole("button", { name: "Save changes", exact: true }).click();
   await expect(review).toHaveCount(0);
-  await expect(panel.getByText("Live specialists: 0 of 0", { exact: true })).toBeVisible();
+  await expect(limit).toHaveValue("0");
   await page.keyboard.press("Escape");
   await expect(panel).toHaveCount(0);
 

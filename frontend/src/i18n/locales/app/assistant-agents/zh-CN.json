@@ -293,7 +293,6 @@
   "Eligible conversations before analysis": "分析前需累计的符合条件对话数",
   "Enable automatic learning": "启用自动学习",
   "Enable sharing": "启用共享",
-  "Enter a limit from 0 to {{limit}}, then save your changes.": "输入 0 至 {{limit}} 之间的上限，然后保存更改。",
   "Enter a whole number from 1 to 50. The saved threshold has been restored.": "请输入 1 到 50 之间的整数。已恢复保存的阈值。",
   "Environment identity pending": "环境标识待定",
   "Environment name": "环境名称",

@@ -1063,10 +1063,8 @@ it("edits only the changed organization's limit through the shared save bar and 
   const field = await screen.findByRole("spinbutton", {name:"Metacortex: Maximum live specialists"});
   expect(screen.queryByRole("spinbutton",{name:"Member team: Maximum live specialists"})).not.toBeInTheDocument();
   expect(screen.getByText("Only organization admins can change this.")).toBeVisible();
-  expect(screen.getByText("Live specialists: 3 of 8")).toBeVisible();
   const memberTitle = screen.getByText("Member team");
   expect(memberTitle).toHaveClass("type-field-label", "text-muted-foreground");
-  expect(screen.getByText("Live specialists: 3 of 8")).toHaveClass("type-secondary", "text-muted-foreground");
   const memberRow = memberTitle.closest("[data-grouped-row]")!;
   const memberValue = within(memberRow as HTMLElement).getByText("8", { exact: true });
   expect(memberValue).toHaveClass("w-20", "text-right", "type-input");
@@ -1164,15 +1162,15 @@ it.each(["pending","error"] as const)("keeps organization forms available while 
   expect(writes).toEqual([]);
 });
 
-it("uses plural-safe zero and one counters and keeps the personal range",async () => {
+it("keeps zero and one organization caps and the personal range",async () => {
   organizationFixtures();
   organizations[0]!.live_specialists=1;
   organizations[0]!.max_live_subagents=1;
   organizations[1]!.live_specialists=0;
   organizations[1]!.max_live_subagents=0;
   renderPage("tasks/organizations");
-  expect(await screen.findByText("Live specialists: 1 of 1")).toBeVisible();
-  expect(screen.getByText("Live specialists: 0 of 0")).toBeVisible();
+  expect(await screen.findByRole("spinbutton", {name:"Metacortex: Maximum live specialists"})).toHaveValue(1);
+  expect(screen.getByRole("spinbutton", {name:"Other team: Maximum live specialists"})).toHaveValue(0);
   await go("tasks");
   expect(await screen.findByText("0–32 · Your personal specialists. 0 stops new ones.")).toBeVisible();
 });
@@ -1186,7 +1184,6 @@ it("refetches cached organization capacity on mounting settings and updates pris
     org.org_id === "org-admin" ? {...org,max_live_subagents:2} : org)});
   const read=vi.spyOn(nyxBotApi,"organizationLimits");
   renderPage("tasks/organizations");
-  expect(await screen.findByText("Live specialists: 1 of 1")).toBeVisible();
   await waitFor(() => expect(screen.getByRole("spinbutton",{name:"Metacortex: Maximum live specialists"})).toHaveValue(1));
   expect(read).toHaveBeenCalledOnce();
   expect(screen.queryByRole("button",{name:"Save changes"})).not.toBeInTheDocument();
@@ -1207,7 +1204,6 @@ it("preserves a dirty organization draft during capacity refresh and discards to
   fireEvent.change(field,{target:{value:"4"}});
   await waitFor(() => expect(read).toHaveBeenCalledOnce());
   await act(async () => {finish(fresh);});
-  expect(await screen.findByText("Live specialists: 1 of 1")).toBeVisible();
   expect(field).toHaveValue(4);
   await user.click(screen.getByRole("button",{name:"Discard"}));
   await waitFor(() => expect(field).toHaveValue(1));

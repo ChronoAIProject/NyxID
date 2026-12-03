@@ -9,7 +9,7 @@ import { nyxBotOrgLimitFormSchema, type NyxBotOrgLimit } from "@/schemas/assista
 import { GroupedList, GroupedRow, GroupedInput } from "@/components/ui/grouped-list";
 import { GroupedMessage } from "@/components/ui/grouped-fields";
 import {
-  Form, FormControl, FormField, FormItem, FormLabel, useAppForm, FormDescription,
+  Form, FormControl, FormField, FormItem, FormLabel, useAppForm,
 } from "@/components/ui/form";
 import { GroupedFormActions } from "@/components/ui/grouped-form";
 import { describeChanges } from "@/lib/grouped-form-changes";
@@ -51,9 +51,6 @@ export function OrganizationAgentsSection({ detail = false }: { readonly detail?
           <GroupedRow key={org.org_id}>
             <div className="min-w-0 flex-1">
               <Label asChild><p>{org.name}</p></Label>
-              <FieldHelp as="p">
-                {translateUi("Live specialists: {{live}} of {{limit}}", { live: org.live_specialists, limit: org.max_live_subagents })}
-              </FieldHelp>
               <FieldHelp as="p">{translateUi("Only organization admins can change this.")}</FieldHelp>
             </div>
             <span className="min-h-input w-20 py-1 text-right type-input">{org.max_live_subagents}</span>
@@ -99,9 +96,6 @@ function OrganizationLimitForm({ org, ceiling }: { readonly org: NyxBotOrgLimit;
             <FormItem className="space-y-2">
               <div>
                 <Label asChild><p>{org.name}</p></Label>
-                <FieldHelp as="p">
-                  {translateUi("Live specialists: {{live}} of {{limit}}", { live: org.live_specialists, limit: org.max_live_subagents })}
-                </FieldHelp>
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <FormLabel className="min-w-0 flex-1 basis-40">
@@ -133,9 +127,6 @@ function OrganizationLimitForm({ org, ceiling }: { readonly org: NyxBotOrgLimit;
                   </Button>
                 </div>
               </div>
-              <FormDescription>
-                {translateUi("Enter a limit from 0 to {{limit}}, then save your changes.", { limit: ceiling })}
-              </FormDescription>
               {Number.isFinite(value) && (value === 0 || value < org.live_specialists) && (
                 <p role="status" className="type-secondary text-warning">
                   {value === 0
