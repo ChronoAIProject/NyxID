@@ -42,6 +42,8 @@ export const pin = {
 
 export async function fixture(page: Page, options: {
   skillset?: boolean;
+  overviewDetails?: string;
+  historyCount?: number;
   attachment?: "attached" | "different_pin" | "capacity_full";
   startReadiness?: boolean;
   startGate?: Promise<void>;
@@ -102,7 +104,7 @@ export async function fixture(page: Page, options: {
     model: "test-model",
     created_at: now,
     last_message_at: now,
-    message_count: 2,
+    message_count: 2 + (options.historyCount ?? 0),
     pending_acknowledgements: 0,
     active_turn: null,
     context_reset_at: null,
@@ -170,7 +172,7 @@ export async function fixture(page: Page, options: {
           overview: "Fixture author-written overview: review supplied material and deliver a grounded result.",
           steps: [{ id: "step-1", title: "Agree the source", text: "Ask for the source and intended result.", asks_you: true }, { id: "step-2", title: "Review and deliver", text: "Use the review member and provide the result.", uses: setReference(slug).closure[0], asks_you: false }],
           needs: "Source material", produces: "A grounded review",
-        }, details: "## Details\nFixture full procedure.\n\n## Delivery\nKeep this final author section visible.",
+        }, details: options.overviewDetails ?? "## Details\nFixture full procedure.\n\n## Delivery\nKeep this final author section visible.",
         members: setReference(slug).closure.map((pin) => ({ skill_id: pin.skill_id, name: pin.name, version: pin.version, description: "Fixture member purpose" })),
         transitive_count: 1, attachment: { state: options.attachment ?? (skillsets.length ? "attached" : "not_attached"), agent_id: agentId }, launch,
       });
@@ -254,7 +256,8 @@ export async function fixture(page: Page, options: {
       return ok({
         conversation: { ...conversation, ...(options.skillset ? {gallery_skillset:launched} : {gallery_skill:launched}), pending_events: launched?.state === "queued" ? 1 : 0 },
         before_seq: null,
-        messages: launched && launched.state !== "admitted" ? [] : [
+        messages: (launched && launched.state !== "admitted" ? [] : [
+          ...Array.from({ length: options.historyCount ?? 0 }, (_, index) => ({ id: `history-${index}`, seq: index + 1, turn_id: `history-turn-${index}`, role: "assistant", text: `Earlier fixture result ${index + 1}: retained history before this workflow reply.`, created_at: now, status: "completed", error_code: null })),
           { id: "message-opening", seq: 1, turn_id: "turn-template", role: launched ? "event" : "user",
             text: launched ? "- Started a skill from the NyxBot template gallery." : "Earlier question",
             created_at: now, status: "completed", error_code: null },
@@ -263,7 +266,7 @@ export async function fixture(page: Page, options: {
             { id:"message-input",seq:3,turn_id:"turn-input",role:"user",text:turns[0].text,created_at:now,status:"completed",error_code:null },
             { id:"message-output",seq:4,turn_id:"turn-input",role:"assistant",text:"Fixture delivered review.",created_at:now,status:"completed",error_code:null },
           ] : []),
-        ],
+        ]).map((message, index) => ({ ...message, seq: index + 1 })),
       });
     }
     if (path === "/assistant/nyxagent/conversations") {

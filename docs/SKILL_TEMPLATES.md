@@ -303,8 +303,10 @@ its inputs and expected result, including with `assistant:skill-runs` off.
 
 **Try this** opens the selected template's overview inside the NyxBot workspace
 at `/assistant?skill=<slug>&from=learn`. The screen displays verified,
-author-written content, including Details and members. Browsing, Back and Cancel
-before Start make no attachment, conversation or turn. **Start** follows the
+author-written content, including Details and members. The overview scrolls
+within the workspace's available height; its complete content, Start and Back
+remain reachable on desktop and mobile. Browsing, Back and Cancel before Start
+make no attachment, conversation or turn. **Start** follows the
 [skillset template launch](#skillset-templates) contract. The new thread's
 composer starts empty and the Home draft stays intact. Account changes invalidate
 pending reads and starts.

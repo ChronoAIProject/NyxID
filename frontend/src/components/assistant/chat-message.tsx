@@ -1369,6 +1369,8 @@ export function ChatMessageList({
         const gap = Number.parseFloat(getComputedStyle(content).rowGap);
         if (Number.isFinite(gap)) setRowGap((current) => (current === gap ? current : gap));
       }
+      // An expanded introduction moves the windowed rows without resizing them.
+      if (windowedRef.current) setScrollMargin(listRef.current?.offsetTop ?? 0);
       if (followingRef.current) pinRef.current(false);
     });
     observer.observe(element);
@@ -1415,7 +1417,6 @@ export function ChatMessageList({
       previousConversationRef.current !== session?.conversationId;
     const newUserMessage = Boolean(
       latestUserMessageId &&
-      previousUserMessageRef.current &&
       previousUserMessageRef.current !== latestUserMessageId,
     );
     const windowedChanged = previousWindowedRef.current !== windowed;
@@ -1538,7 +1539,11 @@ export function ChatMessageList({
           className="mx-auto flex min-h-full w-full max-w-[var(--chat-content-width,758px)] flex-col gap-4 pt-6"
           style={{ paddingBottom: Math.max(bottomInset + 24, 96) }}
         >
-          {introduction}
+          {introduction ? <div className="shrink-0" onClickCapture={() => {
+            // Reading an overview is deliberate navigation, like scrolling up.
+            // Pause before the summary's default toggle and async content resize.
+            followingRef.current = false;
+          }}>{introduction}</div> : null}
           {notice ? (
             <div
               role="status"
