@@ -696,6 +696,8 @@ async fn another_channel_turn_with_context(
             .unwrap()
             .unwrap();
         Some(ChannelTurnContext {
+            source_message: None,
+            source_attachment_ids: Vec::new(),
             channel_guest: None,
             meta_grant: None,
             text_completeness: None,
