@@ -7,9 +7,13 @@ Singapore usage tax only to an existing, matching customer with no applied taxes
 It never creates customers, replaces a tax set, changes buyer details or enables
 Stripe purchase tax. NyxID top-ups remain untaxed prepayments.
 
-`NyxidCustomerTaxGuard` checks the exact upstream `Customers::ApplyTaxesService`
-bytes at build and application preparation. It wraps that stock service and the
-conditional operation with the same PostgreSQL customer-row lock. Both paths
+The overlay installer checks the exact upstream `Customers::ApplyTaxesService`
+bytes before replacing its single draft-flag statement with a durable refresh
+intent. Application preparation verifies the exact resulting source hash and the
+pinned draft-refresh Clock source. `NyxidCustomerTaxGuard` wraps that stock service and the
+conditional operation with the same PostgreSQL `FOR NO KEY UPDATE` customer-row lock. This serializes
+the tax writers without upgrading a stock customer's existing non-key update
+lock or blocking unrelated child foreign-key inserts. Both paths
 re-read applied taxes with the SQL query cache disabled after acquiring the lock.
 The guard applies to normal REST/GraphQL/worker calls to the stock service,
 including tax-only updates where `customer.save!` issues no customer UPDATE.
@@ -43,13 +47,30 @@ taxes, and exact decimal tax rate must match. Context mismatches take precedence
 over a non-empty customer tax set. Missing resources return 404. Non-empty applied taxes or mismatched context
 return 409 with a durable conflict receipt and the observed tax codes. No tax row
 is inserted on refusal. A successful insertion and its receipt commit in one
-transaction. Only standard open-draft refresh markers are set; finalized
-invoices and previously applied fee tax snapshots are not rewritten.
+transaction. Both stock and conditional tax writers commit a generation-fenced
+`nyxid_customer_tax_refreshes` intent instead of touching invoice rows while
+holding the customer lock. The intent has a customer UUID primary key and no
+foreign key to customers. Immediately after the outermost commit, a short bounded
+transaction marks only open drafts and completes the exact intent generation.
+It takes invoice locks before intent locks and never locks customers, matching
+Lago draft refresh's invoice-before-customer order. Finalized invoices and
+previously applied fee tax snapshots are not rewritten.
+
+A pre-commit lock/deadlock failure returns retryable 503 without a committed
+receipt. A post-commit flush failure returns 503 `customer_tax_assignment_refresh_pending`
+with `receipt_committed: true`: tax and receipt already exist, so the caller
+retains the identical operation. Receipt GET stays read-only and exposes additive
+`draft_refresh_pending` metadata. Exact same-operation POST replay flushes a
+pending intent without changing taxes or the immutable receipt. The byte-pinned
+existing `Clock::RefreshDraftInvoicesJob` drains at most 100 pending intents
+before its ordinary draft iteration, recovering conditional or stock commits
+even after process interruption and without caller replay. Standard Clock
+execution is part of the all-replicas activation prerequisite.
 
 An organization/operation advisory lock plus unique database index serializes
 identical operation IDs, even when a conflicting payload names a different
 customer. Exact replay returns the original receipt without touching current
-taxes. Changed input returns409. Operator removal/change after success therefore
+taxes. Changed input returns 409. Operator removal/change after success therefore
 cannot be undone by replay. GET returns committed receipts only: a 404 is an
 observation of absence and does not rule out a delayed POST. NyxID retains the
 same operation ID and immutable body through uncertainty and its 120-second quiet

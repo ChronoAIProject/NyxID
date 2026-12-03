@@ -456,4 +456,237 @@ check("capability_and_receipt_fail_closed_without_valid_unique_index") do
   end
 end
 
+
+check("customer_row_mode_avoids_fk_upgrade_deadlock") do
+  c = fixture_customer(org, entity)
+  entered, release, fk_inserted, pid = Queue.new, Queue.new, Queue.new, Queue.new
+  writer = actor do
+    Thread.current[:nyxid_tax_contract_gate] = [entered, release]
+    Customers::UpdateService.call(customer: Customer.find(c.id), args: {legal_name: "Column update", tax_codes: [exempt.code]}).raise_if_error!
+  end
+  await(entered)
+  child_writer = actor do
+    Customer.transaction do
+      Wallet.create!(organization: org, customer: Customer.find(c.id), currency: "USD", status: :active,
+        rate_amount: 1, balance_cents: 0, credits_balance: 0, traceable: true)
+      fk_inserted << true # actual FK lock is compatible with NO KEY UPDATE
+      pid << ActiveRecord::Base.connection.select_value("SELECT pg_backend_pid()")
+      Customer.find(c.id).flag_wallets_for_refresh
+    end
+  end
+  await(fk_inserted)
+  waiting_for_lock(await(pid))
+  release << true
+  join(writer)
+  join(child_writer)
+  assert(codes(c) == [exempt.code], "FK-compatible stock writer did not commit")
+end
+
+Invoice.prepend(Module.new do
+  def update!(*args, **kwargs)
+    value = super
+    if (gate = Thread.current[:nyxid_invoice_refresh_gate]) && id == gate[0]
+      Thread.current[:nyxid_invoice_refresh_gate] = nil
+      gate[1] << true
+      await(gate[2])
+    end
+    value
+  end
+end)
+check("actual_draft_refresh_race_with_both_tax_writers") do
+  [false, true].each do |stock|
+    c = fixture_customer(org, entity)
+    invoice = Invoice.create!(organization: org, billing_entity: entity, customer: c, currency: "USD",
+      issuing_date: Date.current, payment_due_date: Date.current, status: :draft, invoice_type: :subscription,
+      total_amount_cents: 100, ready_to_be_refreshed: true)
+    invoice_entered, invoice_release, tax_entered, tax_release, invoice_pid = 5.times.map { Queue.new }
+    refresher = actor do
+      Thread.current[:nyxid_invoice_refresh_gate] = [invoice.id, invoice_entered, invoice_release]
+      invoice_pid << ActiveRecord::Base.connection.select_value("SELECT pg_backend_pid()")
+      Invoices::RefreshDraftService.call(invoice: Invoice.find(invoice.id)).raise_if_error!
+    end
+    await(invoice_entered)
+    tax_writer = actor do
+      Thread.current[:nyxid_tax_contract_gate] = [tax_entered, tax_release]
+      if stock
+        Customers::ApplyTaxesService.call(customer: Customer.find(c.id), tax_codes: [tax.code]).raise_if_error!
+      else
+        apply(org, payload_for(c, tax))
+      end
+    end
+    await(tax_entered)
+    invoice_release << true
+    waiting_for_lock(await(invoice_pid))
+    tax_release << true
+    join(refresher)
+    join(tax_writer)
+    assert(invoice.reload.total_amount_cents == 0 && c.reload.awaiting_wallet_refresh,
+      "actual draft refresher did not exercise customer refresh edge")
+    assert(invoice.ready_to_be_refreshed && !NyxidCustomerTaxRefresh.pending?(c.id),
+      "postcommit tax mark was lost after actual draft refresh")
+  end
+end
+
+NyxidCustomerTaxRefresh.singleton_class.prepend(Module.new do
+  def flush!(customer_id)
+    raise "isolated postcommit failure" if Thread.current[:nyxid_fail_draft_flush]
+    return if Thread.current[:nyxid_skip_draft_flush] # crash after durable commit
+    super
+  end
+end)
+check("postcommit_failure_get_readonly_exact_post_replay_repairs") do
+  c = fixture_customer(org, entity)
+  invoice = Invoice.create!(organization: org, billing_entity: entity, customer: c, currency: "USD",
+    issuing_date: Date.current, payment_due_date: Date.current, status: :draft, invoice_type: :subscription,
+    ready_to_be_refreshed: false)
+  p = payload_for(c, tax)
+  Thread.current[:nyxid_fail_draft_flush] = true
+  begin
+    session.post(endpoint, params: {customer_tax_assignment: p}, headers: headers, as: :json)
+    assert(session.response.status == 503 && JSON.parse(session.response.body)["receipt_committed"] == true,
+      "postcommit failure did not report committed receipt503")
+  ensure
+    Thread.current[:nyxid_fail_draft_flush] = nil
+  end
+  rows = c.applied_taxes.order(:id).pluck(:id, :tax_id)
+  assert(codes(c) == [tax.code] && NyxidCustomerTaxRefresh.pending?(c.id) && !invoice.reload.ready_to_be_refreshed,
+    "postcommit failure lost durable intent or tax")
+  session.get("#{endpoint}/#{p.fetch('operation_id')}", headers: headers)
+  assert(session.response.status == 200 && JSON.parse(session.response.body)["draft_refresh_pending"] == true &&
+    NyxidCustomerTaxRefresh.pending?(c.id) && !invoice.reload.ready_to_be_refreshed, "receipt GET wrote draft state")
+  session.post(endpoint, params: {customer_tax_assignment: p}, headers: headers, as: :json)
+  assert(session.response.status == 200 && invoice.reload.ready_to_be_refreshed && !NyxidCustomerTaxRefresh.pending?(c.id) &&
+    c.applied_taxes.order(:id).pluck(:id, :tax_id) == rows, "exact POST replay did not repair without tax remutation")
+end
+check("stock_crash_intent_recovers_through_existing_clock") do
+  c = fixture_customer(org, entity)
+  invoice = Invoice.create!(organization: org, billing_entity: entity, customer: c, currency: "USD",
+    issuing_date: Date.current, payment_due_date: Date.current, status: :draft, invoice_type: :subscription,
+    ready_to_be_refreshed: false)
+  Thread.current[:nyxid_skip_draft_flush] = true
+  begin
+    Customers::UpdateService.call(customer: c, args: {legal_name: "Stock update", tax_codes: [exempt.code]}).raise_if_error!
+  ensure
+    Thread.current[:nyxid_skip_draft_flush] = nil
+  end
+  before = c.applied_taxes.order(:id).pluck(:id, :tax_id)
+  assert(NyxidCustomerTaxRefresh.pending?(c.id) && !invoice.reload.ready_to_be_refreshed, "simulated crash did not retain intent")
+  Clock::RefreshDraftInvoicesJob.new.perform
+  assert(!NyxidCustomerTaxRefresh.pending?(c.id) && invoice.reload.ready_to_be_refreshed &&
+    c.applied_taxes.order(:id).pluck(:id, :tax_id) == before, "Clock recovery lost flag or mutated stock taxes")
+end
+check("aborted_first_post_absent_receipt_same_operation_retry") do
+  c = fixture_customer(org, entity)
+  p = payload_for(c, tax)
+  Customer.transaction do
+    apply(org, p)
+    raise ActiveRecord::Rollback
+  end
+  session.get("#{endpoint}/#{p.fetch('operation_id')}", headers: headers)
+  assert(session.response.status == 404 && codes(c).empty?, "aborted first attempt leaked receipt/tax")
+  session.post(endpoint, params: {customer_tax_assignment: p}, headers: headers, as: :json)
+  assert(session.response.status == 200 && codes(c) == [tax.code], "same immutable operation did not recover rollback")
+end
+check("non_sg_context_and_conflict_receipt_remain_terminal") do
+  ["US", nil].each do |value|
+    c = fixture_customer(org, entity)
+    p = payload_for(c, tax)
+    c.update_columns(country: value)
+    assert(apply(org, p)["outcome"] == "conflict_context" && codes(c).empty?, "nonSG customer was assigned")
+  end
+  c = fixture_customer(org, entity)
+  Customers::ApplyTaxesService.call(customer: c, tax_codes: [exempt.code]).raise_if_error!
+  p = payload_for(c, tax)
+  r = apply(org, p)
+  Customers::ApplyTaxesService.call(customer: c, tax_codes: []).raise_if_error!
+  assert(apply(org, p) == r && r["outcome"] == "conflict_existing" && codes(c).empty?, "conflict receipt became new assignment")
+end
+check("concurrent_non_tax_ui_change_refuses_stale_context") do
+  c = fixture_customer(org, entity)
+  p = payload_for(c, tax)
+  entered, release, pid = Queue.new, Queue.new, Queue.new
+  updater = actor do
+    Customer.transaction do
+      Customers::UpdateService.call(customer: Customer.find(c.id), args: {country: "US"}).raise_if_error!
+      entered << true
+      await(release)
+    end
+  end
+  await(entered)
+  conditional = actor do
+    pid << ActiveRecord::Base.connection.select_value("SELECT pg_backend_pid()")
+    apply(org, p)
+  end
+  waiting_for_lock(await(pid))
+  release << true
+  join(updater)
+  assert(join(conditional)["outcome"] == "conflict_context" && codes(c).empty?, "concurrent country change was ignored")
+end
+check("organization_default_tax_refused") do
+  tax.update_columns(applied_to_organization: true)
+  begin
+    c = fixture_customer(org, entity)
+    assert(apply(org, payload_for(c, tax))["outcome"] == "conflict_context" && codes(c).empty?, "organization-default tax was assigned")
+  ensure
+    tax.update_columns(applied_to_organization: false)
+  end
+end
+check("partial_invalid_or_missing_schema_refuses_all_entrypoints") do
+  connection = ActiveRecord::Base.connection
+  ["partial", "invalid"].each do |kind|
+    if kind == "partial"
+      connection.execute("DROP INDEX nyxid_customer_tax_assignment_operation")
+      connection.execute("CREATE UNIQUE INDEX nyxid_customer_tax_assignment_operation ON nyxid_customer_tax_assignments (organization_id, operation_id) WHERE outcome = 'applied'")
+    else
+      connection.execute("UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'nyxid_customer_tax_assignment_operation'::regclass")
+    end
+    begin
+      session.get(capability, headers: headers)
+      assert(session.response.status == 503, "#{kind} index reported capability")
+      session.get("#{endpoint}/#{payload.fetch('operation_id')}", headers: headers)
+      assert(session.response.status == 503, "#{kind} index allowed receipt read")
+      session.post(endpoint, params: {customer_tax_assignment: payload}, headers: headers, as: :json)
+      assert(session.response.status == 503, "#{kind} index allowed replay")
+      begin
+        apply(org, payload)
+        raise "direct service accepted invalid schema"
+      rescue NyxidCustomerTaxAssignmentService::Unsupported
+      end
+    ensure
+      connection.execute("DROP INDEX nyxid_customer_tax_assignment_operation")
+      connection.execute("CREATE UNIQUE INDEX nyxid_customer_tax_assignment_operation ON nyxid_customer_tax_assignments (organization_id, operation_id)")
+    end
+  end
+end
+check("write_permission_required_for_capability_receipt_and_mutation") do
+  class << License
+    alias_method :nyxid_tax_fixture_original_premium?, :premium?
+    def premium? = true
+  end
+  begin
+    org.update!(premium_integrations: ["api_permissions"])
+    Rails.cache.clear
+    read = ApiKey.create!(organization: org, permissions: {"customer" => ["read"]})
+    write = ApiKey.create!(organization: org, permissions: {"customer" => ["write"]})
+    [read, write].each do |selected|
+      ENV["NYXID_CUSTOMER_TAX_ASSIGNMENT_API_KEY_ID"] = selected.id
+      chosen = headers.merge("Authorization" => "Bearer #{selected.value}")
+      session.get(capability, headers: chosen)
+      assert(session.response.status == (selected == read ? 403 : 200), "capability RBAC mismatch")
+      session.get("#{endpoint}/#{payload.fetch('operation_id')}", headers: chosen)
+      assert(session.response.status == (selected == read ? 403 : 200), "receipt RBAC mismatch")
+      session.post(endpoint, params: {customer_tax_assignment: payload}, headers: chosen, as: :json)
+      assert(session.response.status == (selected == read ? 403 : 200), "mutation RBAC mismatch")
+    end
+  ensure
+    ENV["NYXID_CUSTOMER_TAX_ASSIGNMENT_API_KEY_ID"] = key.id
+    org.update!(premium_integrations: [])
+    Rails.cache.clear
+    class << License
+      alias_method :premium?, :nyxid_tax_fixture_original_premium?
+      remove_method :nyxid_tax_fixture_original_premium?
+    end
+  end
+end
+
 puts "NYXID_CUSTOMER_TAX_CONTRACT_PASS cases=#{CASES.length}"

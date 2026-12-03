@@ -25,6 +25,12 @@ module Api
         render json: {code: "customer_tax_assignment_payload_conflict"}, status: :conflict
       rescue NyxidCustomerTaxAssignmentService::MissingResource, ActiveRecord::RecordNotFound
         head :not_found
+      rescue NyxidCustomerTaxAssignmentService::PostCommitRefreshPending
+        render json: {code: "customer_tax_assignment_refresh_pending", receipt_committed: true}, status: :service_unavailable
+      rescue ActiveRecord::Deadlocked, ActiveRecord::LockWaitTimeout
+        render json: {code: "customer_tax_assignment_retry"}, status: :service_unavailable
+      rescue ActiveRecord::RecordNotUnique
+        render json: {code: "customer_tax_assignment_payload_conflict"}, status: :conflict
       rescue NyxidCustomerTaxAssignmentService::Unsupported
         render json: {code: "customer_tax_assignment_unsupported"}, status: :service_unavailable
       end
@@ -41,22 +47,14 @@ module Api
         end
         # A GET observes committed state only. 404 cannot rule out an in-flight
         # POST; callers must retain the SAME immutable operation on uncertainty.
-        render json: {customer_tax_assignment: row.receipt}
+        render json: {customer_tax_assignment: row.receipt,
+          draft_refresh_pending: NyxidCustomerTaxRefresh.pending?(row.request_payload.fetch("expected_customer_id"))}
       end
 
       private
 
       def receipt_table_ready?
-        connection = NyxidCustomerTaxAssignment.connection
-        connection.data_source_exists?("nyxid_customer_tax_assignments") &&
-          connection.select_value(<<~SQL)
-            SELECT EXISTS (
-              SELECT 1 FROM pg_index
-              WHERE indexrelid = to_regclass('nyxid_customer_tax_assignment_operation')
-                AND indrelid = to_regclass('nyxid_customer_tax_assignments')
-                AND indisvalid AND indisunique
-            )
-          SQL
+        NyxidCustomerTaxGuard.installed? && NyxidCustomerTaxAssignment.ready?
       end
 
       def authorize_integration
@@ -67,6 +65,10 @@ module Api
           provided.bytesize <= 512 && ActiveSupport::SecurityUtils.secure_compare(
             Digest::SHA256.digest(secret), Digest::SHA256.digest(provided))
         render json: {code: "customer_tax_assignment_unauthorized"}, status: :forbidden
+      end
+
+      def mode
+        "write"
       end
 
       def resource_name

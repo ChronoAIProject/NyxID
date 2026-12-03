@@ -8,6 +8,7 @@ class NyxidCustomerTaxAssignmentService
   class PayloadConflict < StandardError; end
   class MissingResource < StandardError; end
   class Unsupported < StandardError; end
+  class PostCommitRefreshPending < StandardError; end
 
   UUID = /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/
   FIELDS = %w[operation_id customer_external_id expected_customer_id expected_billing_entity_code
@@ -20,15 +21,17 @@ class NyxidCustomerTaxAssignmentService
   end
 
   def call
-    raise Unsupported unless NyxidCustomerTaxGuard.installed?
+    raise Unsupported unless NyxidCustomerTaxGuard.installed? && NyxidCustomerTaxAssignment.ready?
 
-    NyxidCustomerTaxAssignment.transaction do
+    saved_receipt = NyxidCustomerTaxAssignment.transaction do
       # Serialize identical operation IDs even when conflicting payloads name
       # different customers. The unique index remains a second atomic guard.
+      NyxidCustomerTaxAssignment.connection.execute("SET LOCAL lock_timeout = '5000ms'")
       operation_lock!
       NyxidCustomerTaxAssignment.uncached do
       if (prior = receipts.find_by(operation_id: payload.fetch("operation_id")))
         raise PayloadConflict unless prior.request_payload == payload
+        NyxidCustomerTaxRefresh.repair_after_commit(prior.request_payload.fetch("expected_customer_id"))
         next prior.receipt
       end
 
@@ -50,17 +53,17 @@ class NyxidCustomerTaxAssignmentService
           live.timezone == payload.fetch("expected_timezone") &&
           entity.present? && entity.archived_at.nil? && entity.code == payload.fetch("expected_billing_entity_code") &&
           entity.country == "SG" && entity.eu_tax_management == false && entity.applied_taxes.none? &&
-          tax.kept? && BigDecimal(tax.rate.to_s) == BigDecimal(payload.fetch("expected_rate_percent"))
+          tax.kept? && tax.applied_to_organization == false && BigDecimal(tax.rate.to_s) == BigDecimal(payload.fetch("expected_rate_percent"))
         outcome = if !context
           "conflict_context"
-        elsif !codes.empty?
+        elsif !codes.empty? || live.applied_taxes.exists?
           "conflict_existing"
         else
           # Deliberately no stock whole-set replacement, destroy_all, or upsert.
           # The shared fence prevents a simultaneous zero-rate operator override
           # from being erased or accidentally combined with this positive rate.
           live.applied_taxes.create!(organization_id: organization.id, tax:)
-          live.invoices.draft.update_all(ready_to_be_refreshed: true)
+          NyxidCustomerTaxRefresh.mark_in_transaction!(live)
           codes = [tax.code]
           "applied"
         end
@@ -75,6 +78,12 @@ class NyxidCustomerTaxAssignmentService
       end
       end
     end
+    if !NyxidCustomerTaxAssignment.connection.transaction_open? &&
+        NyxidCustomerTaxRefresh.pending?(saved_receipt.fetch("expected_customer_id"))
+      # The receipt ALREADY committed. Same operation ID must survive this503.
+      raise PostCommitRefreshPending
+    end
+    saved_receipt
   end
 
   private
