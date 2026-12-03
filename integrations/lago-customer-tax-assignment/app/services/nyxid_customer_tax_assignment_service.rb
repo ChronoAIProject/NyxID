@@ -26,6 +26,7 @@ class NyxidCustomerTaxAssignmentService
       # Serialize identical operation IDs even when conflicting payloads name
       # different customers. The unique index remains a second atomic guard.
       operation_lock!
+      NyxidCustomerTaxAssignment.uncached do
       if (prior = receipts.find_by(operation_id: payload.fetch("operation_id")))
         raise PayloadConflict unless prior.request_payload == payload
         next prior.receipt
@@ -36,24 +37,24 @@ class NyxidCustomerTaxAssignmentService
 
       NyxidCustomerTaxGuard.with_customer(customer) do |live|
         raise MissingResource unless live.organization_id == organization.id
-        entity = BillingEntity.lock("FOR SHARE").find(live.billing_entity_id)
+        entity = organization.billing_entities.lock("FOR SHARE").find_by(id: live.billing_entity_id)
         tax = organization.taxes.lock("FOR SHARE").find_by(code: payload.fetch("tax_code"))
         raise MissingResource unless tax
 
         # These are uncached SQL reads made only AFTER the shared customer lock.
         codes = live.taxes.reorder(:code).pluck(:code)
-        context = live.id == payload.fetch("expected_customer_id") &&
+        context = live.kept? && live.id == payload.fetch("expected_customer_id") &&
           live.external_id == payload.fetch("customer_external_id") &&
           live.country == payload.fetch("expected_customer_country") && live.country == "SG" &&
           live.currency == payload.fetch("expected_currency") &&
           live.timezone == payload.fetch("expected_timezone") &&
-          entity.code == payload.fetch("expected_billing_entity_code") &&
-          entity.country == "SG" && entity.eu_tax_management == false &&
-          tax.rate == BigDecimal(payload.fetch("expected_rate_percent"))
-        outcome = if !codes.empty?
-          "conflict_existing"
-        elsif !context
+          entity.present? && entity.archived_at.nil? && entity.code == payload.fetch("expected_billing_entity_code") &&
+          entity.country == "SG" && entity.eu_tax_management == false && entity.applied_taxes.none? &&
+          tax.kept? && BigDecimal(tax.rate.to_s) == BigDecimal(payload.fetch("expected_rate_percent"))
+        outcome = if !context
           "conflict_context"
+        elsif !codes.empty?
+          "conflict_existing"
         else
           # Deliberately no stock whole-set replacement, destroy_all, or upsert.
           # The shared fence prevents a simultaneous zero-rate operator override
@@ -72,6 +73,7 @@ class NyxidCustomerTaxAssignmentService
           outcome:, observed_tax_codes: codes, request_payload: payload, receipt:)
         receipt
       end
+      end
     end
   end
 
@@ -86,12 +88,12 @@ class NyxidCustomerTaxAssignmentService
   def operation_lock!
     identity = "nyxid:customer_tax_assignment:#{organization.id}:#{payload.fetch("operation_id")}"
     key = Digest::SHA256.digest(identity).unpack1("q>")
-    NyxidCustomerTaxAssignment.connection.select_value("SELECT pg_advisory_xact_lock(#{key})")
+    NyxidCustomerTaxAssignment.connection.select_value("SELECT pg_advisory_xact_lock(CAST('#{key}' AS bigint))")
   end
 
   def validate!
     raise InvalidRequest unless payload.keys.sort == FIELDS.sort
-    raise InvalidRequest unless %w[operation_id expected_customer_id].all? { |key| UUID.match?(payload[key].to_s) }
+    raise InvalidRequest unless %w[operation_id expected_customer_id].all? { |key| payload[key].is_a?(String) && UUID.match?(payload[key]) }
     %w[customer_external_id expected_billing_entity_code tax_code].each do |key|
       value = payload[key]
       raise InvalidRequest unless value.is_a?(String) && value.bytesize.between?(1, 256) &&

@@ -37,9 +37,11 @@ POST accepts exactly a `customer_tax_assignment` object with `operation_id`
 customer response), `tax_code`, and `expected_rate_percent` (positive decimal
 string, at most 12 fractional digits). These immutable inputs are retained in
 the receipt. Under the shared fence, the customer identity/country/currency/
-timezone, seller code/SG country/non-EU tax management, and exact tax rate must
-match. Missing resources return404. Non-empty applied taxes or mismatched context
-return409 with a durable conflict receipt and the observed tax codes. No tax row
+timezone, kept customer/tax, seller code/SG country/non-EU tax management,
+active non-archived organization-owned seller entity without default applied
+taxes, and exact decimal tax rate must match. Context mismatches take precedence
+over a non-empty customer tax set. Missing resources return 404. Non-empty applied taxes or mismatched context
+return 409 with a durable conflict receipt and the observed tax codes. No tax row
 is inserted on refusal. A successful insertion and its receipt commit in one
 transaction. Only standard open-draft refresh markers are set; finalized
 invoices and previously applied fee tax snapshots are not rewritten.
@@ -48,12 +50,15 @@ An organization/operation advisory lock plus unique database index serializes
 identical operation IDs, even when a conflicting payload names a different
 customer. Exact replay returns the original receipt without touching current
 taxes. Changed input returns409. Operator removal/change after success therefore
-cannot be undone by replay. GET returns committed receipts only: a404 is an
+cannot be undone by replay. GET returns committed receipts only: a 404 is an
 observation of absence and does not rule out a delayed POST. NyxID retains the
-same operation ID and immutable body through uncertainty and its120-second quiet
-window; it reads the receipt first and never allocates a new ID merely on404.
+same operation ID and immutable body through uncertainty and its 120-second quiet
+window; it reads the receipt first and never allocates a new ID merely on 404.
 Independent customer/config readback is required before certifying readiness.
 
+Runtime capability verifies the loaded shared guard and PostgreSQL's valid
+unique operation index; receipt GET fails closed when that schema is unavailable.
+An optional customer_external_id query scopes receipt readback to that exact payer.
 A capability response certifies only the responding process. Before enabling
 NyxID country-tax assignment, verify the migration and patched image on every
 Lago REST API, GraphQL API and Sidekiq worker replica. An unpatched writer bypasses
@@ -71,9 +76,11 @@ resource/E2E admission, on clean pinned source:
 
 The driver creates private task-labelled dependencies, publishes no ports,
 checks exact named case proofs, source pins and OOM flags, and removes only its
-verified owned containers/anonymous volumes after success. Failure preserves all
-resources and logs without retry. Its image remains available for review. The
+verified owned containers/anonymous volumes after success. Inspect logs omit container environment values before persistence; output directories and logs are owner-only. Failure preserves all
+resources and logs without retry. Its disposable image tag is removed after ownership verification on success and retained on failure. The
 suite exercises real PostgreSQL contention in both stock/conditional orderings,
-delayed commit plus interim missing receipt and same-operation retry, replay
+real tax-only and column-plus-tax REST/GraphQL stock service calls and standalone
+worker-style calls, delayed commit plus interim missing receipt and both retry
+orderings, replay
 after operator removal, conflicting payloads, context refusals, auth and HTTP
 readback. Runtime execution remains subject to resource and ownership gates.

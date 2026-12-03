@@ -300,4 +300,160 @@ check("finalized_documents_and_unrelated_fields_unchanged") do
   assert(finalized.reload.attributes == final_before, "finalized document was changed")
   assert(draft.reload.ready_to_be_refreshed, "standard open-draft refresh was not marked")
 end
+
+check("context_precedes_existing_override") do
+  c = fixture_customer(org, entity)
+  Customers::ApplyTaxesService.call(customer: c, tax_codes: [exempt.code]).raise_if_error!
+  r = apply(org, payload_for(c, tax, "expected_customer_id" => SecureRandom.uuid))
+  assert(r["outcome"] == "conflict_context" && r["observed_tax_codes"] == [exempt.code] && codes(c) == [exempt.code],
+    "existing tax hid the identity/context mismatch")
+end
+check("archived_missing_foreign_entity_and_defaults_refused") do
+  [:archived, :missing, :foreign, :taxed].each do |kind|
+    e = BillingEntity.create!(organization: org, name: "Entity context", code: SecureRandom.uuid,
+      country: "SG", default_currency: "USD", eu_tax_management: false)
+    c = fixture_customer(org, e)
+    p = payload_for(c, tax)
+    case kind
+    when :archived then e.update_columns(archived_at: Time.current)
+    when :missing then c.update_columns(billing_entity_id: nil)
+    when :foreign
+      foreign_org = Organization.create!(name: "Foreign entity", default_currency: "USD", document_locale: "en", timezone: "UTC", hmac_key: SecureRandom.hex(32))
+      foreign = BillingEntity.create!(organization: foreign_org, name: "Foreign", code: SecureRandom.uuid, country: "SG", default_currency: "USD")
+      c.update_columns(billing_entity_id: foreign.id)
+    when :taxed then e.applied_taxes.create!(organization_id: org.id, tax: exempt)
+    end
+    assert(apply(org, p)["outcome"] == "conflict_context" && codes(c).empty?, "invalid entity context was assigned: #{kind}")
+  end
+end
+check("retry_commits_first_operator_override_delayed_original_replays") do
+  c = fixture_customer(org, entity)
+  p = payload_for(c, tax)
+  entered, release = Queue.new, Queue.new
+  original = actor do
+    entered << true
+    await(release) # original has not acquired any operation/customer lock
+    apply(org, p)
+  end
+  await(entered)
+  session.get("#{endpoint}/#{p.fetch('operation_id')}", headers: headers)
+  assert(session.response.status == 404, "interim receipt should be absent")
+  retry_receipt = apply(org, p)
+  Customers::ApplyTaxesService.call(customer: Customer.find(c.id), tax_codes: [exempt.code]).raise_if_error!
+  release << true
+  assert(join(original) == retry_receipt && codes(c) == [exempt.code], "delayed original reapplied after retry/override")
+end
+
+# Scope a barrier to an individual actor/thread AFTER the real shared row lock.
+# No production path or SQL operation is replaced; stock services execute fully.
+NyxidCustomerTaxGuard.singleton_class.prepend(Module.new do
+  def with_customer(customer, &block)
+    super(customer) do |live|
+      if (gate = Thread.current[:nyxid_tax_contract_gate])
+        Thread.current[:nyxid_tax_contract_gate] = nil
+        gate[0] << true
+        await(gate[1])
+      end
+      block.call(live)
+    end
+  end
+end)
+check("real_update_rest_and_standalone_races_both_orderings") do
+  [:ui_tax_only, :ui_column_and_tax, :rest_tax_only, :rest_column_and_tax, :standalone].each do |writer|
+    [true, false].each do |stock_first|
+      c = fixture_customer(org, entity)
+      p = payload_for(c, tax)
+      stock_call = lambda do
+        live = Customer.find(c.id)
+        case writer
+        when :ui_tax_only, :ui_column_and_tax
+          args = {tax_codes: [exempt.code]}
+          args[:legal_name] = "Operator edited name" if writer == :ui_column_and_tax
+          Customers::UpdateService.call(customer: live, args:).raise_if_error!
+        when :rest_tax_only, :rest_column_and_tax
+          params = {external_id: c.external_id, tax_codes: [exempt.code]}
+          params[:legal_name] = "REST operator edited name" if writer == :rest_column_and_tax
+          Customers::UpsertFromApiService.call(organization: org, params:).raise_if_error!
+        else
+          # No caller transaction: models the standalone Sidekiq entrypoint.
+          Customers::ApplyTaxesService.call(customer: live, tax_codes: [exempt.code]).raise_if_error!
+        end
+      end
+      entered, release, pid = Queue.new, Queue.new, Queue.new
+      first = actor do
+        Thread.current[:nyxid_tax_contract_gate] = [entered, release]
+        stock_first ? stock_call.call : apply(org, p)
+      end
+      await(entered)
+      second = actor do
+        pid << ActiveRecord::Base.connection.select_value("SELECT pg_backend_pid()")
+        stock_first ? apply(org, p) : stock_call.call
+      end
+      waiting_for_lock(await(pid))
+      release << true
+      a, b = join(first), join(second)
+      r = stock_first ? b : a
+      assert(r["outcome"] == (stock_first ? "conflict_existing" : "applied") && codes(c) == [exempt.code],
+        "real #{writer}/conditional order=#{stock_first} lost override or deadlocked")
+    end
+  end
+end
+check("http_conflict_context_and_existing_receipts_commit") do
+  c = fixture_customer(org, entity)
+  Customers::ApplyTaxesService.call(customer: c, tax_codes: [exempt.code]).raise_if_error!
+  [payload_for(c, tax), payload_for(c, tax, "expected_customer_id" => SecureRandom.uuid)].zip(%w[conflict_existing conflict_context]).each do |p, outcome|
+    session.post(endpoint, params: {customer_tax_assignment: p}, headers: headers, as: :json)
+    r = JSON.parse(session.response.body)["customer_tax_assignment"]
+    assert(session.response.status == 409 && r["outcome"] == outcome && r["observed_tax_codes"] == [exempt.code], "HTTP conflict wrong")
+    session.get("#{endpoint}/#{p.fetch('operation_id')}", headers: headers)
+    assert(session.response.status == 200 && JSON.parse(session.response.body)["customer_tax_assignment"] == r,
+      "409 receipt was rolled back")
+  end
+end
+check("http_missing_resources_and_invalid_receipt_identity") do
+  [payload_for(customer, tax, "customer_external_id" => SecureRandom.uuid), payload_for(customer, tax, "tax_code" => "missing")].each do |p|
+    session.post(endpoint, params: {customer_tax_assignment: p}, headers: headers, as: :json)
+    assert(session.response.status == 404, "missing resource did not return404")
+    session.get("#{endpoint}/#{p.fetch('operation_id')}", headers: headers)
+    assert(session.response.status == 404, "missing resource persisted a receipt")
+  end
+  session.get("#{endpoint}/not-a-uuid", headers: headers)
+  assert(session.response.status == 404, "invalid receipt ID accepted")
+  session.get("#{endpoint}/#{payload.fetch('operation_id')}", params: {customer_external_id: "wrong"}, headers: headers)
+  assert(session.response.status == 404, "receipt read ignored customer identity")
+end
+check("http_unset_short_secret_or_key_id_refused") do
+  [[:secret, nil], [:secret, "short"], [:key, nil]].each do |field, value|
+    env = field == :secret ? "NYXID_CUSTOMER_TAX_ASSIGNMENT_SECRET" : "NYXID_CUSTOMER_TAX_ASSIGNMENT_API_KEY_ID"
+    prior = ENV[env]
+    value.nil? ? ENV.delete(env) : ENV[env] = value
+    session.get(capability, headers: headers)
+    assert(session.response.status == 403, "unconfigured dedicated auth accepted")
+    ENV[env] = prior
+  end
+end
+check("nullable_currency_timezone_and_stock_http_readback") do
+  c = fixture_customer(org, entity)
+  c.update_columns(currency: nil, timezone: nil)
+  p = payload_for(c.reload, tax)
+  session.post(endpoint, params: {customer_tax_assignment: p}, headers: headers, as: :json)
+  assert(session.response.status == 200 && codes(c) == [tax.code], "matching nullable context refused")
+  session.get("/api/v1/customers/#{c.external_id}", headers: headers)
+  r = JSON.parse(session.response.body)["customer"]
+  assert(session.response.status == 200 && r["external_id"] == c.external_id && r["taxes"].map { |t| t["code"] } == [tax.code] &&
+    r["currency"].nil? && r["timezone"].nil?, "stock independent customer readback mismatch")
+end
+check("capability_and_receipt_fail_closed_without_valid_unique_index") do
+  connection = ActiveRecord::Base.connection
+  connection.execute("DROP INDEX nyxid_customer_tax_assignment_operation")
+  begin
+    session.get(capability, headers: headers)
+    assert(session.response.status == 503 && !JSON.parse(session.response.body)["receipt_table_ready"], "missing index reported ready")
+    session.get("#{endpoint}/#{payload.fetch('operation_id')}", headers: headers)
+    assert(session.response.status == 503, "receipt query ignored missing index")
+  ensure
+    connection.execute("CREATE UNIQUE INDEX nyxid_customer_tax_assignment_operation ON nyxid_customer_tax_assignments (organization_id, operation_id)")
+  end
+end
+
 puts "NYXID_CUSTOMER_TAX_CONTRACT_PASS cases=#{CASES.length}"

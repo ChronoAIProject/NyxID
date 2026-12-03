@@ -21,12 +21,13 @@ ROOT = Path(__file__).resolve().parent
 p = argparse.ArgumentParser()
 p.add_argument("--expected-sha", required=True)
 p.add_argument("--output", required=True, type=Path)
-p.add_argument("--docker", default="/Users/chrono-ctkm/.docker/bin/docker" if Path("/Users/chrono-ctkm/.docker/bin/docker").is_file() else "docker")
+p.add_argument("--docker", default=str(Path.home() / ".docker/bin/docker") if (Path.home() / ".docker/bin/docker").is_file() else "docker")
 args = p.parse_args()
 if not re.fullmatch(r"[0-9a-f]{40}", args.expected_sha):
     p.error("expected-sha must be a full lowercase commit SHA")
 args.output = args.output.resolve()
-args.output.mkdir(parents=True, exist_ok=False)
+os.umask(0o077)
+args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
 run_id = uuid.uuid4().hex[:12]
 prefix = "nyxid-3236-tax-" + run_id
 labels = {"nyxid.issue": "3236", "nyxid.role": "customer-tax-contract", "nyxid.run": run_id}
@@ -46,23 +47,24 @@ def guard():
     if sha != args.expected_sha or dirty:
         raise RuntimeError("exact source pin/clean-tree guard failed")
 
-def run(label, command, timeout=300, sensitive=False):
+def run(label, command, timeout=300, sensitive=False, safe_output=None):
     entry = {"label": label, "started_utc": utc(), "argv": ["REDACTED_LOCAL_FIXTURE_ENV"] if sensitive else command}
     manifest["commands"].append(entry)
     save()
     try:
         result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
     except subprocess.TimeoutExpired as error:
-        (args.output / (label + ".log")).write_bytes(error.output or b"")
+        (args.output / (label + ".log")).write_bytes(b"Partial inspect output omitted" if safe_output else (error.output or b""))
         entry.update(ended_utc=utc(), timeout=True)
         save()
         raise RuntimeError("bounded command timed out: " + label) from None
-    (args.output / (label + ".log")).write_bytes(result.stdout)
-    entry.update(ended_utc=utc(), exit_code=result.returncode, log_sha256=hashlib.sha256(result.stdout).hexdigest())
+    output = safe_output(result.stdout) if safe_output else result.stdout
+    (args.output / (label + ".log")).write_bytes(output)
+    entry.update(ended_utc=utc(), exit_code=result.returncode, log_sha256=hashlib.sha256(output).hexdigest())
     save()
     if result.returncode:
         raise RuntimeError("command failed: " + label)
-    return result.stdout.decode()
+    return output.decode()
 
 def docker(label, *command, **kwargs):
     return run(label, [args.docker, *command], **kwargs)
@@ -71,7 +73,13 @@ def label_args():
     return [item for key, value in labels.items() for item in ("--label", key + "=" + value)]
 
 def inspect_owned(name, resource_id):
-    inspected = json.loads(docker("inspect-" + name, "inspect", resource_id, timeout=30))[0]
+    def redact(raw):
+        values = json.loads(raw)
+        safe = [{key: row.get(key) for key in ("Id", "Name", "Image", "State")} |
+                {"Config": {"Image": row["Config"].get("Image"), "Labels": row["Config"].get("Labels", {})}}
+                for row in values]
+        return (json.dumps(safe, indent=2) + "\n").encode()
+    inspected = json.loads(docker("inspect-" + name, "inspect", resource_id, timeout=30, safe_output=redact))[0]
     if inspected["Id"] != resource_id or any(inspected["Config"]["Labels"].get(k) != v for k, v in labels.items()):
         raise RuntimeError("resource ownership changed: " + name)
     return inspected
@@ -84,7 +92,10 @@ try:
                          for f in ROOT.rglob("*") if f.is_file()}
     image = prefix + ":local"
     docker("build", "build", *label_args(), "-f", "Dockerfile.test", "-t", image, ".", timeout=1200)
-    docker("network-create", "network", "create", *label_args(), prefix)
+    manifest["image"] = image
+    manifest["image_id"] = docker("image-id", "image", "inspect", "--format", "{{.Id}}", image).strip()
+    manifest["network"] = {"name": prefix, "id": docker("network-create", "network", "create", *label_args(), prefix).strip()}
+    save()
     secret = uuid.uuid4().hex + uuid.uuid4().hex
     rsa = subprocess.check_output(["openssl", "genrsa", "2048"], cwd=ROOT, stderr=subprocess.DEVNULL, timeout=15).decode()
     import base64
@@ -108,10 +119,11 @@ try:
         save()
     # pg_isready is bounded and is readiness polling, never a test retry.
     ready = False
-    for index in range(30):
-        probe = subprocess.run([args.docker, "exec", resources["db"]["id"], "pg_isready", "-U", "fixture", "-d", "fixture"],
+    for index in range(60):
+        probe = subprocess.run([args.docker, "exec", resources["db"]["id"], "pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "fixture", "-d", "fixture"],
                                cwd=ROOT, capture_output=True, timeout=10)
-        (args.output / "postgres-ready.log").open("ab").write(probe.stdout + probe.stderr)
+        with (args.output / "postgres-ready.log").open("ab") as log:
+            log.write(probe.stdout + probe.stderr)
         if probe.returncode == 0:
             ready = True
             break
@@ -142,12 +154,24 @@ try:
         inspected = inspect_owned(role + "-final", resource["id"])
         if inspected["State"].get("OOMKilled") is not False:
             raise RuntimeError("OOM survivor cannot count as pass: " + role)
+    # Only after ALL ownership/OOM proofs pass may cleanup begin.
+    for role, resource in resources.items():
+        inspected = inspect_owned(role + "-before-stop", resource["id"])
         if inspected["State"].get("Running"):
             docker("stop-" + role, "stop", "--time", "20", resource["id"], timeout=30)
         inspect_owned(role + "-before-remove", resource["id"])
         docker("remove-" + role, "rm", "-v", resource["id"], timeout=30)
         resource["removed_owned_container_and_anonymous_volumes"] = True
-    docker("network-remove", "network", "rm", prefix)
+    network = json.loads(docker("network-proof", "network", "inspect", prefix))[0]
+    if network["Id"] != manifest["network"]["id"] or any(network.get("Labels", {}).get(k) != v for k, v in labels.items()):
+        raise RuntimeError("network ownership changed")
+    docker("network-remove", "network", "rm", manifest["network"]["id"])
+    image_id = docker("image-final-id", "image", "inspect", "--format", "{{.Id}}", image).strip()
+    image_labels = json.loads(docker("image-final-labels", "image", "inspect", "--format", "{{json .Config.Labels}}", image))
+    if image_id != manifest["image_id"] or any(image_labels.get(k) != v for k, v in labels.items()):
+        raise RuntimeError("image ownership changed")
+    docker("image-remove", "image", "rm", image)
+    manifest["image_removed"] = True
     manifest.update(complete=True, success=True, ended_utc=utc())
     save()
     print("Provider contract PASS: " + str(len(manifest["cases"])) + " cases; " + str(args.output / "result.json"))

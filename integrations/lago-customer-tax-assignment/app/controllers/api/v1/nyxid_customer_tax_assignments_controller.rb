@@ -30,9 +30,15 @@ module Api
       end
 
       def show
+        return render json: {code: "customer_tax_assignment_unsupported"}, status: :service_unavailable unless receipt_table_ready?
         return head :not_found unless NyxidCustomerTaxAssignmentService::UUID.match?(params[:operation_id].to_s)
         row = NyxidCustomerTaxAssignment.find_by(organization_id: current_organization.id, operation_id: params[:operation_id])
         return head :not_found unless row
+        if params.key?(:customer_external_id)
+          expected = params[:customer_external_id]
+          return head :not_found unless expected.is_a?(String) && expected.bytesize.between?(1, 256) &&
+            expected.each_char.none? { |c| c.match?(/[[:cntrl:]]/) } && expected == row.customer_external_id
+        end
         # A GET observes committed state only. 404 cannot rule out an in-flight
         # POST; callers must retain the SAME immutable operation on uncertainty.
         render json: {customer_tax_assignment: row.receipt}
@@ -43,9 +49,14 @@ module Api
       def receipt_table_ready?
         connection = NyxidCustomerTaxAssignment.connection
         connection.data_source_exists?("nyxid_customer_tax_assignments") &&
-          connection.indexes("nyxid_customer_tax_assignments").any? do |index|
-            index.unique && index.columns == %w[organization_id operation_id]
-          end
+          connection.select_value(<<~SQL)
+            SELECT EXISTS (
+              SELECT 1 FROM pg_index
+              WHERE indexrelid = to_regclass('nyxid_customer_tax_assignment_operation')
+                AND indrelid = to_regclass('nyxid_customer_tax_assignments')
+                AND indisvalid AND indisunique
+            )
+          SQL
       end
 
       def authorize_integration
