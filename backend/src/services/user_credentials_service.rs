@@ -320,8 +320,12 @@ impl std::fmt::Debug for ResolvedOAuthCredentials {
 pub fn provider_has_admin_oauth_credentials(provider: &ProviderConfig) -> bool {
     match provider.provider_type.as_str() {
         "oauth2" => {
-            // OAuth2 requires both client_id and client_secret for admin credentials
-            provider.client_id_encrypted.is_some() && provider.client_secret_encrypted.is_some()
+            provider.client_id_encrypted.is_some()
+                && if provider.token_endpoint_auth_method == "none" {
+                    super::oauth_flow::is_public_oauth_client(provider)
+                } else {
+                    provider.client_secret_encrypted.is_some()
+                }
         }
         "device_code" => {
             // Device code flow uses public clients -- only client_id is required
@@ -696,6 +700,22 @@ mod tests {
     #[test]
     fn provider_has_admin_oauth_credentials_oauth2_missing_secret() {
         let provider = make_provider("oauth2", true, false);
+        assert!(!super::provider_has_admin_oauth_credentials(&provider));
+    }
+
+    #[test]
+    fn public_oauth_managed_readiness_requires_id_and_pkce() {
+        let mut provider = make_provider("oauth2", true, false);
+        provider.token_endpoint_auth_method = "none".into();
+        provider.supports_pkce = true;
+        assert!(super::provider_has_admin_oauth_credentials(&provider));
+        provider.supports_pkce = false;
+        assert!(!super::provider_has_admin_oauth_credentials(&provider));
+        provider.supports_pkce = true;
+        provider.client_secret_encrypted = Some(vec![1]);
+        assert!(!super::provider_has_admin_oauth_credentials(&provider));
+        provider.client_secret_encrypted = None;
+        provider.client_id_encrypted = None;
         assert!(!super::provider_has_admin_oauth_credentials(&provider));
     }
 

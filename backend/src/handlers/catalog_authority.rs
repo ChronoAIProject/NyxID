@@ -205,6 +205,11 @@ fn forbid_fields(action: &str, fields: Vec<&'static str>) -> AppResult<()> {
 
 /// Catalog Managers may create OAuth, device-code and API-key providers.
 pub fn check_provider_create(body: &CreateProviderRequest) -> AppResult<()> {
+    if body.token_endpoint_auth_method.as_deref() == Some("none") {
+        return Err(AppError::Forbidden(
+            "Public OAuth clients require an Admin".into(),
+        ));
+    }
     if matches!(
         body.provider_type.as_str(),
         "oauth2" | "device_code" | "api_key"
@@ -232,6 +237,13 @@ pub async fn check_provider_update(
     provider: &ProviderConfig,
     body: &UpdateProviderRequest,
 ) -> AppResult<()> {
+    if body.token_endpoint_auth_method.as_deref() == Some("none")
+        || provider.token_endpoint_auth_method == "none"
+    {
+        return Err(AppError::Forbidden(
+            "Public OAuth clients require an Admin".into(),
+        ));
+    }
     if provider.created_by == caller_id {
         return Ok(());
     }
