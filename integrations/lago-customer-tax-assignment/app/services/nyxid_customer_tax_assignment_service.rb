@@ -23,6 +23,7 @@ class NyxidCustomerTaxAssignmentService
   def call
     raise Unsupported unless NyxidCustomerTaxGuard.installed? && NyxidCustomerTaxAssignment.ready?
 
+    target_generation = nil
     saved_receipt = NyxidCustomerTaxAssignment.transaction do
       # Serialize identical operation IDs even when conflicting payloads name
       # different customers. The unique index remains a second atomic guard.
@@ -31,7 +32,11 @@ class NyxidCustomerTaxAssignmentService
       NyxidCustomerTaxAssignment.uncached do
       if (prior = receipts.find_by(operation_id: payload.fetch("operation_id")))
         raise PayloadConflict unless prior.request_payload == payload
-        NyxidCustomerTaxRefresh.repair_after_commit(prior.request_payload.fetch("expected_customer_id"))
+        if prior.outcome == "applied"
+          customer_id = prior.request_payload.fetch("expected_customer_id")
+          target_generation = NyxidCustomerTaxRefresh.where(customer_id:, organization_id: organization.id).pick(:generation)
+          NyxidCustomerTaxRefresh.repair_after_commit(customer_id, organization_id: organization.id)
+        end
         next prior.receipt
       end
 
@@ -63,7 +68,7 @@ class NyxidCustomerTaxAssignmentService
           # The shared fence prevents a simultaneous zero-rate operator override
           # from being erased or accidentally combined with this positive rate.
           live.applied_taxes.create!(organization_id: organization.id, tax:)
-          NyxidCustomerTaxRefresh.mark_in_transaction!(live)
+          target_generation = NyxidCustomerTaxRefresh.mark_in_transaction!(live)
           codes = [tax.code]
           "applied"
         end
@@ -78,8 +83,10 @@ class NyxidCustomerTaxAssignmentService
       end
       end
     end
-    if !NyxidCustomerTaxAssignment.connection.transaction_open? &&
-        NyxidCustomerTaxRefresh.pending?(saved_receipt.fetch("expected_customer_id"))
+    if saved_receipt["outcome"] == "applied" && target_generation &&
+        !NyxidCustomerTaxAssignment.connection.transaction_open? &&
+        NyxidCustomerTaxRefresh.pending_generation?(saved_receipt.fetch("expected_customer_id"), target_generation,
+          organization_id: organization.id)
       # The receipt ALREADY committed. Same operation ID must survive this503.
       raise PostCommitRefreshPending
     end

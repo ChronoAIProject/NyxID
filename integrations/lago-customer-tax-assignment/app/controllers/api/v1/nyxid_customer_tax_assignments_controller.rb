@@ -6,9 +6,11 @@ module Api
       before_action :authorize_integration
 
       def capabilities
-        ready = NyxidCustomerTaxGuard.installed? && receipt_table_ready?
-        render json: {supported: ready, protocol_version: 1, apply_taxes_locked: NyxidCustomerTaxGuard.installed?,
-          upstream_commit: NyxidCustomerTaxGuard::UPSTREAM_COMMIT, receipt_table_ready: receipt_table_ready?},
+        installed = NyxidCustomerTaxGuard.installed?
+        schema_ready = NyxidCustomerTaxAssignment.ready?
+        ready = installed && schema_ready
+        render json: {supported: ready, protocol_version: 1, apply_taxes_locked: installed,
+          upstream_commit: NyxidCustomerTaxGuard::UPSTREAM_COMMIT, receipt_table_ready: schema_ready},
           status: ready ? :ok : :service_unavailable
       end
 
@@ -28,7 +30,7 @@ module Api
       rescue NyxidCustomerTaxAssignmentService::PostCommitRefreshPending
         render json: {code: "customer_tax_assignment_refresh_pending", receipt_committed: true}, status: :service_unavailable
       rescue ActiveRecord::Deadlocked, ActiveRecord::LockWaitTimeout
-        render json: {code: "customer_tax_assignment_retry"}, status: :service_unavailable
+        render json: {code: "customer_tax_assignment_retry", receipt_committed: false}, status: :service_unavailable
       rescue ActiveRecord::RecordNotUnique
         render json: {code: "customer_tax_assignment_payload_conflict"}, status: :conflict
       rescue NyxidCustomerTaxAssignmentService::Unsupported
@@ -48,7 +50,8 @@ module Api
         # A GET observes committed state only. 404 cannot rule out an in-flight
         # POST; callers must retain the SAME immutable operation on uncertainty.
         render json: {customer_tax_assignment: row.receipt,
-          draft_refresh_pending: NyxidCustomerTaxRefresh.pending?(row.request_payload.fetch("expected_customer_id"))}
+          draft_refresh_pending: row.outcome == "applied" && NyxidCustomerTaxRefresh.pending?(
+            row.request_payload.fetch("expected_customer_id"), organization_id: current_organization.id)}
       end
 
       private

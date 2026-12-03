@@ -51,7 +51,7 @@ transaction. Both stock and conditional tax writers commit a generation-fenced
 `nyxid_customer_tax_refreshes` intent instead of touching invoice rows while
 holding the customer lock. The intent has a customer UUID primary key and no
 foreign key to customers. Immediately after the outermost commit, a short bounded
-transaction marks only open drafts and completes the exact intent generation.
+transaction marks only open drafts and completes only the generation observed before its invoice write. A newer generation stays pending; completion cannot move backward.
 It takes invoice locks before intent locks and never locks customers, matching
 Lago draft refresh's invoice-before-customer order. Finalized invoices and
 previously applied fee tax snapshots are not rewritten.
@@ -105,3 +105,14 @@ worker-style calls, delayed commit plus interim missing receipt and both retry
 orderings, replay
 after operator removal, conflicting payloads, context refusals, auth and HTTP
 readback. Runtime execution remains subject to resource and ownership gates.
+
+Applied receipt refresh work is scoped to its organization and checked against
+its target generation. Conflict receipts never flush intents or expose pending
+refresh state, including when a supplied customer UUID belongs to another
+organization. Receipt GET remains read-only. A pre-commit lock/deadlock refusal
+returns `503 customer_tax_assignment_retry` with `receipt_committed: false`;
+post-commit flush failure returns `503 customer_tax_assignment_refresh_pending`
+with `receipt_committed: true`. Both preserve the immutable operation ID.
+Clock rotates failed rows within its bounded page so a poison prefix cannot
+starve newer intents. Capability metadata independently reports the loaded
+writer fence and schema readiness; support requires both.
