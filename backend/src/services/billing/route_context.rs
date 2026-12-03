@@ -465,10 +465,11 @@ impl BillingRouteContext {
         content_length: Option<u64>,
         body_limit: usize,
     ) -> Self {
-        if !super::llm_bound::text_generation(method, path) {
+        let Some(protocol) = super::llm_bound::protocol(method, path) else {
             return self.with_request_body(body);
-        }
-        let (bound, images) = super::llm_bound::estimate(body, content_length, body_limit);
+        };
+        let (bound, images) =
+            super::llm_bound::estimate(protocol, body, content_length, body_limit);
         self.request_bytes = body.map_or(0, |b| i64::try_from(b.len()).unwrap_or(i64::MAX));
         self.llm_token_bound = Some(bound);
         self.requested_images = if self

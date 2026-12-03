@@ -6188,7 +6188,13 @@ async fn execute_resolved_proxy_inner<'a>(
         .await?
     };
 
-    let mut billing_ctx = if billing_ctx.capture_tokens && !is_ws {
+    let mut billing_ctx = if (billing_ctx.capture_tokens
+        || billing_ctx
+            .resale
+            .as_ref()
+            .is_some_and(|spec| spec.metric.is_token_family()))
+        && !is_ws
+    {
         billing_ctx.with_llm_request_bound(
             method.as_str(),
             path,

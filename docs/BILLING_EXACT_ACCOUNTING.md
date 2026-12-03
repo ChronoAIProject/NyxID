@@ -134,9 +134,9 @@ estimates unresolved. A paused owner
 that resumes after losing the terminal race cannot charge again; its unrecorded
 consumption may be waived. Healthy streams retain ownership without a new lifetime
 limit. Task exit competes through the same terminal fence. Old replicas ignore
-`exited_at` and wait for generation death; rollback needs no migration.
-Old replicas ignore the additive ownership/estimate fields and respect the
-existing terminal status; rollback needs no data conversion or operator step.
+the additive ownership/estimate fields, wait for generation death and respect the
+existing terminal status; rollback needs no migration, data conversion or operator
+step.
 
 The task-exit path publishes immediately; the sweep is its durable backstop.
 The sweep rotates wallet, grant and allowance candidate indexes, at most 100 rows
