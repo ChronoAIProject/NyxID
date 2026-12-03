@@ -50,6 +50,7 @@ pub(crate) mod usage_checkpoint;
 pub(crate) mod usage_comparison;
 pub(crate) mod usage_delivery;
 pub mod usage_rollup;
+pub mod wallet_setup;
 pub mod webhook;
 
 use std::sync::Arc;

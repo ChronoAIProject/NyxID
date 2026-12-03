@@ -751,10 +751,12 @@ pub async fn find_or_create_user_with_invite(
                         error => error,
                     })?;
             } else {
-                users
-                    .insert_one(&new_user)
+                super::billing::wallet_setup::insert_user(db, &new_user)
                     .await
-                    .map_err(map_social_link_error)?;
+                    .map_err(|error| match error {
+                        AppError::DatabaseError(error) => map_social_link_error(error),
+                        error => error,
+                    })?;
             }
             super::billing::schedules::eligibility::after_user_created(
                 db,

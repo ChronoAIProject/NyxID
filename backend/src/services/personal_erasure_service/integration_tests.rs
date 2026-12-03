@@ -57,8 +57,8 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 
 #[tokio::test]
 async fn revisions_six_and_seven_completed_jobs_reconcile_combined_inventory_once() {
-    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 8);
-    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 9);
+    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 9);
+    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 10);
     let (db, first_owner) = tests::fixture().await;
     let second_owner = uuid::Uuid::new_v4().to_string();
     db.collection::<User>(USERS)

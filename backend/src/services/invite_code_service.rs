@@ -313,8 +313,9 @@ async fn commit_signup_in_session(
     }
     db.collection::<crate::models::user::User>(USERS_COLLECTION)
         .insert_one(user)
-        .session(session)
+        .session(&mut *session)
         .await?;
+    super::billing::wallet_setup::record_signup(db, user, session).await?;
     Ok(())
 }
 

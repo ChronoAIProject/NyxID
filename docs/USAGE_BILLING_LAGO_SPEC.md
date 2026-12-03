@@ -565,6 +565,37 @@ pub trait LagoApi {
 `record_events_batch`, `wallet_balance`, and the entitlements endpoint path against the **installed**
 Lago via the §11 spike before freezing these signatures.
 
+**Automatic personal wallet lifecycle:** active Person signup commits an owner-unique
+`billing_wallet_setups` obligation in the same majority transaction as the user,
+including invited email/social signup. Provider calls stay outside that transaction;
+a Lago outage does not undo signup. Human login attempts a bounded durable enqueue.
+A server-only worker runs every five seconds under a renewable cluster lease, scans
+100 active-person IDs per durable keyset page (wrapping at the end), and processes
+up to five due setup rows. The durable account row is the recovery responsibility
+for old users, missed hooks, interrupted login and billing enablement. Reads never
+create obligations. Discovery continues without an open client and is independent
+of `BILLING_RECONCILE_INTERVAL_SECS`.
+
+Before an automatic attempt, the worker checks the live active Person, personal
+erasure fence, `BILLING_ENABLED`, provider configuration, personal billing rollout
+and exact-accounting cutover. Organizations and service accounts are not automatic
+targets. Disabled rollout waits 60 seconds; eligible failures retain safe categories
+and retry with exponential delay from 5 to 300 seconds. No arbitrary retry cutoff
+can discard an uncertain provider effect. Lease loss/drain stops at owner boundaries;
+the current ensure protocol keeps its financial lease and checkpoint safeguards.
+Setup metadata uses personal erasure admission and local cleanup and is excluded
+from exports as transient coordination. An existing committed wallet wins over
+stale setup metadata. Setup neither enrolls a payment method, starts a top-up,
+issues credits nor changes spending/price policy; ordinary provisioner defaults
+are unchanged.
+
+`BillingService::ensure_wallet` is the sole creation protocol. Its owner-scoped
+renewable lease, stable customer/subscription identities, durable wallet dispatch
+checkpoint, readback after uncertainty, quiet period and atomic wallet/accounting
+commit also govern lifecycle retries. Setup metadata never replaces or deletes
+those provider checkpoints. A crash after remote creation recovers by readback;
+a crash after local commit is ready even if setup cleanup is still pending.
+
 **Event schema (privacy allowlist):** send only
 `{ transaction_id, external_customer_id, code, timestamp, properties: { quantity, model?, service_code? } }`.
 **Never** `path`, raw `api_key_id`, bodies, or downstream URLs.
@@ -629,6 +660,10 @@ unless the required modules are wired — fail-closed, not honor-system (Hard re
 
 - **Admin (P1):** `ServiceBilling` in the service edit "Service Metadata" section; full write-path
   plumbing per §3.1 (R10); `nyxid catalog show <slug>` displays it.
+- **Personal readiness:** `GET /api/v1/billing/wallet/readiness` is an additive,
+  read-only first-party Person surface. Its exact schema, states and client retry
+  behavior are specified in [the wallet card contract](BILLING_UI_GLOSSARY.md#3-wallet-card).
+  Legacy `/wallet` and minimal `/wallet/view` retain their supported contracts.
 - **User API (P2/P4):** `GET /api/v1/billing/wallet`; `GET /api/v1/usage?period=` (per-service usage +
   cost from Lago `current_usage`, conditional on `BILLING_ENABLED` + live Lago + configured price, D5);
   `POST /api/v1/billing/topup` (P4, → Stripe via Lago).

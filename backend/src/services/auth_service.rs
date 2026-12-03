@@ -235,7 +235,7 @@ pub async fn register_user(
     if let Some(reservation) = invite_reservation {
         super::invite_code_service::commit_signup(db, reservation, &new_user).await?;
     } else {
-        db.collection::<User>(USERS).insert_one(&new_user).await?;
+        super::billing::wallet_setup::insert_user(db, &new_user).await?;
     }
     super::billing::schedules::eligibility::after_user_created(db, &user_id, now).await;
 
