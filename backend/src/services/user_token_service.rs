@@ -407,7 +407,7 @@ fn ensure_oauth_provider_configured(provider: &ProviderConfig) -> AppResult<()> 
     // For "admin" (default), admin-level credentials are also required
     if provider.credential_mode != "user"
         && provider.credential_mode != "both"
-        && (provider.client_id_encrypted.is_none() || provider.client_secret_encrypted.is_none())
+        && !user_credentials_service::provider_has_admin_oauth_credentials(provider)
     {
         return Err(AppError::BadRequest(
             OAUTH_PROVIDER_NOT_CONFIGURED_MESSAGE.to_string(),
@@ -2432,7 +2432,9 @@ pub(crate) async fn complete_claimed_oauth_callback(
             &provider,
             &resolved.client_id,
         ));
-        if let Some(ref secret) = resolved.client_secret {
+        if let Some(ref secret) = resolved.client_secret
+            && provider.token_endpoint_auth_method != "none"
+        {
             params.push(("client_secret".to_string(), secret.to_string()));
         }
     }
@@ -3069,7 +3071,9 @@ async fn refresh_user_api_key_under_lease(
     ]);
     if !use_basic_auth {
         params.push(oauth_flow::client_id_form_field(&provider, client_id));
-        if let Some(secret) = client_secret {
+        if let Some(secret) = client_secret
+            && provider.token_endpoint_auth_method != "none"
+        {
             params.push(("client_secret".to_string(), secret.to_string()));
         }
     }

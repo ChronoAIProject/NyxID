@@ -582,6 +582,49 @@ describe("AddKeyDialog — catalog template path", () => {
 });
 
 describe("AddKeyDialog — platform one-click path (credential_mode=both)", () => {
+  it("brands the managed-only route and waits for configured platform credentials", async () => {
+    catalog.entries = [
+      {
+        ...OAUTH_ENTRY,
+        credential_mode: "admin",
+        has_platform_oauth_credentials: false,
+      },
+    ];
+    const user = userEvent.setup();
+    render(<AddKeyDialog open onOpenChange={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: /GitHub/i }));
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent("NyxID managed");
+    expect(status).toHaveTextContent("Not configured");
+    expect(status.querySelector("img")).toHaveAttribute(
+      "src",
+      "/nyxid-coloured-icon.svg",
+    );
+    expect(
+      screen.getByRole("button", { name: "Next: Connect" }),
+    ).toBeDisabled();
+    expect(createKeyMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("takes a configured managed-only app directly to OAuth without requesting a personal app", async () => {
+    catalog.entries = [
+      {
+        ...OAUTH_ENTRY,
+        credential_mode: "admin",
+        has_platform_oauth_credentials: true,
+      },
+    ];
+    const user = userEvent.setup();
+    render(<AddKeyDialog open onOpenChange={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: /GitHub/i }));
+    expect(screen.getByRole("status")).toHaveTextContent("NyxID managed");
+    await user.click(screen.getByRole("button", { name: "Next: Connect" }));
+    expect(screen.queryByLabelText(/Client ID/)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Connect with GitHub/ }),
+    ).toBeInTheDocument();
+  });
+
   const PLATFORM_OAUTH_ENTRY = {
     ...OAUTH_ENTRY,
     credential_mode: "both",
