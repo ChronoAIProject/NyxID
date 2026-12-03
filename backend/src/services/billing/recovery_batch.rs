@@ -7,9 +7,16 @@ pub(crate) fn decode<T: DeserializeOwned>(raw: &Document) -> AppResult<T> {
     bson::from_document(raw.clone()).map_err(|e| mongodb::error::Error::from(e).into())
 }
 
-// Scope the error annotation to maintenance. No request error contract changes,
-// no string classification, and a later unrelated failure stays a failure.
+// Maintenance also collects best-effort failures. Request funding only annotates
+// waits: it retains the caller's existing retry_outcome contract.
 tokio::task_local! {static RECOVERY_UNIT: std::cell::RefCell<Option<AppError>>;}
+tokio::task_local! {static FINANCIAL_WAITS: ();}
+
+pub(crate) async fn annotate_waits<T>(
+    future: impl std::future::Future<Output = AppResult<T>>,
+) -> AppResult<T> {
+    FINANCIAL_WAITS.scope((), future).await
+}
 pub(crate) async fn work<T>(
     future: impl std::future::Future<Output = AppResult<T>>,
 ) -> AppResult<T> {
@@ -24,7 +31,7 @@ pub(crate) async fn work<T>(
         .await
 }
 pub(crate) fn waiting(source: AppError) -> AppError {
-    if RECOVERY_UNIT.try_with(|_| ()).is_ok() {
+    if RECOVERY_UNIT.try_with(|_| ()).is_ok() || FINANCIAL_WAITS.try_with(|_| ()).is_ok() {
         AppError::BillingRecoveryWaiting {
             source: Box::new(source),
         }

@@ -7713,7 +7713,7 @@ async fn execute_tool_resolved_inner(
         }
         let metered = box_mcp_forwarding(|| billing.open(&billing_ctx))
             .await
-            .inspect_err(|error| request_audit.admission_error(error))?;
+            .inspect_err(|error| request_audit.admission_error(error))?.with_hold_lease(db);
         let request_len = body.as_ref().map(|body| body.len() as i64).unwrap_or(0);
         let node_file_chat = super::assistant_tool_files::eligible(assistant_chat.as_ref())
             .filter(|_| exec_ctx.attachment_owner_key && node_route.is_some());

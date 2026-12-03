@@ -8064,11 +8064,14 @@ async fn execute_ssh_command_internal(
         None,
         false,
     );
-    let metered = state.billing.open(&billing_ctx).await?;
-    let request_len = command.len() as i64;
-
-    // Session limiting
+    // Session limiting must precede billing admission.
     let session_guard = state.ssh_session_manager.try_acquire(user_id).await?;
+    let metered = state
+        .billing
+        .open(&billing_ctx)
+        .await?
+        .with_hold_lease(&state.db);
+    let request_len = command.len() as i64;
 
     // Generate ephemeral SSH credentials (key + cert as strings, no files)
     let ephemeral = super::ssh_web_terminal::generate_ephemeral_credentials(
