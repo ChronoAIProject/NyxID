@@ -111,6 +111,9 @@ impl KubernetesWorkloadVerifier {
             ("sandbox_patch", "agents.x-k8s.io", "sandboxes", "patch"),
             ("sandbox_delete", "agents.x-k8s.io", "sandboxes", "delete"),
             ("sandbox_list", "agents.x-k8s.io", "sandboxes", "list"),
+            ("node_read", "", "nodes", "get"),
+            ("node_lease_read", "coordination.k8s.io", "leases", "get"),
+            ("pv_read", "", "persistentvolumes", "get"),
             ("pod_read", "", "pods", "get"),
             ("pod_list", "", "pods", "list"),
             ("pvc_list", "", "persistentvolumeclaims", "list"),
@@ -124,8 +127,10 @@ impl KubernetesWorkloadVerifier {
             ),
         ];
         results.extend(futures::future::join_all(permissions.into_iter().map(|(name, group, resource, verb)| async move {
-            let attributes = if matches!(resource, "tokenreviews" | "storageclasses") {
+            let attributes = if matches!(resource, "tokenreviews" | "storageclasses" | "nodes" | "persistentvolumes") {
                 json!({"group":group,"resource":resource,"verb":verb})
+            } else if resource == "leases" {
+                json!({"namespace":"kube-node-lease","group":group,"resource":resource,"verb":verb})
             } else {
                 json!({"namespace":self.namespace,"group":group,"resource":resource,"verb":verb})
             };

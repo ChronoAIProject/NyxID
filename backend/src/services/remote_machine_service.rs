@@ -219,6 +219,10 @@ impl CreateMachineInput {
             native_pod_name: None,
             native_node_name: None,
             native_node_uid: None,
+            native_node_bound_generation: None,
+            native_stop_unscheduled_generation: None,
+            predecessor_node_exempt_generation: None,
+            workspace_unbound_exempt_generation: None,
             native_pv_name: None,
             native_pv_uid: None,
             native_pv_reclaim_policy: None,
@@ -568,6 +572,48 @@ pub fn safe_view(machine: &ManagedMachine) -> SafeManagedMachineView {
     }
 }
 
+/// Closed owner-facing Pause diagnostics; arbitrary stored messages are never projected.
+pub(crate) fn pause_guidance(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "pause_kubernetes_authentication_failed" | "pause_kubernetes_credentials_unavailable" => {
+            "Pause is waiting for platform Kubernetes credentials. Ask a platform operator to restore access; your workspace remains retained."
+        }
+        "pause_kubernetes_access_denied" => {
+            "Kubernetes denied access needed to verify Pause. Ask a platform operator to check Sandbox, Pod, workspace, Node and kube-node-lease read permissions."
+        }
+        "pause_kubernetes_observation_timed_out" => {
+            "Pause verification timed out. NyxID will retry automatically; review platform connectivity if this persists."
+        }
+        "pause_kubernetes_transport_failed" | "pause_kubernetes_http_failed" => {
+            "Kubernetes is unavailable for Pause verification. NyxID will retry automatically; ask a platform operator to check access if this persists."
+        }
+        "pause_kubernetes_response_invalid"
+        | "pause_kubernetes_inventory_incomplete"
+        | "pause_kubernetes_inventory_limit_exceeded" => {
+            "Pause could not verify a complete Kubernetes resource inventory. Ask a platform operator to investigate; your workspace remains retained."
+        }
+        "pause_suspension_unconfirmed" => {
+            "Waiting for the Sandbox controller to confirm suspension. Ask a platform operator to inspect the controller if this persists."
+        }
+        "pause_pod_still_present" => {
+            "Waiting for the compute Pod to finish stopping. Your workspace remains retained; ask a platform operator to inspect termination if this persists."
+        }
+        "pause_node_health_pending" => {
+            "Pause is waiting for the bound Node and a fresh kube-node-lease. Ask a platform operator to check Node health and Lease access; Resume waits for verified stop evidence."
+        }
+        "pause_creation_result_unknown" => {
+            "The original creation request has no confirmed result. NyxID is checking for late resources before confirming Pause; ask a platform operator to investigate if this persists."
+        }
+        "pause_accounting_pending" => {
+            "Compute stop is confirmed. Waiting for runtime accounting to settle before completing Pause."
+        }
+        "pause_native_uncertainty" => {
+            "Pause requires platform investigation of runtime identity or stop evidence. Ask a platform operator to investigate before resuming."
+        }
+        _ => return None,
+    })
+}
+
 pub fn safe_operation_view(operation: &MachineOperation) -> SafeMachineOperationView {
     let retry_stopped = super::remote_machine_delete_retry::stopped(operation, Utc::now());
     let code = if operation.action == LifecycleAction::Create
@@ -620,6 +666,9 @@ pub fn safe_operation_view(operation: &MachineOperation) -> SafeMachineOperation
         {
             code
         }
+        code if operation.action == LifecycleAction::Pause && pause_guidance(code).is_some() => {
+            code
+        }
         _ => "operation_reconciling",
     });
     SafeMachineOperationView {
@@ -650,6 +699,7 @@ pub fn safe_operation_view(operation: &MachineOperation) -> SafeMachineOperation
             "runtime_funding_unavailable" | "runtime_funding_expired" => "Runtime funding could not be renewed. Your workspace is retained; restore available funds or billing availability, then review a new quote and resume manually.",
             "expansion_deadline_exceeded" => "Provisioning exceeded its deadline and was stopped. Your existing workspace is retained; review the platform status before resuming.",
             "cleanup_overdue" => "Deletion remains pending beyond the 24-hour target. Platform operators have been notified; physical cleanup and accounting must finish before completion.",
+            code if operation.action == LifecycleAction::Pause && pause_guidance(code).is_some() => pause_guidance(code).unwrap_or_default(),
             _ => "The operation requires reconciliation. Check its cleanup and resource state before retrying.",
         }.into()),
         evidence_digest: operation.evidence_digest.as_ref().map(|reference| hex::encode(Sha256::digest(reference.as_bytes()))),
@@ -1544,6 +1594,23 @@ pub fn runtime_fence_allows_bootstrap(machine: &ManagedMachine) -> bool {
         && super::remote_machine_runtime::funding_is_live(machine, Utc::now())
 }
 
+/// Only an exact zero-runtime or never-scheduled stop may allocate its initial workspace on Resume.
+pub fn can_resume_without_retained_workspace(machine: &ManagedMachine) -> bool {
+    machine.native_uncertainty.is_none()
+        && machine.pvc_uid.is_none()
+        && machine.pvc_name.is_none()
+        && machine.native_pv_uid.is_none()
+        && machine.native_pv_name.is_none()
+        && machine.native_node_name.is_none()
+        && machine.native_node_uid.is_none()
+        && machine.last_heartbeat_at.is_none()
+        && machine.bootstrap_delivery_id.is_none()
+        && !machine.writer_admitted
+        && (super::remote_machine_runtime::has_verified_zero_runtime_stop(machine)
+            || (super::remote_machine_native::predecessor_stopped(machine)
+                && machine.native_stop_unscheduled_generation == Some(machine.runtime_generation)))
+}
+
 pub async fn advance_runtime_generation(
     db: &Database,
     machine_id: &str,
@@ -1562,7 +1629,7 @@ pub async fn advance_runtime_generation(
         ));
     }
     if expected_generation > 0
-        && !super::remote_machine_runtime::has_never_submitted_stop(&current)
+        && !super::remote_machine_runtime::has_verified_zero_runtime_stop(&current)
         && !super::remote_machine_native::predecessor_stopped(&current)
     {
         return Err(AppError::Conflict(
@@ -1580,13 +1647,31 @@ pub async fn advance_runtime_generation(
             ));
         }
     }
+    let node_exempt = expected_generation > 0
+        && current.native_node_name.is_none()
+        && current.native_node_uid.is_none()
+        && !current.writer_admitted
+        && current.bootstrap_delivery_id.is_none()
+        && (super::remote_machine_runtime::has_verified_zero_runtime_stop(&current)
+            || (super::remote_machine_native::predecessor_stopped(&current)
+                && current.native_stop_unscheduled_generation == Some(expected_generation)));
+    let workspace_exempt = can_resume_without_retained_workspace(&current);
+    let node_bound_generation = current.native_node_bound_generation.or_else(|| {
+        current
+            .native_node_name
+            .as_ref()
+            .map(|_| expected_generation)
+    });
     // Retain the predecessor Node as the current health target until an owned
     // successor Pod binds its Node. Clearing runtime proof and Pod identity
     // below still prevents that health target from granting execution authority.
     db.collection::<ManagedMachine>(MACHINES)
         .find_one_and_update(
             doc! {"_id": machine_id, "revision": expected_revision, "runtime_generation": expected_generation, "resource_state": {"$in": ["provisioning", "resuming", "reconciling", "stopping", "ready", "degraded"]}},
-            doc! {"$set": {"pod_uid": pod_uid, "native_observation": bson::Bson::Null, "native_pod_name": bson::Bson::Null, "native_run_not_after": bson::Bson::Null, "writer_fence": Uuid::new_v4().to_string(), "writer_admitted": false, "runtime_submission_started_at": bson::Bson::Null, "bootstrap_delivery_id": bson::Bson::Null, "bootstrap_digest": bson::Bson::Null, "updated_at": bson::DateTime::from_chrono(now), "resource_state": ResourceState::Resuming.as_str()}, "$inc": {"revision": 1, "runtime_generation": 1, "credential_epoch": 1}},
+            doc! {"$set": {"native_node_bound_generation": node_bound_generation,
+                "native_stop_unscheduled_generation": bson::Bson::Null,
+                "predecessor_node_exempt_generation": node_exempt.then_some(expected_generation+1),
+                "workspace_unbound_exempt_generation": workspace_exempt.then_some(expected_generation+1), "pod_uid": pod_uid, "native_observation": bson::Bson::Null, "native_pod_name": bson::Bson::Null, "native_run_not_after": bson::Bson::Null, "writer_fence": Uuid::new_v4().to_string(), "writer_admitted": false, "runtime_submission_started_at": bson::Bson::Null, "bootstrap_delivery_id": bson::Bson::Null, "bootstrap_digest": bson::Bson::Null, "updated_at": bson::DateTime::from_chrono(now), "resource_state": ResourceState::Resuming.as_str()}, "$inc": {"revision": 1, "runtime_generation": 1, "credential_epoch": 1}},
         )
         .return_document(ReturnDocument::After)
         .await?
@@ -1673,10 +1758,10 @@ pub async fn apply_runtime_observation(
         .ok_or_else(|| AppError::Conflict("managed_machine_revision_conflict".into()))
 }
 
-/// Finalize an intent that was never submitted to the Sandbox API. The
-/// manager advances generation atomically *before* external creation, so a
-/// free generation-zero row with no bound runtime/volume can be proven local.
-/// This is not a controller `NotFound` shortcut for an allocated runtime.
+/// Finalize an unallocated intent under the original owner deletion authority.
+/// Initialized generations additionally require exact zero-runtime stop evidence
+/// or strict terminal pre-Sandbox request journals. Accounting and slot fences
+/// remain transactional; missing Kubernetes resources alone grant no authority.
 pub async fn finalize_unallocated_delete(
     db: &Database,
     machine_id: &str,
@@ -1688,13 +1773,17 @@ pub async fn finalize_unallocated_delete(
     db_owned.client().start_session().await?.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run2(async move |session| {
         let result: AppResult<Option<ManagedMachine>> = async {
             let machine = db_owned.collection::<ManagedMachine>(MACHINES).find_one(doc! {
-                "_id": &machine_id, "resource_state": "deleting", "runtime_generation": 0,
+                "_id": &machine_id, "resource_state": "deleting",
                 "sandbox_uid": bson::Bson::Null, "pod_uid": bson::Bson::Null, "pvc_uid": bson::Bson::Null,
                 "pvc_name": bson::Bson::Null, "native_pv_name": bson::Bson::Null, "native_pv_uid": bson::Bson::Null,
-                "runtime_submission_started_at": bson::Bson::Null, "bootstrap_delivery_id": bson::Bson::Null,
+                "native_node_name": bson::Bson::Null, "native_node_uid": bson::Bson::Null, "bootstrap_delivery_id": bson::Bson::Null,
                 "native_uncertainty": bson::Bson::Null, "writer_admitted": false,
             }).session(&mut *session).await?;
             let Some(machine) = machine else { return Ok(None) };
+            if machine.runtime_generation == 0 && machine.runtime_submission_started_at.is_some() { return Ok(None); }
+            if machine.runtime_generation > 0
+                && !super::remote_machine_runtime::has_verified_zero_runtime_stop(&machine)
+                && !super::remote_machine_operation_service::pre_sandbox_responsibilities_absent_in_session(&db_owned,session,&machine).await? { return Ok(None); }
             if !deletion_authorized_in_session(&db_owned, session, &machine_id).await? {
                 return Err(AppError::Conflict("machine_owner_deletion_basis_required".into()));
             }
@@ -1706,9 +1795,10 @@ pub async fn finalize_unallocated_delete(
             let operation = db_owned.collection::<Document>(OPERATIONS).find_one(doc! {"_id": operation_id, "machine_id": &machine_id, "action": "delete", "state": {"$in": ["accepted", "applying", "reconciling"]}}).session(&mut *session).await?;
             if operation.is_none() { return Ok(None); }
             let now = Utc::now();
-            let proof = request_digest(&json!({"proof":"never_submitted","machine_id":machine_id,"revision":machine.revision}));
+            let proof_kind = if machine.runtime_generation == 0 {"generation_zero_never_submitted"} else {"terminal_pre_sandbox_responsibilities"};
+            let proof = request_digest(&json!({"proof":proof_kind,"machine_id":machine_id,"revision":machine.revision}));
             let finalized = db_owned.collection::<ManagedMachine>(MACHINES).find_one_and_update(
-                doc! {"_id": &machine_id, "revision": machine.revision, "resource_state": "deleting", "runtime_generation": 0},
+                doc! {"_id": &machine_id, "revision": machine.revision, "resource_state": "deleting", "runtime_generation": machine.runtime_generation},
                 doc! {"$set": {"resource_state":"deleted","writer_admitted":false,"authorization_state":"revoked","billing_state":"closed","cleanup_state":"complete","cleanup_evidence_digest":&proof,"updated_at":bson::DateTime::from_chrono(now)},"$inc":{"revision":1}},
             ).return_document(ReturnDocument::After).session(&mut *session).await?.ok_or_else(|| AppError::Conflict("unallocated_delete_revision_conflict".into()))?;
             let slot = db_owned.collection::<Document>(FREE_SLOTS).update_one(
@@ -1724,7 +1814,7 @@ pub async fn finalize_unallocated_delete(
             let key = key.ok_or_else(|| AppError::Internal("audit chain key is unavailable".into()))?;
             super::audit_chain_service::append_chained_entry_in_session(&db_owned, session, crate::models::audit_log::AuditLog {
                 id: Uuid::new_v4().to_string(), user_id: None, event_type:"machine_unallocated_delete_proven".into(),
-                event_data: Some(json!({"machine_id":machine_id,"operation_id":operation_id,"proof":"generation_zero_never_submitted"})),
+                event_data: Some(json!({"machine_id":machine_id,"operation_id":operation_id,"proof":proof_kind})),
                 ip_address:None,user_agent:None,api_key_id:None,api_key_name:None,seq:None,prev_hash:None,entry_hash:None,created_at:now,
             }, key).await?;
             Ok(Some(finalized))

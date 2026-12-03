@@ -275,7 +275,7 @@ async fn cancel_claim_in_session(
         db,
         session,
         machine,
-        Some(effect),
+        has_fresh_undispatched_claim(effect).then_some(effect),
     ))
     .await
 }
@@ -583,7 +583,7 @@ pub(crate) async fn begin_submission(
                     // unresolved responsibility. created_at is only the
                     // durable intent lower bound, never an inferred I/O time.
                     dispatches.push(crate::models::remote_machine_outbox::MachineSubmissionDispatch {
-                        id:format!("{}:legacy",effect.id),started_at:saved.created_at,completed_at:None,
+                        refused_code:None,id:format!("{}:legacy",effect.id),started_at:saved.created_at,completed_at:None,
                         cancelled_before_dispatch:false,result_sandbox_uid:None,result_resource_version:None,
                     });
                 }
@@ -594,7 +594,7 @@ pub(crate) async fn begin_submission(
                         // Preserve the pre-journal request; a newer successful
                         // retry must never hide its unresolved old response.
                         dispatches.push(crate::models::remote_machine_outbox::MachineSubmissionDispatch {
-                            id:format!("{}:legacy",effect.id),started_at:old.started_at,completed_at:old.completed_at,
+                            refused_code:None,id:format!("{}:legacy",effect.id),started_at:old.started_at,completed_at:old.completed_at,
                             cancelled_before_dispatch:old.cancelled_before_dispatch,
                             result_sandbox_uid:old.result_sandbox_uid,result_resource_version:old.result_resource_version,
                         });
@@ -611,7 +611,7 @@ pub(crate) async fn begin_submission(
                         "undispatched_claim_id":Bson::Null}})
                     .session(&mut *session).await?;
                 let dispatch=crate::models::remote_machine_outbox::MachineSubmissionDispatch {
-                    id:dispatch_id.clone(),started_at:Utc::now(),completed_at:None,cancelled_before_dispatch:false,
+                    refused_code:None,id:dispatch_id.clone(),started_at:Utc::now(),completed_at:None,cancelled_before_dispatch:false,
                     result_sandbox_uid:None,result_resource_version:None,
                 };
                 dispatches.push(dispatch);
@@ -667,17 +667,80 @@ pub(crate) async fn finish_submission(
     ))
 }
 
+/// Only a validated Kubernetes refusal can discharge a sent request without a Sandbox UID.
+pub(crate) async fn finish_refused_submission(
+    db: &Database,
+    effect_id: &str,
+    dispatch_id: &str,
+    code: &str,
+) -> AppResult<()> {
+    if !matches!(
+        code,
+        "create_quota_exceeded" | "create_capacity_unavailable"
+    ) {
+        return Err(AppError::Conflict(
+            "runtime_submission_result_conflict".into(),
+        ));
+    }
+    let changed = db.collection::<Document>(OUTBOX).update_one(
+        doc! {"_id":effect_id,"submission.request_id":effect_id,"submission.dispatches":{"$elemMatch":{"id":dispatch_id,"completed_at":Bson::Null,"result_sandbox_uid":Bson::Null}}},
+        doc! {"$set":{"submission.dispatches.$.completed_at":mongodb::bson::DateTime::now(),
+            "submission.dispatches.$.cancelled_before_dispatch":false,"submission.dispatches.$.refused_code":code,
+            "submission.dispatches.$.result_sandbox_uid":Bson::Null,"submission.dispatches.$.result_resource_version":Bson::Null}},
+    ).await?;
+    if changed.matched_count == 1 || db.collection::<Document>(OUTBOX).count_documents(doc! {"_id":effect_id,
+        "submission.dispatches":{"$elemMatch":{"id":dispatch_id,"completed_at":{"$type":"date"},"refused_code":code,
+            "cancelled_before_dispatch":false,"result_sandbox_uid":Bson::Null}}}).await? == 1 { return Ok(()); }
+    Err(AppError::Conflict(
+        "runtime_submission_result_conflict".into(),
+    ))
+}
+
+/// The caller holds the machine transaction fence and has just read Sandbox absence.
+/// Historical unknown requests and malformed journals remain unresolved.
+pub(crate) async fn pre_sandbox_responsibilities_absent_in_session(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+    machine: &ManagedMachine,
+) -> AppResult<bool> {
+    let mut unattempted = unattempted_effect_filter();
+    unattempted.extend(doc! {"machine_id":&machine.node_id,"owner_id":&machine.owner_id});
+    if let Some(effect) = db
+        .collection::<MachineEffectOutbox>(OUTBOX)
+        .find_one(unattempted)
+        .session(&mut *session)
+        .await?
+    {
+        cancel_claim_in_session(db, session, machine, &effect).await?;
+    }
+    let mut filter = running_effect_filter();
+    filter.extend(
+        doc! {"machine_id":&machine.node_id,"owner_id":&machine.owner_id,
+        "$expr":{"$not":[terminal_responsibility_expression(machine)]}},
+    );
+    Ok(db
+        .collection::<Document>(OUTBOX)
+        .find_one(filter)
+        .projection(doc! {"_id":1})
+        .max_time(RESPONSIBILITY_QUERY_TIMEOUT)
+        .session(&mut *session)
+        .await?
+        .is_none())
+}
+
 /// Select an unresolved responsibility directly instead of materializing every
 /// completed historical renewal. The result count and returned data are bounded;
 /// Mongo's maxTimeMS bounds work when a very large history has no unresolved row.
 /// BSON types are checked explicitly, including historical dispatch arrays, so
 /// malformed rows fail closed without operator type errors.
 fn terminal_responsibility_expression(machine: &ManagedMachine) -> Document {
-    let result = |completed: &str, cancelled: &str, uid: &str| {
+    let result = |completed: &str, cancelled: &str, uid: &str, refused: &str| {
         doc! {"$and":[
             {"$eq":[{"$type":completed},"date"]},
             {"$or":[
                 {"$eq":[cancelled,true]},
+                {"$and":[{"$eq":[cancelled,false]}, {"$eq":[{"$ifNull":[uid,Bson::Null]},Bson::Null]},
+                    {"$in":[{"$ifNull":[refused,""]},["create_quota_exceeded","create_capacity_unavailable"]]}]},
                 {"$and":[
                     {"$eq":[cancelled,false]},
                     {"$eq":[{"$type":uid},"string"]},
@@ -690,11 +753,13 @@ fn terminal_responsibility_expression(machine: &ManagedMachine) -> Document {
         "$submission.completed_at",
         "$submission.cancelled_before_dispatch",
         "$submission.result_sandbox_uid",
+        "$submission.refused_code",
     );
     let dispatch_result = result(
         "$$dispatch.completed_at",
         "$$dispatch.cancelled_before_dispatch",
         "$$dispatch.result_sandbox_uid",
+        "$$dispatch.refused_code",
     );
     doc! {"$let":{"vars":{"dispatches":{"$cond":[{"$isArray":"$submission.dispatches"},"$submission.dispatches",[]]}},
     "in":{"$and":[
