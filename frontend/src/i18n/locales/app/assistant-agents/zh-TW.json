@@ -155,7 +155,6 @@
   "Chat with up to ": "最多可同時與 ",
   "Chats are private to you. Memory is shared with the organization.": "只有你能查看自己的聊天。記憶由組織共享。",
   "Check access to {{value1}}": "檢查 {{value1}} 的存取權限",
-  "Check again": "再次檢查",
   "Check device access": "檢查裝置存取權限",
   "Check each claim against its source and flag wording that overstates the findings.": "逐條比對論述與來源，標出誇大研究結果的措辭。",
   "Check or retry the original creation request. This allocation stays reserved until CMA confirms the result.": "檢查或重試原始建立要求。在 CMA 確認結果之前，此分配仍維持預留。",

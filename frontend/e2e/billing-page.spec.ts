@@ -9,7 +9,7 @@ import {
   billingGrant,
   billingRow,
   billingUsage,
-  billingWallet,
+  billingWallet, billingReadiness,
   billingExpandedAllowances,
   billingExpandedRows,
 } from "../src/test/billing-fixture";
@@ -43,8 +43,8 @@ async function billingApi(page: Page) {
       },
     }),
   );
-  await page.route("**/api/v1/billing/wallet", (route) =>
-    route.fulfill({ json: billingWallet() }),
+  await page.route("**/api/v1/billing/wallet/readiness", (route) =>
+    route.fulfill({ json: billingReadiness(billingWallet()) }),
   );
   await page.route("**/api/v1/billing/benefits?**", (route) =>
     route.fulfill({ json: billingBenefitPreview() }),
@@ -750,12 +750,11 @@ test("Stripe purchases display credits, payment totals, and the hosted document 
   context,
 }) => {
   await billingApi(page);
-  await page.route("**/api/v1/billing/wallet", (route) => route.fulfill({
-    json: {
-      ...billingWallet(),
+  await page.route("**/api/v1/billing/wallet/readiness", (route) => route.fulfill({
+    json: billingReadiness(billingWallet({
       stripe_funded: true,
       stripe_purchase_offer: { unit_amount_minor: 80, minimum_credits: 13, maximum_credits: 500 },
-    },
+    })),
   }));
   await page.route("**/api/v1/billing/topups?**", (route) => route.fulfill({
     json: {
@@ -906,8 +905,8 @@ test("singular benefit amounts and grant history read correctly on mobile", asyn
 }) => {
   await page.setViewportSize({ width: 390, height: 1000 });
   await billingApi(page);
-  await page.route("**/api/v1/billing/wallet", (route) =>
-    route.fulfill({ json: { ...billingWallet(), available: "0" } }),
+  await page.route("**/api/v1/billing/wallet/readiness", (route) =>
+    route.fulfill({ json: billingReadiness(billingWallet({ available: "0" })) }),
   );
   const data = billingBenefitPreview();
   data.summary.unreserved = "1";
@@ -930,8 +929,8 @@ test("suspended grants remain visible but cannot appear spendable on either tab"
   page,
 }) => {
   await billingApi(page);
-  await page.route("**/api/v1/billing/wallet", (route) =>
-    route.fulfill({ json: { ...billingWallet(), suspended: true } }),
+  await page.route("**/api/v1/billing/wallet/readiness", (route) =>
+    route.fulfill({ json: billingReadiness(billingWallet({ suspended: true })) }),
   );
   await page.goto("/billing");
   const benefits = page.getByLabel("Current available benefits", { exact: true }).filter({ visible: true });
@@ -958,9 +957,9 @@ for (const theme of ["light", "dark"] as const) {
         ),
       theme,
     );
-    await page.route("**/api/v1/billing/wallet", (route) =>
+    await page.route("**/api/v1/billing/wallet/readiness", (route) =>
       route.fulfill({
-        json: { ...billingWallet(), available: "123456789.123456789123" },
+        json: billingReadiness(billingWallet({ available: "123456789.123456789123" })),
       }),
     );
     await page.route("**/api/v1/billing/benefits?**", (route) =>

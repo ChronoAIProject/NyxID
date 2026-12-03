@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api-client";
 import { ApiError } from "@/lib/api-error";
+import { useBillingAuthRevision } from "./use-wallet-readiness";
+import { useAuthStore } from "@/stores/auth-store";
 import {
   fundingLinkListSchema,
   fundingLinkSchema,
@@ -11,8 +13,10 @@ import {
 
 const root = ["billing", "organization-funding"] as const;
 export function useTransferSources(orgId: string, enabled: boolean) {
+  const actor = useAuthStore(s => s.user?.id);
+  const revision = useBillingAuthRevision();
   return useQuery({
-    queryKey: [...root, "sources", orgId],
+    queryKey: [...root, actor, revision, "sources", orgId],
     queryFn: async () =>
       transferSourcesSchema.parse(
         await api.get<unknown>(
@@ -25,13 +29,15 @@ export function useTransferSources(orgId: string, enabled: boolean) {
   });
 }
 export function useTransferHistory(orgId?: string, mineOnly = false, page = 1) {
+  const actor = useAuthStore(s => s.user?.id);
+  const revision = useBillingAuthRevision();
   const query = orgId
     ? mineOnly
       ? "destination_org_id=" + encodeURIComponent(orgId) + "&mine_only=true"
       : "owner_id=" + encodeURIComponent(orgId)
     : "";
   return useQuery({
-    queryKey: [...root, "transfers", orgId, mineOnly, page],
+    queryKey: [...root, actor, revision, "transfers", orgId, mineOnly, page],
     queryFn: async () =>
       transferListSchema.parse(
         await api.get<unknown>(
@@ -48,8 +54,10 @@ export function useTransferHistory(orgId?: string, mineOnly = false, page = 1) {
   });
 }
 export function useTransferReceipt(id?: string) {
+  const actor = useAuthStore(s => s.user?.id);
+  const revision = useBillingAuthRevision();
   return useQuery({
-    queryKey: [...root, "receipt", id],
+    queryKey: [...root, actor, revision, "receipt", id],
     queryFn: async () =>
       transferSchema.parse(
         await api.get<unknown>(
@@ -95,8 +103,10 @@ export function useSubmitTransfer() {
   });
 }
 export function useFundingLinks(orgId?: string) {
+  const actor = useAuthStore(s => s.user?.id);
+  const revision = useBillingAuthRevision();
   return useQuery({
-    queryKey: [...root, "links", orgId],
+    queryKey: [...root, actor, revision, "links", orgId],
     queryFn: async () =>
       fundingLinkListSchema.parse(
         await api.get<unknown>(

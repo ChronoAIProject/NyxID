@@ -21,6 +21,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { rememberBillingCheckout } from "@/lib/billing-checkout-return";
+import { useBillingAuthRevision } from "@/hooks/use-wallet-readiness";
+import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
 import { isBillingAvailable } from "@/types/api";
 import { BillingProfileCard } from "@/components/billing/billing-profile-card";
@@ -30,7 +32,7 @@ import {
   billingPanelSearch,
   type AccountPanelParams,
 } from "@/lib/assistant/account-panel-search";
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { ApiError } from "@/lib/api-client";
@@ -85,6 +87,7 @@ export function BillingPage({
     (org) => org.your_role === "admin" || org.your_role === "owner",
   );
   const actorId = useAuthStore((state) => state.user?.id);
+  const revision = useBillingAuthRevision();
   const ownerId = search.ownerId === actorId ? undefined : search.ownerId;
   const selected = admins.find((org) => org.id === ownerId);
   const allowed = !ownerId || Boolean(selected);
@@ -148,7 +151,7 @@ export function BillingPage({
         <p role="alert" className="type-body text-muted-foreground">{translateUi("Organization billing is available only to its admins. Select Personal or an organization you administer.")}</p>
       ) : (
         <BillingContent
-          key={ownerId ?? "personal"}
+          key={`${actorId}:${revision}:${ownerId ?? "personal"}`}
           presentation={presentation}
           ownerId={ownerId}
           orgNames={Object.fromEntries((orgs.data ?? []).map((org) => [org.id, org.display_name ?? org.slug]))}
@@ -185,6 +188,13 @@ function BillingContent({
   const [topUpOpen, setTopUpOpen] = useState(false);
   const walletQuery = useBillingWallet(ownerId);
   const user = useAuthStore((state) => state.user);
+  const revision = useBillingAuthRevision();
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+  const currentActor = () => alive.current && useAuthStore.getState().user?.id === user?.id && getAssistantIdentityRevision() === revision;
   const usageQuery = useBillingUsage(period, undefined, ownerId);
   const catalogQuery = useCatalog({ includeAll: true });
   const provisionWallet = useProvisionBillingWallet();
@@ -215,6 +225,7 @@ function BillingContent({
   const billingReady = !usageDenied && (billingCapability
     ? billingCapability.charging_enabled && billingCapability.lago_configured
     : !ownerId && walletQuery.isSuccess && Boolean(wallet) && isBillingAvailable(user));
+  const walletReady = billingReady && (Boolean(ownerId) || !walletQuery.error && walletQuery.readiness?.status === "ready");
 
   // Automatic replace cleanup preserves `action`, so filter cleanup that
   // settles before the wallet cannot swallow the deep link. A user-initiated
@@ -276,9 +287,9 @@ function BillingContent({
     selectionKey,
     search.tab,
   ]);
-  const topUpReady = Boolean(wallet) && billingReady && !needsSubscription && (!wallet?.stripe_funded || !!wallet.stripe_purchase_offer);
+  const topUpReady = Boolean(wallet) && walletReady && !needsSubscription && (!wallet?.stripe_funded || !!wallet.stripe_purchase_offer);
   const topUpSettled =
-    !walletQuery.isLoading && (topUpReady || !usageQuery.isLoading || !wallet);
+    !walletQuery.isLoading && !(!ownerId && walletQuery.readiness?.retryable) && (topUpReady || !usageQuery.isLoading || !wallet);
   // `action=topup` opens Add credits once the wallet can take a top-up (else
   // it just lands on the Billing tab), then leaves the URL so refresh or Back
   // never reopens it.
@@ -297,8 +308,10 @@ function BillingContent({
     if (wantsTopUp) consumeTopUp();
   }, [wantsTopUp]);
   async function handleProvisionWallet() {
+    if (!ownerId) return;
     try {
-      await provisionWallet.mutateAsync(ownerId ? { owner_id: ownerId } : {});
+      await provisionWallet.mutateAsync({ owner_id: ownerId });
+      if (!currentActor()) return;
       toast.success(translateUi("Billing wallet provisioned"));
     } catch (error) {
       toast.error(translateErrorMessage(errorMessage(error, "Failed to provision billing wallet")));
@@ -310,6 +323,7 @@ function BillingContent({
     setPortalPending(true);
     try {
       const url = await createStripePortal(ownerId);
+      if (!currentActor()) return;
       rememberBillingCheckout(user?.id, ownerId, presentation);
       openExternal(url);
     } catch (error) {
@@ -325,6 +339,7 @@ function BillingContent({
       amount_credits: amountCredits,
       idempotency_key: crypto.randomUUID(),
     });
+    if (!currentActor()) return;
     rememberBillingCheckout(user?.id, ownerId, presentation);
     openExternal(checkout.checkout_url);
   }
@@ -343,8 +358,9 @@ function BillingContent({
     ownerId={ownerId}
     fundingOrgId={fundingEnabled ? ownerId : undefined}
     wallet={wallet} loading={walletQuery.isLoading} unavailable={walletUnavailable} error={walletQuery.error}
+    readiness={walletQuery.readiness} automaticRefreshPaused={walletQuery.automaticRefreshPaused}
     onRetry={() => void walletQuery.refetch()} onProvision={() => void handleProvisionWallet()} provisioning={provisionWallet.isPending}
-    billingReady={billingReady} needsSubscription={needsSubscription} onTopUp={handleTopUp} topUpPending={topUpBilling.isPending}
+    billingReady={walletReady} needsSubscription={needsSubscription} onTopUp={handleTopUp} topUpPending={topUpBilling.isPending}
     topUpOpen={topUpOpen} onTopUpOpenChange={setTopUpOpen}
   />;
   function disclosures(root: BillingSection) {
@@ -355,7 +371,7 @@ function BillingContent({
   }
   const filters = <UsageFilters services={services} values={selected} disabled={usageQuery.isLoading || usageQuery.isError} onServicesChange={values => updateSearch({ services: values })} period={period} onPeriodChange={value => updateSearch({ period: value })} />;
   function detailPage(value: BillingSection) {
-    if (value === "billing/topup") return <><GroupedList><GroupedRow><Button disabled={!topUpReady} onClick={() => setTopUpOpen(true)}>{translateUi(BILLING_FIELD_LABELS.addCredits)}</Button></GroupedRow>{wallet?.stripe_purchase_offer && <GroupedRow><Button variant="outline" isLoading={portalPending} onClick={() => void handleStripePortal()}>{translateUi("Manage payment methods")}</Button></GroupedRow>}</GroupedList>{wallet?.stripe_purchase_offer && <p className="type-secondary text-muted-foreground">{translateUi("For company, address and tax details, use Billing & invoice details below. Changes in the payment portal do not update your invoice details here.")}</p>}{billingReady && <BillingProfileCard ownerId={ownerId} />}{fundingEnabled && <><FundingLinkPanel orgId={ownerId} orgNames={orgNames} /><TransferHistory orgId={ownerId} /></>}<BillingTopUpHistory ownerId={ownerId} presentation={presentation} /></>;
+    if (value === "billing/topup") return <><GroupedList><GroupedRow><Button disabled={!topUpReady} onClick={() => setTopUpOpen(true)}>{translateUi(BILLING_FIELD_LABELS.addCredits)}</Button></GroupedRow>{wallet?.stripe_purchase_offer && <GroupedRow><Button variant="outline" disabled={!walletReady} isLoading={portalPending} onClick={() => void handleStripePortal()}>{translateUi("Manage payment methods")}</Button></GroupedRow>}</GroupedList>{wallet?.stripe_purchase_offer && <p className="type-secondary text-muted-foreground">{translateUi("For company, address and tax details, use Billing & invoice details below. Changes in the payment portal do not update your invoice details here.")}</p>}{billingReady && <BillingProfileCard ownerId={ownerId} />}{fundingEnabled && <><FundingLinkPanel orgId={ownerId} orgNames={orgNames} /><TransferHistory orgId={ownerId} /></>}<BillingTopUpHistory ownerId={ownerId} presentation={presentation} /></>;
     if (value === "billing/benefits") return <AvailableBenefits catalog={catalog} view="details" />;
     if (value === "billing/bill") return <BillingBill enabled={billingReady && (!ownerId || Boolean(wallet?.lago_subscription_id))} ownerId={ownerId} />;
     if (value === "billing/machines") return <BillingMachines />;

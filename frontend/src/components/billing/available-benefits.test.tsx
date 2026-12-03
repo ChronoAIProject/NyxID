@@ -1,4 +1,5 @@
 import "@/i18n";
+import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useState, type ReactNode } from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -8,7 +9,8 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { AvailableBenefits, AvailableBenefitsCount, AvailableBenefitsProvider } from "./available-benefits";
 import { availableCreditTotal } from "@/lib/credits";
 import {
-  billingWallet,
+  billingWallet as fixtureWallet,
+  billingReadiness,
   billingGrant,
   billingAllowance,
 } from "@/test/billing-fixture";
@@ -18,8 +20,13 @@ import { ApiError } from "@/lib/api-client";
 const { get } = vi.hoisted(() => ({ get: vi.fn() }));
 vi.mock("@/lib/api-client", async (original) => ({
   ...(await original<typeof import("@/lib/api-client")>()),
-  api: { get },
+  api: { get: async (path: string, options?: unknown) => {
+    const value = await (options === undefined ? get(path) : get(path, options));
+    return path === "/billing/wallet/readiness" && (value === null || value?.plan_kind)
+      ? billingReadiness(value) : value;
+  } },
 }));
+const billingWallet = () => fixtureWallet({ owner_id: useAuthStore.getState().user?.id });
 const response = (page = 1) => ({
   summary: {
     remaining: "20",
@@ -71,7 +78,7 @@ beforeEach(() => {
   get.mockReset();
   get.mockImplementation((path: string) =>
     Promise.resolve(
-      path === "/billing/wallet"
+      path === "/billing/wallet/readiness"
         ? { ...billingWallet(), available: "2.000000000001" }
         : response(path.includes("page=2") ? 2 : 1),
     ),
@@ -89,7 +96,7 @@ it("isolates organization benefits and clears personal totals while the selected
           });
     }
     return Promise.resolve(
-      path === "/billing/wallet"
+      path === "/billing/wallet/readiness"
         ? { ...billingWallet(), available: "2.000000000001" }
         : response(),
     );
@@ -112,7 +119,7 @@ it("isolates organization benefits and clears personal totals while the selected
   expect(screen.queryByTitle("14.000000000002")).not.toBeInTheDocument();
   await waitFor(() =>
     expect(get).toHaveBeenCalledWith(
-      `/billing/benefits?page=1&owner_id=${org}`,
+      `/billing/benefits?page=1&owner_id=${org}`, expect.anything(),
     ),
   );
   await act(async () =>
@@ -127,13 +134,18 @@ it("isolates organization benefits and clears personal totals while the selected
     "14 credits",
   );
 });
-it("shows zero spendable credits when an organization has no provisioned wallet", async () => {
+it("keeps personal grants and allowances visible during wallet setup without a fabricated total", async () => {
   get.mockImplementation((path: string) =>
     Promise.resolve(path.startsWith("/billing/wallet") ? null : response()),
   );
   mount();
-  expect(await screen.findByTitle("0")).toHaveTextContent("0 credits");
-  expect(screen.getByRole("status")).toHaveTextContent("Provision a wallet");
+  expect(await screen.findByText("Unavailable")).toBeVisible();
+  expect(screen.getByText(/Available grants: 12 credits/)).toBeVisible();
+  expect(screen.getByText(/Preparing your billing wallet/)).toBeVisible();
+  await visit("details");
+  expect(screen.getByText("Free allowances")).toBeVisible();
+  expect(screen.getByText("Individual grants")).toBeVisible();
+  expect(screen.queryByRole("heading", { name: "Wallet" })).not.toBeInTheDocument();
 });
 it("adds exact wallet and spendable grants, with native allowance units and full-population totals", async () => {
   mount();
@@ -156,7 +168,7 @@ it("uses singular credit and grant labels in the headline and expanded history",
   const data = response();
   get.mockImplementation((path: string) =>
     Promise.resolve(
-      path === "/billing/wallet"
+      path === "/billing/wallet/readiness"
         ? { ...billingWallet(), available: "0" }
         : {
             ...data,
@@ -180,7 +192,7 @@ it("preserves the expanded breakdown and authoritative headline while the next p
           resolve = r;
         })
       : Promise.resolve(
-          path === "/billing/wallet" ? billingWallet() : response(),
+          path === "/billing/wallet/readiness" ? billingWallet() : response(),
         ),
   );
   mount();
@@ -198,7 +210,7 @@ it("preserves the expanded breakdown and authoritative headline while the next p
 it("does not present suspended benefits as spendable", async () => {
   get.mockImplementation((path: string) =>
     Promise.resolve(
-      path === "/billing/wallet"
+      path === "/billing/wallet/readiness"
         ? { ...billingWallet(), suspended: true }
         : response(),
     ),
@@ -213,7 +225,7 @@ it("does not present suspended benefits as spendable", async () => {
 it("shows a failed refresh as stale and does not silently discard it", async () => {
   const client = mount();
   await screen.findByTitle("14.000000000002");
-  get.mockRejectedValue(new Error("offline"));
+  get.mockRejectedValue(new TypeError("offline"));
   await act(() => client.invalidateQueries());
   expect(
     await screen.findByText(
@@ -241,7 +253,7 @@ it("clears benefit details after authorization is lost", async () => {
 it("keeps grants spendable when the wallet is negative and shows the signed wallet separately", async () => {
   get.mockImplementation((path: string) =>
     Promise.resolve(
-      path === "/billing/wallet"
+      path === "/billing/wallet/readiness"
         ? { ...billingWallet(), available: "-8" }
         : response(),
     ),
@@ -260,7 +272,7 @@ it("never combines a new account's grants with the previous account's cached wal
   await screen.findByTitle("14.000000000002");
   let resolveWallet: (v: unknown) => void = () => {};
   get.mockImplementation((path: string) =>
-    path === "/billing/wallet"
+    path === "/billing/wallet/readiness"
       ? new Promise((r) => {
           resolveWallet = r;
         })
@@ -280,7 +292,7 @@ it("never combines a new account's grants with the previous account's cached wal
   );
   expect(await screen.findByTitle("52.000000000001")).toBeVisible();
 });
-it("refreshes wallet and benefits together every 30 seconds on the active page", async () => {
+it("stops setup polling on ready while independent benefits keep refreshing", async () => {
   vi.useFakeTimers();
   try {
     await act(async () => {
@@ -290,8 +302,8 @@ it("refreshes wallet and benefits together every 30 seconds on the active page",
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
-    expect(get).toHaveBeenCalledWith("/billing/wallet");
-    expect(get).toHaveBeenCalledWith("/billing/benefits?page=1");
+    expect(get).not.toHaveBeenCalledWith("/billing/wallet/readiness", expect.anything());
+    expect(get).toHaveBeenCalledWith("/billing/benefits?page=1", expect.anything());
   } finally {
     vi.useRealTimers();
   }
@@ -299,7 +311,7 @@ it("refreshes wallet and benefits together every 30 seconds on the active page",
 
 it("keeps wallet actions available while benefits load without showing a partial total", async () => {
   get.mockImplementation((path: string) =>
-    path === "/billing/wallet"
+    path === "/billing/wallet/readiness"
       ? Promise.resolve(billingWallet())
       : new Promise(() => {}),
   );
@@ -319,8 +331,8 @@ it("summarizes the existing total grant count without an extra read and hides er
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(<QueryClientProvider client={client}><AvailableBenefitsProvider><AvailableBenefitsCount /></AvailableBenefitsProvider></QueryClientProvider>);
   expect(await screen.findByText("51 grants")).toBeVisible();
-  expect(get.mock.calls.map(([path]) => path).sort()).toEqual(["/billing/benefits?page=1", "/billing/wallet"]);
-  const queryKey = ["billing", "credits", "benefits", "account-a", undefined, 1];
+  expect(get.mock.calls.map(([path]) => path).sort()).toEqual(["/billing/benefits?page=1", "/billing/wallet/readiness"]);
+  const queryKey = ["billing", "credits", "benefits", "account-a", undefined, 1, getAssistantIdentityRevision()];
   act(() => client.getQueryCache().find({ queryKey })!.setState({ fetchStatus: "fetching" }));
   expect(screen.getByText("51 grants")).toBeVisible();
   act(() => client.getQueryCache().find({ queryKey })!.setState({ status: "error", error: new Error("Unavailable"), fetchStatus: "idle" }));
