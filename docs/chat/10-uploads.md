@@ -963,6 +963,10 @@ of at least **21 MiB (22,020,096 bytes)** on both upload routes:
 its existing upstream and authentication configuration. Check every hop, including
 any CDN. This ingress allowance does not change NyxID's 20 MiB file limit.
 
+The bundled frontend nginx applies this allowance to these two upload paths.
+Requests exceeding its allowance return a structured `request_body_too_large`
+HTTP 413 response with the picker's size guidance instead of an HTML error page.
+
 Admission and extraction limits are fixed application limits, not environment
 variables. Retention is the runtime admin policy above:
 
