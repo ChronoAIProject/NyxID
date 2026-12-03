@@ -344,7 +344,7 @@ for (const width of [1440, 320]) {
       viewer.getByText("Fixture display unavailable", { exact: true }),
     ).toBeVisible();
     expect([...new Set(sockets)]).toEqual([
-      `ws://localhost:4611/api/v1/assistant/nyxagent/machines/${machineId}/desktop`,
+      `${new URL(page.url()).origin.replace(/^http/, "ws")}/api/v1/assistant/nyxagent/machines/${machineId}/desktop`,
     ]);
     await noOverflow(page);
     await page.goBack();

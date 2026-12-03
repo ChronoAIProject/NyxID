@@ -18,6 +18,7 @@ import {
   TOP_UP_PRESETS_USD,
   topUpAmountSchema,
   type BillingWalletResponse,
+  type BillingWalletReadiness,
 } from "@/schemas/billing";
 import { ErrorBanner } from "@/components/shared/error-banner";
 import { Button, ButtonIcon } from "@/components/ui/button";
@@ -45,6 +46,8 @@ interface BillingWalletActionsProps {
   readonly loading: boolean;
   readonly unavailable: boolean;
   readonly error: unknown;
+  readonly readiness?: BillingWalletReadiness;
+  readonly automaticRefreshPaused?: boolean;
   readonly onRetry: () => void;
   readonly onProvision: () => void;
   readonly provisioning: boolean;
@@ -65,6 +68,8 @@ export function BillingWalletActions({
   loading,
   unavailable,
   error,
+  readiness,
+  automaticRefreshPaused,
   onRetry,
   onProvision,
   provisioning,
@@ -80,6 +85,8 @@ export function BillingWalletActions({
     return (
       <Skeleton aria-label={translateUi("Loading wallet actions")} className="h-8 w-28" />
     );
+  if (!ownerId && (!wallet || error))
+    return <WalletReadinessNotice readiness={readiness} error={error} automaticRefreshPaused={automaticRefreshPaused} onRetry={onRetry} />;
   if (
     error &&
     (!wallet || (error instanceof ApiError && error.status === 403))
@@ -92,7 +99,7 @@ export function BillingWalletActions({
         />
       );
   }
-  if (!wallet && unavailable)
+  if (ownerId && !wallet && unavailable)
     return (
       <Button
         variant="primary"
@@ -105,7 +112,7 @@ export function BillingWalletActions({
         </ButtonIcon>{translateUi("Provision Wallet")}</Button>
     );
   if (!wallet) return null;
-  if (needsSubscription)
+  if (ownerId && needsSubscription)
     return (
       <div className="max-w-sm space-y-2">
         <p role="status" className="type-secondary text-muted-foreground">{translateUi("Finish setting up the organization subscription before adding credits or enabling guests.")}</p>
@@ -130,6 +137,33 @@ export function BillingWalletActions({
       onOpenChange={onTopUpOpenChange}
     />
   );
+}
+
+export function WalletReadinessNotice({ readiness, error, automaticRefreshPaused, onRetry }: {
+  readonly readiness?: BillingWalletReadiness;
+  readonly error?: unknown;
+  readonly automaticRefreshPaused?: boolean;
+  readonly onRetry: () => void;
+}) {
+  useUiTranslation();
+  if (readiness?.status === "ready" && !error) return null;
+  const unsupported = error instanceof ApiError && (error.status === 404 || error.status === 405);
+  const denied = error instanceof ApiError && (error.status === 401 || error.status === 403);
+  const message = unsupported
+    ? "This server does not support wallet readiness yet. Try again after it is updated."
+    : denied ? "You no longer have access to this billing account."
+    : error ? "Wallet information could not be loaded. Check your connection and try again."
+    : readiness?.status === "disabled" ? "Billing is not enabled for this account."
+    : readiness?.status === "not_eligible" ? "This account is not eligible for a personal billing wallet."
+    : readiness?.status === "failed" && !readiness.retryable ? "Wallet setup needs attention. Contact support before continuing."
+    : automaticRefreshPaused ? "Wallet setup is still pending. Automatic checks are paused; check again to refresh."
+    : readiness?.status === "failed" ? "Wallet setup is temporarily unavailable. Setup will retry automatically."
+    : readiness?.status === "provisioning" ? "Preparing your billing wallet. Setup continues even if you close this page."
+    : "Wallet information is unavailable. Check again to refresh.";
+  return <div className="max-w-sm space-y-2">
+    <p role="status" className="type-secondary text-muted-foreground">{translateUi(message)}</p>
+    <Button variant="outline" onClick={onRetry}>{translateUi("Check again")}</Button>
+  </div>;
 }
 
 export function BillingWalletBreakdown({
