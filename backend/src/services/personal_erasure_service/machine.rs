@@ -16,7 +16,7 @@ fn stopped_for_retention(machine: &ManagedMachine) -> bool {
     machine.authorization_state == AuthorizationState::Revoked
         && !machine.writer_admitted
         && machine.resource_state == ResourceState::Paused
-        && (super::super::remote_machine_runtime::has_verified_zero_runtime_stop(machine)
+        && (super::super::remote_machine_runtime::has_verified_generation_stop(machine)
             || (super::super::remote_machine_native::predecessor_stopped(machine)
                 && machine
                     .native_observation

@@ -1594,6 +1594,12 @@ pub fn runtime_fence_allows_bootstrap(machine: &ManagedMachine) -> bool {
         && super::remote_machine_runtime::funding_is_live(machine, Utc::now())
 }
 
+fn has_verified_unscheduled_stop(machine: &ManagedMachine) -> bool {
+    machine.native_stop_unscheduled_generation == Some(machine.runtime_generation)
+        && (super::remote_machine_native::predecessor_stopped(machine)
+            || super::remote_machine_runtime::has_verified_generation_stop(machine))
+}
+
 /// Only an exact zero-runtime or never-scheduled stop may allocate its initial workspace on Resume.
 pub fn can_resume_without_retained_workspace(machine: &ManagedMachine) -> bool {
     machine.native_uncertainty.is_none()
@@ -1607,8 +1613,7 @@ pub fn can_resume_without_retained_workspace(machine: &ManagedMachine) -> bool {
         && machine.bootstrap_delivery_id.is_none()
         && !machine.writer_admitted
         && (super::remote_machine_runtime::has_verified_zero_runtime_stop(machine)
-            || (super::remote_machine_native::predecessor_stopped(machine)
-                && machine.native_stop_unscheduled_generation == Some(machine.runtime_generation)))
+            || has_verified_unscheduled_stop(machine))
 }
 
 pub async fn advance_runtime_generation(
@@ -1629,7 +1634,7 @@ pub async fn advance_runtime_generation(
         ));
     }
     if expected_generation > 0
-        && !super::remote_machine_runtime::has_verified_zero_runtime_stop(&current)
+        && !super::remote_machine_runtime::has_verified_generation_stop(&current)
         && !super::remote_machine_native::predecessor_stopped(&current)
     {
         return Err(AppError::Conflict(
@@ -1653,8 +1658,7 @@ pub async fn advance_runtime_generation(
         && !current.writer_admitted
         && current.bootstrap_delivery_id.is_none()
         && (super::remote_machine_runtime::has_verified_zero_runtime_stop(&current)
-            || (super::remote_machine_native::predecessor_stopped(&current)
-                && current.native_stop_unscheduled_generation == Some(expected_generation)));
+            || has_verified_unscheduled_stop(&current));
     let workspace_exempt = can_resume_without_retained_workspace(&current);
     let node_bound_generation = current.native_node_bound_generation.or_else(|| {
         current
@@ -1766,6 +1770,23 @@ pub async fn finalize_unallocated_delete(
     db: &Database,
     machine_id: &str,
 ) -> AppResult<Option<ManagedMachine>> {
+    finalize_unallocated_delete_inner(db, machine_id, None).await
+}
+
+/// Only delete recovery may supply its just-observed absence snapshot. The
+/// transaction rechecks that exact revision and runtime authority before use.
+pub(crate) async fn finalize_unallocated_delete_after_absence(
+    db: &Database,
+    machine: &ManagedMachine,
+) -> AppResult<Option<ManagedMachine>> {
+    finalize_unallocated_delete_inner(db, &machine.node_id, Some(machine.clone())).await
+}
+
+async fn finalize_unallocated_delete_inner(
+    db: &Database,
+    machine_id: &str,
+    absence_snapshot: Option<ManagedMachine>,
+) -> AppResult<Option<ManagedMachine>> {
     let db_owned = db.clone();
     let machine_id = machine_id.to_string();
     let revoked_auth_hash = hash_token(&Uuid::new_v4().to_string());
@@ -1781,6 +1802,14 @@ pub async fn finalize_unallocated_delete(
             }).session(&mut *session).await?;
             let Some(machine) = machine else { return Ok(None) };
             if machine.runtime_generation == 0 && machine.runtime_submission_started_at.is_some() { return Ok(None); }
+            let absence_verified = absence_snapshot.as_ref().is_some_and(|observed|
+                observed.node_id == machine.node_id && observed.owner_id == machine.owner_id
+                && observed.revision == machine.revision && observed.runtime_generation == machine.runtime_generation
+                && observed.credential_epoch == machine.credential_epoch && observed.writer_fence == machine.writer_fence
+                && observed.active_operation_id == machine.active_operation_id && observed.sandbox_uid.is_none());
+            if machine.runtime_generation > 0 && machine.runtime_submission_started_at.is_some()
+                && !super::remote_machine_runtime::has_verified_zero_runtime_stop(&machine)
+                && !absence_verified { return Ok(None); }
             if machine.runtime_generation > 0
                 && !super::remote_machine_runtime::has_verified_zero_runtime_stop(&machine)
                 && !super::remote_machine_operation_service::pre_sandbox_responsibilities_absent_in_session(&db_owned,session,&machine).await? { return Ok(None); }

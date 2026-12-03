@@ -174,7 +174,7 @@ async fn cancel_claim_in_session(
             db,
             session,
             machine,
-            Some(effect),
+            has_fresh_undispatched_claim(effect).then_some(effect),
         ))
         .await;
     }

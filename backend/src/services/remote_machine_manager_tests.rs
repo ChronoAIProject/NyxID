@@ -28,6 +28,263 @@ use crate::{
     test_utils::{connect_transaction_test_database, test_user},
 };
 
+#[tokio::test]
+async fn pause_recovery_review_delete_seals_pending_initialized_effect() {
+    let f = fixture("review_delete_pending").await;
+    let initialized = lifecycle::advance_runtime_generation(
+        &f.db,
+        &f.machine.node_id,
+        f.machine.revision,
+        0,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let deleting = delete_request(&f, &initialized).await;
+    let deleted = lifecycle::finalize_unallocated_delete(&f.db, &deleting.node_id)
+        .await
+        .unwrap()
+        .expect("unattempted generation can be deleted locally");
+    assert_eq!(deleted.resource_state, ResourceState::Deleted);
+    let effect =
+        f.db.collection::<MachineEffectOutbox>(OUTBOX)
+            .find_one(doc! {"_id":&f.effect.id})
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(effect.state.as_str(), "applied");
+    assert!(effect.submission.unwrap().cancelled_before_dispatch);
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_free_resumes_before_submission_pause_at_later_generations() {
+    use crate::services::remote_machine_runtime as runtime;
+    let f = fixture("review_free_resume_unsubmitted").await;
+    let initial = lifecycle::advance_runtime_generation(
+        &f.db,
+        &f.machine.node_id,
+        f.machine.revision,
+        0,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let stopping = pause_recovery_stop(&f, &initial).await;
+    f.manager.observe(&stopping).await.unwrap();
+    Mock::given(method("GET"))
+        .and(path(sandbox_path(&f.machine)))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&f.server)
+        .await;
+    for generation in [2, 3] {
+        let paused = current(&f).await;
+        let resuming = action_request(&f, &paused, LifecycleAction::Resume).await;
+        let advanced = lifecycle::advance_runtime_generation(
+            &f.db,
+            &resuming.node_id,
+            resuming.revision,
+            resuming.runtime_generation,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(advanced.runtime_generation, generation);
+        assert!(advanced.runtime_submission_started_at.is_none());
+        let stopping = pause_recovery_stop(&f, &advanced).await;
+        if generation == 2 {
+            f.manager.observe(&stopping).await.unwrap();
+        } else {
+            let effect =
+                f.db.collection::<MachineEffectOutbox>(OUTBOX)
+                    .find_one(doc! {"operation_id":&stopping.active_operation_id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+            f.manager.apply_effect(&effect).await.unwrap();
+        }
+        let paused = current(&f).await;
+        assert_eq!(paused.resource_state, ResourceState::Paused);
+        assert_eq!(paused.runtime_generation, generation);
+        assert_eq!(
+            paused.last_runtime_evidence.as_ref().unwrap().source,
+            "lifecycle-never-submitted"
+        );
+        assert!(runtime::has_verified_zero_runtime_stop(&paused));
+        assert!(lifecycle::can_resume_without_retained_workspace(&paused));
+    }
+    let requests = f.server.received_requests().await.unwrap();
+    assert!(
+        !requests.is_empty(),
+        "later-generation stop verifies live absence"
+    );
+    assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_old_replica_pending_successor_binds_its_new_node() {
+    let f = fixture("review_old_replica_pending").await;
+    let resuming = Box::pin(pending_resume_after_old_cutoff(&f)).await;
+    let effect = resume_effect(&f, &resuming).await;
+    assert!(f.manager.apply_effect(&effect).await.is_err());
+    f.db.collection::<Document>(crate::models::remote_machine::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&f.machine.node_id},
+            doc! {"$set":{"native_node_bound_generation":mongodb::bson::Bson::Null}},
+        )
+        .await
+        .unwrap();
+    let initialized = current(&f).await;
+    assert_eq!(initialized.runtime_generation, 2);
+    assert!(initialized.pod_uid.is_none());
+    assert!(initialized.native_node_name.is_some());
+    let mut successor = initialized.clone();
+    successor.pod_uid = Some(uuid::Uuid::new_v4().to_string());
+    f.server.reset().await;
+    mount_bound_resources(&f, &successor, false).await;
+    let mut pod =
+        controlled_allocation(&successor, "Pod", successor.sandbox_uid.as_deref().unwrap());
+    pod["metadata"]["uid"] = json!(successor.pod_uid);
+    pod["metadata"]["name"] = json!("pending-successor");
+    pod["spec"] = json!({"nodeName":null,"volumes":[{"name":"workspace","persistentVolumeClaim":{"claimName":successor.pvc_name}}]});
+    pod["status"] = json!({"phase":"Pending"});
+    Mock::given(method("GET")).and(path("/api/v1/namespaces/nyxid-machine/pods"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"kind":"PodList","apiVersion":"v1","metadata":{"resourceVersion":"17"},"items":[pod]})))
+        .with_priority(1).mount(&f.server).await;
+    f.manager.observe_resource(&initialized).await.unwrap();
+    let pending = current(&f).await;
+    assert_eq!(pending.native_node_bound_generation, Some(1));
+    assert_eq!(pending.native_node_name, initialized.native_node_name);
+    assert_eq!(pending.native_node_uid, initialized.native_node_uid);
+    f.server.reset().await;
+    successor.native_node_name = Some("node-b".into());
+    successor.native_node_uid = Some("uid-b".into());
+    mount_bound_resources(&f, &successor, false).await;
+    f.manager.observe_resource(&pending).await.unwrap();
+    let bound = current(&f).await;
+    assert!(bound.native_uncertainty.is_none());
+    assert_eq!(bound.native_node_name.as_deref(), Some("node-b"));
+    assert_eq!(bound.native_node_uid.as_deref(), Some("uid-b"));
+    assert_eq!(bound.native_node_bound_generation, Some(2));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_observer_refusal_finishes_its_dispatch() {
+    let f = fixture("review_observer_refusal").await;
+    let bound = bind_runtime(&f).await;
+    mount_bound_resources(&f, &bound, true).await;
+    Mock::given(method("PATCH")).and(path(sandbox_path(&bound)))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"kind":"Status","apiVersion":"v1","status":"Failure","code":403,
+            "reason":"QuotaExceeded","details":{"group":"agents.x-k8s.io","kind":"sandboxes","name":bound.sandbox_name},"message":"exceeded quota: private-detail"})))
+        .expect(1).mount(&f.server).await;
+    assert!(f.manager.observe_resource(&bound).await.is_err());
+    let effect =
+        f.db.collection::<MachineEffectOutbox>(OUTBOX)
+            .find_one(doc! {"_id":&f.effect.id})
+            .await
+            .unwrap()
+            .unwrap();
+    let submission = effect.submission.unwrap();
+    assert_eq!(submission.dispatches.len(), 2);
+    let refused = &submission.dispatches[1];
+    assert!(refused.completed_at.is_some());
+    assert!(!refused.cancelled_before_dispatch);
+    assert_eq!(
+        refused.refused_code.as_deref(),
+        Some("create_quota_exceeded")
+    );
+    assert!(refused.result_sandbox_uid.is_none());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_observer_diagnostic_uses_current_stopping_state() {
+    let f = fixture("review_observer_current_state").await;
+    let bound = bind_runtime(&f).await;
+    let stopping = pause_recovery_stop(&f, &bound).await;
+    f.server.reset().await;
+    mount_bound_resources(&f, &stopping, false).await;
+    Mock::given(method("PATCH"))
+        .and(path(sandbox_path(&stopping)))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&f.server)
+        .await;
+    let error = f.manager.observe_resource(&bound).await.unwrap_err();
+    assert_eq!(
+        super::pause_error_code(&error),
+        "pause_kubernetes_access_denied"
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_non_pause_effect_keeps_its_existing_error_code() {
+    let f = fixture("review_outbox_error").await;
+    Mock::given(method("GET"))
+        .and(path(sandbox_path(&f.machine)))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&f.server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(sandbox_path(&f.machine)))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&f.server)
+        .await;
+    assert!(f.manager.tick().await.is_err());
+    let effect =
+        f.db.collection::<MachineEffectOutbox>(OUTBOX)
+            .find_one(doc! {"_id":&f.effect.id})
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(effect.attempts, 1);
+    assert_eq!(effect.last_error.as_deref(), Some("sandbox_effect_pending"));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_local_zero_runtime_stop_rejects_uncertainty_and_nodes() {
+    let f = fixture("review_zero_runtime_guards").await;
+    let advanced = lifecycle::advance_runtime_generation(
+        &f.db,
+        &f.machine.node_id,
+        f.machine.revision,
+        0,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let stopping = pause_recovery_stop(&f, &advanced).await;
+    for field in ["native_uncertainty", "native_node_name", "native_node_uid"] {
+        let mut blocked = stopping.clone();
+        match field {
+            "native_uncertainty" => {
+                blocked.native_uncertainty = Some("retained-investigation".into())
+            }
+            "native_node_name" => blocked.native_node_name = Some("retained-node".into()),
+            _ => blocked.native_node_uid = Some("retained-uid".into()),
+        }
+        assert!(
+            !crate::services::remote_machine_runtime::finalize_never_submitted(
+                &f.db, None, &blocked
+            )
+            .await
+            .unwrap(),
+            "{field}"
+        );
+        assert_eq!(current(&f).await.resource_state, ResourceState::Stopping);
+    }
+    f.db.drop().await.unwrap();
+}
+
 struct Fixture {
     db: Database,
     server: MockServer,

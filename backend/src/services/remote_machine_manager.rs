@@ -378,7 +378,13 @@ impl Manager {
                 &effect.id,
                 claim,
                 result.is_ok(),
-                result.as_ref().err().map(pause_error_code),
+                result.as_ref().err().map(|error| {
+                    if pause_machine.is_some() {
+                        pause_error_code(error)
+                    } else {
+                        "sandbox_effect_pending"
+                    }
+                }),
                 Utc::now(),
             )
             .await?;
@@ -1496,6 +1502,19 @@ impl Manager {
             machine.sandbox_uid = Some(uid.into());
         }
         if let Some(p) = pod {
+            if machine.pod_uid.is_none()
+                && current_node_name.is_none()
+                && machine.native_node_name.is_some()
+                && machine.native_node_bound_generation.is_none()
+                && machine.runtime_generation > 1
+            {
+                // An old replica advanced this generation without the additive
+                // binding marker. Its retained Node still belongs to a predecessor.
+                bindings.insert(
+                    "native_node_bound_generation",
+                    machine.runtime_generation - 1,
+                );
+            }
             bindings.insert("pod_uid", p.uid.clone());
             machine.pod_uid = p.uid.clone();
             bindings.insert("native_pod_name", p.name.clone());
@@ -1737,7 +1756,7 @@ impl Manager {
                             if delete_snapshot.is_some() {
                                 super::remote_machine_delete_recovery::api_pending(&current, error)
                             } else {
-                                pause_api_pending(machine, error)
+                                pause_api_pending(&current, error)
                             }
                         })?
                 } else {
@@ -1745,11 +1764,15 @@ impl Manager {
                         Ok(observation) => observation,
                         Err(error) => {
                             if let Some(refusal) = error.downcast_ref::<nyxid_machine_updater::sandbox::ProvisioningRefusal>()
-                                && let Some(operation) = operations::get_operation(&self.db, &current.owner_id, &operation_id).await?
                             {
-                                self.record_create_refusal(&current, &operation, *refusal).await?;
+                                if let Some((effect, dispatch)) = &running_dispatch {
+                                    operations::finish_refused_submission(&self.db, effect, dispatch, refusal.code()).await?;
+                                }
+                                if let Some(operation) = operations::get_operation(&self.db, &current.owner_id, &operation_id).await? {
+                                    self.record_create_refusal(&current, &operation, *refusal).await?;
+                                }
                             }
-                            return Err(pause_api_pending(machine, error));
+                            return Err(pause_api_pending(&current, error));
                         }
                     }
                 };
