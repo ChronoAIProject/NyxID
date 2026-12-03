@@ -17,7 +17,9 @@ use crate::{
         },
     },
 };
+use axum::extract::State;
 use serde_json::{Value, json};
+use std::sync::Mutex;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
 #[derive(Default)]
