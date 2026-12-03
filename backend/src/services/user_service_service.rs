@@ -3061,7 +3061,9 @@ mod tests {
             &catalog.base_url,
         )
         .await;
-        assert!(matches!(admission, Err(AppError::BadRequest(_))));
+        assert!(
+            matches!(admission, Err(AppError::CredentialUnavailable(message)) if message.contains("reconnect this connection"))
+        );
         crate::test_utils::drop_test_database(&db).await;
     }
 
