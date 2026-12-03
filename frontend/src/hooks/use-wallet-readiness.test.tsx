@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider, focusManager, onlineManager } from "@tanstack/react-query";
-import { act, cleanup, renderHook } from "@testing-library/react";
+import "@/i18n";
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PropsWithChildren } from "react";
 import { useBillingWallet, useTopUpBilling, useBillingUsage, useTopUpHistory } from "./use-billing";
@@ -8,6 +9,7 @@ import type { User } from "@/types/api";
 import { ApiError } from "@/lib/api-client";
 import { billingReadiness, billingWallet, billingUsage } from "@/test/billing-fixture";
 import { getAuthRevision } from "@/lib/auth-revision";
+import { WalletReadinessNotice } from "@/components/billing/billing-wallet-card";
 
 const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
 vi.mock("@/lib/api-client", async original => ({
@@ -16,6 +18,12 @@ vi.mock("@/lib/api-client", async original => ({
 let client: QueryClient;
 function wrapper({ children }: PropsWithChildren) {
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+}
+function Notice({ capture }: { capture: (wallet: ReturnType<typeof useBillingWallet>) => void }) {
+  const wallet = useBillingWallet();
+  capture(wallet);
+  return <WalletReadinessNotice readiness={wallet.readiness} error={wallet.error}
+    automaticRefreshPaused={wallet.automaticRefreshPaused} onRetry={() => void wallet.refetch()} />;
 }
 const ready = (owner = "actor-a") => billingReadiness(billingWallet({ owner_id: owner, available: "0" }));
 const pending = () => billingReadiness(null);
@@ -31,11 +39,13 @@ beforeEach(() => {
   actor("actor-a");
   focusManager.setFocused(true);
   onlineManager.setOnline(true);
+  // Production mounts the app's client before any Billing surface subscribes.
+  client.mount();
   get.mockReset();
   post.mockReset();
 });
 afterEach(() => {
-  cleanup(); client.clear(); vi.useRealTimers(); focusManager.setFocused(undefined); onlineManager.setOnline(true);
+  cleanup(); client.clear(); client.unmount(); vi.useRealTimers(); focusManager.setFocused(undefined); onlineManager.setOnline(true);
 });
 
 it("shares one read-only ready-zero observation across consumers, and refreshes after payment invalidation", async () => {
@@ -76,6 +86,7 @@ it("exhausts a finite setup window across observers and keeps manual recovery", 
   expect(calls).toBeGreaterThan(1);
   expect(calls).toBeLessThan(10);
   expect(result.current.first.automaticRefreshPaused).toBe(true);
+  expect(result.current.first.error).toBeNull();
   rerender();
   await advance(600_000);
   expect(get).toHaveBeenCalledTimes(calls);
@@ -84,6 +95,215 @@ it("exhausts a finite setup window across observers and keeps manual recovery", 
   await advance();
   expect(result.current.first.data?.available).toBe("0");
   expect(result.current.first.automaticRefreshPaused).toBe(false);
+});
+
+it.each(["provisioning", "failed"] as const)("renders paused %s setup through the real hook and recovers with Check again", async status => {
+  get.mockResolvedValue(status === "provisioning" ? pending() : { ...pending(), status, reason: "provider_unavailable" });
+  let current!: ReturnType<typeof useBillingWallet>;
+  render(<Notice capture={wallet => { current = wallet; }} />, { wrapper });
+  await advance(125_000);
+  expect(current.automaticRefreshPaused).toBe(true);
+  expect(current.error).toBeNull();
+  expect(current.isSuccess).toBe(true);
+  expect(screen.getByRole("status")).toHaveTextContent("Wallet setup is still pending. Automatic checks are paused; check again to refresh.");
+  expect(screen.queryByText(/Check your connection/)).not.toBeInTheDocument();
+  const calls = get.mock.calls.length;
+  await advance(180_000);
+  expect(get).toHaveBeenCalledTimes(calls);
+  get.mockResolvedValue(ready());
+  fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+  await advance();
+  expect(current.data?.available).toBe("0");
+  expect(current.error).toBeNull();
+  expect(current.automaticRefreshPaused).toBe(false);
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  expect(get).toHaveBeenCalledTimes(calls + 1);
+});
+
+it.each([
+  new TypeError("Network unavailable"),
+  new ApiError(503, { error: "unavailable", error_code: -1, message: "Unavailable" }),
+])("retains a real transport/provider error after the automatic budget expires: %s", async error => {
+  get.mockRejectedValue(error);
+  let current!: ReturnType<typeof useBillingWallet>;
+  render(<Notice capture={wallet => { current = wallet; }} />, { wrapper });
+  await advance(125_000);
+  expect(current.error).toBe(error);
+  expect(current.automaticRefreshPaused).toBe(true);
+  expect(screen.getByRole("status")).toHaveTextContent("Wallet information could not be loaded. Check your connection and try again.");
+  expect(screen.getByRole("button", { name: "Check again" })).toBeVisible();
+  const calls = get.mock.calls.length;
+  await advance(180_000);
+  expect(get).toHaveBeenCalledTimes(calls);
+});
+
+it("aborts an in-flight read at budget expiry and retains the prior pending observation without a fake error", async () => {
+  get.mockResolvedValue(pending());
+  let current!: ReturnType<typeof useBillingWallet>;
+  render(<Notice capture={wallet => { current = wallet; }} />, { wrapper });
+  await advance(115_000);
+  get.mockImplementation(() => new Promise(() => {}));
+  act(() => { void client.invalidateQueries({ queryKey: ["billing", "wallet"] }); });
+  await advance();
+  const signal = get.mock.lastCall![1].signal as AbortSignal;
+  expect(current.isFetching).toBe(true);
+  await advance(6_000);
+  expect(signal.aborted).toBe(true);
+  expect(current.isFetching).toBe(false);
+  expect(current.error).toBeNull();
+  expect(current.readiness?.status).toBe("provisioning");
+  expect(current.automaticRefreshPaused).toBe(true);
+  expect(screen.getByRole("status")).toHaveTextContent("Automatic checks are paused");
+});
+
+it.each(["pending", 503, 404] as const)("starts a new activation on the same cached query after all observers leave: %s", async initial => {
+  if (initial === "pending") get.mockResolvedValue(pending());
+  else get.mockRejectedValue(new ApiError(initial, { error: "unavailable", error_code: -1, message: "Unavailable" }));
+  const first = renderHook(() => useBillingWallet(), { wrapper });
+  await advance(10_000);
+  const cached = client.getQueryCache().getAll().find(query => query.queryKey.includes("readiness"));
+  first.unmount();
+  const calls = get.mock.calls.length;
+  await advance(140_000);
+  expect(get).toHaveBeenCalledTimes(calls);
+  get.mockResolvedValue(ready());
+  const second = renderHook(() => useBillingWallet(), { wrapper });
+  await advance();
+  expect(client.getQueryCache().getAll().find(query => query.queryKey.includes("readiness"))).toBe(cached);
+  expect(get).toHaveBeenCalledTimes(calls + 1);
+  expect(second.result.current.readiness?.status).toBe("ready");
+  expect(second.result.current.error).toBeNull();
+});
+
+it("keeps one activation and recovery handler when the first observer leaves", async () => {
+  get.mockResolvedValue(pending());
+  const first = renderHook(() => useBillingWallet(), { wrapper });
+  await advance(30_000);
+  const calls = get.mock.calls.length;
+  const second = renderHook(() => useBillingWallet(), { wrapper });
+  await advance();
+  expect(get).toHaveBeenCalledTimes(calls);
+  first.unmount();
+  await advance(95_000);
+  expect(second.result.current.automaticRefreshPaused).toBe(true);
+  expect(second.result.current.error).toBeNull();
+  const beforeFocus = get.mock.calls.length;
+  get.mockResolvedValue(ready());
+  act(() => { focusManager.setFocused(false); focusManager.setFocused(true); });
+  await advance();
+  expect(get).toHaveBeenCalledTimes(beforeFocus + 1);
+  expect(second.result.current.data?.available).toBe("0");
+});
+
+it("gives cached pending re-entry a fresh finite window", async () => {
+  get.mockResolvedValue(pending());
+  const first = renderHook(() => useBillingWallet(), { wrapper });
+  await advance();
+  first.unmount();
+  await advance(150_000);
+  const calls = get.mock.calls.length;
+  const second = renderHook(() => useBillingWallet(), { wrapper });
+  await advance();
+  expect(get).toHaveBeenCalledTimes(calls + 1);
+  expect(second.result.current.automaticRefreshPaused).toBe(false);
+  await advance(119_000);
+  expect(second.result.current.automaticRefreshPaused).toBe(false);
+  await advance(2_000);
+  expect(second.result.current.automaticRefreshPaused).toBe(true);
+  expect(second.result.current.error).toBeNull();
+  const exhaustedCalls = get.mock.calls.length;
+  await advance(180_000);
+  expect(get).toHaveBeenCalledTimes(exhaustedCalls);
+});
+
+it.each(["focus", "reconnect"] as const)("keeps %s recovery bounded when setup is still pending", async event => {
+  get.mockResolvedValue(pending());
+  const { result } = renderHook(() => useBillingWallet(), { wrapper });
+  await advance(150_000);
+  expect(result.current.automaticRefreshPaused).toBe(true);
+  act(() => {
+    if (event === "focus") { focusManager.setFocused(false); focusManager.setFocused(true); }
+    else { onlineManager.setOnline(false); onlineManager.setOnline(true); }
+  });
+  await advance();
+  expect(result.current.automaticRefreshPaused).toBe(false);
+  await advance(119_000);
+  expect(result.current.automaticRefreshPaused).toBe(false);
+  await advance(2_000);
+  expect(result.current.automaticRefreshPaused).toBe(true);
+  expect(result.current.error).toBeNull();
+  const calls = get.mock.calls.length;
+  await advance(180_000);
+  expect(get).toHaveBeenCalledTimes(calls);
+});
+
+it.each(["focus", "reconnect"] as const)("refreshes ready wallet balances once on %s", async event => {
+  get.mockResolvedValue(ready());
+  const { result } = renderHook(() => useBillingWallet(), { wrapper });
+  await advance(150_000);
+  expect(get).toHaveBeenCalledTimes(1);
+  get.mockResolvedValue(billingReadiness(billingWallet({ owner_id: "actor-a", available: "23" })));
+  act(() => {
+    if (event === "focus") { focusManager.setFocused(false); focusManager.setFocused(true); }
+    else { onlineManager.setOnline(false); onlineManager.setOnline(true); }
+  });
+  await advance();
+  expect(get).toHaveBeenCalledTimes(2);
+  expect(result.current.data?.available).toBe("23");
+  expect(result.current.error).toBeNull();
+  await advance(180_000);
+  expect(get).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ["focus", "pending"], ["reconnect", "pending"],
+  ["focus", 404], ["reconnect", 404],
+  ["focus", 403], ["reconnect", 403],
+] as const)("resets before one deduplicated %s read after an expired %s activation with a pre-mounted client", async (event, initial) => {
+  const error = initial === "pending" ? null : new ApiError(initial, { error: "unavailable", error_code: -1, message: "Unavailable" });
+  if (error) get.mockRejectedValue(error);
+  else get.mockResolvedValue(pending());
+  const { result } = renderHook(() => ({ first: useBillingWallet(), second: useBillingWallet() }), { wrapper });
+  await advance(150_000);
+  expect(result.current.first.error).toBe(error);
+  const calls = get.mock.calls.length;
+  get.mockResolvedValue(ready());
+  act(() => {
+    if (event === "focus") { focusManager.setFocused(false); focusManager.setFocused(true); }
+    else { onlineManager.setOnline(false); onlineManager.setOnline(true); }
+  });
+  await advance();
+  expect(get).toHaveBeenCalledTimes(calls + 1);
+  expect(result.current.first.readiness?.status).toBe("ready");
+  expect(result.current.first.error).toBeNull();
+  expect(result.current.second.data?.available).toBe("0");
+  await advance(150_000);
+  expect(get).toHaveBeenCalledTimes(calls + 1);
+});
+
+it.each([403, 404])("keeps HTTP %s truthful without spurious retries after focus recovery", async status => {
+  const error = new ApiError(status, { error: "unavailable", error_code: -1, message: "Unavailable" });
+  get.mockRejectedValue(error);
+  const { result } = renderHook(() => useBillingWallet(), { wrapper });
+  await advance(150_000);
+  expect(result.current.error).toBe(error);
+  act(() => { focusManager.setFocused(false); focusManager.setFocused(true); });
+  await advance(150_000);
+  expect(result.current.error).toBe(error);
+  expect(get).toHaveBeenCalledTimes(2);
+});
+
+it("recovers an initially offline activation after the cached window expires", async () => {
+  onlineManager.setOnline(false);
+  get.mockResolvedValue(ready());
+  const { result } = renderHook(() => useBillingWallet(), { wrapper });
+  await advance(150_000);
+  expect(get).not.toHaveBeenCalled();
+  act(() => onlineManager.setOnline(true));
+  await advance();
+  expect(get).toHaveBeenCalledTimes(1);
+  expect(result.current.data?.available).toBe("0");
+  expect(result.current.error).toBeNull();
 });
 
 it("preserves the setup deadline across same-account profile refreshes that advance the general auth revision", async () => {

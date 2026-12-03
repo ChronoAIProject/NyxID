@@ -2,7 +2,7 @@ import { expect as playwrightExpect, test, type Page } from "@playwright/test";
 
 const expect = playwrightExpect.configure({ timeout: 20_000 });
 import { mockDashboard } from "./managed-onboarding-fixtures";
-import { billingWallet } from "../src/test/billing-fixture";
+import { billingWallet, billingReadiness } from "../src/test/billing-fixture";
 import type { RemoteMachine } from "../src/schemas/machines";
 import {
   remoteMachineFixture,
@@ -195,13 +195,13 @@ async function machineApi(
       });
     await route.fulfill({ json: body });
   });
-  await page.route("**/api/v1/billing/wallet", (route) =>
+  await page.route("**/api/v1/billing/wallet/readiness", (route) =>
     route.fulfill({
-      json: billingWallet({
+      json: billingReadiness(billingWallet({
         owner_id: "test-user",
         available: "12",
         available_credits: 12,
-      }),
+      })),
     }),
   );
   await page.route("**/api/v1/public/config", (route) =>

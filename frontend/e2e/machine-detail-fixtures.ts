@@ -10,7 +10,7 @@ import {
   remoteMachinePaidQuoteFixture,
   remoteMachinePlatformFixture,
 } from "../src/test/remote-machine-fixture";
-import { billingWallet } from "../src/test/billing-fixture";
+import { billingWallet, billingReadiness } from "../src/test/billing-fixture";
 import type { z } from "zod";
 import type { assistantAgentListSchema } from "../src/schemas/assistant-nyxagent";
 import type { ApiKey } from "../src/types/api";
@@ -425,12 +425,12 @@ export async function installMachineMock(
               : "missing",
         source_and_grant_valid: state.grant?.status === "active",
       };
-    else if (path === "/billing/wallet")
-      body = billingWallet({
+    else if (path === "/billing/wallet/readiness")
+      body = billingReadiness(billingWallet({
         owner_id: "test-user",
         available: "12",
         available_credits: 12,
-      });
+      }));
     else if (path === "/public/config")
       body = { mcp_url: "https://fixture.example.test/mcp" };
     else if (path === "/orgs") body = { organizations: [], orgs: [] };

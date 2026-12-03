@@ -1,4 +1,4 @@
-import { billingBenefitPreview, billingWallet, billingUsage, billingGrant, billingAllowance, billingCatalog, billingRow } from "../src/test/billing-fixture";
+import { billingBenefitPreview, billingWallet, billingReadiness, billingUsage, billingGrant, billingAllowance, billingCatalog, billingRow } from "../src/test/billing-fixture";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { openAccountMenu, openNyxBotSettings, openAssistant, sendMessage, stopButton } from "./helpers";
 
@@ -25,6 +25,8 @@ async function setTextScale(scope: Page | Locator, scale: number) {
   }
   await expect(slider).toHaveValue(String(scale));
 }
+
+const BILLING_ACTOR_ID = "d4f5a6b7-c8d9-4e0f-a1b2-c3d4e5f60718";
 
 const unexpectedRequests = new WeakMap<Page, string[]>();
 const resizeErrors = new WeakMap<Page, string[]>();
@@ -62,7 +64,7 @@ test.beforeEach(async ({ page, context }) => {
   await context.route("**/api/v1/users/me", (route) =>
     route.fulfill({
       json: {
-        id: "d4f5a6b7-c8d9-4e0f-a1b2-c3d4e5f60718",
+        id: BILLING_ACTOR_ID,
         email: "reader@example.com",
         display_name: "Reader",
         email_verified: true,
@@ -84,19 +86,19 @@ test.beforeEach(async ({ page, context }) => {
     route.fulfill({ json: [{ id: "session-1", user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/128", ip_address: "203.0.113.1", created_at: "2026-10-01T00:00:00Z", last_active_at: "2026-10-07T00:00:00Z", is_current: false }] }),
   );
   const fixtures: Record<string, unknown> = {
-    "/billing/wallet": billingWallet(),
+    "/billing/wallet/readiness": billingReadiness(billingWallet({ owner_id: BILLING_ACTOR_ID })),
     "/billing/benefits": billingBenefitPreview(),
-    "/billing/usage": billingUsage([billingRow({ model: "Example model", api_key_name: "Chat agent", api_key_id: "key-1" })]),
+    "/billing/usage": { ...billingUsage([billingRow({ model: "Example model", api_key_name: "Chat agent", api_key_id: "key-1" })]), owner_id: BILLING_ACTOR_ID },
     "/billing/grants": { grants: [billingGrant()], page: 1, per_page: 10, total: 1 },
     "/billing/allowances": { allowances: [billingAllowance()] },
-    "/billing/topups": { owner_id: "test-user", topups: [{ id: "topup-1", created_at: "2026-10-01T00:00:00Z", amount_credits: 100, status: "paid", receipt_available: true, invoice_number: "INV-1", credits_expire_at: "2027-10-01T00:00:00Z" }], page: 1, per_page: 10, total: 1 },
+    "/billing/topups": { owner_id: BILLING_ACTOR_ID, topups: [{ id: "topup-1", created_at: "2026-10-01T00:00:00Z", amount_credits: 100, status: "paid", receipt_available: true, invoice_number: "INV-1", credits_expire_at: "2027-10-01T00:00:00Z" }], page: 1, per_page: 10, total: 1 },
     "/catalog": { entries: billingCatalog },
     "/onboarding/bindings": { bindings: [] },
     "/platform-personal-bindings": { bindings: [], next_before_id: null },
     "/keys": { keys: [] },
     "/triggers": { triggers: [] },
-    "/billing/bill": { owner_id: "test-user", currency: "USD", from: "2026-10-01", to: "2026-11-01", charges: [], subtotal: "0", taxes: [], tax_total: "0", rounding: "0", total: "0" },
-    "/billing/invoices": { owner_id: "test-user", page: 1, per_page: 10, total: 0, invoices: [] },
+    "/billing/bill": { owner_id: BILLING_ACTOR_ID, currency: "USD", from: "2026-10-01", to: "2026-11-01", charges: [], subtotal: "0", taxes: [], tax_total: "0", rounding: "0", total: "0" },
+    "/billing/invoices": { owner_id: BILLING_ACTOR_ID, page: 1, per_page: 10, total: 0, invoices: [] },
   };
   for (const [path, json] of Object.entries(fixtures)) {
     await context.route(`**/api/v1${path}*`, (route) => route.fulfill({ json }));
@@ -227,7 +229,7 @@ test.describe("mobile billing checkout", () => {
       expect(amount_credits).toBe(20);
       expect(idempotency_key).toBeTruthy();
       return route.fulfill({ json: {
-        owner_id: "test-user", amount_credits, idempotency_key, checkout_url: checkoutUrl,
+        owner_id: BILLING_ACTOR_ID, amount_credits, idempotency_key, checkout_url: checkoutUrl,
         status: "checkout_created", reused: false,
       } });
     });
@@ -748,9 +750,9 @@ test("rendered assistant settings links open over their current chat and keep ne
 test("closing pending top-up then Back never replays it after delayed wallet arrival", async ({ page }) => {
   let release: (() => void) | undefined;
   const pending = new Promise<void>((resolve) => { release = resolve; });
-  await page.route("**/api/v1/billing/wallet", async (route) => {
+  await page.route("**/api/v1/billing/wallet/readiness", async (route) => {
     await pending;
-    await route.fulfill({ json: billingWallet() });
+    await route.fulfill({ json: billingReadiness(billingWallet({ owner_id: BILLING_ACTOR_ID })) });
   });
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   await page.goto("/assistant?mock=1&panel=billing&panelTab=billing&panelAction=topup");
