@@ -2600,14 +2600,15 @@ function OAuthCredentialsStep({
   const [clientSecret, setClientSecret] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  // A platform-capable entry only reaches this form when the user explicitly
-  // chose "Use your own OAuth app". `buildCatalogKeyParams` drops the pair
-  // unless BOTH halves are present, so an id-only submit would silently fall
-  // back to the platform app — the opposite of what the user asked for.
-  // Require the full pair there. BYO-required entries keep the optional
-  // secret (PKCE public clients, e.g. Twitter, legitimately have none).
+  // A platform-capable entry reaches this form only after the user chooses
+  // their own app. Public PKCE keeps the supplied ID without a secret;
+  // confidential managed-capable entries require both values so an incomplete
+  // custom app never silently falls back to the platform app.
+  const publicClient = catalogEntry.provider_type === "oauth2" &&
+    catalogEntry.token_endpoint_auth_method === "none" && catalogEntry.supports_pkce === true;
   const requireSecret =
     catalogEntry.provider_type === "oauth2" &&
+    !publicClient &&
     !entryNeedsByoCredentials(catalogEntry);
 
   function handleSave() {
@@ -2677,7 +2678,7 @@ function OAuthCredentialsStep({
           />
         </div>
 
-        <div className="space-y-1.5">
+        {!publicClient && <div className="space-y-1.5">
           <Label htmlFor="oauth-client-secret">{translateUi("Client Secret")}{" "}
             {requireSecret ? <span className="text-destructive">*</span> : null}
           </Label>
@@ -2693,7 +2694,7 @@ function OAuthCredentialsStep({
             onChange={(e) => setClientSecret(e.target.value)}
             autoComplete="off"
           />
-        </div>
+        </div>}
       </div>
 
       <Button
@@ -3136,7 +3137,7 @@ export function AddKeyDialog({
       // neither — the backend rejects an unpaired submission.
       // Captured by `OAuthCredentialsStep` and stored on the parent
       // before this builder runs.
-      ...(byoOAuthClientId && byoOAuthClientSecret
+      ...(byoOAuthClientId && (byoOAuthClientSecret || (selectedEntry.token_endpoint_auth_method === "none" && selectedEntry.supports_pkce === true))
         ? {
             oauth_client_id: byoOAuthClientId,
             oauth_client_secret: byoOAuthClientSecret,

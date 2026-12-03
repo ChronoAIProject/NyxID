@@ -505,12 +505,12 @@ it.each(["/assistant?panel=settings&panelTab=display", "/assistant?panel=billing
   await waitFor(() => expect(screen.queryByRole("button", { name: "Close chats", hidden: true })).not.toBeInTheDocument());
 });
 
-it.each([true, false])("shows the same account actions with NyxAgent enabled or disabled (%s)", async (nyxagent) => {
+it.each([true, false])("gates NyxBot account actions on NyxAgent availability (%s)", async (nyxagent) => {
   setEngine(nyxagent);
   await open("/assistant/plugins");
   await userEvent.click(screen.getByRole("button", { name: "Account menu" }));
   expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
-    "Settings", "Billing", "Usage", "Open Studio", "Log out",
+    "Settings", ...(nyxagent ? ["NyxBot settings", "Upper limits"] : []), "Billing", "Usage", "Open Studio", "Log out",
   ]);
   expect(screen.getByRole("menuitem", { name: "Open Studio" })).toHaveAttribute("href", "/dashboard");
 });
@@ -665,7 +665,7 @@ it.each(["panel-first", "credits-first", "refresh"])("keeps credits visually and
   const credits = await screen.findByRole("dialog", { name: "Not enough credits to continue" });
   if (order === "credits-first") await act(() => router.navigate({ to: "/assistant/plugins", search: { panel: "nyxbot" } }));
   if (order === "refresh") { act(() => useAuthStore.setState({ isLoading: true })); act(() => useAuthStore.setState({ isLoading: false })); }
-  expect(credits).toHaveStyle({ zIndex: "120" });
+  expect(credits).toHaveStyle({ zIndex: "130" });
   await userEvent.keyboard("{Tab}");
   expect(credits.contains(document.activeElement)).toBe(true);
   await userEvent.keyboard("{Escape}");

@@ -100,6 +100,8 @@ interface CatalogEntryShape {
    * NyxID has none (see `requiresOwnOAuthApp`).
    */
   readonly credential_mode?: string;
+  readonly token_endpoint_auth_method?: string;
+  readonly supports_pkce?: boolean;
   /**
    * NyxID has its own OAuth app for this provider, so `both`-mode sign-in
    * can go through it (docs/ONE_CLICK_OAUTH_CONNECTORS_SPEC.md). Absent on
@@ -1277,6 +1279,7 @@ function CatalogConfirmForm({
         endpointUrl={effectiveEndpointUrl}
         pairingId={pairingId}
         ownOAuthApp={ownOAuthApp}
+        publicOAuthClient={entry.token_endpoint_auth_method === "none" && entry.supports_pkce === true}
         documentationUrl={entry.documentation_url}
         scopeOverride={scopeOverride}
         onSuccess={onSuccess}

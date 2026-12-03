@@ -8,6 +8,7 @@ import { FormViewport } from "@/components/ui/form-viewport";
 import { describeChanges, labelValue } from "@/lib/grouped-form-changes";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
+import { OrganizationAgentsSection } from "./nyxbot-organization-limits";
 import { ChannelAdapterBindings } from "./channel-adapter-bindings";
 import { AutomationPreferences, AutomationRow } from "./automation-preferences";
 import { NotificationPreferences } from "./notification-preferences";
@@ -113,8 +114,9 @@ export function NyxBotSettingsContent() {
   const adapters = useAuthStore((s) =>
     userHasFeature(s.user, FEATURE_FLAG.NYXBOT_ADAPTERS),
   );
+  const orgAgents = useAuthStore((s) => userHasFeature(s.user, FEATURE_FLAG.ORG_AGENTS));
   const notifications = useNotificationsEnabled();
-  const available = { "channels/adapters": adapters, notifications };
+  const available = { "channels/adapters": adapters, "tasks/organizations": orgAgents, notifications };
   const requested = parseNyxBotSettingsSection(panel.current.panelTab);
   const selected = availableNyxBotSettingsSection(requested, available);
   const ancestry = nyxBotSettingsAncestry(selected);
@@ -202,6 +204,7 @@ export function NyxBotSettingsContent() {
         {section === "permissions" || section === "tasks"
           ? settingsPage(section)
           : null}
+        {section === "tasks/organizations" && <OrganizationAgentsSection detail />}
         {section === "automations" && <><AutomationList /><AutomationPreferences detail /></>}
         {section === "notifications" && <NotificationPreferences />}
         {section === "channels" && (
@@ -463,7 +466,7 @@ function SettingsForm({
                   label: SETTINGS_LABELS.max_live_subagents,
                   min: 0,
                   max: settings.max_live_subagents_limit,
-                  description: translateUi("0–{{limit}} · 0 stops new specialists", { limit: settings.max_live_subagents_limit }),
+                  description: translateUi("0–{{limit}} · Your personal specialists. 0 stops new ones.", { limit: settings.max_live_subagents_limit }),
                 },
                 {
                   name: "max_concurrent_subagent_turns",

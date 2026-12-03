@@ -57,7 +57,10 @@ import { GroupedDialogActions } from "@/components/ui/grouped-form";
 import { Switch } from "@/components/ui/switch";
 import { MachineGrantPicker } from "./machine-grant-picker";
 import { useAgentGrantServices } from "@/hooks/use-agent-grant-services";
-import { useCreateNyxBotAgent } from "@/hooks/use-nyxbot-agents";
+import { useCreateNyxBotAgent, useNyxBotAgents, useNyxBotOrgLimits } from "@/hooks/use-nyxbot-agents";
+import { useAuthStore } from "@/stores/auth-store";
+import { ACCOUNT_PANEL_KEYS } from "@/lib/assistant/account-panel-search";
+import { useAccountPanel } from "@/hooks/use-account-panel";
 import {
   ASSISTANT_AGENT_DISPLAY_NAME_MAX,
   ASSISTANT_AGENT_PERSONA_MAX,
@@ -269,6 +272,14 @@ function AgentOwnerPicker({
   );
 }
 
+function ChangeLimitAction({organization,onOpen}: {readonly organization:boolean;readonly onOpen:()=>void}) {
+  const panel = useAccountPanel();
+  return <Button type="button" variant="link" className="h-auto px-0 py-1" onClick={(event) => {
+    onOpen();
+    void panel.open("nyxbot", {panelTab:organization ? "tasks/organizations" : "tasks"}, event.currentTarget);
+  }}>{translateUi("Change limit")}</Button>;
+}
+
 /** Create a specialist: its name, role and starting grants. */
 export function NewAgentDialog({
   owner = "personal",
@@ -287,6 +298,7 @@ export function NewAgentDialog({
 }) {
   useUiTranslation();
   const create = useCreateNyxBotAgent();
+  const actorId = useAuthStore((state) => state.user?.id);
   const created = useRef(false);
   const orgAgentsEnabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
   const form = useAppForm<AssistantAgentCreate>({
@@ -302,7 +314,16 @@ export function NewAgentDialog({
     },
   });
   const [error, setError] = useState<string>();
+  const [limitSettingsVisited, setLimitSettingsVisited] = useState(false);
   const org = form.watch("org");
+  const agents = useNyxBotAgents(true, { refetchOnMount: "always" });
+  const orgLimits = useNyxBotOrgLimits(orgAgentsEnabled);
+  const selectedLimit = orgLimits.data?.organizations.find((entry) => entry.org_id === org);
+  const personalLive = agents.data?.agents.filter((agent) => agent.kind === "specialist" && !agent.destroyed_at && !agent.share_role && agent.owner_kind !== "org" && (!agent.owner_id || agent.owner_id === actorId)).length;
+  const live = org ? selectedLimit?.live_specialists : personalLive;
+  const limit = org ? selectedLimit?.max_live_subagents : agents.data?.limits.max_live_subagents;
+  const atLimit = live !== undefined && limit !== undefined && live >= limit;
+
   const firstOrg = useWritableOrgs()[0]?.id;
   // Organizations may still be loading when the dialog opens; preselect once known.
   useEffect(() => {
@@ -311,6 +332,7 @@ export function NewAgentDialog({
   }, [firstOrg, form, orgAgentsEnabled, owner]);
 
   async function submit(values: AssistantAgentCreate) {
+    if (atLimit) return;
     setError(undefined);
     try {
       const agent = await create.mutateAsync(values);
@@ -325,11 +347,13 @@ export function NewAgentDialog({
   return (
     <GroupedDialog
       open
+      retainedSearchKeys={ACCOUNT_PANEL_KEYS}
       onOpenChange={(open) => {
         if (!open && !create.isPending) onClose();
       }}
     >
       <GroupedDialogContent
+        data-retains-account-panels=""
         onCloseAutoFocus={event => {
           if (created.current) {
             event.preventDefault();
@@ -365,6 +389,17 @@ export function NewAgentDialog({
                   <GroupedFooter>{translateUi("Organization agents are not enabled yet.")}</GroupedFooter>
                 </GroupedList>
               )}
+              {live !== undefined && limit !== undefined && <GroupedList>
+                <GroupedRow title={translateUi("Live specialists: {{live}} of {{limit}}", {live,limit})} />
+                {(atLimit || limitSettingsVisited) && <GroupedFooter>
+                  <div className="space-y-1">
+                    {atLimit && <p role="alert" className="text-warning">{translateUi("The live-specialist limit has been reached. Reuse or destroy a specialist, or raise the limit.")}</p>}
+                    {org && !selectedLimit?.can_edit
+                      ? atLimit && <p>{translateUi("Ask an organization admin to raise it.")}</p>
+                      : <ChangeLimitAction organization={Boolean(org)} onOpen={() => setLimitSettingsVisited(true)} />}
+                  </div>
+                </GroupedFooter>}
+              </GroupedList>}
               <GroupedList title={translateUi("Profile")}>
                 <FormField
                   control={form.control}
@@ -520,7 +555,7 @@ export function NewAgentDialog({
               label={translateUi("new agent")}
               dirty={form.formState.isDirty}
               pending={create.isPending}
-              disabled={!form.formState.isValid}
+              disabled={!form.formState.isValid || atLimit}
               save={() => form.handleSubmit(submit)()}
               discard={() => {
                 form.reset();
