@@ -188,7 +188,7 @@ export function AssistantEngineSidebar({
         onAgentDetails: setDetailsAgentId,
         onNewAgent: (owner, opener) => { setCreationOpener(opener ?? null); setCreatingAgent(owner); },
         canCreateOrgAgent: orgAgentsEnabled,
-        homeActive: home,
+        homeActive: home && !search.skill,
         onHome: () => goTo({}),
         unreadThreadIds: unread.conversationIds,
       }

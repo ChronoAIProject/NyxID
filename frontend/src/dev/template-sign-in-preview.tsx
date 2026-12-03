@@ -1,13 +1,14 @@
 // Local Vite entry only. The hosted provider callback and device approval run
 // on NyxID's registered origins. This tab polls for its own browser session.
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { NyxidLogo } from "@/components/brand/nyxid-logo";
 import { Button } from "@/components/ui/button";
 import { useWebAuthDeviceLogin } from "@/hooks/use-auth-device";
 import { useApplyTheme } from "@/hooks/use-theme";
 import { appLanguageReady } from "@/i18n";
-import { findSkillTemplate } from "@/lib/assistant/skill-templates";
+import { localizeSkillTemplate, skillTemplateSlug, type SkillTemplate } from "@/lib/assistant/skill-templates";
+import { fetchPublicSkillTemplates } from "@/lib/public-skill-templates";
 import { resolveTrustedAuthReturnTo } from "@/lib/return-url";
 import "@/app.css";
 
@@ -18,9 +19,9 @@ const providerName = { google: "Google", apple: "Apple", github: "GitHub" }[
 const query = new URLSearchParams(window.location.search);
 const trusted = resolveTrustedAuthReturnTo(query.get("return_to") ?? undefined);
 const target = trusted ? new URL(trusted) : null;
-const template =
+const slug =
   target?.origin === window.location.origin && target.pathname === "/assistant"
-    ? findSkillTemplate(target.searchParams.get("skill"))
+    ? skillTemplateSlug(target.searchParams.get("skill"))
     : undefined;
 
 function providerUrl(verificationUrl: string) {
@@ -43,6 +44,15 @@ function providerUrl(verificationUrl: string) {
 
 export function PreviewSignIn() {
   useApplyTheme();
+  const [template, setTemplate] = useState<SkillTemplate>();
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchPublicSkillTemplates("/api/v1/public/skill-templates", controller.signal).then((cards) => {
+      const card = cards.find((card) => card.slug === slug);
+      if (card) setTemplate(localizeSkillTemplate(card));
+    }).catch(() => {});
+    return () => controller.abort();
+  }, []);
   const login = useWebAuthDeviceLogin();
   const started = useRef(false);
   const { start, phase } = login;
@@ -50,11 +60,11 @@ export function PreviewSignIn() {
     if (started.current || !template || !providerName) return;
     started.current = true;
     start();
-  }, [start]);
+  }, [start, template]);
   useEffect(() => {
     if (phase === "success" && target && template)
       window.location.replace(target.href);
-  }, [phase]);
+  }, [phase, template]);
   const link =
     login.request && phase === "pending"
       ? providerUrl(login.request.verification_uri_complete)
