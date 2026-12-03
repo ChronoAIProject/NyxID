@@ -6,7 +6,7 @@ import {
   billingGrant,
   billingRow,
   billingUsage,
-  billingWallet,
+  billingWallet, billingReadiness,
   billingAgentUsage,
 } from "../src/test/billing-fixture";
 
@@ -68,7 +68,7 @@ export async function billingApi(page: Page) {
       },
     }),
   );
-  await page.route("**/api/v1/billing/wallet", (route) => route.fulfill({ json: billingWallet() }));
+  await page.route("**/api/v1/billing/wallet/readiness", (route) => route.fulfill({ json: billingReadiness(billingWallet()) }));
   await page.route("**/api/v1/billing/benefits?**", (route) =>
     route.fulfill({ json: benefitPreview() }),
   );

@@ -157,7 +157,6 @@
   "Chat with up to ": "最多可同时与 ",
   "Chats are private to you. Memory is shared with the organization.": "只有你能查看自己的聊天。记忆由组织共享。",
   "Check access to {{value1}}": "检查 {{value1}} 的访问权限",
-  "Check again": "再次检查",
   "Check device access": "检查设备访问权限",
   "Check or retry the original creation request. This allocation stays reserved until CMA confirms the result.": "检查或重试原始创建请求。在 CMA 确认结果之前，此分配仍保持预留。",
   "Check publication": "检查发布",

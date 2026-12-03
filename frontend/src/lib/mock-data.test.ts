@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getMockResponse, getMockUser } from "./mock-data";
 import { systemSkillsSchema } from "@/schemas/assistant-system-skills";
 import { getVisibleAdminNav } from "@/components/dashboard/sidebar";
+import { billingWalletReadinessSchema, billingWalletResponseSchema } from "@/schemas/billing";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -19,6 +20,15 @@ describe("mock catalog", () => {
     expect(catalogSlugs("/catalog")).not.toContain("api-github");
     expect(catalogSlugs("/catalog?include_all=true")).toContain("api-github");
   });
+});
+
+it("previews personal readiness and owner-scoped organization wallets without a legacy personal read", () => {
+  const personal = billingWalletReadinessSchema.parse(getMockResponse("/billing/wallet/readiness"));
+  expect(personal.status).toBe("ready");
+  expect(personal.wallet?.owner_id).toBe(getMockUser().id);
+  const org = "11111111-1111-4111-8111-111111111111";
+  expect(billingWalletResponseSchema.parse(getMockResponse(`/billing/wallet?owner_id=${org}`)).owner_id).toBe(org);
+  expect(getMockResponse("/billing/wallet")).toBeUndefined();
 });
 
 it("uses lowercase API node statuses in personal and admin fixtures", () => {

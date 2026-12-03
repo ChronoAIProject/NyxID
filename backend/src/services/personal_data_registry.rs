@@ -1247,6 +1247,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "billing_wallet is retained as FinancialBilling evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
     },
     Entry {
+        collection: "billing_wallet_setups",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "billing_wallet_setups is recoverable personal setup coordination, contains no financial movements, and is deleted with its owner.",
+    },
+    Entry {
         collection: "billing_wallet_refresh_requests",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::NotPersonal("shared or coordination record"),

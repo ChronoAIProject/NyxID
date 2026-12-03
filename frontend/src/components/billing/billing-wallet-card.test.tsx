@@ -6,7 +6,8 @@ import { ApiError } from "@/lib/api-client";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { billingWallet } from "@/test/billing-fixture";
 import { useBillingProfileEditor } from "./billing-profile-fields";
-import { BillingWalletActions } from "./billing-wallet-card";
+import { BillingWalletActions, WalletReadinessNotice } from "./billing-wallet-card";
+import { billingReadiness } from "@/test/billing-fixture";
 
 const profileMocks = vi.hoisted(() => ({ query: vi.fn(), update: vi.fn(), sync: vi.fn(), provision: vi.fn(), refetch: vi.fn() }));
 vi.mock("@/hooks/use-billing", () => ({
@@ -22,6 +23,32 @@ const emptyProfile = {
 beforeEach(() => {
   vi.clearAllMocks();
   profileMocks.query.mockReturnValue({ data: emptyProfile, isLoading: false, isError: false, refetch: profileMocks.refetch });
+});
+
+it("keeps personal profile preparation read-only and waits for backend sync", async () => {
+  profileMocks.query.mockReturnValue({ data: { ...emptyProfile, version: 1 }, refetch: profileMocks.refetch });
+  profileMocks.refetch.mockResolvedValue({ data: { ...emptyProfile, version: 1, lago_sync_status: "synced", lago_synced_version: 1 } });
+  const { result } = renderHook(() => useBillingProfileEditor());
+  let prepared = false;
+  await act(async () => { prepared = await result.current.prepare(); });
+  expect(prepared).toBe(true);
+  expect(profileMocks.refetch).toHaveBeenCalledOnce();
+  expect(profileMocks.provision).not.toHaveBeenCalled();
+});
+
+it.each([
+  [billingReadiness(null), false, /Preparing your billing wallet/],
+  [billingReadiness(null), true, /Automatic checks are paused/],
+  [{ ...billingReadiness(null), status: "disabled", reason: "billing_disabled", retryable: false, retry_after_seconds: null }, false, /Billing is not enabled/],
+  [{ ...billingReadiness(null), status: "not_eligible", reason: "account_ineligible", retryable: false, retry_after_seconds: null }, false, /not eligible/],
+  [{ ...billingReadiness(null), status: "failed", reason: "setup_failed", retryable: false, retry_after_seconds: null }, false, /Contact support/],
+] as const)("renders truthful personal readiness and a read-only recovery action %#", async (readiness, paused, message) => {
+  const onRetry = vi.fn();
+  render(<WalletReadinessNotice readiness={readiness} automaticRefreshPaused={paused} onRetry={onRetry} />);
+  expect(screen.getByRole("status")).toHaveTextContent(message);
+  await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+  expect(onRetry).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("button", { name: "Provision Wallet" })).not.toBeInTheDocument();
 });
 
 function actions(overrides: Partial<React.ComponentProps<typeof BillingWalletActions>> = {}) {
@@ -213,7 +240,7 @@ it("bounds read-only first-time polling to five attempts and keeps payment block
   profileMocks.query.mockReturnValue({ data: profile, refetch: profileMocks.refetch });
   profileMocks.provision.mockResolvedValue({});
   profileMocks.refetch.mockResolvedValue({ data: profile });
-  const { result } = renderHook(() => useBillingProfileEditor());
+  const { result } = renderHook(() => useBillingProfileEditor("org"));
   let preparing: Promise<boolean>;
   try {
     await act(async () => { preparing = result.current.prepare(); await Promise.resolve(); });
@@ -231,7 +258,7 @@ it("never launches checkout after closing while first-time provisioning is in fl
   profileMocks.query.mockReturnValue({ data: { ...emptyProfile, version: 1 }, refetch: profileMocks.refetch });
   profileMocks.provision.mockReturnValue(new Promise<void>(resolve => { finish = resolve; }));
   const onTopUp = vi.fn();
-  const view = render(actions({ topUpOpen: true, onTopUp }));
+  const view = render(actions({ topUpOpen: true, onTopUp, ownerId: "org" }));
   await userEvent.click(screen.getByRole("button", { name: "Continue to payment" }));
   view.unmount();
   await act(async () => { finish(); await Promise.resolve(); });
