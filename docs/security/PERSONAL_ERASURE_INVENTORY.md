@@ -24,6 +24,19 @@ future linked contributions. Startup indexes cover each registered owner field:
 transfer actor/source/destination, funding donor/organization, and purchased-lot
 owner/source.
 
+`billing_profiles` holds canonical editable buyer legal name, company registration,
+tax ID and billing address. Local personal erasure deletes the owner-keyed row;
+organization deletion removes the organization's row. Its unique `owner_id`
+index bounds cleanup and export. Already-issued Lago financial documents and
+provider customer copies retain their existing financial-record obligations;
+local deletion does not claim vendor financial erasure. The local profile's
+export is `billing.profile`, with explicit buyer-field allowlists.
+
+`billing_fx_rates` is non-personal operator rate data. `billing_invoice_fx_snapshots`
+retains financial invoice identity and numeric USD/SGD facts, including explicit
+correction history, as `FinancialBilling`; no buyer or seller details are stored.
+Its `owner_id` index supports bounded export in `billing.invoice_fx_snapshots`.
+
 ## Owner-index rollout
 
 These startup additions never drop, rename, or rebuild an existing index. They
@@ -257,10 +270,10 @@ effective current revision, before continuing to source cleanup. This binary
 stamps the effective revision when its local-inventory checkpoint completes;
 its newly completed jobs need no repair scan.
 
-The base local inventory revision is 8 and includes personal group tasks,
-skill cards, skill runs and Browser SSO stores. The effective revision is 9.
+The base local inventory revision is 9 and includes personal group tasks,
+skill cards, skill runs, Browser SSO stores and billing profiles. The effective revision is 10.
 It adds one to the base revision for personal `zoho_lark_transfers` receipts.
-Completed jobs below revision 9, including jobs completed at revisions 6, 7 and 8,
+Completed jobs below revision 10, including jobs completed at revisions 6, 7, 8 and 9,
 receive combined local inventory repair under their surviving admission
 barrier; removal of a receipt leaves the external Drive file with its owner.
 
@@ -464,8 +477,8 @@ contain the sentinel name/email; both immutable-chain fixtures remain identical.
 The personal-data registry covers production collection constants and literal collection calls. Tests resolve aliases and associated constants, reject unregistered literals and constants, reject stale entries, compare every local inventory owner predicate with its registry entry, check export mappings and retained policy phrases, and keep the orphan sweep registry-driven. The worker tests cover bounded passes, lease fencing and completed-job reconciliation. The integration table covers seeded local, joined-child and redacted rows, bystanders, organization ownership, retained rows and interruption/resume when the MongoDB test replica set is available. The worker reconciliation pass
 also revisits completed jobs created before the current local-inventory revision
 under the surviving admission barrier, so mixed-fleet completion does not leave
-newly covered personal rows behind. Effective local-inventory revision 9
-revisits completed jobs stamped below 9. The reconciliation removes any remaining crash reports,
+newly covered personal rows behind. Effective local-inventory revision 10
+revisits completed jobs stamped below 10. The reconciliation removes any remaining crash reports,
 skill cards, and skill runs by exact personal owner.
 
 ## Model-reference discovery appendix
@@ -515,6 +528,8 @@ backend/src/models/billing_credit_transfer.rs: COLLECTION_NAME=billing_credit_tr
 backend/src/models/billing_funding_link.rs: COLLECTION_NAME=billing_funding_links | donor_user_id, org_id
 backend/src/models/billing_topup_session.rs: COLLECTION_NAME=billing_topup_sessions | owner_id
 backend/src/models/billing_transferred_purchase_lot.rs: COLLECTION_NAME=billing_transferred_purchase_lots | owner_id, source_owner_id
+backend/src/models/billing_fx.rs: RATES=billing_fx_rates, SNAPSHOTS=billing_invoice_fx_snapshots | owner_id
+backend/src/models/billing_profile.rs: COLLECTION_NAME=billing_profiles | owner_id
 backend/src/models/billing_wallet.rs: COLLECTION_NAME=billing_wallet | owner_id
 backend/src/models/catalog_delegation_grant.rs: COLLECTION_NAME=catalog_delegation_grants | user_id
 backend/src/models/channel_adapter.rs: BINDINGS=channel_adapter_bindings, SESSIONS=channel_adapter_sessions, EVENTS=channel_adapter_events, CLAIMS=channel_adapter_resource_claims | user_id
@@ -963,7 +978,7 @@ write-admission fence in the same transaction as their writes. Erasure acceptanc
 closes that fence permanently; a held writer cannot recreate rows after cleanup
 or source deletion. Enrollment removal conflicts with local session admission on
 the exact enrollment revision. Unrelated people and adjacent upstream subjects
-are retained. Base local inventory revision 8 covers these stores. The
+are retained. Base local inventory revision 9 covers these stores. The
 [effective revision and repair contract](#upgrade-compatibility-and-repair-cadence)
-reconciles completed jobs stamped below effective revision 9 under the surviving admission
+reconciles completed jobs stamped below effective revision 10 under the surviving admission
 barrier. The production source scan includes all six collections.

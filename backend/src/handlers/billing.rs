@@ -906,6 +906,142 @@ async fn read_usage_rows(
     Ok((rows, use_rollups, since))
 }
 
+#[derive(Serialize, ToSchema)]
+pub struct BillingAddressResponse {
+    pub line1: Option<String>,
+    pub line2: Option<String>,
+    pub city: Option<String>,
+    pub state: Option<String>,
+    pub postal_code: Option<String>,
+    pub country: String,
+}
+impl From<crate::models::billing_profile::BillingAddress> for BillingAddressResponse {
+    fn from(a: crate::models::billing_profile::BillingAddress) -> Self {
+        Self {
+            line1: a.line1,
+            line2: a.line2,
+            city: a.city,
+            state: a.state,
+            postal_code: a.postal_code,
+            country: a.country,
+        }
+    }
+}
+#[derive(Serialize, ToSchema)]
+pub struct BillingProfileResponse {
+    pub owner_id: String,
+    pub version: i64,
+    pub customer_type: crate::models::billing_profile::BillingCustomerType,
+    pub legal_name: Option<String>,
+    pub registration_number: Option<String>,
+    pub tax_id: Option<String>,
+    pub address: Option<BillingAddressResponse>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub source: String,
+    pub lago_sync_status: crate::models::billing_profile::BillingProfileSyncStatus,
+    pub lago_synced_version: i64,
+    pub lago_synced_at: Option<DateTime<Utc>>,
+}
+impl BillingProfileResponse {
+    fn project(
+        owner_id: String,
+        p: Option<crate::models::billing_profile::BillingProfile>,
+    ) -> Self {
+        if let Some(p) = p {
+            Self {
+                owner_id,
+                version: p.version,
+                customer_type: p.customer_type,
+                legal_name: p.legal_name,
+                registration_number: p.registration_number,
+                tax_id: p.tax_id,
+                address: p.address.map(Into::into),
+                updated_at: Some(p.updated_at),
+                source: p.source,
+                lago_sync_status: p.lago_sync_status,
+                lago_synced_version: p.lago_synced_version,
+                lago_synced_at: p.lago_synced_at,
+            }
+        } else {
+            Self {
+                owner_id,
+                version: 0,
+                customer_type: Default::default(),
+                legal_name: None,
+                registration_number: None,
+                tax_id: None,
+                address: None,
+                updated_at: None,
+                source: "user_profile".into(),
+                lago_sync_status:
+                    crate::models::billing_profile::BillingProfileSyncStatus::NotProvisioned,
+                lago_synced_version: 0,
+                lago_synced_at: None,
+            }
+        }
+    }
+}
+#[utoipa::path(get, path="/api/v1/billing/profile", tag="Billing", params(("owner_id"=Option<String>, Query)), responses((status=200,body=BillingProfileResponse)), security(("bearer_auth"=[])))]
+pub async fn get_profile(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ProvisionWalletRequest>,
+) -> AppResult<Json<BillingProfileResponse>> {
+    let actor = auth.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
+    let p = crate::services::billing::profile::get(&state.db, &owner.owner_id).await?;
+    Ok(Json(BillingProfileResponse::project(owner.owner_id, p)))
+}
+#[utoipa::path(put, path="/api/v1/billing/profile", tag="Billing", params(("owner_id"=Option<String>, Query)), request_body=crate::services::billing::profile::ProfileUpdate, responses((status=200,body=BillingProfileResponse)), security(("bearer_auth"=[])))]
+pub async fn put_profile(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ProvisionWalletRequest>,
+    Json(body): Json<crate::services::billing::profile::ProfileUpdate>,
+) -> AppResult<Json<BillingProfileResponse>> {
+    let actor = auth.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
+    crate::services::billing::profile::save(
+        &state.db,
+        &owner.owner_id,
+        body,
+        &crate::services::audit_service::AuditActor::from_auth_user(&auth),
+        state.audit_chain_hmac_key.as_slice(),
+    )
+    .await?;
+    let p = state.billing.sync_profile(&owner.owner_id).await?;
+    Ok(Json(BillingProfileResponse::project(owner.owner_id, p)))
+}
+#[utoipa::path(post, path="/api/v1/billing/profile/sync", tag="Billing", params(("owner_id"=Option<String>, Query)), responses((status=200,body=BillingProfileResponse)), security(("bearer_auth"=[])))]
+pub async fn sync_profile(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ProvisionWalletRequest>,
+) -> AppResult<Json<BillingProfileResponse>> {
+    let actor = auth.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
+    let p = state.billing.sync_profile(&owner.owner_id).await?;
+    if state.billing.get_wallet(&owner.owner_id).await?.is_some() {
+        crate::services::audit_service::log_actor_event(state.db.clone(),&crate::services::audit_service::AuditActor::from_auth_user(&auth),"billing_profile_sync_requested",Some(serde_json::json!({"owner_id":owner.owner_id,"version":p.as_ref().map_or(0,|p|p.version)}))).await?;
+    }
+    Ok(Json(BillingProfileResponse::project(owner.owner_id, p)))
+}
+
 /// Reject wallet surfaces for owners outside the staged billing rollout.
 pub(crate) async fn ensure_billing_rollout(
     state: &AppState,
@@ -1326,7 +1462,41 @@ pub struct CurrentBillResponse {
     pub total: Credits,
 }
 #[derive(Debug, Serialize, ToSchema)]
+pub struct SgdInvoiceEquivalentResponse {
+    pub currency: String,
+    pub fx_rate_id: String,
+    pub fx_rate: String,
+    pub fx_effective_date: String,
+    pub fx_source: String,
+    pub rounding_mode: String,
+    pub subtotal_cents: String,
+    pub tax_cents: String,
+    pub rounding_adjustment_cents: String,
+    pub total_cents: String,
+    pub prepaid_credits_applied_cents: String,
+    pub amount_due_cents: String,
+}
+impl From<crate::models::billing_fx::SgdInvoiceEquivalent> for SgdInvoiceEquivalentResponse {
+    fn from(s: crate::models::billing_fx::SgdInvoiceEquivalent) -> Self {
+        Self {
+            currency: s.currency,
+            fx_rate_id: s.fx_rate_id,
+            fx_rate: s.fx_rate,
+            fx_effective_date: s.fx_effective_date,
+            fx_source: s.fx_source,
+            rounding_mode: s.rounding_mode,
+            subtotal_cents: s.subtotal_cents.to_string(),
+            tax_cents: s.tax_cents.to_string(),
+            rounding_adjustment_cents: s.rounding_adjustment_cents.to_string(),
+            total_cents: s.total_cents.to_string(),
+            prepaid_credits_applied_cents: s.prepaid_credits_applied_cents.to_string(),
+            amount_due_cents: s.amount_due_cents.to_string(),
+        }
+    }
+}
+#[derive(Debug, Serialize, ToSchema)]
 pub struct UsageInvoiceResponse {
+    pub sgd_equivalent: Option<SgdInvoiceEquivalentResponse>,
     pub id: String,
     pub number: String,
     pub issuing_date: String,
@@ -1434,6 +1604,26 @@ pub async fn list_invoices(
         .ok_or_else(|| AppError::BillingNotConfigured("Lago client is not configured".into()))?;
     let result =
         crate::services::billing::bill::past(lago.as_ref(), &wallet, page, per_page).await?;
+    let mut summaries = std::collections::HashMap::new();
+    for invoice in &result.invoices {
+        match crate::services::billing::invoice_fx::snapshot(
+            &state.db,
+            &owner.owner_id,
+            invoice,
+            &state.config,
+        )
+        .await
+        {
+            Ok(Some(snapshot)) => {
+                summaries.insert(invoice.id.clone(), snapshot.current.sgd);
+            }
+            Ok(None) => {}
+            Err(AppError::BillingProviderUnavailable(_) | AppError::ValidationError(_)) => {
+                tracing::warn!(invoice_id=%invoice.id,"Invoice SGD summary unavailable; retaining original amounts");
+            }
+            Err(error) => return Err(error),
+        }
+    }
     Ok(Json(UsageInvoicesResponse {
         owner_id: owner.owner_id,
         page,
@@ -1443,6 +1633,7 @@ pub async fn list_invoices(
             .invoices
             .into_iter()
             .map(|i| UsageInvoiceResponse {
+                sgd_equivalent: summaries.remove(&i.id).map(Into::into),
                 id: i.id,
                 number: i.number,
                 issuing_date: i.issuing_date,
@@ -2209,4 +2400,79 @@ mod tests {
 tokio::task_local! {
     pub(crate) static TEST_USAGE_SNAPSHOT_EXPIRED: bool;
     pub(crate) static TEST_USAGE_READ_PAUSE: std::cell::RefCell<Option<(std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>)>>;
+}
+
+#[utoipa::path(get,path="/api/v1/billing/invoices/{invoice_id}/pdf",tag="Billing",params(("invoice_id"=String,Path),("owner_id"=Option<String>,Query)),responses((status=200,description="Invoice PDF with eligible SGD summary",content_type="application/pdf"),(status=503,description="invoice_pdf_unavailable (11310): retry or explicitly download original without SGD summary",body=crate::errors::ErrorResponse)),security(("bearer_auth"=[])))]
+pub async fn invoice_pdf(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(invoice_id): Path<String>,
+    Query(query): Query<BillQuery>,
+) -> AppResult<axum::response::Response> {
+    use crate::services::billing::invoice_pdf::provider_error;
+    use axum::response::IntoResponse;
+    let actor = auth.user_id.to_string();
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, query.owner_id.as_deref())
+        .await?;
+    ensure_billing_rollout(&state, &owner.owner_id, &actor).await?;
+    let lago = state
+        .billing
+        .lago_client()
+        .ok_or_else(|| AppError::BillingNotConfigured("Lago unavailable".into()))?;
+    let raw = lago
+        .invoice_detail(&invoice_id)
+        .await
+        .map_err(provider_error)?
+        .filter(|i| {
+            i.pointer("/customer/external_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(owner.owner_id.as_str())
+                && i["lago_id"].as_str() == Some(invoice_id.as_str())
+        })
+        .ok_or_else(|| AppError::NotFound("Invoice not found".into()))?;
+    let projected = crate::services::billing::bill::project_invoices(
+        &serde_json::json!({"invoices":[raw],"meta":{"total_count":1}}),
+        &owner.owner_id,
+    )
+    .map_err(provider_error)?;
+    let snapshot = if let Some(invoice) = projected.invoices.first() {
+        crate::services::billing::invoice_fx::snapshot(
+            &state.db,
+            &owner.owner_id,
+            invoice,
+            &state.config,
+        )
+        .await
+        .map_err(provider_error)?
+    } else {
+        None
+    };
+    let url = lago
+        .invoice_download_url(&invoice_id)
+        .await
+        .map_err(provider_error)?
+        .ok_or(AppError::InvoicePdfUnavailable)?;
+    let bytes = crate::services::billing::invoice_pdf::fetch(&url, &state.config).await?;
+    let bytes = if let Some(snapshot) = snapshot {
+        crate::services::billing::invoice_pdf::render(bytes, snapshot).await?
+    } else {
+        bytes
+    };
+    let mut response = bytes.into_response();
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/pdf"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        axum::http::HeaderValue::from_static("attachment; filename=invoice.pdf"),
+    );
+    Ok(response)
 }

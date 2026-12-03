@@ -1262,6 +1262,8 @@ async fn post_turn_result_meta_reply_keeps_grant_and_claims_destination_once() {
         // the running-turn writer. Signed admission is covered by the Meta
         // integration fixtures.
         start.channel_context = Some(ChannelTurnContext {
+            source_message: None,
+            source_attachment_ids: Vec::new(),
             channel_guest: None,
             meta_grant: Some(grant.clone()),
             text_completeness: None,

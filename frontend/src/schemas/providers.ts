@@ -51,7 +51,10 @@ export const telegramLoginDataSchema = z.object({
   first_name: z.string().trim().min(1, "First name is required"),
   last_name: optionalTelegramString.optional(),
   username: optionalTelegramString.optional(),
-  photo_url: z.string().refine(isValidHttpUrl, "Photo URL must be a valid URL").optional(),
+  photo_url: z
+    .string()
+    .refine(isValidHttpUrl, "Photo URL must be a valid URL")
+    .optional(),
   auth_date: z.coerce.number().int().positive(),
   hash: z
     .string()
@@ -83,7 +86,10 @@ const baseProviderFields = {
       SLUG_PATTERN,
       "Slug must contain only lowercase letters, digits, and hyphens (no leading/trailing hyphens)",
     )
-    .refine((v) => !v.includes("--"), "Slug must not contain consecutive hyphens"),
+    .refine(
+      (v) => !v.includes("--"),
+      "Slug must not contain consecutive hyphens",
+    ),
   description: z
     .string()
     .max(500, "Description must be at most 500 characters")
@@ -95,7 +101,11 @@ const baseProviderFields = {
     .refine(isValidHttpUrl, "Must be a valid URL")
     .optional()
     .or(z.literal("")),
-  token_url: z.string().refine(isValidHttpUrl, "Must be a valid URL").optional().or(z.literal("")),
+  token_url: z
+    .string()
+    .refine(isValidHttpUrl, "Must be a valid URL")
+    .optional()
+    .or(z.literal("")),
   revocation_url: z
     .string()
     .refine(isValidHttpUrl, "Must be a valid URL")
@@ -139,14 +149,18 @@ const baseProviderFields = {
     .refine(isValidHttpUrl, "Must be a valid URL")
     .optional()
     .or(z.literal("")),
-  icon_url: z.string().refine(isValidHttpUrl, "Must be a valid URL").optional().or(z.literal("")),
+  icon_url: z
+    .string()
+    .refine(isValidHttpUrl, "Must be a valid URL")
+    .optional()
+    .or(z.literal("")),
   documentation_url: z
     .string()
     .refine(isValidHttpUrl, "Must be a valid URL")
     .optional()
     .or(z.literal("")),
   token_endpoint_auth_method: z
-    .enum(["client_secret_post", "client_secret_basic"])
+    .enum(["client_secret_post", "client_secret_basic", "none"])
     .optional(),
   extra_auth_params: z.record(z.string(), z.string()).optional(),
   device_code_format: z.enum(["rfc8628", "openai"]).optional(),
@@ -188,7 +202,7 @@ export const createProviderSchema = z
             path: ["client_id"],
           });
         }
-        if (!data.client_secret) {
+        if (!data.client_secret && data.token_endpoint_auth_method !== "none") {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
             message:
@@ -196,7 +210,10 @@ export const createProviderSchema = z
             path: ["client_secret"],
           });
         }
-      } else if (!!data.client_id !== !!data.client_secret) {
+      } else if (
+        data.token_endpoint_auth_method !== "none" &&
+        !!data.client_id !== !!data.client_secret
+      ) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message:
@@ -204,6 +221,19 @@ export const createProviderSchema = z
           path: [data.client_id ? "client_secret" : "client_id"],
         });
       }
+    }
+    if (
+      data.token_endpoint_auth_method === "none" &&
+      (data.provider_type !== "oauth2" ||
+        mode !== "admin" ||
+        !data.supports_pkce ||
+        !!data.client_secret?.trim())
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Public OAuth clients require PKCE and no client secret",
+        path: ["token_endpoint_auth_method"],
+      });
     }
     if (data.provider_type === "device_code") {
       if (!data.authorization_url) {
@@ -296,6 +326,19 @@ export const updateProviderSchema = z
   .superRefine((data, ctx) => {
     // Update requests omit blank URL fields to preserve the configured endpoints.
     // OAuth endpoint presence is required only by the create schema above.
+    if (
+      data.token_endpoint_auth_method === "none" &&
+      (data.provider_type !== "oauth2" ||
+        (data.credential_mode ?? "admin") !== "admin" ||
+        !data.supports_pkce ||
+        !!data.client_secret?.trim())
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Public OAuth clients require PKCE and no client secret",
+        path: ["token_endpoint_auth_method"],
+      });
+    }
     if (data.provider_type === "device_code") {
       if (!data.authorization_url) {
         ctx.addIssue({

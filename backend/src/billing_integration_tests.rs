@@ -1,5 +1,7 @@
+mod billing_profile_tests;
 mod bills;
 pub(crate) mod hold_release;
+mod invoice_fx_pdf_tests;
 mod operations;
 mod org_wallet;
 mod stripe_purchases;
@@ -210,6 +212,13 @@ const COVERAGE_CASES: &[CoverageCase] = &[
 
 #[derive(Default)]
 pub(crate) struct FakeLago {
+    profile_safe: Option<bool>,
+    pdf_test_url: Option<Option<String>>,
+    pdf_test_detail_failure: bool,
+    pdf_test_download_failure: bool,
+    profile_test_provider_balance: Option<i64>,
+    profile_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    profile_names: std::sync::Mutex<Vec<String>>,
     pub(crate) recorded_events: AtomicUsize,
     tax_rate: Option<String>,
     tax_unavailable: bool,
@@ -247,6 +256,27 @@ impl FakeLago {
 
 #[async_trait]
 impl LagoApi for FakeLago {
+    async fn sync_customer_profile(
+        &self,
+        _: &str,
+        input: &crate::services::billing::lago_client::LagoCustomerProfileSync,
+    ) -> AppResult<crate::services::billing::lago_client::LagoProfileSyncOutcome> {
+        self.profile_names.lock().unwrap().push(input.name.clone());
+        if let Some((entered, resume)) = &self.profile_gate {
+            entered.notify_one();
+            resume.notified().await;
+        }
+        self.profile_safe
+            .map(|safe| {
+                if safe {
+                    crate::services::billing::lago_client::LagoProfileSyncOutcome::Synced
+                } else {
+                    crate::services::billing::lago_client::LagoProfileSyncOutcome::HeldEuAutoTax
+                }
+            })
+            .ok_or_else(|| AppError::BillingProviderUnavailable("synthetic profile outage".into()))
+    }
+
     async fn record_external_credit_refund(
         &self,
         _wallet: &BillingWallet,
@@ -327,6 +357,20 @@ impl LagoApi for FakeLago {
             .clone()
             .unwrap_or(serde_json::json!({"invoices":[], "meta":{"total_count":0}})))
     }
+    async fn invoice_detail(&self, id: &str) -> AppResult<Option<serde_json::Value>> {
+        if self.pdf_test_detail_failure {
+            return Err(AppError::BillingProviderUnavailable(
+                "synthetic detail failure".into(),
+            ));
+        }
+        Ok(self
+            .invoice_data
+            .as_ref()
+            .and_then(|v| v.get("invoices"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|rows| rows.iter().find(|i| i["lago_id"].as_str() == Some(id)))
+            .cloned())
+    }
     async fn invoice_summary(
         &self,
         id: &str,
@@ -334,7 +378,15 @@ impl LagoApi for FakeLago {
         Ok(self.invoice.clone().filter(|i| i.lago_id == id))
     }
     async fn invoice_download_url(&self, _: &str) -> AppResult<Option<String>> {
-        Ok(Some("https://example.test/invoice.pdf".into()))
+        if self.pdf_test_download_failure {
+            return Err(AppError::BillingProviderUnavailable(
+                "synthetic download failure".into(),
+            ));
+        }
+        Ok(self
+            .pdf_test_url
+            .clone()
+            .unwrap_or_else(|| Some("https://example.test/invoice.pdf".into())))
     }
     async fn ensure_customer(&self, owner: &OwnerProvisionInput) -> AppResult<String> {
         Ok(owner.external_customer_id.clone())
@@ -404,6 +456,9 @@ impl LagoApi for FakeLago {
     }
 
     async fn wallet_balance(&self, _customer_id: &str) -> AppResult<i64> {
+        if let Some(balance) = self.profile_test_provider_balance {
+            return Ok(balance);
+        }
         if let Some(fixture) = &self.external_purchases {
             return Ok(fixture.balance());
         }

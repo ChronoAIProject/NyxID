@@ -136,6 +136,12 @@ pub struct AgentEvent {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChannelTurnContext {
+    /// Native identifiers captured from the exact verified inbound source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_message: Option<ChannelSourceMessage>,
+    /// Exact earlier-bound channel uploads; private input metadata, never rendered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_attachment_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_guest: Option<super::channel_guest_access::GuestTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,6 +165,22 @@ pub struct ChannelTurnContext {
     pub sender_kind: super::channel_thread::ThreadSenderKind,
     pub guest: bool,
     pub original_message: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChannelSourceMessage {
+    #[serde(default)]
+    pub platform_message_id: String,
+    #[serde(default)]
+    pub platform_chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_thread_id: Option<String>,
+}
+
+impl std::fmt::Debug for ChannelSourceMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChannelSourceMessage([REDACTED])")
+    }
 }
 
 impl std::fmt::Debug for AgentEvent {

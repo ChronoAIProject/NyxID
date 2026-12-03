@@ -126,6 +126,11 @@ mobile/credentials/play-service-account.json  Play Console → API access → se
 
 ## Build & deploy
 
+For GitHub Actions secrets with builds and signing on the dedicated Mac, see
+[Local release runner](docs/LOCAL_RELEASE_RUNNER.md). That manual workflow uses
+the durable local queue and an organisation runner group restricted to the
+selected release workflow on `dev`.
+
 | Command | What it does |
 | --- | --- |
 | `pnpm build:ios` / `pnpm build:android` | Build a release `.ipa` / `.aab` for the **prod** profile |
