@@ -195,3 +195,37 @@ providers refuse refresh before credential decryption or token-request construct
 application-key and subscription errors are not automatically relabeled as token
 expiry. No employer identity is inferred from an unverified JWT decode. Remote
 APEX revocation is unsupported and `revocation_supported=true` is rejected.
+
+## Full application live qualification
+
+`apex_full_app_live_http_journey` boots the existing test-only startup child,
+which calls the production `server_main` and constructs the full app state,
+startup services, router and middleware. An external Python/curl driver uses
+only loopback peers and a disposable Mongo replica-set database. The test runs
+in normal Unix backend CI, requires Python 3, curl and OpenSSL, and keeps the
+ordinary 8 MiB test stack; its separate debug server uses 16 MiB. It exercises
+real setup/login, Admin and Catalog Manager APIs, signing-key import, public
+JWKS, consent/PKCE, assertion verification, refresh and guarded proxy dispatch.
+Public PKCE `none` and confidential post/basic exchanges and refreshes share
+the same fake-peer journey. No government endpoints are contacted.
+
+The driver is `scripts/test-apex-live-e2e.py`. `--layer a --server PATH --cli PATH`
+qualifies the normal compiled server and CLI with HTTPS configuration, keyless
+bootstrap/import/enable, setup summaries and refused incomplete launches.
+`--layer b --test-server --server TEST_BINARY` qualifies the full test-build app
+against local HTTP OAuth/agency fixtures. The HTTP loopback exception is compiled
+only into tests; the normal executable retains HTTPS requirements. Supply
+`--root /tmp/nyxid-apex3169-e2e/RUN` and `--database-url` pointing to an owned
+`nyxt*` or `nyxid_apex3169_e2e*` database. Optional explicit API/internal/fake ports
+must be free. `--expected-commit` verifies the serving build stamp.
+
+Local backend test runs set `NYXID_APEX_E2E_CLI` to the real compiled CLI to add
+CLI subprocess checks. `NYXID_APEX_E2E_REPORT` retains the non-secret report at a
+chosen path. CI exercises the complete HTTP protocol journey without requiring
+a separately built CLI executable. The driver generates fresh 4096-bit RSA and
+P-256 keys in a mode-0700 directory, scans API/CLI/server/audit evidence for
+private canaries, stops its own server and fake peers and removes private key
+files. The Rust parent also checks actual raw audit rows. A standalone local
+run can supply `--mongo-container apex3169-mongo` for that raw audit check.
+Reports record commands, listeners, PIDs, status codes and teardown; label normal
+server, full-app test listener and smaller router/unit evidence separately.
