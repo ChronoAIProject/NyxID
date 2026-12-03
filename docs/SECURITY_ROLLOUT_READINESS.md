@@ -638,3 +638,20 @@ rewriting stored pins or launch history. Keep compatible readers and writers
 while skillset launch threads exist; disabling new starts does not make older
 whole-document writers safe for those threads. See the
 [skillset template contract](SKILL_TEMPLATES.md#skillset-templates).
+
+
+## Curated template catalog readers and writers
+
+`assistant:skill-template-catalog-v1` advertises DB-backed template lookup,
+curator revision fences, first-Start binding checks and anonymous reconciliation.
+Curator writes and publication call `require_serving`; unsupported live
+generations or absent activation return `security_readiness_unavailable` (503).
+Catalog reads do not activate readiness or publish entries.
+
+Deploy and drain older compiled-catalog API/workers before curator publication.
+New replicas initially have draft seeds and show an empty Learn; old replicas
+continue showing their compiled entries during the mixed fleet. Once readiness
+is active, a first-party human admin verifies, reviews and publishes the eligible
+DB entries. A loss of readiness refuses new curator writes without changing
+saved launch references or default skills. Keep compatible readers while DB
+catalog bindings are in use. See the [catalog rollout runbook](SKILL_TEMPLATES.md#rollout).

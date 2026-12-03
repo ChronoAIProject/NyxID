@@ -10533,6 +10533,32 @@ nor restarts the 24-hour bound. Follow the remote-cleanup operator procedure in
 [PERSONAL_ERASURE_INVENTORY.md](security/PERSONAL_ERASURE_INVENTORY.md) before
 submitting the retry, and poll status for verified progress.
 
+### Curated Learn templates
+
+The [curated catalog contract](SKILL_TEMPLATES.md#curated-catalog) defines
+bindings, source projection/review, eligibility, freshness, errors and rollout.
+Learn and landing use the same database-backed eligibility and source bindings;
+no bundled list is used on a database error.
+
+| Method and path | Boundary and result |
+| --- | --- |
+| `GET /api/v1/assistant/nyxagent/skill-templates` | First-party human, enabled engine; eligible cards, current locales and binding revision. |
+| `GET /api/v1/public/skill-templates` | Anonymous public card projection, IP-limited, configured-origin CORS, `Cache-Control: public, max-age=60`. |
+| `GET /api/v1/assistant/nyxagent/skill-templates/{slug}/overview` | First-party human, enabled engine; eligible source-bound overview and binding revision; optional `setup` readback or `conversation` frozen launch. |
+| `POST /api/v1/assistant/nyxagent/skill-templates/{slug}/start` | `{setup_id, observed_binding_revision}`; persisted-setup replay first, else an atomic listability/source/revision-fenced launch. |
+| `GET /api/v1/admin/assistant/skill-templates` | First-party human admin; live/staged rows, review and reconcile diagnostics. |
+| `GET /api/v1/admin/assistant/skill-templates/{slug}/source-preview` | First-party human admin; `kind`, `id`, literal `version`, source facts/versions and per-field review differences. |
+| `PUT /api/v1/admin/assistant/skill-templates/{slug}` | Revision-CAS draft/stage/retire, optional explicit review parts and instruction/member expectation guards. |
+| `POST /api/v1/admin/assistant/skill-templates/{slug}/publish` | Revision-CAS promotion after public verification, current human review, compatibility and active-origin checks. |
+| `POST /api/v1/admin/assistant/skill-templates/reconcile` | First-party human admin; one slug or all. |
+
+Catalog writes require serving readiness for `assistant:skill-template-catalog-v1`;
+admin request DTOs reject unknown fields and bodies above 64 KiB. API keys,
+service accounts, delegated/relay and OAuth-client tokens cannot curate or attest
+review. Public/person views exclude curator attribution, suitability notes,
+source origin and person-publisher identifiers/names. Metadata caching never
+supplies execution authority. Existing default/built-in skills remain separate.
+
 ### Assistant built-in skills
 
 Platform administrators manage the ordered public Ornn default skill set. These

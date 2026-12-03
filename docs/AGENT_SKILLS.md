@@ -79,6 +79,37 @@ Catalog availability and transport failures use `service_unavailable`,
 organization connections use `owner_connection_unavailable`.
 No package or message content is recorded.
 
+## Public template catalog reader
+
+The [curated Learn catalog](SKILL_TEMPLATES.md#curated-catalog) has one
+anonymous Ornn reader, separate from owner and bound execution readers. It uses
+the active HTTP `ornn-api` catalog origin through the hardened SSRF-validated
+client, with no redirects, credentials, identity assertions or cookies. The
+admin authorizes the NyxID catalog operation, never the upstream read. Every
+response remains within `MAX_ARCHIVE`; failures carry stable status/reason only.
+Raw JSON/error bodies, author fields and private/sharing metadata are never
+logged or forwarded. Deserialization and stored projections use field allowlists.
+
+The reader locally permits only GET on these exact shapes:
+
+- `/api/v1/skills/{uuid}?version=<literal>`;
+- `/api/v1/skills/{uuid}/closure?version=<literal>`;
+- `/api/v1/skills/{uuid}/versions`, with no query or only `page=<positive integer>`;
+- `/api/v1/skills/{uuid}/versions/{literal}/download`, without a query;
+- `/api/v1/skill-search`, with only the public-scope name-resolution query;
+- `/api/v1/skillsets/{uuid}?version=<literal>`;
+- `/api/v1/skillsets/{uuid}/versions`, with no query or only `page=<positive integer>`;
+- `/api/v1/skillsets/{uuid}/closure?version=<literal>`.
+
+Literal versions use the existing skill version validator; extra, duplicate or
+missing query fields are refused. Each skill dependency is read and checked as
+fully as its root: public visibility, identity/version echo, package hash and
+compatibility. Missing reads never establish public eligibility. Person-publisher
+identity/name/email is discarded. Reconcile outcomes and curator review are
+specified only in the catalog contract. This display-only anonymous lane grants
+no tool access and does not change `ornn_operation_allowed`, `OwnerReader` or
+runtime `BoundSkillReader` authority.
+
 ## Attached skillsets
 
 `AssistantAgent.skillsets` stores at most eight Ornn `SkillsetReference` entries,
