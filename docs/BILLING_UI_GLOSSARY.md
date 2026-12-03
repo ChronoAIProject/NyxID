@@ -353,8 +353,10 @@ Each selected metric/window shows independent frozen-period limits, consumed,
 effectively held and remaining units, plus reset/expiry. Patterned holds remain
 distinct from consumption; at most five allowances appear per group page.
 
-Wallet and benefit queries are scoped to the signed-in identity and selected
-billing owner and refresh every 30 seconds while the page is visible. Switching
+Queries are scoped to the signed-in identity and selected billing owner. Benefit
+and organization wallet reads refresh every 30 seconds while the page is visible.
+Personal readiness uses the bounded setup checks and ordinary focus/reconnect,
+manual and payment invalidations defined above. Switching
 between Personal and an administered organization resets the grant page and
 prevents the previous account's balances from carrying over. Incomplete reads show Unavailable, not a
 partial total. Failed refreshes label retained balances stale and expose Retry;

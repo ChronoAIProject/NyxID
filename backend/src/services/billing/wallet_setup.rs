@@ -29,7 +29,8 @@ use crate::{
 
 const LEASE: &str = "billing:personal-wallet-setup";
 const DISCOVERY_PAGE: i64 = 100;
-const ATTEMPT_BATCH: i64 = 5;
+const ATTEMPT_BATCH: usize = 5;
+const DUE_CANDIDATES: i64 = 100;
 const TICK_SECS: u64 = 5;
 
 /// All fields describe a read-only observation. Wallet projection stays in the
@@ -143,6 +144,26 @@ async fn record_in_session(db: &Database, owner: &str, tx: &mut ClientSession) -
     Ok(())
 }
 
+async fn queued(db: &Database, owner: &str) -> AppResult<bool> {
+    Ok(db
+        .collection::<Document>(SETUPS)
+        .find_one(doc! {"owner_id":owner})
+        .projection(doc! {"_id":1})
+        .await?
+        .is_some())
+}
+
+async fn enqueue_after_login(db: &Database, owner: &str) -> AppResult<()> {
+    if active_person(db, owner).await?
+        && feature_flag_service::billing_rollout_enabled(db, owner, owner).await?
+        && !queued(db, owner).await?
+        && provisioning::get_wallet(db, owner).await?.is_none()
+    {
+        enqueue(db, owner).await?;
+    }
+    Ok(())
+}
+
 async fn enqueue(db: &Database, owner: &str) -> AppResult<()> {
     transaction_service::run_db_only(db, &(db, owner), |tx, &(db, owner)| {
         Box::pin(async move {
@@ -155,6 +176,15 @@ async fn enqueue(db: &Database, owner: &str) -> AppResult<()> {
             else {
                 return Ok(());
             };
+            if db
+                .collection::<Document>(SETUPS)
+                .find_one(doc! {"owner_id":owner})
+                .session(&mut *tx)
+                .await?
+                .is_some()
+            {
+                return Ok(());
+            }
             if db
                 .collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME)
                 .find_one(doc! {"owner_id":owner})
@@ -175,7 +205,7 @@ async fn enqueue(db: &Database, owner: &str) -> AppResult<()> {
 pub(crate) async fn after_human_login(db: &Database, owner: &str) {
     match tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        Box::pin(enqueue(db, owner)),
+        Box::pin(enqueue_after_login(db, owner)),
     )
     .await
     {
@@ -191,13 +221,18 @@ fn retry_delay(attempts: i64) -> i64 {
     (5_i64 * (1_i64 << attempts.clamp(0, 6))).min(300)
 }
 
-fn continuing(running: &AtomicBool) -> bool {
-    running.load(Ordering::Acquire) && !shutdown::process().is_draining()
+fn continuing(running: &AtomicBool, shutdown: &shutdown::Runtime) -> bool {
+    running.load(Ordering::Acquire) && !shutdown.is_draining()
 }
 
 /// A bounded page advances durably only under the discovery lease. Incomplete
 /// pages may repeat after a crash; owner-unique obligations make that harmless.
-async fn discover(db: &Database, token: &LeaseToken, running: &AtomicBool) -> AppResult<()> {
+async fn discover(
+    db: &Database,
+    token: &LeaseToken,
+    running: &AtomicBool,
+    shutdown: &shutdown::Runtime,
+) -> AppResult<()> {
     let checkpoint = LeaseStore::load_checkpoint(db, token).await?;
     let after = checkpoint
         .as_ref()
@@ -215,7 +250,7 @@ async fn discover(db: &Database, token: &LeaseToken, running: &AtomicBool) -> Ap
         .await?;
     let mut failures = Failures::default();
     for person in &people {
-        if !continuing(running) {
+        if !continuing(running, shutdown) {
             return failures.finish(());
         }
         let owner = person
@@ -225,6 +260,7 @@ async fn discover(db: &Database, token: &LeaseToken, running: &AtomicBool) -> Ap
             .unit(async {
                 if feature_flag_service::billing_rollout_enabled(db, owner, owner).await?
                     && active_person(db, owner).await?
+                    && !queued(db, owner).await?
                     && provisioning::get_wallet(db, owner).await?.is_none()
                 {
                     enqueue(db, owner).await?;
@@ -233,7 +269,7 @@ async fn discover(db: &Database, token: &LeaseToken, running: &AtomicBool) -> Ap
             })
             .await;
     }
-    if continuing(running) {
+    if continuing(running, shutdown) {
         let next = if people.len() < DISCOVERY_PAGE as usize {
             ""
         } else {
@@ -252,19 +288,21 @@ async fn run_pass(
     billing: &BillingService,
     token: &LeaseToken,
     running: &AtomicBool,
+    shutdown: &shutdown::Runtime,
 ) -> AppResult<()> {
     let mut failures = Failures::default();
-    failures.unit(discover(db, token, running)).await;
+    failures.unit(discover(db, token, running, shutdown)).await;
     let due: Vec<BillingWalletSetup> = db
         .collection::<BillingWalletSetup>(SETUPS)
         .find(doc! {"next_attempt_at":{"$lte":bson::DateTime::now()}})
         .sort(doc! {"next_attempt_at":1,"_id":1})
-        .limit(ATTEMPT_BATCH)
+        .limit(DUE_CANDIDATES)
         .await?
         .try_collect()
         .await?;
+    let mut attempts = 0;
     for setup in due {
-        if !continuing(running) {
+        if !continuing(running, shutdown) || attempts >= ATTEMPT_BATCH {
             break;
         }
         failures.unit(async {
@@ -274,12 +312,15 @@ async fn run_pass(
                 return Ok(());
             }
             if !feature_flag_service::billing_rollout_enabled(db, &setup.owner_id, &setup.owner_id).await? {
-                rows.update_one(doc! {"_id":&setup.id}, doc! {"$set":{"next_attempt_at":bson::DateTime::from_chrono(Utc::now()+Duration::seconds(60))}}).await?;
+                // The durable user discoverer re-enrolls later enablement.
+                // Keep any uncertain provider receipt in its separate lease.
+                rows.delete_one(doc! {"_id":&setup.id}).await?;
                 return Ok(());
             }
             // Recheck accounting at the owner boundary. The provisioner also
             // fences admission; neither route may dispatch before cutover.
             if !exact_migration::ready(db).await? { return Ok(()); }
+            attempts += 1;
             match Box::pin(billing.ensure_wallet(&setup.owner_id)).await {
                 Ok(_) => { rows.delete_one(doc! {"_id":&setup.id}).await?; }
                 Err(error) => {
@@ -303,13 +344,20 @@ async fn run_pass(
 }
 
 pub(crate) async fn run_once(db: &Database, billing: &BillingService) -> AppResult<()> {
+    Box::pin(run_once_with_shutdown(db, billing, &shutdown::process())).await
+}
+
+pub(crate) async fn run_once_with_shutdown(
+    db: &Database,
+    billing: &BillingService,
+    shutdown: &shutdown::Runtime,
+) -> AppResult<()> {
     if !billing.billing_enabled()
         || !billing.lago_configured()
         || !exact_migration::ready(db).await?
     {
         return Ok(());
     }
-    let shutdown = shutdown::process();
     let Some(_work) = shutdown.background() else {
         return Ok(());
     };
@@ -319,7 +367,7 @@ pub(crate) async fn run_once(db: &Database, billing: &BillingService) -> AppResu
         return Ok(());
     };
     let running = AtomicBool::new(true);
-    let pass = Box::pin(run_pass(&db, billing, &token, &running));
+    let pass = Box::pin(run_pass(&db, billing, &token, &running, shutdown));
     tokio::pin!(pass);
     let outcome = {
         let renewed = runtime.run_while_renewed(&db, &token, &mut pass);

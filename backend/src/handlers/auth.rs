@@ -447,10 +447,6 @@ pub async fn register(
         None,
         None,
     );
-    if result.actually_created {
-        record_billing_wallet_setup_after_user_create(&state, &result.user_id).await;
-    }
-
     let message = "Registration processed. You can now sign in.".to_string();
 
     // Telemetry: user.signed_up. Pre-auth path, so surface comes from

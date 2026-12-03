@@ -1,5 +1,4 @@
 use chrono::Utc;
-use futures::TryStreamExt;
 use mongodb::bson::{self, doc};
 use sha2::Digest;
 use uuid::Uuid;
@@ -43,14 +42,6 @@ pub struct ProvisionedWallet {
 pub struct TopUpCheckout {
     pub session: BillingTopUpSession,
     pub reused: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BillingBackfillStats {
-    pub scanned: u64,
-    pub provisioned: u64,
-    pub existing: u64,
-    pub failed: u64,
 }
 
 pub async fn get_wallet(
@@ -555,34 +546,6 @@ pub async fn create_topup_checkout(
             Err(error)
         }
     }
-}
-
-pub async fn backfill_existing_owner_wallets(
-    db: &mongodb::Database,
-    lago: &dyn LagoApi,
-    options: WalletProvisioningOptions<'_>,
-) -> AppResult<BillingBackfillStats> {
-    let mut cursor = db
-        .collection::<User>(USERS)
-        .find(doc! { "is_active": true })
-        .await?;
-    let mut stats = BillingBackfillStats::default();
-    while let Some(user) = cursor.try_next().await? {
-        stats.scanned += 1;
-        match ensure_owner_wallet(db, lago, &user.id, options).await {
-            Ok(outcome) if outcome.created => stats.provisioned += 1,
-            Ok(_) => stats.existing += 1,
-            Err(error) => {
-                stats.failed += 1;
-                tracing::warn!(
-                    owner_id = %user.id,
-                    error = %error,
-                    "Billing wallet backfill failed for owner"
-                );
-            }
-        }
-    }
-    Ok(stats)
 }
 
 async fn owner_provision_input(

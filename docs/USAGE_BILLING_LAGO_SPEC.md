@@ -570,8 +570,10 @@ Lago via the §11 spike before freezing these signatures.
 including invited email/social signup. Provider calls stay outside that transaction;
 a Lago outage does not undo signup. Human login attempts a bounded durable enqueue.
 A server-only worker runs every five seconds under a renewable cluster lease, scans
-100 active-person IDs per durable keyset page (wrapping at the end), and processes
-up to five due setup rows. The durable account row is the recovery responsibility
+100 active-person IDs per durable keyset page (wrapping at the end), and scans up
+to 100 due candidates, admitting at most five real provisioning attempts per pass.
+Disabled/ineligible rows do not consume that attempt budget. The durable account
+row is the recovery responsibility
 for old users, missed hooks, interrupted login and billing enablement. Reads never
 create obligations. Discovery continues without an open client and is independent
 of `BILLING_RECONCILE_INTERVAL_SECS`.
@@ -579,8 +581,10 @@ of `BILLING_RECONCILE_INTERVAL_SECS`.
 Before an automatic attempt, the worker checks the live active Person, personal
 erasure fence, `BILLING_ENABLED`, provider configuration, personal billing rollout
 and exact-accounting cutover. Organizations and service accounts are not automatic
-targets. Disabled rollout waits 60 seconds; eligible failures retain safe categories
-and retry with exponential delay from 5 to 300 seconds. No arbitrary retry cutoff
+targets. Disabled-rollout rows leave the active due queue; provider coordination
+checkpoints remain intact. Discovery/login re-enrolls later enablement, and
+disabled logins skip enqueue transactions. Discovery skips already queued owners.
+Eligible failures retain safe categories and retry with exponential delay from 5 to 300 seconds. No arbitrary retry cutoff
 can discard an uncertain provider effect. Lease loss/drain stops at owner boundaries;
 the current ensure protocol keeps its financial lease and checkpoint safeguards.
 Setup metadata uses personal erasure admission and local cleanup and is excluded
@@ -640,7 +644,7 @@ in `error_key()` (oracle 11000-block is the template).
 BILLING_ENABLED=false                 # refuse to SERVE a billing-active request unless meter+ledger(+gate for charging) are wired
 LAGO_API_URL=                         # e.g. http://lago-api:3000
 LAGO_API_KEY=                         # bearer for NyxID->Lago; network-isolate Lago
-LAGO_PLAN_CODE=starter                # default owner subscription plan created during provisioning/backfill
+LAGO_PLAN_CODE=starter                # default owner subscription plan created during provisioning
 LAGO_WEBHOOK_SECRET=                  # verify subscription.updated / wallet webhooks
 BILLING_RECONCILE_INTERVAL_SECS=300   # reconcile + balance sync sweep (0 disables); bounds fail-open drift window
 BILLING_RATE_CACHE_TTL_SECS=900
@@ -682,8 +686,8 @@ unless the required modules are wired — fail-closed, not honor-system (Hard re
   Lago's OpenAPI: customer/subscription create conflict semantics, `events` batch support, wallet
   balance read, entitlements endpoint path, and the 422 error `code` sub-values.
 - Idempotent `ensure_customer`/`ensure_subscription` keyed by NyxID owner id (`external_customer_id`).
-- One-time, re-runnable backfill provisions a Lago customer + wallet per existing person/org owner,
-  behind `BILLING_ENABLED`.
+- Automatic existing-person recovery uses the bounded, gated lifecycle worker in §7.
+  Organizations retain explicit management; startup performs no synchronous wallet backfill.
 - Provisioning race (Lago reachable, customer not provisioned yet): gate **fails closed** except
   card-backed within cap.
 

@@ -6,6 +6,255 @@ use crate::services::{
     feature_flag_service as flags,
     social_auth_service::{self, SocialProfile, SocialProvider},
 };
+
+#[tokio::test]
+async fn wallet_setup_seventy_five_disabled_rows_do_not_spend_the_provider_attempt_batch() {
+    let db = connect_test_database("wallet_setup_fairness")
+        .await
+        .unwrap();
+    flags::set_platform_override(
+        &db,
+        flags::BILLING_FLAG_KEY,
+        &flags::FlagTarget::Global,
+        false,
+        "test",
+    )
+    .await
+    .unwrap();
+    let mut disabled = Vec::new();
+    for n in 0..75 {
+        let owner = format!("{n:08}-0000-4000-8000-000000000000");
+        db.collection::<User>(USERS)
+            .insert_one(test_user(&owner, UserType::Person))
+            .await
+            .unwrap();
+        let now = Utc::now();
+        db.collection::<BillingWalletSetup>(SETUPS)
+            .insert_one(BillingWalletSetup {
+                id: Uuid::new_v4().to_string(),
+                owner_id: owner.clone(),
+                attempts: 0,
+                failure: None,
+                next_attempt_at: now - Duration::hours(1),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        disabled.push(owner);
+    }
+    let receipt = doc! {"_id":format!("billing:provision:{}",disabled[0]),"record_kind":"checkpoint","checkpoint":{"wallet_dispatch_started":true,"fixture":"preserve"}};
+    db.collection::<Document>(crate::models::coordination::LEASE_COLLECTION_NAME)
+        .insert_one(&receipt)
+        .await
+        .unwrap();
+    let fresh = auth_service::register_user(
+        &db,
+        "fresh-fairness@example.test",
+        "test-password-3222",
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    flags::set_platform_override(
+        &db,
+        flags::BILLING_FLAG_KEY,
+        &flags::FlagTarget::User(fresh.user_id.clone()),
+        true,
+        "test",
+    )
+    .await
+    .unwrap();
+    wallet_setup::after_human_login(&db, &disabled[0]).await;
+    assert!(
+        db.collection::<Document>(crate::services::erasure_admission::COLLECTION)
+            .find_one(doc! {"_id":&disabled[0]})
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let lago = Arc::new(FakeLago::default());
+    let state = billing_route_state(db.clone(), lago.clone(), 0);
+    // ONE real pass must reach the fresh eligible signup after 75 older disabled rows.
+    wallet_setup::run_once(&db, &state.billing).await.unwrap();
+    assert!(
+        state
+            .billing
+            .get_wallet(&fresh.user_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(lago.wallet_creates.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        db.collection::<Document>(SETUPS)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.collection::<Document>(crate::models::coordination::LEASE_COLLECTION_NAME)
+            .find_one(doc! {"_id":receipt.get_str("_id").unwrap()})
+            .await
+            .unwrap(),
+        Some(receipt)
+    );
+    wallet_setup::after_human_login(&db, &disabled[0]).await;
+    assert_eq!(
+        db.collection::<Document>(SETUPS)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    flags::set_platform_override(
+        &db,
+        flags::BILLING_FLAG_KEY,
+        &flags::FlagTarget::User(disabled[1].clone()),
+        true,
+        "test",
+    )
+    .await
+    .unwrap();
+    wallet_setup::run_once(&db, &state.billing).await.unwrap();
+    assert!(
+        state
+            .billing
+            .get_wallet(&disabled[1])
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(lago.wallet_creates.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn wallet_setup_queued_discovery_and_login_preserve_owner_fence_and_backoff() {
+    let db = connect_test_database("wallet_setup_no_churn")
+        .await
+        .unwrap();
+    let fresh = auth_service::register_user(
+        &db,
+        "queued@example.test",
+        "test-password-3222",
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    db.collection::<Document>(SETUPS).update_one(doc! {"owner_id":&fresh.user_id},doc! {"$set":{"next_attempt_at":bson::DateTime::from_chrono(Utc::now()+Duration::hours(1))}}).await.unwrap();
+    let fences = db.collection::<Document>(crate::services::erasure_admission::COLLECTION);
+    let before = fences.find_one(doc! {"_id":&fresh.user_id}).await.unwrap();
+    let queued = db
+        .collection::<Document>(SETUPS)
+        .find_one(doc! {"owner_id":&fresh.user_id})
+        .await
+        .unwrap();
+    wallet_setup::after_human_login(&db, &fresh.user_id).await;
+    let lago = Arc::new(FakeLago::default());
+    let state = billing_route_state(db.clone(), lago.clone(), 0);
+    wallet_setup::run_once(&db, &state.billing).await.unwrap();
+    assert_eq!(
+        fences.find_one(doc! {"_id":&fresh.user_id}).await.unwrap(),
+        before
+    );
+    assert_eq!(
+        db.collection::<Document>(SETUPS)
+            .find_one(doc! {"owner_id":&fresh.user_id})
+            .await
+            .unwrap(),
+        queued
+    );
+    assert_eq!(lago.wallet_creates.load(Ordering::SeqCst), 0);
+}
+
+async fn wallet_setup_stops_at_owner_boundary(lose_lease: bool) {
+    let db = connect_test_database("wallet_setup_boundary")
+        .await
+        .unwrap();
+    insert_owner(&db).await;
+    insert_owner(&db).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let lago = Arc::new(FakeLago {
+        wallet_gate: Some((entered.clone(), resume.clone())),
+        ..FakeLago::default()
+    });
+    let state = billing_route_state(db.clone(), lago.clone(), 0);
+    let shutdown = crate::services::shutdown::Runtime::default();
+    let run_db = db.clone();
+    let billing = state.billing.clone();
+    let run_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move {
+        Box::pin(wallet_setup::run_once_with_shutdown(
+            &run_db,
+            &billing,
+            &run_shutdown,
+        ))
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    if lose_lease {
+        db.collection::<Document>(crate::models::coordination::LEASE_COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":"billing:personal-wallet-setup"},
+                doc! {"$set":{"lease_id":"successor"}},
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+    } else {
+        shutdown.begin_drain();
+    }
+    resume.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(lago.wallet_creates.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        db.collection::<Document>(BILLING_WALLET)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.collection::<Document>(SETUPS)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        1
+    );
+    if lose_lease {
+        assert_eq!(
+            db.collection::<Document>(crate::models::coordination::LEASE_COLLECTION_NAME)
+                .find_one(doc! {"_id":"billing:personal-wallet-setup"})
+                .await
+                .unwrap()
+                .unwrap()
+                .get_str("lease_id"),
+            Ok("successor")
+        );
+    }
+}
+
+#[tokio::test]
+async fn wallet_setup_lease_loss_finishes_current_owner_without_claiming_another() {
+    wallet_setup_stops_at_owner_boundary(true).await;
+}
+
+#[tokio::test]
+async fn wallet_setup_shutdown_finishes_current_owner_without_claiming_another() {
+    wallet_setup_stops_at_owner_boundary(false).await;
+}
 use mongodb::bson::Document;
 
 #[tokio::test]
