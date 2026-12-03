@@ -34,7 +34,10 @@ pub(crate) struct Classification {
 fn classified(label: &'static str) -> Classification {
     Classification {
         label,
-        eligible: matches!(label, "eligible_now" | "eligible_voice"),
+        eligible: matches!(
+            label,
+            "eligible_now" | "eligible_voice" | "owner_task_exited"
+        ),
     }
 }
 
@@ -92,11 +95,8 @@ fn classify_for(
     }
     if let Ok(owner) = row.get_document("forwarded_owner") {
         match owner.get_str("ingress").map_err(|_| unavailable())? {
-            "proxy" | "llm_gateway" | "llm_provider" => {}
-            "mcp" => return Ok(classified("excluded_mcp")),
-            "ssh_exec" => return Ok(classified("excluded_ssh_exec")),
-            "ssh_tunnel" => return Ok(classified("excluded_ssh_tunnel")),
-            "ssh_web_terminal" => return Ok(classified("excluded_ssh_web_terminal")),
+            "proxy" | "llm_gateway" | "llm_provider" | "mcp" | "ssh_exec" | "ssh_tunnel"
+            | "ssh_web_terminal" => {}
             "channel_inbound" => return Ok(classified("excluded_channel_inbound")),
             "channel_outbound" => return Ok(classified("excluded_channel_outbound")),
             _ => return Ok(classified("excluded_unknown_ingress")),
@@ -264,3 +264,29 @@ pub(crate) mod voice_tests;
 
 #[cfg(test)]
 mod voice_component_tests;
+
+/// A last request owner has durably recorded exit; final usage always wins over unknown usage.
+pub(crate) async fn end_exited_request(db: &mongodb::Database, request: &str) -> AppResult<()> {
+    if db
+        .collection::<Document>(METERS)
+        .find_one(doc! {
+            "billing_request_id": request, "usage_checkpoint.final_report": true,
+        })
+        .projection(doc! {"_id": 1})
+        .await?
+        .is_some()
+    {
+        super::usage_checkpoint::recover_request(db, request, None).await?;
+        return Ok(());
+    }
+    match terminal::publish_outcome(db, request).await? {
+        terminal::Outcome::Published(rows) => super::meter::settle_persisted(db, rows).await?,
+        terminal::Outcome::Deferred("has_final_checkpoint") => {
+            // A checkpoint can win after the first read and force the terminal
+            // transaction to retry. Promote that winner without the stale cutoff.
+            super::usage_checkpoint::recover_request(db, request, None).await?;
+        }
+        terminal::Outcome::Deferred(_) => {}
+    }
+    Ok(())
+}

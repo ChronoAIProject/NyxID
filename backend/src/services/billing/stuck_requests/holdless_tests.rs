@@ -472,10 +472,6 @@ async fn holdless_live_unknown_owners_and_all_protocol_siblings_stay_untouched()
         doc! {"metric":"sandbox_disk_gib_seconds"},
         doc! {"billing_request_id":"voice:session:0"},
         doc! {"billing_request_id":"adapter-call:call"},
-        doc! {"forwarded_owner.ingress":"mcp"},
-        doc! {"forwarded_owner.ingress":"ssh_exec"},
-        doc! {"forwarded_owner.ingress":"ssh_tunnel"},
-        doc! {"forwarded_owner.ingress":"ssh_web_terminal"},
         doc! {"forwarded_owner.ingress":"channel_inbound"},
         doc! {"forwarded_owner.ingress":"channel_outbound"},
         doc! {"forwarded_owner.ingress":"future"},
@@ -1149,4 +1145,21 @@ async fn holdless_ordinary_metering_still_has_no_retention_date() {
         0
     );
     f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn holdless_dead_mcp_and_ssh_owners_recover() {
+    for ingress in ["mcp", "ssh_exec", "ssh_tunnel", "ssh_web_terminal"] {
+        let f = Fixture::new().await;
+        open(&f, false).await;
+        dead(&f).await;
+        f.db.collection::<Document>(METERS)
+            .update_many(doc! {}, doc! {"$set": {"forwarded_owner.ingress": ingress}})
+            .await
+            .unwrap();
+        run(&f.db).await.unwrap();
+        assert!(f.row().await.released, "{ingress}");
+        assert_eq!(f.row().await.quantity, Some(0));
+        f.db.drop().await.unwrap();
+    }
 }
