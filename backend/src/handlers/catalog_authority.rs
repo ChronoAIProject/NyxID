@@ -232,7 +232,10 @@ pub async fn check_provider_update(
     provider: &ProviderConfig,
     body: &UpdateProviderRequest,
 ) -> AppResult<()> {
-    if body.apex_profile.is_some()
+    if body.client_assertion.is_some()
+        || body.client_signing_key_pem.is_some()
+        || body.expected_signing_kid.is_some()
+        || body.apex_profile.is_some()
         || body.apex_api_key.is_some()
         || body.rotate_apex_signing_key.is_some()
         || body.retire_apex_previous_keys.is_some()
@@ -374,6 +377,9 @@ struct ProviderUpdateFields {
 
 fn provider_update_fields(body: &UpdateProviderRequest) -> ProviderUpdateFields {
     let UpdateProviderRequest {
+        client_assertion,
+        client_signing_key_pem,
+        expected_signing_kid,
         apex_profile,
         apex_api_key,
         rotate_apex_signing_key,
@@ -409,6 +415,13 @@ fn provider_update_fields(body: &UpdateProviderRequest) -> ProviderUpdateFields 
         clear_client_credentials,
     } = body;
     let admin_only = [
+        client_assertion.as_ref().map(|_| "client_assertion"),
+        client_signing_key_pem
+            .as_ref()
+            .map(|_| "client_signing_key_pem"),
+        expected_signing_kid
+            .as_ref()
+            .map(|_| "expected_signing_kid"),
         apex_profile.as_ref().map(|_| "apex_profile"),
         apex_api_key.as_ref().map(|_| "apex_api_key"),
         rotate_apex_signing_key.map(|_| "rotate_apex_signing_key"),

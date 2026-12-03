@@ -5801,6 +5801,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     Some(&state.connection_expiry_notifier),
                     state.platform_user_rate_limit,
                 )
+                .with_pool()
                 .with_assistant_access(auth_user.org_agent_access.as_deref()),
             )
         })

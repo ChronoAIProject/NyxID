@@ -396,6 +396,7 @@ async fn get_active_telegram_widget_provider(
 }
 
 fn ensure_oauth_provider_configured(provider: &ProviderConfig) -> AppResult<()> {
+    super::apex_oauth_service::validate_method(provider)?;
     // URLs are always required regardless of credential mode
     if provider.authorization_url.is_none() || provider.token_url.is_none() {
         return Err(AppError::BadRequest(
@@ -985,10 +986,17 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
         connection_id,
     )
     .await?;
-    let default_scopes = google_product
-        .map(|product| product.default_scopes())
-        .or_else(|| provider.default_scopes.clone());
-    let mut scope_param = provider
+    let apex_resource =
+        super::apex_oauth_service::connection_resource(db, &provider, connection_id).await?;
+    let default_scopes = apex_resource
+        .as_ref()
+        .map(|r| r.default_scopes.clone())
+        .or_else(|| {
+            google_product
+                .map(|product| product.default_scopes())
+                .or_else(|| provider.default_scopes.clone())
+        });
+    let scope_param = provider
         .supports_oauth_scopes
         .then(|| resolve_scope_param(default_scopes.as_ref(), additional_scopes, scope_override))
         .flatten();
@@ -1050,14 +1058,6 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
 
     let mut apex_issuing_app =
         super::apex_oauth_service::issuing_app(&provider, &resolved.client_id)?;
-    let apex_resource =
-        super::apex_oauth_service::connection_resource(db, &provider, connection_id).await?;
-    if let Some(resource) = &apex_resource {
-        if scope_param.is_none() && scope_override.is_none() && !resource.default_scopes.is_empty()
-        {
-            scope_param = Some(resource.default_scopes.join(" "));
-        }
-    }
     super::apex_oauth_service::validate_scopes(apex_resource.as_ref(), scope_param.as_deref())?;
     if let (Some(app), Some(resource)) = (&mut apex_issuing_app, &apex_resource) {
         app.catalog_service_id = Some(resource.catalog_service_id.clone());
@@ -1100,7 +1100,7 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
     let launch_proof = Zeroizing::new(crate::crypto::token::generate_random_token());
     let mut oauth_state = OAuthState {
         apex_issuing_app,
-        apex_revision: provider.apex_profile.as_ref().map(|p| p.revision),
+        apex_revision: provider.client_assertion.as_ref().map(|c| c.revision),
         launch_proof_hash: Some(crate::crypto::token::hash_token(&launch_proof)),
         pending_callback: None,
         history_context: crate::services::service_history::context::current(),
@@ -3059,6 +3059,9 @@ async fn refresh_user_api_key_under_lease(
         .ok_or_else(|| AppError::Internal("Provider config not found for refresh".to_string()))?;
 
     if let Some(profile) = &provider.apex_profile {
+        if !provider.is_active {
+            return Err(super::apex_oauth_service::reconnect());
+        }
         super::apex_oauth_service::validate_token(db, Some(encryption_keys), &provider, api_key)
             .await?;
         super::apex_oauth_service::connection_resource(
@@ -3266,13 +3269,14 @@ async fn refresh_user_api_key_under_lease(
     )
     .await?;
     super::apex_oauth_service::validate_scopes(apex_resource.as_ref(), new_scope)?;
-    if let Some(profile) = &provider.apex_profile {
+    if provider.apex_profile.is_some() {
         if expires_in.is_none_or(|s| s <= 0 || s > 86400) {
             return Err(super::apex_oauth_service::reconnect());
         }
         let live = super::provider_service::get_provider(db, &provider.id).await?;
         if !live.is_active
-            || live.apex_profile.as_ref().map(|p| p.revision) != Some(profile.revision)
+            || super::apex_oauth_service::revision(&live)
+                != super::apex_oauth_service::revision(&provider)
         {
             return Err(super::apex_oauth_service::reconnect());
         }
@@ -3318,7 +3322,7 @@ async fn refresh_user_api_key_under_lease(
     {
         let mut app = app.clone();
         app.configuration_revision = provider
-            .apex_profile
+            .client_assertion
             .as_ref()
             .ok_or_else(super::apex_oauth_service::reconnect)?
             .revision;
@@ -4050,7 +4054,8 @@ mod tests {
     fn make_provider(provider_type: &str) -> ProviderConfig {
         ProviderConfig {
             apex_profile: None,
-            apex_signing_key_encrypted: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
             apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "provider-1".to_string(),
@@ -6140,7 +6145,8 @@ mod tests {
         };
         ProviderConfig {
             apex_profile: None,
-            apex_signing_key_encrypted: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
             apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: id.to_string(),

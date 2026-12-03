@@ -697,7 +697,11 @@ pub mod channel_meta_management_service;
 pub mod zoho_lark_transfer;
 
 pub(crate) mod apex_oauth_service;
+pub(crate) mod client_assertion_service;
 pub(crate) mod oauth_client_auth;
 
 #[cfg(test)]
 mod apex_connector_integration_tests;
+
+#[cfg(test)]
+mod apex_connector_c2_tests;

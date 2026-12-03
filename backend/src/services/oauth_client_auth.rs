@@ -6,6 +6,12 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuthPurpose {
+    Token,
+    Revocation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientAuthMethod {
     SecretPost,
     SecretBasic,
@@ -37,30 +43,21 @@ impl ClientAuthMethod {
                 }
             }
             Self::PrivateKeyJwt => {
-                super::apex_oauth_service::validate_method(provider)?;
-                if !super::user_credentials_service::provider_has_admin_oauth_credentials(provider)
-                {
-                    return Err(super::apex_oauth_service::reconnect());
-                }
-                if creds.app_source != super::oauth_app_source::OAuthAppSource::Platform {
-                    return Err(super::apex_oauth_service::reconnect());
-                }
-                let profile = provider
-                    .apex_profile
-                    .as_ref()
-                    .ok_or_else(super::apex_oauth_service::reconnect)?;
-                let pem = creds
-                    .signing_key
-                    .as_ref()
-                    .ok_or_else(super::apex_oauth_service::reconnect)?;
+                let config = provider.client_assertion.as_ref().ok_or_else(|| {
+                    AppError::ValidationError("Client assertion is not configured".into())
+                })?;
+                super::client_assertion_service::validate(config)?;
+                let pem = creds.signing_key.as_ref().ok_or_else(|| {
+                    AppError::CredentialUnavailable("Client signing identity is unavailable".into())
+                })?;
                 let now = chrono::Utc::now().timestamp();
                 let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
-                header.kid = Some(profile.signing_kid.clone());
-                let claims = serde_json::json!({"iss":creds.client_id.as_str(),"sub":creds.client_id.as_str(),"aud":profile.assertion_audience.as_deref().ok_or_else(super::apex_oauth_service::reconnect)?,"iat":now,"exp":now + profile.assertion_lifetime_secs,"jti":uuid::Uuid::new_v4().to_string()});
+                header.kid = Some(config.signing_kid.clone());
+                let claims = serde_json::json!({"iss":creds.client_id.as_str(),"sub":creds.client_id.as_str(),"aud":config.audience.as_deref().ok_or_else(|| AppError::CredentialUnavailable("Client signing identity is unavailable".into()))?,"iat":now,"exp":now + config.lifetime_secs,"jti":uuid::Uuid::new_v4().to_string()});
                 let key = jsonwebtoken::EncodingKey::from_ec_pem(pem.as_bytes())
-                    .map_err(|_| AppError::Internal("APEX signing key is unavailable".into()))?;
+                    .map_err(|_| AppError::Internal("Client signing key is unavailable".into()))?;
                 let assertion = jsonwebtoken::encode(&header, &claims, &key).map_err(|_| {
-                    AppError::Internal("APEX client assertion could not be signed".into())
+                    AppError::Internal("Client assertion could not be signed".into())
                 })?;
                 params.push(("client_id".into(), creds.client_id.to_string()));
                 params.push((
@@ -77,13 +74,20 @@ impl ClientAuthMethod {
         provider: &ProviderConfig,
         creds: &ResolvedOAuthCredentials,
         request: reqwest::RequestBuilder,
+        purpose: AuthPurpose,
     ) -> AppResult<reqwest::RequestBuilder> {
         if self == Self::SecretBasic {
-            let (username, password) = oauth_flow::token_basic_auth_credentials(
-                provider,
-                &creds.client_id,
-                creds.client_secret.as_ref().map(|s| s.as_str()),
-            )?;
+            let (username, password) = match purpose {
+                AuthPurpose::Token => oauth_flow::token_basic_auth_credentials(
+                    provider,
+                    &creds.client_id,
+                    creds.client_secret.as_ref().map(|s| s.as_str()),
+                )?,
+                AuthPurpose::Revocation => (
+                    creds.client_id.as_str(),
+                    creds.client_secret.as_ref().map(|s| s.as_str()),
+                ),
+            };
             Ok(request.basic_auth(username, password))
         } else {
             Ok(request)
@@ -97,6 +101,15 @@ pub(crate) fn token_request(
     url: &str,
     params: &[(String, String)],
 ) -> AppResult<reqwest::RequestBuilder> {
+    // Protocol eligibility is separate from the reusable ES256 signer.
+    super::apex_oauth_service::validate_method(provider)?;
+    if provider.apex_profile.is_some()
+        && (!provider.is_active || !super::client_assertion_service::https_url(url))
+    {
+        return Err(AppError::CredentialUnavailable(
+            "OAuth application is unavailable".into(),
+        ));
+    }
     let method = ClientAuthMethod::parse(&provider.token_endpoint_auth_method)?;
     let mut params = zeroize::Zeroizing::new(params.to_vec());
     method.append(provider, creds, &mut params)?;
@@ -104,6 +117,7 @@ pub(crate) fn token_request(
         provider,
         creds,
         oauth_flow::token_request(provider, url, &params)?,
+        AuthPurpose::Token,
     )
 }
 
@@ -111,6 +125,79 @@ pub(crate) fn token_request(
 mod tests {
     use super::*;
     use mongodb::bson::{self, doc};
+    #[test]
+    fn reusable_es256_signer_uses_generic_settings_and_contract_gate_stays_closed() {
+        use p256::pkcs8::{EncodePrivateKey, LineEnding};
+        let key = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let jwk = super::super::client_assertion_service::public_jwk(&key);
+        let kid = jwk["kid"].as_str().unwrap();
+        let mut provider:ProviderConfig=bson::from_document(doc!{"_id":"fixture","slug":"fixture","name":"Fixture","provider_type":"oauth2","is_active":true,"created_by":"fixture","created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}).unwrap();
+        provider.client_assertion = Some(
+            serde_json::from_value(
+                serde_json::json!({"audience":"https://fixture.example/token","signing_kid":kid}),
+            )
+            .unwrap(),
+        );
+        provider.token_endpoint_auth_method = "private_key_jwt".into();
+        let creds = ResolvedOAuthCredentials {
+            signing_key: Some(pem.to_string().into()),
+            app_source: super::super::oauth_app_source::OAuthAppSource::Platform,
+            client_id: "fixture-client".to_owned().into(),
+            client_secret: None,
+            credential_user_id: None,
+        };
+        let mut params = Vec::new();
+        ClientAuthMethod::PrivateKeyJwt
+            .append(&provider, &creds, &mut params)
+            .unwrap();
+        let assertion = params
+            .iter()
+            .find(|(name, _)| name == "client_assertion")
+            .unwrap()
+            .1
+            .as_str();
+        assert_eq!(
+            jsonwebtoken::decode_header(assertion)
+                .unwrap()
+                .kid
+                .as_deref(),
+            Some(kid)
+        );
+        let public: jsonwebtoken::jwk::Jwk = serde_json::from_value(jwk).unwrap();
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES256);
+        validation.set_audience(&["https://fixture.example/token"]);
+        validation.set_issuer(&["fixture-client"]);
+        let claims = jsonwebtoken::decode::<serde_json::Value>(
+            assertion,
+            &jsonwebtoken::DecodingKey::from_jwk(&public).unwrap(),
+            &validation,
+        )
+        .unwrap()
+        .claims;
+        assert_eq!(claims["sub"], "fixture-client");
+        assert_eq!(
+            claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+            120
+        );
+        assert_eq!(
+            uuid::Uuid::parse_str(claims["jti"].as_str().unwrap())
+                .unwrap()
+                .get_version_num(),
+            4
+        );
+        // No non-APEX contract has been enabled; normal execution refuses this config.
+        assert!(token_request(&provider, &creds, "https://fixture.example/token", &[]).is_err());
+        for value in [0, 301] {
+            provider.client_assertion.as_mut().unwrap().lifetime_secs = value;
+            assert!(
+                ClientAuthMethod::PrivateKeyJwt
+                    .append(&provider, &creds, &mut Vec::new())
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn existing_secret_auth_wire_shapes_and_unknown_method() {
         let mut provider:ProviderConfig=bson::from_document(doc!{"_id":"fixture","slug":"fixture","name":"Fixture","provider_type":"oauth2","is_active":true,"created_by":"fixture","created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}).unwrap();

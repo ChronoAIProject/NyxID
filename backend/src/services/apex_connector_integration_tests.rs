@@ -100,6 +100,7 @@ async fn exchange(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let jti = token.claims["jti"].as_str().unwrap();
+    assert_eq!(Uuid::parse_str(jti).unwrap().get_version_num(), 4);
     if !fake.assertion_jtis.lock().unwrap().insert(jti.to_owned()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -228,6 +229,7 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
         .route("/oauth/token", post(exchange))
         .route("/cpf/validate", get(agency))
         .route("/iras/validate", get(agency))
+        .route("/v1/validate", get(agency))
         .route("/submit", post(agency))
         .with_state(fake.clone());
     let upstream_task = tokio::spawn(async move {
@@ -240,10 +242,60 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
     let provider=api(&client,&base,&token,reqwest::Method::POST,"/api/v1/providers",json!({"name":"Fake APEX","slug":"fake-apex","provider_type":"oauth2","credential_mode":"user","authorization_url":format!("{origin}/oauth/authorize"),"token_url":format!("{origin}/oauth/token"),"supports_pkce":true,"default_scopes":[]})).await;
     let provider_id = provider["id"].as_str().unwrap();
     *fake.jwks.lock().unwrap() = format!("{base}/.well-known/apex/{provider_id}/jwks.json");
-    let bootstrap=api(&client,&base,&token,reqwest::Method::PUT,&format!("/api/v1/providers/{provider_id}"),json!({"credential_mode":"admin","token_endpoint_auth_method":"private_key_jwt","apex_profile":{"environment":"sandbox","resources":[]},"rotate_apex_signing_key":true})).await;
+    let jwks_url = fake.jwks.lock().unwrap().clone();
+    // Import the prepared identity on an existing generic disabled row, without replacing its UUID.
+    api(
+        &client,
+        &base,
+        &token,
+        reqwest::Method::PUT,
+        &format!("/api/v1/providers/{provider_id}"),
+        json!({"is_active":false}),
+    )
+    .await;
+    use p256::pkcs8::{EncodePrivateKey, LineEnding};
+    let imported_key = p256::SecretKey::random(&mut rand::rngs::OsRng);
+    let imported_pem = imported_key.to_pkcs8_pem(LineEnding::LF).unwrap();
+    let expected_kid = super::client_assertion_service::public_jwk(&imported_key)["kid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bootstrap=api(&client,&base,&token,reqwest::Method::PUT,&format!("/api/v1/providers/{provider_id}"),json!({"credential_mode":"admin","token_endpoint_auth_method":"private_key_jwt","apex_profile":{"environment":"sandbox","resources":[]},"client_signing_key_pem":imported_pem.as_str(),"expected_signing_kid":expected_kid})).await;
     assert!(!bootstrap["has_oauth_config"].as_bool().unwrap());
+    assert_eq!(bootstrap["apex_setup"]["jwks_published"], false);
+    assert_eq!(bootstrap["apex_setup"]["current_kid"], expected_kid);
+    assert!(
+        !serde_json::to_string(&bootstrap)
+            .unwrap()
+            .contains(imported_pem.lines().nth(1).unwrap())
+    );
+    assert_eq!(
+        client.get(&jwks_url).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let enabled = api(
+        &client,
+        &base,
+        &token,
+        reqwest::Method::PUT,
+        &format!("/api/v1/providers/{provider_id}"),
+        json!({"is_active":true}),
+    )
+    .await;
+    assert_eq!(enabled["apex_setup"]["jwks_published"], true);
+    assert_eq!(enabled["apex_setup"]["oauth_ready"], false);
+    let incomplete = client
+        .get(format!(
+            "{base}/api/v1/providers/{provider_id}/connect/oauth"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert!(!incomplete.status().is_success());
+    assert_eq!(fake.token_requests.load(Ordering::SeqCst), 0);
     let bootstrap_keys: Value = client
-        .get(fake.jwks.lock().unwrap().clone())
+        .get(&jwks_url)
         .send()
         .await
         .unwrap()
@@ -251,6 +303,8 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
         .await
         .unwrap();
     assert_eq!(bootstrap_keys["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(bootstrap_keys["keys"][0]["kid"], expected_kid);
+    assert!(bootstrap_keys["keys"][0].get("d").is_none());
     let mut catalogs = Vec::new();
     for (slug, name, path) in [
         ("fake-cpf", "CPF fake validation", "/cpf/validate"),
@@ -259,12 +313,12 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
         let service=api(&client,&base,&token,reqwest::Method::POST,"/api/v1/services",json!({"name":name,"slug":slug,"service_type":"http","base_url":origin,"auth_method":"bearer","auth_key_name":"Authorization","service_category":"connection","provider_config_id":provider_id,"proxy_operation_policy":{"rules":[{"method":"GET","path_template":path}]}})).await;
         catalogs.push(service["id"].as_str().unwrap().to_owned());
     }
-    let profile = json!({"environment":"sandbox","assertion_audience":"https://fake-apex.example/token","resource_origin":origin,"resources":[{"catalog_service_id":catalogs[0],"sandbox_get_paths":["/cpf/validate"],"allowed_scopes":["cpf.read"]},{"catalog_service_id":catalogs[1],"sandbox_get_paths":["/iras/validate"],"allowed_scopes":["iras.read"]}],"token_lifetime_secs":300,"assertion_lifetime_secs":120});
-    // Registration order: generate and publish JWKS BEFORE a client ID/API key exists.
-    let configured=api(&client,&base,&token,reqwest::Method::PUT,&format!("/api/v1/providers/{provider_id}"),json!({"credential_mode":"admin","token_endpoint_auth_method":"private_key_jwt","apex_profile":profile})).await;
+    let profile = json!({"environment":"sandbox","resource_origin":origin,"resources":[{"catalog_service_id":catalogs[0],"sandbox_get_paths":["/cpf/validate"],"default_scopes":["cpf.read"],"allowed_scopes":["cpf.read","cpf.extra"]},{"catalog_service_id":catalogs[1],"sandbox_get_paths":["/iras/validate"],"allowed_scopes":["iras.read"]}],"token_lifetime_secs":300});
+    // Registration order: import and publish JWKS BEFORE a client ID/API key exists.
+    let configured=api(&client,&base,&token,reqwest::Method::PUT,&format!("/api/v1/providers/{provider_id}"),json!({"credential_mode":"admin","token_endpoint_auth_method":"private_key_jwt","apex_profile":profile,"client_assertion":{"audience":"https://fake-apex.example/token"}})).await;
     assert!(!configured["has_oauth_config"].as_bool().unwrap());
     let published: Value = client
-        .get(fake.jwks.lock().unwrap().clone())
+        .get(&jwks_url)
         .send()
         .await
         .unwrap()
@@ -273,7 +327,7 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
         .unwrap();
     assert_eq!(published["keys"].as_array().unwrap().len(), 1);
     assert!(published["keys"][0].get("d").is_none());
-    api(
+    let ready = api(
         &client,
         &base,
         &token,
@@ -282,6 +336,11 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
         json!({"client_id":"fake-apex-client","apex_api_key":"fake-apex-application-key"}),
     )
     .await;
+    assert_eq!(ready["apex_setup"]["oauth_ready"], true);
+    assert_eq!(ready["apex_setup"]["client_id_present"], true);
+    assert_eq!(ready["apex_setup"]["app_api_key_present"], true);
+    assert_eq!(ready["apex_setup"]["resource_count"], 2);
+    assert_eq!(ready["apex_setup"]["sandbox_get_count"], 2);
     let encrypted_provider = db
         .collection::<ProviderConfig>(PROVIDERS)
         .find_one(doc! {"_id":provider_id})
@@ -297,7 +356,7 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
     assert_eq!(
         encrypted_provider
             .secret_context_versions
-            .get("apex_signing_key_encrypted"),
+            .get("client_signing_key_encrypted"),
         Some(&3)
     );
     let mut transplant = encrypted_provider.clone();
@@ -374,6 +433,8 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
         .await
         .unwrap();
     for forbidden in [
+        json!({"client_assertion":{"audience":"https://fake-apex.example/token"}}),
+        json!({"client_signing_key_pem":imported_pem.as_str(),"expected_signing_kid":expected_kid}),
         json!({"apex_profile":profile}),
         json!({"apex_api_key":"fake-forbidden-manager-key"}),
         json!({"rotate_apex_signing_key":true}),
@@ -397,8 +458,8 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
         before_manager.apex_profile == after_manager.apex_profile
             && before_manager.client_id_encrypted == after_manager.client_id_encrypted
             && before_manager.apex_api_key_encrypted == after_manager.apex_api_key_encrypted
-            && before_manager.apex_signing_key_encrypted
-                == after_manager.apex_signing_key_encrypted,
+            && before_manager.client_signing_key_encrypted
+                == after_manager.client_signing_key_encrypted,
         "Manager refusals must preserve the managed application bundle"
     );
     let key = api(
@@ -412,7 +473,14 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
     .await;
     let key_id = key["api_key_id"].as_str().unwrap();
     let service_id = key["id"].as_str().unwrap();
-    let launch=client.get(format!("{base}/api/v1/providers/{provider_id}/connect/oauth?key_id={key_id}&scope_override=cpf.read")).bearer_auth(&token).send().await.unwrap();
+    let launch = client
+        .get(format!(
+            "{base}/api/v1/providers/{provider_id}/connect/oauth?key_id={key_id}"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
     assert!(launch.status().is_success(), "OAuth launch must succeed");
     let cookie = launch
         .headers()
@@ -426,6 +494,25 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
         .to_owned();
     let launch: Value = launch.json().await.unwrap();
     let auth_url = launch["authorization_url"].as_str().unwrap();
+    assert_eq!(
+        url::Url::parse(auth_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "scope")
+            .unwrap()
+            .1,
+        "cpf.read"
+    );
+    let catalog_view: Value = client
+        .get(format!("{base}/api/v1/catalog/fake-cpf"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalog_view["default_scopes"], json!(["cpf.read"]));
     let consent = client.get(auth_url).send().await.unwrap();
     let callback = consent.headers()["location"].to_str().unwrap().to_owned();
     // Cosmetic provider edits do not invalidate an auth-bundle revision.
@@ -703,7 +790,7 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
     assert!(response.status().is_success());
     assert_eq!(fake.agency_hits.load(Ordering::SeqCst), 2);
     let published: Value = client
-        .get(fake.jwks.lock().unwrap().clone())
+        .get(&jwks_url)
         .send()
         .await
         .unwrap()
@@ -733,7 +820,7 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
         &token,
         reqwest::Method::POST,
         "/api/v1/connect-links",
-        json!({"service_slug":"fake-cpf","label":"Fake employer two","scopes":["cpf.read"]}),
+        json!({"service_slug":"fake-cpf","label":"Fake employer two"}),
     )
     .await;
     let hosted_url = url::Url::parse(hosted["connect_url"].as_str().unwrap()).unwrap();
@@ -779,6 +866,15 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
         .unwrap()
         .to_owned();
     let hosted_body: Value = hosted_launch.json().await.unwrap();
+    assert_eq!(
+        url::Url::parse(hosted_body["authorization_url"].as_str().unwrap())
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "scope")
+            .unwrap()
+            .1,
+        "cpf.read"
+    );
     let authorize = client
         .get(hosted_body["authorization_url"].as_str().unwrap())
         .send()
@@ -1018,7 +1114,486 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
             .unwrap()
             .is_some()
     );
+    // Run the additional C2 cases in a separate boxed future; retain the CI stack bound.
+    Box::pin(c2_router_regressions(
+        &state,
+        &client,
+        &base,
+        &token,
+        &actor.to_string(),
+        provider_id,
+        key_id,
+        service_id,
+        &origin,
+        &fake,
+    ))
+    .await;
+    let audit_rows = db
+        .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME)
+        .find(doc! {})
+        .await
+        .unwrap();
+    use futures::TryStreamExt;
+    let audit_rows: Vec<bson::Document> = audit_rows.try_collect().await.unwrap();
+    assert!(!format!("{audit_rows:?}").contains(imported_pem.lines().nth(1).unwrap()));
     serving.abort();
     upstream_task.abort();
     crate::test_utils::drop_test_database(&db).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn c2_router_regressions(
+    state: &crate::AppState,
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    actor: &str,
+    provider_id: &str,
+    key_id: &str,
+    service_id: &str,
+    origin: &str,
+    fake: &Fake,
+) {
+    let db = &state.db;
+    let provider_path = format!("/api/v1/providers/{provider_id}");
+    let current = super::provider_service::get_provider(db, provider_id)
+        .await
+        .unwrap();
+    let mut profile = serde_json::to_value(current.apex_profile.unwrap()).unwrap();
+    profile["refresh_supported"] = json!(true);
+    api(
+        client,
+        base,
+        token,
+        reqwest::Method::PUT,
+        &provider_path,
+        json!({"client_id":"fake-apex-client","apex_profile":profile}),
+    )
+    .await;
+    // Reuse the first consent, whose client identity is unchanged, with no refresh token.
+    db.collection::<UserApiKey>(KEYS).update_one(doc!{"_id":key_id},doc!{"$set":{"status":"active","expires_at":bson::DateTime::from_chrono(chrono::Utc::now()+chrono::Duration::seconds(300))},"$unset":{"refresh_token_encrypted":""}}).await.unwrap();
+    let before_tokens = fake.token_requests.load(Ordering::SeqCst);
+    let before_hits = fake.agency_hits.load(Ordering::SeqCst);
+    let direct = format!("{base}/api/v1/proxy/s/fake-cpf/cpf/validate");
+    let response = client.get(&direct).bearer_auth(token).send().await.unwrap();
+    assert!(
+        response.status().is_success(),
+        "refresh opt-in without a refresh token keeps the unexpired bearer usable"
+    );
+    assert_eq!(fake.agency_hits.load(Ordering::SeqCst), before_hits + 1);
+    assert_eq!(fake.token_requests.load(Ordering::SeqCst), before_tokens);
+    db.collection::<UserApiKey>(KEYS).update_one(doc!{"_id":key_id},doc!{"$set":{"expires_at":bson::DateTime::from_chrono(chrono::Utc::now()-chrono::Duration::seconds(1))}}).await.unwrap();
+    assert!(
+        !client
+            .get(&direct)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let expired = db
+        .collection::<UserApiKey>(KEYS)
+        .find_one(doc! {"_id":key_id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(expired.status, "expired");
+    assert_eq!(fake.agency_hits.load(Ordering::SeqCst), before_hits + 1);
+    assert_eq!(fake.token_requests.load(Ordering::SeqCst), before_tokens);
+    db.collection::<UserApiKey>(KEYS).update_one(doc!{"_id":key_id},doc!{"$set":{"status":"active","expires_at":bson::DateTime::from_chrono(chrono::Utc::now()+chrono::Duration::seconds(300))}}).await.unwrap();
+    // Resource defaults precede additive scopes and explicit replacement semantics.
+    for (suffix, expected) in [
+        ("", "cpf.read"),
+        ("&scope=cpf.extra", "cpf.read cpf.extra"),
+        ("&scope_override=cpf.extra", "cpf.extra"),
+    ] {
+        let launch = client
+            .get(format!(
+                "{base}/api/v1/providers/{provider_id}/connect/oauth?key_id={key_id}{suffix}"
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert!(launch.status().is_success());
+        let launch: Value = launch.json().await.unwrap();
+        assert_eq!(
+            url::Url::parse(launch["authorization_url"].as_str().unwrap())
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "scope")
+                .unwrap()
+                .1,
+            expected
+        );
+    }
+    assert!(!client.get(format!("{base}/api/v1/providers/{provider_id}/connect/oauth?key_id={key_id}&scope=iras.read")).bearer_auth(token).send().await.unwrap().status().is_success());
+    assert_eq!(fake.token_requests.load(Ordering::SeqCst), before_tokens);
+    // A due key with an actual stored refresh token must not decrypt or call a disabled provider.
+    let encrypted = super::credential_record_service::encrypt(
+        &state.encryption_keys,
+        KEYS,
+        key_id,
+        actor,
+        "refresh_token_encrypted",
+        b"fake-c2-refresh-token",
+    )
+    .await
+    .unwrap();
+    db.collection::<bson::Document>(KEYS).update_one(doc!{"_id":key_id},doc!{"$set":{"refresh_token_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:encrypted.clone()},"secret_context_versions.refresh_token_encrypted":3,"expires_at":bson::DateTime::from_chrono(chrono::Utc::now()+chrono::Duration::seconds(60))}}).await.unwrap();
+    api(
+        client,
+        base,
+        token,
+        reqwest::Method::PUT,
+        &provider_path,
+        json!({"is_active":false}),
+    )
+    .await;
+    let sweep = super::user_token_service::refresh_expiring_oauth_keys(
+        db,
+        &state.encryption_keys,
+        chrono::Duration::minutes(5),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(sweep.considered >= 1);
+    assert!(
+        !client
+            .get(&direct)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(fake.token_requests.load(Ordering::SeqCst), before_tokens);
+    assert_eq!(fake.agency_hits.load(Ordering::SeqCst), before_hits + 1);
+    let unchanged = db
+        .collection::<UserApiKey>(KEYS)
+        .find_one(doc! {"_id":key_id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        unchanged.refresh_token_encrypted.as_deref(),
+        Some(encrypted.as_slice())
+    );
+    api(
+        client,
+        base,
+        token,
+        reqwest::Method::PUT,
+        &provider_path,
+        json!({"is_active":true}),
+    )
+    .await;
+    // Even database-seeded plaintext endpoint corruption refuses launch and refresh before egress.
+    db.collection::<ProviderConfig>(PROVIDERS)
+        .update_one(
+            doc! {"_id":provider_id},
+            doc! {"$set":{"token_url":"http://fixture.example/plaintext"}},
+        )
+        .await
+        .unwrap();
+    assert!(
+        !client
+            .get(format!(
+                "{base}/api/v1/providers/{provider_id}/connect/oauth?key_id={key_id}"
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(matches!(
+        super::user_token_service::refresh_user_api_key_in_place(
+            db,
+            &state.encryption_keys,
+            &unchanged,
+            None
+        )
+        .await,
+        Err(crate::errors::AppError::ValidationError(_))
+    ));
+    assert_eq!(fake.token_requests.load(Ordering::SeqCst), before_tokens);
+    db.collection::<ProviderConfig>(PROVIDERS)
+        .update_one(
+            doc! {"_id":provider_id},
+            doc! {"$set":{"token_url":format!("{origin}/oauth/token")}},
+        )
+        .await
+        .unwrap();
+    db.collection::<bson::Document>(KEYS).update_one(doc!{"_id":key_id},doc!{"$unset":{"refresh_token_encrypted":"","secret_context_versions.refresh_token_encrypted":""}}).await.unwrap();
+    // Standard catalog base path: policy is relative; the APEX contract is the full wire path.
+    let service = db
+        .collection::<UserService>(SERVICES)
+        .find_one(doc! {"_id":service_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let catalog_id = service.catalog_service_id.as_deref().unwrap();
+    let catalogs =
+        db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME);
+    let endpoints = db.collection::<bson::Document>(crate::models::user_endpoint::COLLECTION_NAME);
+    let base_url = format!("{origin}/v1");
+    catalogs.update_one(doc!{"_id":catalog_id},doc!{"$set":{"base_url":&base_url,"proxy_operation_policy":{"rules":[{"method":"GET","path_template":"/validate"}]}}}).await.unwrap();
+    endpoints
+        .update_one(
+            doc! {"_id":&service.endpoint_id},
+            doc! {"$set":{"url":&base_url}},
+        )
+        .await
+        .unwrap();
+    profile["resources"][0]["sandbox_get_paths"] = json!(["/v1/validate"]);
+    api(
+        client,
+        base,
+        token,
+        reqwest::Method::PUT,
+        &provider_path,
+        json!({"apex_profile":profile}),
+    )
+    .await;
+    let prefixed = format!("{base}/api/v1/proxy/s/fake-cpf/validate");
+    assert!(
+        client
+            .get(&prefixed)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(fake.agency_hits.load(Ordering::SeqCst), before_hits + 2);
+    profile["resources"][0]["sandbox_get_paths"] = json!(["/validate"]);
+    api(
+        client,
+        base,
+        token,
+        reqwest::Method::PUT,
+        &provider_path,
+        json!({"apex_profile":profile}),
+    )
+    .await;
+    assert!(
+        !client
+            .get(&prefixed)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    profile["resources"][0]["sandbox_get_paths"] = json!(["/v1/validate"]);
+    api(
+        client,
+        base,
+        token,
+        reqwest::Method::PUT,
+        &provider_path,
+        json!({"apex_profile":profile}),
+    )
+    .await;
+    catalogs
+        .update_one(
+            doc! {"_id":catalog_id},
+            doc! {"$set":{"base_url":format!("{origin}/v10")}},
+        )
+        .await
+        .unwrap();
+    assert!(
+        !client
+            .get(&prefixed)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(fake.agency_hits.load(Ordering::SeqCst), before_hits + 2);
+    // Restore ordinary fixture routing and establish a second real consent for the pool refusal.
+    catalogs.update_one(doc!{"_id":catalog_id},doc!{"$set":{"base_url":origin,"proxy_operation_policy":{"rules":[{"method":"GET","path_template":"/cpf/validate"}]}}}).await.unwrap();
+    endpoints
+        .update_one(
+            doc! {"_id":&service.endpoint_id},
+            doc! {"$set":{"url":origin}},
+        )
+        .await
+        .unwrap();
+    profile["resources"][0]["sandbox_get_paths"] = json!(["/cpf/validate"]);
+    api(
+        client,
+        base,
+        token,
+        reqwest::Method::PUT,
+        &provider_path,
+        json!({"apex_profile":profile}),
+    )
+    .await;
+    let second = api(
+        client,
+        base,
+        token,
+        reqwest::Method::POST,
+        "/api/v1/keys",
+        json!({"service_slug":"fake-cpf","label":"Fake C2 pool member"}),
+    )
+    .await;
+    let second_id = second["id"].as_str().unwrap();
+    let second_key = second["api_key_id"].as_str().unwrap();
+    let launch = client
+        .get(format!(
+            "{base}/api/v1/providers/{provider_id}/connect/oauth?key_id={second_key}"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert!(launch.status().is_success());
+    let cookie = launch.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let launch: Value = launch.json().await.unwrap();
+    let consent = client
+        .get(launch["authorization_url"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        client
+            .get(consent.headers()["location"].to_str().unwrap())
+            .bearer_auth(token)
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_redirection()
+    );
+    let before_tokens = fake.token_requests.load(Ordering::SeqCst);
+    let member = |id: &str| serde_json::from_value(json!({"user_service_id":id})).unwrap();
+    let input = || super::service_pool_service::CreatePoolInput {
+        slug: "fake-c2-pool".into(),
+        name: "Fake C2 pool".into(),
+        description: None,
+        strategy: crate::models::service_pool::PoolStrategy::Priority,
+        tier_balance: Default::default(),
+        member_contract: Default::default(),
+        failover: Some(Default::default()),
+        members: vec![member(service_id), member(second_id)],
+        is_active: Some(true),
+    };
+    assert!(
+        super::service_pool_service::create_pool(db, actor, input())
+            .await
+            .is_err()
+    );
+    // A pool legitimately created before APEX activation is equally closed afterward.
+    let raw_provider = db
+        .collection::<bson::Document>(PROVIDERS)
+        .find_one(doc! {"_id":provider_id})
+        .await
+        .unwrap()
+        .unwrap();
+    db.collection::<bson::Document>(PROVIDERS)
+        .update_one(
+            doc! {"_id":provider_id},
+            doc! {"$unset":{"apex_profile":""}},
+        )
+        .await
+        .unwrap();
+    let key_rows = db.collection::<bson::Document>(KEYS);
+    let first_row = key_rows
+        .find_one(doc! {"_id":key_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let second_row = key_rows
+        .find_one(doc! {"_id":second_key})
+        .await
+        .unwrap()
+        .unwrap();
+    key_rows
+        .update_many(
+            doc! {"_id":{"$in":[key_id,second_key]}},
+            doc! {"$unset":{"oauth_app_observation":""}},
+        )
+        .await
+        .unwrap();
+    let pool = super::service_pool_service::create_pool(db, actor, input())
+        .await
+        .unwrap();
+    key_rows
+        .replace_one(doc! {"_id":key_id}, first_row)
+        .await
+        .unwrap();
+    key_rows
+        .replace_one(doc! {"_id":second_key}, second_row)
+        .await
+        .unwrap();
+    db.collection::<bson::Document>(PROVIDERS)
+        .replace_one(doc! {"_id":provider_id}, raw_provider)
+        .await
+        .unwrap();
+    assert!(
+        !client
+            .get(format!("{base}/api/v1/proxy/s/{}/cpf/validate", pool.slug))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    // Also cover the legacy round-robin resolver, with the same two active members.
+    db.collection::<bson::Document>(crate::models::service_pool::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&pool.id},
+            doc! {"$set":{"strategy":"round_robin"},"$unset":{"failover":""}},
+        )
+        .await
+        .unwrap();
+    assert!(
+        super::service_pool_service::resolve_member(db, actor, &pool.slug)
+            .await
+            .is_err()
+    );
+    assert!(
+        !client
+            .get(format!("{base}/api/v1/proxy/s/{}/cpf/validate", pool.slug))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(fake.token_requests.load(Ordering::SeqCst), before_tokens);
+    assert_eq!(fake.agency_hits.load(Ordering::SeqCst), before_hits + 2);
+    assert!(
+        client
+            .get(&direct)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(fake.agency_hits.load(Ordering::SeqCst), before_hits + 3);
+    assert_eq!(fake.token_requests.load(Ordering::SeqCst), before_tokens);
 }

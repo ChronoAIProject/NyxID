@@ -114,8 +114,6 @@ pub enum ApexEnvironment {
 pub struct ApexProfile {
     pub environment: ApexEnvironment,
     #[serde(default)]
-    pub assertion_audience: Option<String>,
-    #[serde(default)]
     pub resource_origin: Option<String>,
     pub resources: Vec<ApexResource>,
     #[serde(default)]
@@ -124,14 +122,32 @@ pub struct ApexProfile {
     pub refresh_supported: bool,
     #[serde(default)]
     pub revocation_supported: bool,
-    #[serde(default = "apex_assertion_lifetime")]
-    pub assertion_lifetime_secs: i64,
+}
+
+/// Reusable ES256 client authentication settings. Key metadata and revision are server-owned.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ClientAssertionConfig {
+    #[serde(default)]
+    pub audience: Option<String>,
+    #[serde(default = "client_assertion_lifetime")]
+    pub lifetime_secs: i64,
     #[serde(default)]
     pub revision: i64,
     #[serde(default)]
     pub public_jwks: Vec<serde_json::Value>,
     #[serde(default)]
     pub signing_kid: String,
+}
+impl Default for ClientAssertionConfig {
+    fn default() -> Self {
+        Self {
+            audience: None,
+            lifetime_secs: 120,
+            revision: 0,
+            public_jwks: Vec::new(),
+            signing_kid: String::new(),
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ApexResource {
@@ -141,7 +157,7 @@ pub struct ApexResource {
     pub sandbox_get_paths: Vec<String>,
     pub allowed_scopes: Vec<String>,
 }
-fn apex_assertion_lifetime() -> i64 {
+fn client_assertion_lifetime() -> i64 {
     120
 }
 
@@ -149,8 +165,10 @@ fn apex_assertion_lifetime() -> i64 {
 pub struct ProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apex_profile: Option<ApexProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_assertion: Option<ClientAssertionConfig>,
     #[serde(default, with = "crate::models::bson_bytes::optional")]
-    pub apex_signing_key_encrypted: Option<Vec<u8>>,
+    pub client_signing_key_encrypted: Option<Vec<u8>>,
     #[serde(default, with = "crate::models::bson_bytes::optional")]
     pub apex_api_key_encrypted: Option<Vec<u8>>,
     /// Explicit field storage dispatch. Missing entries use the documented
@@ -295,7 +313,8 @@ mod tests {
     fn bson_roundtrip_oauth2() {
         let config = ProviderConfig {
             apex_profile: None,
-            apex_signing_key_encrypted: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
             apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
@@ -358,7 +377,8 @@ mod tests {
     fn bson_roundtrip_api_key() {
         let config = ProviderConfig {
             apex_profile: None,
-            apex_signing_key_encrypted: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
             apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),

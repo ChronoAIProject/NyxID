@@ -2146,6 +2146,7 @@ async fn lookup_service_pool_member(
 
 #[derive(Clone, Copy)]
 pub struct ProxyExecutionContext<'a> {
+    pool: bool,
     assistant_chat: Option<&'a super::assistant_acknowledgement_service::ChatAuthority>,
     shared_access: Option<&'a super::shared_agent_service::RequestAccess>,
     pub connection_expiry_notifier: Option<&'a ConnectionExpiryNotifier>,
@@ -2153,6 +2154,10 @@ pub struct ProxyExecutionContext<'a> {
 }
 
 impl<'a> ProxyExecutionContext<'a> {
+    pub(crate) fn with_pool(mut self) -> Self {
+        self.pool = true;
+        self
+    }
     pub fn with_assistant_chat(
         mut self,
         chat: Option<&'a super::assistant_acknowledgement_service::ChatAuthority>,
@@ -2172,6 +2177,7 @@ impl<'a> ProxyExecutionContext<'a> {
         platform_user_rate_limit: crate::mw::rate_limit::PlatformUserRateLimitPolicy,
     ) -> Self {
         Self {
+            pool: false,
             connection_expiry_notifier,
             platform_user_rate_limit,
             shared_access: None,
@@ -2182,6 +2188,7 @@ impl<'a> ProxyExecutionContext<'a> {
 
 #[derive(Clone, Copy)]
 struct ProxyCredentialResolution<'a> {
+    pool: bool,
     assistant_chat: Option<&'a super::assistant_acknowledgement_service::ChatAuthority>,
     shared_access: Option<&'a super::shared_agent_service::RequestAccess>,
     connection_expiry_notifier: Option<&'a ConnectionExpiryNotifier>,
@@ -2193,6 +2200,7 @@ struct ProxyCredentialResolution<'a> {
 impl<'a> ProxyCredentialResolution<'a> {
     fn materialize(context: ProxyExecutionContext<'a>) -> Self {
         Self {
+            pool: context.pool,
             shared_access: context.shared_access,
             assistant_chat: context.assistant_chat,
             connection_expiry_notifier: context.connection_expiry_notifier,
@@ -2204,6 +2212,7 @@ impl<'a> ProxyCredentialResolution<'a> {
 
     fn read_only_snapshot() -> Self {
         Self {
+            pool: false,
             shared_access: None,
             assistant_chat: None,
             connection_expiry_notifier: None,
@@ -3450,14 +3459,14 @@ async fn finish_resolution(
     let user_service_default_headers: Vec<DefaultRequestHeader> = Vec::new();
 
     let apex_catalog = if user_service.catalog_service_id.is_some() { Some(box_resolution_future(|| load_catalog_service_for_user_service(db,&user_service)).await?) } else { None };
-    if let Some(catalog)=&apex_catalog {
-        if let Some(provider_id)=&catalog.provider_config_id {
+    if let Some(catalog)=&apex_catalog
+        && let Some(provider_id)=&catalog.provider_config_id {
             let provider=super::provider_service::get_provider(db,provider_id).await?;
             if provider.apex_profile.is_some() {
+                if pool_selection.is_some() || credential_resolution.pool { return Err(super::apex_oauth_service::pool_refused()); }
                 super::apex_oauth_service::validate_catalog(&provider,catalog)?;
                 if user_service.node_id.is_some() || user_service.credential_binding.as_deref()==Some("platform") { return Err(super::apex_oauth_service::reconnect()); }
             }
-        }
     }
     if uses_catalog_platform_target(&user_service,
         catalog_proxy_authorization.platform_key_configured,
@@ -3650,12 +3659,14 @@ async fn finish_resolution(
             AppError::Internal("Data integrity error: API key not found".to_string())
         })?;
 
+    if pool_selection.is_some() || credential_resolution.pool {
+        box_resolution_future(|| super::apex_oauth_service::refuse_pool_service(db, &user_service)).await?;
+    }
     let apex_binding = if let Some(catalog)=&apex_catalog {
         box_resolution_future(|| super::apex_oauth_service::resource_binding(db, if materialize_credentials {encryption_keys} else {None}, &api_key,&user_service,catalog,&endpoint.url)).await?
     } else {
-        if let Some(provider_id)=&api_key.provider_config_id {
-            if super::provider_service::get_provider(db,provider_id).await?.apex_profile.is_some() {return Err(super::apex_oauth_service::reconnect());}
-        }
+        if let Some(provider_id)=&api_key.provider_config_id
+            && super::provider_service::get_provider(db,provider_id).await?.apex_profile.is_some() {return Err(super::apex_oauth_service::reconnect());}
         None
     };
     box_resolution_future(|| super::ifttt_oauth_service::validate_credential_route(
@@ -4235,44 +4246,33 @@ async fn maybe_refresh_provider_backed_api_key(
         };
     }
 
-    if api_key.credential_type == "oauth2" {
-        if let Some(id) = &api_key.provider_config_id {
-            if let Some(provider) = db
-                .collection::<ProviderConfig>(PROVIDER_CONFIGS)
-                .find_one(doc! {"_id":id})
-                .await?
-            {
-                if let Some(profile) = &provider.apex_profile {
-                    super::apex_oauth_service::validate_token(
-                        db,
-                        Some(encryption_keys),
-                        &provider,
-                        &api_key,
-                    )
-                    .await?;
-                    if !profile.refresh_supported {
-                        return Ok(api_key);
-                    }
-                    let needs_refresh = api_key.access_token_encrypted.is_none()
-                        || api_key.expires_at.is_none_or(|exp| {
-                            exp <= chrono::Utc::now() + chrono::Duration::minutes(5)
-                        });
-                    if needs_refresh {
-                        if api_key.refresh_token_encrypted.is_none() {
-                            return Err(super::apex_oauth_service::reconnect());
-                        }
-                        return user_token_service::refresh_user_api_key_in_place(
-                            db,
-                            encryption_keys,
-                            &api_key,
-                            connection_expiry_notifier,
-                        )
-                        .await;
-                    }
-                    return Ok(api_key);
-                }
-            }
+    if api_key.credential_type == "oauth2"
+        && let Some(id) = &api_key.provider_config_id
+        && let Some(provider) = db
+            .collection::<ProviderConfig>(PROVIDER_CONFIGS)
+            .find_one(doc! {"_id":id})
+            .await?
+        && let Some(profile) = &provider.apex_profile
+    {
+        super::apex_oauth_service::validate_token(db, Some(encryption_keys), &provider, &api_key)
+            .await?;
+        if !profile.refresh_supported || api_key.refresh_token_encrypted.is_none() {
+            return Ok(api_key);
         }
+        let needs_refresh = api_key.access_token_encrypted.is_none()
+            || api_key
+                .expires_at
+                .is_none_or(|exp| exp <= chrono::Utc::now() + chrono::Duration::minutes(5));
+        if needs_refresh {
+            return user_token_service::refresh_user_api_key_in_place(
+                db,
+                encryption_keys,
+                &api_key,
+                connection_expiry_notifier,
+            )
+            .await;
+        }
+        return Ok(api_key);
     }
     let needs_refresh = api_key.credential_type == "oauth2"
         && (api_key.access_token_encrypted.is_none()

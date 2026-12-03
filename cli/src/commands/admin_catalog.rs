@@ -31,8 +31,9 @@ const TEMPLATES: &[(&str, &str)] = &[
 
 /// Fields that would put an OAuth client secret into a file.
 const PROVIDER_SECRET_FIELDS: &[&str] = &[
+    "client_signing_key_pem",
     "apex_api_key",
-    "apex_signing_key_encrypted",
+    "client_signing_key_encrypted",
     "apex_api_key_encrypted",
     "client_id",
     "client_secret",
@@ -235,6 +236,10 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
         AdminProviderCommands::SetApex {
             provider,
             profile_file,
+            signing_key_file,
+            expected_kid,
+            assertion_audience,
+            assertion_lifetime_secs,
             client_id_env,
             api_key_env,
             rotate_signing_key,
@@ -255,7 +260,7 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
                     &profile,
                     &[
                         "apex_api_key",
-                        "apex_signing_key_encrypted",
+                        "client_signing_key_encrypted",
                         "apex_api_key_encrypted",
                         "client_secret",
                         "private_key",
@@ -267,6 +272,20 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
                 body["credential_mode"] = json!("admin");
                 body["supports_pkce"] = json!(true);
                 body["token_endpoint_auth_method"] = json!("private_key_jwt");
+            }
+            if assertion_audience.is_some() || assertion_lifetime_secs.is_some() {
+                body["client_assertion"] = json!({
+                    "audience": assertion_audience.or_else(|| current["client_assertion"]["audience"].as_str().map(str::to_owned)),
+                    "lifetime_secs": assertion_lifetime_secs.or_else(|| current["client_assertion"]["lifetime_secs"].as_i64()).unwrap_or(120)
+                });
+            }
+            if let Some(path) = signing_key_file {
+                let pem = read_signing_key(&path)?;
+                body["client_signing_key_pem"] = json!(pem.as_str());
+                body["expected_signing_kid"] =
+                    json!(expected_kid.ok_or_else(|| anyhow!("--expected-kid is required"))?);
+            } else if expected_kid.is_some() {
+                bail!("--expected-kid requires --signing-key-file");
             }
             if let Some(name) = client_id_env {
                 body["client_id"] = json!(env_secret(&name)?.as_str());
@@ -2369,6 +2388,20 @@ fn redirect_uri(auth: &AuthArgs) -> Result<String> {
     ))
 }
 
+/// Read at most 8 KiB directly into memory that clears on drop. No document/debug path.
+fn read_signing_key(path: &Path) -> Result<Zeroizing<String>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).context("Unable to open signing-key file")?;
+    let mut pem = Zeroizing::new(String::new());
+    file.take(8193)
+        .read_to_string(&mut pem)
+        .context("Unable to read signing-key PEM")?;
+    if pem.len() > 8192 {
+        bail!("Signing-key PEM exceeds 8 KiB");
+    }
+    Ok(pem)
+}
+
 fn print_provider(provider: &Value, auth: &AuthArgs) -> Result<()> {
     match auth.output {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(provider)?),
@@ -2408,8 +2441,8 @@ fn print_provider(provider: &Value, auth: &AuthArgs) -> Result<()> {
                 yes_no(provider["has_oauth_config"].as_bool())
             );
             eprintln!("Redirect URI:  {}", redirect_uri(auth)?);
-            if let Some(profile) = provider.get("apex_profile").filter(|p| !p.is_null()) {
-                eprintln!("APEX signing kid: {}", text(profile, "signing_kid"));
+            if let Some(setup) = provider.get("apex_setup").filter(|p| !p.is_null()) {
+                eprintln!("APEX setup: {}", serde_json::to_string_pretty(setup)?);
                 eprintln!(
                     "APEX JWKS: {}/.well-known/apex/{}/jwks.json",
                     auth.resolved_base_url()?.trim_end_matches('/'),
@@ -2417,7 +2450,7 @@ fn print_provider(provider: &Value, auth: &AuthArgs) -> Result<()> {
                 );
                 eprintln!(
                     "APEX public keys: {}",
-                    serde_json::to_string(&profile["public_jwks"])?
+                    serde_json::to_string(&provider["client_assertion"]["public_jwks"])?
                 );
             }
         }
@@ -2445,6 +2478,66 @@ mod tests {
     fn zoho(vars: &[&str]) -> Result<Manifest> {
         let vars: Vec<String> = vars.iter().map(|value| value.to_string()).collect();
         Manifest::from_document(template_document("zoho-mail")?, &vars, false)
+    }
+
+    #[tokio::test]
+    async fn set_apex_import_sends_generated_fake_key_and_expected_kid() {
+        use base64::Engine;
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        use p256::{
+            SecretKey,
+            pkcs8::{EncodePrivateKey, LineEnding},
+        };
+        use sha2::{Digest, Sha256};
+        let key = SecretKey::random(&mut rand::rngs::OsRng);
+        let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let point = key.public_key().to_encoded_point(false);
+        let encode = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let x = encode.encode(&point.as_bytes()[1..33]);
+        let y = encode.encode(&point.as_bytes()[33..65]);
+        let canonical = format!("{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{x}\",\"y\":\"{y}\"}}");
+        let kid = encode.encode(Sha256::digest(canonical.as_bytes()));
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("fake-key.pem");
+        std::fs::write(&key_file, pem.as_bytes()).unwrap();
+        let server = MockServer::start().await;
+        let id = "00000000-0000-4000-8000-000000003169";
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/providers/{id}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id":id,"slug":"fake-apex"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/api/v1/providers/{id}")))
+            .and(body_json(
+                json!({"client_signing_key_pem":pem.as_str(),"expected_signing_kid":kid}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id":id,"apex_setup":{"current_kid":kid}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        run_provider(AdminProviderCommands::SetApex {
+            provider: id.into(),
+            profile_file: None,
+            signing_key_file: Some(key_file.clone()),
+            expected_kid: Some(kid),
+            assertion_audience: None,
+            assertion_lifetime_secs: None,
+            client_id_env: None,
+            api_key_env: None,
+            rotate_signing_key: false,
+            retire_previous_keys: false,
+            auth: mock_auth(server.uri()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&key_file).unwrap(), pem.as_str());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

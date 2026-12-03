@@ -326,12 +326,16 @@ pub fn provider_has_admin_oauth_credentials(provider: &ProviderConfig) -> bool {
             Ok(super::oauth_client_auth::ClientAuthMethod::PrivateKeyJwt) => {
                 super::apex_oauth_service::validate_method(provider).is_ok()
                     && provider.client_id_encrypted.is_some()
-                    && provider.apex_signing_key_encrypted.is_some()
+                    && provider.client_signing_key_encrypted.is_some()
                     && provider.apex_api_key_encrypted.is_some()
+                    && provider
+                        .client_assertion
+                        .as_ref()
+                        .is_some_and(|c| c.audience.is_some() && !c.signing_kid.is_empty())
                     && provider
                         .apex_profile
                         .as_ref()
-                        .is_some_and(|p| p.assertion_audience.is_some() && !p.resources.is_empty())
+                        .is_some_and(|p| !p.resources.is_empty())
             }
             Ok(_) => {
                 provider.client_id_encrypted.is_some() && provider.client_secret_encrypted.is_some()
@@ -465,10 +469,10 @@ pub(crate) async fn decrypt_provider_credentials(
         None => None,
     };
 
-    let signing_key = match provider.apex_signing_key_encrypted.as_deref() {
+    let signing_key = match provider.client_signing_key_encrypted.as_deref() {
         Some(value) if provider.apex_profile.is_some() => Some(
             super::credential_record_service::CredentialRecord::provider(provider)
-                .text(encryption_keys, "apex_signing_key_encrypted", value)
+                .text(encryption_keys, "client_signing_key_encrypted", value)
                 .await?,
         ),
         _ => None,
@@ -805,7 +809,8 @@ mod tests {
         let now = Utc::now();
         crate::models::provider_config::ProviderConfig {
             apex_profile: None,
-            apex_signing_key_encrypted: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
             apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),

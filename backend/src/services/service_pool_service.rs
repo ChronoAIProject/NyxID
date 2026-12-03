@@ -213,6 +213,9 @@ async fn validate_members_owned_and_active(
                     "is_active": true,
                 })
                 .await?;
+        if let Some(service) = &service {
+            super::apex_oauth_service::refuse_pool_service(db, service).await?;
+        }
         if service.is_none() {
             return Err(AppError::ServicePoolMemberInvalid(format!(
                 "Pool member '{}' must be an active UserService owned by the same owner",
@@ -681,6 +684,7 @@ pub async fn resolve_member_with_access(
         {
             continue;
         }
+        super::apex_oauth_service::refuse_pool_service(db, &service).await?;
         viable_weights.push(member.weight.max(1));
         viable_members.push(member.clone());
         viable_services.push(service);
@@ -901,6 +905,7 @@ pub async fn plan_candidates_with_access(
         {
             continue;
         }
+        super::apex_oauth_service::refuse_pool_service(db, &service).await?;
         let resolution =
             match crate::services::proxy_service::read_proxy_authority_snapshot_with_access(
                 db,

@@ -34,7 +34,7 @@ fn fields(collection: &str) -> AppResult<&'static [&'static str]> {
         crate::models::provider_config::COLLECTION_NAME => Ok(&[
             "client_id_encrypted",
             "client_secret_encrypted",
-            "apex_signing_key_encrypted",
+            "client_signing_key_encrypted",
             "apex_api_key_encrypted",
         ]),
         crate::models::user_provider_credentials::COLLECTION_NAME => {

@@ -40,7 +40,7 @@ crate::errors::redacted_debug!(RevocationMaterial);
 fn strip_provider_secrets(provider: &mut ProviderConfig) {
     provider.client_id_encrypted = None;
     provider.client_secret_encrypted = None;
-    provider.apex_signing_key_encrypted = None;
+    provider.client_signing_key_encrypted = None;
     provider.apex_api_key_encrypted = None;
     provider.secret_context_versions.clear();
 }

@@ -2102,29 +2102,22 @@ pub async fn validate_update_inputs(
         if list.iter().any(|h| {
             h.name
                 .eq_ignore_ascii_case(super::apex_oauth_service::API_KEY_HEADER)
-        }) {
-            if let Some(catalog_id) = &current.catalog_service_id {
-                if let Some(catalog) = db
-                    .collection::<crate::models::downstream_service::DownstreamService>(
-                        crate::models::downstream_service::COLLECTION_NAME,
-                    )
-                    .find_one(doc! {"_id":catalog_id})
-                    .await?
-                {
-                    if let Some(provider_id) = &catalog.provider_config_id {
-                        if super::provider_service::get_provider(db, provider_id)
-                            .await?
-                            .apex_profile
-                            .is_some()
-                        {
-                            return Err(AppError::ValidationError(
-                                "The APEX application key is managed by the OAuth application"
-                                    .into(),
-                            ));
-                        }
-                    }
-                }
-            }
+        }) && let Some(catalog_id) = &current.catalog_service_id
+            && let Some(catalog) = db
+                .collection::<crate::models::downstream_service::DownstreamService>(
+                    crate::models::downstream_service::COLLECTION_NAME,
+                )
+                .find_one(doc! {"_id":catalog_id})
+                .await?
+            && let Some(provider_id) = &catalog.provider_config_id
+            && super::provider_service::get_provider(db, provider_id)
+                .await?
+                .apex_profile
+                .is_some()
+        {
+            return Err(AppError::ValidationError(
+                "The APEX application key is managed by the OAuth application".into(),
+            ));
         }
         super::default_header_service::validate_edit(
             list.clone(),

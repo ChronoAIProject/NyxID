@@ -2904,9 +2904,9 @@ Public managed APEX client JWKS, independent of NyxID login/OIDC JWKS. Returns
 only public EC P-256/ES256 keys with RFC 7638 thumbprint `kid`; no private fields.
 Returns 404 for inactive providers, absent managed profiles or missing backing
 signing material. Provider UUID is the stable registration identity across key
-rotation. No authentication is required. Creating an empty OAuth2 provider in
-`credential_mode=user` and then applying an Admin managed profile publishes a
-key before the portal has issued a client ID or application API key. Such an
+rotation and import. No authentication is required. An Admin can import a prepared P-256 signing identity on an existing disabled
+OAuth2 row, apply a managed bootstrap profile and enable the provider to publish
+JWKS before the portal has issued a client ID or application API key. Such an
 incomplete application cannot start OAuth. See the [local prototype guide](APEX_CONNECTOR_PROTOTYPE.md).
 
 #### POST /api/v1/providers
@@ -3082,9 +3082,12 @@ Update a provider configuration. Only the provided fields are updated (partial u
 | `supports_pkce`     | boolean  | No       | PKCE support flag                                    |
 | `authorization_nonce_required` | boolean | No | Set or clear the hosted OAuth2 authorization nonce capability. Omission preserves the stored setting. |
 | `token_endpoint_auth_method` | string | No | `client_secret_post`, `client_secret_basic`, or managed APEX `private_key_jwt` |
-| `apex_profile` | object | No | Platform Admin only; managed application environment, audience, origin and per-catalog resource/scope contract. Public keys/revision are server-owned. |
+| `client_assertion` | object | No | Platform Admin only; reusable ES256 settings: optional HTTPS `audience`, `lifetime_secs` 1–300 (default 120). `signing_kid`, retained `public_jwks` and the single auth-bundle `revision` are server-owned. Currently requires managed APEX. |
+| `client_signing_key_pem` | string | No | Write-only platform Admin single unencrypted PKCS#8 P-256 PEM, at most 8 KiB. Requires `expected_signing_kid`; never returned/logged/audited. |
+| `expected_signing_kid` | string | No | Required with PEM import; must match the server-derived RFC 7638 thumbprint. |
+| `apex_profile` | object | No | Platform Admin only; managed environment, origin and per-catalog resource/scope and token-lifecycle contract. |
 | `apex_api_key` | string | No | Write-only platform Admin application API key; contextually encrypted. |
-| `rotate_apex_signing_key` | boolean | No | Generate a separate P-256 key server-side; retain prior public keys. |
+| `rotate_apex_signing_key` | boolean | No | Generate a separate P-256 key when no PEM is supplied; with PEM, explicitly permit replacing a different existing key. Retain prior public keys. |
 | `retire_apex_previous_keys` | boolean | No | Explicitly remove retained public keys other than the active signing key. |
 | `extra_auth_params` | object   | No       | Extra authorization URL parameters                   |
 | `device_code_url`   | string   | No       | Device authorization endpoint                        |
@@ -3096,6 +3099,18 @@ Update a provider configuration. Only the provided fields are updated (partial u
 | `api_key_url`       | string   | No       | URL where users can create API keys                  |
 | `icon_url`          | string   | No       | Provider icon/logo URL                               |
 | `documentation_url` | string   | No       | Provider documentation URL                           |
+
+APEX provider responses include non-secret `client_assertion`,
+`has_client_signing_key`, `has_apex_api_key` and a derived `apex_setup` object:
+`environment`, `current_kid`, `published_kids`, `jwks_published`,
+`client_id_present`, `app_api_key_present`, `audience_set`, `resource_count`,
+`oauth_ready`, `resource_dispatch_state` (`disabled`, `sandbox_allowlist`, or
+`production_closed`) and `sandbox_get_count`. No setup summary is stored.
+Same-key import alone is a no-op. Invalid/mismatched/unsupported PEMs are refused
+without a write; replacing a key requires the explicit rotation flag. Private
+material is absent from all response fields. The [managed application contract](SERVICE_CONFIGURATION.md#managed-apex-oauth-applications)
+defines HTTPS, activation CAS, scope, lifetime, pool and transport restrictions.
+
 
 **Response (200):**
 

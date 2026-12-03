@@ -7,7 +7,6 @@ use crate::{
         user_api_key::{OAuthIssuingApp, UserApiKey},
     },
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use mongodb::{
     Database,
@@ -30,33 +29,79 @@ pub(crate) fn reconnect() -> AppError {
     )
 }
 
+/// The generic signed-auth config owns the sole application-bundle revision.
+pub(crate) fn revision(provider: &ProviderConfig) -> i64 {
+    provider.client_assertion.as_ref().map_or(0, |c| c.revision)
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ApexSetup {
+    environment: crate::models::provider_config::ApexEnvironment,
+    current_kid: Option<String>,
+    published_kids: Vec<String>,
+    jwks_published: bool,
+    client_id_present: bool,
+    app_api_key_present: bool,
+    audience_set: bool,
+    resource_count: usize,
+    oauth_ready: bool,
+    resource_dispatch_state: &'static str,
+    sandbox_get_count: usize,
+}
+pub(crate) fn setup(provider: &ProviderConfig) -> Option<ApexSetup> {
+    let profile = provider.apex_profile.as_ref()?;
+    let assertion = provider.client_assertion.as_ref();
+    let published = provider.is_active
+        && provider.client_signing_key_encrypted.is_some()
+        && assertion.is_some_and(|c| !c.public_jwks.is_empty());
+    Some(ApexSetup {
+        environment: profile.environment.clone(),
+        current_kid: assertion
+            .filter(|c| !c.signing_kid.is_empty())
+            .map(|c| c.signing_kid.clone()),
+        published_kids: assertion
+            .into_iter()
+            .flat_map(|c| &c.public_jwks)
+            .filter_map(|j| j["kid"].as_str().map(str::to_owned))
+            .collect(),
+        jwks_published: published,
+        client_id_present: provider.client_id_encrypted.is_some(),
+        app_api_key_present: provider.apex_api_key_encrypted.is_some(),
+        audience_set: assertion.is_some_and(|c| c.audience.is_some()),
+        resource_count: profile.resources.len(),
+        oauth_ready: provider.is_active
+            && provider.authorization_url.is_some()
+            && provider.token_url.is_some()
+            && super::user_credentials_service::provider_has_admin_oauth_credentials(provider),
+        resource_dispatch_state: if profile.environment == ApexEnvironment::Production {
+            "production_closed"
+        } else if !provider.is_active {
+            "disabled"
+        } else {
+            "sandbox_allowlist"
+        },
+        sandbox_get_count: if profile.environment == ApexEnvironment::Sandbox {
+            profile
+                .resources
+                .iter()
+                .map(|r| r.sandbox_get_paths.len())
+                .sum()
+        } else {
+            0
+        },
+    })
+}
+
 pub(crate) fn validate_profile(profile: &ApexProfile) -> AppResult<()> {
     if profile.revocation_supported {
         return Err(AppError::ValidationError(
             "Remote APEX revocation is unsupported in this prototype".into(),
         ));
     }
-    let allowed_url = |value: &str, origin_only: bool| -> bool {
-        url::Url::parse(value).is_ok_and(|url| {
-            let scheme = url.scheme() == "https"
-                || cfg!(test) && url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
-            scheme
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.fragment().is_none()
-                && (!origin_only || url.path() == "/" && url.query().is_none())
-        })
-    };
-    if profile
-        .assertion_audience
-        .as_ref()
-        .is_some_and(|url| !allowed_url(url, false))
-        || profile
-            .resource_origin
-            .as_ref()
-            .is_some_and(|url| !allowed_url(url, true))
-        || !profile.resources.is_empty() && profile.resource_origin.is_none()
-        || !(1..=300).contains(&profile.assertion_lifetime_secs)
+    if profile.resource_origin.as_deref().is_some_and(|value| {
+        !super::client_assertion_service::https_url(value)
+            || url::Url::parse(value).is_ok_and(|url| url.path() != "/" || url.query().is_some())
+    }) || !profile.resources.is_empty() && profile.resource_origin.is_none()
         || profile
             .token_lifetime_secs
             .is_some_and(|s| !(1..=86400).contains(&s))
@@ -108,7 +153,7 @@ pub(crate) fn issuing_app(
         .apex_profile
         .as_ref()
         .map(|profile| OAuthIssuingApp {
-            configuration_revision: profile.revision,
+            configuration_revision: revision(provider),
             catalog_service_id: None,
             provider_config_id: provider.id.clone(),
             client_fingerprint: hex::encode(Sha256::digest(
@@ -123,7 +168,7 @@ pub(crate) fn issuing_app(
 }
 
 pub(crate) fn validate_method(provider: &ProviderConfig) -> AppResult<()> {
-    if provider.apex_profile.is_some() {
+    if let Some(profile) = &provider.apex_profile {
         if provider.provider_type != "oauth2"
             || provider.credential_mode != "admin"
             || !provider.supports_pkce
@@ -139,8 +184,20 @@ pub(crate) fn validate_method(provider: &ProviderConfig) -> AppResult<()> {
         {
             return Err(invalid());
         }
-        validate_profile(provider.apex_profile.as_ref().unwrap())?;
-    } else if provider.token_endpoint_auth_method == "private_key_jwt" {
+        for value in [&provider.authorization_url, &provider.token_url]
+            .into_iter()
+            .flatten()
+        {
+            if !super::client_assertion_service::https_url(value) {
+                return Err(invalid());
+            }
+        }
+        let assertion = provider.client_assertion.as_ref().ok_or_else(invalid)?;
+        super::client_assertion_service::validate(assertion)?;
+        validate_profile(profile)?;
+    } else if provider.token_endpoint_auth_method == "private_key_jwt"
+        || provider.client_assertion.is_some()
+    {
         return Err(invalid());
     }
     Ok(())
@@ -163,7 +220,12 @@ pub(crate) async fn configure_update(
     if existing.apex_profile.is_some() && updates.clear_client_credentials == Some(true) {
         return Err(AppError::ValidationError("Disable the managed APEX provider to remove access; shared credential clearing is unsupported".into()));
     }
-    let has_update = updates.apex_profile.is_some()
+    if updates.client_signing_key_pem.is_some() != updates.expected_signing_kid.is_some() {
+        return Err(invalid());
+    }
+    let has_update = updates.client_assertion.is_some()
+        || updates.client_signing_key_pem.is_some()
+        || updates.apex_profile.is_some()
         || updates.apex_api_key.is_some()
         || updates.rotate_apex_signing_key == Some(true)
         || updates.retire_apex_previous_keys == Some(true);
@@ -238,6 +300,12 @@ pub(crate) async fn configure_update(
         .token_endpoint_auth_method
         .clone()
         .unwrap_or(next.token_endpoint_auth_method);
+    if let Some(url) = &updates.authorization_url {
+        next.authorization_url = Some(url.clone());
+    }
+    if let Some(url) = &updates.token_url {
+        next.token_url = Some(url.clone());
+    }
     next.supports_pkce = updates.supports_pkce.unwrap_or(next.supports_pkce);
     next.supports_oauth_scopes = updates
         .supports_oauth_scopes
@@ -252,55 +320,79 @@ pub(crate) async fn configure_update(
         next.token_request_encoding = Some(encoding.clone());
     }
 
-    let mut profile = updates
+    let profile = updates
         .apex_profile
         .clone()
         .or_else(|| existing.apex_profile.clone())
         .ok_or_else(invalid)?;
-    // Public key and revision authority is always server-owned, regardless of request fields.
-    profile.public_jwks = existing
-        .apex_profile
+    let mut assertion = updates
+        .client_assertion
+        .clone()
+        .or_else(|| existing.client_assertion.clone())
+        .unwrap_or_else(|| crate::models::provider_config::ClientAssertionConfig {
+            lifetime_secs: 120,
+            ..Default::default()
+        });
+    // Clients cannot author publication metadata or the one auth-bundle revision.
+    assertion.public_jwks = existing
+        .client_assertion
         .as_ref()
-        .map(|p| p.public_jwks.clone())
+        .map(|c| c.public_jwks.clone())
         .unwrap_or_default();
-    profile.signing_kid = existing
-        .apex_profile
+    assertion.signing_kid = existing
+        .client_assertion
         .as_ref()
-        .map(|p| p.signing_kid.clone())
+        .map(|c| c.signing_kid.clone())
         .unwrap_or_default();
-    profile.revision = existing
-        .apex_profile
-        .as_ref()
-        .map_or(1, |p| p.revision.saturating_add(1));
-    if updates.retire_apex_previous_keys == Some(true) {
-        profile
-            .public_jwks
-            .retain(|j| j["kid"].as_str() == Some(&profile.signing_kid));
-    }
+    assertion.revision = revision(existing);
     next.apex_profile = Some(profile.clone());
+    next.client_assertion = Some(assertion.clone());
     validate_method(&next)?;
     for resource in &profile.resources {
-        let catalog_id = &resource.catalog_service_id;
         let catalog = db
             .collection::<crate::models::downstream_service::DownstreamService>(
                 crate::models::downstream_service::COLLECTION_NAME,
             )
-            .find_one(doc! {"_id": catalog_id, "provider_config_id": &existing.id})
+            .find_one(
+                doc! {"_id": &resource.catalog_service_id, "provider_config_id": &existing.id},
+            )
             .await?
             .ok_or_else(invalid)?;
         validate_catalog(&next, &catalog)?;
     }
-    if updates.rotate_apex_signing_key == Some(true)
-        || existing.apex_signing_key_encrypted.is_none()
+    let mut key_changed = false;
+    let private = if let Some(pem) = &updates.client_signing_key_pem {
+        let key = super::client_assertion_service::import(
+            pem,
+            updates
+                .expected_signing_kid
+                .as_deref()
+                .ok_or_else(invalid)?,
+        )?;
+        let jwk = super::client_assertion_service::public_jwk(&key);
+        let same = existing.client_signing_key_encrypted.is_some()
+            && jwk["kid"].as_str() == Some(&assertion.signing_kid);
+        if same {
+            None
+        } else {
+            if existing.client_signing_key_encrypted.is_some()
+                && updates.rotate_apex_signing_key != Some(true)
+            {
+                return Err(AppError::ValidationError(
+                    "A different signing key requires explicit rotation".into(),
+                ));
+            }
+            Some(key)
+        }
+    } else if updates.rotate_apex_signing_key == Some(true)
+        || existing.client_signing_key_encrypted.is_none()
     {
-        let private = SecretKey::random(&mut rand::rngs::OsRng);
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
-        let point = private.public_key().to_encoded_point(false);
-        let public = point.as_bytes();
-        let x = URL_SAFE_NO_PAD.encode(&public[1..33]);
-        let y = URL_SAFE_NO_PAD.encode(&public[33..65]);
-        let canonical = format!("{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{x}\",\"y\":\"{y}\"}}");
-        let kid = URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes()));
+        Some(SecretKey::random(&mut rand::rngs::OsRng))
+    } else {
+        None
+    };
+    if let Some(private) = private {
+        let jwk = super::client_assertion_service::public_jwk(&private);
         let pem = private
             .to_pkcs8_pem(LineEnding::LF)
             .map_err(|_| invalid())?;
@@ -309,12 +401,12 @@ pub(crate) async fn configure_update(
             COLLECTION_NAME,
             &existing.id,
             super::credential_record_service::PLATFORM_OWNER,
-            "apex_signing_key_encrypted",
+            "client_signing_key_encrypted",
             pem.as_bytes(),
         )
         .await?;
         set.insert(
-            "apex_signing_key_encrypted",
+            "client_signing_key_encrypted",
             bson::Binary {
                 subtype: bson::spec::BinarySubtype::Generic,
                 bytes: enc,
@@ -324,16 +416,31 @@ pub(crate) async fn configure_update(
             set,
             unset,
             keys,
-            "apex_signing_key_encrypted",
+            "client_signing_key_encrypted",
         );
-        profile.signing_kid = kid.clone();
-        profile.public_jwks.push(serde_json::json!({"kty":"EC","crv":"P-256","x":x,"y":y,"kid":kid,"use":"sig","alg":"ES256"}));
-        if profile.public_jwks.len() > 8 {
-            return Err(AppError::ValidationError(
-                "Retire previous APEX public keys before rotating again".into(),
-            ));
-        }
+        assertion.signing_kid = jwk["kid"].as_str().ok_or_else(invalid)?.to_owned();
+        assertion.public_jwks.retain(|old| old["kid"] != jwk["kid"]);
+        assertion.public_jwks.push(jwk);
+        key_changed = true;
     }
+    if updates.retire_apex_previous_keys == Some(true) {
+        assertion
+            .public_jwks
+            .retain(|j| j["kid"].as_str() == Some(&assertion.signing_kid));
+    }
+    super::client_assertion_service::validate(&assertion)?;
+    let changed = auth_edit
+        || updates.apex_api_key.is_some()
+        || key_changed
+        || existing.apex_profile.as_ref() != Some(&profile)
+        || existing.client_assertion.as_ref() != Some(&assertion);
+    if changed {
+        assertion.revision = revision(existing).checked_add(1).ok_or_else(invalid)?;
+    }
+    set.insert(
+        "client_assertion",
+        bson::to_bson(&assertion).map_err(|_| invalid())?,
+    );
     if let Some(api_key) = &updates.apex_api_key {
         if api_key.trim().is_empty()
             || api_key.len() > 8192
@@ -408,7 +515,7 @@ pub(crate) fn validate_catalog(
             .is_some_and(|origin| url.origin() != origin.origin())
         || catalog.platform_key.is_some()
         || !catalog.credential_encrypted.is_empty()
-        || catalog.destination_targets.len() != 0
+        || !catalog.destination_targets.is_empty()
         || catalog
             .default_request_headers
             .as_ref()
@@ -440,6 +547,9 @@ pub(crate) async fn validate_token(
         }
         return Ok(());
     };
+    if !provider.is_active {
+        return Err(reconnect());
+    }
     validate_method(provider)?;
     if key.connection_id.is_none()
         || key.credential_type != "oauth2"
@@ -472,7 +582,9 @@ pub(crate) async fn validate_token(
             return Err(reconnect());
         }
     }
-    if key.expires_at.is_none_or(|exp| exp <= Utc::now()) && !profile.refresh_supported {
+    if key.expires_at.is_none_or(|exp| exp <= Utc::now())
+        && (!profile.refresh_supported || key.refresh_token_encrypted.is_none())
+    {
         db.collection::<UserApiKey>(crate::models::user_api_key::COLLECTION_NAME).update_one(doc! {"_id": &key.id, "credential_epoch": key.credential_epoch, "status":"active"}, doc! {"$set":{"status":"expired","error_message":"APEX authorization expired; reconnect"}}).await?;
         return Err(reconnect());
     }
@@ -487,12 +599,61 @@ pub(crate) struct ApexBinding {
     owner_id: String,
     pub(crate) provider_id: String,
     pub(crate) profile: ApexProfile,
+    auth_revision: i64,
     pub(crate) api_key: Zeroizing<String>,
 }
 impl std::fmt::Debug for ApexBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ApexBinding([REDACTED])")
     }
+}
+
+pub(crate) fn pool_refused() -> AppError {
+    AppError::Forbidden("Managed APEX connections do not support connection pools".into())
+}
+
+/// Metadata-only check, repeated by the shared resolver before credential effects.
+pub(crate) async fn refuse_pool_service(
+    db: &Database,
+    service: &crate::models::user_service::UserService,
+) -> AppResult<()> {
+    let mut providers = Vec::new();
+    if let Some(id) = &service.catalog_service_id
+        && let Some(catalog) = db
+            .collection::<crate::models::downstream_service::DownstreamService>(
+                crate::models::downstream_service::COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id":id})
+            .await?
+    {
+        providers.extend(catalog.provider_config_id);
+    }
+    if let Some(id) = &service.api_key_id
+        && let Some(key) = db
+            .collection::<UserApiKey>(crate::models::user_api_key::COLLECTION_NAME)
+            .find_one(doc! {"_id":id})
+            .await?
+    {
+        if key
+            .oauth_app_observation
+            .as_ref()
+            .and_then(|o| o.issuing_app.as_ref())
+            .is_some()
+        {
+            return Err(pool_refused());
+        }
+        providers.extend(key.provider_config_id);
+    }
+    for id in providers {
+        if super::provider_service::get_provider(db, &id)
+            .await?
+            .apex_profile
+            .is_some()
+        {
+            return Err(pool_refused());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn resource_binding(
@@ -560,7 +721,7 @@ pub(crate) async fn resource_binding(
         || service.catalog_service_id.as_deref() != Some(&catalog.id)
         || endpoint != catalog.base_url
         || service.auth_method != "bearer"
-        || service.auth_key_name.to_ascii_lowercase() != "authorization"
+        || !service.auth_key_name.eq_ignore_ascii_case("authorization")
         || service.default_request_headers.as_ref().is_some_and(|h| {
             h.iter()
                 .any(|h| h.name.eq_ignore_ascii_case(API_KEY_HEADER))
@@ -596,8 +757,9 @@ pub(crate) async fn resource_binding(
         credential_epoch: key.credential_epoch,
         user_service_id: service.id.clone(),
         owner_id: service.user_id.clone(),
-        provider_id: provider.id,
+        provider_id: provider.id.clone(),
         profile: profile.clone(),
+        auth_revision: revision(&provider),
         api_key,
     }))
 }
@@ -651,16 +813,15 @@ pub(crate) fn validate_scopes(
     resource: Option<&crate::models::provider_config::ApexResource>,
     scopes: Option<&str>,
 ) -> AppResult<()> {
-    if let Some(resource) = resource {
-        if scopes
+    if let Some(resource) = resource
+        && scopes
             .into_iter()
             .flat_map(str::split_whitespace)
             .any(|s| !resource.allowed_scopes.iter().any(|a| a == s))
-        {
-            return Err(AppError::ValidationError(
-                "Scopes exceed the approved APEX catalog application contract".into(),
-            ));
-        }
+    {
+        return Err(AppError::ValidationError(
+            "Scopes exceed the approved APEX catalog application contract".into(),
+        ));
     }
     Ok(())
 }
@@ -670,13 +831,13 @@ pub(crate) async fn fence_completion(
     state: &crate::models::oauth_state::OAuthState,
     client_id: &str,
 ) -> AppResult<()> {
-    if let Some(profile) = &provider.apex_profile {
+    if provider.apex_profile.is_some() {
         let resource = connection_resource(db, provider, state.connection_id.as_deref())
             .await?
             .ok_or_else(reconnect)?;
         let mut expected = issuing_app(provider, client_id)?.ok_or_else(reconnect)?;
         expected.catalog_service_id = Some(resource.catalog_service_id);
-        if state.apex_revision != Some(profile.revision)
+        if state.apex_revision != Some(revision(provider))
             || state.apex_issuing_app.as_ref() != Some(&expected)
         {
             return Err(reconnect());
@@ -684,7 +845,7 @@ pub(crate) async fn fence_completion(
         if db
             .collection::<ProviderConfig>(COLLECTION_NAME)
             .count_documents(
-                doc! {"_id":&provider.id,"is_active":true,"apex_profile.revision":profile.revision},
+                doc! {"_id":&provider.id,"is_active":true,"client_assertion.revision":revision(provider)},
             )
             .await?
             != 1
@@ -701,6 +862,8 @@ pub(crate) struct ApexDispatchGuard {
     db: Database,
     binding: ApexBinding,
     catalog_id: String,
+    auth_revision: i64,
+    base_url: String,
     bearer_digest: Vec<u8>,
 }
 impl ApexDispatchGuard {
@@ -736,6 +899,12 @@ impl ApexDispatchGuard {
             db: db.clone(),
             binding,
             catalog_id,
+            auth_revision: target
+                .apex_binding
+                .as_ref()
+                .ok_or_else(reconnect)?
+                .auth_revision,
+            base_url: target.base_url.clone(),
             bearer_digest: Sha256::digest(target.credential.as_bytes()).to_vec(),
         })
     }
@@ -800,10 +969,7 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for ApexDispatchGuard {
         }
         let provider =
             super::provider_service::get_provider(&self.db, &self.binding.provider_id).await?;
-        if !provider.is_active
-            || provider.apex_profile.as_ref().map(|p| p.revision)
-                != Some(self.binding.profile.revision)
-        {
+        if !provider.is_active || revision(&provider) != self.auth_revision {
             return Err(reconnect());
         }
         if self.db.collection::<crate::models::user_service::UserService>(crate::models::user_service::COLLECTION_NAME).count_documents(doc!{"_id":&self.binding.user_service_id,"user_id":&self.binding.owner_id,"api_key_id":&self.binding.key_id,"catalog_service_id":&self.catalog_id,"is_active":true,"node_id":bson::Bson::Null}).await?!=1 {return Err(reconnect());}
@@ -821,7 +987,16 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for ApexDispatchGuard {
             .await?
             .ok_or_else(reconnect)?;
         validate_catalog(&provider, &catalog)?;
-        let path = super::proxy_authorization::CanonicalPath::from_rest_decoded(url.path())?;
+        if catalog.base_url != self.base_url {
+            return Err(reconnect());
+        }
+        let base = url::Url::parse(&catalog.base_url).map_err(|_| invalid())?;
+        if base.origin() != url.origin() {
+            return Err(reconnect());
+        }
+        let prefix = format!("{}/", base.path().trim_end_matches('/'));
+        let relative = url.path().strip_prefix(&prefix).ok_or_else(reconnect)?;
+        let path = super::proxy_authorization::CanonicalPath::from_rest_decoded(relative)?;
         if catalog.proxy_operation_policy.is_none() {
             return Err(invalid());
         }
@@ -851,7 +1026,7 @@ pub(crate) async fn fence_installation_in_session(
     if row.get_str("provider_config_id") != Ok(app.provider_config_id.as_str()) {
         return Err(reconnect());
     }
-    let changed=db.collection::<ProviderConfig>(COLLECTION_NAME).update_one(doc!{"_id":&app.provider_config_id,"is_active":true,"apex_profile.revision":app.configuration_revision},doc!{"$inc":{"apex_completion_fence":1i64}}).session(&mut *tx).await?;
+    let changed=db.collection::<ProviderConfig>(COLLECTION_NAME).update_one(doc!{"_id":&app.provider_config_id,"is_active":true,"client_assertion.revision":app.configuration_revision},doc!{"$inc":{"apex_completion_fence":1i64}}).session(&mut *tx).await?;
     if changed.matched_count != 1 {
         return Err(reconnect());
     }
@@ -870,13 +1045,13 @@ mod tests {
     use super::*;
     #[test]
     fn managed_profile_rejects_unbounded_and_ambiguous_contracts() {
-        let profile:ApexProfile=serde_json::from_value(serde_json::json!({"environment":"sandbox","assertion_audience":"https://fixture.example/token","resource_origin":"https://fixture.example","resources":[{"catalog_service_id":"fixture-cpf","sandbox_get_paths":["/cpf/validate"],"default_scopes":["cpf.read"],"allowed_scopes":["cpf.read"]}],"token_lifetime_secs":300,"assertion_lifetime_secs":120})).unwrap();
+        let profile:ApexProfile=serde_json::from_value(serde_json::json!({"environment":"sandbox","resource_origin":"https://fixture.example","resources":[{"catalog_service_id":"fixture-cpf","sandbox_get_paths":["/cpf/validate"],"default_scopes":["cpf.read"],"allowed_scopes":["cpf.read"]}],"token_lifetime_secs":300})).unwrap();
         assert!(validate_profile(&profile).is_ok());
         for mutate in [0, 1, 2, 3, 4, 5, 6] {
             let mut invalid_profile = profile.clone();
             match mutate {
                 0 => invalid_profile.token_lifetime_secs = Some(0),
-                1 => invalid_profile.assertion_lifetime_secs = 301,
+                1 => invalid_profile.resource_origin = Some("http://fixture.example".into()),
                 2 => invalid_profile.resources[0].sandbox_get_paths = vec!["/cpf/%2fsubmit".into()],
                 3 => invalid_profile.resources[0].default_scopes = vec!["iras.read".into()],
                 4 => invalid_profile.resource_origin = Some("https://fixture.example/other".into()),

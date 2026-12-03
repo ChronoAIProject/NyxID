@@ -1,9 +1,11 @@
 # CPF and IRAS connections in NYXID AI Services
 
-Status: managed connector prototype implemented and verified through the real
-NyxID router against local fake APEX/agency servers. Government approval,
-deployment and live sandbox access are not established. Reviewed 2 December 2026
-against `origin/dev` base `853c9c0bb6beb31324c8a9f55c1e5577bdc6bd05`.
+Status: managed connector prototype with reusable ES256 client authentication,
+write-only prepared-key import and bounded sandbox dispatch. Local acceptance
+uses the real router against disposable fake APEX/agency servers; independent
+exact-commit review is a separate gate. Government approval, deployment and live
+sandbox access are not established. Integration base is `origin/dev`
+`4bdf8483edc77a3f0a3b3f4f3db1c4d2f67ccc14`.
 Tracks [NyxID #3169](https://github.com/ChronoAIProject/NyxID/issues/3169).
 The [local prototype guide](../APEX_CONNECTOR_PROTOTYPE.md) records the implemented
 boundary, passing local acceptance checks, reproducible commands and separate
@@ -92,19 +94,24 @@ public JWKS. The [AIS specification](https://file.go.gov.sg/aisapi2-specs.pdf)
 requires `x-apex-apikey` and a Corppass bearer token on agency requests. An APEX
 application API key alone does not authorise employer submissions.
 
-Extend the existing OAuth credential resolver and request builder with a typed
-signed-client variant. Make client readiness depend on the selected auth method;
-`provider_has_admin_oauth_credentials` currently requires a client secret for
-OAuth2 and must understand a configured signing key instead. A string added to
-the provider validation allowlist is insufficient.
+The existing OAuth resolver and shared closed client-auth enum support the signed
+variant using provider-level `client_assertion` settings and one contextually
+encrypted `client_signing_key_encrypted` field. The APEX profile is the validated
+contract gate; other providers retain post/basic until a contract is implemented.
+The signing primitive uses generic ES256 settings without APEX-specific claims or
+key fields. [Service configuration](../SERVICE_CONFIGURATION.md#managed-apex-oauth-applications)
+defines key import/generation, the single bundle revision, activation CAS,
+HTTPS, publication and setup-summary semantics.
 
-Client authentication is currently assembled in code exchange and modern
-refresh in `user_token_service`, legacy refresh in `oauth_flow`, and inherited
-revocation auth in `oauth_revocation`. Consolidate their client-auth construction
-behind the typed variant; reject unknown methods rather than treating every
-non-basic value as secret-post. Exercise only documented refresh/revocation
-grants, and retain other providers' supported behaviour. The APEX profile is a
-small explicit set of provider options, not another provider registry.
+Client authentication is shared by code exchange, modern/legacy refresh and
+inherited revocation, preserving ordinary provider wire behavior. APEX remote
+revocation and unsupported grants remain closed. APEX scopes start from the
+selected resource defaults before generic additive/override semantics and its
+own ceiling. Without a refresh token, a valid bearer remains usable to expiry,
+then enters expired/reconnect state. Disabled APEX providers refuse refresh
+before decryption or request construction. Resource GETs use full-path APEX
+allowlists and service-relative live catalog policy; all connection pools are
+refused before credential effects, including pools predating activation.
 
 The managed application and linked credential-bearing catalog configuration
 remain owned by NyxID platform Admins. Classify new configuration/secret fields in the existing
@@ -137,10 +144,9 @@ and egress. Client-ID changes require renewed authorisation where appropriate;
 key rotation for the same client is coordinated using the actual refresh/overlap
 contract, not treated automatically as a different employer.
 
-This issuing-client binding is new work: `OAuthAppObservation` currently records
-only app source, connection credential epoch and time. Extend the same
-per-connection observation with the issuing client-ID fingerprint, provider
-identity and government environment at successful exchange/refresh. A changed
+The same per-connection `OAuthAppObservation` records the issuing client-ID
+fingerprint, provider identity, canonical catalog and government environment at
+successful exchange/refresh, alongside app source, credential epoch and time. A changed
 client/environment requires reconnect before that token can be used. Replacing
 an API key or signing key for the same client follows the permitted rotation
 contract without automatically forcing new consent. Capture the selected app

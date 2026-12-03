@@ -328,7 +328,12 @@ pub async fn refresh_oauth_token(
         provider.token_request_encoding.as_deref().unwrap_or("form"),
         &params,
     )?;
-    let request = method.apply(&provider, &resolved, request)?;
+    let request = method.apply(
+        &provider,
+        &resolved,
+        request,
+        super::oauth_client_auth::AuthPurpose::Token,
+    )?;
     let lifecycle_owner = super::erasure_admission::credential_owner(db, &token.user_id).await?;
     let attempt = super::personal_erasure_service::issuance::begin(
         db,
@@ -534,7 +539,8 @@ mod tests {
     fn test_provider() -> ProviderConfig {
         ProviderConfig {
             apex_profile: None,
-            apex_signing_key_encrypted: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
             apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "provider-id".to_string(),

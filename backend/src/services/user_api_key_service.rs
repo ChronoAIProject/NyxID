@@ -987,6 +987,7 @@ pub async fn write_oauth_tokens_to_key_with_issuing_app(
 
 /// Chat-only token write. The attempt nonce is part of the mutation filter,
 /// so a callback from an older popup cannot activate a retried connection.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn write_chat_oauth_tokens_to_key(
     db: &mongodb::Database,

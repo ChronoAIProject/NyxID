@@ -7648,7 +7648,8 @@ mod tests {
     fn multi_conn_provider(provider_type: &str) -> ProviderConfig {
         ProviderConfig {
             apex_profile: None,
-            apex_signing_key_encrypted: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
             apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
@@ -9706,7 +9707,8 @@ mod tests {
         let now = Utc::now();
         let provider = ProviderConfig {
             apex_profile: None,
-            apex_signing_key_encrypted: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
             apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "p1".to_string(),

@@ -272,7 +272,12 @@ async fn revoke_rfc7009_token(
             if method.append(provider, creds, &mut params).is_err() {
                 return Some(TokenOutcome::Skipped("unsupported_auth"));
             }
-            request = match method.apply(provider, creds, request) {
+            request = match method.apply(
+                provider,
+                creds,
+                request,
+                super::oauth_client_auth::AuthPurpose::Revocation,
+            ) {
                 Ok(request) => request,
                 Err(_) => return Some(TokenOutcome::Skipped("unsupported_auth")),
             };
@@ -633,7 +638,8 @@ mod tests {
     fn provider(style: &str, url: String, auth: &str, revokes_grant: bool) -> ProviderConfig {
         ProviderConfig {
             apex_profile: None,
-            apex_signing_key_encrypted: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
             apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "provider-id".to_string(),
@@ -931,6 +937,66 @@ mod tests {
                 .expect("authorization header")
                 .starts_with("Basic ")
         );
+    }
+
+    #[tokio::test]
+    async fn stripe_apps_inherited_revocation_preserves_client_id_basic_and_token_only_fallback() {
+        let mut server = spawn_server(StatusCode::OK, Vec::new()).await;
+        let mut provider = provider(
+            "rfc7009",
+            format!("{}/revoke", server.base_url),
+            "inherit",
+            false,
+        );
+        provider.slug = "stripe".into();
+        provider.authorization_url =
+            Some("https://marketplace.stripe.com/oauth/v2/authorize".into());
+        provider.token_endpoint_auth_method = "client_secret_basic".into();
+        let outcome = revoke_remote(request(
+            &provider,
+            RevocationScope::Token,
+            Some(credentials()),
+            Some("access-secret"),
+            None,
+        ))
+        .await;
+        assert_eq!(outcome.access, Some(TokenOutcome::Delivered));
+        let captured = server.receiver.recv().await.unwrap();
+        assert_eq!(
+            captured.headers[reqwest::header::AUTHORIZATION],
+            "Basic Y2xpZW50LWlkOmNsaWVudC1zZWNyZXQ="
+        );
+        assert!(!form_fields(&captured.body).contains_key("client_id"));
+        let outcome = revoke_remote(request(
+            &provider,
+            RevocationScope::Token,
+            None,
+            Some("access-secret"),
+            None,
+        ))
+        .await;
+        assert_eq!(outcome.access, Some(TokenOutcome::Delivered));
+        let captured = server.receiver.recv().await.unwrap();
+        assert!(
+            !captured
+                .headers
+                .contains_key(reqwest::header::AUTHORIZATION)
+        );
+        assert_eq!(form_fields(&captured.body).len(), 2);
+        provider.token_endpoint_auth_method = "unknown".into();
+        let outcome = revoke_remote(request(
+            &provider,
+            RevocationScope::Token,
+            Some(credentials()),
+            Some("access-secret"),
+            None,
+        ))
+        .await;
+        assert_eq!(
+            outcome.access,
+            Some(TokenOutcome::Skipped("unsupported_auth"))
+        );
+        assert!(server.receiver.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -71,6 +71,10 @@ impl std::fmt::Debug for CreateProviderRequest {
 
 #[derive(Deserialize)]
 pub struct UpdateProviderRequest {
+    pub client_assertion: Option<crate::models::provider_config::ClientAssertionConfig>,
+    pub client_signing_key_pem: Option<zeroize::Zeroizing<String>>,
+    pub expected_signing_kid: Option<String>,
+
     pub apex_profile: Option<crate::models::provider_config::ApexProfile>,
     pub apex_api_key: Option<zeroize::Zeroizing<String>>,
     pub rotate_apex_signing_key: Option<bool>,
@@ -178,7 +182,9 @@ fn validate_slug(slug: &str) -> AppResult<()> {
 #[derive(Debug, Serialize)]
 pub struct ProviderResponse {
     pub apex_profile: Option<crate::models::provider_config::ApexProfile>,
-    pub has_apex_signing_key: bool,
+    pub client_assertion: Option<crate::models::provider_config::ClientAssertionConfig>,
+    pub apex_setup: Option<crate::services::apex_oauth_service::ApexSetup>,
+    pub has_client_signing_key: bool,
     pub has_apex_api_key: bool,
     pub id: String,
     pub slug: String,
@@ -243,7 +249,9 @@ fn provider_to_response(p: crate::models::provider_config::ProviderConfig) -> Pr
 
     ProviderResponse {
         apex_profile: p.apex_profile.clone(),
-        has_apex_signing_key: p.apex_signing_key_encrypted.is_some(),
+        client_assertion: p.client_assertion.clone(),
+        apex_setup: crate::services::apex_oauth_service::setup(&p),
+        has_client_signing_key: p.client_signing_key_encrypted.is_some(),
         has_apex_api_key: p.apex_api_key_encrypted.is_some(),
         id: p.id,
         slug: p.slug,
@@ -691,9 +699,10 @@ pub async fn update_provider(
 ) -> AppResult<Json<ProviderResponse>> {
     let authority = catalog_authority::require_catalog_writer(&state, &auth_user).await?;
     // A Catalog Manager's write applies only to the version it was checked against.
-    let mut checked_version = None;
+    let mut checked_snapshot = None;
     if authority == CatalogAuthority::CatalogManager {
-        let provider = provider_service::get_provider(&state.db, &provider_id).await?;
+        let (provider, snapshot) =
+            provider_service::observe_provider(&state.db, &provider_id).await?;
         catalog_authority::check_provider_update(
             &state,
             &auth_user.user_id.to_string(),
@@ -701,7 +710,7 @@ pub async fn update_provider(
             &body,
         )
         .await?;
-        checked_version = Some(provider.updated_at);
+        checked_snapshot = Some(snapshot);
     }
 
     // SSRF validation on URLs if provided
@@ -742,7 +751,10 @@ pub async fn update_provider(
         body.api_key_url.as_deref(),
     )?;
 
-    if body.apex_profile.is_some()
+    if body.client_assertion.is_some()
+        || body.client_signing_key_pem.is_some()
+        || body.expected_signing_kid.is_some()
+        || body.apex_profile.is_some()
         || body.apex_api_key.is_some()
         || body.rotate_apex_signing_key.is_some()
         || body.retire_apex_previous_keys.is_some()
@@ -750,6 +762,9 @@ pub async fn update_provider(
         require_admin(&state, &auth_user).await?;
     }
     let updates = provider_service::ProviderUpdateInput {
+        client_assertion: body.client_assertion,
+        client_signing_key_pem: body.client_signing_key_pem,
+        expected_signing_kid: body.expected_signing_kid,
         apex_profile: body.apex_profile,
         apex_api_key: body.apex_api_key,
         rotate_apex_signing_key: body.rotate_apex_signing_key,
@@ -787,14 +802,14 @@ pub async fn update_provider(
     let cleared_credentials = updates.clear_client_credentials == Some(true);
     let set_client_credentials = updates.client_id.is_some() || updates.client_secret.is_some();
 
-    let updated = match checked_version {
-        Some(version) => {
-            provider_service::update_provider_if_unchanged(
+    let updated = match checked_snapshot {
+        Some(snapshot) => {
+            provider_service::update_provider_if_observed(
                 &state.db,
                 &state.encryption_keys,
                 &provider_id,
                 updates,
-                Some(version),
+                snapshot,
             )
             .await?
         }
@@ -951,6 +966,26 @@ pub async fn link_service(
     ))
 }
 
+/// APEX client keys are a separate trust domain from NyxID login/OIDC keys.
+pub async fn apex_jwks(
+    State(state): State<AppState>,
+    Path(provider_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let provider = provider_service::get_provider(&state.db, &provider_id).await?;
+    if !provider.is_active
+        || provider.apex_profile.is_none()
+        || provider.client_signing_key_encrypted.is_none()
+    {
+        return Err(AppError::NotFound("APEX client JWKS not found".into()));
+    }
+    let assertion = provider
+        .client_assertion
+        .filter(|c| !c.signing_kid.is_empty() && !c.public_jwks.is_empty())
+        .ok_or_else(|| AppError::NotFound("APEX client JWKS not found".into()))?;
+    let keys: Vec<_> = assertion.public_jwks.into_iter().map(|j| serde_json::json!({"kty":j["kty"],"crv":j["crv"],"x":j["x"],"y":j["y"],"kid":j["kid"],"use":"sig","alg":"ES256"})).collect();
+    Ok(Json(serde_json::json!({"keys":keys})))
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -961,7 +996,8 @@ mod tests {
     fn make_provider(provider_type: &str) -> ProviderConfig {
         ProviderConfig {
             apex_profile: None,
-            apex_signing_key_encrypted: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
             apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: "provider-1".to_string(),
@@ -1245,23 +1281,4 @@ mod tests {
             }))
         );
     }
-}
-
-/// APEX client keys are a separate trust domain from NyxID login/OIDC keys.
-pub async fn apex_jwks(
-    State(state): State<AppState>,
-    Path(provider_id): Path<String>,
-) -> AppResult<Json<serde_json::Value>> {
-    let provider = provider_service::get_provider(&state.db, &provider_id).await?;
-    let profile = provider
-        .apex_profile
-        .filter(|p| {
-            provider.is_active
-                && provider.token_endpoint_auth_method == "private_key_jwt"
-                && provider.apex_signing_key_encrypted.is_some()
-                && !p.public_jwks.is_empty()
-        })
-        .ok_or_else(|| AppError::NotFound("APEX client JWKS not found".into()))?;
-    let keys: Vec<_> = profile.public_jwks.into_iter().map(|j| serde_json::json!({"kty":j["kty"],"crv":j["crv"],"x":j["x"],"y":j["y"],"kid":j["kid"],"use":"sig","alg":"ES256"})).collect();
-    Ok(Json(serde_json::json!({"keys":keys})))
 }

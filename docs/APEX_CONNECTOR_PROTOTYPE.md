@@ -53,101 +53,110 @@ Stop and remove only the disposable task container when finished:
 docker rm -f apex3169-mongo
 ```
 
-The local acceptance run on 2 December 2026 passed the router harness, then
-passed an unchanged-source cached Cargo rerun at the CI stack setting. Both
-focused units (`existing_secret_auth_wire_shapes_and_unknown_method` and
-`managed_profile_rejects_unbounded_and_ambiguous_contracts`) and the encrypted
-inventory check each passed. The checked build used
-`--config 'profile.test.package.nyxid.debug=0'`, which omits backend test debug
-symbols while preserving debug assertions. These results establish the local
-fake contract only; live agency and independent compatibility acceptance remain
-separate evidence.
+The acceptance harness exercises disposable imported signing keys, public JWKS,
+PKCE, token provenance, default/additive/override scope semantics, token expiry,
+disabled refresh, catalog base prefixes and zero-egress pool refusals. Focused
+regressions also exercise both deterministic activation-race orders, rejected
+PEM formats, same-key no-op, explicit rotation and Stripe Apps revocation. Actual
+commands, counts, executable hashes and independent-review status are recorded
+separately by the implementer and reviewer. No live agency result is implied.
 
 ## Configure an application through the existing Admin API and CLI
 
 Use a CLI built from this prototype branch for `admin provider set-apex`.
-To invoke it directly from the checkout, replace the `nyxid` executable in the
-examples with `cargo run -p nyxid-cli --bin nyxid --`. The installed released CLI
-does not yet include this prototype command.
+To invoke it from a checkout, replace `nyxid` below with
+`cargo run -p nyxid-cli --bin nyxid --`. The released CLI may not include it.
+The [managed application contract](SERVICE_CONFIGURATION.md#managed-apex-oauth-applications)
+is authoritative for configuration, key format, fences and transport limits.
 
-Configure staging/sandbox and production as separate provider and application
-records. Each environment has its own registered client, private signing key,
-application API key, public JWKS URL, callback registration, subscriptions and
-connection tokens. Keep each environment's configuration on its own provider
-UUID. The prototype can prepare the production application's public keys;
-production resource dispatch remains closed.
+Staging/sandbox and production use distinct provider UUIDs, registered clients,
+private signing keys, API keys, JWKS URLs, subscriptions and connection tokens.
+Keep real values and PEM files outside the repository. Example templates use
+`.example` hosts and fictitious catalog identifiers, not agency contracts.
 
-The following order avoids requiring a portal-issued client ID before JWKS
-registration. Real values belong in a private local configuration, never this
-repository. All endpoint/scope/path examples under `cli/templates/catalog/`
-use `.example` hosts and fictitious identifiers; they are not deployed values.
-
-1. Create an empty `oauth2` provider through `nyxid admin provider create --file`
-   with `credential_mode=user`, confirmed authorization/token URLs, PKCE enabled,
-   and no client ID or client secret. This is an incomplete configuration.
-2. Publish a key with a bootstrap profile containing only the known environment
-   and no resource operations. [apex-bootstrap.example.json](../cli/templates/catalog/apex-bootstrap.example.json)
-   contains `environment=sandbox` and `resources=[]`; it contains no invented
-   audience, agency endpoint, scope, token lifetime or validation operation.
+1. Preserve an existing generic disabled OAuth2 provider's UUID. For a new row,
+   use the existing provider create operation with `credential_mode=user`,
+   confirmed HTTPS authorization/token URLs, PKCE, and no client credentials;
+   disable it while preparing the managed configuration. HTTP endpoints are
+   refused for APEX at configuration and use (test-only loopback is exempt).
+2. Import the prepared unencrypted PKCS#8 P-256 signing key and expected public
+   kid together with the environment's empty bootstrap profile:
 
    ```sh
    nyxid admin provider set-apex PROVIDER_UUID \
-     --profile-file cli/templates/catalog/apex-bootstrap.example.json --rotate-signing-key
+     --profile-file cli/templates/catalog/apex-bootstrap.example.json \
+     --signing-key-file /private/local/prepared-key.pem --expected-kid EXPECTED_KID
    ```
 
-   The response exposes public profile/JWK metadata and presence booleans only.
-   Register `/.well-known/apex/PROVIDER_UUID/jwks.json` on the actual deployed
-   backend base and its public thumbprint `kid`. The hosted callback remains
-   `/api/v1/providers/callback`. Creating local code does not deploy that JWKS.
-   The provider UUID and JWKS URL stay stable across rotations. This bootstrap
-   cannot launch OAuth or dispatch resources, even if credentials are supplied.
-3. Once the current contract supplies authorization endpoints, assertion audience,
-   resource origin and agency scopes, create separate CPF and IRAS catalog
-   services linked to that provider UUID. Use HTTP bearer authentication,
-   `Authorization`, no shared/platform key, `service_category=connection` and
-   exact operation policies. No destination targets, inference metadata,
-   delegated token, caller-token forwarding, token exchange or identity injection
-   is permitted. Each service keeps its own connection and consent.
-4. Apply the non-secret complete profile with `--profile-file`. The fuller
-   [fake example](../cli/templates/catalog/apex-profile.example.json) shows the
-   shape; replace every fake value with the confirmed contract/catalog UUIDs.
-   Each `resources` entry owns its own paths and scopes. No real harmless CPF/IRAS
-   GET endpoint is established by the public references used for this prototype.
-   Set `sandbox_get_paths=[]` and a deny-all catalog operation policy to establish
-   OAuth without enabling any agency resource operation. Add an exact harmless
-   GET only after its current contract has been reviewed.
+   The supplied fixture has `environment=sandbox` and `resources=[]`. Use an
+   equivalent production profile for that environment. The CLI selects admin
+   credentials and `private_key_jwt` while applying the profile, reads at most
+   8 KiB directly into Zeroizing memory and transmits it through the existing
+   protected credential transport. It never prints or writes the private key.
+   `expected_signing_kid` is required and verified server-side; public metadata
+   is derived, never imported from a request. Contextual record writes must be
+   enabled. Importing the same current key alone is a no-op. Replacing it requires
+   `--rotate-signing-key`; previous public keys remain until retirement. Without
+   a PEM, `--rotate-signing-key` generates a fresh key instead. These actions
+   are mutually exclusive; importing never regenerates the supplied identity.
+3. Enable the provider using an ordinary Admin PUT (`{"is_active":true}`).
+   Only an active provider publishes its public keys; disabled providers return
+   404. Then verify externally against the **actual deployed** backend:
 
-   `assertion_audience` is required before OAuth is ready. An optional positive
-   `token_lifetime_secs` fallback is capped at 86,400 seconds; if neither the token
-   response nor the approved fallback provides a usable lifetime, completion
-   refuses the token. Assertion lifetime is 1–300 seconds. Refresh defaults false
-   and requires a confirmed supported contract; remote revocation remains false.
-5. After the portal returns the registered client ID and application API key,
-   place them in secure environment variables and complete configuration:
+   ```sh
+   curl --fail --silent --show-error \
+     https://DEPLOYED_BACKEND/.well-known/apex/PROVIDER_UUID/jwks.json
+   nyxid admin provider show PROVIDER_UUID
+   ```
+
+   Check that the returned public `kid` exactly equals the prepared expected
+   kid, EC/P-256/ES256 public parameters are present, and no private parameters
+   appear. Enabling incomplete bootstrap publishes JWKS without enabling OAuth
+   or agency operations. The provider GET and CLI show derived `apex_setup`:
+   environment, current/published kids, `jwks_published`, client/API-key presence,
+   audience presence, resource count, OAuth readiness and dispatch state/count.
+   No deployment or successful public reachability is implied by local setup.
+4. Register the deployed public JWKS URL and kid through the authorized Admin
+   process. The hosted callback is `/api/v1/providers/callback`. When the approved
+   contract supplies assertion audience and scopes, configure HTTPS audience
+   through reusable provider `client_assertion` (CLI `--assertion-audience`,
+   optional `--assertion-lifetime-secs`, 1–300 seconds, default 120). Create
+   separate CPF and IRAS catalog services linked to the provider, HTTP bearer
+   auth, no platform/master key, `service_category=connection`, and exact catalog
+   operation policies. Apply the complete non-secret resource profile using
+   `--profile-file`; [the fake profile](../cli/templates/catalog/apex-profile.example.json)
+   illustrates its shape. Provider-wide defaults do not select APEX consent
+   scopes; each resource's defaults are combined with additional scopes, or
+   replaced by an explicit override, then checked against its own ceiling.
+5. No real harmless CPF/IRAS GET is established by this prototype. Keep
+   `sandbox_get_paths=[]` and deny-all catalog policies for auth-only setup.
+   Only add an exact harmless GET after its current contract is reviewed.
+   Profile paths are full upstream paths: a catalog base ending `/v1`, relative
+   catalog rule `/validate` and profile path `/v1/validate` describe one request.
+   Live base/endpoint/profile drift refuses dispatch. Optional reviewed token
+   lifetime fallback is bounded to 86,400 seconds; absent usable expiry refuses
+   completion. Refresh is off by default and requires a supported contract.
+6. When the portal returns the registered client ID and application API key,
+   put them in secure environment variables and complete configuration:
 
    ```sh
    nyxid admin provider set-apex PROVIDER_UUID \
      --client-id-env APEX_REGISTERED_CLIENT_ID --api-key-env APEX_APPLICATION_API_KEY
    ```
 
-   The CLI reads values from the named variables and sends them over its existing
-   protected credential transport. It never prints or writes the private key.
-   Contextual record writes must be enabled before APEX credentials are created
-   or rotated; the API refuses legacy unbound secret writes for this profile.
-6. Use ordinary AI Services Add/Connect or a hosted connect link. Select the
-   personal/org owner under the existing org ACL, consent through the provider,
-   and grant the resulting concrete connection to an agent. A connection label
-   or entered UEN is not verified employer authority. No login per filing or
-   permanent refresh grant is assumed.
+   Use ordinary AI Services Add/Connect or hosted connect, select the permitted
+   personal/org owner, consent and grant the concrete connection to an agent.
+   Connection labels/UENs do not establish employer authority. No per-filing
+   login or permanent refresh grant is assumed.
 
-Rotate the API key with `--api-key-env`; rotate signing material with
-`--rotate-signing-key`. Same-client rotations preserve issued connection consent.
-Old public keys remain published until `--retire-previous-keys`; retire them only
-according to the actual provider overlap contract. Client-ID/environment changes
-require reconnect. `clear_client_credentials` is refused for managed APEX;
-disabling the provider closes access and its public JWKS. Disable/Delete of a
-connection keeps the existing local lifecycle meaning, with zero unsupported
-remote revocation calls and no effect on sibling connections.
+Rotate the API key with `--api-key-env`; import a reviewed replacement using the
+PEM/expected-kid pair plus `--rotate-signing-key`, or generate a fresh identity
+with the rotation flag alone. Retire previous public keys explicitly using
+`--retire-previous-keys` according to the actual overlap contract. Same-client
+rotations preserve consent. Client-ID/environment changes require reconnect.
+`clear_client_credentials` is refused for managed APEX; disabling closes access
+and public JWKS. Local connection Disable/Delete makes no remote revoke call and
+does not affect sibling connections.
 
 ## Execution boundary
 
@@ -163,7 +172,8 @@ with no body or query, intersected with the live catalog operation policy.
 Production resources and submission methods stay closed independently of catalog
 names, risk labels or policy edits. Custom or duplicate catalog routes cannot
 reuse managed tokens. APEX refuses BYO clients, shared platform-token binding,
-node, WebSocket, streaming request bodies and native credential-extraction paths.
+connection pools (including pools created before APEX activation), node, WebSocket,
+streaming request bodies and native credential-extraction paths.
 Normal owner/org/agent admission remains required before token materialization.
 
 Caller `x-apex-apikey` is stripped by the existing forwarding allowlist. The
@@ -171,9 +181,12 @@ selected app binding removes every effective value and supplies exactly one
 matching application key after header merges. Configured catalog or connection
 defaults for that header are rejected. The guard checks final origin/path,
 canonical catalog, app revision and exact bound credentials, and follows no
-redirect. There is no automatic retry of protected resource requests.
+redirect. Direct protected requests use a single attempt. Pool use is refused
+before credential decryption/refresh or agency calls; ordinary pools are unchanged.
 
-Tokens without refresh expire into the ordinary reconnect experience. Network,
+A still-valid bearer without a refresh token is usable until actual expiry even
+when refresh is opted in; it then enters expired/reconnect state. Disabled APEX
+providers refuse refresh before credential decryption or token-request construction. Network,
 application-key and subscription errors are not automatically relabeled as token
 expiry. No employer identity is inferred from an unverified JWT decode. Remote
 APEX revocation is unsupported and `revocation_supported=true` is rejected.

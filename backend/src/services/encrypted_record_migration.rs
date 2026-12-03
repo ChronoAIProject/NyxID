@@ -119,7 +119,7 @@ const REGISTRY: &[Entry] = &[
         fields: &[
             "client_id_encrypted",
             "client_secret_encrypted",
-            "apex_signing_key_encrypted",
+            "client_signing_key_encrypted",
             "apex_api_key_encrypted",
         ],
     },
