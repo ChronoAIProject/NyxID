@@ -196,6 +196,9 @@ pub(crate) async fn resolve_audio(
             )
         }
     };
+    if target.apex_binding.is_some() {
+        return Err(AppError::VoiceProviderUnavailable);
+    }
     let key = std::mem::take(&mut target.credential);
     if target.auth_method != "bearer" || key.is_empty() {
         return Err(AppError::VoiceProviderUnavailable);

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { apiClient, ApiError, api } from "./api-client";
+import { advanceAuthRevision } from "./auth-revision";
 
 const mockFetch = vi.fn();
 const { mockSetUser } = vi.hoisted(() => ({
@@ -179,6 +180,18 @@ describe("apiClient", () => {
 });
 
 describe("401 auth state handling", () => {
+  it("does not let a delayed profile 401 clear a newly confirmed session", async () => {
+    let release!: (response: Response) => void;
+    mockFetch.mockReturnValueOnce(new Promise<Response>(resolve => { release = resolve; }));
+    const pending = apiClient("/users/me");
+    const assertion = expect(pending).rejects.toThrow(ApiError);
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledOnce());
+    advanceAuthRevision();
+    release(jsonResponse({ error: "unauthorized", error_code: 1001, message: "Old session" }, 401));
+    await assertion;
+    expect(mockSetUser).not.toHaveBeenCalled();
+  });
+
   function errorResponse(
     status: number,
     errorCode: number,

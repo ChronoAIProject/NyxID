@@ -2099,6 +2099,23 @@ pub async fn validate_update_inputs(
     // and over-length values before provisioning a credential downstream
     // of a header-only update that would otherwise fail.
     if let Some(Some(list)) = default_request_headers {
+        if list.iter().any(|h| {
+            h.name
+                .eq_ignore_ascii_case(super::apex_oauth_service::API_KEY_HEADER)
+        }) && let Some(catalog_id) = &current.catalog_service_id
+            && let Some(catalog) = db
+                .collection::<crate::models::downstream_service::DownstreamService>(
+                    crate::models::downstream_service::COLLECTION_NAME,
+                )
+                .find_one(doc! {"_id":catalog_id})
+                .await?
+            && let Some(provider_id) = &catalog.provider_config_id
+            && super::apex_oauth_service::provider_is_managed(db, provider_id).await?
+        {
+            return Err(AppError::ValidationError(
+                "The APEX application key is managed by the OAuth application".into(),
+            ));
+        }
         super::default_header_service::validate_edit(
             list.clone(),
             current.default_request_headers.as_deref(),
@@ -2933,6 +2950,122 @@ mod tests {
         connect_test_database, test_user, test_user_endpoint, test_user_service,
     };
     use mongodb::bson::doc;
+
+    #[tokio::test]
+    async fn ordinary_header_preflight_keeps_dangling_provider_compatibility_and_managed_guards() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("headers_dangling_provider").await;
+        let owner = uuid::Uuid::new_v4().to_string();
+        let provider_id = uuid::Uuid::new_v4().to_string();
+        let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
+        catalog.id = uuid::Uuid::new_v4().to_string();
+        catalog.provider_config_id = Some(provider_id.clone());
+        db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+            .insert_one(&catalog)
+            .await
+            .unwrap();
+        let mut current = test_user_service(
+            "fixture-service",
+            &owner,
+            "fixture",
+            "fixture-endpoint",
+            Some(&catalog.id),
+            None,
+        );
+        let headers = Some(vec![
+            crate::models::default_request_header::DefaultRequestHeader {
+                name: "x-apex-apikey".into(),
+                value: "ordinary fixture header".to_owned().into(),
+                overridable: false,
+                sensitive: false,
+            },
+        ]);
+        validate_update_inputs(
+            &db,
+            &owner,
+            &current,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&headers),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let denied = Some(vec![
+            crate::models::default_request_header::DefaultRequestHeader {
+                name: "Authorization".into(),
+                value: "denied".to_owned().into(),
+                overridable: false,
+                sensitive: false,
+            },
+        ]);
+        assert!(matches!(
+            validate_update_inputs(
+                &db,
+                &owner,
+                &current,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&denied),
+                None,
+                None,
+                None
+            )
+            .await,
+            Err(AppError::ValidationError(_))
+        ));
+        let provider: crate::models::provider_config::ProviderConfig = bson::from_document(doc! {
+            "_id":&provider_id,"slug":"fixture","name":"Fixture","provider_type":"oauth2",
+            "credential_mode":"admin","is_active":true,"created_by":&owner,
+            "apex_profile":{"environment":"sandbox","resources":[]},
+            "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+        })
+        .unwrap();
+        db.collection::<crate::models::provider_config::ProviderConfig>(
+            crate::models::provider_config::COLLECTION_NAME,
+        )
+        .insert_one(&provider)
+        .await
+        .unwrap();
+        assert!(
+            matches!(validate_update_inputs(&db, &owner, &current, None, None, None, None, None, Some(&headers), None, None, None).await,
+            Err(AppError::ValidationError(message)) if message.contains("APEX application key"))
+        );
+        db.collection::<Document>(crate::models::provider_config::COLLECTION_NAME)
+            .delete_one(doc! {"_id":&provider_id})
+            .await
+            .unwrap();
+        let key: crate::models::user_api_key::UserApiKey = bson::from_document(doc! {
+            "_id":"fixture-key","user_id":&owner,"label":"Fixture","credential_type":"oauth2","status":"active",
+            "provider_config_id":&provider_id,"credential_epoch":1_i64,
+            "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now(),
+            "oauth_app_observation":{"source":"platform","credential_epoch":1_i64,"observed_at":bson::DateTime::now(),
+                "issuing_app":{"configuration_revision":1_i64,"catalog_service_id":&catalog.id,
+                    "provider_config_id":&provider_id,"client_fingerprint":"fixture","environment":"sandbox"}}
+        }).unwrap();
+        current.api_key_id = Some(key.id.clone());
+        let admission = super::super::apex_oauth_service::resource_binding(
+            &db,
+            None,
+            &key,
+            &current,
+            &catalog,
+            &catalog.base_url,
+        )
+        .await;
+        assert!(
+            matches!(admission, Err(AppError::CredentialUnavailable(message)) if message.contains("reconnect this connection"))
+        );
+        crate::test_utils::drop_test_database(&db).await;
+    }
 
     fn sample_identity_config() -> IdentityConfig {
         IdentityConfig {
