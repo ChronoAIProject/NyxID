@@ -1077,7 +1077,10 @@ async fn create_key_inner(
         };
         if let Some(provider) = provider.as_ref().filter(|p| p.apex_profile.is_some()) {
             super::apex_oauth_service::validate_catalog(provider, &svc)?;
-            if node_id.is_some() || !credential.is_empty() || endpoint_url.is_some() || byo_supplied
+            if node_id.is_some()
+                || !credential.is_empty()
+                || endpoint_url.is_some()
+                || !matches!(&oauth_client_credentials, OauthClientCredentialsInput::None)
             {
                 return Err(AppError::BadRequest(
                     "Managed APEX requires its canonical server OAuth connection".into(),

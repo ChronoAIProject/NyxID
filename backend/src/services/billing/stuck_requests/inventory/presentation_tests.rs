@@ -47,7 +47,7 @@ fn integrity_stuck_request_sentences_describe_eligibility_and_cleanup_without_a_
         add(
             &mut inventory,
             &format!("request-{n}"),
-            "eligible_now",
+            "owner_task_exited",
             true,
             "under_1h",
             "allowance",

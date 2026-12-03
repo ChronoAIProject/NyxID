@@ -202,8 +202,22 @@ parameters retain the addressed conversation underneath. Cold nested Back opens
 Settings, and Close returns to that chat. The native `/account/usage` route also
 accepts period/ownerId; the screen verifies owner eligibility. Web purchase,
 service and tab parameters are not forwarded as native actions. This navigation
-adds no wallet/provisioning/checkout request. Wallet availability and API support
-remain the read-only screen's responsibility.
+adds no provisioning or checkout request. Usage & credits reads personal setup
+metadata from `/billing/wallet/readiness` and balances only from the unchanged
+nullable `/billing/wallet/view`. It discards the readiness response's web wallet
+payload. The [billing wallet contract](../../docs/BILLING_UI_GLOSSARY.md#3-wallet-card)
+defines the states and backend recovery responsibility. Genuine pending and
+retryable failures refresh with server-advised 5–60 second bounded backoff for
+up to two minutes per screen activation or manual retry. Navigation away,
+backgrounding, offline state and account changes cancel reads and timers;
+entry, foreground and reconnect refresh the current person's observations.
+After the automatic budget ends, a status and manual Retry remain available.
+Ready, disabled, ineligible, unsupported and non-retryable states stop setup
+polling. Old servers retain supported read-only wallet information; a null
+wallet never triggers provisioning or implies pending setup. Grants, free
+allowances and optional usage history load independently of wallet readiness.
+Unavailable wallet data never becomes a zero balance. Native billing stays
+GET-only with no purchase actions or web purchase prompts.
 
 Native NyxAgent turns retain tool failures, activity bounds, saved live-reply
 checkpoints, queued/capacity timing, continuation and retry notices, delivery

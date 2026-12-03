@@ -17,6 +17,10 @@ test("settles rapid settings navigation and live refreshes under CPU and network
   await billingApi(page);
   await clarityTheme(page, 390, "dark");
   await settingsApi(page, { billingAvailable: true });
+  // Match the signed-in browser fixture to the host-local entry hint from login.
+  await context.addCookies([{
+    name: "nyxid_app_hint", value: "1", url: test.info().project.use.baseURL!,
+  }]);
   await page.addInitScript(() => {
     let handler: AssistantHttpMockHandler | undefined;
     let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -80,7 +84,7 @@ test("settles rapid settings navigation and live refreshes under CPU and network
   for (const [removed, canonical] of [
     ["permissions/specialists", "permissions"], ["tasks/groups", "tasks"],
     ["automations/budgets", "automations"], ["channels/adapters", "channels"],
-    ["notifications", undefined],
+    ["notifications", undefined], ["tasks/organizations", "tasks"],
   ] as const) {
     await sectionAddress(page, "/assistant", { panel: "nyxbot", panelTab: removed });
     await expect.poll(() => new URL(page.url()).searchParams.get("panelTab")).toBe(canonical ?? null);

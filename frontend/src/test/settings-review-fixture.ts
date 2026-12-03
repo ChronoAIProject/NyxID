@@ -1,4 +1,4 @@
-import { billingAgentUsage, billingAllowance, billingCatalog, billingGrant, billingRow, billingUsage, billingWallet } from "./billing-fixture";
+import { billingAgentUsage, billingAllowance, billingCatalog, billingGrant, billingRow, billingUsage, billingWallet, billingReadiness } from "./billing-fixture";
 import { currentBill, usageInvoices } from "./billing-bill-fixture";
 import { remoteMachineFixture } from "./remote-machine-fixture";
 
@@ -40,7 +40,7 @@ export function settingsReviewResponse(path: string): unknown {
     "/users/me": reviewOwner, "/sessions": [], "/orgs": { orgs: [] },
     "/catalog": { entries: billingCatalog }, "/keys": { keys: [] }, "/nodes": { nodes: [] }, "/saved-logins": [],
     "/onboarding/bindings": { bindings: [] }, "/analytics/preferences": { enabled: false },
-    "/billing/wallet": billingWallet({ owner_id: "owner", available: "95.123456789123", balance: "100.123456789123", pending_expiry: "1", overdraft_cap: "2" }),
+    "/billing/wallet/readiness": billingReadiness(billingWallet({ owner_id: "owner", available: "95.123456789123", balance: "100.123456789123", pending_expiry: "1", overdraft_cap: "2" })),
     "/billing/benefits": reviewBenefits,
     "/billing/usage": { ...reviewUsage, owner_id: "owner" },
     "/billing/bill": currentBill, "/billing/invoices": usageInvoices,

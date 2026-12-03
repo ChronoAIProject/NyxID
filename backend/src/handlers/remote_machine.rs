@@ -300,9 +300,21 @@ async fn require_platform_or_replay(
     if machine::has_recorded_request(&state.db, owner_id, machine_id, action, key, body).await? {
         return Ok(());
     }
-    let platform = request_platform(state, matches!(action, LifecycleAction::Create)).await;
+    let current = if let Some(id) = machine_id {
+        machine::get_machine(&state.db, owner_id, id).await?
+    } else {
+        None
+    };
+    let fresh_storage = current
+        .as_ref()
+        .map_or(matches!(action, LifecycleAction::Create), |m| {
+            m.sandbox_uid.is_none()
+        });
+    let platform = request_platform(state, fresh_storage).await;
     if platform.configuration_ready {
-        let operation = if matches!(action, LifecycleAction::Resume | LifecycleAction::Rekey) {
+        let operation = if matches!(action, LifecycleAction::Resume | LifecycleAction::Rekey)
+            && current.as_ref().is_some_and(|m| m.pvc_uid.is_some())
+        {
             crate::services::remote_machine_quota::Operation::RetainedVolumeResume
         } else {
             crate::services::remote_machine_quota::Operation::Create
@@ -349,11 +361,7 @@ pub async fn quote(
     let owner_id = owner(&auth)?;
     machine::require_remote_machines_enabled(&state.db, &owner_id).await?;
     machine::controlled_profile(&body.profile_version)?;
-    let platform = request_platform(&state, body.machine_id.is_none()).await;
-    if !platform.configuration_ready {
-        return Err(platform_error(&platform));
-    }
-    let (quota_operation, profile, policy_version) =
+    let (quota_operation, profile, policy_version, fresh_storage) =
         if let Some(machine_id) = body.machine_id.as_deref() {
             uuid::Uuid::parse_str(machine_id)
                 .map_err(|_| AppError::ValidationError("invalid machine_id".into()))?;
@@ -368,24 +376,36 @@ pub async fn quote(
             }
             if current.resource_state != crate::models::remote_machine::ResourceState::Paused
                 || current.free_slot != body.free_slot
-                || current.pvc_uid.is_none()
+                || current.native_uncertainty.is_some()
+                || (current.pvc_uid.is_none()
+                    && !machine::can_resume_without_retained_workspace(&current))
             {
                 return Err(AppError::Conflict(
                     "retained Machine is not ready for a resume quote".into(),
                 ));
             }
             (
-                crate::services::remote_machine_quota::Operation::RetainedVolumeResume,
+                if current.pvc_uid.is_some() {
+                    crate::services::remote_machine_quota::Operation::RetainedVolumeResume
+                } else {
+                    crate::services::remote_machine_quota::Operation::Create
+                },
                 current.profile,
                 current.policy_version,
+                current.sandbox_uid.is_none(),
             )
         } else {
             (
                 crate::services::remote_machine_quota::Operation::Create,
                 request_profile(&state, &body.profile_version)?,
                 POLICY_VERSION.to_owned(),
+                true,
             )
         };
+    let platform = request_platform(&state, fresh_storage).await;
+    if !platform.configuration_ready {
+        return Err(platform_error(&platform));
+    }
     if profile.image_digest == "unconfigured" {
         return Err(AppError::Conflict(
             "managed_machine_profile_unavailable_until_provider_configuration".into(),

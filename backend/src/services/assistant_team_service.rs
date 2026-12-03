@@ -1439,10 +1439,15 @@ impl std::fmt::Debug for CreateRequest {
     }
 }
 
+/// The capacity predicate shared by transactional creation and settings counts.
+pub fn live_specialists_filter(owner: &str) -> bson::Document {
+    doc! {"user_id":owner,"kind":"specialist","destroyed_at":bson::Bson::Null}
+}
+
 /// Typed refusal the tools render for the model.
 #[derive(Debug)]
 pub enum TeamRefusal {
-    LimitReached { limit: i32 },
+    LimitReached { limit: i32, live: u64 },
     NameTaken,
 }
 
@@ -1720,12 +1725,11 @@ async fn create_specialist_inner(
                         .session(&mut *session).await?;
                 }
                 let live = collection
-                    .count_documents(doc! {"user_id": &agent.user_id, "kind": "specialist",
-                    "destroyed_at": bson::Bson::Null})
+                    .count_documents(live_specialists_filter(&agent.user_id))
                     .session(&mut *session)
                     .await?;
                 if live >= limit.max(0) as u64 {
-                    return Ok(Err(TeamRefusal::LimitReached { limit }));
+                    return Ok(Err(TeamRefusal::LimitReached { limit, live }));
                 }
                 if collection
                     .find_one(doc! {"user_id": &agent.user_id, "kind": "specialist",

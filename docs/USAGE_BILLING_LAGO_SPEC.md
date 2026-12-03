@@ -177,13 +177,36 @@ settlement, ledger reference and Lago event. The primary transaction identity re
 unchanged; additional rows append `:component:{metric_code}`. A durable primary-row
 `pending_platform_usage` snapshot lets reconciliation finish partially materialized
 component settlements. Repeated opens/settlements reuse the same identities. Estimates
-use the request-byte token estimator for `tokens`, `input_tokens`, and
-`output_tokens` (the best available output proxy); `cache_read_tokens` and
-`cache_write_tokens` reserve one unit because the input estimate already covers
-cache quantities. Images use the request's `n` (default 1); requests and bytes
-reserve one unit. The request body is parsed for `n` only when an active platform
-price uses images. Standalone legacy metrics and resale retain their existing
-one-unit reservation gate. Zero final units release every hold
+use an opt-in bound on ordinary POST text-generation gateway, token-capturing or
+token-resale proxy (including pool gateway ingress), and NyxAgent egress routes:
+chat completions, completions, Responses (including compact), Messages and Gemini
+generate/streamGenerateContent. Input is request bytes / 4 rounded up (minimum one
+for a nonempty body), excluding JSON strings of at least 1 KiB that are pure base64
+or base64 data URIs and adding 1,600 input tokens per excluded payload, capped at
+the configured LLM body limit / 4. Base64 uses only `[A-Za-z0-9+/=_-]`; a data URI
+requires `data:`, a header of at most 128 bytes ending in `;base64` with no ASCII
+whitespace, a comma and a nonempty base64 payload. Ordinary `data:` text and pasted
+SSE remain text. Streamed bodies use Content-Length when available, otherwise zero
+input. Output accepts only positive integer caps for the matched protocol:
+Responses uses `max_output_tokens`; chat completions/completions uses the maximum
+of `max_completion_tokens` and `max_tokens`; Messages uses `max_tokens`; Gemini uses
+`generationConfig.maxOutputTokens`. Duplicate numeric fields retain the maximum
+positive value; absent, non-positive or malformed caps default to 4,096. Caps are
+clamped to 1..131,072. Only chat completions/completions uses `n` and only Gemini
+uses `generationConfig.candidateCount`, clamped to 1..16; other protocols use one
+candidate. Only Gemini adds positive `thinkingConfig.thinkingBudget` (within
+`generationConfig`), up to 131,072 tokens per candidate before multiplication.
+`tokens` reserves input + output, `input_tokens` reserves input and `output_tokens`
+reserves output, including standalone legacy and resale token layers even when
+the platform metric is requests or bytes. Cache-read/write reserves one because
+input already covers cache quantities. Images use positive `n` (default one);
+requests and bytes reserve one. Text bounds and image counts share one parse;
+other routes parse `n` only when an active platform price uses images. Other
+non-text routes retain their existing estimates and standalone legacy/resale
+one-unit gate. Larger token holds can exhaust allowance/grant headroom and spill
+to the wallet or refuse with 402 even when actual usage would fit; explicit
+output caps limit that hold.
+Settlement returns unused holds. Zero final units release every hold
 and emit no Lago event. Platform-key execution still bills the acting person.
 
 An allowance may select any configured primary/component unit on either lane, plus
@@ -294,9 +317,11 @@ pub struct UsageMeterRow {
 downstream send → `Forwarded` → on response, meter actual `quantity`, idempotent settle → `Finalized`
 → push to Lago → `lago_acked=true`. Error: downstream failure with `forwarded=false` → `Failed`
 (release hold). **Crash recovery (R3.3):** the sweep may release/abandon `Reserved` rows
-(`forwarded=false`, never sent — safe). It must **NOT** auto-free `Forwarded` rows (`forwarded=true`):
-downstream cost may already be incurred, so those are charged at the reservation or held pending Lago
-reconciliation / dead-lettered — never silently freed.
+(`forwarded=false`, never sent — safe). Forwarded rows use the
+[ordinary task-exit/generation-death ending rule](BILLING_EXACT_ACCOUNTING.md#d2-funding-conservation-and-recovery):
+recorded final evidence settles first; eligible genuinely unknown consumption is
+waived through a fenced, audited terminal decision. Dedicated protocols retain
+their own recovery rules.
 
 **Indexes** (`db.rs`, mirroring oracle patterns at `db.rs:1715-1743`):
 
@@ -565,6 +590,41 @@ pub trait LagoApi {
 `record_events_batch`, `wallet_balance`, and the entitlements endpoint path against the **installed**
 Lago via the §11 spike before freezing these signatures.
 
+**Automatic personal wallet lifecycle:** active Person signup commits an owner-unique
+`billing_wallet_setups` obligation in the same majority transaction as the user,
+including invited email/social signup. Provider calls stay outside that transaction;
+a Lago outage does not undo signup. Human login attempts a bounded durable enqueue.
+A server-only worker runs every five seconds under a renewable cluster lease, scans
+100 active-person IDs per durable keyset page (wrapping at the end), and scans up
+to 100 due candidates, admitting at most five real provisioning attempts per pass.
+Disabled/ineligible rows do not consume that attempt budget. The durable account
+row is the recovery responsibility
+for old users, missed hooks, interrupted login and billing enablement. Reads never
+create obligations. Discovery continues without an open client and is independent
+of `BILLING_RECONCILE_INTERVAL_SECS`.
+
+Before an automatic attempt, the worker checks the live active Person, personal
+erasure fence, `BILLING_ENABLED`, provider configuration, personal billing rollout
+and exact-accounting cutover. Organizations and service accounts are not automatic
+targets. Disabled-rollout rows leave the active due queue; provider coordination
+checkpoints remain intact. Discovery/login re-enrolls later enablement, and
+disabled logins skip enqueue transactions. Discovery skips already queued owners.
+Eligible failures retain safe categories and retry with exponential delay from 5 to 300 seconds. No arbitrary retry cutoff
+can discard an uncertain provider effect. Lease loss/drain stops at owner boundaries;
+the current ensure protocol keeps its financial lease and checkpoint safeguards.
+Setup metadata uses personal erasure admission and local cleanup and is excluded
+from exports as transient coordination. An existing committed wallet wins over
+stale setup metadata. Setup neither enrolls a payment method, starts a top-up,
+issues credits nor changes spending/price policy; ordinary provisioner defaults
+are unchanged.
+
+`BillingService::ensure_wallet` is the sole creation protocol. Its owner-scoped
+renewable lease, stable customer/subscription identities, durable wallet dispatch
+checkpoint, readback after uncertainty, quiet period and atomic wallet/accounting
+commit also govern lifecycle retries. Setup metadata never replaces or deletes
+those provider checkpoints. A crash after remote creation recovers by readback;
+a crash after local commit is ready even if setup cleanup is still pending.
+
 **Event schema (privacy allowlist):** send only
 `{ transaction_id, external_customer_id, code, timestamp, properties: { quantity, model?, service_code? } }`.
 **Never** `path`, raw `api_key_id`, bodies, or downstream URLs.
@@ -580,7 +640,8 @@ Lago via the §11 spike before freezing these signatures.
 
 1. Re-push `lago_acked=false AND updated_at < now-grace` rows.
 2. `Reserved && forwarded=false && updated_at < now-abandon_grace` → `Abandoned` (release holds).
-   **`Forwarded` rows are charged/held/dead-lettered, never auto-freed** (R3.3).
+   `Forwarded` rows follow the [D2 ending rule](BILLING_EXACT_ACCOUNTING.md#d2-funding-conservation-and-recovery)
+   (R3.3), preserving final evidence and dedicated protocol exclusions.
 3. Materialize any pending resale layer from its platform-row outbox marker, then re-apply the wallet
    move for `Finalized && released=false` past the settle grace or a due retryable `Failed` row
    through the same idempotent settlement path. Settlement retries use bounded exponential backoff
@@ -609,7 +670,7 @@ in `error_key()` (oracle 11000-block is the template).
 BILLING_ENABLED=false                 # refuse to SERVE a billing-active request unless meter+ledger(+gate for charging) are wired
 LAGO_API_URL=                         # e.g. http://lago-api:3000
 LAGO_API_KEY=                         # bearer for NyxID->Lago; network-isolate Lago
-LAGO_PLAN_CODE=starter                # default owner subscription plan created during provisioning/backfill
+LAGO_PLAN_CODE=starter                # default owner subscription plan created during provisioning
 LAGO_WEBHOOK_SECRET=                  # verify subscription.updated / wallet webhooks
 BILLING_RECONCILE_INTERVAL_SECS=300   # reconcile + balance sync sweep (0 disables); bounds fail-open drift window
 BILLING_RATE_CACHE_TTL_SECS=900
@@ -629,6 +690,10 @@ unless the required modules are wired — fail-closed, not honor-system (Hard re
 
 - **Admin (P1):** `ServiceBilling` in the service edit "Service Metadata" section; full write-path
   plumbing per §3.1 (R10); `nyxid catalog show <slug>` displays it.
+- **Personal readiness:** `GET /api/v1/billing/wallet/readiness` is an additive,
+  read-only first-party Person surface. Its exact schema, states and client retry
+  behavior are specified in [the wallet card contract](BILLING_UI_GLOSSARY.md#3-wallet-card).
+  Legacy `/wallet` and minimal `/wallet/view` retain their supported contracts.
 - **User API (P2/P4):** `GET /api/v1/billing/wallet`; `GET /api/v1/usage?period=` (per-service usage +
   cost from Lago `current_usage`, conditional on `BILLING_ENABLED` + live Lago + configured price, D5);
   `POST /api/v1/billing/topup` (P4, → Stripe via Lago).
@@ -647,8 +712,8 @@ unless the required modules are wired — fail-closed, not honor-system (Hard re
   Lago's OpenAPI: customer/subscription create conflict semantics, `events` batch support, wallet
   balance read, entitlements endpoint path, and the 422 error `code` sub-values.
 - Idempotent `ensure_customer`/`ensure_subscription` keyed by NyxID owner id (`external_customer_id`).
-- One-time, re-runnable backfill provisions a Lago customer + wallet per existing person/org owner,
-  behind `BILLING_ENABLED`.
+- Automatic existing-person recovery uses the bounded, gated lifecycle worker in §7.
+  Organizations retain explicit management; startup performs no synchronous wallet backfill.
 - Provisioning race (Lago reachable, customer not provisioned yet): gate **fails closed** except
   card-backed within cap.
 

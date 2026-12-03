@@ -34,6 +34,7 @@ function setup({ params = {}, states = {} }: { params?: { period?: string; owner
   } };
   const queryClient = { cancelQueries: async ({ queryKey }: { queryKey: unknown[] }) => { cancelled.push(plain(queryKey)); } };
   const defaults: Record<string, State> = {
+    readiness: ready({ status: "ready", reason: null, retryable: false, retryAfterSeconds: null }),
     wallet: ready(contracts.walletSchema.parse(walletFixture)),
     usage: ready(contracts.usageSchema.parse(usageFixture)),
     grants: ready(contracts.grantsSchema.parse({ grants: [grantFixture] })),
@@ -60,7 +61,7 @@ function setup({ params = {}, states = {} }: { params?: { period?: string; owner
     "../../lib/auth/authEpoch": { getAuthEpoch: () => epoch },
     "../auth/AuthSessionContext": { useAuthSession: () => ({ isAuthenticated: authenticated }) },
     "../../lib/api/ApiError": { ApiError },
-    "../../lib/api/billingApi": { billingApi: Object.fromEntries(["wallet", "organizations", "usage", "grants", "allowances"].map((method) => [method, async (...args: unknown[]) => { reads.push({ method, args }); }])) },
+    "../../lib/api/billingApi": { billingApi: Object.fromEntries(["readiness", "wallet", "organizations", "usage", "grants", "allowances"].map((method) => [method, async (...args: unknown[]) => { reads.push({ method, args }); }])) },
     "./billingContracts": contracts,
     "./credits": credits,
     "./BillingPresentation": Object.fromEntries(["BillingHistoryRow", "BillingServiceCard", "BillingWalletCard"].map((name) => [name, name])),
@@ -69,6 +70,7 @@ function setup({ params = {}, states = {} }: { params?: { period?: string; owner
   const harness = hookHarness<Element>(mocks);
   // The real pull-refresh hook runs on the harness's React.
   mocks["../../hooks/usePullRefresh"] = harness.load(fileURLToPath(new URL("../../hooks/usePullRefresh.ts", import.meta.url)));
+  mocks["./useWalletReadiness"] = harness.load(fileURLToPath(new URL("./useWalletReadiness.ts", import.meta.url)));
   const { UsageCreditsScreen } = harness.load(fileURLToPath(new URL("./UsageCreditsScreen.tsx", import.meta.url))) as { UsageCreditsScreen: (props: unknown) => Element };
   harness.mount(() => UsageCreditsScreen({ route: { params } }));
   const all = () => elements(harness.value());
@@ -111,10 +113,10 @@ test("personal balance alone is visible, without headings, account selectors or 
   assert.equal(screen.all().some((item) => item.props.accessibilityRole === "link" || item.props.href || item.props.url), false);
   assert.equal(screen.all().some((item) => item.type === "ActionButton" && /top.?up|buy|purchase|checkout|add credits/i.test(item.props.label)), false);
   await screen.readEnabled();
-  assert.deepEqual(screen.reads.map((read) => read.method).sort(), ["allowances", "grants", "wallet"]);
+  assert.deepEqual(screen.reads.map((read) => read.method).sort(), ["allowances", "grants", "readiness", "wallet"]);
   for (const method of ["grants", "allowances"]) assert.equal(screen.reads.find((read) => read.method === method)!.args[0], undefined);
   await screen.refresh();
-  assert.deepEqual(screen.refreshed.sort(), ["allowances", "grants", "wallet"]);
+  assert.deepEqual(screen.refreshed.sort(), ["allowances", "grants", "readiness", "wallet"]);
 });
 
 test("history expansion enables usage and period selection; collapse cancels and excludes it from refresh", async (t) => {
@@ -141,21 +143,22 @@ test("history expansion enables usage and period selection; collapse cancels and
 });
 
 for (const state of ["unsupported", "disabled"] as const) {
-  test(`${state} billing renders one whole-screen state`, async (t) => {
-    const screen = setup({ states: { wallet: { data: { kind: state } }, grants: { data: { kind: state } }, allowances: { data: { kind: state } } } });
+  test(`${state} billing preserves independent history access`, async (t) => {
+    const screen = setup({ states: { readiness: { data: { kind: state } }, wallet: { data: { kind: state } }, grants: { data: { kind: state } }, allowances: { data: { kind: state } } } });
     t.after(screen.harness.unmount);
-    assert.equal(screen.all().filter((item) => item.type === "Notice").length, 1);
+    assert.ok(screen.all().filter((item) => item.type === "Notice").length >= 1);
     assert.match(screen.text(), state === "unsupported" ? /Billing isn't available on this server/ : /Billing isn't enabled for this account/);
-    assert.equal(screen.all().some((item) => item.type === "BillingWalletCard" || item.type === "BillingHistoryRow"), false);
+    assert.equal(screen.all().some((item) => item.type === "BillingWalletCard"), false);
     await screen.find("ActionButton", "Retry").props.onPress();
     await screen.harness.settle();
-    assert.deepEqual(screen.refreshed.sort(), ["allowances", "grants", "wallet"]);
+    assert.deepEqual(screen.refreshed.sort(), ["allowances", "grants", "readiness", "wallet"]);
+    screen.states.readiness = { data: { kind: "unsupported" } };
     screen.states.wallet = ready(null);
     screen.states.grants = ready({ grants: [] });
     screen.states.allowances = ready({ allowances: [] });
     screen.harness.render();
     assert.match(screen.text(), /No billing account yet/);
-    assert.doesNotMatch(screen.text(), /isn't available|isn't enabled/);
+    assert.doesNotMatch(screen.text(), /isn't enabled/);
     assert.equal(screen.queries.get("usage")!.enabled, false);
   });
 }
@@ -192,14 +195,14 @@ test("only a pull shows the refresh spinner, never a background fetch", async (t
   assert.equal(screen.harness.value().props.refreshing, true);
   await screen.harness.settle();
   assert.equal(screen.harness.value().props.refreshing, false);
-  assert.deepEqual(screen.refreshed.sort(), ["allowances", "grants", "wallet"]);
+  assert.deepEqual(screen.refreshed.sort(), ["allowances", "grants", "readiness", "wallet"]);
 });
 
 test("explicit wallet absence remains distinct even when benefit routes are unsupported", (t) => {
-  const screen = setup({ states: { wallet: ready(null), grants: { data: { kind: "unsupported" } }, allowances: { data: { kind: "unsupported" } } } });
+  const screen = setup({ states: { readiness: { data: { kind: "unsupported" } }, wallet: ready(null), grants: { data: { kind: "unsupported" } }, allowances: { data: { kind: "unsupported" } } } });
   t.after(screen.harness.unmount);
   assert.match(screen.text(), /No billing account yet/);
-  assert.doesNotMatch(screen.text(), /isn't available/);
+  assert.match(screen.text(), /Account setup status isn't available/);
 });
 
 test("collapsed history ignores cached errors; expanded history has one retry state or an empty list", async (t) => {
@@ -289,4 +292,69 @@ test("large service lists expand only inside optional history", (t) => {
   screen.find("SettingsRow", "Show More Services").props.onPress();
   screen.harness.flush();
   assert.equal(screen.all().filter((item) => item.type === "BillingServiceCard").length, 11);
+});
+
+test("genuine pending setup keeps benefits and usage independently readable without a wallet zero", async (t) => {
+  const screen = setup({ states: {
+    readiness: ready({ status: "provisioning", reason: "setup_pending", retryable: true, retryAfterSeconds: 5 }), wallet: ready(null),
+  } });
+  t.after(screen.harness.unmount);
+  assert.match(screen.text(), /Preparing your billing account/);
+  assert.doesNotMatch(screen.text(), /No billing account yet|0 credits/);
+  assert.equal(screen.find("BillingWalletCard").props.wallet, undefined);
+  assert.equal(screen.find("BillingWalletCard").props.grants.length, 1);
+  assert.equal(screen.find("BillingWalletCard").props.allowances.length, 1);
+  screen.toggle();
+  assert.equal(screen.queries.get("usage")!.enabled, true);
+  assert.equal(screen.all().some((item) => item.type === "BillingServiceCard"), true);
+  screen.states.readiness = ready({ status: "ready", reason: null, retryable: false, retryAfterSeconds: null });
+  screen.harness.render();
+  assert.deepEqual(screen.refreshed, ["wallet"], "ready observation refreshes a null minimal view once");
+  screen.harness.render();
+  assert.deepEqual(screen.refreshed, ["wallet"]);
+  screen.states.wallet = ready(contracts.walletSchema.parse({ ...walletFixture, balance: "0", available: "0" }));
+  screen.harness.render();
+  assert.equal(screen.find("BillingWalletCard").props.wallet.available, "0");
+  assert.doesNotMatch(screen.text(), /Preparing|unavailable/);
+});
+
+test("failed and ineligible readiness are truthful while independently returned benefits remain visible", (t) => {
+  const screen = setup({ states: { wallet: ready(null), readiness: ready({ status: "failed", reason: "provider_unavailable", retryable: true, retryAfterSeconds: 60 }) } });
+  t.after(screen.harness.unmount);
+  assert.match(screen.text(), /temporarily unavailable/);
+  assert.doesNotMatch(screen.text(), /Preparing|No billing account yet/);
+  assert.equal(screen.find("BillingWalletCard").props.wallet, undefined);
+  screen.states.readiness = ready({ status: "failed", reason: "setup_failed", retryable: false, retryAfterSeconds: null });
+  screen.harness.render();
+  assert.match(screen.text(), /Could not prepare your billing account/);
+  screen.states.readiness = ready({ status: "not_eligible", reason: "account_ineligible", retryable: false, retryAfterSeconds: null });
+  screen.harness.render();
+  assert.match(screen.text(), /isn't eligible/);
+  assert.equal(screen.find("BillingWalletCard").props.grants.length, 1);
+});
+
+test("unsupported readiness preserves an older server's minimal wallet and real empty usage", (t) => {
+  const screen = setup({ states: {
+    readiness: { data: { kind: "unsupported" } },
+    usage: ready(contracts.usageSchema.parse({ ...usageFixture, rows: [] })),
+  } });
+  t.after(screen.harness.unmount);
+  assert.match(screen.text(), /Account setup status isn't available/);
+  assert.equal(screen.find("BillingWalletCard").props.wallet.available, "-1.334567890126");
+  screen.toggle();
+  assert.match(screen.text(), /No usage recorded/);
+});
+
+test("one failed resource leaves independently available balances and history accessible", async (t) => {
+  const screen = setup({ states: { wallet: { isError: true, error: new Error("network") }, allowances: { isError: true, error: new Error("network") } } });
+  t.after(screen.harness.unmount);
+  assert.equal(screen.all().some((item) => item.type === "SkeletonRows" && item.props.accessibilityLabel === "Loading balance"), true);
+  assert.doesNotMatch(screen.text(), /Could not load billing details/);
+  await screen.harness.settle();
+  assert.match(screen.text(), /Could not load billing details/);
+  assert.match(screen.text(), /Could not load free usage/);
+  assert.equal(screen.find("BillingWalletCard").props.wallet, undefined);
+  assert.equal(screen.find("BillingWalletCard").props.grants.length, 1);
+  screen.toggle();
+  assert.equal(screen.queries.get("usage")!.enabled, true);
 });

@@ -152,8 +152,7 @@ pub struct PublicConfigResponse {
 ///
 /// Returns public configuration needed by the frontend (no auth required).
 pub async fn public_config(State(state): State<AppState>) -> AppResult<Json<PublicConfigResponse>> {
-    let invite_code_required = feature_flag_service::invitation_code_required(&state.db).await?;
-    let mobile_new_domains = feature_flag_service::mobile_new_domains_enabled(&state.db).await?;
+    let flags = feature_flag_service::public_config_flags(&state.db).await?;
     let base = state.config.base_url.trim_end_matches('/');
 
     let mut social_providers = Vec::new();
@@ -210,10 +209,10 @@ pub async fn public_config(State(state): State<AppState>) -> AppResult<Json<Publ
         node_ws_url: format!("{ws_base}/api/v1/nodes/ws"),
         version: env!("CARGO_PKG_VERSION").to_string(),
         social_providers,
-        invite_code_required,
+        invite_code_required: flags.invite_code_required,
         email_auth_enabled: state.config.email_auth_enabled,
         browser_sso_enabled: state.config.browser_sso.upstream.is_some(),
-        mobile_new_domains,
+        mobile_new_domains: flags.mobile_new_domains,
         crash_diagnostics_offered: crate::services::crash_report_service::public_config::offered(
             &state.db,
         ),
@@ -579,26 +578,80 @@ mod tests {
             let reads = commands.lock().unwrap().clone();
             assert_eq!(
                 reads.len(),
-                2,
-                "only the existing public flag reads: {reads:?}"
+                1,
+                "expected one batched public flag read: {reads:?}"
             );
-            for (command, key) in reads
+            assert_eq!(
+                reads[0].get_str("find").unwrap(),
+                crate::models::feature_flag_override::COLLECTION_NAME
+            );
+            let flag_keys: Vec<&str> = reads[0]
+                .get_document("filter")
+                .unwrap()
+                .get_document("flag_key")
+                .unwrap()
+                .get_array("$in")
+                .unwrap()
                 .iter()
-                .zip(["auth:invitation-code", "mobile:new-domains"])
-            {
-                assert_eq!(
-                    command.get_str("find").unwrap(),
-                    crate::models::feature_flag_override::COLLECTION_NAME
-                );
-                assert_eq!(
-                    command
-                        .get_document("filter")
-                        .unwrap()
-                        .get_str("flag_key")
-                        .unwrap(),
-                    key
-                );
-            }
+                .map(|value| value.as_str().unwrap())
+                .collect();
+            assert_eq!(flag_keys, ["auth:invitation-code", "mobile:new-domains"]);
         }
+    }
+
+    #[tokio::test]
+    async fn public_config_reflects_global_flag_overrides_in_single_query() {
+        use crate::{
+            services::feature_flag_service::{
+                self as flags, FlagTarget, INVITATION_CODE_FLAG_KEY, MOBILE_NEW_DOMAINS_FLAG_KEY,
+            },
+            test_utils::*,
+        };
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        use std::sync::{Arc, Mutex};
+
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let seen = commands.clone();
+        let db = connect_test_database_with_command_handler(
+            "public_config_flag_overrides",
+            EventHandler::callback(move |event| {
+                if let CommandEvent::Started(event) = event {
+                    seen.lock().unwrap().push(event.command);
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let state = test_app_state(db.clone());
+
+        flags::set_platform_override(
+            &db,
+            INVITATION_CODE_FLAG_KEY,
+            &FlagTarget::Global,
+            false,
+            "actor",
+        )
+        .await
+        .unwrap();
+        flags::set_platform_override(
+            &db,
+            MOBILE_NEW_DOMAINS_FLAG_KEY,
+            &FlagTarget::Global,
+            true,
+            "actor",
+        )
+        .await
+        .unwrap();
+
+        commands.lock().unwrap().clear();
+        let response = public_config(State(state)).await.unwrap().0;
+        assert!(!response.invite_code_required);
+        assert!(response.mobile_new_domains);
+        let reads = commands.lock().unwrap().clone();
+        assert_eq!(
+            reads.len(),
+            1,
+            "public_config should issue one batched MongoDB read: {reads:?}"
+        );
     }
 }

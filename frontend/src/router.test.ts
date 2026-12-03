@@ -170,6 +170,30 @@ import type { User } from "./types/api";
 const initialAuth = useAuthStore.getState();
 afterEach(() => useAuthStore.setState(initialAuth));
 
+describe.each([
+  ["/dashboard", "/billing", "?tab=usage"],
+  ["/assistant", "/assistant", "?panel=billing"],
+] as const)("Protected route transition %s", (id, pathname, searchStr) => {
+  it("redirects inside the router so sign-out HTTP can finish", async () => {
+    const route = Object.values(router.routesById).find(entry => entry.id === id);
+    if (!route?.options.beforeLoad) throw new Error("Protected route guard missing");
+    useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: false });
+    const assign = vi.spyOn(window.location, "assign").mockImplementation(() => {});
+    try {
+      await expect(Promise.resolve().then(() => route.options.beforeLoad!({ location: { pathname, searchStr } } as never))).rejects.toMatchObject({
+        options: { to: "/login", search: { return_to: `${window.location.origin}${pathname}${searchStr}` } },
+      });
+      expect(assign).not.toHaveBeenCalled();
+    } finally { assign.mockRestore(); }
+  });
+  it("waits while the existing session is still being restored", async () => {
+    const route = Object.values(router.routesById).find(entry => entry.id === id);
+    if (!route?.options.beforeLoad) throw new Error("Protected route guard missing");
+    useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: true });
+    await expect(Promise.resolve().then(() => route.options.beforeLoad!({ location: { pathname, searchStr } } as never))).resolves.toBeUndefined();
+  });
+});
+
 it.each([false, true])("keeps direct sign-in accessible and handles pending skill intent (matching return: %s)", (matchingReturn) => {
   const auth = Object.values(router.routesById).find(route => route.id === "/auth");
   if (!auth?.options.beforeLoad) throw new Error("Auth guard missing");

@@ -2333,6 +2333,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/profile/sync", post(handlers::billing::sync_profile))
         .route("/wallet/view", get(handlers::billing::view_wallet))
+        .route(
+            "/wallet/readiness",
+            get(handlers::billing::wallet_readiness),
+        )
         .route("/topup", post(handlers::billing::create_topup))
         .route("/topups", get(handlers::billing::list_topups))
         .route(
@@ -3312,6 +3316,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/nyxagent/agents/{id}/memory/{note_id}",
             delete(handlers::assistant_team::delete_memory),
+        )
+        .route(
+            "/nyxagent/settings/organizations",
+            get(handlers::assistant_team::get_organization_limits),
+        )
+        .route(
+            "/nyxagent/settings/organizations/{org_id}",
+            axum::routing::put(handlers::assistant_team::update_organization_limit),
         )
         .route(
             "/nyxagent/settings",

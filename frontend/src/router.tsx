@@ -538,7 +538,7 @@ const standaloneAuthBeforeLoad = async ({
   if (!isAuthenticated && !isLoading) {
     const returnPath = `${location.pathname}${location.searchStr}`;
     const returnTo = `${window.location.origin}${returnPath}`;
-    window.location.assign(`/login?return_to=${encodeURIComponent(returnTo)}`);
+    throw redirect({ to: "/login", search: { return_to: returnTo } });
   }
 };
 
@@ -609,10 +609,7 @@ const dashboardLayout = createRoute({
       const returnPath = `${location.pathname}${location.searchStr}`;
       if (returnPath !== "/") {
         const returnTo = `${window.location.origin}${returnPath}`;
-        window.location.assign(
-          `/login?return_to=${encodeURIComponent(returnTo)}`,
-        );
-        return;
+        throw redirect({ to: "/login", search: { return_to: returnTo } });
       }
       throw redirect({ to: "/login" });
     }
