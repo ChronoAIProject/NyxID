@@ -346,7 +346,7 @@ async fn reconcile_outcomes_preserve_transient_content_purge_private_and_fence_c
         let before = chrono::Utc::now();
         let retained = serde_json::to_value(&previous).unwrap();
         apply_result(&mut previous, &mut state, &entry.curated, None, result);
-        assert_eq!(state.mechanical, MechanicalState::Verified);
+        assert!(state.mechanical == MechanicalState::Verified);
         assert_eq!(state.last_success_at, success);
         assert_eq!(state.last_error_code.as_deref(), Some(reason));
         assert_eq!(serde_json::to_value(&previous).unwrap(), retained);
