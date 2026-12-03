@@ -379,6 +379,7 @@ pub(crate) async fn bound_target(
         service.requires_user_credential = false;
     }
     Ok(Some(proxy_service::ProxyTarget {
+        apex_binding: None,
         catalog_is_public: crate::services::catalog_service::is_public_unowned_discovery_entry(
             &service,
         ),

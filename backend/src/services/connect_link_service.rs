@@ -1847,6 +1847,10 @@ mod tests {
 
     fn test_oauth_provider() -> ProviderConfig {
         ProviderConfig {
+            apex_profile: None,
+            client_assertion: None,
+            client_signing_key_encrypted: None,
+            apex_api_key_encrypted: None,
             secret_context_versions: Default::default(),
             id: Uuid::new_v4().to_string(),
             slug: format!("connect-link-oauth-{}", Uuid::new_v4()),

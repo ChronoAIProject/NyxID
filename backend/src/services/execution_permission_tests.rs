@@ -670,6 +670,7 @@ fn oauth_refresh_preserves_coverage_but_account_replacement_invalidates() {
     let service = crate::models::downstream_service::test_helpers::dummy_service();
     let mut resolution = UserServiceResolution {
         target: ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,

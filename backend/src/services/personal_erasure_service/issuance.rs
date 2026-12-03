@@ -178,6 +178,7 @@ pub(crate) async fn received(
     let material = RevocationMaterial::new(
         provider.clone(),
         Some(ResolvedOAuthCredentials {
+            signing_key: None,
             app_source: credentials.app_source,
             client_id: credentials.client_id.clone(),
             client_secret: credentials.client_secret.clone(),
@@ -407,6 +408,7 @@ mod tests {
     pub(super) fn app() -> (ProviderConfig, ResolvedOAuthCredentials) {
         let provider = bson::from_document(doc! {"_id":"provider","slug":"provider","name":"Provider","provider_type":"oauth2","is_active":true,"created_by":"admin","created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}).unwrap();
         let credentials = ResolvedOAuthCredentials {
+            signing_key: None,
             app_source: crate::services::oauth_app_source::OAuthAppSource::Platform,
             client_id: "test-app".to_owned().into(),
             client_secret: Some("distinctive-app-secret".to_owned().into()),
@@ -1303,6 +1305,7 @@ pub(crate) async fn install_current_key_in_session(
             "Credential material does not match the received response".into(),
         ));
     }
+    super::super::apex_oauth_service::fence_installation_in_session(db, row, &mut *tx).await?;
     installed_in_session(
         db,
         &attempt,
