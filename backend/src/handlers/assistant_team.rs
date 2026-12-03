@@ -2202,10 +2202,10 @@ async fn dispatch_specialists(
             ))
             .await?
             {
-                Err(TeamRefusal::LimitReached { limit }) => (
-                    json!({"error": "limit_reached", "limit": limit,
-                        "instructions": "Reuse or destroy a specialist first, or tell the user \
-                            they can raise the limit in NyxBot settings."}),
+                Err(TeamRefusal::LimitReached { limit, live }) => (
+                    limit_reached(state, owner, resource_owner, limit, live)
+                        .await?
+                        .0,
                     true,
                 ),
                 Err(TeamRefusal::NameTaken) => refusal(
@@ -4208,6 +4208,54 @@ pub async fn grant_services(
     Ok(Json(json!({"services":services})))
 }
 
+/// Both creation surfaces derive scope from the resource owner, never the actor's settings.
+async fn limit_reached(
+    state: &AppState,
+    actor: &str,
+    owner: &str,
+    limit: i32,
+    live: u64,
+) -> AppResult<(Value, String)> {
+    use crate::services::{
+        assistant_links::AssistantPage, assistant_org_settings_service::limit_organization,
+    };
+    let org = limit_organization(&state.db, actor, owner).await?;
+    let can_change = org.as_ref().is_none_or(|org| org.can_edit);
+    let organization = org.map(|org| json!({"id":org.id,"name":org.name}));
+    let page = if organization.is_some() {
+        AssistantPage::OrganizationAgentLimits
+    } else {
+        AssistantPage::NyxBotSettings { section: None }
+    };
+    let url = page.url(&state.config.frontend_url);
+    let message = if let Some(org) = &organization {
+        format!(
+            "{} has reached its limit of live specialists ({limit}). An organization admin can raise it in NyxBot settings, or destroy a specialist.",
+            org["name"].as_str().unwrap_or(owner)
+        )
+    } else {
+        format!(
+            "You've reached your limit of live specialists ({limit}). Destroy a specialist, or raise your limit in NyxBot settings."
+        )
+    };
+    let instructions = match (organization.is_some(), can_change) {
+        (true, false) => {
+            "Reuse or destroy a specialist first, or give the user settings_url and ask them to have an organization Admin change the limit there."
+        }
+        (true, true) => {
+            "Reuse or destroy a specialist first, or give the user settings_url; an organization Admin changes the organization's limit there."
+        }
+        (false, _) => {
+            "Reuse or destroy a specialist first, or give the user settings_url to raise their personal limit in NyxBot settings."
+        }
+    };
+    let mut payload = json!({"error":"limit_reached","limit":limit,"live":live,"scope":if organization.is_some() {"organization"} else {"personal"},"can_change_limit":can_change,"settings_url":url,"instructions":instructions});
+    if let Some(org) = organization {
+        payload["organization"] = org;
+    }
+    Ok((payload, message))
+}
+
 /// The owner creates a specialist directly.
 pub async fn create_agent(
     State(state): State<AppState>,
@@ -4252,9 +4300,11 @@ pub async fn create_agent(
     ))
     .await?
     {
-        Err(TeamRefusal::LimitReached { limit }) => Err(AppError::Conflict(format!(
-            "You already have {limit} live agents; destroy one or raise the limit in settings"
-        ))),
+        Err(TeamRefusal::LimitReached { limit, live }) => Err(AppError::Conflict(
+            limit_reached(&state, &owner, &resource_owner, limit, live)
+                .await?
+                .1,
+        )),
         Err(TeamRefusal::NameTaken) => Err(AppError::Conflict(
             "A live agent already uses that name".into(),
         )),
@@ -4756,6 +4806,78 @@ impl SettingsResponse {
             system_skills_for_specialists: eligible.then_some(row.system_skills_for_specialists),
         }
     }
+}
+
+#[derive(Serialize)]
+pub struct OrganizationLimitResponse {
+    org_id: String,
+    name: String,
+    slug: String,
+    role: &'static str,
+    can_edit: bool,
+    live_specialists: u64,
+    max_live_subagents: i32,
+}
+impl From<crate::services::assistant_org_settings_service::OrganizationLimit>
+    for OrganizationLimitResponse
+{
+    fn from(value: crate::services::assistant_org_settings_service::OrganizationLimit) -> Self {
+        Self {
+            org_id: value.org_id,
+            name: value.name,
+            slug: value.slug,
+            role: value.role,
+            can_edit: value.can_edit,
+            live_specialists: value.live_specialists,
+            max_live_subagents: value.max_live_subagents,
+        }
+    }
+}
+#[derive(Serialize)]
+pub struct OrganizationLimitsResponse {
+    organizations: Vec<OrganizationLimitResponse>,
+    max_live_subagents_limit: i32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationLimitRequest {
+    max_live_subagents: i32,
+}
+
+async fn require_org_settings(state: &AppState, auth: &AuthUser) -> AppResult<String> {
+    super::login_client_context::require_first_party_human(auth)?;
+    let actor = auth.user_id.to_string();
+    engine::require_enabled(&state.db, &actor).await?;
+    crate::services::org_agent_service::require_creation_enabled(&state.db, &actor).await?;
+    Ok(actor)
+}
+pub async fn get_organization_limits(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> AppResult<Json<OrganizationLimitsResponse>> {
+    let actor = require_org_settings(&state, &auth).await?;
+    let organizations =
+        crate::services::assistant_org_settings_service::list(&state.db, &actor).await?;
+    Ok(Json(OrganizationLimitsResponse {
+        organizations: organizations.into_iter().map(Into::into).collect(),
+        max_live_subagents_limit: crate::models::assistant_settings::MAX_LIVE_SUBAGENTS_LIMIT,
+    }))
+}
+pub async fn update_organization_limit(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(org_id): Path<String>,
+    Json(body): Json<OrganizationLimitRequest>,
+) -> AppResult<Json<OrganizationLimitResponse>> {
+    require_org_settings(&state, &auth).await?;
+    let entry = crate::services::assistant_org_settings_service::update(
+        &state.db,
+        &crate::services::audit_service::AuditActor::from_auth_user(&auth),
+        &org_id,
+        body.max_live_subagents,
+    )
+    .await?;
+    Ok(Json(entry.into()))
 }
 
 pub async fn get_settings(
@@ -5370,3 +5492,7 @@ mod future_size_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "assistant_org_settings_tests.rs"]
+mod organization_limits_tests;

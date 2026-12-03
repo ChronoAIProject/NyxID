@@ -84,7 +84,9 @@ function fixture() {
   return { repo, root, locales, git, adopt, base, branch, onto, verify, catalog };
 }
 
-describe("adopt legacy catalogs using real Git snapshots", () => {
+// Each case runs several real Git/Node processes, with some also running tsc.
+// Allow subprocess startup and disk IO to complete on shared build hosts.
+describe("adopt legacy catalogs using real Git snapshots", { timeout: 30_000 }, () => {
   it.each(["merge", "rebase"])("resolves a real %s, stages every catalog family and rewrites legacy imports so they type-check", (mode) => {
     const f = fixture();
     const args = mode === "merge" ? ["merge", "--no-commit", "split"] : ["rebase", "split"];

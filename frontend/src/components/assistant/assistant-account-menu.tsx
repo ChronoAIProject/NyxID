@@ -1,11 +1,15 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useAccountPanel } from "@/hooks/use-account-panel";
+import { useFeature } from "@/hooks/use-feature-flag";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
 import type { AccountPanel, AccountPanelParams } from "@/lib/assistant/account-panel-search";
 import { useRef, type MouseEvent, type ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   ChartNoAxesCombined,
+  Bot,
+  Gauge,
   LogOut,
   Settings,
   SlidersHorizontal,
@@ -27,6 +31,7 @@ export function AssistantAccountMenuItems({ onPanel }: { readonly onPanel: (pane
   useUiTranslation();
   const user = useAuthStore((state) => state.user);
   const billingAvailable = isBillingAvailable(user);
+  const nyxbotAvailable = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
   const dismissDrawer = useAssistantDrawerDismiss();
   const logout = useLogout();
   const navigate = useNavigate();
@@ -59,6 +64,12 @@ export function AssistantAccountMenuItems({ onPanel }: { readonly onPanel: (pane
       )}
       <DropdownMenuItem onSelect={() => onPanel("settings")}>
         <Settings aria-hidden="true" />{translateUi("Settings")}</DropdownMenuItem>
+      {nyxbotAvailable ? <>
+        <DropdownMenuItem onSelect={() => onPanel("nyxbot")}>
+          <Bot aria-hidden="true" />{translateUi("NyxBot settings")}</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => onPanel("nyxbot", { panelTab: "tasks" })}>
+          <Gauge aria-hidden="true" />{translateUi("Upper limits")}</DropdownMenuItem>
+      </> : null}
       {billingAvailable ? <>
         <DropdownMenuItem onSelect={() => onPanel("billing", { panelTab: "billing" })}>
           <WalletCards aria-hidden="true" />{translateUi("Billing")}</DropdownMenuItem>

@@ -3,6 +3,7 @@ import { sectionNavigation } from "@/lib/section-navigation";
 export const NYXBOT_SETTINGS_SECTIONS = [
   "permissions",
   "tasks",
+  "tasks/organizations",
   "automations",
   "notifications",
   "channels",
@@ -13,6 +14,7 @@ export type NyxBotSettingsSection = (typeof NYXBOT_SETTINGS_SECTIONS)[number];
 export const NYXBOT_SETTINGS_TITLES: Record<NyxBotSettingsSection, string> = {
   permissions: "Permissions",
   tasks: "Tasks & specialists",
+  "tasks/organizations": "Organization agents",
   automations: "Automations",
   notifications: "Notifications",
   channels: "Chats & channels",
@@ -28,6 +30,7 @@ export const availableNyxBotSettingsSection = navigation.available;
 export const NYXBOT_SETTINGS_KEYWORDS: Record<NyxBotSettingsSection, readonly string[]> = {
   permissions: ["access mode", "Auto", "Full access", "approvals", "requests", "deny", "route", "grants"],
   tasks: ["continuations", "limits", "resume", "live specialists", "concurrent", "parallel", "handoffs", "per message", "per hour"],
+  "tasks/organizations": ["organization", "specialists", "limit", "live specialists"],
   automations: ["schedules", "webhooks", "recurring", "timezone", "budgets", "runs", "interval"],
   notifications: ["push", "phone", "kinds"],
   channels: ["bots", "Telegram", "Discord", "Slack", "organisation"],
