@@ -77,7 +77,10 @@ No-credential revocation fallback for ordinary providers remains supported.
 Authorization/token URLs and a configured assertion audience must be HTTPS in
 the effective stored configuration and at use. Only test builds permit HTTP on
 127.0.0.1. Bootstrap publication permits an unset audience; OAuth remains closed.
-An Admin can generate a key with `rotate_apex_signing_key`, or import a single
+Applying a managed profile without a PEM or explicit rotation/generation flag
+leaves a keyless provider keyless; its JWKS route returns 404. The profile can
+be applied first and the prepared identity imported later without rotation.
+An Admin generates a key only with `rotate_apex_signing_key`, or imports a single
 unencrypted PKCS#8 P-256 PEM through write-only `client_signing_key_pem` plus
 required `expected_signing_kid`. Import derives the public JWK and RFC 7638 kid
 server-side. Mismatched IDs, non-P-256/RSA/Ed25519, encrypted/public-only/multiple

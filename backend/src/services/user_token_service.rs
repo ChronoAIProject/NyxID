@@ -2451,12 +2451,13 @@ pub(crate) async fn complete_claimed_oauth_callback(
     );
 
     // Exchange code for tokens
-    let mut params = zeroize::Zeroizing::new(vec![
+    let params = zeroize::Zeroizing::new(vec![
         ("grant_type".to_string(), "authorization_code".to_string()),
         ("code".to_string(), code.to_string()),
         ("redirect_uri".to_string(), callback_url),
     ]);
 
+    let mut trailing = zeroize::Zeroizing::new(Vec::new());
     if let Some(encrypted_verifier) = oauth_state.code_verifier.as_deref() {
         let verifier = super::oauth_state_record_service::decrypt(
             encryption_keys,
@@ -2465,12 +2466,13 @@ pub(crate) async fn complete_claimed_oauth_callback(
             encrypted_verifier,
         )
         .await?;
-        params.push(("code_verifier".to_string(), verifier.to_string()));
+        trailing.push(("code_verifier".to_string(), verifier.to_string()));
     }
 
     // SEC-H2: Use no-redirect client for token exchange
-    let request =
-        super::oauth_client_auth::token_request(&provider, &resolved, token_url, &params)?;
+    let request = super::oauth_client_auth::token_request_with_trailing_params(
+        &provider, &resolved, token_url, &params, &trailing,
+    )?;
     let attempt = super::personal_erasure_service::issuance::begin(
         db,
         &lifecycle_owner,
@@ -3686,11 +3688,7 @@ async fn materialize_active_provider_token(
     token: UserProviderToken,
     notifier: Option<&ConnectionExpiryNotifier>,
 ) -> AppResult<DecryptedProviderToken> {
-    if super::provider_service::get_provider(db, provider_id)
-        .await?
-        .apex_profile
-        .is_some()
-    {
+    if super::apex_oauth_service::provider_is_managed(db, provider_id).await? {
         return Err(super::apex_oauth_service::reconnect());
     }
     // Update last_used_at

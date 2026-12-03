@@ -384,9 +384,7 @@ pub(crate) async fn configure_update(
             }
             Some(key)
         }
-    } else if updates.rotate_apex_signing_key == Some(true)
-        || existing.client_signing_key_encrypted.is_none()
-    {
+    } else if updates.rotate_apex_signing_key == Some(true) {
         Some(SecretKey::random(&mut rand::rngs::OsRng))
     } else {
         None
@@ -612,28 +610,59 @@ pub(crate) fn pool_refused() -> AppError {
     AppError::Forbidden("Managed APEX connections do not support connection pools".into())
 }
 
+/// Missing ordinary providers retain legacy behavior; only a stored managed
+/// profile closes credential extraction and pool transports.
+pub(crate) async fn provider_is_managed(db: &Database, provider_id: &str) -> AppResult<bool> {
+    Ok(db
+        .collection::<bson::Document>(COLLECTION_NAME)
+        .find_one(doc! {"_id":provider_id})
+        .projection(doc! {"_id":0,"apex_profile":1})
+        .await?
+        .is_some_and(|row| {
+            row.get("apex_profile")
+                .is_some_and(|v| v != &bson::Bson::Null)
+        }))
+}
+
 /// Metadata-only check, repeated by the shared resolver before credential effects.
 pub(crate) async fn refuse_pool_service(
     db: &Database,
     service: &crate::models::user_service::UserService,
 ) -> AppResult<()> {
+    refuse_pool_service_with_rows(db, service, None, None).await
+}
+
+pub(crate) async fn refuse_pool_service_with_rows(
+    db: &Database,
+    service: &crate::models::user_service::UserService,
+    catalog: Option<&crate::models::downstream_service::DownstreamService>,
+    key: Option<&UserApiKey>,
+) -> AppResult<()> {
     let mut providers = Vec::new();
-    if let Some(id) = &service.catalog_service_id
-        && let Some(catalog) = db
-            .collection::<crate::models::downstream_service::DownstreamService>(
-                crate::models::downstream_service::COLLECTION_NAME,
-            )
-            .find_one(doc! {"_id":id})
-            .await?
+    let loaded_catalog = if catalog.is_none()
+        && let Some(id) = &service.catalog_service_id
     {
-        providers.extend(catalog.provider_config_id);
+        db.collection::<crate::models::downstream_service::DownstreamService>(
+            crate::models::downstream_service::COLLECTION_NAME,
+        )
+        .find_one(doc! {"_id":id})
+        .await?
+    } else {
+        None
+    };
+    if let Some(catalog) = catalog.or(loaded_catalog.as_ref()) {
+        providers.extend(catalog.provider_config_id.clone());
     }
-    if let Some(id) = &service.api_key_id
-        && let Some(key) = db
-            .collection::<UserApiKey>(crate::models::user_api_key::COLLECTION_NAME)
+    let loaded_key = if key.is_none()
+        && let Some(id) = &service.api_key_id
+    {
+        db.collection::<UserApiKey>(crate::models::user_api_key::COLLECTION_NAME)
             .find_one(doc! {"_id":id})
             .await?
-    {
+    } else {
+        None
+    };
+    if let Some(key) = key.or(loaded_key.as_ref()) {
         if key
             .oauth_app_observation
             .as_ref()
@@ -642,14 +671,12 @@ pub(crate) async fn refuse_pool_service(
         {
             return Err(pool_refused());
         }
-        providers.extend(key.provider_config_id);
+        providers.extend(key.provider_config_id.clone());
     }
+    providers.sort();
+    providers.dedup();
     for id in providers {
-        if super::provider_service::get_provider(db, &id)
-            .await?
-            .apex_profile
-            .is_some()
-        {
+        if provider_is_managed(db, &id).await? {
             return Err(pool_refused());
         }
     }
@@ -664,14 +691,11 @@ pub(crate) async fn resource_binding(
     catalog: &crate::models::downstream_service::DownstreamService,
     endpoint: &str,
 ) -> AppResult<Option<ApexBinding>> {
-    if let Some(catalog_provider_id) = &catalog.provider_config_id {
-        let catalog_provider =
-            super::provider_service::get_provider(db, catalog_provider_id).await?;
-        if catalog_provider.apex_profile.is_some()
-            && key.provider_config_id.as_deref() != Some(catalog_provider_id)
-        {
-            return Err(reconnect());
-        }
+    if let Some(catalog_provider_id) = &catalog.provider_config_id
+        && provider_is_managed(db, catalog_provider_id).await?
+        && key.provider_config_id.as_deref() != Some(catalog_provider_id)
+    {
+        return Err(reconnect());
     }
     let Some(id) = key.provider_config_id.as_deref() else {
         if key
@@ -684,7 +708,21 @@ pub(crate) async fn resource_binding(
         }
         return Ok(None);
     };
-    let provider = super::provider_service::get_provider(db, id).await?;
+    let provider = db
+        .collection::<ProviderConfig>(COLLECTION_NAME)
+        .find_one(doc! {"_id":id})
+        .await?;
+    let Some(provider) = provider else {
+        if key
+            .oauth_app_observation
+            .as_ref()
+            .and_then(|o| o.issuing_app.as_ref())
+            .is_some()
+        {
+            return Err(reconnect());
+        }
+        return Ok(None);
+    };
     let Some(profile) = &provider.apex_profile else {
         if key
             .oauth_app_observation

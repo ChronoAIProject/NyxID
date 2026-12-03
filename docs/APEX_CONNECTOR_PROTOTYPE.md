@@ -79,18 +79,23 @@ Keep real values and PEM files outside the repository. Example templates use
    confirmed HTTPS authorization/token URLs, PKCE, and no client credentials;
    disable it while preparing the managed configuration. HTTP endpoints are
    refused for APEX at configuration and use (test-only loopback is exempt).
-2. Import the prepared unencrypted PKCS#8 P-256 signing key and expected public
-   kid together with the environment's empty bootstrap profile:
+2. Apply the environment's empty bootstrap profile while the provider is
+   disabled, then import its prepared unencrypted PKCS#8 P-256 signing key and
+   expected public kid. Applying the profile alone leaves the row keyless and
+   its JWKS route returns 404:
 
    ```sh
    nyxid admin provider set-apex PROVIDER_UUID \
-     --profile-file cli/templates/catalog/apex-bootstrap.example.json \
+     --profile-file cli/templates/catalog/apex-bootstrap.example.json
+   nyxid admin provider set-apex PROVIDER_UUID \
      --signing-key-file /private/local/prepared-key.pem --expected-kid EXPECTED_KID
    ```
 
    The supplied fixture has `environment=sandbox` and `resources=[]`. Use an
-   equivalent production profile for that environment. The CLI selects admin
-   credentials and `private_key_jwt` while applying the profile, reads at most
+   equivalent production profile for that environment. The profile and import
+   may also be combined in one request. Import after a keyless profile requires
+   no rotation flag and publishes only the imported identity after enable. The
+   CLI selects admin credentials and `private_key_jwt` while applying the profile, reads at most
    8 KiB directly into Zeroizing memory and transmits it through the existing
    protected credential transport. It never prints or writes the private key.
    `expected_signing_kid` is required and verified server-side; public metadata

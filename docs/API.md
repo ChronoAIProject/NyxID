@@ -3082,7 +3082,7 @@ Update a provider configuration. Only the provided fields are updated (partial u
 | `supports_pkce`     | boolean  | No       | PKCE support flag                                    |
 | `authorization_nonce_required` | boolean | No | Set or clear the hosted OAuth2 authorization nonce capability. Omission preserves the stored setting. |
 | `token_endpoint_auth_method` | string | No | `client_secret_post`, `client_secret_basic`, or managed APEX `private_key_jwt` |
-| `client_assertion` | object | No | Platform Admin only; reusable ES256 settings: optional HTTPS `audience`, `lifetime_secs` 1–300 (default 120). `signing_kid`, retained `public_jwks` and the single auth-bundle `revision` are server-owned. Currently requires managed APEX. |
+| `client_assertion` | object | No | Platform Admin only; reusable ES256 settings: optional HTTPS `audience`, `lifetime_secs` 1–300 (default 120). Only `audience` and `lifetime_secs` are accepted; unknown fields, including server-owned `signing_kid`, `public_jwks` and `revision`, are rejected. Currently requires managed APEX. |
 | `client_signing_key_pem` | string | No | Write-only platform Admin single unencrypted PKCS#8 P-256 PEM, at most 8 KiB. Requires `expected_signing_kid`; never returned/logged/audited. |
 | `expected_signing_kid` | string | No | Required with PEM import; must match the server-derived RFC 7638 thumbprint. |
 | `apex_profile` | object | No | Platform Admin only; managed environment, origin and per-catalog resource/scope and token-lifecycle contract. |
@@ -3100,7 +3100,25 @@ Update a provider configuration. Only the provided fields are updated (partial u
 | `icon_url`          | string   | No       | Provider icon/logo URL                               |
 | `documentation_url` | string   | No       | Provider documentation URL                           |
 
-APEX provider responses include non-secret `client_assertion`,
+The `client_assertion` request is exactly `{ "audience": "https://…", "lifetime_secs": 120 }`:
+`audience` is optional/nullable and `lifetime_secs` defaults to 120. Server-owned
+fields are rejected. A managed profile request has `environment` (`sandbox` or
+`production`), optional/nullable `resource_origin` and `token_lifetime_secs`,
+required `resources`, and `refresh_supported`/`revocation_supported` (default false).
+Each resource has `catalog_service_id`, `sandbox_get_paths`, `allowed_scopes`,
+and optional `default_scopes` (default `[]`). Remote APEX revocation remains refused.
+
+A profile update alone never generates a key. Without a PEM or explicit
+`rotate_apex_signing_key=true`, a keyless row remains keyless with JWKS 404.
+Importing the prepared key afterward requires no rotation flag. Enabling the
+provider then publishes exactly its imported public key unless explicit later
+rotations have retained others.
+
+APEX provider responses include `apex_profile` with those six profile fields
+and all four resource fields (including defaults). Non-secret `client_assertion`
+responses have exactly `audience`, `lifetime_secs`, `revision`, `signing_kid`
+(empty while keyless), and `public_jwks` (array of retained public JWK objects).
+APEX provider responses also include
 `has_client_signing_key`, `has_apex_api_key` and a derived `apex_setup` object:
 `environment`, `current_kid`, `published_kids`, `jwks_published`,
 `client_id_present`, `app_api_key_present`, `audience_set`, `resource_count`,
@@ -3125,7 +3143,8 @@ Blank replacement credentials should be omitted to preserve existing secrets.
 
 **Errors:**
 - `1002 forbidden` -- User is not an admin
-- `1003 not_found` -- Provider does not exist
+- `1003 not_found` -- Provider does not exist for an unfenced update
+- `1004 conflict` -- A version-fenced update misses, or an unfenced stored-state guard detects a concurrent change on an existing provider
 - `1008 validation_error` -- SSRF-blocked URL
 
 **Example:**

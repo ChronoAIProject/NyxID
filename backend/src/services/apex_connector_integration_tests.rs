@@ -253,6 +253,19 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
         json!({"is_active":false}),
     )
     .await;
+    // Profile-first setup must remain keyless until the prepared key is imported.
+    let keyless = api(
+        &client, &base, &token, reqwest::Method::PUT,
+        &format!("/api/v1/providers/{provider_id}"),
+        json!({"credential_mode":"admin","token_endpoint_auth_method":"private_key_jwt","apex_profile":{"environment":"sandbox","resources":[]}}),
+    ).await;
+    assert_eq!(keyless["has_client_signing_key"], false);
+    assert_eq!(keyless["client_assertion"]["public_jwks"], json!([]));
+    assert_eq!(keyless["apex_setup"]["current_kid"], Value::Null);
+    assert_eq!(
+        client.get(&jwks_url).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
     use p256::pkcs8::{EncodePrivateKey, LineEnding};
     let imported_key = p256::SecretKey::random(&mut rand::rngs::OsRng);
     let imported_pem = imported_key.to_pkcs8_pem(LineEnding::LF).unwrap();
@@ -260,7 +273,15 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
         .as_str()
         .unwrap()
         .to_owned();
-    let bootstrap=api(&client,&base,&token,reqwest::Method::PUT,&format!("/api/v1/providers/{provider_id}"),json!({"credential_mode":"admin","token_endpoint_auth_method":"private_key_jwt","apex_profile":{"environment":"sandbox","resources":[]},"client_signing_key_pem":imported_pem.as_str(),"expected_signing_kid":expected_kid})).await;
+    let bootstrap = api(
+        &client,
+        &base,
+        &token,
+        reqwest::Method::PUT,
+        &format!("/api/v1/providers/{provider_id}"),
+        json!({"client_signing_key_pem":imported_pem.as_str(),"expected_signing_kid":expected_kid}),
+    )
+    .await;
     assert!(!bootstrap["has_oauth_config"].as_bool().unwrap());
     assert_eq!(bootstrap["apex_setup"]["jwks_published"], false);
     assert_eq!(bootstrap["apex_setup"]["current_kid"], expected_kid);

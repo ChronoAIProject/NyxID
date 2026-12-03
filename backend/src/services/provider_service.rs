@@ -8549,7 +8549,6 @@ async fn update_provider_with_observation(
     }
 
     let nonce_guard = authorization_nonce_update_guard(&existing, &updates);
-    let nonce_config_update = nonce_guard.is_some();
     if let Some(guard) = nonce_guard {
         filter.extend(guard);
     }
@@ -8560,7 +8559,7 @@ async fn update_provider_with_observation(
         .transpose()
         .map_err(|_| AppError::Internal("Invalid provider credential storage".into()))?;
     let Some(updated) = updated else {
-        return Err(provider_update_miss_error(db, provider_id, true, nonce_config_update).await?);
+        return Err(provider_update_miss(db, provider_id, observed_updated_at.is_some()).await?);
     };
 
     tracing::info!(provider_id = %provider_id, "Provider config updated");
@@ -8568,18 +8567,17 @@ async fn update_provider_with_observation(
     Ok(updated)
 }
 
-async fn provider_update_miss_error(
+async fn provider_update_miss(
     db: &mongodb::Database,
     provider_id: &str,
     version_fenced: bool,
-    nonce_config_update: bool,
 ) -> AppResult<AppError> {
-    if db
-        .collection::<ProviderConfig>(COLLECTION_NAME)
-        .find_one(doc! {"_id":provider_id})
-        .await?
-        .is_none()
-        || !version_fenced && !nonce_config_update
+    if !version_fenced
+        && db
+            .collection::<ProviderConfig>(COLLECTION_NAME)
+            .find_one(doc! {"_id":provider_id})
+            .await?
+            .is_none()
     {
         return Ok(AppError::NotFound("Provider not found".to_string()));
     }
@@ -8587,6 +8585,18 @@ async fn provider_update_miss_error(
         "The provider changed while this update was being checked; reload and try again"
             .to_string(),
     ))
+}
+
+// Preserve the existing dev test's call shape; production miss classification
+// no longer needs a separate nonce-guard flag.
+#[cfg(test)]
+async fn provider_update_miss_error(
+    db: &mongodb::Database,
+    provider_id: &str,
+    version_fenced: bool,
+    _nonce_config_update: bool,
+) -> AppResult<AppError> {
+    provider_update_miss(db, provider_id, version_fenced).await
 }
 
 pub(crate) fn normalize_telegram_bot_username(raw: &str) -> AppResult<String> {

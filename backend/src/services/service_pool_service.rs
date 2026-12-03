@@ -1294,6 +1294,81 @@ mod tests {
         service_id
     }
 
+    #[tokio::test]
+    async fn ordinary_pool_with_dangling_provider_references_remains_usable() {
+        use crate::models::{downstream_service, user_api_key};
+        let db = connect_test_database("pool_dangling_provider")
+            .await
+            .unwrap();
+        let owner = Uuid::new_v4().to_string();
+        let missing_provider = Uuid::new_v4().to_string();
+        let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+        catalog.provider_config_id = Some(missing_provider.clone());
+        db.collection::<downstream_service::DownstreamService>(downstream_service::COLLECTION_NAME)
+            .insert_one(&catalog)
+            .await
+            .unwrap();
+        let key: user_api_key::UserApiKey = mongodb::bson::from_document(doc! {
+            "_id":Uuid::new_v4().to_string(),"user_id":&owner,"label":"fake dangling provider",
+            "credential_type":"api_key","provider_config_id":&missing_provider,"status":"active",
+            "created_at":mongodb::bson::DateTime::now(),"updated_at":mongodb::bson::DateTime::now()
+        })
+        .unwrap();
+        db.collection::<user_api_key::UserApiKey>(user_api_key::COLLECTION_NAME)
+            .insert_one(&key)
+            .await
+            .unwrap();
+        let mut service = test_user_service(
+            &Uuid::new_v4().to_string(),
+            &owner,
+            "dangling-provider-member",
+            &Uuid::new_v4().to_string(),
+            Some(&catalog.id),
+            None,
+        );
+        service.api_key_id = Some(key.id.clone());
+        service.auth_method = "bearer".into();
+        service.auth_key_name = "Authorization".into();
+        db.collection::<UserService>(USER_SERVICES)
+            .insert_one(&service)
+            .await
+            .unwrap();
+        let pool = create_pool(
+            &db,
+            &owner,
+            create_input("dangling-provider-pool", vec![member(&service.id, 1, true)]),
+        )
+        .await
+        .unwrap();
+        let selected = resolve_member(&db, &owner, &pool.slug)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.0.id, service.id);
+        super::super::apex_oauth_service::refuse_pool_service_with_rows(
+            &db,
+            &service,
+            Some(&catalog),
+            Some(&key),
+        )
+        .await
+        .unwrap();
+        assert!(
+            super::super::apex_oauth_service::resource_binding(
+                &db,
+                None,
+                &key,
+                &service,
+                &catalog,
+                &catalog.base_url
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        crate::test_utils::drop_test_database(&db).await;
+    }
+
     #[test]
     fn choose_member_index_round_robin_rotates_evenly() {
         let picked: Vec<usize> = (0..6)

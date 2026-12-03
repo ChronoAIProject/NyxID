@@ -71,11 +71,11 @@ impl std::fmt::Debug for CreateProviderRequest {
 
 #[derive(Deserialize)]
 pub struct UpdateProviderRequest {
-    pub client_assertion: Option<crate::models::provider_config::ClientAssertionConfig>,
+    pub client_assertion: Option<ClientAssertionRequest>,
     pub client_signing_key_pem: Option<zeroize::Zeroizing<String>>,
     pub expected_signing_kid: Option<String>,
 
-    pub apex_profile: Option<crate::models::provider_config::ApexProfile>,
+    pub apex_profile: Option<ApexProfileRequest>,
     pub apex_api_key: Option<zeroize::Zeroizing<String>>,
     pub rotate_apex_signing_key: Option<bool>,
     pub retire_apex_previous_keys: Option<bool>,
@@ -114,6 +114,71 @@ pub struct UpdateProviderRequest {
     /// Explicitly remove stored platform OAuth client credentials. Cannot be
     /// combined with `client_id`/`client_secret` in the same request.
     pub clear_client_credentials: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientAssertionRequest {
+    pub audience: Option<String>,
+    #[serde(default = "default_client_assertion_lifetime")]
+    pub lifetime_secs: i64,
+}
+
+fn default_client_assertion_lifetime() -> i64 {
+    crate::models::provider_config::ClientAssertionConfig::default().lifetime_secs
+}
+
+impl From<ClientAssertionRequest> for crate::models::provider_config::ClientAssertionConfig {
+    fn from(value: ClientAssertionRequest) -> Self {
+        Self {
+            audience: value.audience,
+            lifetime_secs: value.lifetime_secs,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ApexProfileRequest {
+    pub environment: crate::models::provider_config::ApexEnvironment,
+    pub resource_origin: Option<String>,
+    pub resources: Vec<ApexResourceRequest>,
+    pub token_lifetime_secs: Option<i64>,
+    #[serde(default)]
+    pub refresh_supported: bool,
+    #[serde(default)]
+    pub revocation_supported: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ApexResourceRequest {
+    pub catalog_service_id: String,
+    pub sandbox_get_paths: Vec<String>,
+    pub allowed_scopes: Vec<String>,
+    #[serde(default)]
+    pub default_scopes: Vec<String>,
+}
+
+impl From<ApexProfileRequest> for crate::models::provider_config::ApexProfile {
+    fn from(value: ApexProfileRequest) -> Self {
+        Self {
+            environment: value.environment,
+            resource_origin: value.resource_origin,
+            resources: value
+                .resources
+                .into_iter()
+                .map(|r| crate::models::provider_config::ApexResource {
+                    catalog_service_id: r.catalog_service_id,
+                    sandbox_get_paths: r.sandbox_get_paths,
+                    allowed_scopes: r.allowed_scopes,
+                    default_scopes: r.default_scopes,
+                })
+                .collect(),
+            token_lifetime_secs: value.token_lifetime_secs,
+            refresh_supported: value.refresh_supported,
+            revocation_supported: value.revocation_supported,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -181,8 +246,8 @@ fn validate_slug(slug: &str) -> AppResult<()> {
 
 #[derive(Debug, Serialize)]
 pub struct ProviderResponse {
-    pub apex_profile: Option<crate::models::provider_config::ApexProfile>,
-    pub client_assertion: Option<crate::models::provider_config::ClientAssertionConfig>,
+    pub apex_profile: Option<ApexProfileResponse>,
+    pub client_assertion: Option<ClientAssertionResponse>,
     pub apex_setup: Option<crate::services::apex_oauth_service::ApexSetup>,
     pub has_client_signing_key: bool,
     pub has_apex_api_key: bool,
@@ -224,6 +289,67 @@ pub struct ProviderResponse {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ClientAssertionResponse {
+    pub audience: Option<String>,
+    pub lifetime_secs: i64,
+    pub revision: i64,
+    pub signing_kid: String,
+    pub public_jwks: Vec<serde_json::Value>,
+}
+
+impl From<&crate::models::provider_config::ClientAssertionConfig> for ClientAssertionResponse {
+    fn from(value: &crate::models::provider_config::ClientAssertionConfig) -> Self {
+        Self {
+            audience: value.audience.clone(),
+            lifetime_secs: value.lifetime_secs,
+            revision: value.revision,
+            signing_kid: value.signing_kid.clone(),
+            public_jwks: value.public_jwks.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApexProfileResponse {
+    pub environment: crate::models::provider_config::ApexEnvironment,
+    pub resource_origin: Option<String>,
+    pub resources: Vec<ApexResourceResponse>,
+    pub token_lifetime_secs: Option<i64>,
+    pub refresh_supported: bool,
+    pub revocation_supported: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApexResourceResponse {
+    pub catalog_service_id: String,
+    pub sandbox_get_paths: Vec<String>,
+    pub allowed_scopes: Vec<String>,
+    pub default_scopes: Vec<String>,
+}
+
+impl From<&crate::models::provider_config::ApexProfile> for ApexProfileResponse {
+    fn from(value: &crate::models::provider_config::ApexProfile) -> Self {
+        Self {
+            environment: value.environment.clone(),
+            resource_origin: value.resource_origin.clone(),
+            resources: value
+                .resources
+                .iter()
+                .map(|r| ApexResourceResponse {
+                    catalog_service_id: r.catalog_service_id.clone(),
+                    sandbox_get_paths: r.sandbox_get_paths.clone(),
+                    allowed_scopes: r.allowed_scopes.clone(),
+                    default_scopes: r.default_scopes.clone(),
+                })
+                .collect(),
+            token_lifetime_secs: value.token_lifetime_secs,
+            refresh_supported: value.refresh_supported,
+            revocation_supported: value.revocation_supported,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct RevocationConfigResponse {
     pub effect_scope: Option<crate::models::provider_config::RevocationEffectScope>,
     pub request_encoding: String,
@@ -248,8 +374,8 @@ fn provider_to_response(p: crate::models::provider_config::ProviderConfig) -> Pr
     let revocation = crate::services::oauth_revocation::effective_revocation(&p);
 
     ProviderResponse {
-        apex_profile: p.apex_profile.clone(),
-        client_assertion: p.client_assertion.clone(),
+        apex_profile: p.apex_profile.as_ref().map(Into::into),
+        client_assertion: p.client_assertion.as_ref().map(Into::into),
         apex_setup: crate::services::apex_oauth_service::setup(&p),
         has_client_signing_key: p.client_signing_key_encrypted.is_some(),
         has_apex_api_key: p.apex_api_key_encrypted.is_some(),
@@ -762,10 +888,10 @@ pub async fn update_provider(
         require_admin(&state, &auth_user).await?;
     }
     let updates = provider_service::ProviderUpdateInput {
-        client_assertion: body.client_assertion,
+        client_assertion: body.client_assertion.map(Into::into),
         client_signing_key_pem: body.client_signing_key_pem,
         expected_signing_kid: body.expected_signing_kid,
-        apex_profile: body.apex_profile,
+        apex_profile: body.apex_profile.map(Into::into),
         apex_api_key: body.apex_api_key,
         rotate_apex_signing_key: body.rotate_apex_signing_key,
         retire_apex_previous_keys: body.retire_apex_previous_keys,
@@ -992,6 +1118,56 @@ mod tests {
 
     use super::{UpdateProviderRequest, provider_has_oauth_config, provider_to_response};
     use crate::models::provider_config::{ProviderConfig, RevocationConfig};
+
+    #[test]
+    fn signed_client_dtos_reject_server_owned_request_fields_and_project_responses() {
+        let request: UpdateProviderRequest = serde_json::from_value(serde_json::json!({
+            "client_assertion":{"audience":"https://fixture.example/token"},
+            "apex_profile":{"environment":"sandbox","resources":[]}
+        }))
+        .unwrap();
+        assert_eq!(
+            request.client_assertion.as_ref().unwrap().lifetime_secs,
+            120
+        );
+        for (name, value) in [
+            ("revision", serde_json::json!(4)),
+            ("public_jwks", serde_json::json!([])),
+            ("signing_kid", serde_json::json!("fake-kid")),
+        ] {
+            let mut settings = serde_json::json!({"audience":"https://fixture.example/token"});
+            settings[name] = value;
+            assert!(
+                serde_json::from_value::<UpdateProviderRequest>(
+                    serde_json::json!({"client_assertion":settings})
+                )
+                .is_err()
+            );
+        }
+        let mut provider = make_provider("oauth2");
+        provider.client_assertion = request.client_assertion.map(Into::into);
+        provider.apex_profile = request.apex_profile.map(Into::into);
+        let response = serde_json::to_value(provider_to_response(provider)).unwrap();
+        let settings = response["client_assertion"].as_object().unwrap();
+        assert_eq!(settings.len(), 5);
+        for name in [
+            "audience",
+            "lifetime_secs",
+            "revision",
+            "public_jwks",
+            "signing_kid",
+        ] {
+            assert!(settings.contains_key(name));
+        }
+        assert_eq!(
+            response["apex_profile"],
+            serde_json::json!({
+                "environment":"sandbox", "resource_origin":null,"resources":[],
+                "token_lifetime_secs":null,"refresh_supported":false,"revocation_supported":false
+            })
+        );
+        assert!(response.get("client_signing_key_encrypted").is_none());
+    }
 
     fn make_provider(provider_type: &str) -> ProviderConfig {
         ProviderConfig {

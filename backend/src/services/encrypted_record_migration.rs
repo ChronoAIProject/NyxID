@@ -601,6 +601,17 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
                 .iter()
                 .map(|entry| (entry.collection, entry.fields)),
         )?,
+        Some(previous_labels::BEFORE_CLIENT_SIGNING_DIGEST) => project_labels(
+            &row,
+            REGISTRY.iter().map(|entry| {
+                let fields = if entry.collection == "provider_configs" {
+                    &["client_id_encrypted", "client_secret_encrypted"][..]
+                } else {
+                    entry.fields
+                };
+                (entry.collection, fields)
+            }),
+        )?,
         Some(previous_labels::BEFORE_CHANNEL_GUEST_DIGEST) => project_labels(
             &row,
             REGISTRY

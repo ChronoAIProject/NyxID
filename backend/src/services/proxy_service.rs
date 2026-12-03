@@ -3460,13 +3460,12 @@ async fn finish_resolution(
 
     let apex_catalog = if user_service.catalog_service_id.is_some() { Some(box_resolution_future(|| load_catalog_service_for_user_service(db,&user_service)).await?) } else { None };
     if let Some(catalog)=&apex_catalog
-        && let Some(provider_id)=&catalog.provider_config_id {
-            let provider=super::provider_service::get_provider(db,provider_id).await?;
-            if provider.apex_profile.is_some() {
-                if pool_selection.is_some() || credential_resolution.pool { return Err(super::apex_oauth_service::pool_refused()); }
-                super::apex_oauth_service::validate_catalog(&provider,catalog)?;
-                if user_service.node_id.is_some() || user_service.credential_binding.as_deref()==Some("platform") { return Err(super::apex_oauth_service::reconnect()); }
-            }
+        && let Some(provider_id)=&catalog.provider_config_id
+        && let Some(provider)=db.collection::<crate::models::provider_config::ProviderConfig>(crate::models::provider_config::COLLECTION_NAME).find_one(doc!{"_id":provider_id}).await?
+        && provider.apex_profile.is_some() {
+            if pool_selection.is_some() || credential_resolution.pool { return Err(super::apex_oauth_service::pool_refused()); }
+            super::apex_oauth_service::validate_catalog(&provider,catalog)?;
+            if user_service.node_id.is_some() || user_service.credential_binding.as_deref()==Some("platform") { return Err(super::apex_oauth_service::reconnect()); }
     }
     if uses_catalog_platform_target(&user_service,
         catalog_proxy_authorization.platform_key_configured,
@@ -3660,13 +3659,14 @@ async fn finish_resolution(
         })?;
 
     if pool_selection.is_some() || credential_resolution.pool {
-        box_resolution_future(|| super::apex_oauth_service::refuse_pool_service(db, &user_service)).await?;
+        box_resolution_future(|| super::apex_oauth_service::refuse_pool_service_with_rows(db, &user_service, apex_catalog.as_ref(), Some(&api_key))).await?;
     }
     let apex_binding = if let Some(catalog)=&apex_catalog {
         box_resolution_future(|| super::apex_oauth_service::resource_binding(db, if materialize_credentials {encryption_keys} else {None}, &api_key,&user_service,catalog,&endpoint.url)).await?
     } else {
+        if api_key.oauth_app_observation.as_ref().and_then(|o|o.issuing_app.as_ref()).is_some() {return Err(super::apex_oauth_service::reconnect());}
         if let Some(provider_id)=&api_key.provider_config_id
-            && super::provider_service::get_provider(db,provider_id).await?.apex_profile.is_some() {return Err(super::apex_oauth_service::reconnect());}
+            && super::apex_oauth_service::provider_is_managed(db,provider_id).await? {return Err(super::apex_oauth_service::reconnect());}
         None
     };
     box_resolution_future(|| super::ifttt_oauth_service::validate_credential_route(

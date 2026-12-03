@@ -101,6 +101,18 @@ pub(crate) fn token_request(
     url: &str,
     params: &[(String, String)],
 ) -> AppResult<reqwest::RequestBuilder> {
+    token_request_with_trailing_params(provider, creds, url, params, &[])
+}
+
+/// Code exchange puts PKCE after client authentication, preserving the ordinary
+/// provider form body. Refresh callers keep their existing parameter order.
+pub(crate) fn token_request_with_trailing_params(
+    provider: &ProviderConfig,
+    creds: &ResolvedOAuthCredentials,
+    url: &str,
+    params: &[(String, String)],
+    trailing: &[(String, String)],
+) -> AppResult<reqwest::RequestBuilder> {
     // Protocol eligibility is separate from the reusable ES256 signer.
     super::apex_oauth_service::validate_method(provider)?;
     if provider.apex_profile.is_some()
@@ -113,6 +125,7 @@ pub(crate) fn token_request(
     let method = ClientAuthMethod::parse(&provider.token_endpoint_auth_method)?;
     let mut params = zeroize::Zeroizing::new(params.to_vec());
     method.append(provider, creds, &mut params)?;
+    params.extend_from_slice(trailing);
     method.apply(
         provider,
         creds,
