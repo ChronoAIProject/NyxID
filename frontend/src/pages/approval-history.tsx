@@ -227,7 +227,7 @@ export function ApprovalHistoryPage() {
                   approvalStatus(request, now) === "pending" && (
                     <p className="mt-3 border-t border-border/40 pt-3 type-secondary text-muted-foreground">
                       {translateUi(Date.parse(request.expires_at) > now
-                        ? "Review this request in your original private chat with NyxBot."
+                        ? "Decide in the original owner chat"
                         : "Waiting for the server")}
                     </p>
                   )
@@ -375,7 +375,7 @@ export function ApprovalHistoryPage() {
                           approvalStatus(request, now) === "pending" && (
                             <p className="type-secondary text-muted-foreground">
                               {translateUi(Date.parse(request.expires_at) > now
-                                ? "Review this request in your original private chat with NyxBot."
+                                ? "Decide in the original owner chat"
                                 : "Waiting for the server")}
                             </p>
                           )

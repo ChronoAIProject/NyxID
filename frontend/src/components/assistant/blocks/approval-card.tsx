@@ -260,7 +260,7 @@ function LegacyApprovalCard({
   if (block.decision_destination === "originating_owner_chat") {
     if (deadline <= now) return <DecidedCard block={{ ...block, decision: "expired" }} />;
     return <section lang={language} className={pinned ? "p-4" : `${STATUS_CARD_MAX_W} rounded-xl border border-border p-4`}>
-      <h3 className="type-card-title">{translateUi("Pending")}</h3>
+      <h3 className="type-card-title">{translateUi("Decide in the original owner chat")}</h3>
       <p className="mt-2 type-body text-muted-foreground">{approvalBody(block, translateUi)}</p>
       <ScopeRow block={block} />
       <p className="mt-3 type-secondary text-muted-foreground">{translateUi(Number.isFinite(deadline) ? "Review this request in your original private chat with NyxBot." : "Waiting for the server")}</p>

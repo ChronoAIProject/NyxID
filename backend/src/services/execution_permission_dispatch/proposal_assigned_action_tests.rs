@@ -55,8 +55,9 @@ async fn assigned_journey(typed: bool, superseded: bool) {
     }
     // Independent reads are allowed from the outset. Changing this policy
     // after a proposal is authored correctly invalidates its authority digest.
+    // Granular read rules keep an explicit RequireApproval fallback for writes.
     f.state.db.collection::<Document>("service_approval_configs").update_many(
-        doc! {}, doc! {"$set":{"rules":[{"methods":["GET"],"resource_pattern":"*","effect":"auto_allow"}]}},
+        doc! {}, doc! {"$set":{"default_effect":"require_approval","rules":[{"methods":["GET"],"resource_pattern":"*","effect":"auto_allow"}]}},
     ).await.unwrap();
     let cells = Arc::new(Mutex::new(
         json!({"range":"Acceptance!A1:B1","values":[["before","manual"]]}),
@@ -533,6 +534,7 @@ async fn ws14_live_web_google_sheets_action_approval_and_original_nyxbot_reply()
         .update_many(
             doc! {},
             doc! {"$set":{
+                "default_effect":"require_approval",
                 "rules":[{"methods":["GET"],"resource_pattern":"*","effect":"auto_allow"}]
             }},
         )
@@ -622,7 +624,7 @@ async fn ws14_live_web_google_sheets_action_approval_and_original_nyxbot_reply()
             let (_,key,_)=crate::services::key_service::validate_api_key(&state.db,raw).await.unwrap();
             let row=state.db.collection::<AssistantConversation>("assistant_conversations").find_one(doc!{"credential_api_key_id":&key.id}).await.unwrap().unwrap();
             let client=reqwest::Client::new();
-            let call=|tool:&str,args:Value| {let client=client.clone();let url=format!("{}/mcp",base.get().unwrap());let raw=raw.to_owned();let tool=tool.to_owned();async move {
+            let call=|tool:&str,args:Value| {let client=client.clone();let url=format!("{}/mcp",base.get().unwrap());let raw=raw.to_owned();let tool=if tool.starts_with("sheets_"){format!("execution-fixture__{tool}")}else{tool.to_owned()};async move {
                 let rpc:Value=client.post(url).header("x-api-key",raw).json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nyx__call_tool","arguments":{"tool_name":tool,"arguments_json":args.to_string()}}})).send().await.unwrap().json().await.unwrap();
                 let text=rpc["result"]["content"][0]["text"].as_str().unwrap_or_else(||panic!("{rpc}"));
                 (serde_json::from_str::<Value>(text).unwrap_or_else(|_|json!({"message":text})),rpc["result"]["isError"]==true)

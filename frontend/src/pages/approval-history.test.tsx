@@ -558,7 +558,7 @@ describe("owner-chat decision destination", () => {
         for (const [layout, selector] of [[view.container.querySelector<HTMLElement>(".md\\:hidden")!, "div.relative"], [screen.getByRole("table"), "tr"]] as const) {
           const row = within(layout).getByText(name).closest(selector) as HTMLElement;
           expect(within(row).getByText(expired ? "Expired" : "Pending")).toBeInTheDocument();
-          expect(within(row).queryByText("Review this request in your original private chat with NyxBot.") !== null).toBe(!expired);
+          expect(within(row).queryByText("Decide in the original owner chat") !== null).toBe(!expired);
           expect(within(row).queryByRole("button")).not.toBeInTheDocument();
           expect(within(row).queryByRole("link")).not.toBeInTheDocument();
         }
@@ -608,13 +608,13 @@ describe("owner-chat decision destination", () => {
       expect(within(row).getByText(label)).toBeInTheDocument();
       expect(within(row).queryByRole("button")).not.toBeInTheDocument();
       expect(within(row).queryByRole("link")).not.toBeInTheDocument();
-      expect(within(row).queryByText("Review this request in your original private chat with NyxBot.") !== null).toBe(live);
+      expect(within(row).queryByText("Decide in the original owner chat") !== null).toBe(live);
       expect(within(row).queryByText("Waiting for the server") !== null).toBe(!Number.isFinite(Date.parse(expires_at)));
       const ordinary = within(layout as HTMLElement).getByText("Ordinary write").closest(selector) as HTMLElement;
       expect(within(ordinary).getByRole("button", {name: "Approve"})).toBeInTheDocument();
       expect(within(ordinary).getByRole("button", {name: "Reject"})).toBeInTheDocument();
       const proposal = within(layout as HTMLElement).getByText("Execution scope").closest(selector) as HTMLElement;
-      expect(within(proposal).queryByText("Review this request in your original private chat with NyxBot.")).not.toBeInTheDocument();
+      expect(within(proposal).queryByText("Decide in the original owner chat")).not.toBeInTheDocument();
       expect(within(proposal).getByRole("link", { name: "Review" })).toHaveAttribute("href", reviewPath);
       expect(within(proposal).queryByRole("button")).not.toBeInTheDocument();
     }
@@ -647,7 +647,7 @@ describe("integrated history action destinations", () => {
       : screen.getByRole("table");
     const selector = layout === "mobile" ? "div.relative" : "tr";
     const bound = within(surface).getByText("Original-chat request").closest(selector) as HTMLElement;
-    expect(within(bound).getByText("Review this request in your original private chat with NyxBot.")).toBeInTheDocument();
+    expect(within(bound).getByText("Decide in the original owner chat")).toBeInTheDocument();
     expect(within(bound).queryByRole("button")).not.toBeInTheDocument();
     expect(within(bound).queryByRole("link")).not.toBeInTheDocument();
     const execution = within(surface).getByText("Execution review").closest(selector) as HTMLElement;
@@ -669,7 +669,7 @@ describe("integrated history action destinations", () => {
     })];
     fixtures.total = 1;
     render(<ApprovalHistoryPage />);
-    expect(screen.queryAllByText("Review this request in your original private chat with NyxBot.")).toHaveLength(status === "pending" ? 2 : 0);
+    expect(screen.queryAllByText("Decide in the original owner chat")).toHaveLength(status === "pending" ? 2 : 0);
     expect(screen.queryByRole("columnheader", { name: "Actions" }) !== null).toBe(status === "pending");
     expect(screen.queryByRole("link", { name: "Review" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();

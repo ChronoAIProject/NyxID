@@ -1,6 +1,6 @@
 // Invoked by the ignored Rust live-stack tests. Every application request uses
 // the compiled server's production routers; this driver installs no HTTP mocks.
-import { chromium, expect } from "@playwright/test";
+import { chromium, expect, type Locator } from "@playwright/test";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -9,6 +9,13 @@ const browser = await chromium.launch();
 const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
 await context.addCookies([{ name: "nyx_session", value: process.env.WS14_LIVE_SESSION!, url: info.base, httpOnly: true, sameSite: "Lax" }]);
 const page = await context.newPage();
+async function openJourneyPage(pathname: string, ready: Locator) {
+  await page.goto(`${info.base}${pathname}`);
+  const skip = page.getByRole("button", { name: "Skip for now", exact: true });
+  await expect.poll(async () => await skip.isVisible() || await ready.isVisible(), { timeout: 30_000 }).toBe(true);
+  if (await skip.isVisible()) await skip.click();
+  await expect(ready).toBeVisible({ timeout: 30_000 });
+}
 const requests: { method: string; path: string }[] = [];
 page.on("request", (request) => {
   const url = new URL(request.url());
@@ -19,9 +26,8 @@ try {
   const profile = await context.request.get(`${info.base}/api/v1/users/me`);
   expect(profile.status(), `live session profile: ${await profile.text()}`).toBe(200);
   if (info.case === "web-sheets") {
-    await page.goto(`${info.base}/assistant`);
     const composer = page.locator("[data-composer-textbox]");
-    await expect(composer).toBeVisible({ timeout: 30_000 });
+    await openJourneyPage("/assistant", composer);
     await composer.fill("WS14 web task: delegate to sheetwriter, set Acceptance!A1 to 42, independently read it, and report here.");
     await composer.press("Enter");
     await expect(page).toHaveURL(/c=nyxa-/, { timeout: 30_000 });
@@ -58,9 +64,8 @@ try {
     });
     for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }]) {
       await page.setViewportSize(viewport);
-      await page.goto(`${info.base}/approvals/history`);
-      await expect(page.getByText("Decide in the original owner chat", { exact: true }).first()).toBeVisible({ timeout: 30_000 });
-      const exactReview = page.locator(`a[href*="card=${info.request}"]`).filter({ hasText: "Review" }).first();
+      await openJourneyPage("/approvals/history", page.locator("p:visible").filter({ hasText: /^Decide in the original owner chat$/ }).first());
+      const exactReview = page.locator(`a[href*="card=${info.request}"]:visible`).filter({ hasText: "Review" }).first();
       await expect(exactReview).toBeVisible();
       await expect(exactReview).toHaveAttribute("href", info.reviewPath);
       await page.screenshot({ path: path.join(info.evidence, `owner-chat-history-${viewport.width}.png`), fullPage: true });

@@ -251,7 +251,7 @@ it.each([
 
 
 it.each([
-  [null, NOW + 60_000, "Pending", true],
+  [null, NOW + 60_000, "Decide in the original owner chat", true],
   [null, NOW - 1, "Request expired", false],
   ["expired", NOW + 60_000, "Request expired", false],
   ["approved", NOW - 1, "Approved", false],
