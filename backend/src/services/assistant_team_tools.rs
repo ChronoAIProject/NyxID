@@ -95,6 +95,7 @@ pub const SETTINGS_AREAS: &[&str] = &[
     "service_pools",
     "channel_bots",
     "nyxbot_settings",
+    "organization_agent_limits",
     "account_settings",
     "agent_details",
     "nodes",
@@ -165,6 +166,7 @@ pub fn settings_path(area: &str, _service: Option<&str>, org_id: Option<&str>) -
         }
         .path(),
         "nyxbot_settings" => AssistantPage::NyxBotSettings { section: None }.path(),
+        "organization_agent_limits" => AssistantPage::OrganizationAgentLimits.path(),
         "nodes" => "/nodes".into(),
         "approvals" | "notifications" => "/approvals/settings".into(),
         "approval_history" => "/approvals/history".into(),
@@ -1893,6 +1895,10 @@ mod tests {
             ("service_pools", "/keys?tab=pools"),
             ("channel_bots", "/channel-bots"),
             ("nyxbot_settings", "/assistant?panel=nyxbot"),
+            (
+                "organization_agent_limits",
+                "/assistant?panel=nyxbot&panelTab=tasks/organizations",
+            ),
             ("nodes", "/nodes"),
             ("approvals", "/approvals/settings"),
             ("notifications", "/approvals/settings"),

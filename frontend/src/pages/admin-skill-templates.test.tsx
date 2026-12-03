@@ -122,3 +122,38 @@ it("keeps publish and retire separate from saving editor fields", () => {
     body: { expected_revision: 12, status: "retired" },
   });
 });
+
+it.each([false, true])(
+  "retains the working revision's publisher attestation (staged=%s)",
+  async (staged) => {
+    const entry = calls.items[0] as Record<string, unknown>;
+    calls.items = [
+      adminSkillTemplateSchema.parse({
+        ...entry,
+        review: { person_publisher_attested: !staged },
+        staged: staged
+          ? { ...entry, review: { person_publisher_attested: true } }
+          : null,
+      }),
+    ];
+    render(<AdminSkillTemplatesPage />);
+    fireEvent.click(
+      screen.getByRole("button", { name: /Fixture research task/ }),
+    );
+    fireEvent.click(screen.getByLabelText("Record an explicit review"));
+    expect(
+      screen.getByLabelText(
+        "I attest that this person or unknown publisher is suitable for this template.",
+      ),
+    ).toBeChecked();
+    fireEvent.click(screen.getByLabelText("Metadata", { exact: true }));
+    fireEvent.change(screen.getByLabelText("Suitability note"), {
+      target: { value: "TEST DATA ONLY: metadata review retains attestation." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+    await waitFor(() => expect(calls.write).toHaveBeenCalledTimes(1));
+    expect(
+      calls.write.mock.calls[0]![0].body.review.person_publisher_attested,
+    ).toBe(true);
+  },
+);

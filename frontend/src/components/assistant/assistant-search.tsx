@@ -123,6 +123,7 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
   const systemSkillsEnabled = useFeature(FEATURE_FLAG.SYSTEM_SKILLS);
   const adaptersEnabled = useFeature(FEATURE_FLAG.NYXBOT_ADAPTERS);
   const cmaEnabled = useFeature(FEATURE_FLAG.ASSISTANT_CMA_SANDBOXES);
+  const orgAgentsEnabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
   const [query, setQuery] = useState("");
   const typing = query.trim().length > 0;
   const sandboxLabel = translateUi("Sandboxes");
@@ -219,10 +220,10 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
     ...(nyxagentEnabled
       ? [{ id: "nyxbot", label: "NyxBot settings", icon: Settings2, keywords: ["access mode", "channels", "bots"], run: () => panel("nyxbot") },
           ...NYXBOT_SETTINGS_SECTIONS
-            .filter(section => (section !== "channels/adapters" || adaptersEnabled) && (section !== "notifications" || notificationsEnabled))
+            .filter(section => (section !== "channels/adapters" || adaptersEnabled) && (section !== "notifications" || notificationsEnabled) && (section !== "tasks/organizations" || orgAgentsEnabled))
             .map(section => ({
               id: `nyxbot-${section}`,
-              label: translateUi(NYXBOT_SETTINGS_TITLES[section]),
+              label: translateUi(section === "tasks/organizations" ? "Organization agent limits" : NYXBOT_SETTINGS_TITLES[section]),
               hint: translateUi("NyxBot settings"),
               icon: Settings2,
               keywords: ["NyxBot", section, "settings", ...nyxBotSettingsSearchTerms(section, systemSkillsEnabled)],

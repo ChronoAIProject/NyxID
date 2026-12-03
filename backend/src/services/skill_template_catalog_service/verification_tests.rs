@@ -185,7 +185,7 @@ async fn whole_skill_closure_checks_visibility_echo_pin_archive_metadata_and_pri
                 .any(|issue| issue.code == CompatibilityCode::MetadataUnreadable)
         );
     }
-    for (status, transient) in [(404, false), (503, true)] {
+    for (status, transient) in [(404, false), (408, true), (429, true), (503, true)] {
         let mut error = reader.clone();
         error.refused = Some((format!("/api/v1/skills/{DEP}?version=1.0"), status));
         let result = inspect_fixture(&db, &error, &source).await;
@@ -338,6 +338,22 @@ async fn reconcile_outcomes_preserve_transient_content_purge_private_and_fence_c
     );
     assert!(state.mechanical == MechanicalState::Verified && previous.is_some());
     assert_eq!(state.last_success_at, success);
+    for (status, reason) in [(408, "ornn_timeout"), (429, "ornn_rate_limited")] {
+        let mut refused = reader.clone();
+        refused.refused = Some((format!("/api/v1/skills/{ID}?version=1.0"), status));
+        let result = inspect_fixture(&db, &refused, entry.source.as_ref().unwrap()).await;
+        assert!(matches!(&result, Err(ReadFailure::Transient(code)) if *code == reason));
+        let before = chrono::Utc::now();
+        let retained = serde_json::to_value(&previous).unwrap();
+        apply_result(&mut previous, &mut state, &entry.curated, None, result);
+        assert_eq!(state.mechanical, MechanicalState::Verified);
+        assert_eq!(state.last_success_at, success);
+        assert_eq!(state.last_error_code.as_deref(), Some(reason));
+        assert_eq!(serde_json::to_value(&previous).unwrap(), retained);
+        let due = state.reconcile_due_at.unwrap();
+        assert!(due >= before + chrono::Duration::minutes(5));
+        assert!(due <= chrono::Utc::now() + chrono::Duration::minutes(5));
+    }
     apply_result(
         &mut previous,
         &mut state,
@@ -500,15 +516,47 @@ async fn worker_pages_due_entries_and_refuses_writes_after_lease_loss_or_shutdow
         .await
         .unwrap()
         .unwrap();
+    let mut stale = entry.clone();
+    stale.revision += 1;
+    assert_eq!(
+        save_if_active(&db, &token, &stale, &runtime).await.unwrap(),
+        SaveOutcome::RevisionSkipped
+    );
+    let mut next = rows
+        .find_one(doc! {"_id":{"$ne":&entry.id}})
+        .await
+        .unwrap()
+        .unwrap();
+    next.reconcile.last_error_code = Some("next_entry_saved".into());
+    assert_eq!(
+        save_if_active(&db, &token, &next, &runtime).await.unwrap(),
+        SaveOutcome::Saved,
+        "A curator revision skip leaves the lease usable for the next entry"
+    );
+    assert_eq!(
+        rows.find_one(doc! {"_id":&next.id})
+            .await
+            .unwrap()
+            .unwrap()
+            .reconcile
+            .last_error_code,
+        next.reconcile.last_error_code
+    );
     LeaseStore::release(&db, &token).await.unwrap();
-    assert!(!save_if_active(&db, &token, &entry, &runtime).await.unwrap());
+    assert_eq!(
+        save_if_active(&db, &token, &entry, &runtime).await.unwrap(),
+        SaveOutcome::Stop
+    );
     let token = lease_runtime
         .acquire(&db, "assistant:skill-template-catalog:reconcile")
         .await
         .unwrap()
         .unwrap();
     runtime.begin_drain();
-    assert!(!save_if_active(&db, &token, &entry, &runtime).await.unwrap());
+    assert_eq!(
+        save_if_active(&db, &token, &entry, &runtime).await.unwrap(),
+        SaveOutcome::Stop
+    );
     assert!(
         rows.find_one(doc! {"_id":&entry.id})
             .await

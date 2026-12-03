@@ -210,6 +210,10 @@ pub(super) async fn bytes(reader: &impl OrnnReader, path: &str) -> ReadResult<Ve
             status: 401 | 403 | 404 | 410,
             ..
         } => Err(ReadFailure::Unavailable("source_unavailable")),
+        OrnnOutcome::Response { status: 408, .. } => Err(ReadFailure::Transient("ornn_timeout")),
+        OrnnOutcome::Response { status: 429, .. } => {
+            Err(ReadFailure::Transient("ornn_rate_limited"))
+        }
         OrnnOutcome::Response {
             status: 400..=499, ..
         } => Err(ReadFailure::Failed("source_refused")),
@@ -311,7 +315,6 @@ pub(super) struct Search {
 pub(super) struct SearchItem {
     pub guid: String,
     pub name: String,
-    pub version: String,
 }
 
 pub(super) async fn publisher(

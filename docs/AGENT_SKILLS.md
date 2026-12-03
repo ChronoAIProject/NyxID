@@ -89,6 +89,9 @@ admin authorizes the NyxID catalog operation, never the upstream read. Every
 response remains within `MAX_ARCHIVE`; failures carry stable status/reason only.
 Raw JSON/error bodies, author fields and private/sharing metadata are never
 logged or forwarded. Deserialization and stored projections use field allowlists.
+Version lists consume only `version`; public name search consumes only `guid`
+and `name`. Name resolution selects one unambiguous GUID; exact-version detail
+reads verify the requested literal version.
 
 The reader locally permits only GET on these exact shapes:
 
@@ -161,9 +164,10 @@ Ordinary bound single-skill reads continue to require no query. Admission,
 credential materialization and the final egress guard revalidate the actual query,
 live attachment, calling agent, thread/key/turn and owner connection. Removal and
 revocation take effect on the next read. Opening reads also recheck the launch's
-frozen reference; existing single-skill launches use the retained catalog
-`legacySkill` pin. Catalog preview reads may use read-only GET detail
-and closure routes for skillsets through the same signed-person Ornn adapter.
+frozen reference; existing `gallery_skill` launches verify their conversation's
+frozen pin independently of the current catalog. Catalog preview reads may use
+read-only GET detail and closure routes for skillsets through the same
+signed-person Ornn adapter.
 Ornn `skillset_not_found`, `skillset_version_not_found` and `invalid_skillset`
 remain fixed adapter codes; provider prose is not exposed.
 

@@ -715,7 +715,9 @@ async fn overview_is_read_only_readback_is_owner_bound_and_conversation_pin_surv
         .insert_one(&catalog)
         .await
         .unwrap();
-    let (pin, detail, closure) = fixture_pin();
+    let (pin, mut detail, closure) = fixture_pin();
+    detail["createdBy"] = json!(f.owner);
+    detail["createdByDisplayName"] = json!("Private template publisher");
     let slug = "fixture-overview-readback";
     gallery::fixture_template(&f.state.db, slug, template(&pin)).await;
     Mock::given(path(format!("/api/v1/skillsets/{ID}")))
@@ -746,6 +748,8 @@ async fn overview_is_read_only_readback_is_owner_bound_and_conversation_pin_surv
     .await
     .unwrap();
     assert_eq!(overview["kind"], "skillset");
+    assert!(overview["author"].is_null());
+    assert!(!overview.to_string().contains("Private template publisher"));
     assert_eq!(overview["binding_revision"], 1);
     assert_eq!(overview["instructions"], MASTER);
     assert!(
@@ -828,6 +832,7 @@ async fn overview_is_read_only_readback_is_owner_bound_and_conversation_pin_surv
     .await
     .unwrap();
     assert_eq!(overview["launch"]["conversation_id"], id);
+    assert!(overview["author"].is_null());
     assert_eq!(overview["launch"]["state"], "queued");
     assert_eq!(overview["attachment"]["state"], "attached");
     let mut updated = template;
@@ -1022,6 +1027,110 @@ async fn overview_is_read_only_readback_is_owner_bound_and_conversation_pin_surv
             .unwrap()["launch"]["state"],
         "running"
     );
+    crate::test_utils::drop_test_database(&f.state.db).await;
+}
+
+#[tokio::test]
+async fn template_skill_overview_redacts_person_and_unknown_publishers_on_new_and_saved_launches() {
+    use crate::services::assistant_skill_templates as gallery;
+    let f = orchestrator_fixture("template_publisher_privacy").await;
+    let upstream = MockServer::start().await;
+    let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+    catalog.slug = "ornn-api".into();
+    catalog.base_url = upstream.uri();
+    catalog.identity_propagation_mode = "jwt".into();
+    f.state
+        .db
+        .collection::<crate::models::downstream_service::DownstreamService>(
+            crate::models::downstream_service::COLLECTION_NAME,
+        )
+        .insert_one(catalog)
+        .await
+        .unwrap();
+    let sha = hex::encode(Sha256::digest(archive()));
+    let slug = "fixture-publisher-privacy";
+    let template = gallery::fixture_template(
+        &f.state.db,
+        slug,
+        serde_json::from_value(
+            json!({"skillId":MEMBER,"version":"1.0","sha256":sha,"title":"Fixture privacy"}),
+        )
+        .unwrap(),
+    )
+    .await;
+    Mock::given(path(format!("/api/v1/skills/{MEMBER}/closure")))
+        .and(query_param("version", "1.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"items":[]}})))
+        .mount(&upstream)
+        .await;
+    Mock::given(path(format!(
+        "/api/v1/skills/{MEMBER}/versions/1.0/download"
+    )))
+    .respond_with(ResponseTemplate::new(200).set_body_bytes(archive()))
+    .mount(&upstream)
+    .await;
+    let actor = crate::services::audit_service::AuditActor::from_auth_user(
+        &crate::test_utils::test_auth_user(&f.owner),
+    );
+    let id = gallery::conversation_id(&f.owner, slug, "4123456789abcdef0123456789abcdef").unwrap();
+    let reference = crate::models::catalog_skill_revision::SkillReference {
+        source: "ornn".into(),
+        skill_id: MEMBER.into(),
+        name: "review".into(),
+        version: "1.0".into(),
+        sha256: sha.clone(),
+        dependencies: vec![],
+        disabled: false,
+    };
+    gallery::prepare(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &actor,
+        &id,
+        slug,
+        &template,
+        skills::Preview {
+            reference,
+            description: "Fixture privacy".into(),
+            size_bytes: 1,
+            skill_md: None,
+            author: None,
+        },
+    )
+    .await
+    .unwrap();
+    for publisher in [&f.owner, &uuid::Uuid::new_v4().to_string()] {
+        let detail = Mock::given(path(format!("/api/v1/skills/{MEMBER}")))
+            .and(query_param("version", "1.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{
+                "guid":MEMBER,"name":"review","version":"1.0","skillHash":sha,
+                "createdBy":publisher,"createdByDisplayName":"Private template publisher",
+                "createdByEmail":"private-template@example.invalid"
+            }})))
+            .mount_as_scoped(&upstream)
+            .await;
+        for conversation in [None, Some(id.clone())] {
+            let overview = template_overview_inner(
+                &f.state,
+                &f.owner,
+                slug,
+                OverviewQuery {
+                    setup: None,
+                    conversation,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(overview["author"].is_null());
+            assert!(!overview.to_string().contains("Private template publisher"));
+            assert!(
+                !overview
+                    .to_string()
+                    .contains("private-template@example.invalid")
+            );
+        }
+        drop(detail);
+    }
     crate::test_utils::drop_test_database(&f.state.db).await;
 }
 

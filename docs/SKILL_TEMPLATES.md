@@ -278,8 +278,8 @@ The stored mechanical state is `never`, `verified`, `failed` or `unavailable`,
 with a stable reason; editorial state records unreviewed/current/needs-review
 parts. Definite removal/non-public reach purges the projection and hides the
 entry. An integrity mismatch retains the projection for diagnosis and marks it
-failed. Transient transport/5xx/timeouts retain the last verified projection and
-state, update attempts/error metadata and let freshness age. Available newer
+failed. Transient transport/5xx/timeouts and HTTP 408/429 retain the last verified
+projection and state, update attempts/error metadata and let freshness age. Available newer
 versions are curator signals, never automatic repins. Source name, description,
 outline, members, publisher, compatibility and localization drift are recorded
 separately. A person's own overview/Start error only makes reconciliation due;
@@ -293,15 +293,17 @@ passes every five minutes, without an environment switch. Pages contain 32 rows,
 ordered by due time and ID, with at most four active verifications. Writes check
 the observed curator revision and live lease before updating projection/status;
 they never overwrite binding, text or review and never bump binding revision.
-Lease loss stops at an entry boundary. Duplicate outcomes change only timestamps
+Lease loss stops at an entry boundary. A curator revision mismatch skips that
+entry and continues the sweep. Duplicate outcomes change only timestamps
 and attempt counters. An active Ornn origin change makes every entry due.
 
 ### Listing and launch fence
 
 One card builder and one eligibility rule serve public and person lists. A
 listable entry is published, has a source and projection from the active Ornn
-origin, is mechanically verified within seven days, has current editorial
-parts and no blocking compatibility issue. Draft/never/null-projection/failed/
+origin, is mechanically verified within seven days (with at most five minutes of
+future clock skew), has current editorial parts and no blocking compatibility
+issue. Draft/never/null-projection/failed/
 unavailable/needs-review/retired/expired entries are neither listed nor available
 for first-launch overview/Start. These checks happen before owner Ornn reads.
 A cached projection grants no authority; owner overview/Start still verify live

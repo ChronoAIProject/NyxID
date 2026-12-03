@@ -111,6 +111,19 @@ async fn listability_matrix_freshness_locale_currency_and_schema_restamp() {
     ));
     boundary.reconcile.last_success_at = Some(now - Duration::days(7));
     assert!(listable(&boundary, origin, now));
+    boundary.reconcile.last_success_at = Some(now + Duration::seconds(1));
+    assert!(
+        listable(&boundary, origin, now),
+        "Replica clock skew is tolerated"
+    );
+    boundary.reconcile.last_success_at = Some(now + Duration::minutes(5));
+    assert!(listable(&boundary, origin, now));
+    boundary.reconcile.last_success_at =
+        Some(now + Duration::minutes(5) + Duration::milliseconds(1));
+    assert!(
+        !listable(&boundary, origin, now),
+        "Far-future proof is refused"
+    );
     boundary.reconcile.last_success_at = Some(now - Duration::days(7) - Duration::milliseconds(1));
     assert!(!listable(&boundary, origin, now));
     assert!(boundary.projection.is_some());

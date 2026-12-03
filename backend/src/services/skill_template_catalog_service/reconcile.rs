@@ -257,8 +257,16 @@ async fn reconcile_entry_inner(
 
 /// Updates only derived data, filtered by the observed curator revision.
 pub(super) async fn save_derived(db: &Database, entry: &SkillTemplateEntry) -> AppResult<bool> {
-    save_derived_guarded(db, entry, None).await
+    Ok(save_derived_guarded(db, entry, None).await? == SaveOutcome::Saved)
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SaveOutcome {
+    Saved,
+    RevisionSkipped,
+    Stop,
+}
+
 async fn save_derived_guarded(
     db: &Database,
     entry: &SkillTemplateEntry,
@@ -266,7 +274,7 @@ async fn save_derived_guarded(
         &crate::services::coordination_service::LeaseToken,
         &shutdown::Runtime,
     )>,
-) -> AppResult<bool> {
+) -> AppResult<SaveOutcome> {
     let mut set = doc! {"projection":bson::to_bson(&entry.projection).map_err(serialization)?,"reconcile":bson::to_bson(&entry.reconcile).map_err(serialization)?};
     if let Some(staged) = &entry.staged {
         set.insert(
@@ -285,18 +293,21 @@ async fn save_derived_guarded(
                 && (shutdown.is_draining()
                     || !LeaseStore::renew(db, token, cluster_lease_runtime().ttl).await?)
             {
-                return Ok(false);
+                return Ok(SaveOutcome::Stop);
             }
-            Ok(db
+            let changed = db
                 .collection::<SkillTemplateEntry>(COLLECTION_NAME)
                 .update_one(
                     doc! {"_id":id,"revision":*revision},
                     doc! {"$set":set.clone()},
                 )
                 .session(session)
-                .await?
-                .matched_count
-                == 1)
+                .await?;
+            Ok(if changed.matched_count == 1 {
+                SaveOutcome::Saved
+            } else {
+                SaveOutcome::RevisionSkipped
+            })
         })
     })
     .await
@@ -341,7 +352,7 @@ pub(super) async fn save_if_active(
     token: &crate::services::coordination_service::LeaseToken,
     entry: &SkillTemplateEntry,
     shutdown: &shutdown::Runtime,
-) -> AppResult<bool> {
+) -> AppResult<SaveOutcome> {
     save_derived_guarded(db, entry, Some((token, shutdown))).await
 }
 
@@ -364,7 +375,10 @@ pub(super) async fn sweep_with_shutdown(
             if page.is_empty() { return Ok(()); }
             let mut results=stream::iter(page.into_iter().map(|entry|reconcile_entry(db,&reader,entry,ReaderLane::Scheduled))).buffer_unordered(4);
             while let Some(entry)=results.next().await {
-                if !save_if_active(db,&token,&entry,shutdown).await? { return Ok(()); }
+                match save_if_active(db,&token,&entry,shutdown).await? {
+                    SaveOutcome::Saved | SaveOutcome::RevisionSkipped => {},
+                    SaveOutcome::Stop => return Ok(()),
+                }
             }
         }
     }).await;

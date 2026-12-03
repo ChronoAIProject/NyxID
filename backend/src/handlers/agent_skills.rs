@@ -1090,6 +1090,18 @@ pub async fn template_overview(
     .map(Json)
 }
 
+fn template_publisher_value(
+    author: Option<&skills::OrnnAuthor>,
+    publisher: Option<skills::PublisherKind>,
+) -> Value {
+    match publisher {
+        Some(skills::PublisherKind::Organization | skills::PublisherKind::ServiceAccount) => {
+            skills::publisher_value(author, publisher)
+        }
+        Some(skills::PublisherKind::Person) | None => Value::Null,
+    }
+}
+
 async fn template_overview_inner(
     state: &AppState,
     owner: &str,
@@ -1200,6 +1212,7 @@ async fn template_overview_inner(
             let preview = skills::preview_pinned(&reader, &saved.reference).await?;
             let publisher = skills::publisher_kind(&state.db, &preview).await;
             let mut value = skills::catalog_preview(&preview, publisher);
+            value["author"] = template_publisher_value(preview.author.as_ref(), publisher);
             value["kind"] = json!("skill");
             value["template"] = json!({"slug":slug,"title":title});
             value["launch"] = json!(launch);
@@ -1210,6 +1223,7 @@ async fn template_overview_inner(
             template.verify(&preview.reference)?;
             let publisher = skills::publisher_kind(&state.db, &preview).await;
             let mut value = skills::catalog_preview(&preview, publisher);
+            value["author"] = template_publisher_value(preview.author.as_ref(), publisher);
             value["kind"] = json!("skill");
             value["template"] = json!({"slug":slug,"title":title});
             value["description"] = json!(template.description.as_deref().unwrap_or(&preview.description));
@@ -1237,7 +1251,7 @@ async fn template_overview_inner(
             }
         } else { "not_attached" };
         let description = template.as_ref().and_then(|template| template.description.as_deref()).unwrap_or(&preview.description);
-        Ok(json!({"kind":"skillset","template":{"slug":slug,"title":title},"binding_revision":binding_revision,"reference":preview.reference,"description":description,"author":skills::publisher_value(preview.author.as_ref(),publisher),"outline":preview.outline,"details":preview.details,"instructions":preview.instructions,"members":preview.members,"transitive_count":preview.reference.closure.len()-preview.reference.direct_member_ids.len(),"attachment":{"state":attachment,"agent_id":agent.map(|agent|agent.id)},"launch":launch}))
+        Ok(json!({"kind":"skillset","template":{"slug":slug,"title":title},"binding_revision":binding_revision,"reference":preview.reference,"description":description,"author":template_publisher_value(preview.author.as_ref(),publisher),"outline":preview.outline,"details":preview.details,"instructions":preview.instructions,"members":preview.members,"transitive_count":preview.reference.closure.len()-preview.reference.direct_member_ids.len(),"attachment":{"state":attachment,"agent_id":agent.map(|agent|agent.id)},"launch":launch}))
     }.await;
     if result.is_err() {
         // Owner-specific authority does not change shared proof or visibility.

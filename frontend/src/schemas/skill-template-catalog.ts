@@ -119,6 +119,7 @@ const revisionFields = {
   source: sourceSchema.nullable(),
   projection: projectionSchema.nullable(),
   curated: curatedSchema,
+  review: z.object({ person_publisher_attested: z.boolean() }).nullish(),
   reconcile: reconcileSchema,
 };
 export const adminSkillTemplateSchema = z.object({

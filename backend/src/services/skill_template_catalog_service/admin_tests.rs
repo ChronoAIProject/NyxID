@@ -3,7 +3,9 @@ use super::{
     verification_tests::{PERSON, PRIVATE, fixture},
     view,
 };
-use crate::{models::skill_template_catalog::*, services::audit_service::AuditActor};
+use crate::{
+    errors::AppError, models::skill_template_catalog::*, services::audit_service::AuditActor,
+};
 use mongodb::bson::{self, doc};
 use serde_json::{Value, json};
 use wiremock::{
@@ -43,6 +45,34 @@ fn explicit_review(attested: bool) -> Value {
 }
 fn update(value: Value) -> Update {
     serde_json::from_value(value).unwrap()
+}
+
+#[tokio::test]
+async fn retire_unknown_template_refuses_without_creating_a_row() {
+    let db = crate::test_utils::connect_test_database("catalog_retire_unknown")
+        .await
+        .unwrap();
+    let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(
+        &uuid::Uuid::new_v4().to_string(),
+    ));
+    let result = set(
+        &db,
+        "unknown-template",
+        &actor,
+        update(json!({"expected_revision":0,"status":"retired"})),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(AppError::ValidationError(ref message)) if message == "Unknown template")
+    );
+    assert_eq!(
+        db.collection::<SkillTemplateEntry>(COLLECTION_NAME)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    crate::test_utils::drop_test_database(&db).await;
 }
 
 #[tokio::test]
@@ -88,6 +118,52 @@ async fn human_review_attestation_staging_cas_atomic_featured_and_redaction() {
     else {
         unreachable!()
     };
+    Mock::given(method("GET"))
+        .and(path("/api/v1/skill-search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"items":[
+            {"guid":skill_id,"name":"catalog-root","createdByEmail":PRIVATE,"createdByDisplayName":"Private fixture person"},
+            {"guid":skill_id,"name":"catalog-root"}
+        ]}})))
+        .mount(&server).await;
+    let preview = source_preview(
+        &db,
+        "research-paper-writing-rigor",
+        BindingInput {
+            kind: "skill".into(),
+            id: "catalog-root".into(),
+            version: version.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview["source"]["skill_id"], skill_id.as_str());
+    assert_eq!(preview["source"]["version"], version.as_str());
+    assert!(!serde_json::to_string(&preview).unwrap().contains(PRIVATE));
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(
+                |request| request.url.path() == format!("/api/v1/skills/{skill_id}")
+                    && request.url.query() == Some("version=1.0")
+            )
+    );
+    assert!(
+        source_preview(
+            &db,
+            "research-paper-writing-rigor",
+            BindingInput {
+                kind: "skill".into(),
+                id: "catalog-root".into(),
+                version: "9.0".into(),
+            }
+        )
+        .await
+        .is_err(),
+        "Name resolution never substitutes an available version for the literal pin"
+    );
     let slug = "research-paper-writing-rigor";
     // The active registry has none of the production seed pins, as on staging.
     // This is a real anonymous HTTP 404, not a seeded verified projection.

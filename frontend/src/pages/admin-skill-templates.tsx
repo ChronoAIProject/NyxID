@@ -180,7 +180,7 @@ function CatalogEditor({
       curatedReview: false,
       cnReview: false,
       twReview: false,
-      attested: false,
+      attested: working?.review?.person_publisher_attested ?? false,
       note: "",
     },
   });

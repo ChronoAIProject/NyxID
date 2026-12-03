@@ -33,10 +33,9 @@ pub fn listable(entry: &SkillTemplateEntry, origin: &str, now: DateTime<Utc>) ->
         && reconcile::editorial(&entry.curated, entry.review.as_ref(), projection)
             == EditorialState::Current
         && projection.compatibility_issues.is_empty()
-        && entry
-            .reconcile
-            .last_success_at
-            .is_some_and(|success| success <= now && now - success <= Duration::days(7))
+        && entry.reconcile.last_success_at.is_some_and(|success| {
+            success <= now + Duration::minutes(5) && now - success <= Duration::days(7)
+        })
 }
 
 #[derive(Clone, Serialize)]

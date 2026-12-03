@@ -272,10 +272,7 @@ pub(super) async fn resolve(
         .map_err(read_error)?;
         let count = data.items.len();
         for item in data.items {
-            if item.name == input.id
-                && item.version == input.version
-                && uuid::Uuid::parse_str(&item.guid).is_ok()
-            {
+            if item.name == input.id && uuid::Uuid::parse_str(&item.guid).is_ok() {
                 ids.insert(item.guid);
             }
         }
@@ -471,6 +468,9 @@ pub async fn set(
         updated_at: now,
     });
     if request.status == Some(PublicationStatus::Retired) {
+        if previous.is_none() {
+            return Err(invalid("Unknown template"));
+        }
         if request.source.is_some()
             || request.curated.is_some()
             || request.review.is_some()
@@ -794,7 +794,16 @@ pub(super) async fn save_curator(
                     return Err(conflict());
                 }
             } else {
-                rows.insert_one(entry).session(&mut *session).await?;
+                rows.insert_one(entry)
+                    .session(&mut *session)
+                    .await
+                    .map_err(|error| {
+                        if crate::services::assistant_team_service::is_duplicate(&error) {
+                            conflict()
+                        } else {
+                            error.into()
+                        }
+                    })?;
             }
             Ok(())
         })
