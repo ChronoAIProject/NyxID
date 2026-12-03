@@ -1,3 +1,4 @@
+import { NyxBotPricing } from "./nyxbot-pricing";
 import { restorePanelFocus } from "@/lib/assistant/panel-focus";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
@@ -147,6 +148,7 @@ export function ServiceGrantPicker({
       footer={
         <>
           {footer}
+          <NyxBotPricing />
           {models.hasNextPage && <Button type="button" variant="ghost" disabled={models.isFetchingNextPage} onClick={() => void models.fetchNextPage()}>{translateUi("More platform models")}</Button>}
           {keys.error ? (
             <span role="alert" className="text-destructive">{translateUi("Could not refresh services. Your selections are kept.")}</span>
