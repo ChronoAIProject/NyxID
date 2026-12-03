@@ -307,7 +307,11 @@ pub async fn ssh_exec(
             None,
             false,
         );
-        let metered = state.billing.open(&billing_ctx).await?;
+        let metered = state
+            .billing
+            .open(&billing_ctx)
+            .await?
+            .with_hold_lease(&state.db);
         let request_len = command.len() as i64;
 
         // -- Generate ephemeral SSH credentials for cert mode only (key + cert as strings, no files) --

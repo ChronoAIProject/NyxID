@@ -2,6 +2,7 @@ pub mod allowances;
 pub mod amounts;
 pub mod bill;
 pub mod config;
+mod contention;
 #[cfg(test)]
 mod diagnostic_tests;
 mod diagnostic_text;
@@ -13,6 +14,7 @@ pub mod invoice_fx;
 pub mod invoice_pdf;
 pub mod lago_client;
 pub mod ledger;
+mod llm_bound;
 pub mod machine_runtime;
 mod machine_runtime_math;
 pub mod meter;
@@ -50,6 +52,7 @@ pub(crate) mod usage_checkpoint;
 pub(crate) mod usage_comparison;
 pub(crate) mod usage_delivery;
 pub mod usage_rollup;
+pub mod wallet_setup;
 pub mod webhook;
 
 use std::sync::Arc;
@@ -770,27 +773,6 @@ impl BillingService {
         self
     }
 
-    pub async fn backfill_existing_owner_wallets(
-        &self,
-    ) -> AppResult<provisioning::BillingBackfillStats> {
-        let lago = self.lago.as_deref().ok_or_else(|| {
-            crate::errors::AppError::BillingNotConfigured(
-                "Lago client is not configured".to_string(),
-            )
-        })?;
-        let cap = self.default_overdraft_cap().await?;
-        provisioning::backfill_existing_owner_wallets(
-            &self.db,
-            lago,
-            provisioning::WalletProvisioningOptions {
-                plan_code: &self.config.lago_plan_code,
-                default_overdraft_cap_credits: cap,
-                tax_cache_ttl_secs: self.config.billing_rate_cache_ttl_secs,
-            },
-        )
-        .await
-    }
-
     pub async fn open(&self, ctx: &BillingRouteContext) -> AppResult<MeteredProxyContext> {
         if ctx.managed_billing.is_some() || ctx.managed_admission.is_some() {
             return Err(crate::errors::AppError::BillingNotConfigured(
@@ -1014,7 +996,9 @@ impl BillingService {
         if reservation.is_some() {
             // All funded admission holds and meter rows committed together.
             // Recovery owns their durable usage intent after this handoff.
-            return Ok(MeteredProxyContext::from_route(&ctx).with_funding(true));
+            return Ok(MeteredProxyContext::from_route(&ctx)
+                .with_funding(true)
+                .with_fresh(reservation.as_ref().is_some_and(|r| !r.layers.is_empty())));
         }
         meter::open(&self.db, &ctx, None).await
     }

@@ -874,13 +874,26 @@ async fn llm_proxy_request_inner(
             ),
         )
         .with_operation(priced_operation.as_deref())
-        .with_request_body(Some(&body_bytes));
+        .with_llm_request_bound(
+            &request_method_str,
+            &operation_path,
+            Some(&body_bytes),
+            None,
+            state.config.llm_max_body_size,
+        );
     billing_ctx.capture_requested_model(&body_bytes);
+    let concurrency = crate::services::service_concurrency_service::acquire(
+        &state.db,
+        &target.service,
+        &auth_user.user_id.to_string(),
+    )
+    .await?;
     let metered = state
         .billing
         .open(&billing_ctx)
         .await
-        .inspect_err(|error| request_audit.admission_error(error))?;
+        .inspect_err(|error| request_audit.admission_error(error))?
+        .with_hold_lease(&state.db);
 
     // Preserve selected credentials and Codex bearer synthesis. The shared
     // helper admits optional legacy tokens only for automatic no-auth routes.
@@ -930,12 +943,6 @@ async fn llm_proxy_request_inner(
 
     // OpenAI Codex: use the specialized HTTP SSE transport with Responses API
     // translation and Codex-specific headers.
-    let concurrency = crate::services::service_concurrency_service::acquire(
-        &state.db,
-        &target.service,
-        &auth_user.user_id.to_string(),
-    )
-    .await?;
     let egress_guard = assistant_decision
         .admission
         .as_ref()
@@ -1876,13 +1883,26 @@ async fn gateway_provider_request(
             ),
         )
         .with_operation(priced_operation.as_deref())
-        .with_request_body(Some(&body_bytes));
+        .with_llm_request_bound(
+            "POST",
+            &requested_path,
+            Some(&body_bytes),
+            None,
+            state.config.llm_max_body_size,
+        );
     billing_ctx.capture_requested_model(&body_bytes);
+    let concurrency = crate::services::service_concurrency_service::acquire(
+        &state.db,
+        &target.service,
+        &auth_user.user_id.to_string(),
+    )
+    .await?;
     let metered = state
         .billing
         .open(&billing_ctx)
         .await
-        .inspect_err(|error| request_audit.admission_error(error))?;
+        .inspect_err(|error| request_audit.admission_error(error))?
+        .with_hold_lease(&state.db);
 
     // Match the provider route: selected credentials stay on their existing
     // path; automatic no-auth routes can add optional legacy provider tokens.
@@ -1972,12 +1992,6 @@ async fn gateway_provider_request(
 
     // OpenAI Codex: use the specialized HTTP SSE transport and preserve query
     // parameters on the translated request.
-    let concurrency = crate::services::service_concurrency_service::acquire(
-        &state.db,
-        &target.service,
-        &auth_user.user_id.to_string(),
-    )
-    .await?;
     let egress_guard = assistant_decision
         .admission
         .as_ref()
@@ -3656,6 +3670,7 @@ mod tests {
         let mut service = crate::models::downstream_service::test_helpers::dummy_service();
         service.requires_user_credential = true;
         let target = crate::services::proxy_service::ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: Some(service.slug.clone()),
             execution_request: None,

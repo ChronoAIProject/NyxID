@@ -5801,6 +5801,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     Some(&state.connection_expiry_notifier),
                     state.platform_user_rate_limit,
                 )
+                .with_pool()
                 .with_assistant_access(auth_user.org_agent_access.as_deref()),
             )
         })
@@ -5825,6 +5826,7 @@ async fn execute_resolved_proxy_inner<'a>(
         }
         resolved.target.require_credential_materialized()?;
         target.credential = resolved.target.credential;
+        target.apex_binding = resolved.target.apex_binding;
         target.credential_deferred = false;
         if auth_user
             .assistant_agent_owner_id
@@ -6188,7 +6190,26 @@ async fn execute_resolved_proxy_inner<'a>(
         .await?
     };
 
-    let mut billing_ctx = billing_ctx.with_request_body(body.as_deref());
+    let mut billing_ctx = if (billing_ctx.capture_tokens
+        || billing_ctx
+            .resale
+            .as_ref()
+            .is_some_and(|spec| spec.metric.is_token_family()))
+        && !is_ws
+    {
+        billing_ctx.with_llm_request_bound(
+            method.as_str(),
+            path,
+            body.as_deref(),
+            all_headers
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|h| h.parse().ok()),
+            state.config.llm_max_body_size,
+        )
+    } else {
+        billing_ctx.with_request_body(body.as_deref())
+    };
     billing_ctx.pool_attempt = pool_accounting.as_ref().map(|ctx| ctx.metadata.clone());
     if let Some(dispatch) = &publication_dispatch {
         // Admission and approval have finished. Fence the owner, invocation and
@@ -6269,6 +6290,11 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     };
 
+    let metered = if !is_ws {
+        metered.with_hold_lease(&state.db)
+    } else {
+        metered
+    };
     let durable_reservation = if let Some(api_key_id) = scheduled_api_key_id {
         let grant_id = match durable_grant_id.as_deref() {
             Some(grant_id) => grant_id,
@@ -6421,6 +6447,11 @@ async fn execute_resolved_proxy_inner<'a>(
             // If this is a WS upgrade request, branch into the WS path now that
             // target, credentials, and identity headers are fully resolved.
             if let Some(ws_request) = ws_request {
+                if target.apex_binding.is_some() {
+                    return Err(AppError::Forbidden(
+                        "APEX does not support WebSocket transport".into(),
+                    ));
+                }
                 if target.auth_method == nyxid_service_adapters::ifttt_mcp::AUTH_METHOD {
                     return Err(AppError::BadRequest(
                         "IFTTT OAuth does not support WebSocket upgrades".into(),
@@ -11002,25 +11033,22 @@ mod tests {
             lago_resale_metric_code: Some("resale_tokens".to_string()),
         };
 
-        MeteredProxyContext {
-            funded: false,
-            route: Some(BillingRouteContext::new(
-                crate::services::billing::BillingIngress::Proxy,
-                "request-1".to_string(),
-                "owner-1".to_string(),
-                "actor-1".to_string(),
-                None,
-                Some("user-service-1".to_string()),
-                Some("catalog-1".to_string()),
-                Some("llm-openai".to_string()),
-                NodeIntent::Direct,
-                "bearer".to_string(),
-                credential_class,
-                BillingMetric::Bytes,
-                Some(&billing),
-                true,
-            )),
-        }
+        MeteredProxyContext::from_route(&BillingRouteContext::new(
+            crate::services::billing::BillingIngress::Proxy,
+            "request-1".to_string(),
+            "owner-1".to_string(),
+            "actor-1".to_string(),
+            None,
+            Some("user-service-1".to_string()),
+            Some("catalog-1".to_string()),
+            Some("llm-openai".to_string()),
+            NodeIntent::Direct,
+            "bearer".to_string(),
+            credential_class,
+            BillingMetric::Bytes,
+            Some(&billing),
+            true,
+        ))
     }
 
     #[test]
@@ -11704,6 +11732,7 @@ mod tests {
 
     pub(super) fn make_target(base_url: &str) -> proxy_service::ProxyTarget {
         proxy_service::ProxyTarget {
+            apex_binding: None,
             catalog_is_public: false,
             catalog_slug: None,
             execution_request: None,

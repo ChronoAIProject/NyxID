@@ -1188,6 +1188,8 @@ Paths below are relative to `/api/v1/assistant/nyxagent`.
 | `PUT /agents/{id}/grants` | closed `{services,account_read,guest_access?,machines?,logins?}` (specialists; `guest_access` maps a granted service to `read`, `use` or `all`) | `{id,services,account_read}` |
 | `POST /agents/{id}/destroy` | no body; specialists only | `{id,destroyed_at}` |
 | `DELETE /agents/{id}/memory/{note_id}` | no body | 204 |
+| `GET /settings/organizations` | no body | `{organizations:[{org_id,name,slug,role,can_edit,live_specialists,max_live_subagents}],max_live_subagents_limit}`; [organization limit contract](../ORG_AGENTS.md#specialist-limits) |
+| `PUT /settings/organizations/{org_id}` | closed `{max_live_subagents}` | fresh organization limit entry; [organization limit contract](../ORG_AGENTS.md#specialist-limits) |
 | `GET` / `PUT /settings` | `PUT`: closed, any of `{access_mode,skip_destructive_confirmation,max_live_subagents,max_concurrent_subagent_turns,max_group_handoffs,max_group_handoffs_per_hour,max_auto_continuations,specialist_access_requests,timezone,schedule_minimum_minutes,trigger_runs_per_hour,trigger_runs_per_day,notifications,voice}` | settings with limits |
 | `GET` / `POST /channels` | `POST`: closed `{bot_id,agent_id?}` | channel agents / `{channel_agent,link}` |
 | `PATCH` / `DELETE /channels/{id}` | `PATCH`: closed `{agent_id?,private_chats?,private_chat_posts?,apply_to_existing?}`, at least one of the first three | `{channel_agent_id,...}` with `agent,changed` for a relink and the saved access fields for an access change / `{disconnected,platform,gateway_released}` |

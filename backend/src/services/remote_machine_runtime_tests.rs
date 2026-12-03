@@ -22,6 +22,215 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use uuid::Uuid;
+async fn review_paid_paused(f: &Fixture, unscheduled: bool, workspace: bool) -> ManagedMachine {
+    let created = lifecycle::create_machine_with_billing(&f.db, input(f).await, f.billing.clone())
+        .await
+        .unwrap()
+        .machine;
+    safety_pause(
+        &f.db,
+        Some(f.billing.clone()),
+        &created,
+        "expansion_deadline_exceeded",
+    )
+    .await
+    .unwrap();
+    let stopping = current(f, &created.node_id).await;
+    assert!(
+        finalize_never_submitted(&f.db, Some(f.billing.clone()), &stopping)
+            .await
+            .unwrap()
+    );
+    f.db.collection::<Document>(MACHINES).update_one(doc! {"_id":&created.node_id}, doc! {"$set":{
+        "sandbox_uid":Uuid::new_v4().to_string(),"last_runtime_evidence":bson::Bson::Null,
+        "pvc_uid":workspace.then(||Uuid::new_v4().to_string()),"pvc_name":workspace.then_some("workspace"),
+        "native_stop_unscheduled_generation":unscheduled.then_some(1_i64),
+    }}).await.unwrap();
+    let paused = current(f, &created.node_id).await;
+    let (paused, _) = native_fixture(f, &paused, false, true).await;
+    assert!(remote_machine_native::predecessor_stopped(&paused));
+    paused
+}
+
+async fn review_paid_resume(f: &Fixture, paused: &ManagedMachine) -> ManagedMachine {
+    let quote = f
+        .billing
+        .quote_machine_runtime(
+            &f.owner,
+            terms(&paused.profile, &paused.policy_version).unwrap(),
+            &f.rate.id,
+        )
+        .await
+        .unwrap();
+    action(
+        f,
+        paused,
+        LifecycleAction::Resume,
+        json!({"quote_id":quote.id,"accept_account_balance":true}),
+    )
+    .await
+    .unwrap()
+    .machine
+}
+
+#[tokio::test]
+async fn pause_recovery_review_legacy_paid_repeated_resume_never_acquires_exemptions() {
+    use crate::models::remote_machine_outbox::{COLLECTION_NAME as OUTBOX, MachineEffectOutbox};
+    use crate::services::remote_machine_manager::Manager;
+    for workspace in [false, true] {
+        let f = fixture("review_legacy_paid_resume").await;
+        let mut paused = review_paid_paused(&f, false, workspace).await;
+        let server = wiremock::MockServer::start().await;
+        let manager = Manager {
+            db: f.db.clone(),
+            billing: Some(f.billing.clone()),
+            api: nyxid_machine_updater::sandbox::SandboxApi::new(
+                server.uri().parse().unwrap(),
+                None,
+            )
+            .unwrap(),
+            storage_class: Some("fixture".into()),
+            namespace: "nyxid-machine".into(),
+            bootstrap_base_url: "https://nyxid.test".into(),
+        };
+        for generation in [2, 3] {
+            let resume = review_paid_resume(&f, &paused).await;
+            let effect = f
+                .db
+                .collection::<MachineEffectOutbox>(OUTBOX)
+                .find_one(doc! {"operation_id":&resume.active_operation_id,"kind":"resume_sandbox"})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(manager.apply_effect(&effect).await.is_err());
+            let advanced = current(&f, &resume.node_id).await;
+            assert_eq!(advanced.runtime_generation, generation);
+            assert_eq!(advanced.predecessor_node_exempt_generation, None);
+            assert_eq!(advanced.workspace_unbound_exempt_generation, None);
+            assert!(advanced.runtime_submission_started_at.is_none());
+            safety_pause(
+                &f.db,
+                Some(f.billing.clone()),
+                &advanced,
+                "expansion_deadline_exceeded",
+            )
+            .await
+            .unwrap();
+            let stopping = current(&f, &advanced.node_id).await;
+            assert!(
+                finalize_never_submitted(&f.db, Some(f.billing.clone()), &stopping)
+                    .await
+                    .unwrap()
+            );
+            paused = current(&f, &advanced.node_id).await;
+            assert!(has_verified_generation_stop(&paused));
+            assert!(!has_verified_zero_runtime_stop(&paused));
+            assert_eq!(paused.native_stop_unscheduled_generation, None);
+            assert!(!lifecycle::can_resume_without_retained_workspace(&paused));
+        }
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "legacy predecessor health fails before external dispatch"
+        );
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pause_recovery_review_unscheduled_paid_stop_proof_survives_unused_generation() {
+    let f = fixture("review_unscheduled_paid_carry").await;
+    let paused = review_paid_paused(&f, true, false).await;
+    assert!(lifecycle::can_resume_without_retained_workspace(&paused));
+    let resume = review_paid_resume(&f, &paused).await;
+    let advanced = lifecycle::advance_runtime_generation(
+        &f.db,
+        &resume.node_id,
+        resume.revision,
+        resume.runtime_generation,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(advanced.predecessor_node_exempt_generation, Some(2));
+    safety_pause(
+        &f.db,
+        Some(f.billing.clone()),
+        &advanced,
+        "expansion_deadline_exceeded",
+    )
+    .await
+    .unwrap();
+    let stopping = current(&f, &advanced.node_id).await;
+    assert!(
+        finalize_never_submitted(&f.db, Some(f.billing.clone()), &stopping)
+            .await
+            .unwrap()
+    );
+    let paused = current(&f, &advanced.node_id).await;
+    assert_eq!(paused.native_stop_unscheduled_generation, Some(2));
+    assert!(!has_verified_zero_runtime_stop(&paused));
+    assert!(lifecycle::can_resume_without_retained_workspace(&paused));
+    let resume = review_paid_resume(&f, &paused).await;
+    let advanced = lifecycle::advance_runtime_generation(
+        &f.db,
+        &resume.node_id,
+        resume.revision,
+        resume.runtime_generation,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(advanced.predecessor_node_exempt_generation, Some(3));
+    assert_eq!(advanced.workspace_unbound_exempt_generation, Some(3));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_recovery_review_uncertainty_cannot_close_unused_paid_generation() {
+    let f = fixture("review_paid_uncertainty").await;
+    let created = lifecycle::create_machine_with_billing(&f.db, input(&f).await, f.billing.clone())
+        .await
+        .unwrap()
+        .machine;
+    safety_pause(
+        &f.db,
+        Some(f.billing.clone()),
+        &created,
+        "expansion_deadline_exceeded",
+    )
+    .await
+    .unwrap();
+    f.db.collection::<Document>(MACHINES)
+        .update_one(
+            doc! {"_id":&created.node_id},
+            doc! {"$set":{"native_uncertainty":"retained-investigation"}},
+        )
+        .await
+        .unwrap();
+    let stopping = current(&f, &created.node_id).await;
+    assert!(
+        !finalize_never_submitted(&f.db, Some(f.billing.clone()), &stopping)
+            .await
+            .unwrap()
+    );
+    let run =
+        f.db.collection::<MachineRuntimeRun>(RUN_COLLECTION)
+            .find_one(doc! {"_id":&stopping.runtime_run_id})
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.state, MachineRuntimeRunState::StopPending);
+    assert!(run.stop_ns.is_none());
+    assert!(wallet(&f).await.reserved_credits > Credits::ZERO);
+    assert_eq!(
+        current(&f, &created.node_id).await.native_uncertainty,
+        stopping.native_uncertainty
+    );
+    f.db.drop().await.unwrap();
+}
+
 fn unavailable(reason: &str) -> AppError {
     AppError::BillingProviderUnavailable(reason.into())
 }

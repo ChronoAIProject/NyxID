@@ -99,7 +99,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
     let live = registry_digest();
     assert_eq!(
         live,
-        "1df363937ded7ca109215e65e91c148cec0bafc8778f65b4b5c0d2f82821f1bd"
+        "e10e41a9f780f6ae82f0c01c1436a18b64613932d2face23e83a4ac06cd265a8"
     );
     // Checkpoints read from earlier draft registries. Keep these input bytes
     // independent of the production lookup so a mistyped digest fails here.
@@ -128,7 +128,9 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
     let mobile_social_base = "72058b48a651932bcd6db8e41c61501152380812f83bdcbdd31d1273a982126b";
     let meta_consent_base = "72d9fc2dca536136c4a9a4ae34ee542299ec7c517cae2fa5f039912f2a95169d";
     let before_channel_guest = "c526844b3d17aa7a1211f84b3e167ffa92c1e7fae23853506517fc966a0a8dae";
+    let before_client_signing = "1df363937ded7ca109215e65e91c148cec0bafc8778f65b4b5c0d2f82821f1bd";
     for digest in [
+        Some(before_client_signing),
         Some(before_channel_guest),
         Some(meta_consent_base),
         Some(mobile_social_base),
@@ -189,6 +191,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
         );
         let includes_meta = digest.is_some_and(|v| {
             v == live
+                || v == before_client_signing
                 || v == before_channel_guest
                 || v == device_base
                 || v == node_device_base
@@ -215,6 +218,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                     && field.field == "response_reply.ciphertext"
                     && field.authenticated_current == 11),
             digest == Some(live.as_str())
+                || digest == Some(before_client_signing)
                 || digest == Some(before_channel_guest)
                 || digest == Some(node_device_base)
                 || digest == Some(meta_consent_base)
@@ -229,13 +233,13 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
             report.field_outcomes.iter().any(|field| {
                 field.collection == "nyxbot_events" && field.field == "channel_guest_setup_payload"
             }),
-            digest == Some(live.as_str()),
+            digest == Some(live.as_str()) || digest == Some(before_client_signing),
         );
         assert_eq!(
             report.field_outcomes.iter().any(|field| {
                 field.collection == "channel_messages" && field.field == "thread_id"
             }),
-            digest == Some(live.as_str()),
+            digest == Some(live.as_str()) || digest == Some(before_client_signing),
         );
         let expected = match digest {
             Some(previous_labels::DIGEST) => Some((
@@ -465,5 +469,47 @@ async fn shared_signing_sources_stay_exact_and_report_a_blocked_finding_until_th
         verify(&REGISTRY[index], &db, &keys, &current)
             .await
             .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn before_client_signing_status_projects_only_the_old_provider_fields() {
+    let db = crate::test_utils::connect_test_database("registry_before_client_signing")
+        .await
+        .unwrap();
+    let keys = crate::test_utils::test_encryption_keys();
+    start(&db, &keys, Mode::Verify, None).await.unwrap();
+    let runs = db.collection::<Document>(RUNS);
+    let original = runs.find_one(doc! {"_id":RUN_ID}).await.unwrap().unwrap();
+    let index = REGISTRY
+        .iter()
+        .position(|e| e.collection == "provider_configs")
+        .unwrap();
+    for (digest, expected) in [
+        (previous_labels::BEFORE_CLIENT_SIGNING_DIGEST.to_owned(), 2),
+        (registry_digest(), 4),
+    ] {
+        let mut row = original.clone();
+        row.extend(doc! {
+            "registry_digest":digest,"entry":index as i32,
+            "field_outcomes":{index.to_string():{
+                "0":{"authenticated_current":1_i64},"1":{"authenticated_current":2_i64},
+                "2":{"authenticated_current":3_i64},"3":{"authenticated_current":4_i64}
+            }}
+        });
+        runs.replace_one(doc! {"_id":RUN_ID}, row).await.unwrap();
+        let report = status(&db, &keys).await.unwrap().unwrap();
+        let fields: Vec<_> = report
+            .field_outcomes
+            .iter()
+            .filter(|f| f.collection == "provider_configs")
+            .collect();
+        assert_eq!(fields.len(), expected);
+        assert_eq!(fields[0].field, "client_id_encrypted");
+        assert_eq!(fields[1].field, "client_secret_encrypted");
+        if expected == 4 {
+            assert_eq!(fields[2].field, "client_signing_key_encrypted");
+            assert_eq!(fields[3].field, "apex_api_key_encrypted");
+        }
     }
 }

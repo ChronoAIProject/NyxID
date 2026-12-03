@@ -566,8 +566,14 @@ Gemini modality arrays must sum exactly to their corresponding total.
 Bounds include `max_input_tokens`, `max_output_tokens`, `max_candidates`,
 `max_tool_iterations`, `max_images`, `max_request_bytes`, `max_response_bytes`.
 Every component's prepaid bound must cover the full candidate/tool-loop ceiling.
-Each bounded component is conservatively reserved together in the existing
-funding transaction. PR 3 enforces those request limits **before dispatch**;
+The stateless gateway reserves all components atomically at their single-invocation
+ceiling: the smaller of component `max_quantity` and the declared native input
+context for input/cache/modality selectors, per-invocation `max_output_tokens`
+for output/reasoning/output-modality selectors, `max_images` for images, or one
+for requests. Each meter's `ModelMeterBinding.max_quantity` stores that exact
+ceiling; evidence above it is unavailable and retains the forwarded obligation.
+Tariff authoring still covers the full candidate/tool-loop ceiling, and historical
+rows retain their stored ceilings. PR 3 enforces request limits **before dispatch**;
 there is no byte-to-token estimate and no one-token cache admission. Unknown
 variants, absent/stale/retired/mismatched rates and unavailable paid billing
 refuse. A deliberate all-zero tariff remains metered without consuming benefits.
@@ -763,8 +769,9 @@ certification before they can execute.
 Each tariff's `fixture_sha256` must equal a certified digest of its checked-in fixture in
 `backend/src/services/platform_model_execution/fixtures/`. Admins must certify the
 real model's native context/output limits; admission reserves the entire declared
-native context, never a byte-to-token guess. The explicit output bound is sent
-to the provider. Request and response bounds are enforced before send/during
+native context, never a byte-to-token guess. Output-family holds and stored row
+ceilings use the tariff's per-invocation output bound, including Gemini's separate
+reasoning counter. The caller's validated output cap is sent to the provider. Request and response bounds are enforced before send/during
 read, capped at 1 MiB and 8 MiB. No variant-specific contract executes yet.
 
 GCP auth signs RS256 service-account assertions for the cloud-platform scope and

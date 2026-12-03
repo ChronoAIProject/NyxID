@@ -2,7 +2,7 @@ import { expect as playwrightExpect, test, type Page } from "@playwright/test";
 
 const expect = playwrightExpect.configure({ timeout: 20_000 });
 import { mockDashboard } from "./managed-onboarding-fixtures";
-import { billingWallet } from "../src/test/billing-fixture";
+import { billingWallet, billingReadiness } from "../src/test/billing-fixture";
 import type { RemoteMachine } from "../src/schemas/machines";
 import {
   remoteMachineFixture,
@@ -47,6 +47,9 @@ async function machineApi(
   configuration: Partial<RemoteMachine> = {},
   featureMode: "absent" | "off" | "on" = "on",
 ) {
+  const baseURL = test.info().project.use.baseURL;
+  if (!baseURL) throw new Error("Machine fixtures require an explicit browser baseURL");
+  const appOrigin = new URL(baseURL).origin;
   const writes: { body: unknown; key: string | undefined }[] = [];
   let created = !initiallyEmpty;
   let projection = { ...machine, ...configuration };
@@ -61,7 +64,7 @@ async function machineApi(
     const request = route.request();
     const url = new URL(request.url());
     if (
-      url.origin === "http://localhost:4611" &&
+      url.origin === appOrigin &&
       request.method() === "GET" &&
       ["document", "script", "stylesheet", "image", "font", "other"].includes(
         request.resourceType(),
@@ -195,13 +198,13 @@ async function machineApi(
       });
     await route.fulfill({ json: body });
   });
-  await page.route("**/api/v1/billing/wallet", (route) =>
+  await page.route("**/api/v1/billing/wallet/readiness", (route) =>
     route.fulfill({
-      json: billingWallet({
+      json: billingReadiness(billingWallet({
         owner_id: "test-user",
         available: "12",
         available_credits: 12,
-      }),
+      })),
     }),
   );
   await page.route("**/api/v1/public/config", (route) =>
@@ -308,7 +311,7 @@ for (const width of [1440, 390]) {
       // Development StrictMode replays mount effects. Every attempt must use
       // the existing owner desktop endpoint, without opening another surface.
       expect([...new Set(desktopRequests)]).toEqual([
-        `ws://localhost:4611/api/v1/assistant/nyxagent/machines/${machine.node_id}/desktop`,
+        `${new URL(page.url()).origin.replace(/^http/, "ws")}/api/v1/assistant/nyxagent/machines/${machine.node_id}/desktop`,
       ]);
       await noHorizontalOverflow(page);
     });

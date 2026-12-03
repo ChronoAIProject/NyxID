@@ -2898,6 +2898,17 @@ curl http://localhost:3001/api/v1/providers \
 
 ---
 
+#### GET /.well-known/apex/{provider_id}/jwks.json
+
+Public managed APEX client JWKS, independent of NyxID login/OIDC JWKS. Returns
+only public EC P-256/ES256 keys with RFC 7638 thumbprint `kid`; no private fields.
+Returns 404 for inactive providers, absent managed profiles or missing backing
+signing material. Provider UUID is the stable registration identity across key
+rotation and import. No authentication is required. An Admin can import a prepared P-256 signing identity on an existing disabled
+OAuth2 row, apply a managed bootstrap profile and enable the provider to publish
+JWKS before the portal has issued a client ID or application API key. Such an
+incomplete application cannot start OAuth. See the [local prototype guide](APEX_CONNECTOR_PROTOTYPE.md).
+
 #### POST /api/v1/providers
 
 Register a new provider configuration. OAuth2 providers require additional fields for the OAuth flow.
@@ -3071,7 +3082,14 @@ Update a provider configuration. Only the provided fields are updated (partial u
 | `clear_client_credentials` | boolean | No | Explicitly clear the stored platform client ID and secret. Public clients and clearing another creator’s provider require Admin authority; cannot be combined with `client_id` or `client_secret`. |
 | `supports_pkce`     | boolean  | No       | PKCE support flag                                    |
 | `authorization_nonce_required` | boolean | No | Set or clear the hosted OAuth2 authorization nonce capability. Omission preserves the stored setting. |
-| `token_endpoint_auth_method` | string | No | `client_secret_post`, `client_secret_basic`, or public PKCE `none`; see [managed OAuth connectors](MANAGED_OAUTH_CONNECTORS.md#connecting) |
+| `token_endpoint_auth_method` | string | No | `client_secret_post`, `client_secret_basic`, public PKCE `none`, or managed APEX `private_key_jwt` |
+| `client_assertion` | object | No | Platform Admin only; reusable ES256 settings: optional HTTPS `audience`, `lifetime_secs` 1–300 (default 120). Only `audience` and `lifetime_secs` are accepted; unknown fields, including server-owned `signing_kid`, `public_jwks` and `revision`, are rejected. Currently requires managed APEX. |
+| `client_signing_key_pem` | string | No | Write-only platform Admin single unencrypted PKCS#8 P-256 PEM, at most 8 KiB. Requires `expected_signing_kid`; never returned/logged/audited. |
+| `expected_signing_kid` | string | No | Required with PEM import; must match the server-derived RFC 7638 thumbprint. |
+| `apex_profile` | object | No | Platform Admin only; managed environment, origin and per-catalog resource/scope and token-lifecycle contract. |
+| `apex_api_key` | string | No | Write-only platform Admin application API key; contextually encrypted. |
+| `rotate_apex_signing_key` | boolean | No | Generate a separate P-256 key when no PEM is supplied; with PEM, explicitly permit replacing a different existing key. Retain prior public keys. |
+| `retire_apex_previous_keys` | boolean | No | Explicitly remove retained public keys other than the active signing key. |
 | `extra_auth_params` | object   | No       | Extra authorization URL parameters                   |
 | `device_code_url`   | string   | No       | Device authorization endpoint                        |
 | `device_token_url`  | string   | No       | Device token polling endpoint                        |
@@ -3082,6 +3100,36 @@ Update a provider configuration. Only the provided fields are updated (partial u
 | `api_key_url`       | string   | No       | URL where users can create API keys                  |
 | `icon_url`          | string   | No       | Provider icon/logo URL                               |
 | `documentation_url` | string   | No       | Provider documentation URL                           |
+
+The `client_assertion` request is exactly `{ "audience": "https://…", "lifetime_secs": 120 }`:
+`audience` is optional/nullable and `lifetime_secs` defaults to 120. Server-owned
+fields are rejected. A managed profile request has `environment` (`sandbox` or
+`production`), optional/nullable `resource_origin` and `token_lifetime_secs`,
+required `resources`, and `refresh_supported`/`revocation_supported` (default false).
+Each resource has `catalog_service_id`, `sandbox_get_paths`, `allowed_scopes`,
+and optional `default_scopes` (default `[]`). Remote APEX revocation remains refused.
+
+A profile update alone never generates a key. Without a PEM or explicit
+`rotate_apex_signing_key=true`, a keyless row remains keyless with JWKS 404.
+Importing the prepared key afterward requires no rotation flag. Enabling the
+provider then publishes exactly its imported public key unless explicit later
+rotations have retained others.
+
+APEX provider responses include `apex_profile` with those six profile fields
+and all four resource fields (including defaults). Non-secret `client_assertion`
+responses have exactly `audience`, `lifetime_secs`, `revision`, `signing_kid`
+(empty while keyless), and `public_jwks` (array of retained public JWK objects).
+APEX provider responses also include
+`has_client_signing_key`, `has_apex_api_key` and a derived `apex_setup` object:
+`environment`, `current_kid`, `published_kids`, `jwks_published`,
+`client_id_present`, `app_api_key_present`, `audience_set`, `resource_count`,
+`oauth_ready`, `resource_dispatch_state` (`disabled`, `sandbox_allowlist`, or
+`production_closed`) and `sandbox_get_count`. No setup summary is stored.
+Same-key import alone is a no-op. Invalid/mismatched/unsupported PEMs are refused
+without a write; replacing a key requires the explicit rotation flag. Private
+material is absent from all response fields. The [managed application contract](SERVICE_CONFIGURATION.md#managed-apex-oauth-applications)
+defines HTTPS, activation CAS, scope, lifetime, pool and transport restrictions.
+
 
 **Response (200):**
 
@@ -3096,7 +3144,8 @@ Blank replacement credentials should be omitted to preserve existing secrets.
 
 **Errors:**
 - `1002 forbidden` -- User is not an admin
-- `1003 not_found` -- Provider does not exist
+- `1003 not_found` -- Provider does not exist for an unfenced update
+- `1004 conflict` -- A version-fenced update misses, or an unfenced stored-state guard detects a concurrent change on an existing provider
 - `1008 validation_error` -- SSRF-blocked URL
 
 **Example:**
@@ -3640,6 +3689,9 @@ Create a new key from catalog or custom endpoint. Auto-provisions all 3 records 
 | `service_slug` | string | No       | Catalog service slug (e.g., `"llm-openai"`)        |
 | `credential`   | string | Yes      | API key or bearer token                            |
 | `label`        | string | No       | Human-readable label                               |
+| `oauth_client_id` | string | No | User-supplied OAuth app ID for a provider allowing user credentials; saved on this connection |
+| `oauth_client_secret` | string | Conditional | Required with a custom confidential app ID; omit or send empty for explicit public PKCE `none` providers |
+| `copy_oauth_client_from` | string | No | Copy the same owner's saved custom app from a connection; mutually exclusive with raw client fields. Public PKCE copies its ID without a secret. |
 | `endpoint_url` | string | No       | Custom endpoint URL (required for self-hosted services, optional override for catalog) |
 | `auth_method`  | string | No       | Auth method: `"bearer"`, `"header"`, `"query"`, `"basic"` (default from catalog or `"bearer"`) |
 | `auth_key_name`| string | No       | Auth header/param name (default from catalog or `"Authorization"`) |
@@ -9606,6 +9658,8 @@ rejected. Every read and preview uses the acting person's live source access.
 | `GET /api/v1/assistant/nyxagent/notifications` | Cursor-paged list, `limit` 1–50, `unread_only`, `pending_only`, comma-separated `kind` filter; returns previews, canonical links, `next_cursor` and server `as_of` fence |
 | `GET /api/v1/assistant/nyxagent/notifications/summary` | Unread and pending-decision counts plus bounded per-source markers |
 | `POST /api/v1/assistant/nyxagent/notifications/read` | Exactly one of `ids` (at most 100), `source: {type,id}`, or `all: true` with server `before` fence; idempotent |
+| `GET /api/v1/assistant/nyxagent/settings/organizations` | Organization limits and live counts; [contract](ORG_AGENTS.md#specialist-limits) |
+| `PUT /api/v1/assistant/nyxagent/settings/organizations/{org_id}` | Update the live-specialist cap; closed `{max_live_subagents}`; [contract](ORG_AGENTS.md#specialist-limits) |
 | `GET /api/v1/assistant/nyxagent/settings` | Includes `notifications.push` preferences for all six kinds, default false |
 | `PUT /api/v1/assistant/nyxagent/settings` | Additively updates the complete `notifications: {push: {...}}` object |
 

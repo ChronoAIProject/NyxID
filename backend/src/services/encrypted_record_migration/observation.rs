@@ -34,6 +34,7 @@ pub(crate) fn families() -> impl Iterator<Item = Family> {
             Adapter::Credential if entry.collection == "provider_configs" => &[
                 "secret_context_versions",
                 "channel_signing_preparation",
+                "apex_profile",
                 "slug",
             ],
             Adapter::Credential if entry.collection == "user_provider_tokens" => {
