@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Replay browser and mobile login against two local replicas sharing a disposable test DB."""
+"""Compare social authorize and cancellation on two local servers sharing a test database."""
 import argparse
+from base64 import urlsafe_b64encode
 from hashlib import sha256
 from http.client import HTTPConnection
 from http.cookies import SimpleCookie
+from secrets import token_urlsafe
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 MOBILE_RETURN = "nyxid://auth/social/callback"
@@ -23,10 +25,18 @@ def request(port, method, path, data=None, cookies=None):
         connection.close()
 
 
-def start(port, provider, mobile):
+def start(port, provider, mobile, *, pkce=False):
     path = f"/api/v1/auth/social/{provider}"
     if mobile:
-        path += "?" + urlencode({"client": "mobile", "redirect_uri": MOBILE_RETURN})
+        query = {"redirect_uri": MOBILE_RETURN}
+        if pkce:
+            verifier = token_urlsafe(32)
+            challenge = urlsafe_b64encode(sha256(verifier.encode()).digest()).decode().rstrip("=")
+            query.update(code_challenge=challenge, code_challenge_method="S256")
+            path += "/mobile-code"
+        else:
+            query["client"] = "mobile"
+        path += "?" + urlencode(query)
     location, set_cookies = request(port, "GET", path)
     url = urlsplit(location)
     params = parse_qs(url.query)
@@ -98,11 +108,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline_port", type=int)
     parser.add_argument("candidate_port", type=int)
+    parser.add_argument(
+        "--mobile-pkce",
+        action="store_true",
+        help="start both mobile attempts at the S256 mobile-code endpoint",
+    )
     args = parser.parse_args()
     for provider in ("google", "github", "apple"):
         old, new = args.baseline_port, args.candidate_port
         compare_browser(old, new, provider)
-        attempts = [start(port, provider, True) for port in (old, new)]
+        attempts = [start(port, provider, True, pkce=args.mobile_pkce) for port in (old, new)]
         assert attempts[0][1] == attempts[1][1]
         for (state, _, _), reader, writer in zip(attempts, (new, old), (old, new)):
             redirect = urlsplit(cancel(reader, provider, state)[0])
