@@ -335,3 +335,291 @@ pub struct EffectiveWindow {
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub end_at_exclusive: DateTime<Utc>,
 }
+
+// PR 1b overlay contracts. No defaults select an unapproved commercial policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PolicyLane {
+    PlatformKey,
+    Byok,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+// These unit-bearing names are the approved policy wire contract.
+#[allow(clippy::enum_variant_names)]
+pub enum CmaSandboxMetric {
+    CpuMillisSeconds,
+    MemoryMibSeconds,
+    DiskGibSeconds,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum LegacySlotKind {
+    Primary,
+    Component(super::BillingMetric),
+    Operation(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OfferingMarkupSource {
+    PlatformDefault { revision: u64 },
+    Explicit { audit_event_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfferingMarkupRecord {
+    pub markup_bps: u16,
+    pub markup_source: OfferingMarkupSource,
+    pub overlay_digest_sha256: String,
+    pub basis_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PricingDirective {
+    MarkupBps {
+        markup_bps: u16,
+        reason: String,
+        approval_ref: Option<String>,
+    },
+    NegotiatedUnitRate {
+        credits_per_unit: String,
+        reason: String,
+        approval_ref: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum OverrideScopeKind {
+    PlatformDefault,
+    OrgPolicy,
+    PersonalUser,
+    UserWithinOrg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum OverrideStatus {
+    Draft,
+    Syncing,
+    Active,
+    Retired,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OverrideTargetKey {
+    ModelTariff {
+        model_id: String,
+        lane: PolicyLane,
+        variant_key: String,
+        component_key: Option<String>,
+    },
+    LegacyServiceSlot {
+        service_id: String,
+        lane: PolicyLane,
+        slot_kind: LegacySlotKind,
+    },
+    CmaSandboxCard {
+        metric: Option<CmaSandboxMetric>,
+    },
+    RemoteMachineProfile {
+        profile_version: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum DefaultMarkupGovernance {
+    SinglePlatformAdmin,
+    /// Presence-only preview input; no second approver is verified. Live
+    /// configuration validation refuses this until verification is designed.
+    RequiresApprovalReference,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BelowFloorGovernance {
+    AdminWithAckAndBelowCostAck,
+    AdminHardBlockBelowCost,
+    /// Presence-only preview input; live activation is refused.
+    RequiresApprovalReference,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PolicyFloorMode {
+    TracksPlatformDefault,
+    FixedBaseline { markup_bps: u16 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExpiryRequirement {
+    OptionalWithExplicitNoExpiry,
+    MandatoryBelowFloor { max_ttl_seconds: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum OverrideExpiryBehavior {
+    FallbackToParent,
+    FailClosed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum OverrideVsExplicitOfferingPolicy {
+    OverrideReplacesExplicitOffering,
+    /// Remove batch-linked candidates before precedence; direct overrides keep
+    /// normal precedence. The batch planner skips Explicit offerings.
+    ExplicitOfferingBeatsBatchScopeWideOverride,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ApplyScopeCoverageMode {
+    /// New offerings need --extend; verify reports drift with exit zero.
+    SnapshotWithExplicitExtend,
+    /// Snapshot storage; verify reports uncovered drift with a nonzero exit.
+    VerifyUncoveredNonzero,
+    /// Publishing a new eligible offering refuses until the batch covers it.
+    BlockUncoveredPublish,
+    /// Not supported by v6's per-target snapshot design. Validation refuses it;
+    /// auto-inheritance needs a separately reviewed design change.
+    UnsupportedAutoInherit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverrideGovernancePolicy {
+    pub min_markup_bps: u16,
+    pub max_markup_bps: u16,
+    pub default_markup_governance: DefaultMarkupGovernance,
+    pub policy_floor_mode: PolicyFloorMode,
+    pub below_floor_governance: BelowFloorGovernance,
+    pub expiry_requirement: ExpiryRequirement,
+    pub expiry_behavior: OverrideExpiryBehavior,
+    pub override_vs_explicit_offering: OverrideVsExplicitOfferingPolicy,
+    pub apply_scope_coverage_mode: ApplyScopeCoverageMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverrideAcknowledgements {
+    pub below_policy: bool,
+    pub below_cost: bool,
+    pub no_expiry: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PricingPolicyOverlay {
+    pub lane: PolicyLane,
+    pub component_key: Option<String>,
+    pub directive: Option<PricingDirective>,
+    pub platform_default_bps: u16,
+    pub policy_floor_bps: u16,
+    pub acknowledgements: OverrideAcknowledgements,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "markup_bps",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum ResolvedDirective {
+    DefaultMarkup(u16),
+    OverrideMarkup(u16),
+    NegotiatedUnitRate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectivePricingEvaluation {
+    pub effective_directive: ResolvedDirective,
+    pub effective_unit_price_pico: i64,
+    pub verified_base_unit_price_pico: i64,
+    pub policy_floor_unit_price_pico: i64,
+    pub margin_vs_verified_base_pico: i64,
+    pub policy_floor_variance_pico: i64,
+    pub below_policy_floor: bool,
+    pub below_verified_cost: bool,
+    pub overlay_digest_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PricingOverrideRecord {
+    pub override_revision_id: String,
+    pub revision: u64,
+    pub target: OverrideTargetKey,
+    pub scope_kind: OverrideScopeKind,
+    pub scope_owner_id: Option<String>,
+    pub scope_actor_id: Option<String>,
+    pub directive: PricingDirective,
+    pub status: OverrideStatus,
+    pub basis_id: String,
+    pub batch_id: Option<String>,
+    pub batch_revision: Option<u64>,
+    pub audit_event_id: String,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub effective_from: DateTime<Utc>,
+    #[serde(with = "crate::models::bson_datetime::optional")]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverrideBatchRecord {
+    pub batch_id: String,
+    pub batch_revision: u64,
+    pub status: OverrideStatus,
+    pub scope_kind: OverrideScopeKind,
+    pub scope_owner_id: String,
+    pub scope_actor_id: Option<String>,
+    pub directive: PricingDirective,
+    pub member_override_ids: Vec<String>,
+    /// Includes individually retired/detached targets, preventing --extend
+    /// from resurrecting them. Retention is cumulative, with no drain.
+    pub covered_target_keys: BTreeSet<String>,
+    pub detached_override_ids: Vec<String>,
+    pub detached_target_keys: BTreeSet<String>,
+    pub audit_event_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedComponentPricing {
+    /// On absence, preserve the offering's already-published markup revision;
+    /// never substitute a newly changed live platform default.
+    pub published_offering_markup: Option<OfferingMarkupRecord>,
+    pub directive: Option<PricingDirective>,
+    pub override_revision_id: Option<String>,
+    pub revision: Option<u64>,
+    pub winning_scope: Option<OverrideScopeKind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstalledChargeHeadroom {
+    pub active: u64,
+    pub retained: u64,
+    pub newly_required: u64,
+    pub installed_after: u64,
+    pub remaining: u64,
+    pub warning: bool,
+    pub allowed: bool,
+}

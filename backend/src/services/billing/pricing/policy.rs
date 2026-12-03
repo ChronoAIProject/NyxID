@@ -43,6 +43,16 @@ pub enum PolicyError {
     InvalidSchedule,
     #[error("schedule does not cover the supplied instant")]
     UncoveredSchedule,
+    #[error("invalid or unapproved override governance")]
+    InvalidGovernance,
+    #[error("directive is ineligible for this pricing rule or lane")]
+    IneligibleOverride,
+    #[error("commercial exception acknowledgement is required")]
+    AcknowledgementRequired,
+    #[error("basis cannot be published")]
+    PublicationBlocked,
+    #[error("basis or markup carrier is inconsistent")]
+    InvalidCarrier,
     #[error("basis serialization failed")]
     DigestEncoding,
 }
@@ -438,6 +448,23 @@ fn validate_key(key: &ComparabilityKey) -> Result<(), PolicyError> {
 }
 
 pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvaluation, PolicyError> {
+    let (mut result, base) = evaluate_base(basis, now)?;
+    if let Some(chosen) = base {
+        result.retail_unit_rate_pico = Some(
+            chosen
+                .checked_mul(markup_factor(MARKUP_BPS)?)?
+                .round_pico()?,
+        );
+    }
+    Ok(result)
+}
+
+// Both entry points consume this unrounded normalized base. The overlay never
+// derives its price from PR 1's already marked-up retail_unit_rate_pico.
+fn evaluate_base(
+    basis: &PricingBasis,
+    now: DateTime<Utc>,
+) -> Result<(PolicyEvaluation, Option<Rational>), PolicyError> {
     // Match the timestamp precision retained by the digest and stored evidence.
     let now = bson_millis(now)?;
     let mut result = refused(CostBasisPolicyState::MissingEvidence, basis);
@@ -465,7 +492,7 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
             result.selected_basis = Some(SelectedBasis::Explicit);
             result.publish = PublishDisposition::Allowed;
             result.live = LiveDisposition::Admit;
-            return Ok(result);
+            return Ok((result, None));
         }
         PricingRule::ExplicitFreeOrExempt { reason } => {
             if reason.trim().is_empty() {
@@ -476,7 +503,7 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
             result.selected_basis = Some(SelectedBasis::Explicit);
             result.publish = PublishDisposition::Allowed;
             result.live = LiveDisposition::Admit;
-            return Ok(result);
+            return Ok((result, None));
         }
         PricingRule::Unsupported { state, reason } => {
             if reason.trim().is_empty() {
@@ -491,11 +518,11 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
                     CostBasisPolicyState::BlockedProfileContract
                 }
             };
-            return Ok(refused(state, basis));
+            return Ok((refused(state, basis), None));
         }
     };
     if routes.is_empty() {
-        return Ok(result);
+        return Ok((result, None));
     }
     let selected = routes
         .get(selected_route)
@@ -517,7 +544,7 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
         if route.supplier.comparability.unit != route.market.comparability.unit
             || route.supplier.comparability.unit != selected.supplier.comparability.unit
         {
-            return Ok(refused(CostBasisPolicyState::UnsupportedUnit, basis));
+            return Ok((refused(CostBasisPolicyState::UnsupportedUnit, basis), None));
         }
         validate_key(&route.supplier.comparability)?;
         validate_key(&route.market.comparability)?;
@@ -539,7 +566,7 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
                         PolicyError::UnsupportedUnit => CostBasisPolicyState::UnsupportedUnit,
                         other => return Err(other),
                     };
-                    return Ok(refused(state, basis));
+                    return Ok((refused(state, basis), None));
                 }
             };
             let (maximum, unverified) = if is_supplier {
@@ -565,7 +592,7 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
     if (supplier_unverified && market_unverified)
         || (supplier_max.is_none() && market_max.is_none())
     {
-        return Ok(refused(CostBasisPolicyState::MissingEvidence, basis));
+        return Ok((refused(CostBasisPolicyState::MissingEvidence, basis), None));
     }
     let (chosen, selected_basis) = match (supplier_max, market_max) {
         (Some(supplier), Some(market)) => match supplier.compare(market) {
@@ -575,7 +602,7 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
         },
         (Some(supplier), None) => (supplier, SelectedBasis::Supplier),
         (None, Some(market)) => (market, SelectedBasis::Market),
-        (None, None) => return Ok(refused(CostBasisPolicyState::MissingEvidence, basis)),
+        (None, None) => return Ok((refused(CostBasisPolicyState::MissingEvidence, basis), None)),
     };
     result.state = if supplier_unverified {
         CostBasisPolicyState::MarketOnlySupplierUnverified
@@ -588,12 +615,6 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
             _ => CostBasisPolicyState::VerifiedEqual,
         }
     };
-    // The sole markup application, after all native-unit, FX and stacked factors.
-    result.retail_unit_rate_pico = Some(
-        chosen
-            .checked_mul(Rational::new(10_000 + i128::from(MARKUP_BPS), 10_000)?)?
-            .round_pico()?,
-    );
     result.selected_basis = Some(selected_basis);
     result.stale_after = stale_after;
     if supplier_unverified || market_unverified {
@@ -613,7 +634,7 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
         result.publish = PublishDisposition::Allowed;
         result.live = LiveDisposition::Admit;
     }
-    Ok(result)
+    Ok((result, Some(chosen)))
 }
 
 /// Evaluate a quoted basis and construct its metadata. The
@@ -799,4 +820,505 @@ pub fn delivered_tier_settlement(
         },
         _ => TierSettlement::PendingReview,
     }
+}
+
+fn markup_factor(bps: u16) -> Result<Rational, PolicyError> {
+    Rational::new(10_000 + i128::from(bps), 10_000)
+}
+
+impl OverrideGovernancePolicy {
+    /// Pure structural validation, including preview-only approval modes.
+    pub fn validate(&self, active_default_bps: u16) -> Result<(), PolicyError> {
+        let within = |bps| (self.min_markup_bps..=self.max_markup_bps).contains(&bps);
+        if self.min_markup_bps > self.max_markup_bps
+            || !within(active_default_bps)
+            || matches!(self.policy_floor_mode, PolicyFloorMode::FixedBaseline { markup_bps } if !within(markup_bps))
+            || matches!(
+                self.expiry_requirement,
+                ExpiryRequirement::MandatoryBelowFloor { max_ttl_seconds: 0 }
+            )
+            || self.apply_scope_coverage_mode == ApplyScopeCoverageMode::UnsupportedAutoInherit
+        {
+            return Err(PolicyError::InvalidGovernance);
+        }
+        Ok(())
+    }
+
+    /// A reference is not verified approval. Live configuration must refuse
+    /// either presence-only variant until an approval protocol is reviewed.
+    pub fn validate_live(&self, active_default_bps: u16) -> Result<(), PolicyError> {
+        self.validate(active_default_bps)?;
+        if self.default_markup_governance == DefaultMarkupGovernance::RequiresApprovalReference
+            || self.below_floor_governance == BelowFloorGovernance::RequiresApprovalReference
+        {
+            return Err(PolicyError::InvalidGovernance);
+        }
+        Ok(())
+    }
+
+    pub fn floor_bps(&self, active_default_bps: u16) -> u16 {
+        match self.policy_floor_mode {
+            PolicyFloorMode::TracksPlatformDefault => active_default_bps,
+            PolicyFloorMode::FixedBaseline { markup_bps } => markup_bps,
+        }
+    }
+}
+
+pub fn validate_default_markup_change(
+    governance: &OverrideGovernancePolicy,
+    new_bps: u16,
+    reason: &str,
+    approval_ref: Option<&str>,
+) -> Result<(), PolicyError> {
+    governance.validate(new_bps)?;
+    if reason.trim().is_empty() {
+        return Err(PolicyError::InvalidEvidence);
+    }
+    if governance.default_markup_governance == DefaultMarkupGovernance::RequiresApprovalReference
+        && approval_ref.is_none_or(|r| r.trim().is_empty())
+    {
+        return Err(PolicyError::AcknowledgementRequired);
+    }
+    Ok(())
+}
+
+pub fn validate_directive_governance(
+    directive: &PricingDirective,
+    governance: &OverrideGovernancePolicy,
+    below_floor: bool,
+    below_cost: bool,
+    acknowledgements: &OverrideAcknowledgements,
+) -> Result<(), PolicyError> {
+    let (reason, approval_ref) = match directive {
+        PricingDirective::MarkupBps {
+            markup_bps,
+            reason,
+            approval_ref,
+        } => {
+            if !(governance.min_markup_bps..=governance.max_markup_bps).contains(markup_bps) {
+                return Err(PolicyError::InvalidGovernance);
+            }
+            (reason, approval_ref)
+        }
+        PricingDirective::NegotiatedUnitRate {
+            credits_per_unit,
+            reason,
+            approval_ref,
+        } => {
+            let pico = decimal_to_pico(credits_per_unit).ok_or(PolicyError::InvalidDecimal)?;
+            if !(1..=MAX_PRICE_PICO).contains(&pico) {
+                return Err(PolicyError::PriceOutOfRange);
+            }
+            (reason, approval_ref)
+        }
+    };
+    if reason.trim().is_empty() {
+        return Err(PolicyError::InvalidEvidence);
+    }
+    if below_floor || below_cost || matches!(directive, PricingDirective::NegotiatedUnitRate { .. })
+    {
+        match governance.below_floor_governance {
+            BelowFloorGovernance::AdminWithAckAndBelowCostAck => {
+                if (below_floor && !acknowledgements.below_policy)
+                    || (below_cost && !acknowledgements.below_cost)
+                {
+                    return Err(PolicyError::AcknowledgementRequired);
+                }
+            }
+            BelowFloorGovernance::AdminHardBlockBelowCost if below_cost => {
+                return Err(PolicyError::InvalidGovernance);
+            }
+            BelowFloorGovernance::RequiresApprovalReference
+                if approval_ref.as_ref().is_none_or(|r| r.trim().is_empty()) =>
+            {
+                return Err(PolicyError::AcknowledgementRequired);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn signed_difference_pico(a: Rational, b: Rational) -> Result<i64, PolicyError> {
+    let (high, low, negative) = if a.compare(b) == Ordering::Less {
+        (b, a, true)
+    } else {
+        (a, b, false)
+    };
+    let common = gcd(high.den, low.den);
+    let num = high
+        .num
+        .checked_mul(low.den / common)
+        .and_then(|x| {
+            low.num
+                .checked_mul(high.den / common)
+                .and_then(|y| x.checked_sub(y))
+        })
+        .ok_or(PolicyError::Overflow)?;
+    let den = (high.den / common)
+        .checked_mul(low.den)
+        .ok_or(PolicyError::Overflow)?;
+    let pico = Rational::new(num, den)?.round_pico()?;
+    Ok(if negative { -pico } else { pico })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayEvaluation {
+    /// PR 1 state, selection, bounds and dispositions; the retail field is the
+    /// final overlay price, derived directly from the shared unrounded base.
+    pub policy: PolicyEvaluation,
+    pub pricing: Option<EffectivePricingEvaluation>,
+}
+
+pub fn overlay_sha256(
+    basis_digest: &str,
+    overlay: &PricingPolicyOverlay,
+) -> Result<String, PolicyError> {
+    if basis_digest.len() != 64
+        || !basis_digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(PolicyError::InvalidCarrier);
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"nyxid:pricing-overlay:v1\0");
+    digest.update(basis_digest.as_bytes());
+    digest.update(b"\0");
+    digest.update(bson::to_vec(overlay).map_err(|_| PolicyError::DigestEncoding)?);
+    Ok(hex::encode(digest.finalize()))
+}
+
+pub fn evaluate_with_overlay(
+    basis: &PricingBasis,
+    overlay: &PricingPolicyOverlay,
+    governance: &OverrideGovernancePolicy,
+    now: DateTime<Utc>,
+) -> Result<OverlayEvaluation, PolicyError> {
+    governance.validate(overlay.platform_default_bps)?;
+    if overlay.policy_floor_bps != governance.floor_bps(overlay.platform_default_bps) {
+        return Err(PolicyError::InvalidGovernance);
+    }
+    if (!matches!(basis.rule, PricingRule::HigherOf { .. })
+        || overlay.lane != PolicyLane::PlatformKey)
+        && overlay.directive.is_some()
+    {
+        return Err(PolicyError::IneligibleOverride);
+    }
+    let (mut policy, base) = evaluate_base(basis, now)?;
+    let Some(base) = base else {
+        return Ok(OverlayEvaluation {
+            policy,
+            pricing: None,
+        });
+    };
+    if overlay.lane == PolicyLane::Byok {
+        policy.retail_unit_rate_pico =
+            Some(base.checked_mul(markup_factor(MARKUP_BPS)?)?.round_pico()?);
+        return Ok(OverlayEvaluation {
+            policy,
+            pricing: None,
+        });
+    }
+    let floor = base.checked_mul(markup_factor(overlay.policy_floor_bps)?)?;
+    let (effective, effective_directive) = match &overlay.directive {
+        None => (
+            base.checked_mul(markup_factor(overlay.platform_default_bps)?)?,
+            ResolvedDirective::DefaultMarkup(overlay.platform_default_bps),
+        ),
+        Some(PricingDirective::MarkupBps { markup_bps, .. }) => (
+            base.checked_mul(markup_factor(*markup_bps)?)?,
+            ResolvedDirective::OverrideMarkup(*markup_bps),
+        ),
+        Some(PricingDirective::NegotiatedUnitRate {
+            credits_per_unit, ..
+        }) => {
+            if overlay
+                .component_key
+                .as_ref()
+                .is_none_or(|key| key.trim().is_empty())
+            {
+                return Err(PolicyError::IneligibleOverride);
+            }
+            let pico = decimal_to_pico(credits_per_unit)
+                .filter(|n| (1..=MAX_PRICE_PICO).contains(n))
+                .ok_or(PolicyError::InvalidDecimal)?;
+            (
+                Rational::new(i128::from(pico), PICO_PER_CREDIT)?,
+                ResolvedDirective::NegotiatedUnitRate,
+            )
+        }
+    };
+    let below_policy_floor = effective.compare(floor) == Ordering::Less;
+    let below_verified_cost = effective.compare(base) == Ordering::Less;
+    if let Some(directive) = &overlay.directive {
+        validate_directive_governance(
+            directive,
+            governance,
+            below_policy_floor,
+            below_verified_cost,
+            &overlay.acknowledgements,
+        )?;
+    }
+    let pricing = EffectivePricingEvaluation {
+        effective_directive,
+        effective_unit_price_pico: effective.round_pico()?,
+        verified_base_unit_price_pico: base.round_pico()?,
+        policy_floor_unit_price_pico: floor.round_pico()?,
+        margin_vs_verified_base_pico: signed_difference_pico(effective, base)?,
+        policy_floor_variance_pico: signed_difference_pico(effective, floor)?,
+        below_policy_floor,
+        below_verified_cost,
+        overlay_digest_sha256: overlay_sha256(&basis_sha256(basis)?, overlay)?,
+    };
+    policy.retail_unit_rate_pico = Some(pricing.effective_unit_price_pico);
+    Ok(OverlayEvaluation {
+        policy,
+        pricing: Some(pricing),
+    })
+}
+
+pub fn is_higher_of_state(state: CostBasisPolicyState) -> bool {
+    matches!(
+        state,
+        CostBasisPolicyState::VerifiedHigherSupplier
+            | CostBasisPolicyState::VerifiedHigherMarket
+            | CostBasisPolicyState::VerifiedEqual
+            | CostBasisPolicyState::MarketOnlySupplierUnverified
+            | CostBasisPolicyState::SupplierOnlyMarketUnverified
+            | CostBasisPolicyState::StaleEvidence
+    )
+}
+
+fn valid_sha(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// In-document validation only. Full verify separately recomputes the digest
+/// against its authoritative stored basis and overlay.
+pub fn validate_carrier_offering_markup(
+    lane: PolicyLane,
+    basis_ref: Option<&BasisDigestRef>,
+    offering_markup: Option<&OfferingMarkupRecord>,
+) -> Result<(), PolicyError> {
+    let Some(reference) = basis_ref else {
+        return if offering_markup.is_none() {
+            Ok(())
+        } else {
+            Err(PolicyError::InvalidCarrier)
+        };
+    };
+    if lane == PolicyLane::Byok {
+        if offering_markup.is_some()
+            || (is_higher_of_state(reference.policy_state) && reference.markup_bps != MARKUP_BPS)
+            || (matches!(
+                reference.policy_state,
+                CostBasisPolicyState::ExplicitFixedRetail
+                    | CostBasisPolicyState::ExplicitFreeOrExempt
+            ) && reference.markup_bps != 0)
+        {
+            return Err(PolicyError::InvalidCarrier);
+        }
+        return Ok(());
+    }
+    if is_higher_of_state(reference.policy_state) {
+        if let Some(markup) = offering_markup {
+            if markup.basis_id != reference.basis_id
+                || markup.markup_bps != reference.markup_bps
+                || !valid_sha(&markup.overlay_digest_sha256)
+                || matches!(&markup.markup_source, OfferingMarkupSource::Explicit { audit_event_id } if audit_event_id.trim().is_empty())
+            {
+                return Err(PolicyError::InvalidCarrier);
+            }
+        } else if reference.markup_bps != MARKUP_BPS {
+            return Err(PolicyError::InvalidCarrier);
+        }
+    } else if offering_markup.is_some()
+        || (matches!(
+            reference.policy_state,
+            CostBasisPolicyState::ExplicitFixedRetail | CostBasisPolicyState::ExplicitFreeOrExempt
+        ) && reference.markup_bps != 0)
+    {
+        return Err(PolicyError::InvalidCarrier);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_republish_offering_markup(
+    lane: PolicyLane,
+    state: CostBasisPolicyState,
+    prior: Option<&OfferingMarkupRecord>,
+    requested_markup_bps: Option<u16>,
+    inherit_default_markup: bool,
+    active_default_revision: u64,
+    active_default_bps: u16,
+    audit_event_id: &str,
+) -> Result<OfferingMarkupRecord, PolicyError> {
+    if lane != PolicyLane::PlatformKey || !is_higher_of_state(state) {
+        return Err(PolicyError::IneligibleOverride);
+    }
+    if requested_markup_bps.is_some() && inherit_default_markup {
+        return Err(PolicyError::InvalidGovernance);
+    }
+    let (markup_bps, markup_source) = if let Some(bps) = requested_markup_bps {
+        if audit_event_id.trim().is_empty() {
+            return Err(PolicyError::InvalidEvidence);
+        }
+        (
+            bps,
+            OfferingMarkupSource::Explicit {
+                audit_event_id: audit_event_id.into(),
+            },
+        )
+    } else if !inherit_default_markup && let Some(prior) = prior {
+        return Ok(prior.clone());
+    } else {
+        (
+            active_default_bps,
+            OfferingMarkupSource::PlatformDefault {
+                revision: active_default_revision,
+            },
+        )
+    };
+    // A draft selection only: the builder below binds basis_id and overlay digest
+    // once it has evaluated the new evidence. Empty binding cannot validate live.
+    Ok(OfferingMarkupRecord {
+        markup_bps,
+        markup_source,
+        basis_id: String::new(),
+        overlay_digest_sha256: String::new(),
+    })
+}
+
+pub fn is_superseded_by_default_markup(
+    lane: PolicyLane,
+    reference: Option<&BasisDigestRef>,
+    markup: Option<&OfferingMarkupRecord>,
+    active_revision: u64,
+) -> Result<bool, PolicyError> {
+    validate_carrier_offering_markup(lane, reference, markup)?;
+    if lane != PolicyLane::PlatformKey
+        || reference.is_none_or(|r| !is_higher_of_state(r.policy_state))
+    {
+        return Ok(false);
+    }
+    Ok(match markup.map(|m| &m.markup_source) {
+        None => active_revision > 0,
+        Some(OfferingMarkupSource::PlatformDefault { revision }) => *revision < active_revision,
+        Some(OfferingMarkupSource::Explicit { .. }) => false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn basis_digest_ref_with_overlay(
+    basis: &PricingBasis,
+    overlay: &PricingPolicyOverlay,
+    governance: &OverrideGovernancePolicy,
+    now: DateTime<Utc>,
+    basis_id: String,
+    verified_at: DateTime<Utc>,
+    components_digest: String,
+    markup_source: OfferingMarkupSource,
+) -> Result<(BasisDigestRef, OfferingMarkupRecord), PolicyError> {
+    if overlay.lane != PolicyLane::PlatformKey
+        || !matches!(basis.rule, PricingRule::HigherOf { .. })
+    {
+        return Err(PolicyError::IneligibleOverride);
+    }
+    let evaluation = evaluate_with_overlay(basis, overlay, governance, now)?;
+    if !matches!(
+        evaluation.policy.publish,
+        PublishDisposition::Allowed | PublishDisposition::AllowedWithWarning
+    ) {
+        return Err(PolicyError::PublicationBlocked);
+    }
+    let pricing = evaluation.pricing.ok_or(PolicyError::PublicationBlocked)?;
+    let markup_bps = match pricing.effective_directive {
+        ResolvedDirective::DefaultMarkup(bps) | ResolvedDirective::OverrideMarkup(bps) => bps,
+        ResolvedDirective::NegotiatedUnitRate => return Err(PolicyError::IneligibleOverride),
+    };
+    if components_digest != overlay_component_digest(overlay, pricing.effective_unit_price_pico)? {
+        return Err(PolicyError::InvalidCarrier);
+    }
+    let reference = BasisDigestRef {
+        basis_id: basis_id.clone(),
+        basis_sha256: basis_sha256(basis)?,
+        policy_state: evaluation.policy.state,
+        selected_basis: evaluation
+            .policy
+            .selected_basis
+            .ok_or(PolicyError::PublicationBlocked)?,
+        markup_bps,
+        verified_at: bson_millis(verified_at)?,
+        stale_after: evaluation.policy.stale_after,
+        components_digest,
+    };
+    let markup = offering_markup_record(
+        basis_id,
+        markup_bps,
+        markup_source,
+        pricing.overlay_digest_sha256,
+    )?;
+    validate_carrier_offering_markup(overlay.lane, Some(&reference), Some(&markup))?;
+    Ok((reference, markup))
+}
+
+pub fn verify_offering_markup_digest(
+    basis: &PricingBasis,
+    overlay: &PricingPolicyOverlay,
+    record: &OfferingMarkupRecord,
+) -> Result<(), PolicyError> {
+    let bps = match &overlay.directive {
+        None => overlay.platform_default_bps,
+        Some(PricingDirective::MarkupBps { markup_bps, .. }) => *markup_bps,
+        Some(PricingDirective::NegotiatedUnitRate { .. }) => {
+            return Err(PolicyError::InvalidCarrier);
+        }
+    };
+    if bps != record.markup_bps
+        || overlay_sha256(&basis_sha256(basis)?, overlay)? != record.overlay_digest_sha256
+    {
+        return Err(PolicyError::InvalidCarrier);
+    }
+    Ok(())
+}
+
+/// Digest of this pure single-component authoring result. Multi-component
+/// callers combine their complete vector before runtime integration in PR 3b.
+pub fn overlay_component_digest(
+    overlay: &PricingPolicyOverlay,
+    rate_pico: i64,
+) -> Result<String, PolicyError> {
+    let rates = BTreeMap::from([(
+        overlay.component_key.as_deref().unwrap_or("primary"),
+        rate_pico,
+    )]);
+    let mut digest = Sha256::new();
+    digest.update(b"nyxid:pricing-overlay-components:v1\0");
+    digest.update(bson::to_vec(&rates).map_err(|_| PolicyError::DigestEncoding)?);
+    Ok(hex::encode(digest.finalize()))
+}
+
+pub fn offering_markup_record(
+    basis_id: String,
+    markup_bps: u16,
+    markup_source: OfferingMarkupSource,
+    overlay_digest_sha256: String,
+) -> Result<OfferingMarkupRecord, PolicyError> {
+    if basis_id.trim().is_empty()
+        || !valid_sha(&overlay_digest_sha256)
+        || matches!(&markup_source, OfferingMarkupSource::Explicit { audit_event_id } if audit_event_id.trim().is_empty())
+    {
+        return Err(PolicyError::InvalidCarrier);
+    }
+    Ok(OfferingMarkupRecord {
+        basis_id,
+        markup_bps,
+        markup_source,
+        overlay_digest_sha256,
+    })
 }
