@@ -769,6 +769,7 @@
   "Your requests use your access and billing rules.": "你的請求使用你自己的存取權限和計費規則。",
   "Your role: {{value1}}. Your chats and notes stay private.": "你的角色：{{value1}}。你的聊天和筆記保持私密。",
   "Your saved connection order applies across your agents. Eligible personal accounts are used before organization accounts.": "你儲存的連線順序適用於你的所有代理程式。符合條件的個人帳號會優先於組織帳號使用。",
+  "Your session changed. Reopen the instructions to try again.": "登入工作階段已變更。請重新開啟指令後再試。",
   "at least {{percent}}%": "至少 {{percent}}%",
   "at least {{percent}}% since the last context reset": "自上次重設上下文後至少讀取了 {{percent}}%",
   "avatar": "頭像",

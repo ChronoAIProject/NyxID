@@ -1687,6 +1687,7 @@ card, publication or pin change. Reopening rechecks access; cached text stays
 hidden while verification is fetching or paused offline and after a refusal.
 The viewer overrides the app's freshness window and unmounts its read observer
 when hidden, cancelling unfinished requests so a later opening uses a fresh read.
+Cancelled reads and superseded sessions cannot apply login-state side effects.
 Disabled pins remain inspectable through ordinary authorized reads, without
 the enabled-binding download exception.
 **Create improvement draft** explicitly starts the separate authoring lifecycle.

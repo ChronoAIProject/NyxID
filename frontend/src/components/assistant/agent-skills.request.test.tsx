@@ -9,6 +9,7 @@ import { AgentSkills } from "./agent-skills";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import type { User } from "@/types/api";
+import { advanceAuthRevision } from "@/lib/auth-revision";
 
 // The real hooks, schemas and request path (assistantJson -> fetch -> ApiError);
 // only fetch, routing and the signed-in user are stubbed.
@@ -219,6 +220,45 @@ it.each(["Hide", "Back"])("does not reuse an earlier in-flight read after %s and
   expect(firstSignal?.aborted).toBe(true);
   expect(calls("GET", `${api}/skills/skill-id/files`)).toHaveLength(2);
   expect(proposals).toEqual([]);
+});
+
+it.each(["close", "account switch", "session change", "active"])("limits instruction 401 sign-out to the active session (%s)", async (action) => {
+  let finishError!: (body: unknown) => void;
+  const response = new Response(null, { status: 401 });
+  const parse = vi.fn(() => new Promise<unknown>((resolve) => { finishError = resolve; }));
+  response.json = parse;
+  const original = fetchMock.getMockImplementation()!;
+  let first = true;
+  fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+    if (url === `${api}/skills/skill-id/files` && first) {
+      first = false;
+      return Promise.resolve(response);
+    }
+    return original(url, init);
+  });
+  const originalSetUser = useAuthStore.getState().setUser;
+  const clearUser = vi.fn();
+  useAuthStore.setState({ setUser: clearUser });
+  try {
+    const user = userEvent.setup();
+    await show();
+    await user.click(screen.getByRole("button", { name: "View instructions" }));
+    await waitFor(() => expect(parse).toHaveBeenCalledOnce());
+    if (action === "close") {
+      await user.click(screen.getByRole("button", { name: "Hide instructions" }));
+    } else if (action === "account switch") {
+      act(() => useAuthStore.setState({ user: { id: "other-owner", capabilities: { enabled_features: [] } } as unknown as User }));
+    } else if (action === "session change") {
+      advanceAuthRevision();
+    }
+    await act(async () => finishError({ error: "session_dead", error_code: 1001, message: "Sign in again" }));
+    if (action === "active") expect(clearUser).toHaveBeenCalledWith(null);
+    else expect(clearUser).not.toHaveBeenCalled();
+    expect(useAuthStore.getState().user?.id).toBe(action === "account switch" ? "other-owner" : "owner");
+    expect(proposals).toEqual([]);
+  } finally {
+    useAuthStore.setState({ setUser: originalSetUser });
+  }
 });
 
 it("saves preload files with the observed revision and displays the persisted size", async () => {

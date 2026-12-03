@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { useAuthStore } from "@/stores/auth-store";
+import { getAuthRevision } from "@/lib/auth-revision";
 import {
   agentSkillsSchema,
   skillSearchSchema,
@@ -206,9 +207,14 @@ export function useSkillInstructions(agentId: string, pin: AgentSkill) {
   return useQuery({
     queryKey: ["skill-instructions", owner, agentId, pin],
     queryFn: async ({ signal }) => {
+      const authRevision = getAuthRevision();
       const data = skillInstructionsSchema.parse(await assistantJson(
         `${agentSkillsPath(agentId)}/${encodeURIComponent(pin.skill_id)}/files`,
-        { signal },
+        { signal, authorityGuard: () => {
+          if (signal.aborted || !owner || useAuthStore.getState().user?.id !== owner || getAuthRevision() !== authRevision) {
+            throw new DOMException("Your session changed. Reopen the instructions to try again.", "AbortError");
+          }
+        } },
       ));
       if (data.reference.skill_id !== pin.skill_id || data.reference.version !== pin.version || data.reference.sha256 !== pin.sha256) {
         throw new Error("The attached skill changed. Close this view and reload the skills.");

@@ -769,6 +769,7 @@
   "Your requests use your access and billing rules.": "Your requests use your access and billing rules.",
   "Your role: {{value1}}. Your chats and notes stay private.": "Your role: {{value1}}. Your chats and notes stay private.",
   "Your saved connection order applies across your agents. Eligible personal accounts are used before organization accounts.": "Your saved connection order applies across your agents. Eligible personal accounts are used before organization accounts.",
+  "Your session changed. Reopen the instructions to try again.": "Your session changed. Reopen the instructions to try again.",
   "at least {{percent}}%": "at least {{percent}}%",
   "at least {{percent}}% since the last context reset": "at least {{percent}}% since the last context reset",
   "avatar": "avatar",
