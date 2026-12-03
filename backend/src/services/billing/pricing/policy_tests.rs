@@ -412,7 +412,7 @@ fn unverified_publication_requires_the_explicit_owner_option_and_matching_ack() 
     let result = evaluate(&input, now()).unwrap();
     assert_eq!(result.state, CostBasisPolicyState::MissingEvidence);
     assert_eq!(result.retail_unit_rate_pico, None);
-    assert_eq!(result.live, LiveDisposition::Block);
+    assert_eq!(result.live, LiveDisposition::SurfaceOnly);
 }
 
 #[test]
@@ -445,6 +445,10 @@ fn caller_ttls_have_strict_stale_boundary_and_promo_has_exclusive_end() {
         evaluate(&input, boundary).unwrap().publish,
         PublishDisposition::Allowed
     );
+    assert_eq!(
+        evaluate(&input, boundary).unwrap().stale_after,
+        Some(boundary)
+    );
     let result = evaluate(&input, boundary + TimeDelta::milliseconds(1)).unwrap();
     assert_eq!(result.state, CostBasisPolicyState::StaleEvidence);
     assert_eq!(result.publish, PublishDisposition::Blocked);
@@ -472,6 +476,12 @@ fn caller_ttls_have_strict_stale_boundary_and_promo_has_exclusive_end() {
         PublishDisposition::Allowed
     );
     assert_eq!(
+        evaluate(&input, boundary - TimeDelta::milliseconds(1))
+            .unwrap()
+            .stale_after,
+        Some(boundary - TimeDelta::milliseconds(1))
+    );
+    assert_eq!(
         evaluate(&input, boundary).unwrap().state,
         CostBasisPolicyState::StaleEvidence
     );
@@ -488,6 +498,12 @@ fn caller_ttls_have_strict_stale_boundary_and_promo_has_exclusive_end() {
             .unwrap()
             .publish,
         PublishDisposition::Allowed
+    );
+    assert_eq!(
+        evaluate(&input, now() + TimeDelta::seconds(30))
+            .unwrap()
+            .stale_after,
+        Some(now() + TimeDelta::seconds(30))
     );
     assert_eq!(
         evaluate(&input, now() + TimeDelta::seconds(31))
@@ -518,6 +534,26 @@ fn gross_and_net_are_distinct_explicit_supplier_inputs() {
         evaluate(&input, now()).unwrap().state,
         CostBasisPolicyState::MissingEvidence
     );
+}
+
+#[test]
+fn net_supplier_rate_above_gross_is_invalid_evidence() {
+    for choice in [
+        SupplierCreditBasis::GrossPreCreditSku,
+        SupplierCreditBasis::NetAfterSettledCredits,
+    ] {
+        let mut input = basis("4", "3");
+        input.owner_decisions.supplier_credits = choice;
+        verified(&mut route_mut(&mut input).supplier).settled_net_unit_rate =
+            Some("4.0000000000001".into());
+        assert_eq!(evaluate(&input, now()), Err(PolicyError::InvalidEvidence));
+        // An equal net rate is valid: max(4, 3) * 23/20 / 1M = 4,600,000 pico.
+        verified(&mut route_mut(&mut input).supplier).settled_net_unit_rate = Some("4".into());
+        assert_eq!(
+            evaluate(&input, now()).unwrap().retail_unit_rate_pico,
+            Some(4_600_000)
+        );
+    }
 }
 
 #[test]
@@ -632,6 +668,37 @@ fn explicit_route_choice_controls_maximum_and_fallback_eligibility() {
 }
 
 #[test]
+fn restricted_routes_include_all_matching_fallbacks_and_price_their_maximum() {
+    for different_dimension in ["provider", "region", "tier"] {
+        let mut input = basis("2", "3");
+        routes_mut(&mut input).insert(
+            "r2".into(),
+            RouteBasis {
+                supplier: evidence(true, "4"),
+                market: evidence(false, "3"),
+            },
+        );
+        let mut different = RouteBasis {
+            supplier: evidence(true, "100"),
+            market: evidence(false, "100"),
+        };
+        for item in [&mut different.supplier, &mut different.market] {
+            match different_dimension {
+                "provider" => item.comparability.provider_product = "other-provider".into(),
+                "region" => item.comparability.region_scope = "us".into(),
+                _ => item.comparability.processing_tier = "fast".into(),
+            }
+        }
+        routes_mut(&mut input).insert("r3".into(), different);
+        let result = evaluate(&input, now()).unwrap();
+        // Matching r2 costs 4/1M: 4 * 23/20 / 1M = 4,600,000 pico.
+        // r3 costs 100/1M but cannot serve this provider/region/tier contract.
+        assert_eq!(result.retail_unit_rate_pico, Some(4_600_000));
+        assert_eq!(result.eligible_routes, vec!["r1", "r2"]);
+    }
+}
+
+#[test]
 fn maximum_route_basis_cannot_hide_an_unverified_or_stale_fallback() {
     let mut input = basis("2", "3");
     input.owner_decisions.route_basis = RouteBasisPolicy::MaximumEnabledRoutes;
@@ -662,8 +729,16 @@ fn maximum_route_basis_cannot_hide_an_unverified_or_stale_fallback() {
         evaluate(&input, now()).unwrap().state,
         CostBasisPolicyState::StaleEvidence
     );
-    // Choosing restricted-route policy excludes this fallback from eligibility.
+    // A matching fallback remains eligible and must retain its stale refusal.
     input.owner_decisions.route_basis = RouteBasisPolicy::RestrictToMatchingRoute;
+    assert_eq!(
+        evaluate(&input, now()).unwrap().state,
+        CostBasisPolicyState::StaleEvidence
+    );
+    // A different region excludes the route from this restricted contract.
+    let fallback = routes_mut(&mut input).get_mut("r2").unwrap();
+    fallback.supplier.comparability.region_scope = "us".into();
+    fallback.market.comparability.region_scope = "us".into();
     assert_eq!(
         evaluate(&input, now()).unwrap().publish,
         PublishDisposition::Allowed
@@ -707,10 +782,175 @@ fn fixed_free_and_unsupported_are_explicit_policies() {
         let result = evaluate(&input, now()).unwrap();
         assert_eq!(result.state, expected);
         assert_eq!(result.retail_unit_rate_pico, None);
-        assert_eq!(result.live, LiveDisposition::Block);
+        assert_eq!(result.live, LiveDisposition::SurfaceOnly);
     }
     input.rule = PricingRule::ExplicitFreeOrExempt { reason: "".into() };
     assert_eq!(evaluate(&input, now()), Err(PolicyError::InvalidEvidence));
+}
+
+fn assert_surface_only(result: PolicyEvaluation, state: CostBasisPolicyState) {
+    assert_eq!(result.state, state);
+    assert_eq!(result.publish, PublishDisposition::Blocked);
+    assert_eq!(result.live, LiveDisposition::SurfaceOnly);
+    assert_eq!(result.retail_unit_rate_pico, None);
+}
+
+#[test]
+fn missing_evidence_surfaces_existing_legacy_lanes() {
+    let mut input = basis("2", "3");
+    unverify(&mut route_mut(&mut input).supplier);
+    unverify(&mut route_mut(&mut input).market);
+    assert_surface_only(
+        evaluate(&input, now()).unwrap(),
+        CostBasisPolicyState::MissingEvidence,
+    );
+}
+
+#[test]
+fn unsupported_units_surface_existing_legacy_lanes() {
+    let mut input = basis("2", "3");
+    verified(&mut route_mut(&mut input).supplier).source_unit = SourceUnit::Unsupported {
+        description: "unadapted supplier unit".into(),
+    };
+    assert_surface_only(
+        evaluate(&input, now()).unwrap(),
+        CostBasisPolicyState::UnsupportedUnit,
+    );
+}
+
+#[test]
+fn unsupported_lago_prices_surface_existing_legacy_lanes() {
+    let mut input = basis("2", "3");
+    input.rule = PricingRule::Unsupported {
+        state: UnsupportedPolicyState::UnsupportedLagoAuthored,
+        reason: "legacy price authored in Lago".into(),
+    };
+    assert_surface_only(
+        evaluate(&input, now()).unwrap(),
+        CostBasisPolicyState::UnsupportedLagoAuthored,
+    );
+}
+
+#[test]
+fn blocked_profile_contracts_surface_existing_legacy_lanes() {
+    let mut input = basis("2", "3");
+    input.rule = PricingRule::Unsupported {
+        state: UnsupportedPolicyState::BlockedProfileContract,
+        reason: "profile has no cost-based authoring contract".into(),
+    };
+    assert_surface_only(
+        evaluate(&input, now()).unwrap(),
+        CostBasisPolicyState::BlockedProfileContract,
+    );
+}
+
+#[test]
+fn fixed_retail_requires_a_positive_exact_price_at_existing_precision() {
+    let mut input = basis("2", "3");
+    for raw in [
+        "0.0000000000004",
+        "0.0000000000015",
+        "0.2500000000000",
+        "1.0000000000001",
+        "",
+        "not-a-price",
+    ] {
+        input.rule = PricingRule::ExplicitFixedRetail {
+            credits_per_unit: raw.into(),
+            reason: "documented fixed fee".into(),
+        };
+        assert_eq!(
+            evaluate(&input, now()),
+            Err(PolicyError::InvalidDecimal),
+            "{raw}"
+        );
+    }
+    for (raw, error) in [
+        ("0", PolicyError::MissingEvidence),
+        ("1000000.000000000001", PolicyError::PriceOutOfRange),
+    ] {
+        input.rule = PricingRule::ExplicitFixedRetail {
+            credits_per_unit: raw.into(),
+            reason: "documented fixed fee".into(),
+        };
+        assert_eq!(evaluate(&input, now()), Err(error), "{raw}");
+    }
+    for (raw, pico) in [
+        ("0.000000000001", 1),
+        ("1000000", 1_000_000_000_000_000_000),
+    ] {
+        input.rule = PricingRule::ExplicitFixedRetail {
+            credits_per_unit: raw.into(),
+            reason: "documented fixed fee".into(),
+        };
+        assert_eq!(
+            evaluate(&input, now()).unwrap().retail_unit_rate_pico,
+            Some(pico)
+        );
+    }
+}
+
+#[test]
+fn evaluation_and_bson_copy_share_millisecond_freshness_boundaries() {
+    for bound_kind in ["ttl", "promo", "fx"] {
+        let mut input = basis("2", "3");
+        let route = route_mut(&mut input);
+        for item in [&mut route.supplier, &mut route.market] {
+            let metadata = verified(item);
+            metadata.observed_at += TimeDelta::microseconds(900);
+            metadata.verified_at += TimeDelta::microseconds(900);
+        }
+        let bound = match bound_kind {
+            "promo" => {
+                verified(&mut route_mut(&mut input).market).valid_until =
+                    Some(now() + TimeDelta::seconds(2) + TimeDelta::microseconds(900));
+                now() + TimeDelta::seconds(2) - TimeDelta::milliseconds(1)
+            }
+            "fx" => {
+                let metadata = verified(&mut route_mut(&mut input).supplier);
+                metadata.original_currency = "EUR".into();
+                metadata.fx = Some(FxEvidence {
+                    rate_to_usd: "1.1".into(),
+                    source: "verified-fx".into(),
+                    observed_at: now() + TimeDelta::microseconds(900),
+                });
+                now() + TimeDelta::seconds(30)
+            }
+            _ => now() + TimeDelta::seconds(60),
+        };
+        let stored: PricingBasis = bson::from_slice(&bson::to_vec(&input).unwrap()).unwrap();
+        assert_eq!(basis_sha256(&input), basis_sha256(&stored));
+        for instant in [
+            now() + TimeDelta::microseconds(100),
+            bound,
+            bound + TimeDelta::microseconds(500),
+        ] {
+            let result = evaluate(&input, instant).unwrap();
+            assert_eq!(result, evaluate(&stored, instant).unwrap(), "{bound_kind}");
+            assert_eq!(result.publish, PublishDisposition::Allowed);
+            assert_eq!(result.stale_after, Some(bound));
+        }
+        let expired = bound + TimeDelta::milliseconds(1);
+        assert_eq!(evaluate(&input, expired), evaluate(&stored, expired));
+        assert_eq!(
+            evaluate(&input, expired).unwrap().state,
+            CostBasisPolicyState::StaleEvidence
+        );
+    }
+}
+
+#[test]
+fn quoted_basis_references_use_the_shared_markup() {
+    let input = basis("2", "3");
+    let reference =
+        basis_digest_ref(&input, now(), "basis-1".into(), now(), "a".repeat(64)).unwrap();
+    assert_eq!(reference.markup_bps, MARKUP_BPS);
+    // max(2,3) / 1M * (1 + 1500/10000) = 3,450,000 pico/token.
+    assert_eq!(
+        evaluate(&input, now()).unwrap().retail_unit_rate_pico,
+        Some(3_450_000)
+    );
+    assert_eq!(reference.basis_sha256, basis_sha256(&input).unwrap());
 }
 
 #[test]
@@ -1065,17 +1305,23 @@ fn bson_round_trips_preserve_native_dates_optional_dates_records_and_enums() {
         bson::from_document::<PricingBasisRecord>(document).unwrap(),
         record
     );
-    for stale_after in [None, Some(now())] {
-        let reference = BasisDigestRef {
-            basis_id: "basis-1".into(),
-            basis_sha256: record.basis_sha256.clone(),
-            policy_state: CostBasisPolicyState::VerifiedHigherMarket,
-            selected_basis: SelectedBasis::Market,
-            markup_bps: 1500,
-            verified_at: now(),
-            stale_after,
-            components_digest: "a".repeat(64),
-        };
+    for stale_after in [
+        None,
+        Some(now() + TimeDelta::seconds(30) - TimeDelta::milliseconds(1)),
+    ] {
+        let mut input = record.pricing_basis.clone();
+        if stale_after.is_none() {
+            input.rule = PricingRule::ExplicitFreeOrExempt {
+                reason: "documented exemption".into(),
+            };
+        }
+        let reference =
+            basis_digest_ref(&input, now(), "basis-1".into(), now(), "a".repeat(64)).unwrap();
+        assert_eq!(reference.stale_after, stale_after);
+        assert_eq!(
+            reference.markup_bps,
+            if stale_after.is_some() { MARKUP_BPS } else { 0 }
+        );
         assert_eq!(
             bson::from_slice::<BasisDigestRef>(&bson::to_vec(&reference).unwrap()).unwrap(),
             reference

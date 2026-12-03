@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::models::service_billing::pricing_policy::*;
 
-use super::super::amounts::{MAX_PRICE_PICO, PICO_PER_CREDIT};
+use super::super::amounts::{MAX_PRICE_PICO, PICO_PER_CREDIT, decimal_to_pico};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PolicyError {
@@ -200,6 +200,8 @@ pub enum PublishDisposition {
 pub enum LiveDisposition {
     Admit,
     AdmitFlagged,
+    /// Coverage/verification only; preserves the existing lane's admission policy.
+    SurfaceOnly,
     Block,
 }
 
@@ -213,8 +215,12 @@ pub struct PolicyEvaluation {
     pub publish: PublishDisposition,
     /// Applies to a previously published frozen price, not a newly derived rate.
     pub live: LiveDisposition,
+    /// Inclusive last fresh BSON millisecond. Consumers truncate their current
+    /// time to milliseconds and treat now > stale_after as stale. Exclusive
+    /// validity ends are converted to end minus one millisecond.
     pub stale_after: Option<DateTime<Utc>>,
-    /// Restriction mode returns only the admitted route; no fallback is implied.
+    /// Enabled routes whose costs the quote covers. Restriction mode includes
+    /// every route with the selected route's complete comparability key.
     pub eligible_routes: Vec<String>,
 }
 
@@ -224,12 +230,17 @@ fn refused(state: CostBasisPolicyState, basis: &PricingBasis) -> PolicyEvaluatio
         retail_unit_rate_pico: None,
         selected_basis: None,
         publish: PublishDisposition::Blocked,
-        live: if state == CostBasisPolicyState::StaleEvidence
-            && basis.owner_decisions.stale_live == StaleLivePolicy::FlagAndAdmit
-        {
-            LiveDisposition::AdmitFlagged
-        } else {
-            LiveDisposition::Block
+        live: match state {
+            CostBasisPolicyState::MissingEvidence
+            | CostBasisPolicyState::UnsupportedUnit
+            | CostBasisPolicyState::UnsupportedLagoAuthored
+            | CostBasisPolicyState::BlockedProfileContract => LiveDisposition::SurfaceOnly,
+            CostBasisPolicyState::StaleEvidence
+                if basis.owner_decisions.stale_live == StaleLivePolicy::FlagAndAdmit =>
+            {
+                LiveDisposition::AdmitFlagged
+            }
+            _ => LiveDisposition::Block,
         },
         stale_after: None,
         eligible_routes: Vec::new(),
@@ -277,6 +288,10 @@ fn ttl_end(observed: DateTime<Utc>, ttl_seconds: u64) -> Result<DateTime<Utc>, P
         .ok_or(PolicyError::InvalidEvidence)
 }
 
+fn bson_millis(instant: DateTime<Utc>) -> Result<DateTime<Utc>, PolicyError> {
+    DateTime::from_timestamp_millis(instant.timestamp_millis()).ok_or(PolicyError::InvalidEvidence)
+}
+
 fn normalize_evidence(
     input: &EvidenceInput,
     supplier: bool,
@@ -299,10 +314,12 @@ fn normalize_evidence(
     if evidence.source_kind != expected_kind {
         return Err(PolicyError::InvalidSourceKind);
     }
+    let observed_at = bson_millis(evidence.observed_at)?;
+    let verified_at = bson_millis(evidence.verified_at)?;
     if evidence.source_reference.trim().is_empty()
-        || evidence.observed_at > now
-        || evidence.verified_at > now
-        || evidence.verified_at < evidence.observed_at
+        || observed_at > now
+        || verified_at > now
+        || verified_at < observed_at
     {
         return Err(PolicyError::InvalidEvidence);
     }
@@ -311,30 +328,45 @@ fn normalize_evidence(
     } else {
         basis.freshness.market_ttl_seconds
     };
-    let mut stale_after = ttl_end(evidence.observed_at, ttl)?;
+    let mut stale_after = ttl_end(observed_at, ttl)?;
     if now > stale_after {
         return Err(PolicyError::StaleEvidence);
     }
     if let Some(end) = evidence.valid_until {
-        if end <= evidence.observed_at {
+        let end = bson_millis(end)?;
+        if end <= observed_at {
             return Err(PolicyError::InvalidEvidence);
         }
         if now >= end {
             return Err(PolicyError::StaleEvidence);
         }
-        stale_after = stale_after.min(end);
+        let last_fresh = end
+            .checked_sub_signed(chrono::TimeDelta::milliseconds(1))
+            .ok_or(PolicyError::InvalidEvidence)?;
+        stale_after = stale_after.min(last_fresh);
     }
-    let mut rate = positive(&evidence.original_unit_rate)?;
-    if supplier
+    let gross_rate = positive(&evidence.original_unit_rate)?;
+    let net_rate = if supplier {
+        evidence
+            .settled_net_unit_rate
+            .as_deref()
+            .map(Rational::decimal)
+            .transpose()?
+    } else {
+        None
+    };
+    if net_rate.is_some_and(|net| net.compare(gross_rate) == Ordering::Greater) {
+        return Err(PolicyError::InvalidEvidence);
+    }
+    let mut rate = if supplier
         && basis.owner_decisions.supplier_credits == SupplierCreditBasis::NetAfterSettledCredits
     {
-        rate = positive(
-            evidence
-                .settled_net_unit_rate
-                .as_deref()
-                .ok_or(PolicyError::MissingEvidence)?,
-        )?;
-    }
+        net_rate
+            .filter(|net| net.num > 0)
+            .ok_or(PolicyError::MissingEvidence)?
+    } else {
+        gross_rate
+    };
     if evidence.original_currency == "USD" {
         // USD is already normalized. Reject an FX factor rather than applying it twice.
         if evidence.fx.is_some() {
@@ -350,10 +382,11 @@ fn normalize_evidence(
             return Err(PolicyError::InvalidEvidence);
         }
         let fx = evidence.fx.as_ref().ok_or(PolicyError::MissingEvidence)?;
-        if fx.source.trim().is_empty() || fx.observed_at > now {
+        let fx_observed_at = bson_millis(fx.observed_at)?;
+        if fx.source.trim().is_empty() || fx_observed_at > now {
             return Err(PolicyError::InvalidEvidence);
         }
-        let fx_end = ttl_end(fx.observed_at, basis.freshness.fx_ttl_seconds)?;
+        let fx_end = ttl_end(fx_observed_at, basis.freshness.fx_ttl_seconds)?;
         if now > fx_end {
             return Err(PolicyError::StaleEvidence);
         }
@@ -405,6 +438,8 @@ fn validate_key(key: &ComparabilityKey) -> Result<(), PolicyError> {
 }
 
 pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvaluation, PolicyError> {
+    // Match the timestamp precision retained by the digest and stored evidence.
+    let now = bson_millis(now)?;
     let mut result = refused(CostBasisPolicyState::MissingEvidence, basis);
     let (routes, selected_route) = match &basis.rule {
         PricingRule::HigherOf {
@@ -418,8 +453,15 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
             if reason.trim().is_empty() {
                 return Err(PolicyError::InvalidEvidence);
             }
+            let rate = decimal_to_pico(credits_per_unit).ok_or(PolicyError::InvalidDecimal)?;
+            if rate == 0 {
+                return Err(PolicyError::MissingEvidence);
+            }
+            if rate > MAX_PRICE_PICO {
+                return Err(PolicyError::PriceOutOfRange);
+            }
             result.state = CostBasisPolicyState::ExplicitFixedRetail;
-            result.retail_unit_rate_pico = Some(positive(credits_per_unit)?.round_pico()?);
+            result.retail_unit_rate_pico = Some(rate);
             result.selected_basis = Some(SelectedBasis::Explicit);
             result.publish = PublishDisposition::Allowed;
             result.live = LiveDisposition::Admit;
@@ -440,7 +482,7 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
             if reason.trim().is_empty() {
                 return Err(PolicyError::InvalidEvidence);
             }
-            result.state = match state {
+            let state = match state {
                 UnsupportedPolicyState::UnsupportedUnit => CostBasisPolicyState::UnsupportedUnit,
                 UnsupportedPolicyState::UnsupportedLagoAuthored => {
                     CostBasisPolicyState::UnsupportedLagoAuthored
@@ -449,7 +491,7 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
                     CostBasisPolicyState::BlockedProfileContract
                 }
             };
-            return Ok(result);
+            return Ok(refused(state, basis));
         }
     };
     if routes.is_empty() {
@@ -460,7 +502,10 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
         .ok_or(PolicyError::UnknownRoute)?;
     let selected_routes: Vec<_> = match basis.owner_decisions.route_basis {
         RouteBasisPolicy::MaximumEnabledRoutes => routes.iter().collect(),
-        RouteBasisPolicy::RestrictToMatchingRoute => vec![(selected_route, selected)],
+        RouteBasisPolicy::RestrictToMatchingRoute => routes
+            .iter()
+            .filter(|(_, route)| route.supplier.comparability == selected.supplier.comparability)
+            .collect(),
     };
     let (mut supplier_max, mut market_max): (Option<Rational>, Option<Rational>) = (None, None);
     let (mut supplier_unverified, mut market_unverified) = (false, false);
@@ -546,7 +591,7 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
     // The sole markup application, after all native-unit, FX and stacked factors.
     result.retail_unit_rate_pico = Some(
         chosen
-            .checked_mul(Rational::new(11_500, 10_000)?)?
+            .checked_mul(Rational::new(10_000 + i128::from(MARKUP_BPS), 10_000)?)?
             .round_pico()?,
     );
     result.selected_basis = Some(selected_basis);
@@ -569,6 +614,36 @@ pub fn evaluate(basis: &PricingBasis, now: DateTime<Utc>) -> Result<PolicyEvalua
         result.live = LiveDisposition::Admit;
     }
     Ok(result)
+}
+
+/// Evaluate a quoted basis and construct its metadata. The
+/// higher-of markup and its persisted reference share the same policy constant.
+pub fn basis_digest_ref(
+    basis: &PricingBasis,
+    now: DateTime<Utc>,
+    basis_id: String,
+    verified_at: DateTime<Utc>,
+    components_digest: String,
+) -> Result<BasisDigestRef, PolicyError> {
+    let evaluation = evaluate(basis, now)?;
+    let selected_basis = evaluation
+        .selected_basis
+        .ok_or(PolicyError::InvalidEvidence)?;
+    let markup_bps = match &basis.rule {
+        PricingRule::HigherOf { .. } => MARKUP_BPS,
+        PricingRule::ExplicitFixedRetail { .. } | PricingRule::ExplicitFreeOrExempt { .. } => 0,
+        PricingRule::Unsupported { .. } => return Err(PolicyError::InvalidEvidence),
+    };
+    Ok(BasisDigestRef {
+        basis_id,
+        basis_sha256: basis_sha256(basis)?,
+        policy_state: evaluation.state,
+        selected_basis,
+        markup_bps,
+        verified_at: bson_millis(verified_at)?,
+        stale_after: evaluation.stale_after,
+        components_digest,
+    })
 }
 
 /// Versioned deterministic BSON encoding: struct field order is fixed, maps and

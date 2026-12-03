@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
+/// Fixed higher-of policy markup, shared by calculation and basis references.
+pub const MARKUP_BPS: u16 = 1500;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CanonicalUnit {
@@ -247,9 +250,13 @@ pub struct BasisDigestRef {
     pub basis_sha256: String,
     pub policy_state: CostBasisPolicyState,
     pub selected_basis: SelectedBasis,
+    /// Higher-of references use MARKUP_BPS; explicit fixed/free policies use zero.
     pub markup_bps: u16,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub verified_at: DateTime<Utc>,
+    /// Inclusive last fresh BSON millisecond. Evidence is stale when the
+    /// millisecond-truncated current time is greater than this bound.
+    /// Exclusive validity ends are represented as end minus one millisecond.
     #[serde(with = "crate::models::bson_datetime::optional")]
     pub stale_after: Option<DateTime<Utc>>,
     pub components_digest: String,
