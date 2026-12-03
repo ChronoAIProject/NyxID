@@ -9,7 +9,6 @@ import { useApplyTheme } from "@/hooks/use-theme";
 import { PublicBrand, PublicThemeToggle } from "@/features/public-site/public-chrome";
 import { usePublicThemeElement } from "@/features/public-site/public-theme";
 import { skillSetupReturn } from "@/lib/assistant/skill-template-handoff";
-import { findSkillTemplate } from "@/lib/assistant/skill-templates";
 import { SkillTemplateAuthLayout } from "@/components/assistant/skill-template-preview";
 import "@/features/website-a/public-reading.css";
 
@@ -22,9 +21,8 @@ import "@/features/website-a/public-reading.css";
 export function AuthLayout() {
   const search = useLocation({ select: (location) => location.searchStr });
   const setup = skillSetupReturn(new URLSearchParams(search).get("return_to") ?? undefined);
-  const template = findSkillTemplate(setup?.skill);
-  return template
-    ? <SkillTemplateAuthLayout template={template}><Outlet /></SkillTemplateAuthLayout>
+  return setup
+    ? <SkillTemplateAuthLayout slug={setup.skill}><Outlet /></SkillTemplateAuthLayout>
     : <StandardAuthLayout />;
 }
 

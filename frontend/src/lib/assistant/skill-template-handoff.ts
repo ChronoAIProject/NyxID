@@ -1,14 +1,6 @@
-import packages from "../../../../shared/nyxbot-skill-templates.json";
+import { skillTemplateSlug as asSkillTemplateSlug } from "./skill-templates";
 
-type SkillTemplateSlug = keyof typeof packages;
-
-function isSkillTemplateSlug(value: unknown): value is SkillTemplateSlug {
-  return typeof value === "string" && Object.hasOwn(packages, value);
-}
-
-function asSkillTemplateSlug(value: unknown): SkillTemplateSlug | undefined {
-  return isSkillTemplateSlug(value) ? value : undefined;
-}
+type SkillTemplateSlug = string;
 
 const STORAGE_KEY = "nyxid:skill-template-setup";
 const LAUNCH_KEY = "nyxid:skill-template-launch";

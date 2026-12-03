@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ComponentProps } from "react";
-import { SKILL_TEMPLATES } from "@/lib/assistant/skill-templates";
+import { ApiError } from "@/lib/api-client";
+import { catalogTemplates } from "@/test/skill-template-catalog";
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
 import { PinnedSkillsetOverview, SkillsetOverview } from "./skillset-overview";
@@ -14,12 +15,12 @@ vi.mock("@tanstack/react-router", async (original) => ({
 vi.mock("@/lib/assistant/assistant-http", () => ({ assistantJson: async (endpoint: string, options: import("@/lib/assistant/assistant-http").AssistantHttpRequest = {}) => {
   options.authorityGuard?.(); const result = await request(endpoint, options); options.authorityGuard?.(); return result;
 } }));
-const template = SKILL_TEMPLATES[0];
+const template = catalogTemplates[0]!;
 const setup = "0123456789abcdef0123456789abcdef";
 const thread = "nyxa-01010101010101010101010101010101";
 const ids = ["20000000-0000-4000-8000-000000000001", "20000000-0000-4000-8000-000000000002"];
 function overview() { return {
-  kind: "skillset", template: { slug: template.slug, title: "Fixture workflow" },
+  kind: "skillset", binding_revision: 7, template: { slug: template.slug, title: "Fixture workflow" },
   reference: { source: "ornn", skillset_id: "10000000-0000-4000-8000-000000000001", name: "fixture", version: "1.0", digest: "a".repeat(64), instructions_sha256: "b".repeat(64), direct_member_ids: ids, closure: ids.map((skill_id, i) => ({ source: "ornn", skill_id, name: `member-${i}`, version: "1.0", sha256: "c".repeat(64) })) },
   description: "Fixture only", author: { kind: "platform", name: "NyxBot Skills" },
   instructions: "Full verified fixture instructions", details: "## Details\nPreserve the full source.\n\n## Delivery\nDo not omit this final section.",
@@ -39,7 +40,7 @@ it("starts once with the same setup and an empty composer", async () => {
   request.mockImplementation((_url, options) => options.method === "POST" ? { id: thread } : overview()); render(<SkillsetOverview template={template} setupId={setup} />);
   const start = await screen.findByRole("button", { name: "Load & start" }); fireEvent.click(start); fireEvent.click(start);
   await waitFor(() => expect(navigate).toHaveBeenCalledWith({ to: "/assistant", search: { c: thread, template: template.slug }, replace: true }));
-  const writes = request.mock.calls.filter(([, options]) => options.method === "POST"); expect(writes).toHaveLength(1); expect(writes[0]![1].body).toEqual({ setup_id: setup });
+  const writes = request.mock.calls.filter(([, options]) => options.method === "POST"); expect(writes).toHaveLength(1); expect(writes[0]![1].body).toEqual({ setup_id: setup, observed_binding_revision: 7 });
 });
 it("cancels browsing without attachment or Start", async () => {
   request.mockImplementation((_url, options) => pending(options)); render(<SkillsetOverview template={template} setupId={setup} />); fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -88,4 +89,21 @@ it("renders remote Markdown images as safe links without browser image fetches",
   expect(screen.queryByRole("link", { name: "Unsafe link" })).toBeNull();
   expect(screen.getByRole("heading", { name: "Details", level: 3 })).toBeVisible();
   expect(screen.getByRole("heading", { name: "Source reference", level: 4 })).toBeVisible();
+});
+
+it("refreshes a changed catalog binding and requires explicit Start at the new revision", async () => {
+  let revision = 7;
+  let first = true;
+  request.mockImplementation((_url, options) => {
+    if (options.method !== "POST") return { ...overview(), binding_revision: revision };
+    if (first) { first = false; revision = 8; throw new ApiError(409, { error: "conflict", error_code: 1004, message: "Changed", details: { reason: "template_catalog_changed" } }); }
+    return { id: thread };
+  });
+  render(<SkillsetOverview template={template} setupId={setup} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Load & start" }));
+  expect(await screen.findByText("This template changed. Review the refreshed overview before starting.")).toBeVisible();
+  expect(request.mock.calls.filter(([, options]) => options.method === "POST")).toHaveLength(1);
+  fireEvent.click(await screen.findByRole("button", { name: "Load & start" }));
+  await waitFor(() => expect(navigate).toHaveBeenCalled());
+  expect(request.mock.calls.filter(([, options]) => options.method === "POST").map(([, options]) => options.body.observed_binding_revision)).toEqual([7, 8]);
 });

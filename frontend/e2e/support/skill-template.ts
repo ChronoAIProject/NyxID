@@ -42,6 +42,7 @@ export const pin = {
 
 export async function fixture(page: Page, options: {
   skillset?: boolean;
+  catalogStatus?: "empty" | "unavailable";
   overviewDetails?: string;
   historyCount?: number;
   attachment?: "attached" | "different_pin" | "capacity_full";
@@ -63,6 +64,7 @@ export async function fixture(page: Page, options: {
   profileGate?: Promise<void>;
 } = {}) {
   let signedIn = options.signedIn ?? true;
+  let catalogStatus = options.catalogStatus;
   let currentOwner = owner;
   let attachments = 0;
   const skillsets: unknown[] = [];
@@ -159,6 +161,19 @@ export async function fixture(page: Page, options: {
         : options.callbackPath ?? returnTo;
       return route.fulfill({ status: 302, headers: { location: destination } });
     }
+    // TEST DATA ONLY: these HTTP fixtures exercise dynamic catalog presentation;
+    // source eligibility is proved separately through the compiled local stack.
+    if (path === "/public/skill-templates" || path === "/assistant/nyxagent/skill-templates") {
+      if (catalogStatus === "empty") return ok([]);
+      if (catalogStatus === "unavailable") return route.fulfill({ status: 503, json: { error: "service_pool_infrastructure_unavailable", error_code: 1006, message: "Unavailable" } });
+      const categories = ["research", "research", "communications", "communications", "operations", "operations", "engineering"];
+      return ok(Object.entries(packages).map(([slug, entry], index) => ({
+        slug, kind: options.skillset ? "skillset" : "skill", category: categories[index], featured: index === 4, rank: index,
+        binding_revision: 7, freshness: "fresh",
+        projection: { name: slug, description: options.skillset ? "Fixture Ornn only" : "Published skill", outline_available: Boolean(options.skillset || options.outline), overview: null, needs: null, produces: null, member_count: options.skillset ? 2 : 0, transitive_count: 0 },
+        locales: { en: { title: entry.title, summary: options.skillset ? "Fixture Ornn only" : "Published skill", inputs: [{ label: "TEST FIXTURE input", help: "Controlled browser data only" }], output: "TEST FIXTURE result" } },
+      })));
+    }
     const overview = /^\/assistant\/nyxagent\/skill-templates\/([^/]+)\/overview$/.exec(path);
     if (overview) {
       const slug = overview[1] as keyof typeof packages;
@@ -166,7 +181,7 @@ export async function fixture(page: Page, options: {
       if (!entry) return route.fulfill({ status: 404, json: {} });
       const launch = launched ? { conversation_id: threadId, state: launched.state === "admitted" ? "settled" : launched.state } : null;
       if (options.skillset) return ok({
-        kind: "skillset", template: { slug, title: entry.title }, reference: setReference(slug),
+        kind: "skillset", binding_revision: 7, template: { slug, title: entry.title }, reference: setReference(slug),
         description: "Fixture Ornn only", author: { kind: "platform", name: "NyxBot Skills" },
         instructions: "Fixture master instructions", outline: {
           overview: "Fixture author-written overview: review supplied material and deliver a grounded result.",
@@ -177,7 +192,7 @@ export async function fixture(page: Page, options: {
         transitive_count: 1, attachment: { state: options.attachment ?? (skillsets.length ? "attached" : "not_attached"), agent_id: agentId }, launch,
       });
       previewRequests.push([entry.skillId, entry.version]);
-      return ok({kind:"skill",template:{slug,title:entry.title},reference:{...pin,skill_id:entry.skillId,name:slug,version:entry.version,sha256:entry.sha256},description:"Published skill",size_bytes:400,launch,
+      return ok({kind:"skill",binding_revision:7,template:{slug,title:entry.title},reference:{...pin,skill_id:entry.skillId,name:slug,version:entry.version,sha256:entry.sha256},description:"Published skill",size_bytes:400,launch,
         ...(options.outline ? {outline:{overview:"Review the argument before polishing the prose.",steps:[{id:"argument",title:"Inspect the argument",text:"Identify missing evidence.",asks_you:true}]},author:{kind:"person",name:"Research Team"}} : {})});
     }
     if (path === "/assistant/nyxagent/skills/catalog") {
@@ -214,7 +229,7 @@ export async function fixture(page: Page, options: {
     if (launch) {
       expect(request.method()).toBe("POST");
       const body = request.postDataJSON();
-      expect(body).toEqual({ setup_id: expect.stringMatching(/^[0-9a-f]{32}$/) });
+      expect(body).toEqual({ setup_id: expect.stringMatching(/^[0-9a-f]{32}$/), observed_binding_revision: 7 });
       launches.push({ slug: launch[1], setupId: body.setup_id });
       if (options.skillset && options.startReadiness) return route.fulfill({ status:503,json:{error:"security_readiness_unavailable",error_code:12900,message:"Temporarily unavailable"} });
       if (options.skillset && !skillsets.length && options.attachment !== "attached") {skillsets.push(setReference(launch[1]));attachments++;}
@@ -276,6 +291,6 @@ export async function fixture(page: Page, options: {
     if (path === "/assistant/nyxagent/onboarding") return ok({ show_intro: true });
     return route.fulfill({ status: 404, json: {} });
   });
-  return { agentReads, previewRequests, socialRequests, writes, turns, launches, attachments: () => attachments, skillsets, switchAccount: () => { currentOwner = "e4f5a6b7-c8d9-4e0f-a1b2-c3d4e5f60718"; launched = undefined; skillsets.length = 0; }, restoreSession: () => { signedIn = true; } };
+  return { restoreCatalog: () => { catalogStatus = undefined; }, agentReads, previewRequests, socialRequests, writes, turns, launches, attachments: () => attachments, skillsets, switchAccount: () => { currentOwner = "e4f5a6b7-c8d9-4e0f-a1b2-c3d4e5f60718"; launched = undefined; skillsets.length = 0; }, restoreSession: () => { signedIn = true; } };
 }
 

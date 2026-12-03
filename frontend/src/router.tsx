@@ -11,6 +11,7 @@ import { PersonalLinkPage } from "@/pages/platform-personal-link";
 import { onboardingSearch } from "@/schemas/platform-onboarding";
 import { ToolsPage } from "@/pages/tools";
 import { AdminToolsPage } from "@/pages/admin-tools";
+import { AdminSkillTemplatesPage } from "@/pages/admin-skill-templates";
 import { AdminAssistantSystemSkillsPage } from "@/pages/admin-assistant-system-skills";
 import { parseAutomationSearch } from "@/lib/automation-search";
 import {
@@ -1411,6 +1412,16 @@ const adminAssistantSystemSkillsRoute = createRoute({
   component: AdminAssistantSystemSkillsPage,
 });
 
+const adminSkillTemplatesRoute = createRoute({
+  path: "assistant/skill-templates",
+  getParentRoute: () => adminLayout,
+  beforeLoad: () => {
+    const { user, isLoading } = useAuthStore.getState();
+    if (!isLoading && !canAdminWrite(user)) throw redirect({ to: "/dashboard" });
+  },
+  component: AdminSkillTemplatesPage,
+});
+
 const adminUploadRetentionRoute = createRoute({
   path: "upload-retention",
   getParentRoute: () => adminLayout,
@@ -1564,6 +1575,7 @@ const routeTree = rootRoute.addChildren([
       adminFeatureFlagsRoute,
       adminUploadRetentionRoute,
       adminAssistantSystemSkillsRoute,
+      adminSkillTemplatesRoute,
       adminPlatformBotsRoute,
       adminPlatformCredentialsRoute,
     ]),

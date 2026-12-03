@@ -23,6 +23,7 @@ export interface WebsiteRelease {
   newsletter: NewsletterConfig | null;
   contactChat: ChatConfig | null;
   footerStatus: string | null;
+  templates: { appOrigin: string; apiOrigin: string } | null;
   solutions: Partial<Record<(typeof solutionSlugs)[number], string>>;
 }
 function publicUrl(value: unknown): string | null {
@@ -39,6 +40,15 @@ function publicUrl(value: unknown): string | null {
   } catch {
     return null;
   }
+}
+function templateOrigin(value: unknown): string | null {
+  if (typeof value !== "string" || !value) return null;
+  try {
+    const url = new URL(value);
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    return (url.protocol === "https:" || (local && url.protocol === "http:")) &&
+      !url.username && !url.password && !url.search && !url.hash && url.pathname === "/" ? url.origin : null;
+  } catch { return null; }
 }
 function endpoint(value: unknown): string | null {
   return typeof value === "string" &&
@@ -79,8 +89,15 @@ export function resolveWebsiteRelease(env: ReleaseEnvironment): WebsiteRelease {
     newsletter: null,
     contactChat: null,
     footerStatus: null,
+    templates: null,
     solutions: {},
   };
+  if (env.VITE_WEBSITE_TEMPLATE_APP_ORIGIN || env.VITE_WEBSITE_TEMPLATE_API_ORIGIN) {
+    const appOrigin = templateOrigin(env.VITE_WEBSITE_TEMPLATE_APP_ORIGIN);
+    const apiOrigin = templateOrigin(env.VITE_WEBSITE_TEMPLATE_API_ORIGIN);
+    requireConfig(appOrigin && apiOrigin, "template origins");
+    release.templates = { appOrigin, apiOrigin };
+  }
   if (env.VITE_WEBSITE_NEWSLETTER_ENABLED === "true") {
     const api = endpoint(env.VITE_WEBSITE_NEWSLETTER_ENDPOINT),
       privacyUrl = publicUrl(env.VITE_WEBSITE_NEWSLETTER_PRIVACY_URL),
@@ -163,6 +180,8 @@ export function resolveWebsiteRelease(env: ReleaseEnvironment): WebsiteRelease {
   return release;
 }
 export const websiteRelease = resolveWebsiteRelease({
+  VITE_WEBSITE_TEMPLATE_APP_ORIGIN: import.meta.env.VITE_WEBSITE_TEMPLATE_APP_ORIGIN,
+  VITE_WEBSITE_TEMPLATE_API_ORIGIN: import.meta.env.VITE_WEBSITE_TEMPLATE_API_ORIGIN,
   VITE_WEBSITE_BLOG_MENU_ENABLED: import.meta.env
     .VITE_WEBSITE_BLOG_MENU_ENABLED,
   VITE_WEBSITE_NEWSLETTER_ENABLED: import.meta.env

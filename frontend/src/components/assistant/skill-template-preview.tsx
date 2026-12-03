@@ -6,8 +6,9 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useApplyTheme } from "@/hooks/use-theme";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
+import { usePublicSkillTemplates } from "@/hooks/use-skill-templates";
 import { clearPendingSkillSetup } from "@/lib/assistant/skill-template-handoff";
-import { SKILL_TEMPLATES, isSkillsetTemplate, type SkillTemplate } from "@/lib/assistant/skill-templates";
+import { findSkillTemplate, isSkillsetTemplate, type SkillTemplate } from "@/lib/assistant/skill-templates";
 
 declare module "@tanstack/react-router" {
   interface HistoryState {
@@ -20,6 +21,7 @@ declare module "@tanstack/react-router" {
 export function SkillTemplatePreview({ template }: { readonly template?: SkillTemplate }) {
   const { t } = useUiTranslation();
   useApplyTheme("assistant");
+  const catalog = usePublicSkillTemplates();
   return (
     <div className="flex min-h-dvh bg-background text-foreground" data-template-preview={template?.slug ?? ""}>
       <aside className="hidden w-60 shrink-0 space-y-8 border-r border-hairline bg-card p-5 md:block">
@@ -36,10 +38,10 @@ export function SkillTemplatePreview({ template }: { readonly template?: SkillTe
           <h1 className="type-page-title">{t("NyxBot")}</h1>
           <p className="type-body text-muted-foreground">{isSkillsetTemplate(template) ? t("Sign in to review this workflow in a private NyxBot chat. Nothing is added until you start it.") : t("Pick a task to start its skill in a private NyxBot chat.")}</p>
           <section aria-label={t("Skill templates")} className="grid gap-3 sm:grid-cols-2">
-            {SKILL_TEMPLATES.map((entry) => (
+            {catalog.data?.map((entry) => (
               <div key={entry.slug} className={`rounded-xl border bg-card p-4 ${entry.slug === template?.slug ? "border-primary" : "border-hairline"}`}>
                 <h2 className="type-row-title">{entry.title()}</h2>
-                <p className="mt-2 type-secondary text-muted-foreground">{entry.description()}</p>
+                <p className="mt-2 line-clamp-3 type-secondary text-muted-foreground">{entry.description()}</p>
               </div>
             ))}
           </section>
@@ -54,11 +56,14 @@ export function SkillTemplatePreview({ template }: { readonly template?: SkillTe
 }
 
 /** The real login/register/MFA routes share a public NyxBot background. */
-export function SkillTemplateAuthLayout({ template, children }: {
-  readonly template: SkillTemplate;
+export function SkillTemplateAuthLayout({ slug, template: provided, children }: {
+  readonly slug: string;
+  readonly template?: SkillTemplate;
   readonly children: ReactNode;
 }) {
   const { t } = useUiTranslation();
+  const catalog = usePublicSkillTemplates();
+  const template = provided ?? findSkillTemplate(catalog.data, slug);
   const navigate = useNavigate();
   const router = useRouter();
   const fromGallery = useRef(router.state.location.state.skillTemplateGalleryOrigin === true);
@@ -70,7 +75,7 @@ export function SkillTemplateAuthLayout({ template, children }: {
       router.history.back();
       return;
     }
-    void navigate({ to: "/testing", search: { skill: template.slug, code }, state: { skillTemplateReturnFocus: template.slug }, replace: true });
+    void navigate({ to: "/testing", search: { skill: slug, code }, state: { skillTemplateReturnFocus: slug }, replace: true });
   }
 
   return (
@@ -82,10 +87,11 @@ export function SkillTemplateAuthLayout({ template, children }: {
         }}>
           <DialogHeader className="pr-8">
             <DialogTitle>{t("Log in or create an account")}</DialogTitle>
-            <DialogDescription>{isSkillsetTemplate(template) ? t("Sign in to review this workflow in a private NyxBot chat. Nothing is added until you start it.") : t("Continuing adds this skill to your personal NyxBot and starts it in a private chat.")}</DialogDescription>
+            <DialogDescription>{!template ? t("Sign in to continue with this template.") : isSkillsetTemplate(template) ? t("Sign in to review this workflow in a private NyxBot chat. Nothing is added until you start it.") : t("Continuing adds this skill to your personal NyxBot and starts it in a private chat.")}</DialogDescription>
           </DialogHeader>
           <section aria-label={t("Selected template")} className="rounded-lg border border-hairline bg-overlay p-3">
-            <h2 className="type-row-title">{template.title()}</h2>
+            <h2 className="type-row-title">{template?.title() ?? (catalog.isPending ? t("Loading templates…") : t("No templates are available yet"))}</h2>
+            {catalog.isError && <p role="alert" className="type-body">{t("Templates are unavailable right now")}</p>}
           </section>
           {children}
           <p className="text-center type-secondary text-muted-foreground">

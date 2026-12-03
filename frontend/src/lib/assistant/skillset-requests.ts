@@ -1,12 +1,13 @@
 import { ApiError } from "@/lib/api-client";
 import { assistantJson, type AssistantHttpRequest } from "./assistant-http";
 
-export type TemplateFailure = "access" | "mismatch" | "different" | "full" | "revision" | "unavailable" | "timeout" | "retry" | "legacy";
+export type TemplateFailure = "catalog" | "access" | "mismatch" | "different" | "full" | "revision" | "unavailable" | "timeout" | "retry" | "legacy";
 export function templateFailure(error: unknown, kind?: "skill" | "skillset"): TemplateFailure {
   if (error instanceof Error && error.name === "TimeoutError") return "timeout";
   if (!(error instanceof ApiError)) return "retry";
   const reason = (error.errorResponse.details as { reason?: unknown } | undefined)?.reason;
   switch (reason) {
+    case "template_catalog_changed": return "catalog";
     case "ornn_principal_denied": case "owner_connection_unavailable": case "skill_not_bound": return "access";
     case "pinned_version_mismatch": return "mismatch";
     case "skillset_different_pin": return "different";

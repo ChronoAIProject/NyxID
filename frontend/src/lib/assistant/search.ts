@@ -1,5 +1,5 @@
 import { withAccountPanelSearch, type AccountPanelSearch } from "./account-panel-search";
-import { findSkillTemplate, type SkillTemplate } from "./skill-templates";
+import { skillTemplateSlug } from "./skill-templates";
 import { isSkillSetupId } from "./skill-template-handoff";
 
 /**
@@ -51,9 +51,9 @@ export interface AssistantSearch extends AccountPanelSearch {
   readonly machine?: string;
   readonly g?: string;
   readonly mock?: 1;
-  readonly skill?: SkillTemplate["slug"];
+  readonly skill?: string;
   readonly skillSetup?: string;
-  readonly template?: SkillTemplate["slug"];
+  readonly template?: string;
 }
 
 function agentDetailsTab(value: unknown): AgentDetailsTab | undefined {
@@ -68,12 +68,12 @@ function parseChatSearch(
   const group = typeof search.g === "string" && search.g ? search.g : linkedGroup;
   const hasOtherTarget = ["c", "draft", "agent", "g", "machine", "card", "proposal", "details", "connection", "panel"]
     .some((key) => search[key] !== undefined);
-  const template = hasOtherTarget ? undefined : findSkillTemplate(search.skill);
+  const template = hasOtherTarget ? undefined : skillTemplateSlug(search.skill);
   const launchedTemplate = typeof search.c === "string" && /^nyxa-[0-9a-f]{32}$/.test(search.c)
-    ? findSkillTemplate(search.template) : undefined;
+    ? skillTemplateSlug(search.template) : undefined;
   return {
-    ...(launchedTemplate ? { template: launchedTemplate.slug } : {}),
-    ...(template ? { skill: template.slug } : {}),
+    ...(launchedTemplate ? { template: launchedTemplate } : {}),
+    ...(template ? { skill: template } : {}),
     ...(template && search.from === "learn" ? { from: "learn" as const } : {}),
     ...(template && isSkillSetupId(search.skillSetup) ? { skillSetup: search.skillSetup } : {}),
     ...(typeof search.c === "string" && !linkedGroup ? { c: search.c } : {}),

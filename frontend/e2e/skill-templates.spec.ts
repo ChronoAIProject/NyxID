@@ -208,8 +208,9 @@ for (const [label, path, callbackPath] of [
     await expect(page.getByText("Please share your draft.")).toBeVisible({ timeout: 15_000 });
     await page.getByText("Workflow overview", { exact: true }).click();
     const overview = page.getByRole("region", { name: "Skill overview" });
-    await expect(overview.getByRole("heading", { name: "Starting template" })).toBeVisible();
-    await expect(overview.getByText("Share the draft, outline, or sections you want reviewed.")).toBeVisible();
+    await expect(overview.getByText("Published skill", { exact: true })).toBeVisible();
+    await expect(overview.getByText(`Ornn skill · v${research.version}`, { exact: true })).toBeVisible();
+    await expect(overview.getByText("Share the draft, outline, or sections you want reviewed.")).toHaveCount(0);
     await expect(composerInput(page)).toBeEmpty();
     if (path === "/register") expect(state.socialRequests[0]?.searchParams.get("invite_code")).toBe("TEST-1234");
     expect(state.launches).toEqual([{ slug: research.slug, setupId: returnTo.searchParams.get("skillSetup") }]);

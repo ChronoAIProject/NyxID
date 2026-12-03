@@ -39,7 +39,6 @@ import {
 import { directAssistantTransport } from "@/lib/assistant/direct-transport";
 import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
 import { parseAssistantSearch } from "@/lib/assistant/search";
-import { findSkillTemplate } from "@/lib/assistant/skill-templates";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useAuthStore } from "@/stores/auth-store";
 import type { Conversation } from "@/types/assistant";
@@ -353,9 +352,8 @@ function AssistantContent({
       workspace
     );
   }
-  const template = findSkillTemplate(search.skill);
-  if (template) {
-    const chat = <SkillTemplateChat key={`${owner}:${template.slug}:${search.skillSetup}:${nyxagentEnabled}`} template={template} available={nyxagentEnabled} setupId={search.skillSetup} />;
+  if (search.skill) {
+    const chat = <SkillTemplateChat key={`${owner}:${search.skill}:${search.skillSetup}:${nyxagentEnabled}`} slug={search.skill} available={nyxagentEnabled} setupId={search.skillSetup} />;
     return AssistantHttpFixtureBoundary && fixtureMode() ? (
       <Suspense fallback={null}><AssistantHttpFixtureBoundary>{chat}</AssistantHttpFixtureBoundary></Suspense>
     ) : chat;

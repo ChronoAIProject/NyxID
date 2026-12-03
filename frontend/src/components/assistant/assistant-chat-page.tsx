@@ -105,7 +105,6 @@ import { isLegacyConversationId } from "@/lib/assistant/conversation-ids";
 import { markChatActivity } from "@/lib/assistant/connect-watch";
 import { directAssistantTransport } from "@/lib/assistant/direct-transport";
 import { parseAssistantSearch } from "@/lib/assistant/search";
-import { findSkillTemplate } from "@/lib/assistant/skill-templates";
 import { PinnedSkillsetOverview } from "./skillset-overview";
 import { skillsetWorkflowState } from "@/lib/assistant/skillset-workflow-status";
 import {
@@ -1021,7 +1020,8 @@ function NyxAgentThreadPage() {
 
   const conversation = chat.conversation;
   const gallery = conversation?.gallery_skillset ?? conversation?.gallery_skill;
-  const template = findSkillTemplate(gallery?.slug ?? (chat.isLoading && !conversation ? search.template : undefined));
+  const templateSlug = gallery?.slug ?? (chat.isLoading && !conversation ? search.template : undefined);
+  const template = templateSlug ? { slug: templateSlug, title: () => translateUi("Workflow overview") } : undefined;
   const galleryQueued = gallery?.state === "queued";
   const [cancellingGallery, setCancellingGallery] = useState(false);
   const workflow = conversation?.gallery_skillset ? skillsetWorkflowState(conversation.gallery_skillset.state, chat.session.messages, Boolean(chat.isStreaming || conversation.active_turn)) : undefined;

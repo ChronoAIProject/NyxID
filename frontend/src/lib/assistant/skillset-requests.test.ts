@@ -10,6 +10,7 @@ describe("typed template failures", () => {
     [409, "conflict", "skillset_different_pin", "different"],
     [409, "conflict", "skillset_capacity_full", "full"],
     [409, "conflict", "skills_revision_conflict", "revision"],
+    [409, "conflict", "template_catalog_changed", "catalog"],
     [503, "security_readiness_unavailable", undefined, "unavailable"],
     [404, "not_found", undefined, "retry"],
     [409, "conflict", undefined, "retry"],

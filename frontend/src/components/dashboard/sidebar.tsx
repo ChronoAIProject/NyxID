@@ -92,6 +92,7 @@ export const ADMIN_NAV = [
   { to: "/admin/invite-codes", icon: Ticket, label: "Invite Codes" },
   { to: "/admin/feature-flags", icon: Flag, label: "Feature Flags" },
   { to: "/admin/assistant/system-skills", icon: Bot, label: "Built-in skills" },
+  { to: "/admin/assistant/skill-templates", icon: Bot, label: "Learn catalog" },
   { to: "/admin/upload-retention", icon: HardDrive, label: "Upload retention" },
   {
     to: "/admin/platform-credentials",
@@ -150,6 +151,7 @@ export function getVisibleAdminNav(
         "/admin/tools",
         "/admin/upload-retention",
         "/admin/assistant/system-skills",
+        "/admin/assistant/skill-templates",
       ].includes(item.to) ||
       canAdminWrite(user) ||
       (item.to === "/admin/tools" && canManageTools(user)),

@@ -8,7 +8,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { claimSkillSetup, readTemplateLaunch, saveTemplateLaunch } from "@/lib/assistant/skill-template-handoff";
 import { templateFailure, templateRequest, type TemplateFailure } from "@/lib/assistant/skillset-requests";
-import type { SkillTemplate } from "@/lib/assistant/skill-templates";
+import type { SkillTemplate, SkillTemplateIdentity } from "@/lib/assistant/skill-templates";
 import { templateOverviewSchema, type TemplateOverview, type SkillsetOverviewData } from "@/schemas/skillset-templates";
 import { useAuthStore } from "@/stores/auth-store";
 import { SkillTemplateOverview } from "./skill-template-overview";
@@ -16,7 +16,7 @@ import { SkillTemplateOverview } from "./skill-template-overview";
 const startedSchema = z.object({ id: z.string().regex(/^nyxa-[0-9a-f]{32}$/) });
 type Phase = "loading" | "ready" | "starting" | "checking" | "cancelled" | "error";
 
-export function PinnedSkillsetOverview({ template, conversationId }: { readonly template: SkillTemplate; readonly conversationId: string }) {
+export function PinnedSkillsetOverview({ template, conversationId }: { readonly template: SkillTemplateIdentity; readonly conversationId: string }) {
   const { t } = useUiTranslation();
   const [visited, setVisited] = useState(false);
   return <details className="rounded-xl border border-hairline bg-card p-4" onToggle={(event) => {
@@ -33,6 +33,7 @@ export function SkillsetContent({ data }: { readonly data: SkillsetOverviewData 
       <div><h2 className="type-section-heading">{data.template.title}</h2>{data.author?.name && <p className="type-secondary text-muted-foreground">{t("By {{name}}", { name: data.author.name })}</p>}</div>
       <Badge variant="secondary">{t("Ornn skillset · v{{version}}", { version: data.reference.version })}</Badge>
     </div>
+    {data.description && <p className="whitespace-pre-wrap type-body text-muted-foreground">{data.description}</p>}
     {data.outline ? <>
       <div className="whitespace-pre-wrap type-body text-muted-foreground">{data.outline.overview}</div>
       <div className="space-y-3"><h3 className="type-card-title">{t("Approach")}</h3>
@@ -51,7 +52,7 @@ export function SkillsetContent({ data }: { readonly data: SkillsetOverviewData 
 }
 
 export function SkillsetOverview({ template, setupId, conversationId, available = true, fromLearn = false }: {
-  readonly template: SkillTemplate;
+  readonly template: SkillTemplateIdentity;
   readonly setupId?: string;
   readonly conversationId?: string;
   readonly available?: boolean;
@@ -104,7 +105,7 @@ export function SkillsetOverview({ template, setupId, conversationId, available 
     const query = new URLSearchParams(conversationId ? { conversation: conversationId } : setupId ? { setup: setupId } : {});
     try {
       const result = templateOverviewSchema.parse(await templateRequest(`/assistant/nyxagent/skill-templates/${template.slug}/overview?${query}`, controller, guard));
-      guard(); setData({ owner, data: result }); setReadbackEmpty(checking && !result.launch); setFailure(checking && !result.launch ? startFailure : undefined); setPhase(checking && !result.launch && startFailure ? "error" : "ready");
+      guard(); setData({ owner, data: result }); setReadbackEmpty(checking && !result.launch && startFailure !== "catalog"); setFailure(checking && !result.launch ? startFailure : undefined); setPhase(checking && !result.launch && startFailure && startFailure !== "catalog" ? "error" : "ready");
       if (!conversationId && result.launch && ["queued", "running", "settled"].includes(result.launch.state)) await open(result.launch.conversation_id);
     } catch (error) {
       if (!current()) return;
@@ -115,21 +116,22 @@ export function SkillsetOverview({ template, setupId, conversationId, available 
   useEffect(() => { void load(); return () => active.current?.abort(); }, [load]);
 
   const start = useCallback(async () => {
-    if (!owner || !available || !setupId || starting.current || conversationId) return;
+    if (!owner || !available || !setupId || starting.current || conversationId || !data || (!data.launch && !data.binding_revision)) return;
     starting.current = true;
     const { controller, current, guard } = operation();
     setPhase("starting"); setFailure(undefined); setReadbackEmpty(false);
     saveTemplateLaunch({ skill: template.slug, skillSetup: setupId }, owner);
     try {
-      const result = startedSchema.parse(await templateRequest(`/assistant/nyxagent/skill-templates/${template.slug}/start`, controller, guard, { method: "POST", body: { setup_id: setupId } }, 35_000));
+      const result = startedSchema.parse(await templateRequest(`/assistant/nyxagent/skill-templates/${template.slug}/start`, controller, guard, { method: "POST", body: { setup_id: setupId, observed_binding_revision: data.binding_revision } }, 35_000));
       guard(); await open(result.id);
     } catch (error) {
       if (!current()) return;
       const failure = templateFailure(error, data?.kind);
       if (controller.signal.aborted || ["timeout", "unavailable", "retry"].includes(failure)) await load(true, controller.signal.aborted && controller.signal.reason?.name !== "TimeoutError" ? undefined : failure);
+      else if (failure === "catalog") await load(true, failure);
       else { setFailure(failure); setPhase("error"); }
     } finally { starting.current = false; }
-  }, [available, conversationId, data?.kind, load, open, operation, owner, setupId, template.slug]);
+  }, [available, conversationId, data, load, open, operation, owner, setupId, template.slug]);
   useEffect(() => {
     if (phase === "ready" && data?.kind === "skill" && auto.current && !automaticStarted.current && !conversationId) {
       automaticStarted.current = true; void start();
@@ -142,6 +144,7 @@ export function SkillsetOverview({ template, setupId, conversationId, available 
     different: t("NyxBot has a different version of this skillset. Manage attached skillsets before starting."),
     full: t("NyxBot already has eight skillsets. Remove one in Skills before starting."),
     revision: t("Your skills changed. Reload this overview before starting."),
+    catalog: t("This template changed. Review the refreshed overview before starting."),
     unavailable: t("This workflow is temporarily unavailable. Try again shortly."),
     timeout: t("This request timed out. Try again."),
     retry: data?.kind === "skill" ? t("NyxBot couldn’t start this skill. Try again.") : t("The overview could not be loaded. Try again."),
@@ -151,7 +154,7 @@ export function SkillsetOverview({ template, setupId, conversationId, available 
   const dead = data?.launch?.state === "cancelled" || data?.launch?.state === "unavailable";
   const busy = phase === "loading" || phase === "starting" || phase === "checking";
   return <div className="space-y-5" aria-busy={busy}>
-    {data?.kind === "skillset" ? <SkillsetContent data={data} /> : data?.kind === "skill" ? <SkillTemplateOverview template={{ ...template, skillId: data.reference.skill_id, version: data.reference.version, sha256: data.reference.sha256 }} verified={data} /> : null}
+    {data?.kind === "skillset" ? <SkillsetContent data={data} /> : data?.kind === "skill" ? <SkillTemplateOverview data={data} card={"inputs" in template ? template as SkillTemplate : undefined} /> : null}
     {!available && <p role="alert" className="type-body text-muted-foreground">{t("Enable NyxBot to use this template.")}</p>}
     {busy && <div className="flex flex-wrap items-center gap-3"><p role="status" className="type-body text-muted-foreground">{phase === "starting" ? t("Verifying and starting your workflow…") : phase === "checking" ? t("Checking whether Start finished…") : t("Reading the pinned Ornn overview…")}</p><Button variant="outline" onClick={() => active.current?.abort()}>{t("Cancel")}</Button></div>}
     {failure && <p role="alert" className="type-body text-destructive">{errors[failure]}</p>}
@@ -161,7 +164,7 @@ export function SkillsetOverview({ template, setupId, conversationId, available 
     {data?.kind === "skillset" && !conversationId && !busy && !dead && <p className="type-secondary text-muted-foreground">{data.attachment.state === "attached" ? t("This exact skillset is attached to NyxBot.") : data.attachment.state === "not_attached" ? t("Start attaches this skillset to your personal NyxBot and opens one private thread.") : data.attachment.state === "different_pin" ? errors.different : errors.full}</p>}
     <div className="flex flex-wrap gap-2">
       {!conversationId && !busy && data && !dead && !conflict && phase === "ready" && <Button variant="primary" onClick={() => void start()}>{data.kind === "skill" ? t("Start skill") : data.attachment.state === "not_attached" ? t("Load & start") : t("Start")}</Button>}
-      {!busy && (phase === "error" || phase === "cancelled") && <Button onClick={() => data?.kind === "skill" ? void start() : void load()}>{t("Retry")}</Button>}
+      {!busy && (phase === "error" || phase === "cancelled") && <Button onClick={() => data?.kind === "skill" && failure !== "catalog" ? void start() : void load()}>{t("Retry")}</Button>}
       {(conflict || dead) && <Button asChild variant="outline"><Link to="/assistant" search={{ details: "skills" }}>{t("Manage NyxBot skills")}</Link></Button>}
       {!conversationId && <Button asChild variant="ghost"><Link to={fromLearn ? "/assistant/learn" : "/testing"}>{busy || fromLearn ? t("Back") : t("Choose another template")}</Link></Button>}
     </div>

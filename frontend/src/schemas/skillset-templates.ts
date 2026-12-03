@@ -6,7 +6,7 @@ export const skillsetReferenceSchema = attachedSkillsetSchema.extend({
 });
 export type SkillsetReference = z.infer<typeof skillsetReferenceSchema>;
 const launchSchema = z.object({ conversation_id: z.string().regex(/^nyxa-[0-9a-f]{32}$/), state: z.enum(["queued", "running", "settled", "cancelled", "unavailable"]) });
-const common = { template: z.object({ slug: z.string(), title: z.string() }), launch: launchSchema.nullish() };
+const common = { binding_revision: z.number().int().positive().nullish(), template: z.object({ slug: z.string(), title: z.string() }), launch: launchSchema.nullish() };
 export const skillsetOverviewSchema = z.object({
   ...common, kind: z.literal("skillset"), reference: skillsetReferenceSchema,
   description: z.string(), author: skillAuthorSchema.nullish().catch(null),

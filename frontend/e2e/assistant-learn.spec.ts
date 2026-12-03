@@ -4,6 +4,23 @@ import { fixture, research, threadId } from "./support/skill-template";
 import packages from "../../shared/nyxbot-skill-templates.json" with { type: "json" };
 
 test.describe.configure({ timeout: 90_000 });
+test("an empty public DB catalog has an honest empty state and no compiled fallback", async ({ page }) => {
+  const state = await fixture(page, { signedIn: false, catalogStatus: "empty" });
+  await page.goto("/testing");
+  await expect(page.getByText("No templates are available yet", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: /Try this/ })).toHaveCount(0);
+  expect(state.launches).toHaveLength(0); expect(state.previewRequests).toHaveLength(0);
+});
+test("Learn handles a catalog 503 with Retry while its guides remain useful", async ({ page }) => {
+  const state = await fixture(page, { catalogStatus: "unavailable" });
+  await page.goto("/assistant/learn");
+  await expect(page.getByRole("alert")).toContainText("Templates are unavailable right now");
+  await expect(page.getByRole("link", { name: /Usage guides/ })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Try this", exact: true })).toHaveCount(0);
+  state.restoreCatalog(); await page.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(page.getByRole("link", { name: "Try this", exact: true })).toHaveCount(8);
+  expect(state.launches).toHaveLength(0); expect(state.previewRequests).toHaveLength(0);
+});
 test.describe("fixture skillset journeys (controlled HTTP, no live Ornn or model)", () => {
   for (const [slug, template] of Object.entries(packages)) {
     test(`Learn previews the complete skillset for ${slug} without writes`, async ({ page }) => {

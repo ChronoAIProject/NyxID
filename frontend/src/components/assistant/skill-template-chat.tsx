@@ -5,13 +5,18 @@ import { AssistantEngineSidebar } from "./assistant-engine-sidebar";
 import { SkillsetOverview } from "./skillset-overview";
 import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
 import { parseAssistantSearch } from "@/lib/assistant/search";
-import type { SkillTemplate } from "@/lib/assistant/skill-templates";
+import { findSkillTemplate } from "@/lib/assistant/skill-templates";
+import { useSkillTemplates } from "@/hooks/use-skill-templates";
+import { useUiTranslation } from "@/i18n/use-ui-translation";
 
-export function SkillTemplateChat({ template, available, setupId }: {
-  readonly template: SkillTemplate;
+export function SkillTemplateChat({ slug, available, setupId }: {
+  readonly slug: string;
   readonly available: boolean;
   readonly setupId?: string;
 }) {
+  const { t } = useUiTranslation();
+  const catalog = useSkillTemplates(available);
+  const template = findSkillTemplate(catalog.data, slug) ?? { slug, title: () => t("Workflow overview") };
   const navigate = useNavigate();
   const router = useRouter();
   const search = parseAssistantSearch(router.state.location.search);
