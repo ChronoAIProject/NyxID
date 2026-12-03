@@ -2398,6 +2398,140 @@ async fn finish_media_turn(state: &AppState, row: &AssistantConversation) {
 }
 
 #[tokio::test]
+async fn source_reference_2346_coalesced_channel_photos_keep_exact_message_associations() {
+    let (state, row, key, calls, server) =
+        media_fixture("reference_coalesced_photos", "gateway").await;
+    enable_media(&state).await;
+    gateway_ready(&state, &key).await;
+    let _provider = ingestion_provider(&state, &row, native_png()).await;
+    media_source(&state, &row, "seed", "om_seed", "seed").await;
+    body_text(
+        respond(
+            &state,
+            &key,
+            &cma_media_event("seed", "human", "seed"),
+            "seed",
+        )
+        .await,
+    )
+    .await;
+    let event = state
+        .db
+        .collection::<NyxbotEvent>(EVENTS)
+        .find_one(doc! {"event_id":"seed"})
+        .await
+        .unwrap()
+        .unwrap();
+    let home = event.conversation_id.unwrap();
+    settle(&state, &home).await;
+    let blocked = engine::begin_turn(
+        &state.db,
+        OWNER,
+        &owner_turn_request(&home, "Ongoing work"),
+        &state.encryption_keys,
+    )
+    .await
+    .unwrap();
+    for (id, native) in [("photo-a", "om_photo_a"), ("photo-b", "om_photo_b")] {
+        media_source(&state, &row, id, native, id).await;
+        let mut body = cma_media_event(id, "human", id);
+        body["event_context"]["activity"]["source"]["route_id"] = json!(row.route_id);
+        assert_eq!(
+            respond(&state, &key, &body, id).await.status(),
+            StatusCode::OK
+        );
+    }
+    let mut queued = engine::get(&state.db, OWNER, &home).await.unwrap();
+    assert_eq!(queued.pending_events.len(), 2);
+    // Form a coalesced fixture from independently admitted, server-authored
+    // sources; the consuming run still revalidates, fetches and binds both.
+    let second = queued.pending_events.pop().unwrap();
+    let first = &mut queued.pending_events[0];
+    first.source_event_ids.extend(second.source_event_ids);
+    first.channel_contexts.extend(second.channel_contexts);
+    first.reply_to.extend(second.reply_to);
+    first.media_event_ids.extend(second.media_event_ids);
+    first.media_declared = Some(2);
+    state
+        .db
+        .collection::<bson::Document>(CONVERSATIONS)
+        .update_one(
+            doc! {"_id":&home},
+            doc! {"$set":{"pending_events":bson::to_bson(&queued.pending_events).unwrap()}},
+        )
+        .await
+        .unwrap();
+    finish_media_turn(&state, &blocked).await;
+    crate::handlers::assistant_team::wake(&state, OWNER, &home).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if calls.lock().await.len() >= 2
+                && engine::get(&state.db, OWNER, &home)
+                    .await
+                    .unwrap()
+                    .active_turn
+                    .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let captured = calls.lock().await.last().unwrap().clone();
+    let contexts = super::turn_context_tests::contexts(&captured);
+    assert_eq!(contexts.len(), 2);
+    let saved = engine::messages(&state.db, OWNER, &home, 10, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.role == "event" && m.attachments.len() == 2)
+        .unwrap();
+    let receipt = saved.media_bound.unwrap();
+    let listing = captured_text(&captured)
+        .lines()
+        .find(|line| line.starts_with("Message attachments ("))
+        .unwrap()
+        .split_once("): ")
+        .unwrap()
+        .1;
+    let listing: Vec<Value> = serde_json::from_str(listing).unwrap();
+    for item in &receipt.ok {
+        let context = contexts
+            .iter()
+            .find(|c| c["source_event_id"] == item.event_id)
+            .unwrap();
+        let source = state
+            .db
+            .collection::<NyxbotEvent>(EVENTS)
+            .find_one(doc! {"_id":&item.event_id})
+            .await
+            .unwrap()
+            .unwrap();
+        let native = if source.event_id == "photo-a" {
+            "om_photo_a"
+        } else {
+            assert_eq!(source.event_id, "photo-b");
+            "om_photo_b"
+        };
+        assert_eq!(
+            context["source_message"],
+            json!({"platform_message_id":native,"platform_chat_id":"oc_human"})
+        );
+        let listed = listing
+            .iter()
+            .find(|a| a["id"].as_str() == item.upload_id.as_deref())
+            .unwrap();
+        assert_eq!(listed["source_event_id"], item.event_id);
+        assert_ne!(listed["source_event_id"], item.event_key);
+    }
+    assert_eq!(receipt.ok.len(), 2);
+    assert!(saved.attachments.iter().all(|a| a.origin == "user_upload"));
+    server.abort();
+}
+
+#[tokio::test]
 async fn channel_media_busy_mixed_queue_preserves_order_and_drains_after_flag_disable() {
     let (state, row, key, calls, server) = media_fixture("media_busy_queue", "gateway").await;
     enable_media(&state).await;
@@ -2813,6 +2947,13 @@ async fn channel_media_follow_post_owner_guest_and_unaddressed_photo_preserve_fl
             let captured = calls.lock().await;
             assert_eq!(captured.len(), if media_on { n as usize } else { 0 });
             if media_on && n == 1 {
+                let contexts = super::turn_context_tests::contexts(captured.last().unwrap());
+                assert_eq!(
+                    contexts[0]["source_message"],
+                    json!({
+                        "platform_message_id":"follow-1","platform_chat_id":"oc_human","platform_thread_id":"omt_native"
+                    })
+                );
                 assert!(captured_text(captured.last().unwrap()).contains("Receipt\nDinner"));
                 assert!(!captured_text(captured.last().unwrap()).contains("@Receipt helper"));
                 assert!(captured.last().unwrap().to_string().contains("input_image"));

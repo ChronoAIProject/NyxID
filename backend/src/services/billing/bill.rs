@@ -41,6 +41,7 @@ pub struct CurrentBill {
 }
 #[derive(Debug)]
 pub struct UsageInvoice {
+    pub billing_entity_code: Option<String>,
     pub id: String,
     pub number: String,
     pub issuing_date: String,
@@ -204,6 +205,10 @@ pub fn project_invoices(raw: &Value, customer_id: &str) -> AppResult<InvoicePage
             })
             .collect::<AppResult<Vec<_>>>()?;
         invoices.push(UsageInvoice {
+            billing_entity_code: invoice
+                .get("billing_entity_code")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             id: text(invoice, "lago_id")?,
             number: text(invoice, "number")?,
             issuing_date: text(invoice, "issuing_date")?,

@@ -3866,6 +3866,38 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         )
         .await?;
 
+    db.collection::<Document>(crate::models::billing_profile::COLLECTION_NAME)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"owner_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(crate::models::billing_fx::RATES)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"base_currency":1,"quote_currency":1,"effective_date":1})
+                .options(
+                    IndexOptions::builder()
+                        .unique(true)
+                        .partial_filter_expression(doc! {"automatic":true})
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(crate::models::billing_fx::SNAPSHOTS)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"lago_invoice_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(crate::models::billing_fx::SNAPSHOTS)
+        .create_index(IndexModel::builder().keys(doc! {"owner_id":1}).build())
+        .await?;
     // ── billing_wallet ──
     let billing_wallet = db.collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME);
     billing_wallet

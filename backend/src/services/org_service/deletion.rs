@@ -131,6 +131,10 @@ async fn complete_in_session(context: &Completion<'_>, tx: &mut ClientSession) -
         db, org, false, tx,
     )
     .await?;
+    db.collection::<Document>(crate::models::billing_profile::COLLECTION_NAME)
+        .delete_many(doc! {"owner_id":*org})
+        .session(&mut *tx)
+        .await?;
     let deleted = db
         .collection::<Document>(super::USERS)
         .delete_one(doc! {

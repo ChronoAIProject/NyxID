@@ -26,6 +26,9 @@ import {
 import { BillingPage } from "./billing";
 
 const mocks = vi.hoisted(() => ({
+  profile: vi.fn(),
+  updateProfile: vi.fn(),
+  syncProfile: vi.fn(),
   orgs: vi.fn(),
   wallet: vi.fn(),
   usage: vi.fn(),
@@ -54,6 +57,9 @@ vi.mock("@/stores/auth-store", () => ({
 }));
 vi.mock("@/hooks/use-billing", () => ({
   BILLING_INVOICES_PAGE_SIZE: 10,
+  useBillingProfile: mocks.profile,
+  useUpdateBillingProfile: () => ({ mutateAsync: mocks.updateProfile }),
+  useSyncBillingProfile: () => ({ mutateAsync: mocks.syncProfile }),
   useCurrentBill: () => ({ isLoading: false, isError: false, data: undefined }),
   useBillingInvoices: () => ({
     isLoading: false,
@@ -66,6 +72,7 @@ vi.mock("@/hooks/use-billing", () => ({
   useProvisionBillingWallet: () => ({ mutateAsync: mocks.provision }),
   useTopUpBilling: () => ({ mutateAsync: mocks.topup }),
   openInvoiceReceipt: mocks.receipt,
+  downloadUsageInvoice: mocks.receipt,
   openStripePurchaseDocument: vi.fn(),
   createStripePortal: mocks.portal,
 }));
@@ -204,6 +211,7 @@ beforeEach(() => {
       per_page: 50,
     }),
   );
+  mocks.profile.mockReturnValue(query({ owner_id: ACTOR, version: 0, customer_type: "individual", legal_name: null, registration_number: null, tax_id: null, address: null, source: "user_profile", updated_at: null, lago_sync_status: "not_provisioned", lago_synced_version: 0, lago_synced_at: null }));
   sessionStorage.clear();
   mocks.orgs.mockReturnValue(
     query([
@@ -319,13 +327,13 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     }));
     mocks.portal.mockResolvedValue("https://billing.stripe.com/p/session-fixture");
     await renderPage(`/billing?ownerId=${ORG}`);
-    expect(screen.queryByRole("button", { name: "Manage billing details" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Manage payment methods" })).not.toBeInTheDocument();
     await visitBilling("billing/topup");
     await user.click(screen.getByRole("button", { name: "Add credits" }));
     expect(screen.getByText("25 credits · Subtotal: USD 20.00")).toBeVisible();
     expect(screen.queryByText(/Includes .* tax/)).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
-    await user.click(screen.getByRole("button", { name: "Manage billing details" }));
+    await user.click(screen.getByRole("button", { name: "Manage payment methods" }));
     await waitFor(() => expect(mocks.portal).toHaveBeenCalledWith(ORG));
     expect(mocks.openExternal).toHaveBeenCalledWith("https://billing.stripe.com/p/session-fixture");
     expect(consumeBillingCheckoutReturn(ACTOR, {})).toEqual(
@@ -1068,6 +1076,28 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     expect(screen.getByText("Failed to load top-up history.")).toBeVisible();
     expect(screen.queryByText("No top-ups yet.")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add credits" })).toBeEnabled();
+  });
+  it("shows a single inline sync refusal without navigation or duplicate error toast", async () => {
+    const { toast } = await import("sonner");
+    const errorToast = vi.spyOn(toast, "error");
+    mocks.topup.mockRejectedValue(new ApiError(409, { error: "billing_profile_sync_pending", error_code: 11309, message: "Sync pending" }));
+    await renderPage("/billing?tab=billing&action=topup");
+    await user.click(screen.getByRole("button", { name: "Continue to payment" }));
+    expect(mocks.topup).toHaveBeenCalledOnce();
+    expect(mocks.openExternal).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent("Retry syncing before continuing");
+    expect(mocks.profile().refetch).toHaveBeenCalledOnce();
+    expect(errorToast).not.toHaveBeenCalled();
+    errorToast.mockRestore();
+  });
+  it("directs invoice edits to canonical details beside payment-method management", async () => {
+    mocks.wallet.mockReturnValue(query(billingWallet({ stripe_funded: true, stripe_purchase_offer: { unit_amount_minor: 100, minimum_credits: 10, maximum_credits: 10000 } })));
+    await renderPage("/billing");
+    await visitBilling("billing/topup");
+    expect(screen.getByRole("button", { name: "Manage payment methods" })).toBeEnabled();
+    expect(screen.getByText("Billing & invoice details")).toBeVisible();
+    expect(screen.getByText(/For company, address and tax details, use Billing & invoice details below/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Manage billing details" })).not.toBeInTheDocument();
   });
   it("keeps wallet provisioning connected to its real mutation", async () => {
     mocks.wallet.mockReturnValue(
