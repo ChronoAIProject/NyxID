@@ -278,11 +278,18 @@ async fn owner_permission_repair_optional_readiness_error_keeps_admission_and_ex
     ));
     let saved = read_request(&f, &request.id).await;
     assert_eq!(proposals::proposal(&saved).unwrap().state, "completed");
-    assert!(
-        proposals::proposal(&saved)
-            .unwrap()
-            .owner_continuation
-            .is_none()
+    let intent = proposals::proposal(&saved)
+        .unwrap()
+        .owner_continuation
+        .as_ref()
+        .unwrap();
+    assert_eq!(intent.version, 0);
+    assert!(intent.blocked);
+    assert!(intent.handoff.is_none() && intent.released_turn_id.is_none());
+    assert_eq!(intent.batch.as_ref().unwrap(), &vec![request.id.clone()]);
+    assert_eq!(
+        intent.admission_handoff.as_ref().unwrap().request_ids,
+        vec![request.id.clone()]
     );
     assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
     f.cleanup().await;
@@ -468,7 +475,12 @@ async fn owner_permission_repair_lost_worker_cannot_mutate_presend_recovery_or_w
 
 #[tokio::test]
 async fn owner_permission_repair_released_or_delivered_replay_does_not_block_fresh_cohort() {
-    for prior in ["released", "delivered"] {
+    for (prior, old_first) in [
+        ("released", true),
+        ("released", false),
+        ("delivered", true),
+        ("delivered", false),
+    ] {
         let (f, row) = assistant("repair_fresh_cohort").await;
         for range in ["Acceptance!A1:B1", "Other!A1:B1"] {
             assert_eq!(
@@ -493,7 +505,7 @@ async fn owner_permission_repair_released_or_delivered_replay_does_not_block_fre
             .await
             .unwrap();
         finish(&f, &row, "Waiting").await;
-        let mut resumed = event_turn(&f, &row).await;
+        let resumed = event_turn(&f, &row).await;
         let credential = load_credential(&f, &resumed).await;
         let egress = crate::handlers::assistant_nyxagent::http_egress(
             f.state.clone(),
@@ -520,17 +532,44 @@ async fn owner_permission_repair_released_or_delivered_replay_does_not_block_fre
             }})).await.unwrap();
         }
         let before = read_request(&f, &first.id).await;
+        let replay = resumed.active_turn.as_ref().unwrap().events.clone();
+        finish(&f, &resumed, "The first reviewed write completed").await;
+        if old_first {
+            engine::push_events(&f.state.db, &f.owner, &row.id, replay.clone())
+                .await
+                .unwrap()
+                .unwrap();
+        }
         proposals::decide(&f.state, &f.owner, &fresh.id, &decision(fresh, "operation"))
             .await
             .unwrap();
-        let current = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
-        assert_eq!(current.pending_events.len(), 1);
-        resumed
-            .active_turn
-            .as_mut()
-            .unwrap()
-            .events
-            .extend(current.pending_events);
+        if !old_first {
+            engine::push_events(&f.state.db, &f.owner, &row.id, replay)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let resumed = event_turn(&f, &row).await;
+        let expected = if old_first {
+            [&first.id, &fresh.id]
+        } else {
+            [&fresh.id, &first.id]
+        };
+        assert_eq!(
+            resumed
+                .active_turn
+                .as_ref()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| event.id.clone())
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|id| format!("execution-decision:{id}"))
+                .collect::<Vec<_>>()
+        );
+        let credential = load_credential(&f, &resumed).await;
         let Some(proposals::ResumeOutcome::Continue(continuation)) =
             proposals::resume_turn(&f.state, egress.as_ref(), &resumed, &credential)
                 .await

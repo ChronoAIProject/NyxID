@@ -592,6 +592,8 @@ async fn migration_expired_oauth_refreshes_then_executes_without_new_consent() {
     f.enroll(true).await;
     let tokens = MockServer::start().await;
     Mock::given(method("POST")).and(path("/token")).and(body_string_contains("grant_type=refresh_token"))
+        .and(body_string_contains("client_id=fixture-client"))
+        .and(|request: &wiremock::Request| !String::from_utf8_lossy(&request.body).contains("client_secret"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token":"refreshed-fixture-token","refresh_token":"rotated-fixture-refresh","token_type":"Bearer","expires_in":3600})))
         .expect(1).mount(&tokens).await;
     f.server.reset().await;
@@ -607,7 +609,7 @@ async fn migration_expired_oauth_refreshes_then_executes_without_new_consent() {
         "_id":&provider_id,"slug":"migration-oauth","name":"Fixture","provider_type":"oauth2","is_active":true,
         "created_by":&f.owner,"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now(),
         "token_url":format!("{}/token", tokens.uri()),
-        "token_endpoint_auth_method":"none"
+        "token_endpoint_auth_method":"none","supports_pkce":true
     }).unwrap();
     crate::services::credential_test_fixtures::provider_client(
         &f.state.encryption_keys,
