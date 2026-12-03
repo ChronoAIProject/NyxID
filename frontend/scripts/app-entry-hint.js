@@ -5,9 +5,9 @@
     const name = location.protocol === "https:" ? "__Host-nyx_app_hint" : "nyxid_app_hint";
     if (!document.cookie.split(/;\s*/).includes(name + "=1")) return;
     // Navigation can wait on the app document. Never paint the old public body.
-    document.documentElement.style.visibility = "hidden";
+    document.documentElement.style.display = "none";
     location.replace("/assistant" + location.search + location.hash);
   } catch {
-    document.documentElement.style.visibility = "";
+    document.documentElement.style.display = "";
   }
 })();

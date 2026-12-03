@@ -19,7 +19,7 @@ const entryScript = readFileSync(path.resolve("scripts/app-entry-hint.js"), "utf
 function enter(path: string, cookie: string) {
   const destinations: string[] = [];
   const location = { protocol: "https:", pathname: path, search: "?code=example", hash: "#section", replace: (value: string) => destinations.push(value) };
-  const style = { visibility: "" };
+  const style = { display: "" };
   runInNewContext(entryScript, { location, document: { cookie, documentElement: { style } } });
   return { destinations, style };
 }
@@ -27,11 +27,11 @@ function enter(path: string, cookie: string) {
 it.each(["/", "/zh", "/zh/"])("selects the app before the public body at %s", path => {
   const result = enter(path, "other=1; __Host-nyx_app_hint=1");
   expect(result.destinations).toEqual(["/assistant?code=example#section"]);
-  expect(result.style.visibility).toBe("hidden");
+  expect(result.style.display).toBe("none");
 });
 
 it.each(["", "__Host-nyx_app_hint=0", "other___Host-nyx_app_hint=1", "nyxid_app_hint=1"])("keeps the HTTPS homepage public without its exact hint: %s", cookie => {
-  expect(enter("/", cookie)).toEqual({ destinations: [], style: { visibility: "" } });
+  expect(enter("/", cookie)).toEqual({ destinations: [], style: { display: "" } });
 });
 
 it.each(["/pricing", "/docs", "/login", "/login/device", "/assistant", "/settings"])("preserves explicit navigation to %s", path => {
